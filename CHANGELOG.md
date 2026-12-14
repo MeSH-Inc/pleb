@@ -2,76 +2,368 @@
 
 All notable changes to `pleb` are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and starting with `1.0.0`, `pleb` adheres to binary-first [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as specified in [STABILITY.md](STABILITY.md).
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release dates use `YYYY-MM-DD` from each annotated git tag (`v*`). Pre-`1.0` releases (`0.1.0`–`0.10.0`) changed CLI, schema, and storage contracts without compatibility guarantees. Starting with `1.0.0`, `pleb` adheres to binary-first [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as defined in [STABILITY.md](STABILITY.md).
 
-## [1.0.0-rc.3] — 2026-12-13
-
-Third `1.0.0` release candidate, and the first published to the `MeSH-Inc/homebrew-tap` formula. Adds additive search capabilities within the frozen `1.0` contracts (see [docs/34-search-credit-budgets.md](docs/34-search-credit-budgets.md)).
+## [Unreleased]
 
 ### Added
 
-- **Firecrawl search provider**: `--provider firecrawl` (`FIRECRAWL_API_KEY`, `pleb auth set firecrawl`) searches with `POST /v2/search` without scraping, and joins `auto` and `federated` routing.
-- **Credit-aware search routing**: `auto` and `federated` weigh each metered provider's remaining credits (Brave `X-RateLimit-*` headers, Tavily `/usage`, Firecrawl `/v2/team/credit-usage`, and declared allowances). `pleb search --budget <balanced|free-only|ignore>` sets the policy; `pleb auth budget` refreshes and lists budgets, declares `--monthly`/`--once` allowances, marks `--paid` credits, and saves a default `--policy` that MCP `pleb_search` follows. `SearchProviderStatus` reports an additive `budget` object.
-
-### Fixed
-
-- **Multi-identifier `--focus` slicing** in code blocks and excerpts.
-
----
-
-## [1.0.0-rc.2] — 2026-12-12
-
-Second `1.0.0` release candidate and first `1.0.0` pre-release published to both `crates.io` and GitHub Releases. Incorporates all post-`rc.1` qualification and documentation fixes so the GitHub tag, Tier-1 archives, and `crates.io` tarball match byte-for-byte.
-
-### Fixed
-
-- **Linux `aarch64` build hygiene**: Eliminated the `unused_mut` warning in the Linux `aarch64` PDF `seccomp-BPF` filter (`src/extract/pdf.rs`) and ensured `.buildkite/scripts/ci-verify.sh` unsets `PLEB_RELEASE_RPATH` inside container test runs so `cargo test` resolves checkout `libcronet.so`.
-- **Release packaging & notarization tooling**: Added `scripts/notarize-macos.sh`, verified Apple Developer ID notarization tickets via `xcrun notarytool` in `scripts/test-release.sh` (`--require-notarized`), and added `diffutils` + a Python fallback for `cmp` in AlmaLinux 9 container release smoke tests.
-- **Documentation & package hygiene**: Corrected exit code `2` (`robots.txt` disallowed) vs. `4` (partial batch failure) in `CHANGELOG.md` and `docs/32-migration-0x-to-1.0.md`, updated `STABILITY.md`, `SECURITY.md`, `README.md`, and `build.rs` (`http1/rustls`), scrubbed local `file://` links from `docs/18-security-boundaries-citation-integrity-and-retrieval-scaling.md`, ignored local `docs/devlog.html`, and enabled GitHub Private Vulnerability Reporting on `MeSH-Inc/pleb`.
-
----
-
-## [1.0.0-rc.1] — 2026-12-12
-
-First `1.0.0` release candidate. See [docs/32-migration-0x-to-1.0.md](docs/32-migration-0x-to-1.0.md) for a complete upgrade walkthrough from `0.x` and [docs/33-v1-qualification-report.md](docs/33-v1-qualification-report.md) for qualification evidence.
-
-### Breaking Changes
-
-- **Binary-only `1.0` SemVer boundary (`S01`)**: `pleb`'s `[lib]` target modules are marked `#[doc(hidden)]` and excluded from SemVer guarantees; stability covers the `pleb` CLI binary, exit codes, Draft 2020-12 `pleb schema` contracts, `pleb mcp` JSON-RPC tools, `cite:` URI grammar, and durable `<state_dir>` formats.
-- **Split CLI exit codes (`S04`)**: Non-`200` / error exit codes now distinguish invalid inputs (`6`: invalid URL, CLI argument, or citation), retryable network/timeout errors (`7`), and integrity/limit/unavailable-renderer errors (`8`: digest mismatch, response too large, evidence tamper/unsupported schema, CEF/CDP unavailable) from generic runtime errors (`1`), challenges/blocks/`robots.txt` denials (`2`), HTTP status errors (`3`), partial batch failures (`4`), and unsupported content types (`5`).
-- **Completed `"reqwest"` → `"http1"` strategy rename (`S09`)**: Built-in fallback transport strategies, status output, and documentation now report `"http1"` instead of `"reqwest"` (legacy `"reqwest"` entries in `site-cache.json` normalize seamlessly on read).
-- **Strict RFC 9309 `robots.txt` failure handling (`S10`)**: HTTP `429`, `5xx`, network errors, timeouts, and oversized `robots.txt` responses now fail closed (disallowed) without poisoning the 1-hour cache; `4xx` (other than `429`) continues to allow per RFC 9309. `pleb map --public-only` now rejects private/local seeds before sitemap discovery.
-- **Refusal of credentialed proxy URLs in CEF (`S06`)**: Passing a proxy containing `user:pass@` credentials to `--render cef` now fails closed before launching `pleb-renderer` so proxy secrets never appear on process `argv`.
-- **Explicit error on unsupported `Content-Encoding` (`S09`)**: `br`, `zstd`, or non-ASCII `Content-Encoding` responses on the built-in `http1` fallback now return a typed `ProtocolMismatch` error instead of passing raw compressed bytes to extractors.
-- **Additive-open output schemas (`S04`)**: `pleb schema` output contracts permit additive future fields (`additionalProperties` open on outputs, explicit `"not": {"required": ["content"]}` on metadata-only output) while keeping input schemas strict (`additionalProperties: false`).
-
-### Security
-
-- **Secret & proxy redaction (`S06`)**: Redacted `Debug` implementations on `RuntimeConfig`, `ProxyConfig`, and `DaemonRequest` (including Web Bot Auth headers); scrubbed `PLEB_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` from child subprocesses.
-- **Hardened `daemon.sock` (`S06`, `S12`)**: Mutual `peer_cred` UID verification on both daemon server and clients, `O_NOFOLLOW` + owner/mode checks on `daemon.lock` and `daemon.log`, `umask(0o077)` in `pleb daemon run`, symlink-refusing state directory cleanup, a 64-connection concurrency cap with immediate bounded error framing, and `4 MiB` `daemon.log` rotation.
-- **Public-only MCP mode (`S05`)**: Added `pleb mcp --public-only` (`PLEB_MCP_PUBLIC_ONLY=1`) enforcing DNS-pinned public-IP egress on single-URL `pleb_fetch` and disabling passive `no_navigate` CDP attach and `--proxy`.
-- **Pure-safe PDF parsing & worker isolation (`S13`)**: Removed the `"unsafe"` feature from `hayro-syntax` (eliminating two duplicate `fearless_simd` builds), added a cross-OS `512 MiB` parent RSS watchdog (`100 ms` polling, immediate `SIGKILL` + reap), and added a Linux (`x86_64`/`aarch64`) post-stdin `seccomp-BPF` syscall filter denying filesystem opens/mutations, sockets, `exec`, and child spawning before parsing PDF bytes.
-- **Native dependency SHA-256 pinning (`S11`)**: Upgraded CEF macOS/Linux installers from SHA-1 to verified SHA-256 digests, added machine-readable `data/native-deps.json`, and enabled mirror-first Cronet downloads (`MeSH-Inc` release mirror with SHA-256 fallback).
-- **Supply-chain policy (`S16`)**: Added `deny.toml` (`cargo-deny`), deterministic SPDX 2.3 SBOM generation (`scripts/generate-sbom.py`), Buildkite OIDC Cosign attestation, and exhaustive per-crate `THIRD_PARTY_NOTICES.md`.
-
-### Added
-
-- **Policy & release governance (`S01`–`S03`)**: `STABILITY.md`, `SECURITY.md`, `.buildkite/` multi-arch CI & signing pipeline (Tier-1: macOS `arm64`, Linux `x86_64` & `aarch64` via AlmaLinux 9 `glibc <= 2.34`), `scripts/render-homebrew-formula.py`, and `docs/31-native-deps-bump-runbook.md`.
-- **Contract guarantees & snapshots (`S04`–`S05`)**: Typed `block_reason` across challenge errors, guaranteed 1-record-per-input `--jsonl` emission via compact `{"index":N,"omitted":true,...}` stubs on budget overflow, MCP `2025-11-25` default protocol support, and checked-in golden snapshots (`tests/golden/`).
-- **Offline evidence verification (`S07`)**: Added `pleb evidence verify [collection]` (exits `0` intact, `8` on tamper or unsupported future schema), decoupled `extractor_version` (`"pleb-extract-e2"`), added pre-deserialization `schema_version` checks (`unsupported_schema_version`), and froze a `v0.10.0` backward-compatibility fixture.
-- **Versioned site cache (`S08`)**: Upgraded `site-cache.json` to `{ schema_version: 1, entries }` with seamless upgrade from `v0.10.0`, safe fail-to-miss on future schema versions, and symlink refusal.
-- **Fuzzing & conformance suites (`S09`, `S10`, `S13`)**: Added standalone `fuzz/` (`cargo-fuzz`) targets across all 6 parser boundaries, deterministic `tests/parser_fuzz_regression_tests.rs`, `tests/http1_conformance_tests.rs`, and `tests/egress_and_robots_tests.rs`.
-- **Rollback-safe `pleb setup` (`S15`)**: `pleb setup` now attempts `mcp add` before destructive `mcp remove` (preserving existing working registrations on unrelated errors) and prints a plain-English summary with exact undo commands for `--hooks redirect`.
+- **Evaluation harnesses & protocol records**: Added the WebMainBench evaluation harness (`bench/webmainbench/`), the hill-climb record and SOTA comparison ([docs/35-hillclimb-record-and-sota-comparison.md](docs/35-hillclimb-record-and-sota-comparison.md)), the WebMainBench hill-climb protocol with tail-recall guard and holdout look counter ([docs/36-webmainbench-hillclimb-protocol.md](docs/36-webmainbench-hillclimb-protocol.md)), and the Goodhart-risk analysis ([docs/37-goodhart-risks-blind-spots-and-automated-climbing.md](docs/37-goodhart-risks-blind-spots-and-automated-climbing.md)).
+- **Homebrew formula update**: Rendered `packaging/homebrew/pleb.rb` for `v1.0.0-rc.3`.
 
 ### Changed
 
-- **Maintainable module architecture (`S15`)**: Split `src/mcp.rs` into `src/mcp/`, `src/fetch/acquire.rs` into `src/fetch/acquire/`, and extracted CLI helper modules (`src/auth_command.rs`, `src/cli_output.rs`, `src/skill_setup_command.rs`) from `src/main.rs`; renamed wave-numbered integration test files to domain names.
+- **Article-scope extraction root**: Narrowed `--scope article` selection to the dominant prose container when an article wraps sidebar or secondary blocks (`src/extract/dom.rs`), preserving split-section articles via an inverse corpus guard.
 
----
+### Removed
 
-## [0.10.0] — Pre-1.0 Feature Complete Baseline
+- **Local engineering devlog**: Deleted `docs/devlog.html` and removed its `.gitignore` and `Cargo.toml` `exclude` entries; consolidated release history into `CHANGELOG.md`.
 
-- Chromium 154 Cronet + owned pure-Rust async HTTP/1.1 (`rustls`) transport with RFC 6265bis cookie jar.
-- Offscreen `CEF v6-meta` (`sandbox-v1`) and owned RFC 6455 WebSocket CDP/Kitesurf renderers (`--render cef|cdp`, passive `--no-navigate`, `--format axtree`).
-- Local verifiable evidence store (`pleb evidence`) with `cite:` URIs, unit indexing, search, and diffing.
-- Seven-tool stdio MCP server (`< 9,216 B` `tools/list`), Draft 2020-12 `pleb schema`, OpenAPI/PDF/structured-data/feed/transcript extraction, RFC 9421 Web Bot Auth, and multi-provider RRF search.
+## [1.0.0-rc.3] - 2026-12-13
+
+Third `1.0.0` release candidate and first pre-release published to `MeSH-Inc/homebrew-tap` (see [docs/34-search-credit-budgets.md](docs/34-search-credit-budgets.md)).
+
+### Added
+
+- **Firecrawl search provider**: Added `--provider firecrawl` (`FIRECRAWL_API_KEY`, `pleb auth set firecrawl`) calling `POST /v2/search` without scraping, and included it in `auto` and `federated` routing.
+- **Credit-aware search routing**: Weighted `auto` and `federated` routing by each metered provider's remaining credits using Brave `X-RateLimit-*` headers, Tavily `/usage`, Firecrawl `/v2/team/credit-usage`, and user-declared allowances. Added `pleb search --budget <balanced|free-only|ignore>`, `pleb auth budget` (`--monthly`, `--once`, `--paid`, `--policy`), and an additive `budget` object on `SearchProviderStatus`. MCP `pleb_search` follows the saved default `--policy`.
+- **Cross-host container packaging**: Extended `scripts/package-release.sh --container` to build Linux release archives (`x86_64`, `aarch64`) from macOS via `--platform` and in-container Cronet downloads.
+
+### Fixed
+
+- **Multi-identifier `--focus` slicing**: Preserved matches across code blocks and excerpt boundaries when multiple identifiers are queried.
+- **Brave uncapped monthly limit**: Treated a `0` monthly `X-RateLimit-Limit` header from Brave as uncapped rather than exhausted, and dropped stale snapshots when a header-reporting provider omits cap headers.
+
+## [1.0.0-rc.2] - 2026-12-12
+
+Second `1.0.0` release candidate and first `1.0.0` pre-release published to `crates.io` and GitHub Releases.
+
+### Added
+
+- **macOS notarization tooling**: Added `scripts/notarize-macos.sh` and `--require-notarized` verification via `xcrun notarytool` in `scripts/test-release.sh`.
+- **Qualification records**: Recorded libFuzzer/ASan runs across all 6 parser targets, AlmaLinux 9 `x86_64`/`aarch64` kernel tests, `crates.io` dry-run packaging, Apple Developer ID notarization acceptance, and 10-minute daemon/MCP stress soak results in [docs/33-v1-qualification-report.md](docs/33-v1-qualification-report.md).
+
+### Fixed
+
+- **Linux `aarch64` build & container smoke tests**: Removed an `unused_mut` warning in the Linux `aarch64` PDF `seccomp-BPF` filter (`src/extract/pdf.rs`), unset `PLEB_RELEASE_RPATH` during `.buildkite/scripts/ci-verify.sh` container runs so `cargo test` resolves checkout `libcronet.so`, and added `diffutils` plus a Python `cmp` fallback for AlmaLinux 9 release smoke tests.
+- **Documentation & metadata parity**: Corrected exit code `2` (`robots.txt` disallowed) vs. `4` (partial batch failure) in `CHANGELOG.md` and [docs/32-migration-0x-to-1.0.md](docs/32-migration-0x-to-1.0.md), aligned `STABILITY.md`, `SECURITY.md`, `README.md`, and `build.rs` on `http1/rustls`, and scrubbed local `file://` links from `docs/18-security-boundaries-citation-integrity-and-retrieval-scaling.md`.
+
+## [1.0.0-rc.1] - 2026-12-12
+
+First `1.0.0` release candidate. Freezes CLI, exit code, schema, MCP, `cite:`, and durable `<state_dir>` contracts; replaces remaining heavy external crates; and incorporates ergonomics and extraction rounds `SREP01`–`SREP07`. See [docs/32-migration-0x-to-1.0.md](docs/32-migration-0x-to-1.0.md) for upgrade details and [docs/33-v1-qualification-report.md](docs/33-v1-qualification-report.md) for qualification evidence.
+
+### Breaking Changes
+
+- **Binary-only `1.0` SemVer boundary (`S01`)**: Marked `[lib]` modules `#[doc(hidden)]` and excluded Rust library APIs from SemVer; compatibility covers the `pleb` CLI binary, exit codes, Draft 2020-12 `pleb schema` contracts, `pleb mcp`, `cite:` URIs, and durable `<state_dir>` formats.
+- **Split CLI exit codes (`S04`)**: Separated invalid input (`6`: CLI arguments, malformed URL, invalid `cite:` handle), retryable network/timeout errors (`7`), and integrity/limit/unavailable-renderer errors (`8`: digest mismatch, response too large, evidence tamper/unsupported schema, CEF/CDP unavailable) from generic runtime errors (`1`), challenges/blocks/rate limits/`robots.txt` denials (`2`), HTTP `4xx`/`5xx` status errors (`3`), partial batch failures (`4`), and unsupported/encrypted content (`5`).
+- **`"reqwest"` renamed to `"http1"` (`S09`)**: Reported `"http1"` in `FetchOutput.strategy`, `pleb status`, and logs; legacy `"reqwest"` entries in `site-cache.json` and `0.10.0` evidence snapshots normalize on read.
+- **Strict RFC 9309 `robots.txt` & fail-closed `map` (`S10`)**: HTTP `429`, `5xx`, timeouts, network failures, and oversized `robots.txt` bodies fail closed (disallow) without caching the failure for 1 hour; other `4xx` responses continue to allow. `pleb map` under public-only policy rejects private/local seed URLs before sitemap discovery.
+- **Refusal of credentialed proxy URLs in CEF (`S06`)**: Rejected `--proxy` URLs containing `user:pass@` before spawning `pleb-renderer` so credentials never appear on process `argv`.
+- **Explicit error on unsupported `Content-Encoding` (`S09`)**: Built-in `http1` fallback returns a typed `ProtocolMismatch` error on `br`, `zstd`, or non-ASCII `Content-Encoding` instead of passing raw compressed bytes to extractors.
+- **Additive-open output schemas (`S04`)**: Allowed additive future fields on `pleb schema` output objects (with explicit `"not": {"required": ["content"]}` on metadata-only output) while retaining `additionalProperties: false` on input schemas.
+- **Default `32 KiB` stdout budget & `--raw` bounds**: Plain single-URL `pleb fetch` and multi-URL plain/`--jsonl` batches default to `32,768` bytes on stdout (disabled by `--scope full` or explicit `--max-bytes`; excluded on `--json`, `--raw`, `-o`, `--focus`, `--section`, `--outline`, `--metadata-only`, `pleb extract`, and MCP). `--raw` rejects `--max-bytes`.
+
+### Security
+
+- **Secret & proxy redaction (`S06`)**: Redacted `Debug` output on `RuntimeConfig`, `ProxyConfig`, and `DaemonRequest` (including Web Bot Auth headers); scrubbed `PLEB_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` from child processes.
+- **Hardened `daemon.sock` (`S06`, `S12`)**: Enforced mutual `peer_cred` UID verification on server and clients, `O_NOFOLLOW` and owner/mode checks on `daemon.lock` and `daemon.log`, `umask(0o077)` in `pleb daemon run`, symlink-refusing state directory cleanup, a 64-connection concurrency cap with bounded error framing, and `4 MiB` `daemon.log` rotation.
+- **Public-only MCP mode (`S05`)**: Added `pleb mcp --public-only` (`PLEB_MCP_PUBLIC_ONLY=1`) enforcing DNS-pinned public-IP egress on single-URL `pleb_fetch` and disabling passive `no_navigate` CDP attach and `--proxy`.
+- **Pure-safe PDF parsing & worker isolation (`S13`)**: Removed the `unsafe` feature from `hayro-syntax`, added a cross-OS `512 MiB` parent RSS watchdog (`100 ms` poll, `SIGKILL` + reap), and added a Linux (`x86_64`/`aarch64`) post-stdin `seccomp-BPF` filter denying filesystem opens/mutations, sockets, `exec`, and child spawning before parsing PDF bytes.
+- **Native dependency SHA-256 pinning (`S11`)**: Upgraded CEF macOS/Linux installers from SHA-1 to SHA-256 verification, added `data/native-deps.json`, and enabled mirror-first Cronet downloads (`MeSH-Inc` release mirror with SHA-256 fallback).
+- **Supply-chain policy & advisories (`S16`)**: Added `deny.toml` (`cargo-deny`), deterministic SPDX 2.3 SBOM generation (`scripts/generate-sbom.py`), Buildkite OIDC Cosign attestation, [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and patched 6 `RUSTSEC-2026-*` advisories in `Cargo.lock`.
+
+### Added
+
+- **Governance & release infrastructure (`S01`–`S03`)**: Added [STABILITY.md](STABILITY.md), [SECURITY.md](SECURITY.md), [docs/31-native-deps-bump-runbook.md](docs/31-native-deps-bump-runbook.md), `.buildkite/` multi-arch CI/signing pipelines (Tier-1: macOS `arm64`, Linux `x86_64` & `aarch64` on AlmaLinux 9 `glibc <= 2.34`), and `scripts/render-homebrew-formula.py`.
+- **Frozen wire contracts & MCP `2025-11-25` (`S04`–`S05`)**: Added typed `block_reason` across challenge errors (including `cookie_wall` for sparse HTTP 200 cookie walls and `rate_limited` for HTTP 429), recovery `hint` fields on CLI JSON errors, guaranteed 1-record-per-input `--jsonl` via compact `{"index":N,"omitted":true,...}` stubs on budget overflow, MCP `2025-11-25` default protocol support, MCP annotations on all 7 tools, and golden contract snapshots (`tests/golden/`).
+- **Evidence tooling & versioning (`S07`)**: Added `pleb evidence outline <collection>/<id>` (`--offset`, `--limit`, `--json`) and `pleb evidence verify [collection]` (exits `0` intact, `8` on tamper or `unsupported_schema_version`), decoupled `extractor_version` (`"pleb-extract-e2"`), checked `schema_version` prior to deserialization, unified `@@` diff output with water-filling budget summaries in `pleb evidence diff`, added `--expected-sha256` as an alias for `--expect-sha256`, and froze a `v0.10.0` compatibility fixture.
+- **Feed & CLI ergonomic controls (`SREP01`–`SREP07`)**: Added `--max-entries <N>` (default `50`, preserving whole entries under byte limits) on `pleb fetch` and `pleb extract`, `Next-Offset` continuation hints, stderr mirror/negotiation notices and `--verify-blob` confirmation, and support for hyphen-prefixed literal `--focus` / `--section` selectors (e.g. `--focus -shm`, `--section -v`).
+- **Versioned site cache (`S08`)**: Upgraded `site-cache.json` to `{ schema_version: 1, entries }` with upgrade from `v0.10.0`, safe fail-to-miss on future schema versions, symlink refusal, and path-scoped CEF cache entries.
+- **Fuzzing & conformance suites (`S09`, `S10`, `S13`)**: Added standalone `fuzz/` (`cargo-fuzz`) harnesses across all 6 parser boundaries plus deterministic `tests/parser_fuzz_regression_tests.rs`, `tests/http1_conformance_tests.rs`, and `tests/egress_and_robots_tests.rs`.
+- **Rollback-safe `pleb setup` (`S15`)**: Attempted `mcp add` before destructive `mcp remove` and printed a plain-English summary with exact `--hooks fallback` and `--remove` undo commands.
+
+### Changed
+
+- **Owned core dependencies**: Replaced `reqwest` with an owned async HTTP/1.1, `rustls`, and proxy client; replaced `scraper` and `ego-tree` with an owned `html5ever` arena and CSS selector validator; eliminated `brotli` and `brotli-decompressor` via a gzipped PDF CMap bundle; and replaced `tracing` and `serde_path_to_error` with owned implementations (reducing `Cargo.lock` from `222` to `138` packages).
+- **Extraction & `--focus` improvements (`SREP01`–`SREP07`)**: Added recursive XY-cut multi-column PDF reading order, whole-document PDF dehyphenation (`hypher`), ligature and CMMI math-glyph repair, Cronet-first `in_dom` reveal, `Vary: Accept` cache isolation, YouTube chapters and stable IDs, headerless GFM tables, CSS-collapsed disclosures, responsive grid deduplication, exact/atomic identifier and structured-data `--focus` (including short pages and explicit miss reporting), and cleanup of copy-page, `docs.rs`, and MediaWiki chrome.
+- **Module layout (`S15`)**: Split `src/mcp.rs` into `src/mcp/`, `src/fetch/acquire.rs` into `src/fetch/acquire/`, extracted CLI helpers (`src/auth_command.rs`, `src/cli_output.rs`, `src/skill_setup_command.rs`) from `src/main.rs`, and renamed wave-numbered integration tests by domain.
+
+## [0.10.0] - 2026-12-08
+
+Dependency reduction and hot-path optimization release.
+
+### Changed
+
+- **MSRV raised to Rust `1.92`**: Updated `Cargo.toml` `rust-version` from `1.89` to `1.92`.
+- **Owned parser & protocol replacements**: Replaced `pdf_oxide` with an owned `hayro-syntax` + `hayro-cmap` PDF extractor, `htmd` with a direct `ego_tree` Markdown renderer, `tokio-tungstenite` and `futures-util` with owned RFC 6455 CDP WebSocket and `BatchRequestSource` implementations, `robotstxt` with a cached RFC 9309 parser, `psl` with a flattened embedded Mozilla PSL trie, `csv` with an owned RFC 4180 scanner, `tracing-subscriber` with a lightweight stderr subscriber, `reqwest` cookie/decompression features with `SessionCookieJar` and a streaming `Content-Encoding` decoder, and removed `cc` and `urlencoding` (reducing `Cargo.lock` from `376` to `222` packages).
+- **Startup & extraction hot paths**: Fast-pathed synchronous CLI commands ahead of Tokio runtime startup, deferred `TransportClient` and `SiteCache` initialization, cached PDF fonts per document, streamed block frames, borrowed lines/section bodies in Markdown compaction and focus/evidence scoring, and tuned `[profile.release]` (`lto = "fat"`, `codegen-units = 1`, `opt-level = "s"`, `strip = "symbols"`, `opt-level = 3` for crypto/compression/PDF crates).
+
+### Fixed
+
+- **PDF rotation & pre-release audit items**: Fixed rotated PDF coordinate mapping and addressed audit findings across evidence capture, DOM pruning, tables, and release profile settings.
+
+## [0.9.2] - 2026-12-08
+
+Egress parity, parser hardening, and CEF lifecycle containment release.
+
+### Security
+
+- **Egress parity**: Enforced fail-closed `--proxy` routing via the HTTP/1.1 client (bypassing Cronet where `proxy_rules` are ignored) and aligned egress checks across sitemaps, subresources, raw fetches, and CEF (`cef/renderer_core.h`).
+- **Iterative parser & framing bounds**: Replaced recursive DOM walks with iterative traversals, bounded MCP and CLI stdin framing, and isolated CEF child process groups.
+
+### Fixed
+
+- **macOS CEF code-sign clone leak**: Disabled Chromium code-sign app bundle cloning in `cef/renderer.m` and cleaned stale clone directories during `scripts/install-cef-mac.sh`.
+- **UTF-8 & schema edge cases**: Fixed UTF-8 slicing panics, MCP provenance schema mismatches, and standalone skip-link/breadcrumb extraction.
+
+## [0.9.1] - 2026-12-08
+
+Native OS CEF subprocess sandboxing release.
+
+### Security
+
+- **Native CEF subprocess sandboxing (`sandbox-v1`)**: Enabled macOS Seatbelt sandboxing with dynamic framework loading and signed helper bundles, and Linux seccomp/namespace sandboxing verified from browser-side `/proc` (including space-separated zygote cmdlines). Added fail-closed sandbox handshake verification and typed startup errors with no `--no-sandbox` opt-out.
+- **Dependency hygiene**: Updated yanked `pin-project-lite` to `0.2.19` in `Cargo.lock`.
+
+### Added
+
+- **Sandbox status reporting**: Surfaced CEF sandbox verification state in `pleb status --json` and canonical macOS CEF launch checks in release smoke tests.
+
+### Changed
+
+- **Extraction & table compaction**: Improved React streaming SSR detection, diagram salience, academic/thread formatting, challenge detection, and blank spacer row/column compaction in Markdown tables.
+
+## [0.9.0] - 2026-12-03
+
+Exact evidence snippet citations, typed privacy refusals, and credential bundles release.
+
+### Security
+
+- **Public-egress & search hardening**: Blocked IANA special-purpose IP ranges on public egress, enforced origin-locked search redirects with a response size cap, hardened `Cache-Control` directive token parsing, and updated `rustls`.
+- **Redacted public capture refusals**: Added typed `PublicCaptureRefusal` errors with secret redaction and explicit acquisition mode checks on evidence capture.
+
+### Added
+
+- **Exact snippet citations & Unicode evidence search**: Added byte-offset snippet citations (`cite:<collection>/<id>#<locator>@start..end`) and memory-bounded single-pass Unicode search across evidence collections.
+- **Portable credentials & interactive setup**: Added `PLEB_CREDENTIALS` single-env bundles, `pleb auth export`, guided `pleb auth setup` with verification queries, and MCP credential/sandbox state-dir status diagnostics.
+
+### Changed
+
+- **Linearized `--focus` & citation-preserving diffs**: Linearized `--focus` scoring to `O(N)` and preserved stored citation identity during `pleb evidence diff --reextract`.
+
+### Fixed
+
+- **Interstitials & Markdown comments**: Classified hidden JavaScript challenge form interstitials as challenges and fixed Markdown comment headings and reference link handling.
+
+## [0.8.1] - 2026-12-01
+
+Evidence durability and MCP discovery budget hardening release.
+
+### Changed
+
+- **MCP schema caching & wire cap**: Cached MCP schemas via `OnceLock` and tightened the `tools/list` discovery budget below `9,216` bytes.
+
+### Fixed
+
+- **Evidence durability & lifecycle**: Hardened evidence storage durability, file locking, representation provenance, and daemon/CEF shutdown lifecycle.
+
+## [0.8.0] - 2026-12-01
+
+Typed option contract and local verifiable evidence store release.
+
+### Breaking Changes
+
+- **Option vocabulary consolidation**:
+  - Renamed `--extract` / `extract` to `--scope` / `scope`.
+  - Replaced `--respect-robots`, `--no-robots`, and MCP `respect_robots` with `--robots respect|ignore` (`robots`); renamed MCP `use_sitemap` to `no_sitemap`.
+  - Replaced `--format raw` with `--raw` (mutually exclusive with `--format`, `--scope`, and projection flags).
+  - Replaced `--no-rewrite` and `--source none` with `--source literal`.
+  - Merged `--expand` into `--reveal` (static DOM rescue for `cronet`, passive attach, batches, and `extract`; interactive clicking for `cef` and `cdp`).
+  - Removed enum aliases, case folding, and singular MCP `section`.
+
+### Added
+
+- **Local evidence snapshots & `cite:` URIs**: Added `pleb evidence` (`init`, `capture`, `import`, `read`, `search`, `diff`, `list`, `delete`) storing immutable snapshots under `<state_dir>/evidence/` (`0o700` dirs, `0o600` files) with exact UTF-8 citation handles, plus the opt-in `pleb_evidence` MCP tool (`--mcp-access none|read-only|read-write`).
+- **Typed option contract & generated schemas**: Added typed argument modules (`src/arguments/`, `src/cli.rs`), generated Draft 2020-12 input schemas via `schemars`, added pre-runtime MCP call planning, and pinned CLI/MCP/documentation parity tests.
+- **Signing status**: Reported Web Bot Auth signing status in `pleb auth status`.
+
+### Changed
+
+- **Scoped network options & dev builds**: Scoped network flags to commands that perform network I/O, cached native TLS roots, generated the CEF reveal header at build time, and disabled DWARF debuginfo in `[profile.dev]`.
+
+## [0.7.1] - 2026-12-01
+
+Authority boundary and release binary slimming release.
+
+### Changed
+
+- **Shared request authority**: Extracted a shared validated `PublicRequest` boundary across fetch and exploration paths.
+- **Binary & allocation trimming**: Stripped release binaries, trimmed `scraper` crate features, and reduced per-call MCP allocations.
+
+## [0.7.0] - 2026-11-30
+
+Offline machine contracts and structured MCP release.
+
+### Added
+
+- **Offline contract catalog**: Added `pleb schema [operation]` emitting Draft 2020-12 JSON Schemas for CLI outputs, errors, and MCP inputs offline.
+- **Multi-section & integrity preconditions**: Added repeatable `--section` / `sections` projection, resource filtering, and `--expect-sha256` digest preconditions.
+- **Structured MCP & streaming batch contracts**: Added heterogeneous MCP batch requests, bounded `--jsonl` streaming, negotiated MCP `2025-06-18` `structuredContent` responses, and a compact `tools/list` catalog.
+
+### Fixed
+
+- **Cache & projection edge cases**: Hardened authenticated cues, cache digest ordering, slicing offsets, and OpenAPI truncation handling.
+
+## [0.6.0] - 2026-11-30
+
+OpenAPI operation reader, document outlines, and Linux portability release.
+
+### Added
+
+- **OpenAPI 3.x & Swagger 2.0 reader**: Projected OpenAPI/Swagger JSON specifications into operation sections navigable via `--section "<METHOD> <path>"`.
+- **Document outlines & cues**: Added `--outline` and `Sections:` cues to `pleb fetch` and `pleb extract`, and unified ATX/Setext heading navigation.
+- **Linux `glibc` packaging guard**: Added container `glibc <= 2.31` mode in `scripts/package-release.sh` and `--max-glibc` verification in `scripts/test-release.sh`.
+- **CLI & environment ergonomics**: Made `pleb extract --url` optional, accepted `1`/`0` and `yes`/`no` for boolean `PLEB_*` environment variables, and honored `CODEX_HOME` in `pleb skill install`.
+
+### Security
+
+- **Universal concealed-Unicode stripping**: Extended invisible Unicode tag/control stripping across all cleaned content types and hardened PDF/manifest sanitization.
+- **Dependency hygiene**: Updated yanked `sha2` to `0.11.3` in `Cargo.lock`.
+
+### Changed
+
+- **Budget & feed caps**: Capped single-URL `pleb_fetch` output at the MCP document budget and capped content-only multi-entry feed digests to clean excerpts.
+
+### Fixed
+
+- **Challenge & parser edge cases**: Preserved challenge classification on CEF-first and CEF-escalated paths, fixed feed code-fence closure, and fixed OpenAPI operation lookups.
+
+## [0.5.1] - 2026-11-29
+
+Prebuilt Cronet binary distribution release.
+
+### Added
+
+- **Prebuilt Cronet packaging**: Added `scripts/package-release.sh`, `scripts/test-release.sh`, `$ORIGIN` ELF RPATH handling for Linux `libcronet.so`, and prebuilt binary archive support for the Homebrew formula.
+
+### Changed
+
+- **Clean feed summaries**: Preferred concise feed summaries in clean mode with fallback to full entry content.
+
+### Fixed
+
+- **Platform compilation**: Gated a macOS-only hex helper for non-macOS targets.
+
+## [0.5.0] - 2026-11-29
+
+Bounded multi-page exploration and managed skill freshness release.
+
+### Added
+
+- **Bounded `crawl` & `map`**: Unified `pleb crawl` and `pleb map` discovery with pre-dispatch attempt budgets, deterministic BFS ordering, URL alias deduplication, shared `page-cache` reuse, CLI/MCP parity, and `256 KiB` MCP wire caps.
+- **Managed skill updates**: Auto-updated managed `SKILL.md` installations on upgrade, added `pleb setup --force`, and reported skill freshness in `pleb status`.
+
+## [0.4.1] - 2026-11-29
+
+### Fixed
+
+- **Tables, fences, CSV, and search pacing**: Fixed HTML `rowspan`/`colspan` rendering, MCP batch code-fence closure, `text/plain` CSV projection, and Brave search burst pacing.
+
+## [0.4.0] - 2026-11-29
+
+Process-isolated PDF/data extraction, anonymous page cache, and MCP batching release.
+
+### Added
+
+- **Isolated PDF & structured data extractors**: Added supervised child-process PDF extraction (`--internal-pdf-extract`) and structured JSON, NDJSON, and CSV extractors.
+- **Anonymous `page-cache/`**: Added strictly unauthenticated HTTP pagination caching with conditional `304` revalidation and CAS integrity checks.
+- **MCP batching, offline extract, & Linux CEF parity**: Added multi-URL `pleb_fetch` batching, FD-confined offline `pleb_extract`, Linux CEF `v6-meta` parity, and daemon protocol `v6`.
+
+### Security
+
+- **Cache privacy & worker bounds**: Enforced anonymous-only cache admission, `304` CAS race protection, PDF worker supervision/environment scrubbing, auth redaction, and MCP/feed size bounds.
+
+## [0.3.1] - 2026-11-29
+
+### Fixed
+
+- **Progressive tab reveal & wrapped code**: Added scoped `MutationObserver` LCA reveal for non-tabpanel tab widgets, added a brief progressive hydration wait for SSR landmark tablists, preserved wrapped code-block lines, and classified large-bundle human challenges.
+
+## [0.3.0] - 2026-11-29
+
+UI-gated disclosure rescue, declarative reveal, passive CDP attach, and domain-pinned authenticated handoff release.
+
+### Added
+
+- **Visibility, ARIA rescue, & offline extract**: Added 3-state DOM visibility tracking, `--expand` disclosure rescue, `ui_gates` affordance indexing, and the offline `pleb extract` subcommand.
+- **Passive CDP attach**: Added `--render cdp --no-navigate` for document-bound snapshots of an already-open loopback CDP tab, with MCP parity.
+- **Declarative reveal, scroll, & XHR datasets**: Added `--reveal` and `--scroll`, passive XHR dataset indexing, CEF `v6-meta` protocol, and daemon protocol `v5`.
+- **Domain-pinned `storageState.json` handoff**: Added `--storage-state`, `--cookie-domain`, and `--output-dir` with isolated `AuthenticatedRuntime` HTTP execution, an RFC 6265 cookie jar, disposable CDP `BrowserContext` seeding, and enforced Document CSP.
+- **Deterministic slicing**: Added `--section` and `--offset` slicing across CLI and MCP fetch.
+
+### Changed
+
+- **Default hook mode & transport resilience**: Changed `pleb setup` Claude Code `WebFetch` hook default to `redirect`, switched resource IDs to deterministic URL hashes, surfaced Cronet internal diagnostics with transient-reset retries, and added bounded HTTP/1.1 fallback on retryable network errors.
+
+### Fixed
+
+- **Extraction noise & login blocks**: Pruned promoted ads, non-landmark upsell sidebars, unconditional hidden classes, decorative empty-alt images, closed dialogs, collapsed ARIA banners, equation layout tables, and duplicate permalinks; classified HTTP `403` login redirects.
+
+## [0.2.0] - 2026-11-27
+
+MCP server, harness setup, encrypted credential vault, and BM25 `--focus` release.
+
+### Added
+
+- **MCP server & harness setup**: Added local stdio `pleb mcp`, `pleb setup` for Claude Code and Codex, Claude Code `WebFetch` hooks (`pleb hook claude-webfetch`), and `pleb auth init-web-bot-auth`.
+- **BM25 `--focus` & task eval**: Added `--focus` BM25 section projection on `pleb fetch` and the held-out `bench/task_eval` evaluation harness.
+- **Typed content outcomes**: Propagated typed content outcomes and representation identity across fetch and crawl results.
+
+### Security
+
+- **Encrypted credential vault**: Replaced per-provider Keychain fan-out with an AES-256-GCM encrypted credential vault and isolated CEF keyring access.
+- **Cloaked-text defenses**: Stripped concealed inline CSS (`opacity:0`, `font-size:0`) and invisible Unicode tag characters during extraction.
+
+### Removed
+
+- **Legacy Reddit rewrite**: Removed the bundled `old.reddit.com` host rewrite rule.
+
+### Fixed
+
+- **Challenge & status handling**: Classified HTTP `200` bot challenges and boilerplate login redirects, hardened `403` diagnostics, cookie jar handling, `406`/`429` recovery, and Markdown angle-bracket unescaping.
+
+## [0.1.0] - 2026-11-26
+
+Initial `pleb` release, forked from `wickproject/wick`, relicensed MIT, and rebuilt as a zero-telemetry local web acquisition CLI.
+
+### Added
+
+- **Transport & warm daemon**: Chromium 154 Cronet + pure-Rust TLS fallback, offscreen CEF (`v5-meta` readiness observer on macOS `arm64`, Linux `x86_64`, and Linux `aarch64` Ozone headless), WebSocket CDP/Kitesurf renderer (`--render cdp`), idle-timeout Unix-socket unified daemon (`daemon.sock` with proxy-partitioned slots), structured `TransportErrorKind`, redirect-time SSRF protection, and RFC 9421 Ed25519 Web Bot Auth signing.
+- **Extraction & source negotiation**: Single-pass `O(N)` DOM pruning and Markdown compaction, charset decoding, native Markdown and RFC 8288 `Link` mirror negotiation with forge raw-source resolution (`--source`), RSS 2.0 / Atom 1.0 / JSON Feed 1.1 digests, YouTube metadata and captions, WebVTT/SRT transcripts, inline SVG rescue, resource salience indexing and content-addressed staging (`--stage`), declarative WebMCP tool extraction, and `--format axtree`.
+- **Search, exploration, & CLI**: Multi-provider RRF search (Brave, Tavily, Serper, Exa, SearXNG, DuckDuckGo), 3-tier credential storage (`pleb auth`), concurrent multi-URL/stdin batch fetch (`--jsonl`), `pleb crawl` and `pleb map` (recursive gzip sitemaps, `robots.txt`), `pleb skill print`, `pleb status`, and the two-tier corpus evaluation ratchet (`tests/corpus/`).
+
+### Removed
+
+- **Telemetry, hosted services, & anti-bot evasion**: Deleted upstream usage telemetry, hosted Cloudflare worker, Pro tier, CAPTCHA auto-clicker, and browser stealth patches; renamed package and binary to `pleb`.
+
+[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.3...HEAD
+[1.0.0-rc.3]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.2...v1.0.0-rc.3
+[1.0.0-rc.2]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.1...v1.0.0-rc.2
+[1.0.0-rc.1]: https://github.com/MeSH-Inc/pleb/compare/v0.10.0...v1.0.0-rc.1
+[0.10.0]: https://github.com/MeSH-Inc/pleb/compare/v0.9.2...v0.10.0
+[0.9.2]: https://github.com/MeSH-Inc/pleb/compare/v0.9.1...v0.9.2
+[0.9.1]: https://github.com/MeSH-Inc/pleb/compare/v0.9.0...v0.9.1
+[0.9.0]: https://github.com/MeSH-Inc/pleb/compare/v0.8.1...v0.9.0
+[0.8.1]: https://github.com/MeSH-Inc/pleb/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/MeSH-Inc/pleb/compare/v0.7.1...v0.8.0
+[0.7.1]: https://github.com/MeSH-Inc/pleb/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/MeSH-Inc/pleb/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/MeSH-Inc/pleb/compare/v0.5.1...v0.6.0
+[0.5.1]: https://github.com/MeSH-Inc/pleb/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/MeSH-Inc/pleb/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/MeSH-Inc/pleb/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/MeSH-Inc/pleb/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/MeSH-Inc/pleb/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/MeSH-Inc/pleb/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/MeSH-Inc/pleb/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/MeSH-Inc/pleb/releases/tag/v0.1.0
