@@ -309,20 +309,6 @@ fn escape_md_links_in_cell(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn is_md_emphasis_punct(c: char) -> bool {
-    c.is_ascii_punctuation()
-        || matches!(
-            c,
-            '\u{2010}'..='\u{2027}'
-                | '\u{2030}'..='\u{205E}'
-                | '\u{3001}'..='\u{301F}'
-                | '\u{FF01}'..='\u{FF0F}'
-                | '\u{FF1A}'..='\u{FF20}'
-                | '\u{FF3B}'..='\u{FF40}'
-                | '\u{FF5B}'..='\u{FF65}'
-        )
-}
-
 fn escape_md_emphasis_in_cell(s: &str) -> Cow<'_, str> {
     if !s.contains(['*', '_']) {
         return Cow::Borrowed(s);
@@ -343,8 +329,8 @@ fn escape_md_emphasis_in_cell(s: &str) -> Cow<'_, str> {
                 let next = s[i..].chars().next();
                 let prev_ws = prev.is_none_or(char::is_whitespace);
                 let next_ws = next.is_none_or(char::is_whitespace);
-                let prev_punct = prev.is_some_and(is_md_emphasis_punct);
-                let next_punct = next.is_some_and(is_md_emphasis_punct);
+                let prev_punct = prev.is_some_and(super::focus::is_md_emphasis_punct);
+                let next_punct = next.is_some_and(super::focus::is_md_emphasis_punct);
                 let left_flanking = !next_ws && (!next_punct || prev_ws || prev_punct);
                 let right_flanking = !prev_ws && (!prev_punct || next_ws || next_punct);
                 if left_flanking {
