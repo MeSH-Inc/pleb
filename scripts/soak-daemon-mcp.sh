@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deterministic daemon + MCP soak harness for pleb 1.0 qualification (S14).
-# Exercises sustained concurrent daemon HTTP requests, MCP initialize/list/fetch/status
-# JSON-RPC loops, and verifies zero errors, zero zombie processes, and bounded daemon RSS.
+# Exercise concurrent CLI fetches and short MCP sessions. Check daemon identity and
+# drain, and report endpoint RSS. This does not measure peak memory or child lifetimes.
 #
 # Usage:
 #   bash scripts/soak-daemon-mcp.sh [--duration-secs 60] [--pleb-bin /path/to/pleb]
@@ -27,6 +27,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ ! "$DURATION_SECS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: --duration-secs must be a positive integer." >&2
+    exit 1
+fi
+
 if [[ -z "$PLEB_BIN" ]]; then
     if command -v pleb >/dev/null 2>&1; then
         PLEB_BIN="$(command -v pleb)"
@@ -38,6 +43,7 @@ fi
 
 export PLEB_NO_HOME_CEF=1
 export PLEB_NO_KEYCHAIN=1
+unset PLEB_MCP_PROFILE PLEB_NO_DAEMON PLEB_PROXY PLEB_CDP_URL PLEB_DAEMON_EXECUTABLE
 
 SOAK_DIR="$(mktemp -d /tmp/pleb-soak-XXXXXX)"
 chmod 700 "$SOAK_DIR"
@@ -95,7 +101,7 @@ echo "Starting pleb soak against ${BASE_URL} for ${DURATION_SECS}s (binary: ${PL
 "$PLEB_BIN" --state-dir "$SOAK_DIR" --json fetch "${BASE_URL}/prime" >/dev/null
 DAEMON_PID="$("$PLEB_BIN" --state-dir "$SOAK_DIR" --json status | python3 -c 'import json,sys; print(json.load(sys.stdin)["daemon"]["pid"])')"
 rss_kb() {
-    ps -o rss= -p "$1" 2>/dev/null | tr -d ' ' || echo 0
+    ps -o rss= -p "$1" | tr -d ' '
 }
 START_RSS_KB="$(rss_kb "$DAEMON_PID")"
 
@@ -117,43 +123,49 @@ while [[ "$(date +%s)" -lt "$DEADLINE" ]]; do
     CLI_CALLS=$((CLI_CALLS + 4))
 
     # 2. Multi-request stdio MCP session over the same daemon
-    python3 - "$PLEB_BIN" "$SOAK_DIR" "$BASE_URL" "$MCP_CALLS" <<'PY'
+    python3 - "$PLEB_BIN" "$SOAK_DIR" "$BASE_URL" "$MCP_CALLS" "$DAEMON_PID" <<'PY'
 import json, subprocess, sys
 
 pleb_bin, state_dir, base_url, seq = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
-proc = subprocess.Popen(
-    [pleb_bin, "--state-dir", state_dir, "mcp"],
-    stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    text=True,
-)
 reqs = [
     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "pleb-soak", "version": "1.0"}}},
     {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
     {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "pleb_fetch", "arguments": {"url": f"{base_url}/mcp-{seq}"}}},
     {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "pleb_status", "arguments": {}}},
 ]
-out, err = proc.communicate("".join(json.dumps(r) + "\n" for r in reqs), timeout=20)
-assert proc.returncode == 0, f"mcp exited {proc.returncode}: {err}"
-lines = [json.loads(line) for line in out.strip().splitlines()]
-assert len(lines) == 4, f"expected 4 responses, got {len(lines)}"
+proc = subprocess.run(
+    [pleb_bin, "--state-dir", state_dir, "mcp"],
+    input=b"".join(json.dumps(r).encode() + b"\n" for r in reqs),
+    stdout=subprocess.PIPE,
+    timeout=20,
+    check=True,
+)
+wire = proc.stdout.splitlines(keepends=True)
+assert all(line.endswith(b"\n") for line in wire)
+lines = [json.loads(line) for line in wire]
+assert [line["id"] for line in lines] == [1, 2, 3, 4]
 assert lines[0]["result"]["protocolVersion"] == "2025-11-25"
-assert len(out.splitlines()[1].encode("utf-8")) + 1 < 12288
+assert len(wire[1]) < 12288 and len(lines[1]["result"]["tools"]) == 7
 assert lines[2]["result"]["isError"] is False
 assert f"Soak Test /mcp-{seq}" in lines[2]["result"]["content"][0]["text"]
 assert lines[3]["result"]["isError"] is False
+assert lines[3]["result"]["structuredContent"]["daemon"]["pid"] == int(sys.argv[5])
 PY
     MCP_CALLS=$((MCP_CALLS + 1))
 done
 
 END_RSS_KB="$(rss_kb "$DAEMON_PID")"
 STATUS_JSON="$("$PLEB_BIN" --state-dir "$SOAK_DIR" --json status)"
-ACTIVE_REQS="$(printf '%s' "$STATUS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["daemon"]["active_requests"])')"
+ACTIVE_REQS="$(printf '%s' "$STATUS_JSON" | python3 -c '
+import json, sys
+daemon = json.load(sys.stdin)["daemon"]
+assert daemon["pid"] == int(sys.argv[1]), "daemon changed during soak"
+print(daemon["active_requests"])
+' "$DAEMON_PID")"
 "$PLEB_BIN" --state-dir "$SOAK_DIR" daemon stop >/dev/null
 
-echo "Soak PASS: duration=${DURATION_SECS}s cli_fetches=${CLI_CALLS} mcp_sessions=${MCP_CALLS} daemon_pid=${DAEMON_PID} rss_kb=${START_RSS_KB}->${END_RSS_KB} active_end=${ACTIVE_REQS}"
-if [[ "$ACTIVE_REQS" -ne 0 ]]; then
+if [[ "$ACTIVE_REQS" != 0 ]]; then
     echo "FAIL: active_requests leaked (${ACTIVE_REQS})" >&2
     exit 1
 fi
+echo "Soak PASS: duration=${DURATION_SECS}s cli_fetches=${CLI_CALLS} mcp_sessions=${MCP_CALLS} daemon_pid=${DAEMON_PID} rss_kb=${START_RSS_KB}->${END_RSS_KB} active_end=${ACTIVE_REQS}"
