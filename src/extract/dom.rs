@@ -1833,6 +1833,10 @@ pub(super) fn grid_column(el: &Element) -> Option<&str> {
         .map(str::trim)
 }
 
+pub(super) fn is_table_root(el: &Element) -> bool {
+    el.name() == "table" || has_role_token(el, &["table", "grid", "treegrid"])
+}
+
 pub(super) fn is_table_cell(el: &Element) -> bool {
     matches!(el.name(), "th" | "td")
         || (el.attr("data-grid-cell").is_some() && grid_column(el).is_some())
@@ -3607,7 +3611,7 @@ fn prune_dom(
                 cell,
                 in_foreign_object: ctx.in_foreign_object
                     || tag.eq_ignore_ascii_case("foreignObject"),
-                in_table: ctx.in_table || tag == "table",
+                in_table: ctx.in_table || is_table_root(el),
                 in_headered_table: ctx.in_headered_table || headered,
                 in_layout: if clean_or_article && tag == "table" {
                     is_nested_layout_table(node) || (ctx.in_layout && !headered)
@@ -7762,6 +7766,113 @@ mod meta_refresh_tests {
         assert!(
             render("note").contains("Peripheral marketing copy"),
             "control without main role should fall back to longer section"
+        );
+    }
+
+    #[test]
+    fn aria_table_grid_and_treegrid_preserve_repeated_button_cells_like_native_table() {
+        let base = Url::parse("https://status.example.dev/plans").unwrap();
+        let native_html = r#"<!doctype html><html><body><main>
+            <table>
+                <thead><tr><th>Plan</th><th>Status</th></tr></thead>
+                <tbody>
+                    <tr><td>Starter</td><td><button type="button">Available</button></td></tr>
+                    <tr><td>Pro</td><td><button type="button">Available</button></td></tr>
+                    <tr><td>Enterprise</td><td><button type="button">Available</button></td></tr>
+                </tbody>
+            </table>
+        </main></body></html>"#;
+
+        let make_aria_html = |role: &str, cell_role: &str| {
+            format!(
+                r#"<!doctype html><html><body><main>
+                <div role="{role}">
+                    <div role="row">
+                        <div role="columnheader">Plan</div>
+                        <div role="columnheader">Status</div>
+                    </div>
+                    <div role="row">
+                        <div role="{cell_role}">Starter</div>
+                        <div role="{cell_role}"><button type="button">Available</button></div>
+                    </div>
+                    <div role="row">
+                        <div role="{cell_role}">Pro</div>
+                        <div role="{cell_role}"><button type="button">Available</button></div>
+                    </div>
+                    <div role="row">
+                        <div role="{cell_role}">Enterprise</div>
+                        <div role="{cell_role}"><button type="button">Available</button></div>
+                    </div>
+                </div>
+            </main></body></html>"#
+            )
+        };
+
+        let find_opts = crate::extract::ExtractOptions {
+            find: Some("Available".into()),
+            ..Default::default()
+        };
+        let native_doc = crate::extract::extract_document(
+            native_html,
+            &base,
+            Some("text/html"),
+            &crate::extract::ExtractOptions::default(),
+        )
+        .unwrap();
+        let native_find =
+            crate::extract::extract_document(native_html, &base, Some("text/html"), &find_opts)
+                .unwrap();
+        assert_eq!(
+            native_find.find_result.as_ref().map(|r| r.total_matches),
+            Some(3),
+            "{}",
+            native_doc.content
+        );
+
+        for (role, cell_role) in [
+            ("grid", "gridcell"),
+            (" grid ", "gridcell"),
+            ("table", "cell"),
+            ("treegrid", "gridcell"),
+        ] {
+            let html = make_aria_html(role, cell_role);
+            let doc = crate::extract::extract_document(
+                &html,
+                &base,
+                Some("text/html"),
+                &crate::extract::ExtractOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                doc.content, native_doc.content,
+                "ARIA role={role:?} must match native <table> output:\n{}",
+                doc.content
+            );
+            let found =
+                crate::extract::extract_document(&html, &base, Some("text/html"), &find_opts)
+                    .unwrap();
+            assert_eq!(
+                found.find_result.as_ref().map(|r| r.total_matches),
+                Some(3),
+                "ARIA role={role:?} --find Available must return 3 matches:\n{}",
+                doc.content
+            );
+        }
+
+        // Inverse control: repeated micro-control buttons outside a table/grid are still pruned.
+        let outside_html = r#"<!doctype html><html><body><main>
+            <h1>Plans</h1>
+            <p>Starter tier <button type="button">Available</button></p>
+            <p>Pro tier <button type="button">Available</button></p>
+            <p>Enterprise tier <button type="button">Available</button></p>
+        </main></body></html>"#;
+        let outside_find =
+            crate::extract::extract_document(outside_html, &base, Some("text/html"), &find_opts)
+                .unwrap();
+        assert_eq!(
+            outside_find.find_result.as_ref().map(|r| r.total_matches),
+            Some(0),
+            "repeated buttons outside tables/grids should still be suppressed"
         );
     }
 }

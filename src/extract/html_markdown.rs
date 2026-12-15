@@ -615,7 +615,7 @@ fn handle_element<'a>(
     }
 
     // Tables (code gutters, equation layout, nested layout, and normalized GFM pipe tables).
-    if tag != "table" && has_role_token(el, &["table", "grid", "treegrid"]) {
+    if tag != "table" && super::dom::is_table_root(el) {
         if let Some(md) = render_markdown_table(node, in_interactive, hooks, opts, seen_hrefs) {
             push_block_output(frames, &md);
             return;
@@ -1337,8 +1337,9 @@ fn is_short_grid_cell(cell: NodeRef<'_>) -> bool {
         .any(|e| {
             e.attr("data-grid").is_some()
                 || super::dom::is_heading_tag(e.name())
-                || matches!(e.name(), "ul" | "ol" | "dl" | "table")
-                || has_role_token(e, &["grid", "treegrid", "table", "heading", "list"])
+                || super::dom::is_table_root(e)
+                || matches!(e.name(), "ul" | "ol" | "dl")
+                || has_role_token(e, &["heading", "list"])
         })
         && collapsed_node_text(cell).is_none_or(|t| t.len() <= 200)
 }
@@ -2530,7 +2531,7 @@ pub(super) fn comparison_cells(doc: &super::html_tree::Html) -> HashSet<NodeId> 
 }
 
 pub(super) fn register_cells(node: NodeRef<'_>, el: &Element, cells: &mut HashSet<NodeId>) {
-    if el.name() == "table" || has_role_token(el, &["grid", "treegrid", "table"]) {
+    if super::dom::is_table_root(el) {
         if let Some(table) = table_rows(node) {
             cells.extend(
                 table

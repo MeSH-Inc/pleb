@@ -274,7 +274,9 @@ fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
 }
 
 fn escape_md_links_in_cell(s: &str) -> Cow<'_, str> {
-    if !s.contains("](") && !s.contains("][") {
+    if !s.contains(']')
+        || (!s.contains("](") && !s.contains("][") && !s.chars().any(super::is_concealed_unicode))
+    {
         return Cow::Borrowed(s);
     }
     let bytes = s.as_bytes();
@@ -284,7 +286,10 @@ fn escape_md_links_in_cell(s: &str) -> Cow<'_, str> {
         match b {
             b'[' => stack.push(i),
             b']' => {
-                if matches!(bytes.get(i + 1), Some(b'(' | b'[')) {
+                let next = s[i + 1..]
+                    .chars()
+                    .find(|&c| !super::is_concealed_unicode(c));
+                if matches!(next, Some('(' | '[')) {
                     escape_positions.append(&mut stack);
                     escape_positions.push(i);
                 } else {
@@ -325,8 +330,11 @@ fn escape_md_emphasis_in_cell(s: &str) -> Cow<'_, str> {
                 while i < bytes.len() && bytes[i] == b'*' {
                     i += 1;
                 }
-                let prev = s[..start].chars().next_back();
-                let next = s[i..].chars().next();
+                let prev = s[..start]
+                    .chars()
+                    .rev()
+                    .find(|&c| !super::is_concealed_unicode(c));
+                let next = s[i..].chars().find(|&c| !super::is_concealed_unicode(c));
                 let prev_ws = prev.is_none_or(char::is_whitespace);
                 let next_ws = next.is_none_or(char::is_whitespace);
                 let prev_punct = prev.is_some_and(super::focus::is_md_emphasis_punct);
@@ -347,8 +355,13 @@ fn escape_md_emphasis_in_cell(s: &str) -> Cow<'_, str> {
             }
             b'_' => {
                 let start = i;
-                let prev = s[..start].chars().next_back();
-                let next = s[start + 1..].chars().next();
+                let prev = s[..start]
+                    .chars()
+                    .rev()
+                    .find(|&c| !super::is_concealed_unicode(c));
+                let next = s[start + 1..]
+                    .chars()
+                    .find(|&c| !super::is_concealed_unicode(c));
                 i += 1;
                 if !(prev.is_some_and(char::is_alphanumeric)
                     && next.is_some_and(char::is_alphanumeric))
@@ -445,12 +458,27 @@ fn escape_cell_inner(raw: &str, max_chars: usize, is_md: bool) -> (String, bool)
             },
         },
     };
-    if result.starts_with('#')
-        || (result.starts_with('[')
-            && super::native_markdown::parse_link_ref_definition(&result)
-                .is_some_and(|d| !d.bare_destination))
+    if let Some((first_vis, first_ch)) = result
+        .char_indices()
+        .find(|&(_, c)| !super::is_concealed_unicode(c))
     {
-        result.insert(0, '\\');
+        let is_ref_def = first_ch == '[' && {
+            let tail = &result[first_vis..];
+            let candidate: Cow<'_, str> = if tail.chars().any(super::is_concealed_unicode) {
+                Cow::Owned(
+                    tail.chars()
+                        .filter(|&c| !super::is_concealed_unicode(c))
+                        .collect(),
+                )
+            } else {
+                Cow::Borrowed(tail)
+            };
+            super::native_markdown::parse_link_ref_definition(candidate.as_ref())
+                .is_some_and(|d| !d.bare_destination)
+        };
+        if first_ch == '#' || is_ref_def {
+            result.insert(first_vis, '\\');
+        }
     }
     (result, truncated)
 }
@@ -525,9 +553,196 @@ impl std::io::Write for BoundedIoWriter {
     }
 }
 
-fn pretty_json_bounded(val: &Value, max_bytes: usize) -> (String, bool) {
+enum RawJson<'a> {
+    RawToken(&'a str),
+    DecodedStr(String),
+    Array(Vec<RawJson<'a>>),
+    Object(std::collections::BTreeMap<Cow<'a, str>, RawJson<'a>>),
+}
+
+fn skip_json_ws(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
+
+fn scan_json_string_token<'a>(raw: &'a str, i: &mut usize) -> Option<(&'a str, bool)> {
+    let bytes = raw.as_bytes();
+    if bytes.get(*i) != Some(&b'"') {
+        return None;
+    }
+    let start = *i;
+    *i += 1;
+    let mut has_escape = false;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\\' => {
+                has_escape = true;
+                *i = (*i + 2).min(bytes.len());
+            }
+            b'"' => {
+                *i += 1;
+                return Some((&raw[start..*i], has_escape));
+            }
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+// Parse validated RFC 8259 JSON into a key-sorted tree that keeps raw numeric
+// token slices verbatim (`1.2300`, `2.3599e1`, `-0`) without f64 normalization.
+fn parse_raw_json_value<'a>(raw: &'a str, i: &mut usize) -> Option<RawJson<'a>> {
+    let bytes = raw.as_bytes();
+    skip_json_ws(bytes, i);
+    match *bytes.get(*i)? {
+        b'{' => {
+            *i += 1;
+            let mut map = std::collections::BTreeMap::new();
+            skip_json_ws(bytes, i);
+            if bytes.get(*i) == Some(&b'}') {
+                *i += 1;
+                return Some(RawJson::Object(map));
+            }
+            loop {
+                skip_json_ws(bytes, i);
+                let (key_tok, has_escape) = scan_json_string_token(raw, i)?;
+                let key = if has_escape {
+                    Cow::Owned(serde_json::from_str::<String>(key_tok).ok()?)
+                } else {
+                    Cow::Borrowed(&key_tok[1..key_tok.len() - 1])
+                };
+                skip_json_ws(bytes, i);
+                if bytes.get(*i) != Some(&b':') {
+                    return None;
+                }
+                *i += 1;
+                let val = parse_raw_json_value(raw, i)?;
+                map.insert(key, val);
+                skip_json_ws(bytes, i);
+                match *bytes.get(*i)? {
+                    b',' => *i += 1,
+                    b'}' => {
+                        *i += 1;
+                        return Some(RawJson::Object(map));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *i += 1;
+            let mut items = Vec::new();
+            skip_json_ws(bytes, i);
+            if bytes.get(*i) == Some(&b']') {
+                *i += 1;
+                return Some(RawJson::Array(items));
+            }
+            loop {
+                items.push(parse_raw_json_value(raw, i)?);
+                skip_json_ws(bytes, i);
+                match *bytes.get(*i)? {
+                    b',' => *i += 1,
+                    b']' => {
+                        *i += 1;
+                        return Some(RawJson::Array(items));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'"' => {
+            let (tok, has_escape) = scan_json_string_token(raw, i)?;
+            if has_escape {
+                Some(RawJson::DecodedStr(
+                    serde_json::from_str::<String>(tok).ok()?,
+                ))
+            } else {
+                Some(RawJson::RawToken(tok))
+            }
+        }
+        _ => {
+            let start = *i;
+            while *i < bytes.len()
+                && !matches!(
+                    bytes[*i],
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']' | b':'
+                )
+            {
+                *i += 1;
+            }
+            (*i > start).then_some(RawJson::RawToken(&raw[start..*i]))
+        }
+    }
+}
+
+fn write_json_indent(w: &mut impl std::io::Write, depth: usize) -> std::io::Result<()> {
+    const SPACES: &[u8] = &[b' '; 64];
+    let mut rem = depth.saturating_mul(2);
+    while rem > 0 {
+        let n = rem.min(SPACES.len());
+        w.write_all(&SPACES[..n])?;
+        rem -= n;
+    }
+    Ok(())
+}
+
+fn write_raw_json_pretty(
+    w: &mut impl std::io::Write,
+    node: &RawJson<'_>,
+    depth: usize,
+) -> std::io::Result<()> {
+    match node {
+        RawJson::RawToken(tok) => w.write_all(tok.as_bytes()),
+        RawJson::DecodedStr(s) => {
+            serde_json::to_writer(&mut *w, s).map_err(|e| std::io::Error::other(e.to_string()))
+        }
+        RawJson::Array(items) => {
+            if items.is_empty() {
+                return w.write_all(b"[]");
+            }
+            w.write_all(b"[\n")?;
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    w.write_all(b",\n")?;
+                }
+                write_json_indent(w, depth + 1)?;
+                write_raw_json_pretty(w, item, depth + 1)?;
+            }
+            w.write_all(b"\n")?;
+            write_json_indent(w, depth)?;
+            w.write_all(b"]")
+        }
+        RawJson::Object(map) => {
+            if map.is_empty() {
+                return w.write_all(b"{}");
+            }
+            w.write_all(b"{\n")?;
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if idx > 0 {
+                    w.write_all(b",\n")?;
+                }
+                write_json_indent(w, depth + 1)?;
+                serde_json::to_writer(&mut *w, k.as_ref())
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                w.write_all(b": ")?;
+                write_raw_json_pretty(w, v, depth + 1)?;
+            }
+            w.write_all(b"\n")?;
+            write_json_indent(w, depth)?;
+            w.write_all(b"}")
+        }
+    }
+}
+
+fn pretty_json_bounded(raw: &str, val: &Value, max_bytes: usize) -> (String, bool) {
     let mut w = BoundedIoWriter::new(max_bytes);
-    let _ = serde_json::to_writer_pretty(&mut w, val);
+    let mut i = 0usize;
+    if let Some(node) = parse_raw_json_value(raw, &mut i) {
+        let _ = write_raw_json_pretty(&mut w, &node, 0);
+    } else {
+        let _ = serde_json::to_writer_pretty(&mut w, val);
+    }
     let mut bytes = w.buf;
     // Trim any incomplete trailing UTF-8 sequence created at the byte boundary.
     while !bytes.is_empty() && std::str::from_utf8(&bytes).is_err() {
@@ -683,7 +898,7 @@ fn render_full_mode(
     let source = match format {
         DataFormat::Json => {
             if let Ok(val) = serde_json::from_str::<Value>(body) {
-                let (rendered, trunc) = pretty_json_bounded(&val, MAX_DATA_OUTPUT_BYTES);
+                let (rendered, trunc) = pretty_json_bounded(body, &val, MAX_DATA_OUTPUT_BYTES);
                 pretty_buf = rendered;
                 pretty_truncated = trunc;
                 pretty_buf.as_str()
@@ -1519,7 +1734,23 @@ fn escape_html_tags_in_md_cell(s: &str) -> Cow<'_, str> {
     if !s.contains('<') {
         return Cow::Borrowed(s);
     }
-    let (tokens, closing_positions) = scan_html_tokens(s, true);
+    let (stripped, byte_map) = if s.chars().any(super::is_concealed_unicode) {
+        let mut clean = String::with_capacity(s.len());
+        let mut map = Vec::with_capacity(s.len());
+        for (orig_idx, ch) in s.char_indices() {
+            if !super::is_concealed_unicode(ch) {
+                clean.push(ch);
+                for off in 0..ch.len_utf8() {
+                    map.push(orig_idx + off);
+                }
+            }
+        }
+        (Some(clean), Some(map))
+    } else {
+        (None, None)
+    };
+    let scan_src = stripped.as_deref().unwrap_or(s);
+    let (tokens, closing_positions) = scan_html_tokens(scan_src, true);
 
     let mut escape_spans: Vec<(usize, usize)> = Vec::new();
     for token in tokens {
@@ -1560,6 +1791,10 @@ fn escape_html_tags_in_md_cell(s: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(s.len() + escape_spans.len() * 6);
     let mut cursor = 0;
     for (start, end) in escape_spans {
+        let (start, end) = match byte_map.as_deref() {
+            Some(map) => (map[start], map[end]),
+            None => (start, end),
+        };
         if start < cursor {
             continue;
         }
@@ -2905,13 +3140,35 @@ fn project_json(
         }
     }
 
-    // Rendered JSON previews can look like Markdown emphasis. A literal
-    // identifier must occur in a decoded key or value before preview focus.
+    // Rendered JSON previews can look like Markdown emphasis or summarize nested
+    // containers (`{1 keys}` / `[1 items]`). Validate decoded matches and recover
+    // nested hits hidden behind lossy previews via `write_json_focus_cells`.
     if matches!(selection, super::AppliedSelection::None) && options.focus.is_some() {
         let focus = RowFocus::<()>::new(options);
-        if !focus.atomic.is_empty() && focus.json_rank(&val).0 == 0 && focus.key_hit(&val).is_none()
-        {
-            selection = super::AppliedSelection::Rows { matched: false };
+        let phrase = options
+            .focus
+            .as_deref()
+            .and_then(super::focus::priority_phrase);
+        let has_value_hit = focus.best_json_hit(&val, phrase.as_deref()).is_some();
+        let has_key_hit = !has_value_hit && focus.key_hit(&val).is_some();
+        if !has_value_hit && !has_key_hit {
+            if !focus.atomic.is_empty() || w.is_truncated() {
+                selection = super::AppliedSelection::Rows { matched: false };
+            }
+        } else if w.is_truncated() {
+            let budget = options
+                .max_bytes
+                .unwrap_or(super::focus::DEFAULT_FOCUS_MAX_BYTES);
+            write_json_focus_cells(
+                &mut w,
+                &focus,
+                std::iter::once(&val),
+                has_value_hit,
+                phrase.as_deref(),
+                is_md,
+                budget,
+            );
+            selection = super::AppliedSelection::Rows { matched: true };
         }
     }
     let truncated = w.is_truncated() || input_too_large;
@@ -3211,6 +3468,16 @@ fn write_focus_cell(
         is_md,
     );
     let path = w.escape_cell(path, 128, is_md);
+    if path.is_empty() {
+        return if w.len() + cell.len() <= budget {
+            w.push_line(&cell)
+        } else if w.buf.is_empty() {
+            let hit = w.escape_cell(&value[span], MAX_DATA_CELL_CHARS, is_md);
+            w.push_line(&hit)
+        } else {
+            false
+        };
+    }
     write_focus_pair(w, budget, &path, &cell, |w| {
         let hit = w.escape_cell(&value[span], MAX_DATA_CELL_CHARS, is_md);
         if path.len() + 2 + hit.len() <= budget {
@@ -3554,12 +3821,19 @@ fn preserve_numbers(raw: &str, parsed: Value) -> Value {
     serde_json::from_str(&out).unwrap_or(parsed)
 }
 
-fn preserve_focused_numbers(raw: &str, parsed: Value, options: &ExtractOptions) -> Value {
-    if options
+fn query_wants_raw_numbers(options: &ExtractOptions) -> bool {
+    options
         .focus
         .as_deref()
         .is_some_and(query_has_numeric_literal)
-    {
+        || options
+            .find
+            .as_deref()
+            .is_some_and(query_has_numeric_literal)
+}
+
+fn preserve_focused_numbers(raw: &str, parsed: Value, options: &ExtractOptions) -> Value {
+    if query_wants_raw_numbers(options) {
         preserve_numbers(raw, parsed)
     } else {
         parsed
@@ -3572,10 +3846,7 @@ fn project_ndjson(
     input_too_large: bool,
 ) -> ExtractedDocumentDraft {
     let mut focus = RowFocus::new(options);
-    let preserve_raw_numbers = options
-        .focus
-        .as_deref()
-        .is_some_and(query_has_numeric_literal);
+    let preserve_raw_numbers = query_wants_raw_numbers(options);
     let phrase = options
         .focus
         .as_deref()
@@ -6444,4 +6715,347 @@ fn json_and_ndjson_focus_preserve_raw_numeric_spellings_identically() {
         "{}",
         ordinary.content
     );
+}
+
+#[test]
+fn full_scope_json_preserves_unquoted_numeric_spellings_for_focus_and_find_parity() {
+    let json = r#"{"n":1.2300}"#;
+    let ndjson = "{\"n\":1.2300}\n";
+    for output_format in [OutputFormat::Markdown, OutputFormat::Text] {
+        let focus_opts = ExtractOptions {
+            scope: ExtractionScope::Full,
+            format: output_format,
+            focus: Some("1.2300".into()),
+            ..Default::default()
+        };
+        let jfocus = extract_structured_data(json, DataFormat::Json, &focus_opts);
+        let nfocus = extract_structured_data(ndjson, DataFormat::Ndjson, &focus_opts);
+        assert_eq!(
+            jfocus.focus_outcome,
+            Some(super::FocusOutcome::Ranked),
+            "json/{output_format:?}:\n{}",
+            jfocus.content
+        );
+        assert_eq!(
+            nfocus.focus_outcome,
+            Some(super::FocusOutcome::Ranked),
+            "ndjson/{output_format:?}:\n{}",
+            nfocus.content
+        );
+        assert!(
+            jfocus.content.contains("\"n\": 1.2300") && !jfocus.content.contains("\"1.2300\""),
+            "full-scope JSON must keep 1.2300 unquoted:\n{}",
+            jfocus.content
+        );
+
+        let find_opts = ExtractOptions {
+            scope: ExtractionScope::Full,
+            format: output_format,
+            find: Some("1.2300".into()),
+            ..Default::default()
+        };
+        let jfind = extract_structured_data(json, DataFormat::Json, &find_opts);
+        let nfind = extract_structured_data(ndjson, DataFormat::Ndjson, &find_opts);
+        assert_eq!(
+            jfind.find_result.as_ref().map(|r| r.total_matches),
+            Some(1),
+            "json/{output_format:?}:\n{}",
+            jfind.content
+        );
+        assert_eq!(
+            nfind.find_result.as_ref().map(|r| r.total_matches),
+            Some(1),
+            "ndjson/{output_format:?}:\n{}",
+            nfind.content
+        );
+        assert!(
+            jfind.content.contains("\"n\": 1.2300") && !jfind.content.contains("\"1.2300\""),
+            "full-scope JSON --find must keep 1.2300 unquoted:\n{}",
+            jfind.content
+        );
+
+        // Clean-scope --find also preserves numeric spelling for both JSON and NDJSON.
+        let clean_find = ExtractOptions {
+            format: output_format,
+            find: Some("1.2300".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_structured_data(json, DataFormat::Json, &clean_find)
+                .find_result
+                .as_ref()
+                .map(|r| r.total_matches),
+            Some(1)
+        );
+        assert_eq!(
+            extract_structured_data(ndjson, DataFormat::Ndjson, &clean_find)
+                .find_result
+                .as_ref()
+                .map(|r| r.total_matches),
+            Some(1)
+        );
+    }
+
+    // Scientific notation, -0, escaped unicode strings, sorted keys, and empty containers stay valid RFC 8259 JSON.
+    let raw = r#"{"z":1,"a":1.2300,"b":2.3599e1,"c":-0,"d":"\u006eeedle","obj":{},"arr":[]}"#;
+    let full_text = extract_structured_data(
+        raw,
+        DataFormat::Json,
+        &ExtractOptions {
+            scope: ExtractionScope::Full,
+            format: OutputFormat::Text,
+            ..Default::default()
+        },
+    );
+    assert!(
+        full_text.content.contains("\"a\": 1.2300"),
+        "{}",
+        full_text.content
+    );
+    assert!(
+        full_text.content.contains("\"b\": 2.3599e1"),
+        "{}",
+        full_text.content
+    );
+    assert!(
+        full_text.content.contains("\"c\": -0"),
+        "{}",
+        full_text.content
+    );
+    assert!(
+        full_text.content.contains("\"d\": \"needle\""),
+        "{}",
+        full_text.content
+    );
+    assert!(
+        full_text.content.contains("\"obj\": {}"),
+        "{}",
+        full_text.content
+    );
+    assert!(
+        full_text.content.contains("\"arr\": []"),
+        "{}",
+        full_text.content
+    );
+    assert!(
+        full_text.content.find("\"a\": 1.2300") < full_text.content.find("\"z\": 1"),
+        "full-scope pretty JSON must preserve canonical sorted key order:\n{}",
+        full_text.content
+    );
+    assert!(
+        serde_json::from_str::<Value>(&full_text.content).is_ok(),
+        "pretty output must remain valid JSON:\n{}",
+        full_text.content
+    );
+
+    // Non-matching normalized spelling must not falsely match preserved raw token in Full scope.
+    let miss = extract_structured_data(
+        r#"{"b":23.5990}"#,
+        DataFormat::Json,
+        &ExtractOptions {
+            scope: ExtractionScope::Full,
+            focus: Some("23.599".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        miss.focus_outcome,
+        Some(super::FocusOutcome::NoMatch),
+        "23.599 must not falsely match preserved 23.5990:\n{}",
+        miss.content
+    );
+}
+
+#[test]
+fn focused_non_envelope_json_object_recovers_hidden_nested_matches_and_blocks_synthetic_placeholders(
+) {
+    let body = r#"{"response":{"rows":[{"review":{"state":"approved"}}]}}"#;
+    for output_format in [OutputFormat::Markdown, OutputFormat::Text] {
+        let value_doc = extract_structured_data(
+            body,
+            DataFormat::Json,
+            &ExtractOptions {
+                format: output_format,
+                focus: Some("approved".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            value_doc.focus_outcome,
+            Some(super::FocusOutcome::Ranked),
+            "{output_format:?}:\n{}",
+            value_doc.content
+        );
+        assert!(
+            value_doc
+                .content
+                .contains("response.rows[0].review.state: approved")
+                && !value_doc.content.contains("{1 keys}"),
+            "{output_format:?}:\n{}",
+            value_doc.content
+        );
+
+        let key_doc = extract_structured_data(
+            body,
+            DataFormat::Json,
+            &ExtractOptions {
+                format: output_format,
+                focus: Some("state".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            key_doc.focus_outcome,
+            Some(super::FocusOutcome::Ranked),
+            "{output_format:?}:\n{}",
+            key_doc.content
+        );
+        assert!(
+            key_doc
+                .content
+                .contains("response.rows[0].review.state: approved"),
+            "{output_format:?}:\n{}",
+            key_doc.content
+        );
+    }
+
+    // Synthetic `{1 keys}` placeholder must not falsely match.
+    let synthetic_miss = extract_structured_data(
+        body,
+        DataFormat::Json,
+        &ExtractOptions {
+            focus: Some("keys".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        synthetic_miss.focus_outcome,
+        Some(super::FocusOutcome::NoMatch),
+        "non-envelope object must not falsely match synthetic {{1 keys}}:\n{}",
+        synthetic_miss.content
+    );
+
+    // Tight budget fallback still surfaces the hidden nested value cleanly.
+    let tight = extract_structured_data(
+        body,
+        DataFormat::Json,
+        &ExtractOptions {
+            focus: Some("approved".into()),
+            max_bytes: Some(24),
+            ..Default::default()
+        },
+    );
+    assert!(tight.content.len() <= 24, "{}", tight.content);
+    assert!(tight.content.contains("approved"), "{}", tight.content);
+    assert_eq!(tight.focus_outcome, Some(super::FocusOutcome::Ranked));
+
+    // Late row past the 200-row cap inside a non-envelope nested array is also recovered.
+    let mut rows = vec![serde_json::json!({"state": "pending"}); MAX_DATA_TABLE_ROWS];
+    rows.push(serde_json::json!({"state": "approved"}));
+    let deep_body = serde_json::json!({"response": {"rows": rows}}).to_string();
+    let late = extract_structured_data(
+        &deep_body,
+        DataFormat::Json,
+        &ExtractOptions {
+            focus: Some("approved".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(late.focus_outcome, Some(super::FocusOutcome::Ranked));
+    assert!(
+        late.content.contains("response.rows[200].state: approved"),
+        "{}",
+        late.content
+    );
+
+    // Top-level long scalar string recovers late match without a stray leading colon.
+    let long_scalar = serde_json::to_string(&format!("{} approved", "a".repeat(600))).unwrap();
+    let scalar_hit = extract_structured_data(
+        &long_scalar,
+        DataFormat::Json,
+        &ExtractOptions {
+            focus: Some("approved".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(scalar_hit.focus_outcome, Some(super::FocusOutcome::Ranked));
+    assert!(
+        scalar_hit.content.contains("approved") && !scalar_hit.content.starts_with(": "),
+        "{}",
+        scalar_hit.content
+    );
+
+    // Lossless non-envelope object keeps its ordinary Markdown section/table preview.
+    let lossless = extract_structured_data(
+        r#"{"response":{"status":"approved"}}"#,
+        DataFormat::Json,
+        &ExtractOptions {
+            focus: Some("approved".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(lossless.focus_outcome, Some(super::FocusOutcome::Ranked));
+    assert!(
+        lossless.content.contains("| status | approved |"),
+        "{}",
+        lossless.content
+    );
+}
+
+#[test]
+fn concealed_unicode_cannot_bypass_markdown_cell_escaping_after_clean_sanitization() {
+    assert_eq!(
+        escape_md_cell("callbacks[i]\u{2069}(payload)", 128).0,
+        "callbacks\\[i\\]\u{2069}(payload)"
+    );
+    assert_eq!(
+        escape_md_cell("[queue]\u{2069}[pending]", 128).0,
+        "\\[queue\\]\u{2069}[pending]"
+    );
+    assert_eq!(
+        escape_md_cell("<\u{2069}img src=x onerror=1>", 128).0,
+        "&lt;\u{2069}img src=x onerror=1&gt;"
+    );
+    assert_eq!(
+        escape_md_cell("\u{2069}# heading", 128).0,
+        "\u{2069}\\# heading"
+    );
+    assert_eq!(
+        escape_md_cell("\u{2069}[ref]\u{2069}: https://example.com/a", 128).0,
+        "\u{2069}\\[ref]\u{2069}: https://example.com/a"
+    );
+    assert_eq!(
+        escape_md_cell("*\u{2069}bold*", 128).0,
+        "\\*\u{2069}bold\\*"
+    );
+    assert_eq!(escape_md_cell("_\u{2069}foo_", 128).0, "\\_\u{2069}foo\\_");
+    // Benign intra-word underscore and generic angle brackets stay unescaped.
+    assert_eq!(escape_md_cell("foo_\u{2069}bar", 128).0, "foo_\u{2069}bar");
+    assert_eq!(escape_md_cell("Vec<\u{2069}T>", 128).0, "Vec<\u{2069}T>");
+
+    let json = r#"{"fn":"callbacks[i]\u2069(payload)","tag":"<\u2069img src=x onerror=1>"}"#;
+    let clean = extract_structured_data(json, DataFormat::Json, &ExtractOptions::default());
+    assert!(
+        clean.content.contains(r"callbacks\[i\](payload)")
+            && clean.content.contains("&lt;img src=x onerror=1&gt;")
+            && !clean.content.contains('\u{2069}'),
+        "{}",
+        clean.content
+    );
+    for needle in ["payload", "callbacks[i](payload)"] {
+        let found = extract_structured_data(
+            json,
+            DataFormat::Json,
+            &ExtractOptions {
+                find: Some(needle.into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            found.find_result.as_ref().map(|r| r.total_matches),
+            Some(1),
+            "find {needle:?} failed:\n{}",
+            found.content
+        );
+    }
 }
