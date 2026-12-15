@@ -25,7 +25,7 @@ The order below is for one maintainer. **Requires** lists only the dependencies 
 | 7 | **R** Hide renderer selection and readiness behind runtime operations | T renderer rows | Status, setup and fetch agree. No direct MCP renderer probe |
 | 8 | **A1 → A2** Isolate acquisition planning, then simplify the page handoff | H2, R and T replay rows | A pure choice of next action and one owner for each effect |
 | 9 | **L0 → L1** Test owner death, fix proven leaks, support cancellable reads | L0 needs T only. L1 needs L0 results and E | Bounded outstanding work, responsive control messages, no lost commits |
-| 10 | **Q** Improve extraction and retrieval under independent gates | G0 and relevant T rows | Structural parity for refactors, measured gain for behavior changes |
+| 10 | **Q** Improve extraction and retrieval under independent gates | G0, relevant T rows and a validated evaluator for any gain claim | Structural parity for refactors, measured gain for behavior changes |
 | 11 | **W** Consider optional error detail, MCP copy and deadline controls in a minor | G1b, E for errors, D for copy, L1 for deadlines | Old clients still work and measured tasks improve |
 
 **How to shorten the queue.** After G0, start the relevant T tests and offline Q measurements. Draft D as soon as capabilities are verified. R and L0 can proceed independently once their tests exist. If agent hosts are the next priority, run T error/lifecycle cases → E → L0 → L1 before H1. L1 can ship without A2. If L0 demonstrates an unbounded child or T shows incorrect custody, challenge retries, false absence or broken replay, stop feature work and repair that case first. If only one internal cleanup fits, stop after H2 and measure how many decisions disappeared before committing to A1.
@@ -75,6 +75,7 @@ Use [35, part A](35-hillclimb-record-and-sota-comparison.md) as the running reco
 1. Let the current verifier finish the open/fine runs, previous-barrier comparison, Scrapinghub recheck, discount review and subtraction pass. Carry forward the holdout look count. No additional holdout or vault look for this roadmap.
 2. Record the actual tag or commit, build ID, features, explicit binary path, archive digest, renderer protocol, fixture tiers, scorecard, three golden hashes and last barrier ID. Diff from rc.4 and from A22. List separately what landed, what was reverted and what remains frontier.
 3. Reproduce G1 on that revision. Remove already resolved items from this queue with a link to their tests. Do not move pruning code, change benchmark thresholds or regenerate goldens as part of handoff.
+4. Take the evaluator revision from the [companion protocol](45-meta-hillclimb-protocol.md). Where the scorer changed, replay both baselines under it. Report a corrected score separately from gains due to the product. Leave outstanding evaluator work with its current owner.
 
 ### G1. Make the release checks reproducible
 
@@ -283,11 +284,20 @@ Compare the named test inventory and assert equivalent failures with a disposabl
 
 ## 10. Q. Extraction, retrieval and performance
 
+### Use the same judge for both builds
+
+The [evaluation protocol adopted after this snapshot](45-meta-hillclimb-protocol.md) supplies the dependency order for quality claims. Follow its ledger before starting a new experiment.
+
+1. **Validate the scorer.** Require identical task IDs, scorer, tokenizer, inputs and budgets on both sides. Reject critical corruptions such as a correct number assigned to the wrong engine, unit or release. Accept valid equivalent renderings. Discard partial comparisons. Keep real failures and timeouts in the denominator.
+2. **Catch silent losses.** Start with the nested-ledger and bare-body paragraph wrappers in [wave 2](45-meta-hillclimb-protocol.md#wave-2--find-silent-losses). Compare article and clean output, retained facts, links and hierarchy. Add the two frontier lists if still unsolved.
+3. **Measure complete journeys.** Score supported answers and correct unavailability separately at 1,200, 2,000 and 4,000 emitted tokens. Keep shipped defaults separate from explicit caps. Count failed attempts, recovery calls and actual origin requests. Use independent answer and citation review for completion claims.
+4. **Optimize only after validation.** Vary one decision at a time, preserve the custody and evidence vetoes, record rejected attempts and check transfer on fresh cases. Revisit accepted gains three waves later. The diagnostics below predate this protocol and cannot establish an efficacy gain by themselves.
+
 ### Measure the user's task separately from document fidelity
 
 A22, isolated fixture server, explicit Cronet debug binary, `python3 -S bench/task_eval/retrieval.py --pleb-bin <binary>`. The fallback counter is `ceil(UTF-8 bytes / 4)` per visible response. Totals below estimate response volume for the whole row. The second experiment reused the harness cases with the actual literal parameter.
 
-| Experiment | Correct | Estimated total | Interpretation |
+| Experiment | Passed the original check | Estimated total | Interpretation |
 | --- | ---: | ---: | --- |
 | Original anchored focus | 9/9 | 9,364 | Preserve this behavior when tuning longer questions |
 | Full natural-language question | 7/9 | 13,724 | Inspect Rust mutex poison recovery and RFC 9421 signature-base rules first |
