@@ -305,13 +305,15 @@ impl ReadOnlyPdf {
                 if !text.is_empty() {
                     text.push_str("\n\n");
                 }
-                if markdown
-                    && fence.step(&label.text) == FenceLine::Outside
-                    && label.text.starts_with('#')
-                {
+                let outside = markdown && fence.step(&label.text) == FenceLine::Outside;
+                if outside && label.text.starts_with('#') {
                     text.push('\\');
                 }
-                text.push_str(&label.text);
+                if outside {
+                    text.push_str(&super::escape_md_link_brackets(&label.text));
+                } else {
+                    text.push_str(&label.text);
+                }
             }
         }
         Ok((text, title))
@@ -4385,5 +4387,37 @@ mod tests {
 
         let (plain, _) = pdf.extract_page(0, false).expect("plain page");
         assert!(plain.contains("callbacks[i](payload)"), "{plain}");
+
+        // Rotated / vertical figure labels also escape Markdown link brackets.
+        let rotated_stream = "BT /F1 12 Tf 72 720 Td (Body text) Tj 0 1 -1 0 40 400 Tm (axis[i]\\(fig_payload\\)) Tj ET\n";
+        let rotated_objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{}endstream",
+                rotated_stream.len(),
+                rotated_stream
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let rot_pdf =
+            ReadOnlyPdf::from_bytes(assemble_pdf(&rotated_objects, None)).expect("valid PDF");
+        let (rot_md, _) = rot_pdf
+            .extract_page(0, true)
+            .expect("rotated markdown page");
+        assert!(rot_md.contains(r"axis\[i\](fig_payload)"), "{rot_md}");
+        let rot_find = crate::extract::focus::apply_find(
+            &rot_md,
+            "fig_payload",
+            crate::extract::ExtractionScope::Clean,
+            true,
+            None,
+            false,
+        );
+        assert_eq!(rot_find.result.total_matches, 1);
+
+        let (rot_plain, _) = rot_pdf.extract_page(0, false).expect("rotated plain page");
+        assert!(rot_plain.contains("axis[i](fig_payload)"), "{rot_plain}");
     }
 }

@@ -498,7 +498,6 @@ fn rewrite_markdown_links(
     for raw_line in md.split_inclusive('\n') {
         let line = raw_line.trim_end_matches(['\r', '\n']);
         let newline = &raw_line[line.len()..];
-        let was_in_paragraph = blocks.in_paragraph();
         match blocks.step(line) {
             MarkdownLine::Text => {}
             MarkdownLine::Comment(comment) => {
@@ -521,8 +520,8 @@ fn rewrite_markdown_links(
         if strip_skip_lines && is_standalone_markdown_skip_link(line) {
             continue;
         }
-        if !was_in_paragraph {
-            if let Some(definition) = parse_link_ref_definition(line) {
+        if let Some(def_offset) = blocks.last_link_ref_def_offset() {
+            if let Some(definition) = parse_link_ref_definition(&line[def_offset..]) {
                 deferred.push((
                     out.len(),
                     normalize_ref_label(definition.label),
@@ -690,11 +689,14 @@ fn reference_definitions(
     let mut definitions = HashMap::new();
     let mut blocks = MarkdownBlocks::default();
     for line in md.lines() {
-        let was_in_paragraph = blocks.in_paragraph();
-        if !matches!(blocks.step(line), MarkdownLine::Text) || was_in_paragraph {
+        if !matches!(blocks.step(line), MarkdownLine::Text) {
             continue;
         }
-        if let Some(definition) = parse_link_ref_definition(line) {
+        let Some(def_offset) = blocks.last_link_ref_def_offset() else {
+            continue;
+        };
+        if let Some(definition) = parse_link_ref_definition(&line[def_offset..]) {
+            let container_prefix = &line[..def_offset];
             definitions
                 .entry(normalize_ref_label(definition.label))
                 .or_insert_with(|| {
@@ -710,7 +712,8 @@ fn reference_definitions(
                         return None;
                     };
                     let mut line = format!(
-                        "{}[{}]: {}",
+                        "{}{}[{}]: {}",
+                        container_prefix,
                         definition.indent,
                         definition.label,
                         format_destination(&cleaned)
@@ -1401,8 +1404,13 @@ fn parse_paren_title_and_close<'a>(
     res.map(|cp| (&s[suffix_start..title_end], cp))
 }
 
-/// Visit inline link labels and destinations outside code spans, fenced blocks, and indented code.
-pub(crate) fn visit_inline_links(markdown: &str, mut visit: impl FnMut(&str, &str)) {
+/// Visit inline link (and optionally image) labels and destinations outside code spans,
+/// fenced blocks, and indented code.
+pub(super) fn visit_inline_destinations(
+    markdown: &str,
+    include_images: bool,
+    mut visit: impl FnMut(&str, &str),
+) {
     let mut code = MarkdownCodeTracker::default();
     for line in markdown.lines() {
         if code.step(line) || !line.contains("](") {
@@ -1432,9 +1440,12 @@ pub(crate) fn visit_inline_links(markdown: &str, mut visit: impl FnMut(&str, &st
                             if let Some(link) =
                                 index.parse_paren_destination(line, i + 1, &mut paren_cache)
                             {
-                                if start == 0 || bytes[start - 1] != b'!' {
+                                let is_image = start > 0 && bytes[start - 1] == b'!';
+                                if include_images || !is_image {
                                     visit(&line[start + 1..i], link.dest);
-                                    brackets.clear();
+                                    if !is_image {
+                                        brackets.clear();
+                                    }
                                 }
                                 i = link.close_paren + 1;
                                 continue;
@@ -1447,6 +1458,11 @@ pub(crate) fn visit_inline_links(markdown: &str, mut visit: impl FnMut(&str, &st
             }
         }
     }
+}
+
+/// Visit inline link labels and destinations outside code spans, fenced blocks, and indented code.
+pub(crate) fn visit_inline_links(markdown: &str, visit: impl FnMut(&str, &str)) {
+    visit_inline_destinations(markdown, false, visit);
 }
 
 fn flush_plain_text_segment(
@@ -1511,14 +1527,14 @@ fn markdown_to_plain_text(md: &str) -> String {
             let line_end = md[i..].find('\n').map(|n| i + n + 1).unwrap_or(bytes.len());
             let raw_line = md[i..line_end].trim_end_matches(['\r', '\n']);
             cur_line_end = line_end;
-            let was_in_paragraph = blocks.in_paragraph();
             let md_line = blocks.step(raw_line);
             if matches!(md_line, MarkdownLine::Code) {
                 flush_plain_text_segment(&mut non_code, &defined_refs, &mut lines, &mut blank_run);
                 match blocks.last_code_kind() {
                     CodeLineKind::FenceOpening | CodeLineKind::FenceClosing => {}
                     CodeLineKind::FenceBody | CodeLineKind::IndentedCode => {
-                        lines.push(raw_line.trim_end().to_string());
+                        let content = &raw_line[blocks.last_quote_prefix_len()..];
+                        lines.push(content.trim_end().to_string());
                         blank_run = 0;
                     }
                     CodeLineKind::Text => {}
@@ -1527,9 +1543,10 @@ fn markdown_to_plain_text(md: &str) -> String {
                 continue;
             }
             if matches!(md_line, MarkdownLine::Text)
-                && !was_in_paragraph
-                && parse_link_ref_definition(raw_line)
-                    .is_some_and(|definition| !definition.bare_destination)
+                && blocks.last_link_ref_def_offset().is_some_and(|off| {
+                    parse_link_ref_definition(&raw_line[off..])
+                        .is_some_and(|definition| !definition.bare_destination)
+                })
             {
                 i = line_end;
                 continue;
@@ -1746,10 +1763,10 @@ pub(super) fn collect_defined_ref_labels(md: &str) -> HashSet<String> {
     let mut blocks = MarkdownBlocks::default();
     md.lines()
         .filter_map(|line| {
-            let was_in_paragraph = blocks.in_paragraph();
-            (matches!(blocks.step(line), MarkdownLine::Text) && !was_in_paragraph)
-                .then(|| parse_link_ref_definition(line))
+            matches!(blocks.step(line), MarkdownLine::Text)
+                .then(|| blocks.last_link_ref_def_offset())
                 .flatten()
+                .and_then(|off| parse_link_ref_definition(&line[off..]))
                 .filter(|definition| !definition.bare_destination)
                 .map(|definition| normalize_ref_label(definition.label))
         })
@@ -2129,4 +2146,133 @@ fn round5_list_and_continuation_link_rewrite_and_indented_code_text() {
     assert!(!is_standalone_markdown_skip_link(
         "[Skip to content](https://example.org)"
     ));
+}
+
+#[test]
+fn round6_blockquote_code_text_list_relative_refs_and_image_destinations() {
+    let base = Url::parse("https://example.org/blog/post.md").unwrap();
+
+    // 1. Native Markdown blockquote fenced code preserves code verbatim in `--format text`
+    //    and in Markdown link rewriting, so `--format text --find payload` finds it.
+    let quoted_code = "> ```js\n> callbacks[i](payload)\n> ```";
+    let rewritten_quoted = rewrite_markdown_links(quoted_code, &base, &base, true, true, false);
+    assert_eq!(rewritten_quoted, quoted_code);
+
+    let plain_quoted = super::extract_document(
+        quoted_code,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions {
+            format: OutputFormat::Text,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(plain_quoted.content, "callbacks[i](payload)");
+
+    let plain_quoted_find = super::extract_document(
+        quoted_code,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions {
+            format: OutputFormat::Text,
+            find: Some("payload".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fr = plain_quoted_find.find_result.as_ref().unwrap();
+    assert_eq!(fr.total_matches, 1);
+    assert!(fr.complete && !fr.certified_absent);
+
+    // 2. List-relative reference definitions (`10. ...\n\n    [ref]: /docs?utm_source=mail`)
+    //    are recognized consistently across Markdown, `--no-links`, `--format text`, and `--find`.
+    let list_ref_md = "10. Open [the guide][ref] now.\n\n    [ref]: /docs?utm_source=mail";
+    let md_out = super::extract_document(
+        list_ref_md,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        md_out
+            .content
+            .contains("    [ref]: https://example.org/docs"),
+        "{}",
+        md_out.content
+    );
+    assert!(!md_out.content.contains("utm_source"), "{}", md_out.content);
+
+    let no_links_out = super::extract_document(
+        list_ref_md,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions {
+            include_links: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(no_links_out.content, "10. Open the guide now.");
+
+    let text_out = super::extract_document(
+        list_ref_md,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions {
+            format: OutputFormat::Text,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(text_out.content, "10. Open the guide now.");
+
+    let find_vis = super::extract_document(
+        list_ref_md,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions {
+            find: Some("Open the guide now.".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(find_vis.find_result.as_ref().unwrap().total_matches, 1);
+
+    let find_url = super::extract_document(
+        list_ref_md,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions {
+            find: Some("example.org/docs".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(find_url.find_result.as_ref().unwrap().total_matches, 0);
+    assert!(find_url.find_result.as_ref().unwrap().certified_absent);
+
+    // Inverse guards: paragraph continuation (no blank line) and 8-space indented code are NOT ref defs.
+    let list_ref_para = "10. Open [the guide][ref] now.\n    [ref]: /docs?utm_source=mail";
+    assert!(collect_defined_ref_labels(list_ref_para).is_empty());
+
+    let list_ref_code = "10. Open [the guide][ref] now.\n\n        [ref]: /docs?utm_source=mail";
+    assert!(collect_defined_ref_labels(list_ref_code).is_empty());
+
+    // 3. `visit_inline_destinations` includes images only when requested and visits both image
+    //    and enclosing link URLs for linked images `[![alt](img)](href)`.
+    let linked_img = "[![Hero](https://example.org/thumb.jpg)](https://example.org/post)";
+    let mut link_only = Vec::new();
+    visit_inline_links(linked_img, |_, url| link_only.push(url.to_string()));
+    assert_eq!(link_only, vec!["https://example.org/post"]);
+
+    let mut with_images = Vec::new();
+    visit_inline_destinations(linked_img, true, |_, url| {
+        with_images.push(url.to_string());
+    });
+    assert_eq!(
+        with_images,
+        vec!["https://example.org/thumb.jpg", "https://example.org/post"]
+    );
 }

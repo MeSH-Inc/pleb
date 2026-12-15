@@ -816,6 +816,7 @@ fn sanitize_outline_title(raw: &str) -> std::borrow::Cow<'_, str> {
 fn render_outline_items(
     items: &[super::pdf_engine::OutlineNode],
     depth: usize,
+    is_md: bool,
     emitted: &mut usize,
     out: &mut String,
 ) {
@@ -833,11 +834,16 @@ fn render_outline_items(
                 Some(idx) => format!(" (Page {})", idx + 1),
                 None => String::new(),
             };
-            out.push_str(&format!("{indent}- {title}{page_suffix}\n"));
+            let rendered_title = if is_md {
+                super::escape_md_link_brackets(&title)
+            } else {
+                title
+            };
+            out.push_str(&format!("{indent}- {rendered_title}{page_suffix}\n"));
             *emitted += 1;
         }
         if !item.children.is_empty() {
-            render_outline_items(&item.children, depth + 1, emitted, out);
+            render_outline_items(&item.children, depth + 1, is_md, emitted, out);
         }
     }
 }
@@ -868,7 +874,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     if let Some(outline) = doc.extract_outline(MAX_OUTLINE_DEPTH, MAX_OUTLINE_ITEMS) {
         let mut outline_buf = String::new();
         let mut emitted = 0usize;
-        render_outline_items(&outline, 0, &mut emitted, &mut outline_buf);
+        render_outline_items(&outline, 0, is_md, &mut emitted, &mut outline_buf);
         if req.strip_concealed_unicode {
             super::strip_concealed_unicode(&mut outline_buf);
         }
@@ -1276,5 +1282,39 @@ mod tests {
                 "allowed syscall {allowed} must be permitted"
             );
         }
+    }
+
+    #[test]
+    fn round6_pdf_outline_escapes_markdown_link_brackets() {
+        let items = vec![crate::extract::pdf_engine::OutlineNode {
+            title: "Check callbacks[i](payload) and arr[0]".to_string(),
+            page_index: Some(0),
+            children: Vec::new(),
+        }];
+        let mut md_buf = String::new();
+        let mut md_emitted = 0usize;
+        render_outline_items(&items, 0, true, &mut md_emitted, &mut md_buf);
+        assert_eq!(md_emitted, 1);
+        assert_eq!(
+            md_buf,
+            "- Check callbacks\\[i\\](payload) and arr[0] (Page 1)\n"
+        );
+        let find = crate::extract::focus::apply_find(
+            &md_buf,
+            "payload",
+            crate::extract::ExtractionScope::Clean,
+            true,
+            None,
+            false,
+        );
+        assert_eq!(find.result.total_matches, 1);
+
+        let mut text_buf = String::new();
+        let mut text_emitted = 0usize;
+        render_outline_items(&items, 0, false, &mut text_emitted, &mut text_buf);
+        assert_eq!(
+            text_buf,
+            "- Check callbacks[i](payload) and arr[0] (Page 1)\n"
+        );
     }
 }

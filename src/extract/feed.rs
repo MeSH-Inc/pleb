@@ -417,16 +417,16 @@ fn excerpt(mut body: String, markdown: bool) -> (String, bool) {
         .unwrap_or(prefix.len());
     let mut fence_close = None;
     if markdown {
-        if let Some((ch, len, start, end)) = super::markdown::open_fence_at(prefix, cut) {
-            if start > 0 {
-                cut = start;
+        if let Some(fence) = super::markdown::open_fence_info_at(prefix, cut) {
+            if fence.open_line_start > 0 {
+                cut = fence.open_line_start;
             } else {
-                let close = ch.to_string().repeat(len);
+                let close = fence.closing_line();
                 cut = super::floor_char_boundary(
                     prefix,
                     cut.min(limit.saturating_sub(close.len() + 2)),
                 );
-                if cut < end {
+                if cut < fence.open_line_end {
                     cut = 0;
                 } else {
                     fence_close = Some(close);
@@ -462,33 +462,156 @@ fn excerpt(mut body: String, markdown: bool) -> (String, bool) {
     (body, true)
 }
 
-fn is_body_covered(primary: &str, other: &str, markdown: bool) -> bool {
-    if other.is_empty() || other == primary {
+struct BodyCoverage {
+    tokens: Vec<String>,
+    urls: std::collections::HashSet<String>,
+}
+
+fn strip_list_marker_prefix(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        return rest;
+    }
+    let bytes = trimmed.as_bytes();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=2).contains(&digits)
+        && matches!(bytes.get(digits), Some(b'.' | b')'))
+        && bytes.get(digits + 1) == Some(&b' ')
+    {
+        return &trimmed[digits + 2..];
+    }
+    trimmed
+}
+
+fn normalized_coverage_tokens(
+    rendered: &str,
+    markdown: bool,
+    strip_teaser_tail: bool,
+) -> Vec<String> {
+    let visible = if markdown {
+        super::focus::markdown_visible_text_cow(rendered)
+    } else {
+        std::borrow::Cow::Borrowed(rendered)
+    };
+    let decoded: std::borrow::Cow<'_, str> = if visible.contains('&') {
+        std::borrow::Cow::Owned(decode_xml_entities(visible.as_ref()))
+    } else {
+        visible
+    };
+    let mut text = decoded.as_ref();
+    if strip_teaser_tail {
+        loop {
+            let trimmed = text.trim_end();
+            let stripped = trimmed
+                .strip_suffix("[…]")
+                .or_else(|| trimmed.strip_suffix("[...]"))
+                .or_else(|| trimmed.strip_suffix('…'))
+                .or_else(|| trimmed.strip_suffix("..."));
+            match stripped {
+                Some(rest) if rest.len() < text.len() => text = rest,
+                _ => break,
+            }
+        }
+    }
+    let mut tokens = Vec::new();
+    for line in text.lines() {
+        let content = strip_list_marker_prefix(line);
+        let mut start = None;
+        for (idx, ch) in content.char_indices() {
+            if ch.is_alphanumeric() {
+                start.get_or_insert(idx);
+            } else if let Some(s) = start.take() {
+                let word = &content[s..idx];
+                tokens.push(if word.is_ascii() {
+                    word.to_ascii_lowercase()
+                } else {
+                    word.to_lowercase()
+                });
+            }
+        }
+        if let Some(s) = start {
+            let word = &content[s..];
+            tokens.push(if word.is_ascii() {
+                word.to_ascii_lowercase()
+            } else {
+                word.to_lowercase()
+            });
+        }
+    }
+    tokens
+}
+
+fn contains_token_slice(haystack: &[String], needle: &[String]) -> bool {
+    if needle.is_empty() {
         return true;
     }
-    if !markdown {
-        return primary.contains(other);
-    }
-    let primary_visible = super::focus::markdown_visible_text_cow(primary);
-    let other_visible = super::focus::markdown_visible_text_cow(other);
-    if other_visible.trim().is_empty() {
-        return primary.contains(other);
-    }
-    if !primary_visible.contains(other_visible.as_ref()) {
+    if needle.len() > haystack.len() {
         return false;
     }
-    let mut other_urls: Vec<String> = Vec::new();
-    super::native_markdown::visit_inline_links(other, |_, url| {
-        other_urls.push(url.to_string());
-    });
-    if other_urls.is_empty() {
-        return true;
+    if needle.len() == 1 {
+        return haystack.iter().any(|t| t == &needle[0]);
     }
-    let mut primary_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
-    super::native_markdown::visit_inline_links(primary, |_, url| {
-        primary_urls.insert(url.to_string());
-    });
-    other_urls.iter().all(|url| primary_urls.contains(url))
+    let mut lps = vec![0usize; needle.len()];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < needle.len() {
+        if needle[i] == needle[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len > 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    let mut j = 0usize;
+    for tok in haystack {
+        while j > 0 && tok != &needle[j] {
+            j = lps[j - 1];
+        }
+        if tok == &needle[j] {
+            j += 1;
+            if j == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl BodyCoverage {
+    fn from_rendered(rendered: &str, markdown: bool) -> Self {
+        let tokens = normalized_coverage_tokens(rendered, markdown, false);
+        let mut urls = std::collections::HashSet::new();
+        if markdown {
+            super::native_markdown::visit_inline_destinations(rendered, true, |_, url| {
+                urls.insert(url.to_string());
+            });
+        }
+        Self { tokens, urls }
+    }
+
+    fn covers(
+        &self,
+        primary_rendered: &str,
+        other_rendered: &str,
+        other_tokens: &[String],
+        other_urls: &[String],
+    ) -> bool {
+        if !other_urls.iter().all(|url| self.urls.contains(url)) {
+            return false;
+        }
+        if other_tokens.is_empty() {
+            return !other_urls.is_empty() || primary_rendered.contains(other_rendered);
+        }
+        contains_token_slice(&self.tokens, other_tokens)
+    }
 }
 
 fn select_and_render_item_body(
@@ -532,12 +655,11 @@ fn select_and_render_item_body(
 
     let mut before_primary: Vec<String> = Vec::new();
     let mut after_primary: Vec<String> = Vec::new();
+    let mut primary_cov: Option<BodyCoverage> = None;
+    let mut kept_extra_covs: Vec<(String, BodyCoverage)> = Vec::new();
     let mut omitted = false;
 
-    for (idx, &(prepend_if_kept, candidate)) in ordered.iter().enumerate() {
-        if idx == primary_idx {
-            continue;
-        }
+    for (rel_idx, &(prepend_if_kept, candidate)) in ordered[primary_idx + 1..].iter().enumerate() {
         let Some(other) = candidate else {
             continue;
         };
@@ -545,15 +667,34 @@ fn select_and_render_item_body(
             continue;
         }
         let other_rendered = render(other);
-        let covered = is_body_covered(&primary_rendered, &other_rendered, markdown)
-            || before_primary
-                .iter()
-                .chain(after_primary.iter())
-                .any(|kept| is_body_covered(kept, &other_rendered, markdown));
+        if other_rendered.is_empty() || other_rendered == primary_rendered {
+            continue;
+        }
+        let p_cov = primary_cov
+            .get_or_insert_with(|| BodyCoverage::from_rendered(&primary_rendered, markdown));
+        let other_tokens = normalized_coverage_tokens(&other_rendered, markdown, true);
+        let mut other_urls = Vec::new();
+        if markdown {
+            super::native_markdown::visit_inline_destinations(&other_rendered, true, |_, url| {
+                other_urls.push(url.to_string());
+            });
+        }
+        let covered = p_cov.covers(
+            &primary_rendered,
+            &other_rendered,
+            &other_tokens,
+            &other_urls,
+        ) || kept_extra_covs
+            .iter()
+            .any(|(kept, cov)| cov.covers(kept, &other_rendered, &other_tokens, &other_urls));
         if covered {
             continue;
         }
         if prefer_full_body {
+            if primary_idx + 1 + rel_idx + 1 < ordered.len() {
+                let cov = BodyCoverage::from_rendered(&other_rendered, markdown);
+                kept_extra_covs.push((other_rendered.clone(), cov));
+            }
             if prepend_if_kept {
                 before_primary.push(other_rendered);
             } else {
@@ -584,7 +725,7 @@ fn render_feed_markdown(
     let mut parts: Vec<String> = Vec::new();
     let mut any_omitted = false;
     if let Some(title) = &feed.title {
-        parts.push(format!("# {title}"));
+        parts.push(format!("# {}", super::escape_md_link_brackets(title)));
     }
     if let Some(desc) = &feed.description {
         let cleaned = clean_fragment_markdown(desc, true, page_url, options);
@@ -603,18 +744,19 @@ fn render_feed_markdown(
                     ResolvedUrl::Drop | ResolvedUrl::UnwrapText => None,
                 });
 
+        let escaped_title = super::escape_md_link_brackets(&item.title);
         if options.include_links {
             if let Some(url) = resolved_link {
                 section.push_str(&format!(
                     "## [{}]({})",
-                    item.title,
+                    escaped_title,
                     format_destination(&url)
                 ));
             } else {
-                section.push_str(&format!("## {}", item.title));
+                section.push_str(&format!("## {escaped_title}"));
             }
         } else {
-            section.push_str(&format!("## {}", item.title));
+            section.push_str(&format!("## {escaped_title}"));
         }
 
         if let Some(published) = &item.published {
@@ -792,10 +934,8 @@ fn parse_json_feed(body: &str, limit: usize, require_version: bool) -> Option<Pa
         let content_html = json_trimmed_str(item_obj, "content_html").map(FeedBody::Html);
         let content_text = json_trimmed_str(item_obj, "content_text").map(FeedBody::Plain);
         let (content, alt_content) = match (content_html, content_text) {
-            (Some(html), Some(text)) => (Some(html), Some(text)),
-            (Some(html), None) => (Some(html), None),
-            (None, Some(text)) => (Some(text), None),
-            (None, None) => (None, None),
+            (Some(html), alt) => (Some(html), alt),
+            (None, text) => (text, None),
         };
 
         items.push(FeedItem {
@@ -1593,6 +1733,7 @@ fn decode_single_entity(entity: &str) -> Option<String> {
         "quot" => Some("\"".to_string()),
         "apos" => Some("'".to_string()),
         "nbsp" => Some(" ".to_string()),
+        "hellip" => Some("…".to_string()),
         _ => {
             if let Some(hex) = entity
                 .strip_prefix("#x")
@@ -2538,6 +2679,255 @@ More details.</content>
         assert_eq!(atom_fr.total_matches, 1);
         assert!(atom_fr.complete && !atom_fr.certified_absent);
         assert!(atom_find.content.contains("arr[0]"));
+    }
+
+    #[test]
+    fn round6_token_dedupe_image_url_coverage_and_title_bracket_escaping() {
+        let url = Url::parse("https://blog.example.org/feed.xml").unwrap();
+
+        // 1. JSON Feed multi-paragraph + list `content_html` covers equivalent `content_text`.
+        let json_multi = serde_json::json!({
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Updates",
+            "items": [{
+                "id": "1",
+                "title": "Release",
+                "content_html": "<p>First paragraph.</p><p>Second paragraph.</p><ul><li>One</li><li>Two</li></ul>",
+                "content_text": "First paragraph.\nSecond paragraph.\nOne\nTwo"
+            }]
+        })
+        .to_string();
+        let multi_ord = extract_feed(
+            &json_multi,
+            &url,
+            Some("application/feed+json"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(!multi_ord.source_incomplete, "{multi_ord:?}");
+        assert_eq!(multi_ord.content.matches("Second paragraph").count(), 1);
+        let multi_find = crate::extract::extract_document(
+            &json_multi,
+            &url,
+            Some("application/feed+json"),
+            &ExtractOptions {
+                find: Some("Second paragraph".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(multi_find.find_result.as_ref().unwrap().total_matches, 1);
+        assert_eq!(multi_find.content.matches("Second paragraph").count(), 1);
+
+        // 2. WordPress RSS `<description>` excerpt ending in `[…]` / `[&#8230;]` / `[&hellip;]` / `...`
+        //    is cleanly deduplicated against full `<content:encoded>`.
+        for teaser in [
+            "We shipped offline sync for mobile clients [&#8230;]",
+            "<![CDATA[We shipped offline sync for mobile clients [&#8230;]]]>",
+            "<![CDATA[We shipped offline sync for mobile clients [&hellip;]]]>",
+            "We shipped offline sync for mobile clients […]",
+            "We shipped offline sync for mobile clients...",
+        ] {
+            let wp_rss = format!(
+                r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>WP Blog</title>
+    <item>
+      <title>Sync</title>
+      <description>{teaser}</description>
+      <content:encoded>&lt;p&gt;We shipped &lt;strong&gt;offline sync&lt;/strong&gt; for mobile clients across iOS and Android.&lt;/p&gt;</content:encoded>
+    </item>
+  </channel>
+</rss>"#
+            );
+            let wp_ord = extract_feed(
+                &wp_rss,
+                &url,
+                Some("application/rss+xml"),
+                &ExtractOptions::default(),
+            )
+            .unwrap();
+            assert!(!wp_ord.source_incomplete, "teaser={teaser:?} {wp_ord:?}");
+            let wp_find = crate::extract::extract_document(
+                &wp_rss,
+                &url,
+                Some("application/rss+xml"),
+                &ExtractOptions {
+                    find: Some("offline sync".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                wp_find.find_result.as_ref().unwrap().total_matches,
+                1,
+                "teaser={teaser:?} {wp_find:?}"
+            );
+            assert_eq!(
+                wp_find.content.matches("offline sync").count(),
+                1,
+                "teaser={teaser:?} {}",
+                wp_find.content
+            );
+        }
+
+        // 3. Round 3 URL-shadow & Round 4 distinct link URL remain NOT covered (retained).
+        let url_shadow = r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>News</title>
+  <entry>
+    <title>Post</title>
+    <summary type="text">release-notes</summary>
+    <content type="html">&lt;a href="https://blog.example.org/release-notes"&gt;Read&lt;/a&gt;</content>
+  </entry>
+</feed>"#;
+        let shadow_find = crate::extract::extract_document(
+            url_shadow,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                find: Some("release-notes".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(shadow_find.find_result.as_ref().unwrap().total_matches, 1);
+
+        let distinct_link = r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>News</title>
+  <entry>
+    <title>Post</title>
+    <summary type="html">&lt;a href="https://blog.example.org/summary"&gt;Read&lt;/a&gt;</summary>
+    <content type="html">&lt;a href="https://blog.example.org/body"&gt;Read&lt;/a&gt;</content>
+  </entry>
+</feed>"#;
+        let dl_ord = extract_feed(
+            distinct_link,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(dl_ord.source_incomplete);
+        let dl_find = crate::extract::extract_document(
+            distinct_link,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                find: Some("https://blog.example.org/summary".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dl_find.find_result.as_ref().unwrap().total_matches, 1);
+
+        // 4. Astra P0-2: distinct image URL (`thumb.jpg` vs `photo.jpg`) is NEVER discarded,
+        //    whether alt text matches or is empty; identical image URL IS deduplicated.
+        for alt_attr in [r#" alt="Hero""#, ""] {
+            let distinct_img = format!(
+                r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Gallery</title>
+  <entry>
+    <title>Shot</title>
+    <summary type="html">&lt;img src="https://blog.example.org/thumb.jpg"{alt_attr}&gt;</summary>
+    <content type="html">&lt;img src="https://blog.example.org/photo.jpg"{alt_attr}&gt;</content>
+  </entry>
+</feed>"#
+            );
+            let img_ord = extract_feed(
+                &distinct_img,
+                &url,
+                Some("application/atom+xml"),
+                &ExtractOptions::default(),
+            )
+            .unwrap();
+            assert!(img_ord.source_incomplete, "alt={alt_attr:?} {img_ord:?}");
+            let img_find = crate::extract::extract_document(
+                &distinct_img,
+                &url,
+                Some("application/atom+xml"),
+                &ExtractOptions {
+                    find: Some("https://blog.example.org/thumb.jpg".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                img_find.find_result.as_ref().unwrap().total_matches,
+                1,
+                "alt={alt_attr:?} {img_find:?}"
+            );
+        }
+
+        // 5. Astra P0-5: Feed title and entry titles escape Markdown link brackets in Markdown
+        //    output while keeping `doc.title` metadata clean and unescaped.
+        let json_title_brackets = serde_json::json!({
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Feed arr[i](header_arg)",
+            "items": [{
+                "id": "1",
+                "title": "Calling callbacks[i](payload)",
+                "content_text": "Instructions."
+            }]
+        })
+        .to_string();
+        let tb_doc = extract_feed(
+            &json_title_brackets,
+            &url,
+            Some("application/feed+json"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(tb_doc.title.as_deref(), Some("Feed arr[i](header_arg)"));
+        assert!(tb_doc.content.contains(r"# Feed arr\[i\](header_arg)"));
+        assert!(tb_doc
+            .content
+            .contains(r"## Calling callbacks\[i\](payload)"));
+
+        for query in ["payload", "header_arg"] {
+            let tb_find = crate::extract::extract_document(
+                &json_title_brackets,
+                &url,
+                Some("application/feed+json"),
+                &ExtractOptions {
+                    find: Some(query.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                tb_find.find_result.as_ref().unwrap().total_matches,
+                1,
+                "query={query:?} {tb_find:?}"
+            );
+        }
+
+        // Also when entry has a link (`## [Calling callbacks\[i\](payload)](https://...)`).
+        let json_linked_title = serde_json::json!({
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Code",
+            "items": [{
+                "id": "1",
+                "url": "https://blog.example.org/post",
+                "title": "Calling callbacks[i](payload)",
+                "content_text": "Instructions."
+            }]
+        })
+        .to_string();
+        let linked_find = crate::extract::extract_document(
+            &json_linked_title,
+            &url,
+            Some("application/feed+json"),
+            &ExtractOptions {
+                find: Some("payload".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(linked_find.find_result.as_ref().unwrap().total_matches, 1);
     }
 }
 

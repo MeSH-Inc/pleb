@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use super::focus::{ActiveOpenFence, CodeLineKind, MarkdownCodeTracker};
 use super::{choose_boundary_cut, floor_char_boundary, TRUNCATED_SUFFIX};
 
 pub(super) fn is_compact_citation_anchor(raw_href: &str, core: &str) -> bool {
@@ -58,7 +59,11 @@ pub(super) fn format_anchor_markdown(
             None => format!("{prefix}[{heading_text}]({formatted_dest})"),
         };
     }
-    if core.contains("\n\n") || core.lines().any(|l| parse_opening_fence(l).is_some()) {
+    let has_fence_opener = || {
+        let mut tracker = FenceTracker::default();
+        core.lines().any(|l| tracker.step(l) == FenceLine::Opening)
+    };
+    if core.contains("\n\n") || has_fence_opener() {
         if already_linked {
             core.to_string()
         } else {
@@ -220,38 +225,46 @@ pub(super) fn truncate_markdown_with_source(
         choose_boundary_cut(md, raw_limit)
     };
 
-    if let Some((fc, fl, open_start, open_line_end)) =
-        open_fence_at(&md[..candidate_cut], candidate_cut)
-    {
-        let reserve = 1 + fl + suffix.len();
+    if let Some(fence) = open_fence_info_at(&md[..candidate_cut], candidate_cut) {
+        let closing_line = fence.closing_line();
+        let reserve = 1 + closing_line.len() + suffix.len();
         let fence_budget = max_bytes.saturating_sub(reserve);
-        if candidate_cut <= open_line_end || fence_budget <= open_line_end {
-            let (out, source_bytes) = rewind_before_fence(md, open_start, max_bytes, suffix);
-            return (out, true, open_start, source_bytes);
+        if candidate_cut <= fence.open_line_end || fence_budget <= fence.open_line_end {
+            let (out, source_bytes) =
+                rewind_before_fence(md, fence.open_line_start, max_bytes, suffix);
+            return (out, true, fence.open_line_start, source_bytes);
         }
 
         let inner_cut = if suffix.is_empty() {
             floor_char_boundary(md, fence_budget)
         } else {
             let cut = choose_boundary_cut(md, fence_budget);
-            if cut < open_line_end {
+            if cut < fence.open_line_end {
                 floor_char_boundary(md, fence_budget)
             } else {
                 cut
             }
         };
         let prefix = md[..inner_cut].trim_end_matches('\n');
-        if prefix.len() < open_line_end.saturating_sub(1) || prefix.len() <= open_start {
-            let (out, source_bytes) = rewind_before_fence(md, open_start, max_bytes, suffix);
-            return (out, true, open_start, source_bytes);
+        if prefix.len() < fence.open_line_end.saturating_sub(1)
+            || prefix.len() <= fence.open_line_start
+        {
+            let (out, source_bytes) =
+                rewind_before_fence(md, fence.open_line_start, max_bytes, suffix);
+            return (out, true, fence.open_line_start, source_bytes);
         }
 
-        let mut out = String::with_capacity(prefix.len() + 1 + fl + suffix.len());
+        let mut out = String::with_capacity(prefix.len() + 1 + closing_line.len() + suffix.len());
         out.push_str(prefix);
-        if open_fence_at(prefix, prefix.len()).is_some() {
-            out.push('\n');
-            for _ in 0..fl {
-                out.push(fc);
+        if let Some(prefix_fence) = open_fence_info_at(prefix, prefix.len()) {
+            let close = prefix_fence.closing_line();
+            if out.len() + 1 + close.len() + suffix.len() <= max_bytes {
+                out.push('\n');
+                out.push_str(&close);
+            } else {
+                let (out, source_bytes) =
+                    rewind_before_fence(md, prefix_fence.open_line_start, max_bytes, suffix);
+                return (out, true, prefix_fence.open_line_start, source_bytes);
             }
         }
         out.push_str(suffix);
@@ -297,10 +310,11 @@ fn rewind_before_fence(
     (out, clean.len())
 }
 
-/// Returns `Some((fence_char, fence_len, open_line_start, open_line_end))` if `cut`
-/// lies inside an unclosed fenced code block.
-pub fn open_fence_at(md: &str, cut: usize) -> Option<(char, usize, usize, usize)> {
-    let mut fence: Option<(char, usize, usize, usize)> = None;
+/// Returns full container-aware open-fence details if `cut` lies inside an unclosed fenced
+/// code block according to CommonMark rules (shared with `MarkdownCodeTracker`).
+pub(crate) fn open_fence_info_at(md: &str, cut: usize) -> Option<ActiveOpenFence> {
+    let cut = floor_char_boundary(md, cut.min(md.len()));
+    let mut tracker = MarkdownCodeTracker::default();
     let mut offset = 0usize;
 
     for raw_line in md.split_inclusive('\n') {
@@ -312,22 +326,28 @@ pub fn open_fence_at(md: &str, cut: usize) -> Option<(char, usize, usize, usize)
             break;
         }
 
-        let line = raw_line.trim_end_matches(['\r', '\n']);
-        match fence {
-            None => {
-                if let Some((fc, fl)) = parse_opening_fence(line) {
-                    fence = Some((fc, fl, line_start, line_end));
-                }
-            }
-            Some((fc, fl, _, _)) => {
-                if is_closing_fence(line, fc, fl) && line_end <= cut {
-                    fence = None;
-                }
-            }
-        }
+        let line = if line_end > cut && tracker.has_open_fence() {
+            md[line_start..cut].trim_end_matches(['\r', '\n'])
+        } else {
+            raw_line.trim_end_matches(['\r', '\n'])
+        };
+        tracker.step_line(line, line_start, line_end);
     }
 
-    fence
+    tracker.active_open_fence()
+}
+
+/// Returns `Some((fence_char, fence_len, open_line_start, open_line_end))` if `cut`
+/// lies inside an unclosed fenced code block.
+pub fn open_fence_at(md: &str, cut: usize) -> Option<(char, usize, usize, usize)> {
+    open_fence_info_at(md, cut).map(|f| {
+        (
+            f.fence_char,
+            f.fence_len,
+            f.open_line_start,
+            f.open_line_end,
+        )
+    })
 }
 
 /// Compact bloated markdown outside fenced code blocks:
@@ -623,6 +643,7 @@ pub(super) fn is_thematic_break(line: &str, allow_setext_dash: bool) -> bool {
     };
     matches!(m, b'*' | b'-' | b'_')
         && !(m == b'-' && allow_setext_dash)
+        && t.as_bytes().last() == Some(&m)
         && t.bytes().all(|b| b == m || b.is_ascii_whitespace())
         && t.bytes().filter(|&b| b == m).count() >= 3
 }
@@ -816,48 +837,20 @@ pub(crate) fn fence_closure(prefix: &str) -> String {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct FenceTracker(Option<(char, usize)>);
+#[derive(Clone, Default)]
+pub(crate) struct FenceTracker(MarkdownCodeTracker);
 
 impl FenceTracker {
     pub(crate) fn step(&mut self, line: &str) -> FenceLine {
-        if let Some((fc, fl)) = self.0 {
-            if is_closing_fence(line, fc, fl) {
-                self.0 = None;
-                return FenceLine::Closing;
-            }
-            return FenceLine::Inside;
+        match self.0.step_kind(line) {
+            CodeLineKind::FenceOpening => FenceLine::Opening,
+            CodeLineKind::FenceBody => FenceLine::Inside,
+            CodeLineKind::FenceClosing => FenceLine::Closing,
+            CodeLineKind::Text | CodeLineKind::IndentedCode => FenceLine::Outside,
         }
-        if let Some(f) = parse_opening_fence(line) {
-            self.0 = Some(f);
-            return FenceLine::Opening;
-        }
-        FenceLine::Outside
     }
 
     pub(crate) fn closing_fence(&self) -> Option<String> {
-        self.0.map(|(fc, fl)| fc.to_string().repeat(fl))
+        self.0.active_open_fence().map(|f| f.closing_line())
     }
-}
-
-fn parse_opening_fence(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.trim_start();
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|&c| c == first).count();
-    if count >= 3 {
-        Some((first, count))
-    } else {
-        None
-    }
-}
-
-fn is_closing_fence(line: &str, fence_char: char, min_len: usize) -> bool {
-    let trimmed = line.trim();
-    if trimmed.len() < min_len {
-        return false;
-    }
-    trimmed.chars().all(|c| c == fence_char)
 }

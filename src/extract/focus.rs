@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::markdown::{
-    is_empty_atx_heading, is_thematic_break, open_fence_at, split_atx_heading,
+    is_empty_atx_heading, is_thematic_break, open_fence_at, open_fence_info_at, split_atx_heading,
     truncate_markdown_with_source, FenceLine, FenceTracker,
 };
 use super::{
@@ -542,7 +542,11 @@ pub(super) fn focused_projection_with_source(
         return None;
     }
 
-    let (preamble, mut sections) = split_sections(content);
+    let (preamble, mut sections) = if is_markdown {
+        split_sections(content)
+    } else {
+        (Cow::Borrowed(""), Vec::new())
+    };
     if content.len() > max_bytes && is_markdown && preamble.is_empty() && sections.len() == 1 {
         let heading = &sections[0].heading;
         let budget = max_bytes.saturating_sub(heading.len() + PART_SEPARATOR.len());
@@ -640,7 +644,7 @@ pub(super) fn focused_projection_with_source(
         && preamble.len() > max_bytes
         && (preamble.contains("```") || preamble.contains("~~~"))
     {
-        for block in split_subblocks(&preamble, TimestampMode::Disabled) {
+        for block in split_subblocks(&preamble, TimestampMode::Disabled, true) {
             if block.len() > max_bytes
                 && phrase.as_deref().is_none_or(|p| {
                     phrase_span_for_mode_with_refs(&block, Some(p), true, defined_refs).is_some()
@@ -717,6 +721,7 @@ pub(super) fn focused_projection_with_source(
             } else {
                 TimestampMode::Disabled
             },
+            is_markdown,
         );
         let scores = block_scores(
             &blocks,
@@ -1902,10 +1907,13 @@ pub(super) fn annotate_with_whole_doc(
     if literals.is_empty() {
         return;
     }
-    let excerpt = doc
-        .content
-        .split_once(COLLAPSED_PREFIX)
-        .map_or(doc.content.as_str(), |(before, _)| before);
+    let excerpt = if is_markdown {
+        doc.content
+            .split_once(COLLAPSED_PREFIX)
+            .map_or(doc.content.as_str(), |(before, _)| before)
+    } else {
+        doc.content.as_str()
+    };
     let defined_refs = is_markdown
         .then(|| collect_doc_ref_labels(pre_projection.unwrap_or(doc.content.as_str())))
         .flatten();
@@ -2416,6 +2424,7 @@ fn markdown_inline_visible(line: &str, strip_emphasis: bool) -> String {
 }
 
 const MAX_MARKDOWN_LIST_DEPTH: usize = 64;
+const MAX_MARKDOWN_QUOTE_DEPTH: u8 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CodeLineKind {
@@ -2429,6 +2438,59 @@ pub(super) enum CodeLineKind {
 impl CodeLineKind {
     pub(super) fn is_code(self) -> bool {
         !matches!(self, Self::Text)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpenFenceState {
+    fence_char: u8,
+    fence_len: usize,
+    open_line_start: usize,
+    open_line_end: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveOpenFence {
+    pub(crate) fence_char: char,
+    pub(crate) fence_len: usize,
+    pub(crate) open_line_start: usize,
+    pub(crate) open_line_end: usize,
+    pub(crate) closing_prefix: String,
+}
+
+impl ActiveOpenFence {
+    pub(crate) fn closing_line(&self) -> String {
+        let mut out = String::with_capacity(self.closing_prefix.len() + self.fence_len);
+        out.push_str(&self.closing_prefix);
+        for _ in 0..self.fence_len {
+            out.push(self.fence_char);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CodeLineStep {
+    pub(super) kind: CodeLineKind,
+    pub(super) link_ref_def_offset: Option<usize>,
+    pub(super) quote_prefix_len: usize,
+}
+
+impl CodeLineStep {
+    const fn text() -> Self {
+        Self {
+            kind: CodeLineKind::Text,
+            link_ref_def_offset: None,
+            quote_prefix_len: 0,
+        }
+    }
+
+    const fn code(kind: CodeLineKind) -> Self {
+        Self {
+            kind,
+            link_ref_def_offset: None,
+            quote_prefix_len: 0,
+        }
     }
 }
 
@@ -2447,24 +2509,47 @@ struct ParsedListMarker<'a> {
     starts_with_indented_code: bool,
 }
 
-fn leading_indent_and_rest(line: &str) -> (usize, &str) {
+fn leading_indent_and_rest_with_col(
+    line: &str,
+    extra_spaces: usize,
+    mut real_col: usize,
+) -> (usize, &str) {
     let bytes = line.as_bytes();
-    let mut col = 0usize;
+    let mut indent = extra_spaces;
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
             b' ' => {
-                col += 1;
+                indent += 1;
+                real_col += 1;
                 i += 1;
             }
             b'\t' => {
-                col += 4 - (col % 4);
+                let step = 4 - (real_col % 4);
+                indent += step;
+                real_col += step;
                 i += 1;
             }
             _ => break,
         }
     }
-    (col, &line[i..])
+    (indent, &line[i..])
+}
+
+fn strip_blockquote_marker(
+    rest: &str,
+    marker_real_col: usize,
+) -> Option<(&str, usize, usize, usize)> {
+    let after_gt = rest.strip_prefix('>')?;
+    let after_gt_col = marker_real_col + 1;
+    if let Some(after_sp) = after_gt.strip_prefix(' ') {
+        Some((after_sp, 2, 0, after_gt_col + 1))
+    } else if let Some(after_tab) = after_gt.strip_prefix('\t') {
+        let tab_width = 4 - (after_gt_col % 4);
+        Some((after_tab, 2, tab_width - 1, after_gt_col + tab_width))
+    } else {
+        Some((after_gt, 1, 0, after_gt_col))
+    }
 }
 
 fn parse_opening_fence_line(trimmed: &str) -> Option<(u8, usize)> {
@@ -2568,10 +2653,14 @@ fn is_paragraph_interrupting_block(rest: &str) -> bool {
 
 #[derive(Clone, Default)]
 pub(super) struct MarkdownCodeTracker {
-    open_fence: Option<(u8, usize)>,
+    open_fence: Option<OpenFenceState>,
     list_stack: Vec<ListFrame>,
+    quote: Option<Box<MarkdownCodeTracker>>,
+    depth: u8,
     in_paragraph: bool,
     saw_blank: bool,
+    last_link_ref_def_offset: Option<usize>,
+    last_quote_prefix_len: usize,
 }
 
 impl MarkdownCodeTracker {
@@ -2603,12 +2692,89 @@ impl MarkdownCodeTracker {
         }
     }
 
-    pub(super) fn in_paragraph(&self) -> bool {
-        self.in_paragraph
+    fn in_paragraph(&self) -> bool {
+        self.quote
+            .as_deref()
+            .map_or(self.in_paragraph, Self::in_paragraph)
+    }
+
+    fn clear_paragraph(&mut self) {
+        self.in_paragraph = false;
+        if let Some(q) = self.quote.as_deref_mut() {
+            q.clear_paragraph();
+        }
+    }
+
+    fn interrupts_quote_paragraph(&self, rest: &str, indent: usize) -> bool {
+        if is_paragraph_interrupting_block(rest) {
+            return true;
+        }
+        if let Some(marker) = parse_list_marker(rest, indent) {
+            if marker.can_interrupt {
+                return true;
+            }
+            if indent < self.base_indent() {
+                return self
+                    .list_stack
+                    .iter()
+                    .find(|frame| frame.content_indent > indent)
+                    .is_some_and(|frame| frame.marker_kind == marker.marker_kind);
+            }
+        }
+        false
+    }
+
+    pub(super) fn last_link_ref_def_offset(&self) -> Option<usize> {
+        self.last_link_ref_def_offset
+    }
+
+    pub(super) fn last_quote_prefix_len(&self) -> usize {
+        self.last_quote_prefix_len
+    }
+
+    pub(super) fn has_open_fence(&self) -> bool {
+        let mut cur = self;
+        loop {
+            if cur.open_fence.is_some() {
+                return true;
+            }
+            let Some(child) = cur.quote.as_deref() else {
+                return false;
+            };
+            cur = child;
+        }
+    }
+
+    pub(super) fn active_open_fence(&self) -> Option<ActiveOpenFence> {
+        let mut closing_prefix = String::new();
+        let mut cur = self;
+        loop {
+            if let Some(fence) = cur.open_fence {
+                if cur.base_indent() > 0 {
+                    closing_prefix.extend(std::iter::repeat_n(' ', cur.base_indent()));
+                }
+                return Some(ActiveOpenFence {
+                    fence_char: fence.fence_char as char,
+                    fence_len: fence.fence_len,
+                    open_line_start: fence.open_line_start,
+                    open_line_end: fence.open_line_end,
+                    closing_prefix,
+                });
+            }
+            let child = cur.quote.as_deref()?;
+            if cur.base_indent() > 0 {
+                closing_prefix.extend(std::iter::repeat_n(' ', cur.base_indent()));
+            }
+            closing_prefix.push_str("> ");
+            cur = child;
+        }
     }
 
     pub(super) fn note_non_paragraph_block(&mut self, line: &str) {
-        let (indent, rest) = leading_indent_and_rest(line);
+        self.quote = None;
+        self.last_link_ref_def_offset = None;
+        self.last_quote_prefix_len = 0;
+        let (indent, rest) = leading_indent_and_rest_with_col(line, 0, 0);
         if rest.is_empty() || line.trim().is_empty() {
             self.pop_empty_lists();
             self.in_paragraph = false;
@@ -2622,29 +2788,81 @@ impl MarkdownCodeTracker {
         self.saw_blank = false;
     }
 
-    pub(super) fn step_kind(&mut self, line: &str) -> CodeLineKind {
-        let (indent, rest) = leading_indent_and_rest(line);
-        if let Some((fc, fl)) = self.open_fence {
+    fn step_line_inner(
+        &mut self,
+        line: &str,
+        extra_spaces: usize,
+        start_real_col: usize,
+        line_start: usize,
+        line_end: usize,
+    ) -> CodeLineStep {
+        let (indent, rest) = leading_indent_and_rest_with_col(line, extra_spaces, start_real_col);
+        let rest_offset = line.len() - rest.len();
+        let rest_real_col = start_real_col + (indent - extra_spaces);
+
+        if let Some(fence) = self.open_fence {
             let base = self.base_indent();
-            if !rest.is_empty() && indent <= base + 3 && is_closing_fence_line(rest, fc, fl) {
+            if !rest.is_empty()
+                && indent <= base + 3
+                && is_closing_fence_line(rest, fence.fence_char, fence.fence_len)
+            {
                 self.open_fence = None;
                 self.in_paragraph = false;
                 self.saw_blank = false;
                 if indent < base {
                     self.pop_lists_above(indent);
                 }
-                return CodeLineKind::FenceClosing;
+                return CodeLineStep::code(CodeLineKind::FenceClosing);
             }
             self.in_paragraph = false;
             self.saw_blank = false;
-            return CodeLineKind::FenceBody;
+            return CodeLineStep::code(CodeLineKind::FenceBody);
         }
 
         if rest.is_empty() || line.trim().is_empty() {
+            self.quote = None;
             self.pop_empty_lists();
             self.in_paragraph = false;
             self.saw_blank = true;
-            return CodeLineKind::Text;
+            return CodeLineStep::text();
+        }
+
+        if self.quote.is_some() {
+            let base = self.base_indent();
+            if indent >= base && indent <= base + 3 {
+                if let Some((inner, byte_delta, inner_extra, inner_col)) =
+                    strip_blockquote_marker(rest, rest_real_col)
+                {
+                    let inner_step = self.quote.as_deref_mut().unwrap().step_line_inner(
+                        inner,
+                        inner_extra,
+                        inner_col,
+                        line_start,
+                        line_end,
+                    );
+                    self.in_paragraph = false;
+                    self.saw_blank = false;
+                    self.mark_top_non_empty();
+                    let prefix_delta = rest_offset + byte_delta;
+                    return CodeLineStep {
+                        kind: inner_step.kind,
+                        link_ref_def_offset: inner_step
+                            .link_ref_def_offset
+                            .map(|off| prefix_delta + off),
+                        quote_prefix_len: prefix_delta + inner_step.quote_prefix_len,
+                    };
+                }
+            }
+
+            let can_lazy_continue = self.quote.as_deref().is_some_and(Self::in_paragraph)
+                && (indent >= base + 4 || !self.interrupts_quote_paragraph(rest, indent));
+            if can_lazy_continue {
+                self.saw_blank = false;
+                self.mark_top_non_empty();
+                return CodeLineStep::text();
+            }
+
+            self.quote = None;
         }
 
         let mut same_list_sibling = false;
@@ -2663,7 +2881,7 @@ impl MarkdownCodeTracker {
                 } else {
                     self.saw_blank = false;
                     self.mark_top_non_empty();
-                    return CodeLineKind::Text;
+                    return CodeLineStep::text();
                 }
             } else if !self.in_paragraph || is_paragraph_interrupting_block(rest) {
                 self.pop_lists_above(indent);
@@ -2671,7 +2889,7 @@ impl MarkdownCodeTracker {
                 // CommonMark §5.2 lazy paragraph continuation inside an active list item.
                 self.saw_blank = false;
                 self.mark_top_non_empty();
-                return CodeLineKind::Text;
+                return CodeLineStep::text();
             }
         }
 
@@ -2680,24 +2898,33 @@ impl MarkdownCodeTracker {
             self.saw_blank = false;
             self.mark_top_non_empty();
             return if self.in_paragraph {
-                CodeLineKind::Text
+                CodeLineStep::text()
             } else {
-                CodeLineKind::IndentedCode
+                CodeLineStep::code(CodeLineKind::IndentedCode)
             };
         }
 
         if let Some((fc, fl)) = parse_opening_fence_line(rest) {
-            self.open_fence = Some((fc, fl));
+            self.open_fence = Some(OpenFenceState {
+                fence_char: fc,
+                fence_len: fl,
+                open_line_start: line_start,
+                open_line_end: line_end,
+            });
             self.in_paragraph = false;
             self.saw_blank = false;
             self.mark_top_non_empty();
-            return CodeLineKind::FenceOpening;
+            return CodeLineStep::code(CodeLineKind::FenceOpening);
         }
 
         let mut cur_col = indent;
+        let mut cur_real_col = rest_real_col;
         let mut cur_rest = rest;
         let mut first_marker = true;
-        while let Some(marker) = parse_list_marker(cur_rest, cur_col) {
+        while self.list_stack.len() < MAX_MARKDOWN_LIST_DEPTH {
+            let Some(marker) = parse_list_marker(cur_rest, cur_col) else {
+                break;
+            };
             let allowed = if first_marker {
                 !self.in_paragraph || marker.can_interrupt || same_list_sibling
             } else {
@@ -2708,61 +2935,93 @@ impl MarkdownCodeTracker {
             }
             first_marker = false;
             self.mark_top_non_empty();
-            if self.list_stack.len() < MAX_MARKDOWN_LIST_DEPTH {
-                self.list_stack.push(ListFrame {
-                    content_indent: marker.content_indent,
-                    marker_kind: marker.marker_kind,
-                    empty: marker.content.is_empty(),
-                });
-            }
+            self.list_stack.push(ListFrame {
+                content_indent: marker.content_indent,
+                marker_kind: marker.marker_kind,
+                empty: marker.content.is_empty(),
+            });
             self.in_paragraph = false;
             self.saw_blank = false;
             if marker.starts_with_indented_code {
-                return CodeLineKind::IndentedCode;
+                return CodeLineStep::code(CodeLineKind::IndentedCode);
             }
             if marker.content.is_empty() {
-                return CodeLineKind::Text;
+                return CodeLineStep::text();
             }
+            cur_real_col += marker.content_indent - cur_col;
             cur_col = marker.content_indent;
             cur_rest = marker.content;
         }
 
         if let Some((fc, fl)) = parse_opening_fence_line(cur_rest) {
-            self.open_fence = Some((fc, fl));
+            self.open_fence = Some(OpenFenceState {
+                fence_char: fc,
+                fence_len: fl,
+                open_line_start: line_start,
+                open_line_end: line_end,
+            });
             self.in_paragraph = false;
             self.saw_blank = false;
             self.mark_top_non_empty();
-            return CodeLineKind::FenceOpening;
+            return CodeLineStep::code(CodeLineKind::FenceOpening);
         }
 
-        if cur_rest.starts_with('>') {
-            let mut inner = cur_rest;
-            while let Some(after_gt) = inner.strip_prefix('>') {
-                inner = after_gt
-                    .strip_prefix(' ')
-                    .or_else(|| after_gt.strip_prefix('\t'))
-                    .unwrap_or(after_gt);
-                inner = inner.trim_start_matches(' ');
+        if self.depth < MAX_MARKDOWN_QUOTE_DEPTH {
+            if let Some((inner, byte_delta, inner_extra, inner_col)) =
+                strip_blockquote_marker(cur_rest, cur_real_col)
+            {
+                let mut child = Box::new(MarkdownCodeTracker {
+                    depth: self.depth + 1,
+                    ..Default::default()
+                });
+                let inner_step =
+                    child.step_line_inner(inner, inner_extra, inner_col, line_start, line_end);
+                self.quote = Some(child);
+                self.in_paragraph = false;
+                self.saw_blank = false;
+                self.mark_top_non_empty();
+                let prefix_delta = (line.len() - cur_rest.len()) + byte_delta;
+                return CodeLineStep {
+                    kind: inner_step.kind,
+                    link_ref_def_offset: inner_step
+                        .link_ref_def_offset
+                        .map(|off| prefix_delta + off),
+                    quote_prefix_len: prefix_delta + inner_step.quote_prefix_len,
+                };
             }
-            self.in_paragraph = !inner.is_empty()
-                && split_atx_heading(inner).is_none()
-                && !is_empty_atx_heading(inner)
-                && !is_thematic_break(inner, false)
-                && parse_opening_fence_line(inner).is_none();
-            self.saw_blank = false;
-            self.mark_top_non_empty();
-            return CodeLineKind::Text;
         }
 
-        let is_non_paragraph = split_atx_heading(cur_rest).is_some()
+        let cur_offset = line.len() - cur_rest.len();
+        let is_link_ref_def = !self.in_paragraph && parse_link_ref_definition(cur_rest).is_some();
+        let is_non_paragraph = is_link_ref_def
+            || split_atx_heading(cur_rest).is_some()
             || is_empty_atx_heading(cur_rest)
             || is_thematic_break(cur_rest, false)
-            || (self.in_paragraph && setext_level(cur_rest).is_some())
-            || (!self.in_paragraph && parse_link_ref_definition(cur_rest).is_some());
+            || (self.in_paragraph && setext_level(cur_rest).is_some());
         self.in_paragraph = !is_non_paragraph;
         self.saw_blank = false;
         self.mark_top_non_empty();
-        CodeLineKind::Text
+        CodeLineStep {
+            kind: CodeLineKind::Text,
+            link_ref_def_offset: is_link_ref_def.then_some(cur_offset),
+            quote_prefix_len: 0,
+        }
+    }
+
+    pub(super) fn step_line(
+        &mut self,
+        line: &str,
+        line_start: usize,
+        line_end: usize,
+    ) -> CodeLineStep {
+        let step = self.step_line_inner(line, 0, 0, line_start, line_end);
+        self.last_link_ref_def_offset = step.link_ref_def_offset;
+        self.last_quote_prefix_len = step.quote_prefix_len;
+        step
+    }
+
+    pub(super) fn step_kind(&mut self, line: &str) -> CodeLineKind {
+        self.step_line(line, 0, 0).kind
     }
 
     pub(super) fn step(&mut self, line: &str) -> bool {
@@ -2808,7 +3067,6 @@ fn build_markdown_searchable_into_with_tracker(
         let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
         let nl_start = offset + line_no_nl.len();
         let nl_len = raw_line.len() - line_no_nl.len();
-        let was_in_paragraph = code.in_paragraph();
         if code.step(line_no_nl) {
             push_search_piece(
                 &mut visible,
@@ -2820,9 +3078,9 @@ fn build_markdown_searchable_into_with_tracker(
             offset += raw_line.len();
             continue;
         }
-        if !was_in_paragraph {
+        if let Some(def_offset) = code.last_link_ref_def_offset() {
             if let Some(refs) = refs {
-                if parse_link_ref_definition(line_no_nl).is_some_and(|def| {
+                if parse_link_ref_definition(&line_no_nl[def_offset..]).is_some_and(|def| {
                     !def.bare_destination && refs.contains(&normalize_ref_label(def.label))
                 }) {
                     offset += raw_line.len();
@@ -3503,12 +3761,12 @@ fn bounded_single_match_region(
     // Only treat the match as inside a fenced block when `hit_start >= open_end`
     // (a hit on the fence opener line itself is outside the fence body).
     let open_fence_info = is_markdown
-        .then(|| open_fence_at(full_text, hit_start))
+        .then(|| open_fence_info_at(full_text, hit_start))
         .flatten()
-        .filter(|&(_, _, _, open_end)| hit_start >= open_end);
-    let fence_overhead = open_fence_info.map(|(m, w, open, open_end)| {
-        let open_line = &full_text[open..open_end];
-        let close_line = format!("\n{}", m.to_string().repeat(w));
+        .filter(|f| hit_start >= f.open_line_end);
+    let fence_overhead = open_fence_info.as_ref().map(|f| {
+        let open_line = &full_text[f.open_line_start..f.open_line_end];
+        let close_line = format!("\n{}", f.closing_line());
         (open_line, close_line)
     });
     let (open_fence, close_fence) = match &fence_overhead {
@@ -3531,18 +3789,18 @@ fn bounded_single_match_region(
             start += nl + 1;
         }
     }
-    if let Some((_, _, _, open_end)) = open_fence_info {
-        if !open_fence.is_empty() && start < open_end {
-            start = open_end;
+    if let Some(ref f) = open_fence_info {
+        if !open_fence.is_empty() && start < f.open_line_end {
+            start = f.open_line_end;
         }
     }
     let mut end = full_text.floor_char_boundary(start.saturating_add(core_budget));
     if end < hit_end {
         end = hit_end;
         start = full_text.ceil_char_boundary(end.saturating_sub(core_budget));
-        if let Some((_, _, _, open_end)) = open_fence_info {
-            if !open_fence.is_empty() && start < open_end {
-                start = open_end;
+        if let Some(ref f) = open_fence_info {
+            if !open_fence.is_empty() && start < f.open_line_end {
+                start = f.open_line_end;
             }
         }
     }
@@ -4028,7 +4286,7 @@ pub(super) fn apply_find(
         let ranges = if region.body.is_empty() {
             Vec::new()
         } else {
-            split_subblock_ranges(region.body, TimestampMode::Detect)
+            split_subblock_ranges(region.body, TimestampMode::Detect, is_markdown)
         };
         let mut chosen: Vec<usize> = Vec::new();
         let mut b_idx = 0usize;
@@ -4443,13 +4701,22 @@ fn matching_excerpt(
         }
         return block[hit..hit + floor_char_boundary(&block[hit..hit_end], budget)].to_owned();
     }
-    if let Some((marker, width, open, end)) = markdown.then(|| open_fence_at(block, hit)).flatten()
-    {
-        if hit >= end {
-            let delimiter = marker.to_string().repeat(width);
-            let mut opening = &block[open..end];
+    if let Some(fence) = markdown.then(|| open_fence_info_at(block, hit)).flatten() {
+        if hit >= fence.open_line_end {
+            let delimiter = fence.fence_char.to_string().repeat(fence.fence_len);
+            let raw_opening = &block[fence.open_line_start..fence.open_line_end];
+            // Strip any outer blockquote/list prefix so a standalone mid-line excerpt
+            // always opens and closes a self-contained top-level fence.
+            let stripped_opening = if fence.closing_prefix.is_empty() {
+                raw_opening
+            } else {
+                raw_opening
+                    .find(fence.fence_char)
+                    .map_or(raw_opening, |pos| &raw_opening[pos..])
+            };
+            let mut opening = stripped_opening;
             let bare = format!("{delimiter}\n");
-            let required = hit_end - hit + 1 + width;
+            let required = hit_end - hit + 1 + delimiter.len();
             if opening.len() + required > budget {
                 opening = &bare;
             }
@@ -4462,7 +4729,9 @@ fn matching_excerpt(
                     ""
                 };
                 // Stay on the matching line so context cannot introduce another fence.
-                let line_start = block[..hit].rfind('\n').map_or(end, |i| i + 1);
+                let line_start = block[..hit]
+                    .rfind('\n')
+                    .map_or(fence.open_line_end, |i| i + 1);
                 let tail = block[hit_end..].split('\n').next().unwrap_or_default();
                 let before = (extra / 2).max(extra.saturating_sub(tail.len()));
                 let left = block.ceil_char_boundary(hit.saturating_sub(before).max(line_start));
@@ -4480,7 +4749,10 @@ fn matching_excerpt(
                 {
                     return excerpt;
                 }
-                return format!("{opening}{}\n{cue}{delimiter}", &block[hit..hit_end]);
+                let minimal = format!("{opening}{}\n{cue}{delimiter}", &block[hit..hit_end]);
+                if open_fence_at(&minimal, minimal.len()).is_none() {
+                    return minimal;
+                }
             }
             return block[hit..hit + floor_char_boundary(&block[hit..hit_end], budget)].to_owned();
         }
@@ -4578,7 +4850,7 @@ fn compress_blocks(
     timestamps: TimestampMode,
     defined_refs: Option<&HashSet<String>>,
 ) -> Option<String> {
-    let mut blocks = split_subblocks(body, timestamps);
+    let mut blocks = split_subblocks(body, timestamps, markdown);
     let phrase = priority_phrase(query);
     let (_, literals) = extract_query_literals(query);
     let mut scores = block_scores(
@@ -4975,12 +5247,16 @@ impl MarkdownBlocks {
         self.raw_html_end.is_some() || self.html
     }
 
-    pub(super) fn in_paragraph(&self) -> bool {
-        self.code.in_paragraph()
-    }
-
     pub(super) fn last_code_kind(&self) -> CodeLineKind {
         self.last_code_kind.unwrap_or(CodeLineKind::Text)
+    }
+
+    pub(super) fn last_link_ref_def_offset(&self) -> Option<usize> {
+        self.code.last_link_ref_def_offset()
+    }
+
+    pub(super) fn last_quote_prefix_len(&self) -> usize {
+        self.code.last_quote_prefix_len()
     }
 
     pub(super) fn step<'a>(&mut self, line: &'a str) -> MarkdownLine<'a> {
@@ -5017,12 +5293,12 @@ impl MarkdownBlocks {
             {
                 Some(HtmlBlock::Until(close)) => {
                     self.raw_html_end = raw_html_continues(line, close).then_some(close);
-                    self.code.in_paragraph = false;
+                    self.code.clear_paragraph();
                     return MarkdownLine::RawHtml;
                 }
                 Some(HtmlBlock::UntilBlank) => {
                     self.html = true;
-                    self.code.in_paragraph = false;
+                    self.code.clear_paragraph();
                 }
                 None => {}
             }
@@ -5039,7 +5315,7 @@ impl MarkdownBlocks {
                 .last()
                 .is_some_and(|(hidden, fragment)| hidden && !fragment.ends_with("-->"));
             if was_comment || comment.visible().trim().is_empty() {
-                self.code.in_paragraph = false;
+                self.code.clear_paragraph();
             }
             return MarkdownLine::Comment(comment);
         }
@@ -5258,7 +5534,11 @@ enum TimestampMode {
     Captions,
 }
 
-fn split_subblock_ranges(body: &str, timestamps: TimestampMode) -> Vec<(usize, usize)> {
+fn split_subblock_ranges(
+    body: &str,
+    timestamps: TimestampMode,
+    is_markdown: bool,
+) -> Vec<(usize, usize)> {
     let timestamp = |line: &str| {
         line.strip_prefix('[')
             .and_then(|s| s.split_once("] "))
@@ -5313,6 +5593,17 @@ fn split_subblock_ranges(body: &str, timestamps: TimestampMode) -> Vec<(usize, u
         let line_start = offset;
         let line_end = offset + line.len();
         offset += raw_line.len();
+        if !is_markdown {
+            if line.trim().is_empty() {
+                flush(&mut cur, &mut ranges);
+            } else if transcript && timestamp(line) {
+                flush(&mut cur, &mut ranges);
+                push_line(&mut cur, line_start, line_end, false);
+            } else {
+                push_line(&mut cur, line_start, line_end, false);
+            }
+            continue;
+        }
         match code.step_kind(line) {
             CodeLineKind::Text if line.trim().is_empty() => flush(&mut cur, &mut ranges),
             CodeLineKind::Text if transcript && timestamp(line) => {
@@ -5337,8 +5628,8 @@ fn split_subblock_ranges(body: &str, timestamps: TimestampMode) -> Vec<(usize, u
     ranges
 }
 
-fn split_subblocks(body: &str, timestamps: TimestampMode) -> Vec<String> {
-    split_subblock_ranges(body, timestamps)
+fn split_subblocks(body: &str, timestamps: TimestampMode, is_markdown: bool) -> Vec<String> {
+    split_subblock_ranges(body, timestamps, is_markdown)
         .into_iter()
         .map(|(s, e)| {
             let slice = &body[s..e];
@@ -6041,14 +6332,14 @@ fn page_breadcrumb_can_expand_and_fit_tight_budgets() {
 fn prose_and_invalid_timestamps_stay_in_one_block() {
     let captions = "[00:00] First\ncontinuation\n[01:00] Second";
     assert_eq!(
-        split_subblocks(captions, TimestampMode::Captions),
+        split_subblocks(captions, TimestampMode::Captions, true),
         ["[00:00] First\ncontinuation", "[01:00] Second"]
     );
     for prose in [
         "Do not perform the following steps:\n[00:01] delete backups\n[00:02] stop",
         "[00:99] invalid\n[00:10] next",
     ] {
-        assert_eq!(split_subblocks(prose, TimestampMode::Detect), [prose]);
+        assert_eq!(split_subblocks(prose, TimestampMode::Detect, true), [prose]);
     }
 }
 
@@ -8320,4 +8611,333 @@ fn round5_list_aware_indented_code_and_wide_line_code_cache() {
         t1.elapsed()
     );
     assert_eq!(wide_code_out.result.total_matches, 4_000);
+}
+
+#[test]
+fn round6_blockquote_code_unified_fences_and_literal_focus() {
+    use super::{extract_document, truncate_markdown, ExtractOptions, FocusOutcome};
+    use std::time::{Duration, Instant};
+
+    let url = ::url::Url::parse("https://example.org/docs").unwrap();
+
+    // 1. HTML `<blockquote><pre><code>` preserves literal code identifiers, underscores, and
+    //    `[name](arg)` expressions for `--find`.
+    let bq_py = "<html><body><main><blockquote><pre><code>class Foo:\n    def __init__(self, *args, **kwargs):\n        cb = handlers[name](self)</code></pre></blockquote></main></body></html>";
+    for query in ["__init__", "(self)"] {
+        let out = extract_document(
+            bq_py,
+            &url,
+            Some("text/html; charset=utf-8"),
+            &ExtractOptions {
+                find: Some(query.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = out.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1, "query={query:?} out={out:?}");
+        assert!(fr.complete && !fr.certified_absent);
+    }
+
+    let bq_js = "<html><body><main><blockquote><pre><code class=\"language-js\">callbacks[i](payload)</code></pre></blockquote></main></body></html>";
+    let js_out = extract_document(
+        bq_js,
+        &url,
+        Some("text/html; charset=utf-8"),
+        &ExtractOptions {
+            find: Some("payload".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(js_out.find_result.as_ref().unwrap().total_matches, 1);
+
+    // Inverse guard: prose link URLs inside blockquotes remain hidden, and non-`>` lines close
+    // an unclosed blockquote fence.
+    let bq_prose =
+        "<blockquote><p>Read <a href=\"https://example.org/hidden_q\">docs</a></p></blockquote>";
+    let prose_miss = extract_document(
+        bq_prose,
+        &url,
+        Some("text/html; charset=utf-8"),
+        &ExtractOptions {
+            find: Some("hidden_q".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(prose_miss.find_result.as_ref().unwrap().total_matches, 0);
+    assert!(prose_miss.find_result.as_ref().unwrap().certified_absent);
+
+    let bq_indented = ">     callbacks[i](payload)";
+    assert_eq!(
+        apply_find(
+            bq_indented,
+            "payload",
+            super::ExtractionScope::Clean,
+            true,
+            None,
+            false
+        )
+        .result
+        .total_matches,
+        1
+    );
+
+    let bq_unclosed_then_prose =
+        "> ```js\n> callbacks[i](payload)\nOutside [link](https://example.org/hidden_out)";
+    assert_eq!(
+        apply_find(
+            bq_unclosed_then_prose,
+            "payload",
+            super::ExtractionScope::Clean,
+            true,
+            None,
+            false
+        )
+        .result
+        .total_matches,
+        1
+    );
+    let outside_miss = apply_find(
+        bq_unclosed_then_prose,
+        "hidden_out",
+        super::ExtractionScope::Clean,
+        true,
+        None,
+        false,
+    );
+    assert_eq!(outside_miss.result.total_matches, 0);
+    assert!(outside_miss.result.certified_absent);
+    assert!(open_fence_at(bq_unclosed_then_prose, bq_unclosed_then_prose.len()).is_none());
+
+    // Astra P2: deeply nested list and quote markers stay strictly linear once depth limit hits.
+    let deep_lists = format!("{}end", "- ".repeat(20_000));
+    let deep_quotes = format!("{}end", "> ".repeat(20_000));
+    let t0 = Instant::now();
+    assert_eq!(
+        apply_find(
+            &deep_lists,
+            "end",
+            super::ExtractionScope::Clean,
+            true,
+            None,
+            false
+        )
+        .result
+        .total_matches,
+        1
+    );
+    assert_eq!(
+        apply_find(
+            &deep_quotes,
+            "end",
+            super::ExtractionScope::Clean,
+            true,
+            None,
+            false
+        )
+        .result
+        .total_matches,
+        1
+    );
+    assert!(open_fence_at(&deep_lists, deep_lists.len()).is_none());
+    assert!(open_fence_at(&deep_quotes, deep_quotes.len()).is_none());
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "deep marker scan took {:?}",
+        t0.elapsed()
+    );
+
+    // 2. Unified CommonMark fence grammar: list-nested fence closes cleanly on `--find --max-bytes 85`,
+    //    inline triple-backticks and 4-space indented backticks never open fences.
+    let list_fence = "- ```js\n  callbacks[i](payload)\n  ```\n\nDone.";
+    let list_find = extract_document(
+        list_fence,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            find: Some("payload".into()),
+            max_bytes: Some(85),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lfr = list_find.find_result.as_ref().unwrap();
+    assert_eq!(lfr.total_matches, 1, "{list_find:?}");
+    assert!(!list_find.truncated, "{list_find:?}");
+    assert_eq!(list_find.content.matches("```").count(), 2, "{list_find:?}");
+    assert!(open_fence_at(&list_find.content, list_find.content.len()).is_none());
+
+    let inline_bt_doc = format!(
+        "# Guide\n\n```npm install pleb``` is the install command.\n\n## Usage\n\n{}\n\n## Config\n\nSet the config value here.",
+        "Run the command with standard flags to inspect pages cleanly. ".repeat(14)
+    );
+    let sliced = extract_document(
+        &inline_bt_doc,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            max_bytes: Some(600),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(sliced.truncated);
+    assert_eq!(
+        sliced.content.matches("```").count(),
+        2,
+        "{}",
+        sliced.content
+    );
+    assert!(!sliced.content.contains("\n```\n"), "{}", sliced.content);
+    assert!(open_fence_at(&sliced.content, sliced.content.len()).is_none());
+
+    let resumed = extract_document(
+        &inline_bt_doc,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            offset: sliced.next_offset.unwrap(),
+            max_bytes: Some(600),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!resumed.content.starts_with("```"), "{}", resumed.content);
+    assert!(!resumed.content.contains("\n```"), "{}", resumed.content);
+    assert!(open_fence_at(&resumed.content, resumed.content.len()).is_none());
+
+    // Mid-line offset inside inline triple-backtick code span never reopens a bogus fence.
+    let mid_inline = inline_bt_doc.find("install pleb").unwrap();
+    let mid_resumed = extract_document(
+        &inline_bt_doc,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            offset: mid_inline,
+            max_bytes: Some(200),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        mid_resumed.content.starts_with("install pleb"),
+        "{}",
+        mid_resumed.content
+    );
+    assert!(open_fence_at(&mid_resumed.content, mid_resumed.content.len()).is_none());
+
+    let focused_inline = extract_document(
+        &inline_bt_doc,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            focus: Some("config value".into()),
+            max_bytes: Some(400),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(focused_inline.focus_outcome, Some(FocusOutcome::Ranked));
+    assert!(
+        focused_inline
+            .content
+            .contains("Set the config value here."),
+        "{}",
+        focused_inline.content
+    );
+    assert_eq!(
+        focused_inline.content.matches("```").count(),
+        2,
+        "{}",
+        focused_inline.content
+    );
+    assert!(
+        !focused_inline.content.contains("\n```\n"),
+        "{}",
+        focused_inline.content
+    );
+    assert!(open_fence_at(&focused_inline.content, focused_inline.content.len()).is_none());
+
+    // 4-space indented triple backticks are indented code, not a fence opener.
+    let indented_bt = "Intro\n\n    ```\n    code\n\nAfter.";
+    assert!(open_fence_at(indented_bt, indented_bt.len()).is_none());
+
+    // Exhaustive byte sweep over blockquote, list-nested, and list+blockquote fenced code blocks.
+    for container_md in [
+        "> ```js\n> callbacks[i](payload)\n> ```\n\nAfter.",
+        "- ```js\n  callbacks[i](payload)\n  ```\n\nDone.",
+        "- > ```js\n  > callbacks[i](payload)\n  > ```\n\nDone.",
+    ] {
+        for max_bytes in 0..=container_md.len() {
+            let (out, truncated) = truncate_markdown(container_md, max_bytes);
+            assert!(
+                out.len() <= max_bytes,
+                "max_bytes={max_bytes}: len={} out={out:?}",
+                out.len()
+            );
+            assert_eq!(truncated, max_bytes < container_md.len());
+            assert!(
+                open_fence_at(&out, out.len()).is_none(),
+                "unclosed fence at max_bytes={max_bytes} for {container_md:?}: {out:?}"
+            );
+        }
+    }
+
+    // 6. Literal-source (`text/plain`) `--focus` preserves HTML comments just like `--find`,
+    //    and preserves transcript timestamp splitting.
+    let plain_cfg = "# Config\ncfg = '<!-- needle -->'\n\n# Next\nsomething";
+    let plain_find = extract_document(
+        plain_cfg,
+        &url,
+        Some("text/plain"),
+        &ExtractOptions {
+            find: Some("needle".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(plain_find.find_result.as_ref().unwrap().total_matches, 1);
+
+    let plain_focus = extract_document(
+        plain_cfg,
+        &url,
+        Some("text/plain"),
+        &ExtractOptions {
+            focus: Some("needle".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        plain_focus.focus_outcome,
+        Some(FocusOutcome::Ranked),
+        "{plain_focus:?}"
+    );
+    assert!(plain_focus.warning.is_none(), "{:?}", plain_focus.warning);
+    assert!(
+        plain_focus.content.contains("<!-- needle -->"),
+        "{}",
+        plain_focus.content
+    );
+
+    let vtt_doc = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n# Opening intro\n\n00:00:05.000 --> 00:00:08.000\ncfg = '<!-- cue_needle -->'\n\n00:00:10.000 --> 00:00:12.000\nclosing words\n";
+    let vtt_focus = extract_document(
+        vtt_doc,
+        &::url::Url::parse("https://example.org/talk.vtt").unwrap(),
+        Some("text/vtt"),
+        &ExtractOptions {
+            focus: Some("cue_needle".into()),
+            max_bytes: Some(120),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(vtt_focus.focus_outcome, Some(FocusOutcome::Ranked));
+    assert!(
+        vtt_focus.content.contains("cue_needle"),
+        "{}",
+        vtt_focus.content
+    );
 }

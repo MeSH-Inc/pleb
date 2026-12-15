@@ -1283,10 +1283,11 @@ fn extract_document_parsed_inner(
             }
             let raw_content = match &title {
                 Some(t) if !starts_with_title_heading(trimmed_md, t) => {
+                    let heading = escape_md_link_brackets(t);
                     if trimmed_md.is_empty() {
-                        format!("# {t}")
+                        format!("# {heading}")
                     } else {
-                        format!("# {t}\n\n{trimmed_md}")
+                        format!("# {heading}\n\n{trimmed_md}")
                     }
                 }
                 _ => trimmed_md.to_string(),
@@ -1509,7 +1510,8 @@ pub fn merge_revealed_panels(
         match format {
             OutputFormat::Markdown => {
                 let hashes = "#".repeat(level);
-                appended.push_str(&format!("\n\n{hashes} {heading}\n\n{body}"));
+                let escaped_heading = escape_md_link_brackets(&heading);
+                appended.push_str(&format!("\n\n{hashes} {escaped_heading}\n\n{body}"));
             }
             OutputFormat::Text => {
                 appended.push_str(&format!("\n\n[{heading}]\n\n{body}"));
@@ -2129,16 +2131,25 @@ fn project_document(
         };
     }
 
-    let mut fence_prefix: Option<&str> = None;
+    let mut fence_prefix: Option<std::borrow::Cow<'_, str>> = None;
     if start > 0 && is_markdown {
-        if let Some((_, _, open_start, open_line_end)) =
-            markdown::open_fence_at(&working_str[..start], start)
-        {
-            if open_line_end < working_str.len() {
-                if start < open_line_end {
-                    start = open_line_end;
+        if let Some(fence) = markdown::open_fence_info_at(working_str, start) {
+            if fence.open_line_end < working_str.len() {
+                if start < fence.open_line_end {
+                    start = fence.open_line_end;
                 }
-                fence_prefix = Some(&working_str[open_start..open_line_end]);
+                let open_line = &working_str[fence.open_line_start..fence.open_line_end];
+                if fence.closing_prefix.contains('>')
+                    && start > 0
+                    && working_str.as_bytes()[start - 1] != b'\n'
+                {
+                    fence_prefix = Some(std::borrow::Cow::Owned(format!(
+                        "{open_line}{}",
+                        fence.closing_prefix
+                    )));
+                } else {
+                    fence_prefix = Some(std::borrow::Cow::Borrowed(open_line));
+                }
             }
         }
     }
@@ -2146,7 +2157,7 @@ fn project_document(
     let rem = &working_str[start..];
     match max_bytes {
         None => {
-            let (out, prefix_bytes) = match fence_prefix {
+            let (out, prefix_bytes) = match fence_prefix.as_deref() {
                 Some(fp) => (format!("{fp}{rem}"), fp.len()),
                 None => (rem.to_string(), 0),
             };
@@ -2163,25 +2174,26 @@ fn project_document(
             }
         }
         Some(max) if is_markdown => {
-            let (out, trunc, resume, delivered, prefix_bytes) = if let Some(fp) = fence_prefix {
-                let prefixed = format!("{fp}{rem}");
-                let (out, trunc, resume, delivered) =
-                    markdown::truncate_markdown_with_source(&prefixed, max);
-                (
-                    out,
-                    trunc,
-                    resume.saturating_sub(fp.len()),
-                    delivered.saturating_sub(fp.len()),
-                    delivered.min(fp.len()),
-                )
-            } else {
-                let (out, trunc, resume, delivered) = if options.focus.is_some() {
-                    markdown::truncate_focused_markdown(rem, max)
+            let (out, trunc, resume, delivered, prefix_bytes) =
+                if let Some(fp) = fence_prefix.as_deref() {
+                    let prefixed = format!("{fp}{rem}");
+                    let (out, trunc, resume, delivered) =
+                        markdown::truncate_markdown_with_source(&prefixed, max);
+                    (
+                        out,
+                        trunc,
+                        resume.saturating_sub(fp.len()),
+                        delivered.saturating_sub(fp.len()),
+                        delivered.min(fp.len()),
+                    )
                 } else {
-                    markdown::truncate_markdown_with_source(rem, max)
+                    let (out, trunc, resume, delivered) = if options.focus.is_some() {
+                        markdown::truncate_focused_markdown(rem, max)
+                    } else {
+                        markdown::truncate_markdown_with_source(rem, max)
+                    };
+                    (out, trunc, resume, delivered, 0)
                 };
-                (out, trunc, resume, delivered, 0)
-            };
             let next_offset =
                 (trunc && delivered > 0 && resume > 0 && start + resume < working_str.len())
                     .then_some(start + resume);
@@ -2282,7 +2294,11 @@ pub(crate) fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
 
 fn heading_matches_title(heading: &str, title: &str) -> bool {
     let title_trimmed = title.trim();
-    if heading.eq_ignore_ascii_case(title_trimmed) {
+    let visible_heading = focus::markdown_visible_text_cow(heading);
+    let matches_candidate = |cand: &str| {
+        heading.eq_ignore_ascii_case(cand) || visible_heading.eq_ignore_ascii_case(cand)
+    };
+    if matches_candidate(title_trimmed) {
         return true;
     }
     for sep in [" | ", " - ", " — ", " – ", " :: ", " · ", " • "] {
@@ -2290,7 +2306,7 @@ fn heading_matches_title(heading: &str, title: &str) -> bool {
             && title_trimmed
                 .split(sep)
                 .map(str::trim)
-                .any(|seg| !seg.is_empty() && heading.eq_ignore_ascii_case(seg))
+                .any(|seg| !seg.is_empty() && matches_candidate(seg))
         {
             return true;
         }
@@ -3508,4 +3524,43 @@ fn round5_literal_source_and_md_link_bracket_escaper() {
         escape_md_link_brackets("[3 items] and arr[0]"),
         std::borrow::Cow::Borrowed("[3 items] and arr[0]")
     ));
+}
+
+#[test]
+fn round6_html_title_markdown_bracket_escaping() {
+    let url = ::url::Url::parse("https://example.org/doc").unwrap();
+    let html = "<title>Check arr[i](payload)</title><p>Details</p>";
+    let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert_eq!(doc.title.as_deref(), Some("Check arr[i](payload)"));
+    assert!(
+        doc.content.starts_with(r"# Check arr\[i\](payload)"),
+        "{}",
+        doc.content
+    );
+
+    let find = extract_document(
+        html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            find: Some("payload".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fr = find.find_result.as_ref().unwrap();
+    assert_eq!(fr.total_matches, 1, "{find:?}");
+    assert!(fr.complete && !fr.certified_absent);
+
+    // Matching `<h1>` with link-like brackets does not emit a duplicate H1 heading.
+    let with_h1 = "<html><head><title>Check arr[i](payload)</title></head><body><main><h1>Check arr[i](payload)</h1><p>Details</p></main></body></html>";
+    let h1_doc =
+        extract_document(with_h1, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert_eq!(h1_doc.title.as_deref(), Some("Check arr[i](payload)"));
+    assert_eq!(
+        h1_doc.content.matches("payload").count(),
+        1,
+        "{}",
+        h1_doc.content
+    );
 }
