@@ -1,5 +1,10 @@
 # 47 — A smaller first research session for rc.6
 
+**Historical first pass.** The four article failures and the cancellation
+failure below were reproduced before the fixes. See [48](48-article-recovery.md)
+for the extraction comparison and [49](49-rc6-qualification.md) for the
+combined candidate and remaining gates.
+
 **Working scope after v1.0.0-rc.5.** This is a candidate plan and evidence log.
 [44](44-post-rc5-engineering-roadmap.md) orders the engineering work.
 [45](45-meta-hillclimb-protocol.md) defines the independent measures.
