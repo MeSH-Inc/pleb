@@ -47,6 +47,7 @@ hayro-syntax = { version = "0.7", default-features = false, features = ["std"] }
 hypher = { version = "0.1.8", default-features = false, features = ["english", "alloc"] }
 html5ever = "0.39"
 idna = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"

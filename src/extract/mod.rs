@@ -1,5 +1,6 @@
 pub mod axtree;
 pub mod charset;
+mod cmark;
 pub mod data;
 pub mod dom;
 pub mod feed;
@@ -2178,33 +2179,51 @@ fn project_document(
         };
     }
 
-    let mut fence_prefix: Option<std::borrow::Cow<'_, str>> = None;
+    let mut fence_prefix: Option<String> = None;
+    let mut owned_rem: Option<String> = None;
     if start > 0 && is_markdown {
-        if let Some(fence) = markdown::open_fence_info_at(working_str, start) {
-            if fence.open_line_end < working_str.len() {
-                if start < fence.open_line_end {
-                    start = fence.open_line_end;
-                }
-                fence_prefix = Some(markdown::reopen_fence_prefix(working_str, &fence, start));
-            }
-        } else if working_str.as_bytes()[start - 1] == b'\n' {
-            let line_end = working_str[start..]
-                .find('\n')
-                .map_or(working_str.len(), |n| start + n + 1);
-            let opener_line = &working_str[start..line_end];
-            if line_end < working_str.len()
-                && (opener_line.contains("```") || opener_line.contains("~~~"))
-            {
-                if let Some(fence) = markdown::open_fence_info_at(working_str, line_end) {
-                    if fence.open_line_start == start && !fence.container_preamble.is_empty() {
-                        fence_prefix = Some(std::borrow::Cow::Owned(fence.container_preamble));
+        let code_blocks = cmark::code_block_ranges(working_str);
+        if let Some(fence) = code_blocks.into_iter().find(|s| {
+            s.is_fenced
+                && s.open_line_start <= start
+                && (start <= s.close_line_start || (!s.is_closed() && start <= s.range.end))
+        }) {
+            let on_top_opener =
+                start == fence.open_line_start && !fence.is_nested_container(working_str);
+            if !on_top_opener && fence.open_line_end < working_str.len() {
+                let effective_start = start.max(fence.open_line_end);
+                let body_end = fence.close_line_start.max(effective_start);
+                let body = &working_str[effective_start..body_end];
+                let (open_line, close_line) = markdown::standalone_fence_lines(&fence, body);
+                start = effective_start;
+                fence_prefix = Some(open_line);
+                // If the original closing fence is nested (`> ~~~` or `>= 4` spaces),
+                // emit a standalone top-level closer so trailing prose parses cleanly.
+                if fence.is_closed() {
+                    let close_slice = &working_str[fence.close_line_start..fence.range.end];
+                    let close_indent = close_slice.bytes().take_while(|&b| b == b' ').count();
+                    let close_is_nested =
+                        close_indent >= 4 || close_slice[close_indent..].starts_with(['>', '\t']);
+                    if close_is_nested {
+                        let tail = &working_str[fence.range.end..];
+                        let sep = if body.is_empty() || body.ends_with('\n') {
+                            ""
+                        } else {
+                            "\n"
+                        };
+                        let nl = if close_slice.ends_with('\n') {
+                            "\n"
+                        } else {
+                            ""
+                        };
+                        owned_rem = Some(format!("{body}{sep}{close_line}{nl}{tail}"));
                     }
                 }
             }
         }
     }
 
-    let rem = &working_str[start..];
+    let rem = owned_rem.as_deref().unwrap_or(&working_str[start..]);
     match max_bytes {
         None => {
             let (out, prefix_bytes) = match fence_prefix.as_deref() {
@@ -3661,8 +3680,8 @@ fn round9_offset_landing_on_list_continuation_fence_opener_preserves_preamble() 
     .unwrap();
     assert!(!page2.truncated, "{page2:?}");
     assert!(
-        page2.content.starts_with("1.\n    ~~~js\n"),
-        "resumed page must prepend list-container preamble before `    ~~~js`:\n{:?}",
+        page2.content.starts_with("~~~js\n"),
+        "resumed page must open a standalone top-level fence:\n{:?}",
         page2.content
     );
     assert!(
@@ -3670,8 +3689,11 @@ fn round9_offset_landing_on_list_continuation_fence_opener_preserves_preamble() 
         "resumed page must keep the tilde fence balanced:\n{}",
         page2.content
     );
-    assert_eq!(page2.slice_origin.start_offset, next_offset);
-    assert_eq!(page2.slice_origin.prefix_bytes, "1.\n".len());
+    assert_eq!(
+        page2.slice_origin.start_offset,
+        expected_fence_start + "    ~~~js\n".len()
+    );
+    assert_eq!(page2.slice_origin.prefix_bytes, "~~~js\n".len());
     assert_eq!(
         page2.slice_origin.prefix_bytes + page2.slice_origin.source_bytes,
         page2.content.len()

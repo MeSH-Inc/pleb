@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
-use super::focus::{ActiveOpenFence, CodeLineKind, MarkdownCodeTracker};
+use super::cmark::{
+    code_block_at, code_block_ranges, open_fence_at as cmark_open_fence_at, CodeBlockSpan,
+};
 use super::{choose_boundary_cut, floor_char_boundary, TRUNCATED_SUFFIX};
 
 pub(super) fn is_compact_citation_anchor(raw_href: &str, core: &str) -> bool {
@@ -226,7 +228,7 @@ pub(super) fn truncate_markdown_with_source(
     };
 
     if let Some(fence) = open_fence_info_at(&md[..candidate_cut], candidate_cut) {
-        let closing_line = fence.closing_line();
+        let closing_line = fence.closing_line_in(md);
         let reserve = 1 + closing_line.len() + suffix.len();
         let fence_budget = max_bytes.saturating_sub(reserve);
         if candidate_cut <= fence.open_line_end || fence_budget <= fence.open_line_end {
@@ -257,7 +259,7 @@ pub(super) fn truncate_markdown_with_source(
         let mut out = String::with_capacity(prefix.len() + 1 + closing_line.len() + suffix.len());
         out.push_str(prefix);
         if let Some(prefix_fence) = open_fence_info_at(prefix, prefix.len()) {
-            let close = prefix_fence.closing_line();
+            let close = prefix_fence.closing_line_in(prefix);
             if out.len() + 1 + close.len() + suffix.len() <= max_bytes {
                 out.push('\n');
                 out.push_str(&close);
@@ -310,36 +312,10 @@ fn rewind_before_fence(
     (out, clean.len())
 }
 
-/// Returns full container-aware open-fence details if `cut` lies inside an unclosed fenced
-/// code block according to CommonMark rules (shared with `MarkdownCodeTracker`).
-pub(crate) fn open_fence_info_at(md: &str, cut: usize) -> Option<ActiveOpenFence> {
-    let cut = floor_char_boundary(md, cut.min(md.len()));
-    let fm_end =
-        super::native_markdown::parse_leading_frontmatter(md).map_or(0, |fm| fm.end_offset);
-    if cut <= fm_end {
-        return None;
-    }
-    let mut tracker = MarkdownCodeTracker::default();
-    let mut offset = fm_end;
-
-    for raw_line in md[fm_end..].split_inclusive('\n') {
-        let line_start = offset;
-        let line_end = offset + raw_line.len();
-        offset = line_end;
-
-        if line_start >= cut {
-            break;
-        }
-
-        let line = if line_end > cut && tracker.has_open_fence() {
-            md[line_start..cut].trim_end_matches(['\r', '\n'])
-        } else {
-            raw_line.trim_end_matches(['\r', '\n'])
-        };
-        tracker.step_line(line, line_start, line_end);
-    }
-
-    tracker.active_open_fence()
+/// Returns open-fence details if `cut` lies inside an active fenced code block
+/// according to CommonMark rules (`pulldown-cmark`).
+pub(crate) fn open_fence_info_at(md: &str, cut: usize) -> Option<CodeBlockSpan> {
+    cmark_open_fence_at(md, cut)
 }
 
 /// Returns `Some((fence_char, fence_len, open_line_start, open_line_end))` if `cut`
@@ -367,55 +343,36 @@ struct CompactTableRow {
     all_empty: bool,
 }
 
-/// Build the reopening fence prefix when slicing into an active fenced code block at `start`.
-/// Prepends any enclosing list-container preamble needed so a list-continuation fence opener
-/// parses as a fenced code block at column 0, and appends `fence.closing_prefix` when `start`
-/// lands mid-line inside a container-nested fence so the resumed line remains inside the container.
-pub(crate) fn reopen_fence_prefix<'a>(
-    text: &'a str,
-    fence: &ActiveOpenFence,
-    start: usize,
-) -> Cow<'a, str> {
-    let open_line = &text[fence.open_line_start..fence.open_line_end];
-    let need_mid_line =
-        !fence.closing_prefix.is_empty() && start > 0 && text.as_bytes()[start - 1] != b'\n';
-    if fence.container_preamble.is_empty() && !need_mid_line {
-        Cow::Borrowed(open_line)
+/// Build standalone top-level `(open_line_with_nl, close_line)` for slicing into a fenced code block.
+pub(crate) fn standalone_fence_lines(fence: &CodeBlockSpan, body: &str) -> (String, String) {
+    let delim = fence.standalone_fence_delim(body);
+    let open = if fence.lang.is_empty() {
+        format!("{delim}\n")
     } else {
-        let mut out = String::with_capacity(
-            fence.container_preamble.len()
-                + open_line.len()
-                + if need_mid_line {
-                    fence.closing_prefix.len()
-                } else {
-                    0
-                },
-        );
-        out.push_str(&fence.container_preamble);
-        out.push_str(open_line);
-        if need_mid_line {
-            out.push_str(&fence.closing_prefix);
-        }
-        Cow::Owned(out)
-    }
+        format!("{delim}{}\n", fence.lang)
+    };
+    (open, delim)
 }
 
 /// Keep inner ATX headings below a level-two feed entry or PDF page.
 pub(crate) fn demote_nested_headings(md: &str) -> String {
+    let code_blocks = code_block_ranges(md);
     let mut out = String::with_capacity(md.len() + 32);
-    let mut code = MarkdownCodeTracker::default();
+    let mut offset = 0usize;
     let mut first = true;
-    for line in md.lines() {
+    for raw_line in md.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
         if !first {
             out.push('\n');
         }
         first = false;
-        if code.step_kind(line) == CodeLineKind::Text {
+        if code_block_at(&code_blocks, line_start).is_none() {
             let trimmed_start = line.trim_start();
             if let Some((level, _, title)) = split_atx_heading(trimmed_start) {
                 let demoted = usize::from((level + 2).min(6));
-                let hashes = "#".repeat(demoted);
-                out.push_str(&hashes);
+                out.push_str(&"#".repeat(demoted));
                 out.push(' ');
                 out.push_str(title);
                 continue;
@@ -435,9 +392,9 @@ pub(super) fn compact_html_markdown(md: &str, full: bool) -> String {
 }
 
 fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
+    let code_blocks = code_block_ranges(md);
     let mut out_lines: Vec<Cow<'_, str>> = Vec::new();
     let mut pending_table: Vec<CompactTableRow> = Vec::new();
-    let mut code = MarkdownCodeTracker::default();
     let mut blank_run = 0usize;
     let mut last_was_hr = false;
     let mut last_heading: Option<&str> = None;
@@ -543,9 +500,12 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
         *last_heading = None;
     };
 
-    for raw_line in md.lines() {
-        let kind = code.step_kind(raw_line);
-        if kind.is_code() {
+    let mut offset = 0usize;
+    for raw_line_nl in md.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line_nl.len();
+        let raw_line = raw_line_nl.trim_end_matches(['\r', '\n']);
+        if let Some(span) = code_block_at(&code_blocks, line_start) {
             flush_table(
                 &mut pending_table,
                 &mut out_lines,
@@ -556,7 +516,7 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
             last_was_hr = false;
             blank_run = 0;
             last_heading = None;
-            let kept = if kind == CodeLineKind::FenceOpening {
+            let kept = if span.is_fenced && line_start == span.open_line_start {
                 raw_line.trim_end()
             } else {
                 raw_line
@@ -867,38 +827,59 @@ pub(crate) enum FenceLine {
 /// Returns the text that closes a code fence left open at the end of `prefix` (a newline when
 /// needed, then the fence), or an empty string when every fence is closed.
 pub(crate) fn fence_closure(prefix: &str) -> String {
-    let fm_end =
-        super::native_markdown::parse_leading_frontmatter(prefix).map_or(0, |fm| fm.end_offset);
-    let mut tracker = FenceTracker::default();
-    for line in prefix[fm_end..].lines() {
-        tracker.step(line);
-    }
-    match tracker.closing_fence() {
-        Some(fence) if prefix.ends_with('\n') => fence,
-        Some(fence) => format!("\n{fence}"),
+    match open_fence_info_at(prefix, prefix.len()) {
+        Some(fence) => {
+            let close = fence.closing_line_in(prefix);
+            if prefix.ends_with('\n') {
+                close
+            } else {
+                format!("\n{close}")
+            }
+        }
         None => String::new(),
     }
 }
 
+/// Lightweight line-by-line top-level fence tracker for PDF line extraction.
 #[derive(Clone, Default)]
-pub(crate) struct FenceTracker(MarkdownCodeTracker);
+pub(crate) struct FenceTracker {
+    open: Option<(char, usize)>,
+}
 
 impl FenceTracker {
     pub(crate) fn step(&mut self, line: &str) -> FenceLine {
-        match self.0.step_kind(line) {
-            CodeLineKind::FenceOpening => FenceLine::Opening,
-            CodeLineKind::FenceBody => FenceLine::Inside,
-            CodeLineKind::FenceClosing => FenceLine::Closing,
-            CodeLineKind::Text | CodeLineKind::IndentedCode => FenceLine::Outside,
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() > 3 || trimmed.starts_with('\t') {
+            return if self.open.is_some() {
+                FenceLine::Inside
+            } else {
+                FenceLine::Outside
+            };
         }
+        if let Some((ch, min_len)) = self.open {
+            let run = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+            if run >= min_len && trimmed[run..].bytes().all(|b| matches!(b, b' ' | b'\t')) {
+                self.open = None;
+                return FenceLine::Closing;
+            }
+            return FenceLine::Inside;
+        }
+        let Some(&first) = trimmed.as_bytes().first() else {
+            return FenceLine::Outside;
+        };
+        if first != b'`' && first != b'~' {
+            return FenceLine::Outside;
+        }
+        let run = trimmed.bytes().take_while(|&b| b == first).count();
+        if run < 3 || (first == b'`' && trimmed[run..].contains('`')) {
+            return FenceLine::Outside;
+        }
+        self.open = Some((first as char, run));
+        FenceLine::Opening
     }
 
     pub(crate) fn closing_fence(&self) -> Option<String> {
-        self.0.active_open_fence().map(|f| f.closing_line())
-    }
-
-    pub(crate) fn closing_prefix(&self) -> Option<String> {
-        self.0.active_open_fence().map(|f| f.closing_prefix)
+        self.open.map(|(ch, len)| ch.to_string().repeat(len))
     }
 }
 

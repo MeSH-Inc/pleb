@@ -433,8 +433,7 @@ fn escape_cell_inner(raw: &str, max_chars: usize, is_md: bool) -> (String, bool)
             } else {
                 Cow::Borrowed(tail)
             };
-            super::native_markdown::parse_link_ref_definition(candidate.as_ref())
-                .is_some_and(|d| !d.bare_destination)
+            super::cmark::is_non_bare_ref_def(candidate.as_ref())
         };
         if first_ch == '#' || is_ref_def {
             result.insert(first_vis, '\\');

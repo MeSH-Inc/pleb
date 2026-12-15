@@ -1,12 +1,13 @@
 use anyhow::Result;
+use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use unicase::UniCase;
 use url::Url;
 
-use super::focus::{
-    heading_boundaries, CodeLineKind, MarkdownBlocks, MarkdownCodeTracker, MarkdownLine,
-};
+use super::cmark::{self, code_block_ranges};
+use super::focus::heading_boundaries;
 use super::markdown::{compact_markdown, format_destination};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
 use super::{
@@ -172,120 +173,127 @@ pub(crate) fn strip_schema_footer(md: &str) -> &str {
     {
         return md;
     }
-    // A literal triple-backtick example inside a longer fence, HTML block
-    // or comment is not a standalone footer.
-    let mut blocks = MarkdownBlocks::default();
-    for line in prefix.split('\n') {
-        blocks.step(line.trim_end_matches('\r'));
-    }
-    if matches!(blocks.step("json"), MarkdownLine::Text) {
+    // Verify the final ```json block is a genuine standalone top-level fenced code block
+    // (not inside a longer fence, HTML block, or comment).
+    let expected_start = prefix.len() + 1;
+    let is_standalone = code_block_ranges(md).last().is_some_and(|span| {
+        span.is_fenced
+            && span.is_closed()
+            && !span.is_nested_container(md)
+            && span.open_line_start == expected_start
+    });
+    if is_standalone {
         prefix.trim_end()
     } else {
         md
     }
 }
 
-// Remove only complete top-level raw HTML blocks. Keep the original bytes
-// until the closing tag has been checked, including any ambiguous examples.
+// Remove only complete top-level raw HTML `<script type="application/ld+json">` blocks.
 fn strip_json_ld(md: &str) -> Cow<'_, str> {
     if find_ascii_ci(md.as_bytes(), b"<script").is_none() {
         return Cow::Borrowed(md);
     }
-    let mut blocks = MarkdownBlocks::default();
-    let mut out = String::new();
-    let mut offset = 0;
-    let mut copied = 0;
-    let mut candidate = None;
-    let mut inline = None;
-    for line in md.split_inclusive('\n') {
-        let inside = blocks.in_raw_html();
-        let block = line.trim_end_matches(['\r', '\n']);
-        if candidate.is_some()
-            && MarkdownCodeTracker::default().step_kind(block) == CodeLineKind::FenceOpening
-        {
-            candidate = None;
-            blocks = MarkdownBlocks::default();
-        }
-        let kind = blocks.step(block);
-        let raw = matches!(kind, MarkdownLine::RawHtml);
-        let was_inline = inline.is_some();
-        if block.trim().is_empty() {
-            inline = None;
-        } else if was_inline || matches!(kind, MarkdownLine::Text) {
-            let bytes = block.as_bytes();
-            let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && inline.is_none() {
-                    i += 2;
+    let mut strip: Vec<Range<usize>> = Vec::new();
+    let mut container_depth = 0usize;
+    let mut html_block: Option<Range<usize>> = None;
+    for (ev, range) in Parser::new_ext(md, cmark::options()).into_offset_iter() {
+        match ev {
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) => container_depth += 1,
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item) => {
+                container_depth = container_depth.saturating_sub(1);
+            }
+            Event::Start(Tag::HtmlBlock) if container_depth == 0 => html_block = Some(range),
+            Event::End(TagEnd::HtmlBlock) => {
+                let Some(block_range) = html_block.take() else {
+                    continue;
+                };
+                let slice = &md[block_range.start..block_range.end];
+                let tag = slice.trim_start_matches(' ');
+                if slice.len() - tag.len() > 3
+                    || !tag
+                        .get(..7)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("<script"))
+                    || !tag.as_bytes().get(7).is_some_and(u8::is_ascii_whitespace)
+                {
                     continue;
                 }
-                if bytes[i] != b'`' {
-                    i += 1;
+                let Some(open_end) = tag.bytes().take(2048).position(|b| b == b'>') else {
+                    continue;
+                };
+                let fragment = super::html_tree::Html::parse_fragment(&tag[..=open_end]);
+                let is_ld_json = fragment.root_element().child_elements().any(|e| {
+                    e.value().as_element().is_some_and(|el| {
+                        el.name() == "script"
+                            && el.attr("type").is_some_and(|t| {
+                                t.trim().eq_ignore_ascii_case("application/ld+json")
+                            })
+                    })
+                });
+                if !is_ld_json {
                     continue;
                 }
-                let run = count_byte_run(bytes, i, b'`');
-                i += run;
-                if inline == Some(run) {
-                    inline = None;
-                } else if inline.is_none() {
-                    inline = Some(run);
+                let rest = &tag[open_end + 1..];
+                let Some(close) = find_ascii_ci(rest.as_bytes(), b"</script>") else {
+                    continue;
+                };
+                let inner = &rest[..close];
+                let has_ambiguous_boundary = find_ascii_ci(inner.as_bytes(), b"<script").is_some()
+                    || inner.lines().any(|l| {
+                        let t = l.trim_start_matches(' ');
+                        l.len() - t.len() <= 3 && (t.starts_with("```") || t.starts_with("~~~"))
+                    })
+                    || inside_multiline_inline_code(md, &block_range);
+                if !has_ambiguous_boundary && rest[close + 9..].trim().is_empty() {
+                    strip.push(block_range);
                 }
             }
+            _ => {}
         }
-        let start = offset;
-        offset += line.len();
-        if !raw || was_inline {
-            continue;
-        }
-        let mut rest = line;
-        if !inside {
-            let tag = line.trim_start_matches(' ');
-            if line.len() - tag.len() > 3
-                || !tag
-                    .get(..7)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("<script"))
-                || !tag.as_bytes().get(7).is_some_and(u8::is_ascii_whitespace)
-            {
-                continue;
-            }
-            // Negotiated documents can wrap the type attribute onto a
-            // continuation line. Inspect only a bounded opening tag and
-            // still let MarkdownBlocks consume every original line.
-            let opening = &md[start + line.len() - tag.len()..];
-            let Some(end) = opening.bytes().take(2048).position(|b| b == b'>') else {
-                continue;
+    }
+    cmark::strip_ranges(md, &strip)
+}
+
+fn inside_multiline_inline_code(md: &str, block_range: &Range<usize>) -> bool {
+    let before = &md[..block_range.start];
+    let prefix = &before[before.rfind("\n\n").map_or(0, |i| i + 2)..];
+    let after = &md[block_range.end..];
+    let suffix = &after[..after.find("\n\n").unwrap_or(after.len())];
+    if !prefix.contains('`') || !suffix.contains('`') {
+        return false;
+    }
+    let (mut open_run, mut i, bytes) = (None, 0usize, prefix.as_bytes());
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && open_run.is_none() {
+            i += 2;
+        } else if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            open_run = if open_run == Some(run) {
+                None
+            } else {
+                open_run.or(Some(run))
             };
-            let fragment = super::html_tree::Html::parse_fragment(&opening[..=end]);
-            if !fragment.root_element().child_elements().any(|e| {
-                e.value().as_element().is_some_and(|el| {
-                    el.name() == "script"
-                        && el
-                            .attr("type")
-                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/ld+json"))
-                })
-            }) {
-                continue;
-            }
-            candidate = Some(start);
-            rest = tag.get(end + 1..).unwrap_or_default();
-        }
-        if let Some(begin) = candidate {
-            if find_ascii_ci(rest.as_bytes(), b"<script").is_some() {
-                candidate = None;
-            } else if let Some(close) = find_ascii_ci(rest.as_bytes(), b"</script>") {
-                if rest[close + 9..].trim().is_empty() {
-                    out.push_str(&md[copied..begin]);
-                    copied = offset;
-                }
-                candidate = None;
-            }
+            i += run;
+        } else {
+            i += 1;
         }
     }
-    if copied == 0 {
-        return Cow::Borrowed(md);
+    let Some(target) = open_run else {
+        return false;
+    };
+    let (mut j, sbytes) = (0usize, suffix.as_bytes());
+    while j < sbytes.len() {
+        if sbytes[j] == b'`' {
+            let run = sbytes[j..].iter().take_while(|&&b| b == b'`').count();
+            if run == target {
+                return true;
+            }
+            j += run;
+        } else {
+            j += 1;
+        }
     }
-    out.push_str(&md[copied..]);
-    Cow::Owned(out)
+    false
 }
 
 pub(super) struct Frontmatter {
@@ -327,8 +335,6 @@ pub(super) fn parse_leading_frontmatter(body: &str) -> Option<Frontmatter> {
     let close_start = close_start?;
     let end_offset = end_offset?;
     let yaml_block = &body[content_start..close_start];
-    // A leading horizontal rule can also be followed by a Setext underline.
-    // Require a YAML entry before treating the text between those markers as metadata.
     let first_entry = yaml_block
         .lines()
         .map(str::trim)
@@ -348,7 +354,6 @@ pub(super) fn parse_leading_frontmatter(body: &str) -> Option<Frontmatter> {
 
 fn yaml_scalar(yaml: &str, keys: &[&str]) -> Option<String> {
     for raw_line in yaml.lines() {
-        // Only match top-level keys (column 0).
         if raw_line.starts_with([' ', '\t']) {
             continue;
         }
@@ -410,14 +415,21 @@ fn first_markdown_h1(md: &str) -> Option<String> {
     let before_title = markdown_title
         .as_ref()
         .map_or(md, |heading| &md[..heading.start]);
-    let mut blocks = MarkdownBlocks::default();
-    for line in before_title.lines() {
-        let visible = match blocks.step(line) {
-            MarkdownLine::Text | MarkdownLine::Html => Cow::Borrowed(line),
-            MarkdownLine::Comment(comment) => Cow::Owned(comment.visible()),
-            MarkdownLine::RawHtml | MarkdownLine::Code => continue,
-        };
-        if let Some(title) = extract_inline_html_h1(&visible) {
+    if find_ascii_ci(before_title.as_bytes(), b"<h1").is_some() {
+        let mut in_code = false;
+        let mut html_buf = String::new();
+        for ev in Parser::new_ext(before_title, cmark::options()) {
+            match ev {
+                Event::Start(Tag::CodeBlock(_)) => in_code = true,
+                Event::End(TagEnd::CodeBlock) => in_code = false,
+                Event::Html(s) | Event::InlineHtml(s) if !in_code => {
+                    html_buf.push_str(&s);
+                    html_buf.push('\n');
+                }
+                _ => {}
+            }
+        }
+        if let Some(title) = extract_html_fragment_h1(&html_buf) {
             return Some(title);
         }
     }
@@ -430,35 +442,139 @@ fn first_markdown_h1(md: &str) -> Option<String> {
     })
 }
 
-fn extract_inline_html_h1(line: &str) -> Option<String> {
-    let lower = line.to_ascii_lowercase();
-    let start = lower.find("<h1")?;
-    matches!(lower.as_bytes().get(start + 3), Some(b'>' | b' ' | b'\t')).then_some(())?;
-    let open_end = start + lower[start..].find('>')? + 1;
-    let close = open_end + lower[open_end..].find("</h1>")?;
-    let (mut text, mut in_tag) = (String::new(), false);
-    for ch in line[open_end..close].chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => text.push(ch),
-            _ => {}
+fn extract_html_fragment_h1(html: &str) -> Option<String> {
+    find_ascii_ci(html.as_bytes(), b"<h1")?;
+    let frag = super::html_tree::Html::parse_fragment(html);
+    for node in frag.root_element().descendants() {
+        let Some(el) = node.value().as_element() else {
+            continue;
+        };
+        if el.name() != "h1" {
+            continue;
+        }
+        if node.ancestors().skip(1).any(|a| {
+            a.value()
+                .as_element()
+                .is_some_and(|e| matches!(e.name(), "script" | "style" | "pre" | "textarea"))
+        }) {
+            continue;
+        }
+        let text: String = node
+            .descendants()
+            .filter_map(|d| d.value().as_text().map(|t| t.text.as_str()))
+            .collect();
+        let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            return Some(collapsed);
         }
     }
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!collapsed.is_empty()).then_some(collapsed)
+    None
 }
 
-fn strip_trailing_atx_hashes(s: &str) -> &str {
-    let trimmed = s.trim_end();
-    let without_hashes = trimmed.trim_end_matches('#');
-    if without_hashes.len() < trimmed.len()
-        && (without_hashes.is_empty() || without_hashes.ends_with([' ', '\t']))
-    {
-        without_hashes.trim_end()
+pub(super) fn normalize_ref_label(label: &str) -> String {
+    UniCase::new(label.split_whitespace().collect::<Vec<_>>().join(" ")).to_folded_case()
+}
+
+/// Extract the original trailing title suffix (including leading spaces) after the destination
+/// inside an inline `(dest title)` or reference-definition `dest title` slice.
+fn extract_title_suffix(after_open: &str) -> &str {
+    let trimmed = after_open.trim_start_matches([' ', '\t', '\r', '\n']);
+    let bytes = trimmed.as_bytes();
+    let dest_end = if bytes.first() == Some(&b'<') {
+        let mut i = 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => i += 2,
+                b'>' => {
+                    i += 1;
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        i
     } else {
-        trimmed
+        let (mut i, mut depth) = (0usize, 0usize);
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => i += 2,
+                b'(' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' if depth > 0 => {
+                    depth -= 1;
+                    i += 1;
+                }
+                c if c.is_ascii_whitespace() => break,
+                _ => i += 1,
+            }
+        }
+        i
+    };
+    let tail = &trimmed[dest_end..];
+    if tail.trim().is_empty() {
+        ""
+    } else {
+        tail.trim_end()
     }
+}
+
+fn is_standalone_markdown_skip_link(line: &str) -> bool {
+    let t = line.trim();
+    if !t.starts_with('[') || !t.ends_with(')') || !t.contains("](") {
+        return false;
+    }
+    let mut found = None;
+    for (ev, range) in Parser::new_ext(t, cmark::options()).into_offset_iter() {
+        if let Event::Start(Tag::Link {
+            link_type: LinkType::Inline,
+            dest_url,
+            ..
+        }) = ev
+        {
+            if range == (0..t.len()) {
+                found = Some(dest_url.into_string());
+            }
+        }
+    }
+    let Some(dest) = found else {
+        return false;
+    };
+    let label = t[1..].rsplit_once("](").map_or("", |(l, _)| l.trim());
+    label.len() <= 48
+        && label.to_ascii_lowercase().starts_with("skip to ")
+        && dest.starts_with('#')
+        && dest.len() > 1
+        && !dest.contains(|c: char| c.is_ascii_whitespace())
+}
+
+struct RewriteFrame {
+    is_image: bool,
+    range: Range<usize>,
+    link_type: LinkType,
+    dest: String,
+    id: String,
+    last_inner_end: usize,
+    had_dropped_image: bool,
+    has_surviving_content: bool,
+}
+
+fn rewrite_inline_dest(
+    md: &str,
+    close: usize,
+    end: usize,
+    dest: &str,
+    base: &Url,
+) -> Option<String> {
+    let ResolvedUrl::Resolved(cleaned) = resolve_and_clean_url(dest, base) else {
+        return None;
+    };
+    let title = md[close + 1..end]
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .map_or("", extract_title_suffix);
+    Some(format!("({}{title})", format_destination(&cleaned)))
 }
 
 fn rewrite_markdown_links(
@@ -469,926 +585,254 @@ fn rewrite_markdown_links(
     include_links: bool,
     strip_skip_lines: bool,
 ) -> String {
-    let definitions = reference_definitions(md, link_base_url, image_base_url);
-    let rewrite = LinkRewrite {
-        link_base_url,
-        image_base_url,
-        include_images,
-        include_links,
-        definitions: &definitions,
-    };
-    let mut uses = HashMap::new();
-    let mut deferred = Vec::new();
-    let mut out = String::with_capacity(md.len());
-    let mut blocks = MarkdownBlocks::default();
+    let parser = Parser::new_ext(md, cmark::options());
+    let mut resolved_defs: HashMap<String, (Range<usize>, Option<String>)> = HashMap::new();
+    for (label, def) in parser.reference_definitions().iter() {
+        let path = def.dest.split(['?', '#']).next().unwrap_or("");
+        let base = if super::resources::infer_image_mime(path).is_some() {
+            image_base_url
+        } else {
+            link_base_url
+        };
+        let resolved = match resolve_and_clean_url(&def.dest, base) {
+            ResolvedUrl::Resolved(cleaned) => {
+                let raw = &md[def.span.start..def.span.end];
+                let colon = raw.find("]:").map_or(raw.len(), |i| i + 2);
+                let title = extract_title_suffix(raw.get(colon..).unwrap_or(""));
+                Some(format!(
+                    "{} {}{title}",
+                    &raw[..colon],
+                    format_destination(&cleaned)
+                ))
+            }
+            ResolvedUrl::Drop | ResolvedUrl::UnwrapText => None,
+        };
+        resolved_defs.insert(normalize_ref_label(label), (def.span.clone(), resolved));
+    }
 
-    for raw_line in md.split_inclusive('\n') {
-        let line = raw_line.trim_end_matches(['\r', '\n']);
-        let newline = &raw_line[line.len()..];
-        match blocks.step(line) {
-            MarkdownLine::Text => {}
-            MarkdownLine::Comment(comment) => {
-                for (hidden, fragment) in comment.fragments() {
-                    if hidden {
-                        out.push_str(fragment);
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut uses: HashMap<String, bool> = HashMap::new();
+    let mut stack: Vec<RewriteFrame> = Vec::new();
+    let mut in_code = false;
+    let unwrap_link =
+        |edits: &mut Vec<(Range<usize>, String)>, start: usize, close: usize, end: usize| {
+            edits.push((start..start + 1, String::new()));
+            edits.push((close..end, String::new()));
+        };
+
+    for (ev, range) in parser.into_offset_iter() {
+        match ev {
+            Event::Start(Tag::CodeBlock(_)) => in_code = true,
+            Event::End(TagEnd::CodeBlock) => in_code = false,
+            _ if in_code => {}
+            Event::Start(
+                Tag::Link {
+                    link_type,
+                    ref dest_url,
+                    ref id,
+                    ..
+                }
+                | Tag::Image {
+                    link_type,
+                    ref dest_url,
+                    ref id,
+                    ..
+                },
+            ) if !matches!(link_type, LinkType::Autolink | LinkType::Email) => {
+                let is_image = matches!(ev, Event::Start(Tag::Image { .. }));
+                let after = range.start
+                    + 1
+                    + usize::from(
+                        is_image && md.as_bytes().get(range.start..range.start + 2) == Some(b"!["),
+                    );
+                stack.push(RewriteFrame {
+                    is_image,
+                    last_inner_end: after,
+                    range: range.start..cmark::effective_link_end(md, link_type, range.end),
+                    link_type,
+                    dest: dest_url.to_string(),
+                    id: id.to_string(),
+                    had_dropped_image: false,
+                    has_surviving_content: false,
+                });
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                let want_img = matches!(ev, Event::End(TagEnd::Image));
+                let Some(frame) = stack.pop().filter(|f| f.is_image == want_img) else {
+                    continue;
+                };
+                let close = md[frame.last_inner_end..frame.range.end]
+                    .find(']')
+                    .map(|rel| frame.last_inner_end + rel);
+                let is_ref = matches!(
+                    frame.link_type,
+                    LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
+                );
+                let norm = is_ref.then(|| normalize_ref_label(&frame.id));
+                let mut survived = true;
+
+                if frame.is_image {
+                    if let Some(norm) = norm {
+                        let ok = include_images
+                            && resolved_defs.get(&norm).is_some_and(|(_, r)| r.is_some());
+                        uses.entry(norm.clone()).or_insert(false);
+                        if ok {
+                            uses.insert(norm, true);
+                        } else {
+                            edits.push((frame.range.clone(), String::new()));
+                            survived = false;
+                        }
+                    } else if include_images {
+                        if let Some((c, rep)) = close.and_then(|c| {
+                            rewrite_inline_dest(md, c, frame.range.end, &frame.dest, image_base_url)
+                                .map(|r| (c, r))
+                        }) {
+                            edits.push(((c + 1)..frame.range.end, rep));
+                        } else {
+                            edits.push((frame.range.clone(), String::new()));
+                            survived = false;
+                        }
                     } else {
-                        rewrite_inline_segment(fragment, &rewrite, &mut uses, &mut out);
+                        edits.push((frame.range.clone(), String::new()));
+                        survived = false;
+                    }
+                } else if let Some(close) = close {
+                    let drop_empty = frame.had_dropped_image && !frame.has_surviving_content;
+                    if drop_empty {
+                        if let Some(norm) = norm {
+                            uses.entry(norm).or_insert(false);
+                        }
+                        edits.push((frame.range.clone(), String::new()));
+                        survived = false;
+                    } else if !include_links {
+                        if let Some(norm) = norm {
+                            uses.entry(norm).or_insert(false);
+                        }
+                        unwrap_link(&mut edits, frame.range.start, close, frame.range.end);
+                    } else if let Some(norm) = norm {
+                        let ok = resolved_defs.get(&norm).is_some_and(|(_, r)| r.is_some());
+                        uses.entry(norm.clone()).or_insert(false);
+                        if ok {
+                            uses.insert(norm, true);
+                            if frame.had_dropped_image
+                                && matches!(
+                                    frame.link_type,
+                                    LinkType::Collapsed | LinkType::Shortcut
+                                )
+                            {
+                                edits.push((
+                                    (close + 1)..frame.range.end,
+                                    format!("[{}]", &md[frame.range.start + 1..close]),
+                                ));
+                            }
+                        } else {
+                            unwrap_link(&mut edits, frame.range.start, close, frame.range.end);
+                        }
+                    } else if let Some(rep) =
+                        rewrite_inline_dest(md, close, frame.range.end, &frame.dest, link_base_url)
+                    {
+                        edits.push(((close + 1)..frame.range.end, rep));
+                    } else {
+                        unwrap_link(&mut edits, frame.range.start, close, frame.range.end);
                     }
                 }
-                out.push_str(newline);
-                continue;
-            }
-            _ => {
-                out.push_str(raw_line);
-                continue;
-            }
-        }
-
-        if strip_skip_lines && is_standalone_markdown_skip_link(line) {
-            continue;
-        }
-        if let Some(def_offset) = blocks.last_link_ref_def_offset() {
-            if let Some(definition) = parse_link_ref_definition(&line[def_offset..]) {
-                deferred.push((
-                    out.len(),
-                    normalize_ref_label(definition.label),
-                    raw_line,
-                    newline,
-                ));
-                continue;
-            }
-        }
-        rewrite_inline_segment(line, &rewrite, &mut uses, &mut out);
-        out.push_str(newline);
-    }
-
-    if deferred.is_empty() {
-        return out;
-    }
-    let mut content = String::with_capacity(md.len());
-    let mut start = 0;
-    for (end, label, raw_line, newline) in deferred {
-        match uses.get_mut(&label) {
-            Some(survives) if *survives => {
-                if let Some(definition) = definitions[&label].as_deref() {
-                    content.push_str(&out[start..end]);
-                    content.push_str(definition);
-                    content.push_str(newline);
-                    start = end;
+                if let Some(parent) = stack.last_mut() {
+                    parent.last_inner_end = parent.last_inner_end.max(frame.range.end);
+                    if frame.is_image && !survived {
+                        parent.had_dropped_image = true;
+                    } else if survived {
+                        parent.has_surviving_content = true;
+                    }
                 }
-                *survives = false;
             }
-            remaining
-                if definitions[&label].is_some()
-                    && (include_links && include_images
-                        || remaining.is_none() && (include_links || include_images)) =>
-            {
-                content.push_str(&out[start..end]);
-                content.push_str(raw_line);
-                start = end;
+            Event::Text(s) | Event::Code(s) => {
+                if let Some(frame) = stack.last_mut() {
+                    frame.last_inner_end = frame.last_inner_end.max(range.end);
+                    if !s.trim().is_empty() {
+                        frame.has_surviving_content = true;
+                    }
+                }
+            }
+            Event::InlineHtml(_)
+            | Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
+                if let Some(frame) = stack.last_mut() {
+                    frame.last_inner_end = frame.last_inner_end.max(range.end);
+                }
             }
             _ => {}
         }
     }
-    content.push_str(&out[start..]);
-    content
-}
 
-fn is_standalone_markdown_skip_link(line: &str) -> bool {
-    let t = line.trim();
-    if !t.starts_with('[') || !t.ends_with(')') || !t.contains("](") {
-        return false;
-    }
-    let Some(close) = InlineMarkdownIndex::build(t, 0, t.len()).matching_bracket(0) else {
-        return false;
-    };
-    let label = t[1..close].trim();
-    let Some(dest) = t
-        .get(close + 1..)
-        .and_then(|r| r.strip_prefix('('))
-        .and_then(|r| r.strip_suffix(')'))
-        .map(str::trim)
-    else {
-        return false;
-    };
-    label.len() <= 48
-        && label.to_ascii_lowercase().starts_with("skip to ")
-        && dest.starts_with('#')
-        && dest.len() > 1
-        && !dest.contains(|c: char| c.is_ascii_whitespace())
-}
-
-pub(super) struct LinkRefDef<'a> {
-    indent: &'a str,
-    pub(super) label: &'a str,
-    dest: &'a str,
-    title: &'a str,
-    pub(super) bare_destination: bool,
-}
-
-const MAX_LINK_REF_LABEL_CHARS: usize = 999;
-
-fn exceeds_ref_label_limit(label: &str) -> bool {
-    label.len() > MAX_LINK_REF_LABEL_CHARS
-        && (label.len() > MAX_LINK_REF_LABEL_CHARS * 4
-            || label.chars().count() > MAX_LINK_REF_LABEL_CHARS)
-}
-
-pub(super) fn parse_link_ref_definition(line: &str) -> Option<LinkRefDef<'_>> {
-    let indent = line.bytes().take_while(|&b| b == b' ').count();
-    let bytes = line.as_bytes();
-    if indent > 3 || bytes.get(indent) != Some(&b'[') {
-        return None;
-    }
-    let mut i = indent + 1;
-    let mut chars = 0usize;
-    let mut close = None;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => {
-                chars += 2;
-                if chars > MAX_LINK_REF_LABEL_CHARS {
-                    return None;
+    let bytes = md.as_bytes();
+    for (norm, (span, replacement)) in resolved_defs {
+        match uses.get(&norm) {
+            Some(true) => {
+                if let Some(rep) = replacement {
+                    edits.push((span, rep));
                 }
-                i += 2;
             }
-            b'[' => return None,
-            b']' => {
-                close = Some(i);
-                break;
-            }
+            remaining
+                if replacement.is_some()
+                    && (include_links && include_images
+                        || remaining.is_none() && (include_links || include_images)) => {}
             _ => {
-                let ch = line[i..].chars().next().unwrap();
-                chars += 1;
-                if chars > MAX_LINK_REF_LABEL_CHARS {
-                    return None;
+                let line_start = md[..span.start].rfind('\n').map_or(0, |n| n + 1);
+                let del_start = if md[line_start..span.start]
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t'))
+                {
+                    line_start
+                } else {
+                    span.start
+                };
+                let mut del_end = span.end;
+                if bytes.get(del_end) == Some(&b'\r') {
+                    del_end += 1;
                 }
-                i += ch.len_utf8();
+                if bytes.get(del_end) == Some(&b'\n') {
+                    del_end += 1;
+                }
+                edits.push((del_start..del_end, String::new()));
             }
         }
     }
-    let close = close?;
-    let label = &line[indent + 1..close];
-    let rest = line
-        .get(close + 1..)?
-        .strip_prefix(':')?
-        .trim_start_matches([' ', '\t']);
-    if label.trim().is_empty() || label.starts_with('^') || rest.is_empty() {
-        return None;
-    }
-    let (dest, after_dest, angle) = if let Some(inner) = rest.strip_prefix('<') {
-        let end = inner.find('>')?;
-        (&inner[..end], &inner[end + 1..], true)
-    } else {
-        let end = rest
-            .find(|c: char| c.is_ascii_whitespace())
-            .unwrap_or(rest.len());
-        (&rest[..end], &rest[end..], false)
-    };
-    let title = after_dest.trim();
-    let valid_title = title.is_empty()
-        || (title.len() >= 2
-            && matches!(
-                (title.as_bytes()[0], title.as_bytes()[title.len() - 1]),
-                (b'"', b'"') | (b'\'', b'\'') | (b'(', b')')
-            ));
-    if dest.is_empty() || !valid_title {
-        return None;
-    }
-    Some(LinkRefDef {
-        indent: &line[..indent],
-        label,
-        dest,
-        title,
-        bare_destination: !angle && title.is_empty() && !dest.contains(['/', '.', '#', '?', ':']),
-    })
-}
 
-pub(super) fn normalize_ref_label(label: &str) -> String {
-    UniCase::new(label.split_whitespace().collect::<Vec<_>>().join(" ")).to_folded_case()
-}
+    if strip_skip_lines {
+        let code_blocks = code_block_ranges(md);
+        let mut offset = 0usize;
+        for raw_line in md.split_inclusive('\n') {
+            let line_start = offset;
+            offset += raw_line.len();
+            if cmark::code_block_at(&code_blocks, line_start).is_none()
+                && is_standalone_markdown_skip_link(raw_line.trim_end_matches(['\r', '\n']))
+            {
+                edits.push((line_start..offset, String::new()));
+            }
+        }
+    }
 
-fn reference_definitions(
-    md: &str,
-    link_base_url: &Url,
-    image_base_url: &Url,
-) -> HashMap<String, Option<String>> {
-    let mut definitions = HashMap::new();
-    let mut blocks = MarkdownBlocks::default();
-    for line in md.lines() {
-        if !matches!(blocks.step(line), MarkdownLine::Text) {
+    if edits.is_empty() {
+        return md.to_string();
+    }
+    edits.sort_by(|a, b| {
+        a.0.start
+            .cmp(&b.0.start)
+            .then_with(|| b.0.end.cmp(&a.0.end))
+    });
+    let mut out = String::with_capacity(md.len());
+    let mut cursor = 0usize;
+    for (range, rep) in edits {
+        if range.start < cursor {
             continue;
         }
-        let Some(def_offset) = blocks.last_link_ref_def_offset() else {
-            continue;
-        };
-        if let Some(definition) = parse_link_ref_definition(&line[def_offset..]) {
-            let container_prefix = &line[..def_offset];
-            definitions
-                .entry(normalize_ref_label(definition.label))
-                .or_insert_with(|| {
-                    let path = definition.dest.split(['?', '#']).next().unwrap_or("");
-                    let base = if super::resources::infer_image_mime(path).is_some() {
-                        image_base_url
-                    } else {
-                        link_base_url
-                    };
-                    let ResolvedUrl::Resolved(cleaned) =
-                        resolve_and_clean_url(definition.dest, base)
-                    else {
-                        return None;
-                    };
-                    let mut line = format!(
-                        "{}{}[{}]: {}",
-                        container_prefix,
-                        definition.indent,
-                        definition.label,
-                        format_destination(&cleaned)
-                    );
-                    if !definition.title.is_empty() {
-                        line.push(' ');
-                        line.push_str(definition.title);
-                    }
-                    Some(line)
-                });
-        }
+        out.push_str(&md[cursor..range.start]);
+        out.push_str(&rep);
+        cursor = range.end;
     }
-    definitions
-}
-
-struct LinkRewrite<'a> {
-    link_base_url: &'a Url,
-    image_base_url: &'a Url,
-    include_images: bool,
-    include_links: bool,
-    definitions: &'a HashMap<String, Option<String>>,
-}
-
-pub(super) fn reference_label<'a>(
-    s: &'a str,
-    open: usize,
-    close: usize,
-    end: usize,
-    index: &InlineMarkdownIndex,
-) -> Option<(&'a str, usize)> {
-    let after_display = close + 1;
-    if after_display < end && s.as_bytes()[after_display] == b'[' {
-        if let Some((ref_close, ref_has_inner)) = index
-            .matching_bracket_info(after_display)
-            .filter(|&(c, _)| c < end)
-        {
-            let label = &s[after_display + 1..ref_close];
-            if label.is_empty() {
-                let display = &s[open + 1..close];
-                let (_, display_has_inner) = index.matching_bracket_info(open)?;
-                return (!display_has_inner
-                    && !exceeds_ref_label_limit(display)
-                    && !display.trim().is_empty())
-                .then_some((display, ref_close + 1));
-            }
-            if !ref_has_inner && !exceeds_ref_label_limit(label) && !label.trim().is_empty() {
-                return Some((label, ref_close + 1));
-            }
-        }
-    }
-    let display = &s[open + 1..close];
-    let (_, display_has_inner) = index.matching_bracket_info(open)?;
-    (!display_has_inner && !exceeds_ref_label_limit(display) && !display.trim().is_empty())
-        .then_some((display, after_display))
-}
-
-pub(super) fn inline_comment_start_from(
-    bytes: &[u8],
-    start: usize,
-    backticks: Option<&LineBacktickIndex>,
-) -> Option<usize> {
-    let mut index = start;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' if bytes.get(index + 1).is_some_and(u8::is_ascii_punctuation) => index += 2,
-            b'`' => {
-                let run = count_byte_run(bytes, index, b'`');
-                index = backticks
-                    .and_then(|bt| bt.find_close(index + run, run, bytes.len()))
-                    .unwrap_or(index + run);
-            }
-            b'<' if bytes[index..].starts_with(b"<!--") => return Some(index),
-            _ => index += 1,
-        }
-    }
-    None
-}
-
-pub(super) fn inline_comment_start(s: &str) -> Option<usize> {
-    if !s.contains("<!--") {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let backticks = LineBacktickIndex::build(bytes, 0, bytes.len());
-    inline_comment_start_from(bytes, 0, backticks.as_ref())
-}
-
-const MAX_INLINE_NESTING: usize = 32;
-
-pub(super) struct LineBacktickIndex {
-    // Maps backtick run width -> sorted closing end offsets (`run_end <= seg_end`).
-    by_width: HashMap<usize, Vec<usize>>,
-}
-
-impl LineBacktickIndex {
-    pub(super) fn build(bytes: &[u8], start: usize, end: usize) -> Option<Self> {
-        if !bytes[start..end].contains(&b'`') {
-            return None;
-        }
-        let mut by_width: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut i = start;
-        while i < end {
-            if bytes[i] == b'`' {
-                let run = count_byte_run(bytes, i, b'`');
-                by_width.entry(run).or_default().push(i + run);
-                i += run;
-            } else {
-                i += 1;
-            }
-        }
-        Some(Self { by_width })
-    }
-
-    pub(super) fn find_close(
-        &self,
-        after_open: usize,
-        width: usize,
-        limit: usize,
-    ) -> Option<usize> {
-        let ends = self.by_width.get(&width)?;
-        let idx = ends.partition_point(|&e| e < after_open.saturating_add(width));
-        ends.get(idx).copied().filter(|&e| e <= limit)
-    }
-}
-
-/// Precompute balanced bare-destination endings (`CloseParen` or `Whitespace` at depth 0)
-/// in one linear scan so nested or unclosed parens never rescan to EOL.
-fn build_bare_dest_map(bytes: &[u8], start: usize, end: usize) -> HashMap<usize, BareDestEnd> {
-    let mut paren_stack: Vec<usize> = Vec::new();
-    let mut bare_dest: HashMap<usize, BareDestEnd> = HashMap::new();
-    let mut j = start;
-    while j < end {
-        match bytes[j] {
-            b'\\' if j + 1 < end => j += 2,
-            b'(' => {
-                paren_stack.push(j);
-                j += 1;
-            }
-            b')' => {
-                if let Some(open_p) = paren_stack.pop() {
-                    bare_dest.insert(open_p, BareDestEnd::CloseParen(j));
-                }
-                j += 1;
-            }
-            c if c.is_ascii_whitespace() => {
-                if let Some(&open_p) = paren_stack.last() {
-                    bare_dest.insert(open_p, BareDestEnd::Whitespace(j));
-                }
-                paren_stack.clear();
-                j += 1;
-            }
-            _ => j += 1,
-        }
-    }
-    bare_dest
-}
-
-/// Shared O(N) per-line inline Markdown index for backtick code spans, matched bracket pairs,
-/// and balanced bare link destinations.
-pub(super) struct InlineMarkdownIndex {
-    end: usize,
-    backticks: Option<LineBacktickIndex>,
-    // Maps open bracket offset -> (close bracket offset, contains unescaped inner bracket).
-    brackets: HashMap<usize, (usize, bool)>,
-    bracket_pairs: Vec<(usize, usize)>,
-    bare_dest: Option<HashMap<usize, BareDestEnd>>,
-}
-
-impl InlineMarkdownIndex {
-    pub(super) fn build(full: &str, start: usize, end: usize) -> Self {
-        let bytes = full.as_bytes();
-        let backticks = LineBacktickIndex::build(bytes, start, end);
-        let seg = &full[start..end];
-        let mut brackets = HashMap::new();
-        let mut bracket_pairs = Vec::new();
-        if seg.contains('[') && seg.contains(']') {
-            let mut stack: Vec<(usize, bool)> = Vec::new();
-            let mut i = start;
-            while i < end {
-                match bytes[i] {
-                    b'\\' if i + 1 < end && bytes[i + 1].is_ascii_punctuation() => i += 2,
-                    b'`' => {
-                        let run = count_byte_run(bytes, i, b'`');
-                        i = backticks
-                            .as_ref()
-                            .and_then(|bt| bt.find_close(i + run, run, end))
-                            .unwrap_or(i + run);
-                    }
-                    b'[' => {
-                        if let Some(parent) = stack.last_mut() {
-                            parent.1 = true;
-                        }
-                        stack.push((i, false));
-                        i += 1;
-                    }
-                    b']' => {
-                        if let Some((open, has_inner_bracket)) = stack.pop() {
-                            brackets.insert(open, (i, has_inner_bracket));
-                            bracket_pairs.push((open, i));
-                        }
-                        i += 1;
-                    }
-                    _ => i += 1,
-                }
-            }
-        }
-        let bare_dest = seg
-            .contains("](")
-            .then(|| build_bare_dest_map(bytes, start, end));
-        Self {
-            end,
-            backticks,
-            brackets,
-            bracket_pairs,
-            bare_dest,
-        }
-    }
-
-    pub(super) fn find_backtick_close(
-        &self,
-        after_open: usize,
-        width: usize,
-        limit: usize,
-    ) -> Option<usize> {
-        self.backticks
-            .as_ref()?
-            .find_close(after_open, width, limit)
-    }
-
-    pub(super) fn matching_bracket(&self, open_idx: usize) -> Option<usize> {
-        self.brackets.get(&open_idx).map(|&(close, _)| close)
-    }
-
-    pub(super) fn matching_bracket_info(&self, open_idx: usize) -> Option<(usize, bool)> {
-        self.brackets.get(&open_idx).copied()
-    }
-
-    pub(super) fn bracket_pairs(&self) -> &[(usize, usize)] {
-        &self.bracket_pairs
-    }
-
-    pub(super) fn parse_paren_destination<'a>(
-        &self,
-        full: &'a str,
-        open_paren: usize,
-        cache: &mut ParenScanCache,
-    ) -> Option<ParenDestination<'a>> {
-        parse_paren_destination_cached(
-            &full[..self.end],
-            open_paren,
-            self.bare_dest.as_ref(),
-            Some(cache),
-        )
-    }
-}
-
-fn rewrite_inline_segment(
-    s: &str,
-    rewrite: &LinkRewrite<'_>,
-    uses: &mut HashMap<String, bool>,
-    out: &mut String,
-) {
-    let index = InlineMarkdownIndex::build(s, 0, s.len());
-    let mut paren_cache = ParenScanCache::default();
-    rewrite_inline_segment_slice(
-        s,
-        0,
-        s.len(),
-        &index,
-        &mut paren_cache,
-        0,
-        rewrite,
-        uses,
-        out,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rewrite_inline_segment_slice(
-    full: &str,
-    start: usize,
-    end: usize,
-    index: &InlineMarkdownIndex,
-    paren_cache: &mut ParenScanCache,
-    depth: usize,
-    rewrite: &LinkRewrite<'_>,
-    uses: &mut HashMap<String, bool>,
-    out: &mut String,
-) {
-    if depth >= MAX_INLINE_NESTING {
-        out.push_str(&full[start..end]);
-        return;
-    }
-    let s = &full[..end];
-    let bytes = s.as_bytes();
-    let mut i = start;
-
-    while i < end {
-        let b = bytes[i];
-
-        // Preserve backslash escapes verbatim.
-        if b == b'\\' && i + 1 < end {
-            let next_ch = s[i + 1..].chars().next().unwrap();
-            let step = 1 + next_ch.len_utf8();
-            out.push_str(&s[i..i + step]);
-            i += step;
-            continue;
-        }
-
-        // Preserve inline backtick code spans verbatim.
-        if b == b'`' {
-            let run = count_byte_run(bytes, i, b'`');
-            if let Some(close_end) = index.find_backtick_close(i + run, run, end) {
-                out.push_str(&s[i..close_end]);
-                i = close_end;
-                continue;
-            }
-            out.push_str(&s[i..i + run]);
-            i += run;
-            continue;
-        }
-
-        if bytes[i..].starts_with(b"<!--") {
-            let comment_end = s[i + 4..].find("-->").map_or(end, |close| i + 7 + close);
-            out.push_str(&s[i..comment_end]);
-            i = comment_end;
-            continue;
-        }
-
-        let is_image = b == b'!' && i + 1 < end && bytes[i + 1] == b'[';
-        let is_link = b == b'[';
-
-        if is_image || is_link {
-            let bracket_start = if is_image { i + 1 } else { i };
-            if let Some(bracket_end) = index.matching_bracket(bracket_start).filter(|&e| e < end) {
-                let raw_label = &s[bracket_start + 1..bracket_end];
-                if bracket_end + 1 < end && bytes[bracket_end + 1] == b'(' {
-                    if let Some(parsed) = index
-                        .parse_paren_destination(full, bracket_end + 1, paren_cache)
-                        .filter(|p| p.close_paren < end)
-                    {
-                        if is_image {
-                            if rewrite.include_images {
-                                if let ResolvedUrl::Resolved(cleaned) =
-                                    resolve_and_clean_url(parsed.dest, rewrite.image_base_url)
-                                {
-                                    out.push_str("![");
-                                    out.push_str(raw_label);
-                                    out.push_str("](");
-                                    out.push_str(&format_destination(&cleaned));
-                                    out.push_str(parsed.title_suffix);
-                                    out.push(')');
-                                }
-                            }
-                        } else {
-                            let mut rewritten_label = String::new();
-                            rewrite_inline_segment_slice(
-                                full,
-                                bracket_start + 1,
-                                bracket_end,
-                                index,
-                                paren_cache,
-                                depth + 1,
-                                rewrite,
-                                uses,
-                                &mut rewritten_label,
-                            );
-                            if !rewrite.include_links {
-                                out.push_str(&rewritten_label);
-                            } else if rewritten_label.trim().is_empty()
-                                && !raw_label.trim().is_empty()
-                            {
-                                // Label consisted solely of a dropped image; drop the empty link wrapper.
-                            } else {
-                                match resolve_and_clean_url(parsed.dest, rewrite.link_base_url) {
-                                    ResolvedUrl::Resolved(cleaned) => {
-                                        out.push('[');
-                                        out.push_str(&rewritten_label);
-                                        out.push_str("](");
-                                        out.push_str(&format_destination(&cleaned));
-                                        out.push_str(parsed.title_suffix);
-                                        out.push(')');
-                                    }
-                                    ResolvedUrl::Drop | ResolvedUrl::UnwrapText => {
-                                        out.push_str(&rewritten_label);
-                                    }
-                                }
-                            }
-                        }
-                        i = parsed.close_paren + 1;
-                        continue;
-                    }
-                }
-                if !rewrite.definitions.is_empty() {
-                    if let Some((label, ref_end)) =
-                        reference_label(s, bracket_start, bracket_end, end, index)
-                    {
-                        let label = normalize_ref_label(label);
-                        if let Some(definition) = rewrite.definitions.get(&label) {
-                            let available = definition.is_some();
-                            uses.entry(label.clone()).or_insert(false);
-                            if is_image {
-                                if rewrite.include_images && available {
-                                    out.push_str(&s[i..ref_end]);
-                                    uses.insert(label, true);
-                                }
-                            } else {
-                                let mut display = String::new();
-                                rewrite_inline_segment_slice(
-                                    full,
-                                    bracket_start + 1,
-                                    bracket_end,
-                                    index,
-                                    paren_cache,
-                                    depth + 1,
-                                    rewrite,
-                                    uses,
-                                    &mut display,
-                                );
-                                if rewrite.include_links
-                                    && available
-                                    && (!display.trim().is_empty() || raw_label.trim().is_empty())
-                                {
-                                    out.push('[');
-                                    out.push_str(&display);
-                                    out.push(']');
-                                    let suffix = &s[bracket_end + 1..ref_end];
-                                    if display == raw_label
-                                        || (!suffix.is_empty() && suffix != "[]")
-                                    {
-                                        out.push_str(suffix);
-                                    } else {
-                                        out.push('[');
-                                        out.push_str(raw_label);
-                                        out.push(']');
-                                    }
-                                    uses.insert(label, true);
-                                } else {
-                                    out.push_str(&display);
-                                }
-                            }
-                            i = ref_end;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-}
-
-pub(super) fn count_byte_run(bytes: &[u8], start: usize, target: u8) -> usize {
-    bytes[start..].iter().take_while(|&&b| b == target).count()
-}
-
-pub(super) struct ParenDestination<'a> {
-    pub(super) dest: &'a str,
-    pub(super) title_suffix: &'a str,
-    pub(super) close_paren: usize,
-}
-
-#[derive(Clone, Copy)]
-struct CachedAngleDest {
-    start: usize,
-    end: usize,
-    resolved: Option<(usize, usize)>,
-}
-
-#[derive(Default)]
-pub(super) struct ParenScanCache {
-    // Cached `<...>` destination scan `(start, gt_or_end, resolved (title_end, close_paren))`.
-    gt: Option<CachedAngleDest>,
-    // `(scan_start, quote_pos_or_end, resolved_close_paren)` for `"..."`, `'...'`, `(...)`.
-    titles: [Option<(usize, usize, Option<usize>)>; 3],
-}
-
-#[derive(Clone, Copy)]
-enum BareDestEnd {
-    CloseParen(usize),
-    Whitespace(usize),
-}
-
-fn parse_paren_destination_cached<'a>(
-    s: &'a str,
-    open_paren: usize,
-    bare_dest: Option<&HashMap<usize, BareDestEnd>>,
-    mut cache: Option<&mut ParenScanCache>,
-) -> Option<ParenDestination<'a>> {
-    let bytes = s.as_bytes();
-    let mut i = open_paren + 1;
-
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return None;
-    }
-
-    let (dest, after_dest) = if bytes[i] == b'<' {
-        let start = i + 1;
-        let cached_gt = cache.as_deref().and_then(|c| c.gt);
-        if let Some(hit) = cached_gt {
-            if hit.start <= start && start < hit.end {
-                return hit
-                    .resolved
-                    .map(|(title_end, close_paren)| ParenDestination {
-                        dest: &s[start..hit.end],
-                        title_suffix: &s[hit.end + 1..title_end],
-                        close_paren,
-                    });
-            }
-        }
-        let mut j = start;
-        while j < bytes.len() {
-            if let Some(hit) = cached_gt {
-                if j == hit.start {
-                    if let Some(c) = cache {
-                        c.gt = Some(CachedAngleDest { start, ..hit });
-                    }
-                    return hit
-                        .resolved
-                        .map(|(title_end, close_paren)| ParenDestination {
-                            dest: &s[start..hit.end],
-                            title_suffix: &s[hit.end + 1..title_end],
-                            close_paren,
-                        });
-                }
-            }
-            if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                j += 2;
-                continue;
-            }
-            if bytes[j] == b'>' || bytes[j] == b'\n' {
-                break;
-            }
-            j += 1;
-        }
-        if j >= bytes.len() || bytes[j] != b'>' {
-            if let Some(c) = cache {
-                c.gt = Some(CachedAngleDest {
-                    start,
-                    end: j,
-                    resolved: None,
-                });
-            }
-            return None;
-        }
-        let res = parse_paren_title_and_close(s, j + 1, cache.as_deref_mut());
-        if let Some(c) = cache {
-            c.gt = Some(CachedAngleDest {
-                start,
-                end: j,
-                resolved: res.map(|(suffix, cp)| (j + 1 + suffix.len(), cp)),
-            });
-        }
-        let (title_suffix, close_paren) = res?;
-        return Some(ParenDestination {
-            dest: &s[start..j],
-            title_suffix,
-            close_paren,
-        });
-    } else if i == open_paren + 1 {
-        if let Some(map) = bare_dest {
-            match map.get(&open_paren).copied() {
-                Some(BareDestEnd::CloseParen(close_paren)) if close_paren < bytes.len() => {
-                    return Some(ParenDestination {
-                        dest: &s[i..close_paren],
-                        title_suffix: "",
-                        close_paren,
-                    });
-                }
-                Some(BareDestEnd::Whitespace(ws)) if ws < bytes.len() => (&s[i..ws], ws),
-                _ => return None,
-            }
-        } else {
-            scan_bare_destination(s, i)?
-        }
-    } else {
-        scan_bare_destination(s, i)?
-    };
-
-    let (title_suffix, close_paren) = parse_paren_title_and_close(s, after_dest, cache)?;
-    Some(ParenDestination {
-        dest,
-        title_suffix,
-        close_paren,
-    })
-}
-
-fn scan_bare_destination(s: &str, start: usize) -> Option<(&str, usize)> {
-    let bytes = s.as_bytes();
-    let mut j = start;
-    let mut paren_depth = 0usize;
-    while j < bytes.len() {
-        match bytes[j] {
-            b'\\' if j + 1 < bytes.len() => j += 2,
-            b'(' => {
-                paren_depth += 1;
-                j += 1;
-            }
-            b')' => {
-                if paren_depth == 0 {
-                    break;
-                }
-                paren_depth -= 1;
-                j += 1;
-            }
-            c if c.is_ascii_whitespace() => break,
-            _ => j += 1,
-        }
-    }
-    (paren_depth == 0).then_some((&s[start..j], j))
-}
-
-fn parse_paren_title_and_close<'a>(
-    s: &'a str,
-    suffix_start: usize,
-    cache: Option<&mut ParenScanCache>,
-) -> Option<(&'a str, usize)> {
-    let bytes = s.as_bytes();
-    let mut j = suffix_start;
-    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-        j += 1;
-    }
-    if j >= bytes.len() {
-        return None;
-    }
-    if bytes[j] == b')' {
-        return Some(("", j));
-    }
-    if j == suffix_start {
-        return None;
-    }
-
-    // Optional link title: "...", '...', or (...)
-    let (slot, close_quote) = match bytes[j] {
-        b'"' => (0, b'"'),
-        b'\'' => (1, b'\''),
-        b'(' => (2, b')'),
-        _ => return None,
-    };
-    let t_start = j + 1;
-    let cached_title = cache.as_deref().and_then(|c| c.titles[slot]);
-    if let Some((cs, ce, res)) = cached_title {
-        if cs <= t_start && t_start < ce {
-            return res.map(|cp| (&s[suffix_start..ce + 1], cp));
-        }
-    }
-    j = t_start;
-    while j < bytes.len() {
-        if let Some((cs, ce, res)) = cached_title {
-            if j == cs {
-                if let Some(c) = cache {
-                    c.titles[slot] = Some((t_start, ce, res));
-                }
-                return res.map(|cp| (&s[suffix_start..ce + 1], cp));
-            }
-        }
-        if bytes[j] == b'\\' && j + 1 < bytes.len() {
-            j += 2;
-            continue;
-        }
-        if bytes[j] == close_quote {
-            break;
-        }
-        j += 1;
-    }
-    if j >= bytes.len() {
-        if let Some(c) = cache {
-            c.titles[slot] = Some((t_start, bytes.len(), None));
-        }
-        return None;
-    }
-    let quote_pos = j;
-    let title_end = quote_pos + 1;
-    j = title_end;
-    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-        j += 1;
-    }
-    let res = (j < bytes.len() && bytes[j] == b')').then_some(j);
-    if let Some(c) = cache {
-        c.titles[slot] = Some((t_start, quote_pos, res));
-    }
-    res.map(|cp| (&s[suffix_start..title_end], cp))
+    out.push_str(&md[cursor..]);
+    out
 }
 
 /// Visit inline link (and optionally image) labels and destinations outside code spans,
@@ -1396,209 +840,266 @@ fn parse_paren_title_and_close<'a>(
 pub(super) fn visit_inline_destinations(
     markdown: &str,
     include_images: bool,
-    mut visit: impl FnMut(&str, &str),
+    visit: impl FnMut(&str, &str),
 ) {
-    let mut code = MarkdownCodeTracker::default();
-    for line in markdown.lines() {
-        if code.step(line) || !line.contains("](") {
-            continue;
-        }
-        let bytes = line.as_bytes();
-        let index = InlineMarkdownIndex::build(line, 0, line.len());
-        let mut paren_cache = ParenScanCache::default();
-        let mut brackets = Vec::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => i += 2,
-                b'`' => {
-                    let run = count_byte_run(bytes, i, b'`');
-                    i = index
-                        .find_backtick_close(i + run, run, bytes.len())
-                        .unwrap_or(i + run);
-                }
-                b'[' => {
-                    brackets.push(i);
-                    i += 1;
-                }
-                b']' => {
-                    if let Some(start) = brackets.pop() {
-                        if bytes.get(i + 1) == Some(&b'(') {
-                            if let Some(link) =
-                                index.parse_paren_destination(line, i + 1, &mut paren_cache)
-                            {
-                                let is_image = start > 0 && bytes[start - 1] == b'!';
-                                if include_images || !is_image {
-                                    visit(&line[start + 1..i], link.dest);
-                                    if !is_image {
-                                        brackets.clear();
-                                    }
-                                }
-                                i = link.close_paren + 1;
-                                continue;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-                _ => i += 1,
-            }
-        }
-    }
+    cmark::visit_inline_destinations(markdown, include_images, visit);
 }
 
 /// Visit inline link labels and destinations outside code spans, fenced blocks, and indented code.
 pub(crate) fn visit_inline_links(markdown: &str, visit: impl FnMut(&str, &str)) {
-    visit_inline_destinations(markdown, false, visit);
+    cmark::visit_inline_destinations(markdown, false, visit);
 }
 
-fn flush_plain_text_segment(
-    segment: &mut String,
-    defined_refs: &HashSet<String>,
-    lines: &mut Vec<String>,
-    blank_run: &mut usize,
-) {
-    if segment.is_empty() {
-        return;
-    }
-    for raw_line in segment.lines() {
-        let stripped = strip_line_markdown(raw_line.trim_end(), defined_refs);
-        let trimmed = stripped.trim();
-        if trimmed.is_empty() {
-            *blank_run += 1;
-            if *blank_run <= 1 && !lines.is_empty() {
-                lines.push(String::new());
-            }
-            continue;
-        }
-        *blank_run = 0;
-        lines.push(trimmed.to_string());
-    }
-    segment.clear();
+pub(super) fn collect_defined_ref_labels(md: &str) -> HashSet<String> {
+    cmark::collect_defined_ref_labels(md)
 }
 
-fn sync_blocks_through_offset(
-    md: &str,
-    target_i: usize,
-    cur_line_end: &mut usize,
-    blocks: &mut MarkdownBlocks,
-) {
-    while *cur_line_end < target_i && *cur_line_end < md.len() {
-        let next_end = md[*cur_line_end..]
-            .find('\n')
-            .map(|n| *cur_line_end + n + 1)
-            .unwrap_or(md.len());
-        let skipped = md[*cur_line_end..next_end].trim_end_matches(['\r', '\n']);
-        blocks.step(skipped);
-        *cur_line_end = next_end;
-    }
-}
-
-fn markdown_to_plain_text(md: &str) -> String {
+pub(super) fn markdown_to_plain_text(md: &str) -> String {
     let defined_refs = collect_defined_ref_labels(md);
-    let bytes = md.as_bytes();
-    let backticks = LineBacktickIndex::build(bytes, 0, bytes.len());
-    let mut blocks = MarkdownBlocks::default();
-    let mut lines: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(md.len().min(4096));
+    markdown_to_plain_text_into(md, &defined_refs, true, &mut out);
+
+    // Normalize line endings and collapse 3+ newlines to a single blank line.
+    let mut lines: Vec<&str> = Vec::new();
     let mut blank_run = 0usize;
-    let mut non_code = String::with_capacity(md.len().min(4096));
-    let mut i = 0usize;
-    let mut cur_line_end = 0usize;
-    let mut at_line_start = true;
-    let mut no_close_comment = false;
+    for raw in out.lines() {
+        let trimmed = raw.trim_end();
+        if trimmed.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !lines.is_empty() {
+                lines.push("");
+            }
+        } else {
+            blank_run = 0;
+            lines.push(trimmed);
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn markdown_to_plain_text_into(
+    md: &str,
+    defined_refs: &HashSet<String>,
+    allow_html_reparse: bool,
+    out: &mut String,
+) {
+    let bytes = md.as_bytes();
+    let mut list_stack: Vec<Option<u64>> = Vec::new();
+    let mut pending_item_prefix: Option<String> = None;
+    let mut in_code_block = false;
+    let mut in_table_row = false;
+    let mut table_cell_idx = 0usize;
+    let mut autolink_stack: Vec<bool> = Vec::new();
+    let mut html_block_buf: Option<String> = None;
     let mut no_close_script = false;
     let mut no_close_style = false;
 
-    while i < bytes.len() {
-        if at_line_start {
-            let line_end = md[i..].find('\n').map(|n| i + n + 1).unwrap_or(bytes.len());
-            let raw_line = md[i..line_end].trim_end_matches(['\r', '\n']);
-            cur_line_end = line_end;
-            let md_line = blocks.step(raw_line);
-            if matches!(md_line, MarkdownLine::Code) {
-                flush_plain_text_segment(&mut non_code, &defined_refs, &mut lines, &mut blank_run);
-                match blocks.last_code_kind() {
-                    CodeLineKind::FenceOpening | CodeLineKind::FenceClosing => {}
-                    CodeLineKind::FenceBody | CodeLineKind::IndentedCode => {
-                        let content = &raw_line[blocks.last_quote_prefix_len()..];
-                        lines.push(content.trim_end().to_string());
-                        blank_run = 0;
-                    }
-                    CodeLineKind::Text => {}
-                }
-                i = line_end;
-                continue;
-            }
-            if matches!(md_line, MarkdownLine::Text)
-                && blocks.last_link_ref_def_offset().is_some_and(|off| {
-                    parse_link_ref_definition(&raw_line[off..])
-                        .is_some_and(|definition| !definition.bare_destination)
-                })
-            {
-                i = line_end;
-                continue;
-            }
-            at_line_start = false;
+    let push_block_sep = |out: &mut String| {
+        let trimmed = out.trim_end_matches([' ', '\t', '\r', '\n']);
+        out.truncate(trimmed.len());
+        if !out.is_empty() {
+            out.push_str("\n\n");
         }
+    };
+    let flush_item_prefix = |out: &mut String, prefix: &mut Option<String>| {
+        if let Some(p) = prefix.take() {
+            out.push_str(&p);
+        }
+    };
 
-        if bytes[i] == b'\n' {
-            non_code.push('\n');
-            at_line_start = true;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'`' {
-            let run = count_byte_run(bytes, i, b'`');
-            if let Some(close_end) = backticks
-                .as_ref()
-                .and_then(|bt| bt.find_close(i + run, run, bytes.len()))
-            {
-                if !md[i..close_end].contains("\n\n") {
-                    non_code.push_str(&md[i..close_end]);
-                    i = close_end;
-                    sync_blocks_through_offset(md, i, &mut cur_line_end, &mut blocks);
-                    continue;
-                }
-            }
-            non_code.push_str(&md[i..i + run]);
-            i += run;
-            continue;
-        }
-        if bytes[i] == b'<' {
-            if !no_close_comment && md[i..].starts_with("<!--") {
-                if let Some(end) = md[i + 4..].find("-->") {
-                    i += 4 + end + 3;
-                    sync_blocks_through_offset(md, i, &mut cur_line_end, &mut blocks);
-                    continue;
-                }
-                no_close_comment = true;
-            }
-            let prev_is_ident = i > 0
-                && matches!(bytes[i - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b':');
-            if !prev_is_ident {
-                if let Some((tag_len, block_break)) =
-                    match_html_or_mdx_tag(&md[i..], &mut no_close_script, &mut no_close_style)
-                {
-                    if block_break && !non_code.is_empty() && !non_code.ends_with('\n') {
-                        non_code.push('\n');
+    let mut callback = |broken: pulldown_cmark::BrokenLink<'_>| {
+        defined_refs
+            .contains(&normalize_ref_label(&broken.reference))
+            .then(|| ("".into(), "".into()))
+    };
+    let parser = Parser::new_with_broken_link_callback(md, cmark::options(), Some(&mut callback));
+
+    for (ev, range) in parser.into_offset_iter() {
+        match ev {
+            Event::Start(Tag::HtmlBlock) => html_block_buf = Some(String::new()),
+            Event::End(TagEnd::HtmlBlock) => {
+                if let Some(buf) = html_block_buf.take() {
+                    let mut stripped = String::with_capacity(buf.len());
+                    let mut dummy_prefix = None;
+                    strip_html_or_mdx_to_plain(
+                        &buf,
+                        &mut no_close_script,
+                        &mut no_close_style,
+                        &mut stripped,
+                        &mut dummy_prefix,
+                    );
+                    let cleaned: String = stripped
+                        .lines()
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !cleaned.trim().is_empty() {
+                        push_block_sep(out);
+                        if allow_html_reparse {
+                            markdown_to_plain_text_into(&cleaned, defined_refs, false, out);
+                        } else {
+                            out.push_str(cleaned.trim());
+                        }
                     }
-                    i += tag_len;
-                    sync_blocks_through_offset(md, i, &mut cur_line_end, &mut blocks);
-                    continue;
                 }
             }
+            Event::Html(h) if html_block_buf.is_some() => {
+                if let Some(buf) = html_block_buf.as_mut() {
+                    buf.push_str(&h);
+                }
+            }
+            Event::Start(Tag::List(start)) => list_stack.push(start),
+            Event::End(TagEnd::List(_)) => {
+                list_stack.pop();
+            }
+            Event::Start(Tag::Item) => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                pending_item_prefix = Some(match list_stack.last_mut() {
+                    Some(Some(n)) => {
+                        let cur = *n;
+                        *n += 1;
+                        format!("{cur}. ")
+                    }
+                    _ => "- ".to_string(),
+                });
+            }
+            Event::End(TagEnd::Item) => {
+                pending_item_prefix = None;
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            Event::Start(Tag::Heading { .. } | Tag::Paragraph) => {
+                if pending_item_prefix.is_none() {
+                    push_block_sep(out);
+                }
+            }
+            Event::End(TagEnd::Heading(_) | TagEnd::Paragraph) => {
+                pending_item_prefix = None;
+            }
+            Event::Start(Tag::CodeBlock(_)) => {
+                push_block_sep(out);
+                in_code_block = true;
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code_block = false;
+            }
+            Event::Start(Tag::Link { link_type, .. }) => {
+                let is_auto = matches!(link_type, LinkType::Autolink | LinkType::Email);
+                autolink_stack.push(is_auto);
+                if is_auto {
+                    flush_item_prefix(out, &mut pending_item_prefix);
+                    out.push('<');
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                if autolink_stack.pop() == Some(true) {
+                    out.push('>');
+                }
+            }
+            Event::Start(Tag::TableHead | Tag::TableRow) => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                in_table_row = true;
+                table_cell_idx = 0;
+            }
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                in_table_row = false;
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            Event::Start(Tag::TableCell) => {
+                if in_table_row && table_cell_idx > 0 {
+                    out.push_str(" | ");
+                }
+                table_cell_idx += 1;
+            }
+            Event::Text(t) => {
+                flush_item_prefix(out, &mut pending_item_prefix);
+                if in_code_block {
+                    for line in t.split_inclusive('\n') {
+                        let clean = line.trim_end_matches(['\r', '\n']).trim_end();
+                        out.push_str(clean);
+                        if line.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                } else {
+                    out.push_str(&t);
+                }
+            }
+            Event::Code(c) => {
+                flush_item_prefix(out, &mut pending_item_prefix);
+                out.push_str(&c);
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                out.push('\n');
+            }
+            Event::Html(h) | Event::InlineHtml(h) => {
+                let prev_is_ident = range.start > 0
+                    && matches!(
+                        bytes[range.start - 1],
+                        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b':'
+                    );
+                if prev_is_ident {
+                    flush_item_prefix(out, &mut pending_item_prefix);
+                    out.push_str(&h);
+                } else {
+                    strip_html_or_mdx_to_plain(
+                        &h,
+                        &mut no_close_script,
+                        &mut no_close_style,
+                        out,
+                        &mut pending_item_prefix,
+                    );
+                }
+            }
+            _ => {}
         }
-        let ch = md[i..].chars().next().unwrap();
-        non_code.push(ch);
+    }
+}
+
+fn strip_html_or_mdx_to_plain(
+    s: &str,
+    no_close_script: &mut bool,
+    no_close_style: &mut bool,
+    out: &mut String,
+    pending_item_prefix: &mut Option<String>,
+) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if s[i..].starts_with("<!--") {
+                i = s[i + 4..].find("-->").map_or(bytes.len(), |n| i + 7 + n);
+                continue;
+            }
+            if let Some((tag_len, block_break)) =
+                match_html_or_mdx_tag(&s[i..], no_close_script, no_close_style)
+            {
+                if block_break && !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                i += tag_len;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        if !ch.is_whitespace() {
+            if let Some(p) = pending_item_prefix.take() {
+                out.push_str(&p);
+            }
+        }
+        out.push(ch);
         i += ch.len_utf8();
     }
-
-    flush_plain_text_segment(&mut non_code, &defined_refs, &mut lines, &mut blank_run);
-    while lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-
-    lines.join("\n")
 }
 
 fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1743,165 +1244,6 @@ fn match_html_or_mdx_tag(
     None
 }
 
-pub(super) fn collect_defined_ref_labels(md: &str) -> HashSet<String> {
-    if !md.contains("]:") {
-        return HashSet::new();
-    }
-    let mut blocks = MarkdownBlocks::default();
-    md.lines()
-        .filter_map(|line| {
-            matches!(blocks.step(line), MarkdownLine::Text)
-                .then(|| blocks.last_link_ref_def_offset())
-                .flatten()
-                .and_then(|off| parse_link_ref_definition(&line[off..]))
-                .filter(|definition| !definition.bare_destination)
-                .map(|definition| normalize_ref_label(definition.label))
-        })
-        .collect()
-}
-
-fn strip_line_markdown(line: &str, defined_refs: &HashSet<String>) -> String {
-    let trimmed = line.trim_start();
-    let without_heading = {
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
-            strip_trailing_atx_hashes(trimmed[hashes + 1..].trim())
-        } else {
-            trimmed
-        }
-    };
-    let without_quote = without_heading.trim_start_matches(['>', ' ']).trim_start();
-    let mut out = String::with_capacity(without_quote.len());
-    strip_inline_markdown(without_quote, defined_refs, &mut out);
-    out
-}
-
-fn strip_inline_markdown(s: &str, defined_refs: &HashSet<String>, out: &mut String) {
-    let index = InlineMarkdownIndex::build(s, 0, s.len());
-    let mut paren_cache = ParenScanCache::default();
-    strip_inline_markdown_slice(
-        s,
-        0,
-        s.len(),
-        &index,
-        &mut paren_cache,
-        0,
-        defined_refs,
-        out,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn strip_inline_markdown_slice(
-    full: &str,
-    start: usize,
-    end: usize,
-    index: &InlineMarkdownIndex,
-    paren_cache: &mut ParenScanCache,
-    depth: usize,
-    defined_refs: &HashSet<String>,
-    out: &mut String,
-) {
-    if depth >= MAX_INLINE_NESTING {
-        out.push_str(&full[start..end]);
-        return;
-    }
-    let s = &full[..end];
-    let bytes = s.as_bytes();
-    let mut i = start;
-    let mut no_more_bold = false;
-    let mut no_more_strike = false;
-    while i < end {
-        if bytes[i] == b'`' {
-            let run = count_byte_run(bytes, i, b'`');
-            if let Some(close_end) = index.find_backtick_close(i + run, run, end) {
-                out.push_str(&s[i + run..close_end - run]);
-                i = close_end;
-                continue;
-            }
-            i += run;
-            continue;
-        }
-        if matches!(bytes.get(i..i + 2), Some(b"**" | b"~~")) {
-            let is_bold = &bytes[i..i + 2] == b"**";
-            let exhausted = if is_bold {
-                &mut no_more_bold
-            } else {
-                &mut no_more_strike
-            };
-            if !*exhausted {
-                let marker = if is_bold { "**" } else { "~~" };
-                if let Some(rel) = s[i + 2..].find(marker) {
-                    if rel > 0 {
-                        strip_inline_markdown_slice(
-                            full,
-                            i + 2,
-                            i + 2 + rel,
-                            index,
-                            paren_cache,
-                            depth + 1,
-                            defined_refs,
-                            out,
-                        );
-                        i = i + 2 + rel + 2;
-                        continue;
-                    }
-                } else {
-                    *exhausted = true;
-                }
-            }
-        }
-        let is_image = bytes[i] == b'!' && i + 1 < end && bytes[i + 1] == b'[';
-        let is_link = bytes[i] == b'[';
-        if is_image || is_link {
-            let bracket_start = if is_image { i + 1 } else { i };
-            if let Some(bracket_end) = index.matching_bracket(bracket_start).filter(|&e| e < end) {
-                if bracket_end + 1 < end && bytes[bracket_end + 1] == b'(' {
-                    if let Some(parsed) = index
-                        .parse_paren_destination(full, bracket_end + 1, paren_cache)
-                        .filter(|p| p.close_paren < end)
-                    {
-                        strip_inline_markdown_slice(
-                            full,
-                            bracket_start + 1,
-                            bracket_end,
-                            index,
-                            paren_cache,
-                            depth + 1,
-                            defined_refs,
-                            out,
-                        );
-                        i = parsed.close_paren + 1;
-                        continue;
-                    }
-                } else if !defined_refs.is_empty() {
-                    if let Some((reference, ref_end)) =
-                        reference_label(s, bracket_start, bracket_end, end, index)
-                    {
-                        if defined_refs.contains(&normalize_ref_label(reference)) {
-                            strip_inline_markdown_slice(
-                                full,
-                                bracket_start + 1,
-                                bracket_end,
-                                index,
-                                paren_cache,
-                                depth + 1,
-                                defined_refs,
-                                out,
-                            );
-                            i = ref_end;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-}
-
 #[test]
 fn e2_inline_json_example() {
     let md = "Example `begin\n<script\n type=\"application/ld+json\">sample</script>\nend`";
@@ -1944,28 +1286,17 @@ fn schema_footer_requires_a_complete_standalone_schema_object_at_eof() {
 fn inline_index_rewrite_strip_visit_stay_linear_and_preserve_cached_angle_titles() {
     let base = Url::parse("https://example.org/docs/").unwrap();
 
-    // 1. ParenScanCache `<...>` cache hits (forward and reverse) preserve `title_suffix`.
-    let nested_angle = "(<outer (<inner> \"My Title\")";
-    let mut cache = ParenScanCache::default();
-    let first = parse_paren_destination_cached(nested_angle, 0, None, Some(&mut cache)).unwrap();
-    assert_eq!(first.dest, "outer (<inner");
-    assert_eq!(first.title_suffix, " \"My Title\"");
-    let inner_open = nested_angle.find("(<inner").unwrap();
-    let cached_fwd =
-        parse_paren_destination_cached(nested_angle, inner_open, None, Some(&mut cache)).unwrap();
-    assert_eq!(cached_fwd.dest, "inner");
-    assert_eq!(cached_fwd.title_suffix, " \"My Title\"");
-    assert_eq!(cached_fwd.close_paren, first.close_paren);
-
-    let mut rev_cache = ParenScanCache::default();
-    let rev_inner =
-        parse_paren_destination_cached(nested_angle, inner_open, None, Some(&mut rev_cache))
-            .unwrap();
-    let rev_outer =
-        parse_paren_destination_cached(nested_angle, 0, None, Some(&mut rev_cache)).unwrap();
-    assert_eq!(rev_inner.title_suffix, " \"My Title\"");
-    assert_eq!(rev_outer.title_suffix, " \"My Title\"");
-    assert_eq!(rev_outer.close_paren, rev_inner.close_paren);
+    // 1. Angle-bracketed destinations with titles preserve the title suffix during link rewriting.
+    let angle_md = "[title link](</guide> \"My Title\") and [single](</other> 'Alt')";
+    let angle_out = rewrite_markdown_links(angle_md, &base, &base, true, true, false);
+    assert!(
+        angle_out.contains("[title link](https://example.org/guide \"My Title\")"),
+        "{angle_out}"
+    );
+    assert!(
+        angle_out.contains("[single](https://example.org/other 'Alt')"),
+        "{angle_out}"
+    );
 
     // 2. Pathological unclosed parens, brackets, and angles stay linear in rewrite, strip, and visit.
     for (pat, tail) in [
@@ -2001,10 +1332,16 @@ fn round4_link_ref_label_limits_and_nested_brackets_stay_linear() {
     let base = Url::parse("https://example.org/docs/").unwrap();
 
     // CommonMark §4.7: reject >999-char labels and unescaped inner brackets; accept 999 chars & escaped brackets.
-    assert!(parse_link_ref_definition(&format!("[{}]: /ok", "a".repeat(999))).is_some());
-    assert!(parse_link_ref_definition(&format!("[{}]: /too-long", "a".repeat(1_000))).is_none());
-    assert!(parse_link_ref_definition("[outer [inner]]: /bad").is_none());
-    assert!(parse_link_ref_definition(r"[escaped \[ok\]]: /good").is_some());
+    assert!(cmark::is_non_bare_ref_def(&format!(
+        "[{}]: /ok",
+        "a".repeat(999)
+    )));
+    assert!(!cmark::is_non_bare_ref_def(&format!(
+        "[{}]: /too-long",
+        "a".repeat(1_000)
+    )));
+    assert!(!cmark::is_non_bare_ref_def("[outer [inner]]: /bad"));
+    assert!(cmark::is_non_bare_ref_def(r"[escaped \[ok\]]: /good"));
 
     // Deeply nested brackets stay linear during rewrite & plain-text stripping.
     let nested = format!(
@@ -2128,7 +1465,7 @@ fn round5_list_and_continuation_link_rewrite_and_indented_code_text() {
     );
     assert!(!list_plain.content.contains("hidden_wiz"));
 
-    // 3. Standalone skip link detection via InlineMarkdownIndex.
+    // 3. Standalone skip link detection via pulldown-cmark.
     assert!(is_standalone_markdown_skip_link("[Skip to content](#main)"));
     assert!(!is_standalone_markdown_skip_link(
         "[Skip to content](https://example.org)"
@@ -2269,7 +1606,6 @@ fn round7_promoted_yaml_title_escapes_link_brackets() {
     let base = Url::parse("https://example.org/docs/guide.md").unwrap();
     let md = "---\ntitle: \"Using callbacks[i](payload)\"\n---\n\nBody instructions.";
 
-    // Clean scope escapes brackets in synthesized `# ...` while keeping `doc.title` verbatim.
     let doc = super::extract_document(md, &base, Some("text/markdown"), &ExtractOptions::default())
         .unwrap();
     assert_eq!(doc.title.as_deref(), Some("Using callbacks[i](payload)"));
@@ -2279,7 +1615,6 @@ fn round7_promoted_yaml_title_escapes_link_brackets() {
         doc.content
     );
 
-    // `--find payload` finds 1 match (not swallowed as a Markdown link destination).
     let found = super::extract_document(
         md,
         &base,
@@ -2294,7 +1629,6 @@ fn round7_promoted_yaml_title_escapes_link_brackets() {
     assert_eq!(fr.total_matches, 1, "{found:?}");
     assert!(!fr.certified_absent, "{fr:?}");
 
-    // `--no-links` keeps `payload` intact in the promoted title.
     let no_links = super::extract_document(
         md,
         &base,
@@ -2317,7 +1651,6 @@ fn round7_promoted_yaml_title_escapes_link_brackets() {
         no_links.content
     );
 
-    // Full scope preserves raw frontmatter verbatim.
     let full = super::extract_document(
         md,
         &base,

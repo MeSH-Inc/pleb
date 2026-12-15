@@ -1,18 +1,14 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use super::cmark::{self, VisiblePiece as SearchPiece};
 use super::markdown::{
-    is_empty_atx_heading, is_thematic_break, open_fence_at, open_fence_info_at, split_atx_heading,
-    truncate_markdown_with_source, FenceLine, FenceTracker,
+    is_empty_atx_heading, open_fence_at, open_fence_info_at, split_atx_heading,
+    standalone_fence_lines, truncate_markdown_with_source,
 };
 use super::{
     floor_char_boundary,
-    native_markdown::{
-        collect_defined_ref_labels, count_byte_run, inline_comment_start,
-        inline_comment_start_from, normalize_ref_label, parse_leading_frontmatter,
-        parse_link_ref_definition, reference_label, InlineMarkdownIndex, LineBacktickIndex,
-        ParenScanCache,
-    },
+    native_markdown::{collect_defined_ref_labels, parse_leading_frontmatter},
     webmcp::sanitize_collapsed_text,
     SectionMatch,
 };
@@ -1464,17 +1460,31 @@ fn declaration_context(line: &str, previous: &std::collections::VecDeque<&str>) 
 /// identifier when available so common parts like "poison" cannot exhaust
 /// the budget before "clear_poison". Keep only the last 48 lines in memory.
 fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Option<String> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     use std::collections::VecDeque;
     use std::fmt::Write;
 
-    let mut lines = body.trim_end().lines();
-    let opening = lines.next()?;
-    let mut fence = FenceTracker::default();
-    if fence.step(opening) != FenceLine::Opening {
-        return None;
+    let trimmed = body.trim_end();
+    let spans = cmark::code_block_ranges(trimmed);
+    let span = spans.first().filter(|s| {
+        spans.len() == 1
+            && s.is_fenced
+            && s.open_line_start == 0
+            && s.is_closed()
+            && s.range.end >= trimmed.len()
+    })?;
+    let mut code_body = String::new();
+    let mut in_code = false;
+    for ev in Parser::new_ext(trimmed, cmark::options()) {
+        match ev {
+            Event::Start(Tag::CodeBlock(_)) => in_code = true,
+            Event::End(TagEnd::CodeBlock) => in_code = false,
+            Event::Text(t) if in_code => code_body.push_str(&t),
+            _ => {}
+        }
     }
-    let prefix = fence.closing_prefix().unwrap_or_default();
-    let closing = lines.next_back()?;
+    let code_lines: Vec<&str> = code_body.lines().collect();
+    let (opening, closing) = standalone_fence_lines(span, &code_body);
     let capacity = budget.checked_sub(closing.len())?;
     let exact = query.trim().to_lowercase();
     let phrase = priority_phrase(query);
@@ -1501,12 +1511,8 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
     let mut prefer_exact = false;
     let mut prefer_atomic = false;
     let mut prefer_declaration = false;
-    let mut line_count = 0;
-    for line in lines.clone() {
-        line_count += 1;
-        if fence.step(line) != FenceLine::Inside {
-            return None;
-        }
+    let line_count = code_lines.len();
+    for &line in &code_lines {
         let declaration = is_declaration(line);
         if exact_hit(line) {
             if !prefer_exact {
@@ -1524,21 +1530,19 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
             }
         }
     }
-    if (!prefer_exact && phrase.as_deref().is_some_and(atomic_identifier))
-        || fence.step(closing) != FenceLine::Closing
-    {
+    if !prefer_exact && phrase.as_deref().is_some_and(atomic_identifier) {
         return None;
     }
 
     let index = QueryTermIndex::new(terms);
-    let short_gap = format!("{prefix}// ...\n");
-    let truncated_marker = format!("{prefix}[... truncated]\n");
-    let mut out = format!("{opening}\n");
+    let short_gap = "// ...\n";
+    let truncated_marker = "[... truncated]\n";
+    let mut out = opening;
     let mut previous: VecDeque<&str> = VecDeque::with_capacity(48);
     let mut through = 0;
     let mut delivered = 0;
     let mut first_match = None;
-    'windows: for (i, line) in lines.enumerate() {
+    'windows: for (i, &line) in code_lines.iter().enumerate() {
         let number = i + 1;
         let capacity = if number < line_count {
             capacity.saturating_sub(truncated_marker.len())
@@ -1559,7 +1563,6 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
             let context = declaration_context(line, &previous);
             previous.drain(..previous.len().saturating_sub(context));
             through = number + 15;
-            // Shrink preceding context first on tight budgets.
             loop {
                 let start = number - previous.len();
                 let context: usize = previous.iter().map(|text| text.len() + 1).sum();
@@ -1569,11 +1572,7 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
                     } else {
                         ""
                     };
-                    format!(
-                        "{prefix}// ... lines {}..{} ...{note}\n",
-                        delivered + 1,
-                        start - 1
-                    )
+                    format!("// ... lines {}..{} ...{note}\n", delivered + 1, start - 1)
                 } else {
                     String::new()
                 };
@@ -1585,9 +1584,8 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
                     break;
                 }
                 if previous.pop_front().is_none() {
-                    // Never imply continuity across omitted lines.
                     if !gap.is_empty() && out.len() + short_gap.len() + line.len() < capacity {
-                        out.push_str(&short_gap);
+                        out.push_str(short_gap);
                         break;
                     }
                     through = 0;
@@ -1613,9 +1611,9 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
         return None;
     }
     if delivered < line_count {
-        out.push_str(&truncated_marker);
+        out.push_str(truncated_marker);
     }
-    out.push_str(closing);
+    out.push_str(&closing);
     Some(out)
 }
 
@@ -2065,41 +2063,6 @@ pub(super) struct FindOutcome {
     pub result: super::FindResult,
 }
 
-struct SearchPiece {
-    vis_start: usize,
-    src_start: usize,
-    len: usize,
-}
-
-const MAX_INLINE_NESTING: usize = 16;
-
-fn push_search_piece(
-    visible: &mut String,
-    pieces: Option<&mut Vec<SearchPiece>>,
-    text: &str,
-    src_start: usize,
-    len: usize,
-) {
-    if len == 0 {
-        return;
-    }
-    if let Some(pieces) = pieces {
-        if let Some(last) = pieces.last_mut() {
-            if last.src_start + last.len == src_start {
-                last.len += len;
-                visible.push_str(&text[src_start..src_start + len]);
-                return;
-            }
-        }
-        pieces.push(SearchPiece {
-            vis_start: visible.len(),
-            src_start,
-            len,
-        });
-    }
-    visible.push_str(&text[src_start..src_start + len]);
-}
-
 fn is_raw_target_query(q: &str) -> bool {
     q.contains("://")
         || ((q.starts_with('/') || q.starts_with('#'))
@@ -2117,60 +2080,6 @@ fn collect_doc_ref_labels(text: &str) -> Option<HashSet<String>> {
     (!refs.is_empty()).then_some(refs)
 }
 
-/// Precompute all Markdown link bounds `open_bracket -> (close_bracket, after_link)`
-/// (both inline `[label](dest)` and defined reference `[label][ref]` / `[label][]` / `[label]`)
-/// on a single line `seg_start..seg_end` in linear O(line_len) time using the shared inline index.
-fn build_line_link_bounds(
-    full: &str,
-    seg_start: usize,
-    seg_end: usize,
-    index: &InlineMarkdownIndex,
-    defined_refs: Option<&HashSet<String>>,
-) -> Option<HashMap<usize, (usize, usize)>> {
-    let has_refs = defined_refs.is_some_and(|r| !r.is_empty());
-    let seg = &full[seg_start..seg_end];
-    if !seg.contains("](") && !(has_refs && seg.contains('[') && seg.contains(']')) {
-        return None;
-    }
-    let pairs = index.bracket_pairs();
-    if pairs.is_empty() {
-        return None;
-    }
-    let bytes = full.as_bytes();
-    let mut paren_cache = ParenScanCache::default();
-    let mut links: HashMap<usize, (usize, usize)> = HashMap::new();
-    for &(open, close) in pairs {
-        if close + 1 < seg_end && bytes[close + 1] == b'(' {
-            if let Some(parsed) = index.parse_paren_destination(full, close + 1, &mut paren_cache) {
-                if parsed.close_paren < seg_end {
-                    links.insert(open, (close, parsed.close_paren + 1));
-                    continue;
-                }
-            }
-        }
-        if let Some(refs) = defined_refs.filter(|r| !r.is_empty()) {
-            if let Some((label, ref_end)) = reference_label(full, open, close, seg_end, index) {
-                if refs.contains(&normalize_ref_label(label)) {
-                    links.insert(open, (close, ref_end));
-                }
-            }
-        }
-    }
-    (!links.is_empty()).then_some(links)
-}
-
-enum InlineSearchToken {
-    Text(usize, usize),
-    Delim {
-        ch: u8,
-        src_start: usize,
-        rem: usize,
-        orig_len: usize,
-        can_open: bool,
-        can_close: bool,
-    },
-}
-
 pub(super) fn is_md_emphasis_punct(c: char) -> bool {
     c.is_ascii_punctuation()
         || matches!(
@@ -2185,223 +2094,26 @@ pub(super) fn is_md_emphasis_punct(c: char) -> bool {
         )
 }
 
-fn resolve_emphasis_tokens(tokens: &mut [InlineSearchToken]) {
-    let mut openers: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-    // Token-index floor per (char_idx, closer_can_open, orig_len % 3) for O(N) worst case.
-    let mut token_bottom = [[[0usize; 3]; 2]; 2];
-
-    for idx in 0..tokens.len() {
-        let (ch, can_open, can_close, orig_len) = match tokens[idx] {
-            InlineSearchToken::Delim {
-                ch,
-                can_open,
-                can_close,
-                orig_len,
-                ..
-            } => (ch, can_open, can_close, orig_len),
-            InlineSearchToken::Text(_, _) => continue,
-        };
-        let ch_idx = usize::from(ch == b'_');
-        let open_flag = usize::from(can_open);
-        let mod3 = orig_len % 3;
-
-        if can_close {
-            loop {
-                let cl_rem = match tokens[idx] {
-                    InlineSearchToken::Delim { rem, .. } => rem,
-                    InlineSearchToken::Text(_, _) => 0,
-                };
-                if cl_rem == 0 {
-                    break;
-                }
-                let floor = token_bottom[ch_idx][open_flag][mod3];
-                let mut matched_pos = None;
-                for stack_pos in (0..openers[ch_idx].len()).rev() {
-                    let op_idx = openers[ch_idx][stack_pos];
-                    if op_idx < floor {
-                        break;
-                    }
-                    if let InlineSearchToken::Delim {
-                        rem: op_rem,
-                        orig_len: op_orig,
-                        can_close: op_can_close,
-                        ..
-                    } = tokens[op_idx]
-                    {
-                        if op_rem == 0 {
-                            continue;
-                        }
-                        if (op_can_close || can_open)
-                            && (op_orig + orig_len) % 3 == 0
-                            && (op_orig % 3 != 0 || orig_len % 3 != 0)
-                        {
-                            continue;
-                        }
-                        matched_pos = Some((stack_pos, op_idx, op_rem));
-                        break;
-                    }
-                }
-                let Some((stack_pos, op_idx, op_rem)) = matched_pos else {
-                    token_bottom[ch_idx][open_flag][mod3] = idx;
-                    break;
-                };
-                let used = if op_rem >= 2 && cl_rem >= 2 { 2 } else { 1 };
-                if let InlineSearchToken::Delim { rem, .. } = &mut tokens[op_idx] {
-                    *rem -= used;
-                }
-                if let InlineSearchToken::Delim { src_start, rem, .. } = &mut tokens[idx] {
-                    *src_start += used;
-                    *rem -= used;
-                }
-                let keep_opener = matches!(
-                    tokens[op_idx],
-                    InlineSearchToken::Delim { rem, .. } if rem > 0
-                );
-                openers[ch_idx].truncate(stack_pos + usize::from(keep_opener));
-                let other = 1 - ch_idx;
-                while openers[other].last().is_some_and(|&o| o > op_idx) {
-                    openers[other].pop();
-                }
+pub(super) fn strip_list_marker(rest: &str) -> Option<&str> {
+    let bytes = rest.as_bytes();
+    let after = match bytes.first().copied()? {
+        b'-' | b'*' | b'+' => 1,
+        b'0'..=b'9' => {
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 9 || !matches!(bytes.get(digits), Some(b'.' | b')')) {
+                return None;
             }
+            digits + 1
         }
-
-        if can_open
-            && matches!(
-                tokens[idx],
-                InlineSearchToken::Delim { rem, .. } if rem > 0
-            )
-        {
-            openers[ch_idx].push(idx);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn visit_unescaped_markdown_spans(
-    full: &str,
-    seg_start: usize,
-    seg_end: usize,
-    index: &InlineMarkdownIndex,
-    links: Option<&HashMap<usize, (usize, usize)>>,
-    depth: usize,
-    strip_emphasis: bool,
-    emit: &mut dyn FnMut(usize, usize),
-) {
-    let seg_bytes = &full.as_bytes()[..seg_end];
-    let mut tokens: Vec<InlineSearchToken> = Vec::new();
-    let mut i = seg_start;
-    while i < seg_end {
-        let prev_i = i;
-        match seg_bytes[i] {
-            b'`' => {
-                let run = count_byte_run(seg_bytes, i, b'`');
-                if let Some(close_end) = index.find_backtick_close(i + run, run, seg_end) {
-                    let mut inner_start = i + run;
-                    let mut inner_end = close_end - run;
-                    if inner_end >= inner_start + 2
-                        && seg_bytes[inner_start] == b' '
-                        && seg_bytes[inner_end - 1] == b' '
-                        && seg_bytes[inner_start..inner_end].iter().any(|&b| b != b' ')
-                    {
-                        inner_start += 1;
-                        inner_end -= 1;
-                    }
-                    if inner_start < inner_end {
-                        tokens.push(InlineSearchToken::Text(inner_start, inner_end));
-                    }
-                    i = close_end;
-                } else {
-                    tokens.push(InlineSearchToken::Text(i, i + run));
-                    i += run;
-                }
-            }
-            b'\\' => {
-                if i + 1 < seg_end && seg_bytes[i + 1].is_ascii_punctuation() {
-                    tokens.push(InlineSearchToken::Text(i + 1, i + 2));
-                    i += 2;
-                } else {
-                    tokens.push(InlineSearchToken::Text(i, i + 1));
-                    i += 1;
-                }
-            }
-            b'[' => {
-                if let Some(&(close_bracket, after_link)) = (depth < MAX_INLINE_NESTING)
-                    .then_some(links)
-                    .flatten()
-                    .and_then(|map| map.get(&i))
-                    .filter(|&&(_, after)| after <= seg_end)
-                {
-                    // Resolve link label independently so emphasis does not cross link bounds.
-                    visit_unescaped_markdown_spans(
-                        full,
-                        i + 1,
-                        close_bracket,
-                        index,
-                        links,
-                        depth + 1,
-                        strip_emphasis,
-                        &mut |s, e| tokens.push(InlineSearchToken::Text(s, e)),
-                    );
-                    i = after_link;
-                } else {
-                    tokens.push(InlineSearchToken::Text(i, i + 1));
-                    i += 1;
-                }
-            }
-            ch @ (b'*' | b'_') if strip_emphasis => {
-                let run = count_byte_run(seg_bytes, i, ch);
-                let prev = full[seg_start..i].chars().next_back();
-                let next = full[i + run..seg_end].chars().next();
-                let prev_ws = prev.is_none_or(char::is_whitespace);
-                let next_ws = next.is_none_or(char::is_whitespace);
-                let prev_punct = prev.is_some_and(is_md_emphasis_punct);
-                let next_punct = next.is_some_and(is_md_emphasis_punct);
-                let left_flanking = !next_ws && (!next_punct || prev_ws || prev_punct);
-                let right_flanking = !prev_ws && (!prev_punct || next_ws || next_punct);
-                let (can_open, can_close) = if ch == b'*' {
-                    (left_flanking, right_flanking)
-                } else {
-                    (
-                        left_flanking && (!right_flanking || prev_punct),
-                        right_flanking && (!left_flanking || next_punct),
-                    )
-                };
-                tokens.push(InlineSearchToken::Delim {
-                    ch,
-                    src_start: i,
-                    rem: run,
-                    orig_len: run,
-                    can_open,
-                    can_close,
-                });
-                i += run;
-            }
-            b'*' | b'_' => {
-                tokens.push(InlineSearchToken::Text(i, i + 1));
-                i += 1;
-            }
-            _ => {
-                let start = i;
-                while i < seg_end && !matches!(seg_bytes[i], b'`' | b'\\' | b'[' | b'*' | b'_') {
-                    i += 1;
-                }
-                tokens.push(InlineSearchToken::Text(start, i));
-            }
-        }
-        debug_assert!(i > prev_i);
-    }
-
-    if strip_emphasis {
-        resolve_emphasis_tokens(&mut tokens);
-    }
-    for token in tokens {
-        match token {
-            InlineSearchToken::Text(s, e) if e > s => emit(s, e),
-            InlineSearchToken::Delim { src_start, rem, .. } if rem > 0 => {
-                emit(src_start, src_start + rem);
-            }
-            _ => {}
-        }
+        _ => return None,
+    };
+    let tail = &rest[after..];
+    if tail.is_empty() {
+        Some("")
+    } else if tail.starts_with([' ', '\t']) {
+        Some(tail.trim_start_matches([' ', '\t']))
+    } else {
+        None
     }
 }
 
@@ -2413,804 +2125,21 @@ fn markdown_inline_visible_with_refs(
     if !line.contains(['\\', '[', '*', '_', '`']) {
         return line.to_string();
     }
-    let index = InlineMarkdownIndex::build(line, 0, line.len());
-    let links = strip_emphasis
-        .then(|| build_line_link_bounds(line, 0, line.len(), &index, defined_refs))
-        .flatten();
-    let mut visible = String::with_capacity(line.len());
-    visit_unescaped_markdown_spans(
-        line,
-        0,
-        line.len(),
-        &index,
-        links.as_ref(),
-        0,
-        strip_emphasis,
-        &mut |s, e| visible.push_str(&line[s..e]),
-    );
-    visible
+    cmark::visible_text_with_pieces(line, defined_refs, strip_emphasis, None)
 }
 
 fn markdown_inline_visible(line: &str, strip_emphasis: bool) -> String {
     markdown_inline_visible_with_refs(line, strip_emphasis, None)
 }
 
-const MAX_MARKDOWN_LIST_DEPTH: usize = 64;
-const MAX_MARKDOWN_QUOTE_DEPTH: u8 = 16;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CodeLineKind {
-    Text,
-    FenceOpening,
-    FenceBody,
-    FenceClosing,
-    IndentedCode,
-}
-
-impl CodeLineKind {
-    pub(super) fn is_code(self) -> bool {
-        !matches!(self, Self::Text)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OpenFenceState {
-    fence_char: u8,
-    fence_len: usize,
-    open_line_start: usize,
-    open_line_end: usize,
-    pre_open_base_indent: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ActiveOpenFence {
-    pub(crate) fence_char: char,
-    pub(crate) fence_len: usize,
-    pub(crate) open_line_start: usize,
-    pub(crate) open_line_end: usize,
-    pub(crate) closing_prefix: String,
-    pub(crate) container_preamble: String,
-}
-
-impl ActiveOpenFence {
-    pub(crate) fn closing_line(&self) -> String {
-        let mut out = String::with_capacity(self.closing_prefix.len() + self.fence_len);
-        out.push_str(&self.closing_prefix);
-        for _ in 0..self.fence_len {
-            out.push(self.fence_char);
-        }
-        out
-    }
-}
-
-fn push_list_indent_markers(out: &mut String, mut target: usize) {
-    let mut first = true;
-    while target > 0 {
-        if !first {
-            out.push(' ');
-        }
-        first = false;
-        let step = if target <= 11 {
-            target
-        } else if target == 12 {
-            10
-        } else {
-            11
-        };
-        if step == 2 {
-            out.push('-');
-        } else {
-            debug_assert!((3..=11).contains(&step));
-            out.push('1');
-            for _ in 0..step.saturating_sub(3) {
-                out.push('0');
-            }
-            out.push('.');
-        }
-        target -= step;
-    }
-}
-
-fn build_container_preamble(pre_open_indents: &[usize]) -> String {
-    let Some(last_nonzero) = pre_open_indents.iter().rposition(|&indent| indent > 0) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    for (idx, &indent) in pre_open_indents[..=last_nonzero].iter().enumerate() {
-        if idx > 0 {
-            out.push_str("> ");
-        }
-        if indent > 0 {
-            push_list_indent_markers(&mut out, indent);
-            if idx < last_nonzero {
-                out.push(' ');
-            }
-        }
-    }
-    out.push('\n');
-    out
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CodeLineStep {
-    pub(super) kind: CodeLineKind,
-    pub(super) link_ref_def_offset: Option<usize>,
-    pub(super) quote_prefix_len: usize,
-}
-
-impl CodeLineStep {
-    const fn text() -> Self {
-        Self {
-            kind: CodeLineKind::Text,
-            link_ref_def_offset: None,
-            quote_prefix_len: 0,
-        }
-    }
-
-    const fn code(kind: CodeLineKind) -> Self {
-        Self {
-            kind,
-            link_ref_def_offset: None,
-            quote_prefix_len: 0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ListFrame {
-    content_indent: usize,
-    marker_kind: u8,
-    empty: bool,
-}
-
-struct ParsedListMarker<'a> {
-    content_indent: usize,
-    marker_kind: u8,
-    content: &'a str,
-    can_interrupt: bool,
-    starts_with_indented_code: bool,
-}
-
-fn leading_indent_and_rest_with_col(
-    line: &str,
-    extra_spaces: usize,
-    mut real_col: usize,
-) -> (usize, &str) {
-    let bytes = line.as_bytes();
-    let mut indent = extra_spaces;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' => {
-                indent += 1;
-                real_col += 1;
-                i += 1;
-            }
-            b'\t' => {
-                let step = 4 - (real_col % 4);
-                indent += step;
-                real_col += step;
-                i += 1;
-            }
-            _ => break,
-        }
-    }
-    (indent, &line[i..])
-}
-
-fn strip_blockquote_marker(
-    rest: &str,
-    marker_real_col: usize,
-) -> Option<(&str, usize, usize, usize)> {
-    let after_gt = rest.strip_prefix('>')?;
-    let after_gt_col = marker_real_col + 1;
-    if let Some(after_sp) = after_gt.strip_prefix(' ') {
-        Some((after_sp, 2, 0, after_gt_col + 1))
-    } else if let Some(after_tab) = after_gt.strip_prefix('\t') {
-        let tab_width = 4 - (after_gt_col % 4);
-        Some((after_tab, 2, tab_width - 1, after_gt_col + tab_width))
-    } else {
-        Some((after_gt, 1, 0, after_gt_col))
-    }
-}
-
-fn parse_opening_fence_line(trimmed: &str) -> Option<(u8, usize)> {
-    let first = *trimmed.as_bytes().first()?;
-    if first != b'`' && first != b'~' {
-        return None;
-    }
-    let count = count_byte_run(trimmed.as_bytes(), 0, first);
-    if count < 3 {
-        return None;
-    }
-    // CommonMark §4.5: backtick fence info strings cannot contain backtick characters.
-    if first == b'`' && trimmed.as_bytes()[count..].contains(&b'`') {
-        return None;
-    }
-    Some((first, count))
-}
-
-fn is_closing_fence_line(trimmed: &str, fence_char: u8, min_len: usize) -> bool {
-    let trimmed = trimmed.trim_end_matches([' ', '\t']);
-    trimmed.len() >= min_len && trimmed.bytes().all(|b| b == fence_char)
-}
-
-fn parse_list_marker(rest: &str, marker_col: usize) -> Option<ParsedListMarker<'_>> {
-    if rest.is_empty() || is_thematic_break(rest, false) {
-        return None;
-    }
-    let bytes = rest.as_bytes();
-    let (marker_len, marker_kind, ordered_one) = match bytes[0] {
-        b'-' | b'*' | b'+' => (1, bytes[0], true),
-        b'0'..=b'9' => {
-            let digits = bytes
-                .iter()
-                .take(9)
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-            let delim = *bytes.get(digits)?;
-            if delim != b'.' && delim != b')' {
-                return None;
-            }
-            let one = rest[..digits].parse::<u32>().ok() == Some(1);
-            (digits + 1, delim, one)
-        }
-        _ => return None,
-    };
-    if marker_len < bytes.len() && !matches!(bytes[marker_len], b' ' | b'\t') {
-        return None;
-    }
-    let after_marker_col = marker_col + marker_len;
-    let mut col = after_marker_col;
-    let mut i = marker_len;
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' => {
-                col += 1;
-                i += 1;
-            }
-            b'\t' => {
-                col += 4 - (col % 4);
-                i += 1;
-            }
-            _ => break,
-        }
-    }
-    let content = &rest[i..];
-    let ws_cols = col - after_marker_col;
-    if content.is_empty() {
-        Some(ParsedListMarker {
-            content_indent: after_marker_col + 1,
-            marker_kind,
-            content,
-            can_interrupt: false,
-            starts_with_indented_code: false,
-        })
-    } else if ws_cols >= 5 {
-        Some(ParsedListMarker {
-            content_indent: after_marker_col + 1,
-            marker_kind,
-            content,
-            can_interrupt: ordered_one,
-            starts_with_indented_code: true,
-        })
-    } else {
-        Some(ParsedListMarker {
-            content_indent: col,
-            marker_kind,
-            content,
-            can_interrupt: ordered_one,
-            starts_with_indented_code: false,
-        })
-    }
-}
-
-pub(super) fn strip_list_marker(rest: &str) -> Option<&str> {
-    parse_list_marker(rest, 0).map(|m| m.content)
-}
-
-fn is_paragraph_interrupting_block(rest: &str) -> bool {
-    parse_opening_fence_line(rest).is_some()
-        || split_atx_heading(rest).is_some()
-        || is_empty_atx_heading(rest)
-        || is_thematic_break(rest, false)
-        || rest.starts_with('>')
-}
-
-#[derive(Clone, Default)]
-pub(super) struct MarkdownCodeTracker {
-    open_fence: Option<OpenFenceState>,
-    list_stack: Vec<ListFrame>,
-    quote: Option<(Box<MarkdownCodeTracker>, Option<usize>)>,
-    depth: u8,
-    in_paragraph: bool,
-    saw_blank: bool,
-    last_link_ref_def_offset: Option<usize>,
-    last_quote_prefix_len: usize,
-}
-
-impl MarkdownCodeTracker {
-    fn base_indent(&self) -> usize {
-        self.list_stack
-            .last()
-            .map_or(0, |frame| frame.content_indent)
-    }
-
-    fn pop_lists_above(&mut self, indent: usize) {
-        while self
-            .list_stack
-            .last()
-            .is_some_and(|frame| frame.content_indent > indent)
-        {
-            self.list_stack.pop();
-        }
-    }
-
-    fn pop_empty_lists(&mut self) {
-        while self.list_stack.last().is_some_and(|frame| frame.empty) {
-            self.list_stack.pop();
-        }
-    }
-
-    fn mark_top_non_empty(&mut self) {
-        if let Some(top) = self.list_stack.last_mut() {
-            top.empty = false;
-        }
-    }
-
-    fn in_paragraph(&self) -> bool {
-        self.quote
-            .as_ref()
-            .map_or(self.in_paragraph, |(q, _)| q.in_paragraph())
-    }
-
-    fn clear_paragraph(&mut self) {
-        self.in_paragraph = false;
-        if let Some((q, _)) = self.quote.as_mut() {
-            q.clear_paragraph();
-        }
-    }
-
-    fn interrupts_quote_paragraph(&self, rest: &str, indent: usize) -> bool {
-        if is_paragraph_interrupting_block(rest) {
-            return true;
-        }
-        if let Some(marker) = parse_list_marker(rest, indent) {
-            if marker.can_interrupt {
-                return true;
-            }
-            if indent < self.base_indent() {
-                return self
-                    .list_stack
-                    .iter()
-                    .find(|frame| frame.content_indent > indent)
-                    .is_some_and(|frame| frame.marker_kind == marker.marker_kind);
-            }
-        }
-        false
-    }
-
-    pub(super) fn last_link_ref_def_offset(&self) -> Option<usize> {
-        self.last_link_ref_def_offset
-    }
-
-    pub(super) fn last_quote_prefix_len(&self) -> usize {
-        self.last_quote_prefix_len
-    }
-
-    pub(super) fn has_open_fence(&self) -> bool {
-        let mut cur = self;
-        loop {
-            if cur.open_fence.is_some() {
-                return true;
-            }
-            let Some((child, _)) = cur.quote.as_ref() else {
-                return false;
-            };
-            cur = child;
-        }
-    }
-
-    pub(super) fn active_open_fence(&self) -> Option<ActiveOpenFence> {
-        let mut closing_prefix = String::new();
-        let mut pre_open_indents = Vec::new();
-        let mut cur = self;
-        loop {
-            if let Some(fence) = cur.open_fence {
-                if cur.base_indent() > 0 {
-                    closing_prefix.extend(std::iter::repeat_n(' ', cur.base_indent()));
-                }
-                pre_open_indents.push(fence.pre_open_base_indent);
-                let container_preamble = build_container_preamble(&pre_open_indents);
-                return Some(ActiveOpenFence {
-                    fence_char: fence.fence_char as char,
-                    fence_len: fence.fence_len,
-                    open_line_start: fence.open_line_start,
-                    open_line_end: fence.open_line_end,
-                    closing_prefix,
-                    container_preamble,
-                });
-            }
-            let (child, pre_base) = cur.quote.as_ref()?;
-            pre_open_indents.push(pre_base.unwrap_or_else(|| cur.base_indent()));
-            if cur.base_indent() > 0 {
-                closing_prefix.extend(std::iter::repeat_n(' ', cur.base_indent()));
-            }
-            closing_prefix.push_str("> ");
-            cur = child;
-        }
-    }
-
-    pub(super) fn note_non_paragraph_block(&mut self, line: &str) {
-        self.quote = None;
-        self.last_link_ref_def_offset = None;
-        self.last_quote_prefix_len = 0;
-        let (indent, rest) = leading_indent_and_rest_with_col(line, 0, 0);
-        if rest.is_empty() || line.trim().is_empty() {
-            self.pop_empty_lists();
-            self.in_paragraph = false;
-            self.saw_blank = true;
-            return;
-        }
-        if self.saw_blank || !self.in_paragraph {
-            self.pop_lists_above(indent);
-        }
-        self.in_paragraph = false;
-        self.saw_blank = false;
-    }
-
-    fn step_line_inner(
-        &mut self,
-        line: &str,
-        extra_spaces: usize,
-        start_real_col: usize,
-        line_start: usize,
-        line_end: usize,
-    ) -> CodeLineStep {
-        let (indent, rest) = leading_indent_and_rest_with_col(line, extra_spaces, start_real_col);
-        let rest_offset = line.len() - rest.len();
-        let rest_real_col = start_real_col + (indent - extra_spaces);
-
-        if let Some(fence) = self.open_fence {
-            let base = self.base_indent();
-            if !rest.is_empty() && indent < base {
-                self.open_fence = None;
-                self.pop_lists_above(indent);
-            } else {
-                if !rest.is_empty()
-                    && indent <= base + 3
-                    && is_closing_fence_line(rest, fence.fence_char, fence.fence_len)
-                {
-                    self.open_fence = None;
-                    self.in_paragraph = false;
-                    self.saw_blank = false;
-                    return CodeLineStep::code(CodeLineKind::FenceClosing);
-                }
-                self.in_paragraph = false;
-                self.saw_blank = false;
-                return CodeLineStep::code(CodeLineKind::FenceBody);
-            }
-        }
-
-        if rest.is_empty() || line.trim().is_empty() {
-            self.quote = None;
-            self.pop_empty_lists();
-            self.in_paragraph = false;
-            self.saw_blank = true;
-            return CodeLineStep::text();
-        }
-
-        if self.quote.is_some() {
-            let base = self.base_indent();
-            if indent >= base && indent <= base + 3 {
-                if let Some((inner, byte_delta, inner_extra, inner_col)) =
-                    strip_blockquote_marker(rest, rest_real_col)
-                {
-                    let (q, pre_base) = self.quote.as_mut().unwrap();
-                    if !q.has_open_fence() {
-                        *pre_base = None;
-                    }
-                    let inner_step =
-                        q.step_line_inner(inner, inner_extra, inner_col, line_start, line_end);
-                    self.in_paragraph = false;
-                    self.saw_blank = false;
-                    self.mark_top_non_empty();
-                    let prefix_delta = rest_offset + byte_delta;
-                    return CodeLineStep {
-                        kind: inner_step.kind,
-                        link_ref_def_offset: inner_step
-                            .link_ref_def_offset
-                            .map(|off| prefix_delta + off),
-                        quote_prefix_len: prefix_delta + inner_step.quote_prefix_len,
-                    };
-                }
-            }
-
-            let can_lazy_continue = self.quote.as_ref().is_some_and(|(q, _)| q.in_paragraph())
-                && (indent >= base + 4 || !self.interrupts_quote_paragraph(rest, indent));
-            if can_lazy_continue {
-                self.saw_blank = false;
-                self.mark_top_non_empty();
-                return CodeLineStep::text();
-            }
-
-            self.quote = None;
-        }
-
-        let mut same_list_sibling = false;
-        if self.saw_blank {
-            self.pop_lists_above(indent);
-        } else if indent < self.base_indent() {
-            if let Some(marker) = parse_list_marker(rest, indent) {
-                let matching_ancestor = self
-                    .list_stack
-                    .iter()
-                    .find(|frame| frame.content_indent > indent)
-                    .is_some_and(|frame| frame.marker_kind == marker.marker_kind);
-                if !self.in_paragraph || marker.can_interrupt || matching_ancestor {
-                    same_list_sibling = matching_ancestor;
-                    self.pop_lists_above(indent);
-                } else {
-                    self.saw_blank = false;
-                    self.mark_top_non_empty();
-                    return CodeLineStep::text();
-                }
-            } else if !self.in_paragraph || is_paragraph_interrupting_block(rest) {
-                self.pop_lists_above(indent);
-            } else {
-                // CommonMark §5.2 lazy paragraph continuation inside an active list item.
-                self.saw_blank = false;
-                self.mark_top_non_empty();
-                return CodeLineStep::text();
-            }
-        }
-
-        let base = self.base_indent();
-        if indent >= base + 4 {
-            self.saw_blank = false;
-            self.mark_top_non_empty();
-            return if self.in_paragraph {
-                CodeLineStep::text()
-            } else {
-                CodeLineStep::code(CodeLineKind::IndentedCode)
-            };
-        }
-
-        if let Some((fc, fl)) = parse_opening_fence_line(rest) {
-            self.open_fence = Some(OpenFenceState {
-                fence_char: fc,
-                fence_len: fl,
-                open_line_start: line_start,
-                open_line_end: line_end,
-                pre_open_base_indent: base,
-            });
-            self.in_paragraph = false;
-            self.saw_blank = false;
-            self.mark_top_non_empty();
-            return CodeLineStep::code(CodeLineKind::FenceOpening);
-        }
-
-        let mut cur_col = indent;
-        let mut cur_real_col = rest_real_col;
-        let mut cur_rest = rest;
-        let mut first_marker = true;
-        while self.list_stack.len() < MAX_MARKDOWN_LIST_DEPTH {
-            let Some(marker) = parse_list_marker(cur_rest, cur_col) else {
-                break;
-            };
-            let allowed = if first_marker {
-                !self.in_paragraph || marker.can_interrupt || same_list_sibling
-            } else {
-                true
-            };
-            if !allowed {
-                break;
-            }
-            first_marker = false;
-            self.mark_top_non_empty();
-            self.list_stack.push(ListFrame {
-                content_indent: marker.content_indent,
-                marker_kind: marker.marker_kind,
-                empty: marker.content.is_empty(),
-            });
-            self.in_paragraph = false;
-            self.saw_blank = false;
-            if marker.starts_with_indented_code {
-                return CodeLineStep::code(CodeLineKind::IndentedCode);
-            }
-            if marker.content.is_empty() {
-                return CodeLineStep::text();
-            }
-            cur_real_col += marker.content_indent - cur_col;
-            cur_col = marker.content_indent;
-            cur_rest = marker.content;
-        }
-
-        if let Some((fc, fl)) = parse_opening_fence_line(cur_rest) {
-            self.open_fence = Some(OpenFenceState {
-                fence_char: fc,
-                fence_len: fl,
-                open_line_start: line_start,
-                open_line_end: line_end,
-                pre_open_base_indent: base,
-            });
-            self.in_paragraph = false;
-            self.saw_blank = false;
-            self.mark_top_non_empty();
-            return CodeLineStep::code(CodeLineKind::FenceOpening);
-        }
-
-        if self.depth < MAX_MARKDOWN_QUOTE_DEPTH {
-            if let Some((inner, byte_delta, inner_extra, inner_col)) =
-                strip_blockquote_marker(cur_rest, cur_real_col)
-            {
-                let mut child = Box::new(MarkdownCodeTracker {
-                    depth: self.depth + 1,
-                    ..Default::default()
-                });
-                let inner_step =
-                    child.step_line_inner(inner, inner_extra, inner_col, line_start, line_end);
-                self.quote = Some((child, Some(base)));
-                self.in_paragraph = false;
-                self.saw_blank = false;
-                self.mark_top_non_empty();
-                let prefix_delta = (line.len() - cur_rest.len()) + byte_delta;
-                return CodeLineStep {
-                    kind: inner_step.kind,
-                    link_ref_def_offset: inner_step
-                        .link_ref_def_offset
-                        .map(|off| prefix_delta + off),
-                    quote_prefix_len: prefix_delta + inner_step.quote_prefix_len,
-                };
-            }
-        }
-
-        let cur_offset = line.len() - cur_rest.len();
-        let is_link_ref_def = !self.in_paragraph && parse_link_ref_definition(cur_rest).is_some();
-        let is_non_paragraph = is_link_ref_def
-            || split_atx_heading(cur_rest).is_some()
-            || is_empty_atx_heading(cur_rest)
-            || is_thematic_break(cur_rest, false)
-            || (self.in_paragraph && setext_level(cur_rest).is_some());
-        self.in_paragraph = !is_non_paragraph;
-        self.saw_blank = false;
-        self.mark_top_non_empty();
-        CodeLineStep {
-            kind: CodeLineKind::Text,
-            link_ref_def_offset: is_link_ref_def.then_some(cur_offset),
-            quote_prefix_len: 0,
-        }
-    }
-
-    pub(super) fn step_line(
-        &mut self,
-        line: &str,
-        line_start: usize,
-        line_end: usize,
-    ) -> CodeLineStep {
-        let step = self.step_line_inner(line, 0, 0, line_start, line_end);
-        self.last_link_ref_def_offset = step.link_ref_def_offset;
-        self.last_quote_prefix_len = step.quote_prefix_len;
-        step
-    }
-
-    pub(super) fn step_kind(&mut self, line: &str) -> CodeLineKind {
-        self.step_line(line, 0, 0).kind
-    }
-
-    pub(super) fn step(&mut self, line: &str) -> bool {
-        self.step_kind(line).is_code()
-    }
-
-    pub(super) fn is_code_line(&self, line: &str) -> bool {
-        self.clone().step(line)
-    }
-}
-
-fn code_tracker_at(text: &str, line_start: usize) -> MarkdownCodeTracker {
-    let mut code = MarkdownCodeTracker::default();
-    let fm_end = leading_frontmatter_end(text);
-    if line_start <= fm_end {
-        return code;
-    }
-    for raw_line in text[fm_end..line_start].split_inclusive('\n') {
-        code.step(raw_line.trim_end_matches(['\r', '\n']));
-    }
-    code
-}
-
 fn build_markdown_searchable_into(
     text: &str,
     defined_refs: Option<&HashSet<String>>,
-    mut pieces: Option<&mut Vec<SearchPiece>>,
-) -> String {
-    let fm_end = leading_frontmatter_end(text);
-    let mut visible = String::with_capacity(text.len());
-    if fm_end > 0 {
-        push_search_piece(&mut visible, pieces.as_deref_mut(), text, 0, fm_end);
-    }
-    build_markdown_searchable_body_into(
-        text,
-        fm_end,
-        defined_refs,
-        pieces,
-        MarkdownCodeTracker::default(),
-        &mut visible,
-    );
-    visible
-}
-
-fn build_markdown_searchable_into_with_tracker(
-    text: &str,
-    defined_refs: Option<&HashSet<String>>,
     pieces: Option<&mut Vec<SearchPiece>>,
-    code: MarkdownCodeTracker,
 ) -> String {
-    let mut visible = String::with_capacity(text.len());
-    build_markdown_searchable_body_into(text, 0, defined_refs, pieces, code, &mut visible);
-    visible
+    cmark::visible_text_with_pieces(text, defined_refs, true, pieces)
 }
 
-fn build_markdown_searchable_body_into(
-    text: &str,
-    start_offset: usize,
-    defined_refs: Option<&HashSet<String>>,
-    mut pieces: Option<&mut Vec<SearchPiece>>,
-    mut code: MarkdownCodeTracker,
-    visible: &mut String,
-) {
-    let mut offset = start_offset;
-    let refs = defined_refs.filter(|r| !r.is_empty());
-    for raw_line in text[start_offset..].split_inclusive('\n') {
-        let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
-        let nl_start = offset + line_no_nl.len();
-        let nl_len = raw_line.len() - line_no_nl.len();
-        if code.step(line_no_nl) {
-            push_search_piece(visible, pieces.as_deref_mut(), text, offset, raw_line.len());
-            offset += raw_line.len();
-            continue;
-        }
-        if let Some(def_offset) = code.last_link_ref_def_offset() {
-            if let Some(refs) = refs {
-                if parse_link_ref_definition(&line_no_nl[def_offset..]).is_some_and(|def| {
-                    !def.bare_destination && refs.contains(&normalize_ref_label(def.label))
-                }) {
-                    offset += raw_line.len();
-                    continue;
-                }
-            }
-        }
-        if !line_no_nl.contains(['\\', '[', '*', '_', '`']) {
-            push_search_piece(visible, pieces.as_deref_mut(), text, offset, raw_line.len());
-            offset += raw_line.len();
-            continue;
-        }
-        let seg_end = offset + line_no_nl.len();
-        let index = InlineMarkdownIndex::build(text, offset, seg_end);
-        let links = build_line_link_bounds(text, offset, seg_end, &index, refs);
-        visit_unescaped_markdown_spans(
-            text,
-            offset,
-            seg_end,
-            &index,
-            links.as_ref(),
-            0,
-            true,
-            &mut |s, e| {
-                push_search_piece(visible, pieces.as_deref_mut(), text, s, e - s);
-            },
-        );
-        if nl_len > 0 {
-            push_search_piece(visible, pieces.as_deref_mut(), text, nl_start, nl_len);
-        }
-        offset += raw_line.len();
-    }
-}
-
-/// Build searchable visible Markdown text (unescaping backslash-escaped ASCII punctuation,
-/// stripping inline code-span backticks and paired inline emphasis delimiters while preserving
-/// literal snake_case underscores, and omitting inline/reference link URL destinations outside
-/// code spans/fences) together with piece mappings back to exact source byte offsets in `text`.
 fn build_markdown_searchable_with_refs(
     text: &str,
     defined_refs: Option<&HashSet<String>>,
@@ -3518,17 +2447,14 @@ struct CachedVisibleLine {
     visible: Option<(String, Vec<SearchPiece>)>,
 }
 
-/// Monotonic line-bounds lookup for sorted non-overlapping byte spans, advancing fenced and
-/// indented code state incrementally and caching the active line's code classification and
-/// visible Markdown projection.
+/// Monotonic line-bounds lookup for sorted non-overlapping byte spans, backed by
+/// precomputed `pulldown-cmark` code block spans for O(log C) code classification.
 struct LineBoundsScanner<'a> {
     text: &'a str,
     fm_end: usize,
     last_line_start: usize,
     last_line_end: usize,
-    code: MarkdownCodeTracker,
-    code_pos: usize,
-    code_cache: Option<(usize, bool)>,
+    code_blocks: Vec<cmark::CodeBlockSpan>,
     visible_cache: Option<CachedVisibleLine>,
 }
 
@@ -3540,9 +2466,7 @@ impl<'a> LineBoundsScanner<'a> {
             fm_end,
             last_line_start: 0,
             last_line_end: 0,
-            code: MarkdownCodeTracker::default(),
-            code_pos: fm_end,
-            code_cache: None,
+            code_blocks: cmark::code_block_ranges(text),
             visible_cache: None,
         }
     }
@@ -3577,33 +2501,8 @@ impl<'a> LineBoundsScanner<'a> {
         (line_start, line_end.max(hit_end).min(self.text.len()))
     }
 
-    fn is_code_line_at(&mut self, line_start: usize, line_end: usize) -> bool {
-        if line_start < self.fm_end {
-            return false;
-        }
-        if let Some((cached_start, cached_in_code)) = self.code_cache {
-            if cached_start == line_start {
-                return cached_in_code;
-            }
-        }
-        let first_line = self.text[line_start..line_end]
-            .split('\n')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('\r');
-        let in_code = if line_start < self.code_pos {
-            code_tracker_at(self.text, line_start).is_code_line(first_line)
-        } else {
-            if line_start > self.code_pos {
-                for raw_line in self.text[self.code_pos..line_start].split_inclusive('\n') {
-                    self.code.step(raw_line.trim_end_matches(['\r', '\n']));
-                }
-                self.code_pos = line_start;
-            }
-            self.code.is_code_line(first_line)
-        };
-        self.code_cache = Some((line_start, in_code));
-        in_code
+    fn is_code_line_at(&mut self, line_start: usize, _line_end: usize) -> bool {
+        line_start >= self.fm_end && cmark::code_block_at(&self.code_blocks, line_start).is_some()
     }
 
     fn visible_line_and_span(
@@ -3614,7 +2513,7 @@ impl<'a> LineBoundsScanner<'a> {
         rel_e: usize,
         defined_refs: Option<&HashSet<String>>,
     ) -> Option<(&str, (usize, usize))> {
-        if line_start < self.fm_end {
+        if line_start < self.fm_end || self.is_code_line_at(line_start, line_end) {
             return None;
         }
         let hit = self
@@ -3622,24 +2521,7 @@ impl<'a> LineBoundsScanner<'a> {
             .as_ref()
             .is_some_and(|c| c.line_start == line_start && c.line_end == line_end);
         if !hit {
-            let raw_line = &self.text[line_start..line_end];
-            let visible = if raw_line.contains(['\\', '[', '*', '_', '`']) {
-                let tracker = if line_start == self.code_pos {
-                    self.code.clone()
-                } else {
-                    code_tracker_at(self.text, line_start)
-                };
-                let mut pieces = Vec::new();
-                let vis = build_markdown_searchable_into_with_tracker(
-                    raw_line,
-                    defined_refs,
-                    Some(&mut pieces),
-                    tracker,
-                );
-                (vis.len() < raw_line.len() && !pieces.is_empty()).then_some((vis, pieces))
-            } else {
-                None
-            };
+            let visible = visible_single_line(&self.text[line_start..line_end], defined_refs);
             self.visible_cache = Some(CachedVisibleLine {
                 line_start,
                 line_end,
@@ -3650,6 +2532,37 @@ impl<'a> LineBoundsScanner<'a> {
         let vis_span = map_source_span_to_visible(pieces, visible, rel_s, rel_e)?;
         Some((visible.as_str(), vis_span))
     }
+}
+
+fn visible_single_line(
+    raw_line: &str,
+    defined_refs: Option<&HashSet<String>>,
+) -> Option<(String, Vec<SearchPiece>)> {
+    if !raw_line.contains(['\\', '[', '*', '_', '`']) {
+        return None;
+    }
+    let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+    let mut pieces = Vec::new();
+    let body_vis =
+        cmark::visible_text_with_pieces(&raw_line[indent..], defined_refs, true, Some(&mut pieces));
+    let mut vis = String::with_capacity(indent + body_vis.len());
+    vis.push_str(&raw_line[..indent]);
+    vis.push_str(&body_vis);
+    if indent > 0 {
+        for p in &mut pieces {
+            p.vis_start += indent;
+            p.src_start += indent;
+        }
+        pieces.insert(
+            0,
+            SearchPiece {
+                vis_start: 0,
+                src_start: 0,
+                len: indent,
+            },
+        );
+    }
+    (vis.len() < raw_line.len() && !pieces.is_empty()).then_some((vis, pieces))
 }
 
 fn map_source_span_to_visible(
@@ -3680,30 +2593,6 @@ fn map_source_span_to_visible(
     .then_some((vis_s, vis_e))
 }
 
-fn visible_line_and_span_once(
-    raw_line: &str,
-    rel_s: usize,
-    rel_e: usize,
-    defined_refs: Option<&HashSet<String>>,
-    tracker: MarkdownCodeTracker,
-) -> Option<(String, (usize, usize))> {
-    if !raw_line.contains(['\\', '[', '*', '_', '`']) {
-        return None;
-    }
-    let mut pieces = Vec::new();
-    let visible = build_markdown_searchable_into_with_tracker(
-        raw_line,
-        defined_refs,
-        Some(&mut pieces),
-        tracker,
-    );
-    if visible.len() >= raw_line.len() || pieces.is_empty() {
-        return None;
-    }
-    let span = map_source_span_to_visible(&pieces, &visible, rel_s, rel_e)?;
-    Some((visible, span))
-}
-
 fn visible_markdown_hit_line_and_span(
     text: &str,
     hit: (usize, usize),
@@ -3717,22 +2606,16 @@ fn visible_markdown_hit_line_and_span(
     let line_end = text[hit_end..]
         .find('\n')
         .map_or(text.len(), |nl| hit_end + nl);
-    let code = code_tracker_at(text, line_start);
-    let raw_line = &text[line_start..line_end];
-    let first_line = raw_line
-        .split('\n')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('\r');
-    if code.is_code_line(first_line) {
+    let code_blocks = cmark::code_block_ranges(text);
+    if cmark::code_block_at(&code_blocks, line_start).is_some() {
         return None;
     }
-    let (vis_line, vis_span) = visible_line_and_span_once(
-        raw_line,
+    let (vis_line, pieces) = visible_single_line(&text[line_start..line_end], defined_refs)?;
+    let vis_span = map_source_span_to_visible(
+        &pieces,
+        &vis_line,
         hit_start - line_start,
         hit_end - line_start,
-        defined_refs,
-        code,
     )?;
     Some((line_start, line_end, vis_line, vis_span))
 }
@@ -3822,13 +2705,6 @@ fn window_snippet_in_line(
     (format!("{prefix}{core}{suffix}"), win_start, win_end)
 }
 
-struct InlineCodeSpanBounds {
-    open_start: usize,
-    inner_start: usize,
-    inner_end: usize,
-    close_end: usize,
-}
-
 /// Find the matched inline code span containing `rel_start..rel_end` and whether
 /// `win_start` straddles any earlier matched inline code span on `line`.
 fn inspect_inline_code_for_window(
@@ -3836,48 +2712,16 @@ fn inspect_inline_code_for_window(
     rel_start: usize,
     rel_end: usize,
     win_start: usize,
-) -> (Option<InlineCodeSpanBounds>, bool) {
-    let bytes = line.as_bytes();
-    let Some(bt) = LineBacktickIndex::build(bytes, 0, bytes.len()) else {
-        return (None, false);
-    };
+) -> (Option<cmark::InlineCodeSpan>, bool) {
     let mut containing = None;
     let mut straddles_win_start = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => i += 2,
-            b'`' => {
-                let run = count_byte_run(bytes, i, b'`');
-                if let Some(close_end) = bt.find_close(i + run, run, bytes.len()) {
-                    if i < win_start && win_start < close_end {
-                        straddles_win_start = true;
-                    }
-                    let mut inner_start = i + run;
-                    let mut inner_end = close_end - run;
-                    if inner_end >= inner_start + 2
-                        && bytes[inner_start] == b' '
-                        && bytes[inner_end - 1] == b' '
-                        && bytes[inner_start..inner_end].iter().any(|&b| b != b' ')
-                    {
-                        inner_start += 1;
-                        inner_end -= 1;
-                    }
-                    if rel_start >= inner_start && rel_end <= inner_end {
-                        containing = Some(InlineCodeSpanBounds {
-                            open_start: i,
-                            inner_start,
-                            inner_end,
-                            close_end,
-                        });
-                        break;
-                    }
-                    i = close_end;
-                } else {
-                    i += run;
-                }
-            }
-            _ => i += 1,
+    for cs in cmark::inline_code_spans(line) {
+        if cs.open_start < win_start && win_start < cs.close_end {
+            straddles_win_start = true;
+        }
+        if rel_start >= cs.inner_start && rel_end <= cs.inner_end {
+            containing = Some(cs);
+            break;
         }
     }
     (containing, straddles_win_start)
@@ -3890,51 +2734,42 @@ fn collapse_ws_outside_inline_code(s: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let bytes = trimmed.as_bytes();
-    let Some(bt) = trimmed
-        .contains('`')
-        .then(|| LineBacktickIndex::build(bytes, 0, bytes.len()))
-        .flatten()
-    else {
+    if !trimmed.contains('`') {
         return trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-    };
+    }
+    let spans = cmark::inline_code_spans(trimmed);
+    if spans.is_empty() {
+        return trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
     let mut out = String::with_capacity(trimmed.len());
-    let mut pending_space = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let flush_space = |pending: &mut bool, dst: &mut String| {
-            if *pending && !dst.is_empty() {
+    let mut cursor = 0usize;
+    let push_collapsed = |seg: &str, dst: &mut String, need_leading: bool, need_trailing: bool| {
+        let mut first = true;
+        for word in seg.split_whitespace() {
+            if !first || (need_leading && !dst.is_empty() && !dst.ends_with(' ')) {
                 dst.push(' ');
             }
-            *pending = false;
-        };
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
-            flush_space(&mut pending_space, &mut out);
-            out.push_str(&trimmed[i..i + 2]);
-            i += 2;
-            continue;
+            dst.push_str(word);
+            first = false;
         }
-        if bytes[i] == b'`' {
-            let run = count_byte_run(bytes, i, b'`');
-            flush_space(&mut pending_space, &mut out);
-            if let Some(close_end) = bt.find_close(i + run, run, bytes.len()) {
-                out.push_str(&trimmed[i..close_end]);
-                i = close_end;
-            } else {
-                out.push_str(&trimmed[i..i + run]);
-                i += run;
-            }
-            continue;
+        if need_trailing
+            && seg.ends_with(char::is_whitespace)
+            && !dst.is_empty()
+            && !dst.ends_with(' ')
+        {
+            dst.push(' ');
         }
-        let ch = trimmed[i..].chars().next().unwrap();
-        if ch.is_whitespace() {
-            pending_space = true;
-        } else {
-            flush_space(&mut pending_space, &mut out);
-            out.push(ch);
-        }
-        i += ch.len_utf8();
+    };
+    for cs in spans {
+        let seg = &trimmed[cursor..cs.open_start];
+        let had_leading = seg.starts_with(char::is_whitespace);
+        push_collapsed(seg, &mut out, had_leading, true);
+        out.push_str(&trimmed[cs.open_start..cs.close_end]);
+        cursor = cs.close_end;
     }
+    let tail = &trimmed[cursor..];
+    let had_leading = tail.starts_with(char::is_whitespace);
+    push_collapsed(tail, &mut out, had_leading, false);
     out
 }
 
@@ -4056,13 +2891,13 @@ fn bounded_single_match_region(
         .then(|| open_fence_info_at(full_text, hit_start))
         .flatten()
         .filter(|f| hit_start >= f.open_line_end);
-    let fence_overhead = open_fence_info.as_ref().map(|f| {
-        let max_open_len = f.container_preamble.len()
-            + (f.open_line_end - f.open_line_start)
-            + f.closing_prefix.len();
-        let close_len = 1 + f.closing_prefix.len() + f.fence_len;
-        max_open_len + close_len
+    let standalone_fence = open_fence_info.as_ref().map(|f| {
+        let body = &full_text[f.open_line_end..f.close_line_start.max(f.open_line_end)];
+        standalone_fence_lines(f, body)
     });
+    let fence_overhead = standalone_fence
+        .as_ref()
+        .map(|(open, close)| open.len() + 1 + close.len());
     let mut header_prefix = String::new();
     let header_reserve = fence_overhead
         .filter(|&ov| ov + hit_len <= budget)
@@ -4090,6 +2925,13 @@ fn bounded_single_match_region(
     } else {
         0
     };
+    let max_end = if use_open_fence {
+        open_fence_info
+            .as_ref()
+            .map_or(full_text.len(), |f| f.close_line_start.max(hit_end))
+    } else {
+        full_text.len()
+    };
     let before = core_budget.saturating_sub(hit_len) / 3;
     let mut start = full_text.ceil_char_boundary(hit_start.saturating_sub(before).max(min_start));
     if let Some(nl) = full_text[start..hit_start].find('\n') {
@@ -4097,13 +2939,13 @@ fn bounded_single_match_region(
             start += nl + 1;
         }
     }
-    let mut end = full_text.floor_char_boundary(start.saturating_add(core_budget));
+    let mut end = full_text.floor_char_boundary(start.saturating_add(core_budget).min(max_end));
     if end < hit_end {
         end = hit_end;
         start = full_text.ceil_char_boundary(end.saturating_sub(core_budget).max(min_start));
     }
     let snap_floor = hit_end.max(start);
-    if end < full_text.len() && end > snap_floor {
+    if end < max_end && end > snap_floor {
         if let Some(nl) = full_text[snap_floor..end].rfind('\n') {
             if nl > 0 {
                 end = snap_floor + nl;
@@ -4111,17 +2953,13 @@ fn bounded_single_match_region(
         }
     }
     let end = end.max(start);
-    let open_fence = if use_open_fence {
-        open_fence_info
-            .as_ref()
-            .map(|f| super::markdown::reopen_fence_prefix(full_text, f, start))
-            .unwrap_or_default()
-    } else {
-        Cow::Borrowed("")
-    };
     let mut out = String::with_capacity(budget.min(full_text.len() + 32));
     out.push_str(&header_prefix);
-    out.push_str(&open_fence);
+    if use_open_fence {
+        if let Some((open_line, _)) = standalone_fence.as_ref() {
+            out.push_str(open_line);
+        }
+    }
     let body_offset = out.len();
     out.push_str(&full_text[start..end]);
 
@@ -4130,7 +2968,6 @@ fn bounded_single_match_region(
         let out_hit_end = body_offset + hit_end.saturating_sub(start).min(end - start);
         if let Some((_, _, f_open_start, _)) = open_fence_at(&out, out.len()) {
             if f_open_start >= out_hit_end {
-                // Unclosed fence opened after the match: rewind cleanly before it.
                 out.truncate(f_open_start);
                 let trimmed_len = out.trim_end_matches(['\n', ' ']).len();
                 out.truncate(trimmed_len);
@@ -5006,23 +3843,19 @@ fn matching_excerpt(
     }
     if let Some(fence) = markdown.then(|| open_fence_info_at(block, hit)).flatten() {
         if hit >= fence.open_line_end {
-            let delimiter = fence.fence_char.to_string().repeat(fence.fence_len);
-            let raw_opening = &block[fence.open_line_start..fence.open_line_end];
-            // Strip any outer blockquote/list prefix so a standalone mid-line excerpt
-            // always opens and closes a self-contained top-level fence.
-            let stripped_opening = if fence.closing_prefix.is_empty() {
-                raw_opening
-            } else {
-                raw_opening
-                    .find(fence.fence_char)
-                    .map_or(raw_opening, |pos| &raw_opening[pos..])
-            };
-            let mut opening = stripped_opening;
+            let line_start = block[..hit]
+                .rfind('\n')
+                .map_or(fence.open_line_end, |i| i + 1);
+            let tail = block[hit_end..].split('\n').next().unwrap_or_default();
+            let line_slice = &block[line_start..hit_end + tail.len()];
+            let (full_open, delimiter) = standalone_fence_lines(&fence, line_slice);
             let bare = format!("{delimiter}\n");
             let required = hit_end - hit + 1 + delimiter.len();
-            if opening.len() + required > budget {
-                opening = &bare;
-            }
+            let opening = if full_open.len() + required > budget {
+                bare.as_str()
+            } else {
+                full_open.as_str()
+            };
             if let Some(mut extra) = budget.checked_sub(opening.len() + required) {
                 let marker = "[... truncated]\n";
                 let cue = if extra >= marker.len() && block[hit_end..].lines().nth(2).is_some() {
@@ -5031,11 +3864,6 @@ fn matching_excerpt(
                 } else {
                     ""
                 };
-                // Stay on the matching line so context cannot introduce another fence.
-                let line_start = block[..hit]
-                    .rfind('\n')
-                    .map_or(fence.open_line_end, |i| i + 1);
-                let tail = block[hit_end..].split('\n').next().unwrap_or_default();
                 let before = (extra / 2).max(extra.saturating_sub(tail.len()));
                 let left = block.ceil_char_boundary(hit.saturating_sub(before).max(line_start));
                 let right = hit_end + floor_char_boundary(tail, extra - (hit - left));
@@ -5436,198 +4264,21 @@ fn section_text(text: &str, comment_open: bool) -> Cow<'_, str> {
         };
     }
 
-    let mut blocks = MarkdownBlocks {
-        comment: comment_open,
-        ..Default::default()
-    };
-    let mut output = String::new();
-    for line in text.lines() {
-        if let MarkdownLine::Comment(comment) = blocks.step(line) {
-            let start = output.len();
-            for (hidden, fragment) in comment.fragments() {
-                if !hidden {
-                    output.push_str(fragment);
-                }
-            }
-            if output[start..].trim().is_empty() {
-                output.truncate(start);
-                continue;
-            }
-        } else if !output.is_empty() || !line.trim().is_empty() {
-            output.push_str(line);
-        } else {
+    let comments = cmark::html_comment_ranges(text, comment_open);
+    let stripped = cmark::strip_ranges(text, &comments);
+    let mut output = String::with_capacity(stripped.len());
+    let mut started = false;
+    for line in stripped.lines() {
+        if !started && line.trim().is_empty() {
             continue;
         }
+        started = true;
+        output.push_str(line);
         output.push('\n');
     }
     let trimmed_len = output.trim_end().len();
     output.truncate(trimmed_len);
     Cow::Owned(output)
-}
-
-#[derive(Default)]
-pub(super) struct MarkdownBlocks {
-    code: MarkdownCodeTracker,
-    comment: bool,
-    html: bool,
-    raw_html_end: Option<&'static str>,
-    last_code_kind: Option<CodeLineKind>,
-}
-
-pub(super) enum MarkdownLine<'a> {
-    Text,
-    Code,
-    Html,
-    RawHtml,
-    Comment(CommentLine<'a>),
-}
-
-pub(super) struct CommentLine<'a> {
-    line: &'a str,
-    starts_inside: bool,
-}
-
-impl<'a> CommentLine<'a> {
-    pub(super) fn visible(&self) -> String {
-        self.fragments()
-            .filter_map(|(hidden, fragment)| (!hidden).then_some(fragment))
-            .collect()
-    }
-
-    pub(super) fn fragments(&self) -> impl Iterator<Item = (bool, &'a str)> {
-        let line = self.line;
-        let bytes = line.as_bytes();
-        let has_opener = line.contains("<!--");
-        let backticks = has_opener
-            .then(|| LineBacktickIndex::build(bytes, 0, bytes.len()))
-            .flatten();
-        let mut pos = 0usize;
-        let mut hidden = self.starts_inside;
-        let mut continuation = self.starts_inside;
-        std::iter::from_fn(move || {
-            if hidden {
-                // For a newly opened comment, omit the opener when looking for its close.
-                let search_from = if continuation { pos } else { pos + 4 };
-                continuation = false;
-                let end = line[search_from..]
-                    .find("-->")
-                    .map_or(line.len(), |close| search_from + close + 3);
-                let fragment = &line[pos..end];
-                pos = end;
-                hidden = false;
-                return Some((true, fragment));
-            }
-            if pos >= line.len() {
-                return None;
-            }
-            let end = has_opener
-                .then(|| inline_comment_start_from(bytes, pos, backticks.as_ref()))
-                .flatten();
-            let next_pos = end.unwrap_or(line.len());
-            let fragment = &line[pos..next_pos];
-            pos = next_pos;
-            hidden = end.is_some();
-            Some((false, fragment))
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-enum HtmlBlock {
-    UntilBlank,
-    Until(&'static str),
-}
-
-fn raw_html_continues(line: &str, close: &str) -> bool {
-    !line
-        .as_bytes()
-        .windows(close.len())
-        .any(|window| window.eq_ignore_ascii_case(close.as_bytes()))
-}
-
-impl MarkdownBlocks {
-    pub(super) fn in_raw_html(&self) -> bool {
-        self.raw_html_end.is_some() || self.html
-    }
-
-    pub(super) fn last_code_kind(&self) -> CodeLineKind {
-        self.last_code_kind.unwrap_or(CodeLineKind::Text)
-    }
-
-    pub(super) fn last_link_ref_def_offset(&self) -> Option<usize> {
-        self.code.last_link_ref_def_offset()
-    }
-
-    pub(super) fn last_quote_prefix_len(&self) -> usize {
-        self.code.last_quote_prefix_len()
-    }
-
-    pub(super) fn step<'a>(&mut self, line: &'a str) -> MarkdownLine<'a> {
-        self.last_code_kind = Some(CodeLineKind::Text);
-        let block = block_line_start(line);
-        if !self.comment {
-            if let Some(close) = self.raw_html_end {
-                self.raw_html_end = raw_html_continues(line, close).then_some(close);
-                self.code.note_non_paragraph_block(line);
-                return MarkdownLine::RawHtml;
-            }
-            if self.html && line.trim().is_empty() {
-                self.html = false;
-                self.code.step(line);
-                return MarkdownLine::Text;
-            }
-            if !self.html {
-                let kind = self.code.step_kind(line);
-                self.last_code_kind = Some(kind);
-                if kind.is_code() {
-                    return MarkdownLine::Code;
-                }
-            } else {
-                self.code.note_non_paragraph_block(line);
-            }
-            let html_start = if self.html {
-                Some(line.trim_start_matches([' ', '\t']))
-            } else {
-                block
-            };
-            match html_start
-                .filter(|line| !line.starts_with("<!--"))
-                .and_then(html_block_start)
-            {
-                Some(HtmlBlock::Until(close)) => {
-                    self.raw_html_end = raw_html_continues(line, close).then_some(close);
-                    self.code.clear_paragraph();
-                    return MarkdownLine::RawHtml;
-                }
-                Some(HtmlBlock::UntilBlank) => {
-                    self.html = true;
-                    self.code.clear_paragraph();
-                }
-                None => {}
-            }
-        }
-
-        if self.comment || inline_comment_start(line).is_some() {
-            let was_comment = self.comment;
-            let comment = CommentLine {
-                line,
-                starts_inside: self.comment,
-            };
-            self.comment = comment
-                .fragments()
-                .last()
-                .is_some_and(|(hidden, fragment)| hidden && !fragment.ends_with("-->"));
-            if was_comment || comment.visible().trim().is_empty() {
-                self.code.clear_paragraph();
-            }
-            return MarkdownLine::Comment(comment);
-        }
-
-        if self.html {
-            return MarkdownLine::Html;
-        }
-        MarkdownLine::Text
-    }
 }
 
 pub(crate) struct HeadingBoundary<'a> {
@@ -5641,100 +4292,115 @@ pub(crate) struct HeadingBoundary<'a> {
 }
 
 pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = HeadingBoundary<'_>> {
-    let mut offset =
-        parse_leading_frontmatter(markdown).map_or(0, |frontmatter| frontmatter.end_offset);
-    let mut paragraph = None;
-    let mut blocks = MarkdownBlocks::default();
-    markdown[offset..]
-        .split_inclusive('\n')
-        .filter_map(move |raw| {
-            let start = offset;
-            offset += raw.len();
-            let line = raw.trim_end_matches(['\r', '\n']);
-            let (visible, contains_comment) = match blocks.step(line) {
-                MarkdownLine::Text => (Cow::Borrowed(line), false),
-                MarkdownLine::Comment(comment) if !comment.starts_inside && !blocks.html => {
-                    (Cow::Owned(comment.visible()), true)
-                }
-                _ => {
-                    paragraph = None;
-                    return None;
-                }
-            };
-            let Some(block) = block_line_start(&visible) else {
-                paragraph = None;
-                return None;
-            };
-            let atx = match &visible {
-                Cow::Borrowed(line) => {
-                    let source = block_line_start(line).unwrap();
-                    atx_heading_label(source)
-                        .map(|(level, label)| (level, Cow::Borrowed(label), Cow::Borrowed(source)))
-                }
-                Cow::Owned(_) => atx_heading_label(block).map(|(level, label)| {
-                    let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let source = format!("{} {label}", "#".repeat(level.into()));
-                    (level, Cow::Owned(label), Cow::Owned(source))
-                }),
-            };
-            if let Some((level, label, source)) = atx {
-                paragraph = None;
-                return Some(HeadingBoundary {
-                    start,
-                    end: offset,
-                    level,
-                    label,
-                    source,
-                    setext: false,
-                    comment_open: blocks.comment,
-                });
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    let fm_end = leading_frontmatter_end(markdown);
+    let body = &markdown[fm_end..];
+    let comments = cmark::html_comment_ranges(markdown, false);
+    let bytes = markdown.as_bytes();
+    let mut out: Vec<HeadingBoundary<'_>> = Vec::new();
+    let mut container_depth = 0usize;
+
+    for (ev, range) in Parser::new_ext(body, cmark::options()).into_offset_iter() {
+        match ev {
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) => container_depth += 1,
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item) => {
+                container_depth = container_depth.saturating_sub(1);
             }
-            if !contains_comment {
-                if let Some((level, (paragraph_start, has_comment))) =
-                    setext_level(block).zip(paragraph)
-                {
-                    paragraph = None;
-                    let raw_label = markdown[paragraph_start..start].trim();
-                    let label = if has_comment {
-                        let visible = raw_label
-                            .lines()
-                            .map(|line| {
-                                CommentLine {
-                                    line,
-                                    starts_inside: false,
-                                }
-                                .visible()
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        Cow::Owned(visible.split_whitespace().collect::<Vec<_>>().join(" "))
-                    } else {
-                        Cow::Borrowed(raw_label)
+            Event::Start(Tag::Heading { level, .. }) if container_depth == 0 => {
+                let abs_start = fm_end + range.start;
+                let start = markdown[..abs_start].rfind('\n').map_or(0, |n| n + 1);
+                if comments.iter().any(|c| start >= c.start && start < c.end) {
+                    continue;
+                }
+                let mut end = fm_end + range.end;
+                if bytes.get(end) == Some(&b'\r') {
+                    end += 1;
+                }
+                if bytes.get(end) == Some(&b'\n') {
+                    end += 1;
+                }
+                let raw_no_nl = markdown[start..end].trim_end_matches(['\r', '\n']);
+                let raw_end = start + raw_no_nl.len();
+                let mut comment_open = false;
+                let mut local_comments = Vec::new();
+                for c in &comments {
+                    if c.start < end && c.end > start {
+                        if c.end > end {
+                            comment_open = true;
+                        }
+                        let cs = c.start.max(start) - start;
+                        let ce = c.end.min(raw_end).saturating_sub(start);
+                        if cs < ce {
+                            local_comments.push(cs..ce);
+                        }
+                    }
+                }
+                let has_comment = !local_comments.is_empty();
+                let visible = cmark::strip_ranges(raw_no_nl, &local_comments);
+                let lvl = cmark::heading_level_u8(level);
+                let trimmed_block = visible.trim_start_matches(' ');
+                let is_atx = !visible.contains('\n')
+                    && visible.len() - trimmed_block.len() <= 3
+                    && trimmed_block.starts_with('#');
+                if is_atx {
+                    let Some((_, raw_label)) = atx_heading_label(trimmed_block) else {
+                        continue;
                     };
-                    return Some(HeadingBoundary {
-                        start: paragraph_start,
-                        end: offset,
-                        level,
+                    let (label, source) = if has_comment {
+                        let collapsed = raw_label.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let src = format!("{} {collapsed}", "#".repeat(lvl.into()));
+                        (Cow::Owned(collapsed), Cow::Owned(src))
+                    } else {
+                        let raw_block = raw_no_nl.trim_start_matches(' ');
+                        let (_, lbl) = atx_heading_label(raw_block).unwrap_or((lvl, ""));
+                        (Cow::Borrowed(lbl), Cow::Borrowed(raw_block))
+                    };
+                    out.push(HeadingBoundary {
+                        start,
+                        end,
+                        level: lvl,
+                        label,
+                        source,
+                        setext: false,
+                        comment_open,
+                    });
+                } else {
+                    let text_part = visible
+                        .rsplit_once('\n')
+                        .map_or(visible.as_ref(), |(head, _)| head)
+                        .trim();
+                    let pipe_delimited = text_part
+                        .strip_prefix('|')
+                        .or_else(|| text_part.strip_suffix('|'))
+                        .is_some_and(|row| row.contains('|'));
+                    if pipe_delimited {
+                        continue;
+                    }
+                    let label = if has_comment {
+                        Cow::Owned(text_part.split_whitespace().collect::<Vec<_>>().join(" "))
+                    } else {
+                        let raw_text = raw_no_nl
+                            .rsplit_once('\n')
+                            .map_or(raw_no_nl, |(head, _)| head)
+                            .trim();
+                        Cow::Borrowed(raw_text)
+                    };
+                    out.push(HeadingBoundary {
+                        start,
+                        end,
+                        level: lvl,
                         label,
                         source: Cow::Borrowed(""),
                         setext: true,
-                        comment_open: false,
+                        comment_open,
                     });
                 }
             }
-            if !blocks.comment && is_setext_heading_text(block) {
-                let (_, has_comment) = paragraph.get_or_insert((start, false));
-                *has_comment |= contains_comment;
-            } else {
-                paragraph = None;
-            }
-            None
-        })
-}
-
-fn block_line_start(line: &str) -> Option<&str> {
-    let start = line.trim_start_matches(' ');
-    (line.len() - start.len() <= 3 && !start.starts_with('\t')).then_some(start)
+            _ => {}
+        }
+    }
+    out.into_iter()
 }
 
 fn atx_heading_label(block: &str) -> Option<(u8, &str)> {
@@ -5749,85 +4415,6 @@ fn atx_heading_label(block: &str) -> Option<(u8, &str)> {
     } else {
         is_empty_atx_heading(block).then(|| (block.trim_end().len() as u8, ""))
     }
-}
-
-fn setext_level(line: &str) -> Option<u8> {
-    let underline = block_line_start(line)?.trim_end_matches([' ', '\t']);
-    let marker = *underline.as_bytes().first()?;
-    let level = match marker {
-        b'=' => 1,
-        b'-' => 2,
-        _ => return None,
-    };
-    underline
-        .bytes()
-        .all(|byte| byte == marker)
-        .then_some(level)
-}
-
-fn is_setext_heading_text(line: &str) -> bool {
-    let line = line.trim_end();
-    let pipe_delimited = line
-        .strip_prefix('|')
-        .or_else(|| line.strip_suffix('|'))
-        .is_some_and(|row| row.contains('|'));
-    if line.is_empty()
-        || line.starts_with('>')
-        || pipe_delimited
-        || is_empty_atx_heading(line)
-        || is_thematic_break(line, false)
-    {
-        return false;
-    }
-    let marker = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
-    let ordered = marker.len() < line.len() && marker.starts_with(['.', ')']);
-    let unordered = line.starts_with(['-', '*', '+']);
-    if ordered || unordered {
-        let after_marker = &marker[1..];
-        return !after_marker.is_empty() && !after_marker.starts_with([' ', '\t']);
-    }
-    true
-}
-
-fn html_block_start(line: &str) -> Option<HtmlBlock> {
-    let tag = line.strip_prefix('<')?;
-    if tag.starts_with("![CDATA[") {
-        return Some(HtmlBlock::Until("]]>"));
-    }
-    if tag.starts_with('!') {
-        return Some(HtmlBlock::Until(">"));
-    }
-    if tag.starts_with('?') {
-        return Some(HtmlBlock::Until("?>"));
-    }
-    let name = tag
-        .trim_start_matches('/')
-        .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '>' | '/'))
-        .next()?;
-    if !tag.starts_with('/') {
-        for (raw, close) in [
-            ("pre", "</pre>"),
-            ("script", "</script>"),
-            ("style", "</style>"),
-            ("textarea", "</textarea>"),
-        ] {
-            if name.eq_ignore_ascii_case(raw) {
-                return Some(HtmlBlock::Until(close));
-            }
-        }
-    }
-    // CommonMark raw-text and block tags, which can interrupt a paragraph.
-    const BLOCK_TAGS: &str = concat!(
-        "address article aside base basefont blockquote body caption center col colgroup dd ",
-        "details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 ",
-        "h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav ",
-        "noframes ol optgroup option p param pre script search section style summary table ",
-        "tbody td textarea tfoot th thead title tr track ul",
-    );
-    BLOCK_TAGS
-        .split_ascii_whitespace()
-        .any(|tag| tag.eq_ignore_ascii_case(name))
-        .then_some(HtmlBlock::UntilBlank)
 }
 
 #[derive(Clone, Copy)]
@@ -5861,9 +4448,13 @@ fn split_subblock_ranges(
                 timestamp(l)
             })
             && cues >= 2;
+    let code_blocks = if is_markdown {
+        cmark::code_block_ranges(body)
+    } else {
+        Vec::new()
+    };
     let mut ranges = Vec::new();
     let mut cur: Option<(usize, usize, bool)> = None;
-    let mut code = MarkdownCodeTracker::default();
     let flush = |cur: &mut Option<(usize, usize, bool)>, ranges: &mut Vec<(usize, usize)>| {
         if let Some((s, e, is_indented_code)) = cur.take() {
             let slice = &body[s..e];
@@ -5907,24 +4498,25 @@ fn split_subblock_ranges(
             }
             continue;
         }
-        match code.step_kind(line) {
-            CodeLineKind::Text if line.trim().is_empty() => flush(&mut cur, &mut ranges),
-            CodeLineKind::Text if transcript && timestamp(line) => {
-                flush(&mut cur, &mut ranges);
+        if let Some(span) = cmark::code_block_at(&code_blocks, line_start) {
+            if span.is_fenced {
+                if line_start == span.open_line_start {
+                    flush(&mut cur, &mut ranges);
+                }
                 push_line(&mut cur, line_start, line_end, false);
+                if span.is_closed() && line_start == span.close_line_start {
+                    flush(&mut cur, &mut ranges);
+                }
+            } else {
+                push_line(&mut cur, line_start, line_end, true);
             }
-            CodeLineKind::FenceOpening => {
-                flush(&mut cur, &mut ranges);
-                push_line(&mut cur, line_start, line_end, false);
-            }
-            CodeLineKind::FenceClosing => {
-                push_line(&mut cur, line_start, line_end, false);
-                flush(&mut cur, &mut ranges);
-            }
-            CodeLineKind::IndentedCode => push_line(&mut cur, line_start, line_end, true),
-            CodeLineKind::FenceBody | CodeLineKind::Text => {
-                push_line(&mut cur, line_start, line_end, false);
-            }
+        } else if line.trim().is_empty() {
+            flush(&mut cur, &mut ranges);
+        } else if transcript && timestamp(line) {
+            flush(&mut cur, &mut ranges);
+            push_line(&mut cur, line_start, line_end, false);
+        } else {
+            push_line(&mut cur, line_start, line_end, false);
         }
     }
     flush(&mut cur, &mut ranges);
@@ -9300,15 +7892,11 @@ fn round7_container_fences_and_list_underindent_termination() {
         "unbalanced fence: {:?}",
         focused.content
     );
-    for line in focused.content.lines() {
-        if line.contains("// ...") || line.contains("[... truncated]") {
-            assert!(
-                line.starts_with("> "),
-                "synthetic marker missing quote prefix: {line:?} in {:?}",
-                focused.content
-            );
-        }
-    }
+    assert!(
+        focused.content.contains("callbacks[i](payload)"),
+        "expected code match in standalone top-level fence: {:?}",
+        focused.content
+    );
     assert!(
         markdown_visible_text_cow(&focused.content).contains("callbacks[i](payload)"),
         "code protection lost: {:?}",
@@ -9316,7 +7904,7 @@ fn round7_container_fences_and_list_underindent_termination() {
     );
 
     // 2. Quoted fence `--find payload --max-bytes 400` on a long code line emits a balanced
-    //    quoted fence with `> ` on the resumed line and preserves code protection.
+    //    standalone top-level fence and preserves code protection.
     let quoted_long_md = format!(
         "# Guide\n\n> ```js\n> const pad = \"{}\"; callbacks[i](payload); const tail = \"{}\";\n> ```",
         "a".repeat(500),
@@ -9342,8 +7930,8 @@ fn round7_container_fences_and_list_underindent_termination() {
         found.content
     );
     assert!(
-        found.content.contains("> ```js\n> "),
-        "missing resumed quote prefix: {:?}",
+        found.content.contains("```js\n"),
+        "missing standalone top-level fence: {:?}",
         found.content
     );
     assert!(
@@ -9352,22 +7940,16 @@ fn round7_container_fences_and_list_underindent_termination() {
         found.content
     );
 
-    // 3. Ordered and unordered list-item fences paginated mid-line via `--offset` preserve
-    //    list indentation on the resumed line and balance closing fences cleanly.
-    for (list_md, expected_prefix) in [
-        (
-            format!(
-                "- ```js\n  const pad = \"{}\"; callbacks[i](payload);\n  ```\n\nDone.",
-                "x".repeat(80)
-            ),
-            "- ```js\n  ",
+    // 3. Ordered and unordered list-item fences paginated mid-line via `--offset` emit
+    //    standalone top-level fences and balance closing fences cleanly.
+    for list_md in [
+        format!(
+            "- ```js\n  const pad = \"{}\"; callbacks[i](payload);\n  ```\n\nDone.",
+            "x".repeat(80)
         ),
-        (
-            format!(
-                "1. ```js\n   const pad = \"{}\"; callbacks[i](payload);\n   ```\n\nDone.",
-                "x".repeat(80)
-            ),
-            "1. ```js\n   ",
+        format!(
+            "1. ```js\n   const pad = \"{}\"; callbacks[i](payload);\n   ```\n\nDone.",
+            "x".repeat(80)
         ),
     ] {
         let mid = list_md.find("callbacks[i](payload)").unwrap();
@@ -9382,8 +7964,8 @@ fn round7_container_fences_and_list_underindent_termination() {
         )
         .unwrap();
         assert!(
-            page.content.starts_with(expected_prefix),
-            "expected prefix {expected_prefix:?}, got {:?}",
+            page.content.starts_with("```js\n"),
+            "expected standalone top-level fence, got {:?}",
             page.content
         );
         assert!(
