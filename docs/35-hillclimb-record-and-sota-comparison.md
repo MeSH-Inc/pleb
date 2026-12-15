@@ -540,6 +540,24 @@ The one writer defect found: a cell that spans several rows is carried into the 
 
 Owner decision, 2026-12-14: H6 is shelved. The row-span fill-down stays undone; it is a readability fix that would need its own justification outside this benchmark.
 
+### A20. H2 remainder: landmark-free `div`/`section` root guard for bare-`<body>` and `<table>`-layout pages (2026-12-15)
+
+Pattern (observed on 29 dev tail pages across 29 distinct domains): on landmark-free pages (no `<article>` or `<main>`) whose main content lives directly under `<body>` (`<p>`/`<h1>` siblings) or inside layout `<table>` cells, `select_article_landmark_id` (`src/extract/dom.rs`) unconditionally picked the largest `<div>` or `<section>` (`>= 150 B` non-link prose) even when it was a 200–1,800 B copyright footer, legal notice, or citation box holding a tiny fraction of `body`. Fix (`select_article_landmark_id`): require either the chosen `div`/`section` OR the sum of `body`'s direct `div`/`section` children to hold at least half of `body`'s non-link prose (`score * 2 >= body_score || body_div_section_score * 2 >= body_score`); otherwise return `body_id`. Multi-`<div>` pages remain byte-identical, and root selection is strictly non-shrinking. Fixtures `frontier_article_table_layout_not_hijacked_by_footer_div.html`, `frontier_article_bare_body_not_hijacked_by_box_div.html`, and inverse guard `frontier_article_dominant_div_still_narrows_chrome.html` (all `ratchet`). Net +15 lines.
+
+Dev gate against `v1.0.0-rc.4` (`d703163`, `rc4-dev`), 1,497 dev pages (attempt 1 tried re-selecting root post-prune in `prune_with_gates`, which caused 6 recall losses; attempt 2 kept `baseline_root_id` unchanged and passed all 8 `docs/36` §5 conditions with zero waivers and zero discounts):
+
+| Metric | `rc4-dev` | After A20 | Delta |
+| :--- | ---: | ---: | :--- |
+| Climb row F1 (`pleb-article-md-renorm`) | 0.7244 | 0.7304 | +0.0060 `[+0.0028, +0.0095]`; 15 gainers, 2 losers |
+| Climb row Precision / Recall / Tail (`Rec<0.50`) | 0.6956 / 0.8297 / 137 | 0.6983 / 0.8386 / 120 | +0.0027 / +0.0089 / −17 (0 new tail pages) |
+| Published row F1 (`pleb-article-md`) | 0.6771 | 0.6822 | +0.0051 `[+0.0023, +0.0083]` |
+| Default-scope row F1 (`pleb-clean-md`) | 0.6382 | 0.6382 | +0.0000 |
+
+Condition 6 verdicts (0 pages lost >0.10 recall; both >0.10 F1 losers opened and diffed against annotation):
+- `1d65ddd4`: ΔF1 −0.129, ΔRec +0.023 — **Addition** (0 annotated lines removed; widened from partial div to full table-layout page).
+- `1d928b60`: ΔF1 −0.274, ΔRec +0.082 — **Addition** (0 annotated lines removed; widened from partial div to full body).
+Ratio: 2 addition losers vs 15 gainers (≤ 3 limit). Holdout and open 545 subset deferred to Barrier 2.
+
 
 
 ## Part B — The Field on 2026-12-13

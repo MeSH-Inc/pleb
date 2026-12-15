@@ -4919,21 +4919,39 @@ fn select_article_landmark_id(
         return main_node.id();
     }
 
+    let non_link_score = |id: NodeId| {
+        metrics
+            .get(&id)
+            .map(|m| (m.prose_bytes + m.code_bytes).saturating_sub(m.link_text_bytes))
+            .unwrap_or(0)
+    };
+    let body_score = non_link_score(body_id);
+    let body_div_section_score: usize = doc
+        .tree
+        .get(body_id)
+        .map(|body| {
+            body.children()
+                .filter(|c| {
+                    matches!(c.value(), Node::Element(el) if matches!(el.name(), "div" | "section"))
+                })
+                .map(|c| non_link_score(c.id()))
+                .sum()
+        })
+        .unwrap_or(0);
     let mut best: Option<(NodeId, usize)> = None;
     for (node, el) in doc.elements() {
         if !matches!(el.name(), "section" | "div") {
             continue;
         }
-        let Some(m) = metrics.get(&node.id()) else {
-            continue;
-        };
-        let score = (m.prose_bytes + m.code_bytes).saturating_sub(m.link_text_bytes);
+        let score = non_link_score(node.id());
         if score >= 150 && best.is_none_or(|(_, b)| score > b) {
             best = Some((node.id(), score));
         }
     }
-    if let Some((id, _)) = best {
-        return id;
+    if let Some((id, score)) = best {
+        if score * 2 >= body_score || body_div_section_score * 2 >= body_score {
+            return id;
+        }
     }
 
     body_id
