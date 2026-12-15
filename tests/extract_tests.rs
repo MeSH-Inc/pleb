@@ -7669,39 +7669,75 @@ fn stream_completion_requires_executable_calls_and_owned_panels() {
 
 #[test]
 fn nested_utilities_and_shared_preview_scale_linearly() {
-    for shared in [false, true] {
-        let measure = |n: usize| {
-            let html = if shared {
-                format!(
-                    "<main>{}<div id=p style='height:0px'><table>{}</table></div></main>",
-                    "<button aria-expanded=false aria-controls=p>Rates</button>".repeat(n),
-                    "<tr><td>Value</td><td>75</td></tr>".repeat(n)
-                )
-            } else {
-                format!(
-                    "<main>{}Value{}</main>",
-                    "<div class=noprint>".repeat(n),
-                    "</div>".repeat(n)
-                )
-            };
+    fn check(label: &str, build: impl Fn(usize) -> String, preparse: bool) {
+        let url = Url::parse("https://example.org/").unwrap();
+        let options = ExtractOptions {
+            scope: ExtractionScope::Clean,
+            ..Default::default()
+        };
+        let measure = |factor| {
+            let html = build(factor);
             (0..3)
                 .map(|_| {
+                    let begin = std::time::Instant::now();
+                    let parsed = preparse.then(|| ParsedHtml::parse(&html));
                     let start = std::time::Instant::now();
-                    let md = e2_clean(&html);
-                    assert!(md.contains("Value"));
-                    start.elapsed()
+                    let doc = pleb::extract::extract_document_parsed(
+                        &html,
+                        parsed,
+                        &url,
+                        Some("text/html"),
+                        &options,
+                    )
+                    .unwrap();
+                    assert!(doc.content.contains("Value"));
+                    (start.elapsed(), begin.elapsed())
                 })
                 .min()
                 .unwrap()
         };
-        let n = if shared { 400 } else { 600 };
-        let small = measure(n);
-        let large = measure(n * 4);
+        let (small, total_small) = measure(1);
+        let (large, total_large) = measure(4);
+        eprintln!(
+            "{label} timed {small:?} -> {large:?}, end-to-end {total_small:?} -> {total_large:?}"
+        );
         assert!(
             large < small * 9 + std::time::Duration::from_millis(10),
-            "{shared}: {small:?} -> {large:?}"
+            "{label}: {small:?} -> {large:?}"
         );
     }
+
+    let nested = |depth| {
+        format!(
+            "{}Value{}",
+            "<div class=noprint>".repeat(depth),
+            "</div>".repeat(depth)
+        )
+    };
+    // Growing depth also grows html5ever's open-element stack. Time pruning
+    // and rendering on a freshly parsed DOM, then exercise the whole pipeline
+    // at fixed depth with the same total number of utility elements.
+    check(
+        "nested utilities",
+        |n| format!("<main>{}</main>", nested(600 * n)),
+        true,
+    );
+    check(
+        "sibling utilities",
+        |n| format!("<main>{}</main>", nested(600).repeat(n)),
+        false,
+    );
+    check(
+        "shared preview",
+        |n| {
+            format!(
+                "<main>{}<div id=p style='height:0px'><table>{}</table></div></main>",
+                "<button aria-expanded=false aria-controls=p>Rates</button>".repeat(400 * n),
+                "<tr><td>Value</td><td>75</td></tr>".repeat(400 * n)
+            )
+        },
+        false,
+    );
 }
 
 #[test]
