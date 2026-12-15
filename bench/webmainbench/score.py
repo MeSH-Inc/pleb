@@ -161,7 +161,8 @@ def cmd_rouge(args: argparse.Namespace) -> None:
 
 
 LOW_RECALL = 0.50   # a page below this has lost its main content (docs/36 §2, tail guard)
-RECALL_DROP = 0.30  # per-page recall loss that is opened regardless of F1 (docs/36 §5)
+REVIEW_DELTA = 0.10  # strictly greater loss in either F1 or recall (docs/36 §5.6)
+SPLIT_SIZES = {"dev": 1497, "holdout": 4723, "vault": 1589, "open": 6220, "all": 7809}
 
 
 def _mean(sel: list[dict], key: str = "f1"):
@@ -195,6 +196,8 @@ def _load_pages(path: str, split: str) -> dict[str, dict[str, dict]]:
         for line in fh:
             row = json.loads(line)
             if in_split(row["track_id"], split):
+                if row["track_id"] in rows[row["strategy"]]:
+                    raise ValueError(f"duplicate page for {row['strategy']} on {split}")
                 rows[row["strategy"]][row["track_id"]] = row
     return rows
 
@@ -206,37 +209,59 @@ def cmd_report(args: argparse.Namespace) -> None:
     _rouge_summary({n: list(rows[n].values()) for n in names}, names)
 
 
+def paired_ids(base, cand, names, split):
+    """Check the full denominator before printing anything, including on sealed splits."""
+    if not names or len(names) != len(set(names)):
+        raise ValueError("expected a nonempty list of unique strategies")
+    ids = set(base.get(names[0], {}))
+    if len(ids) != SPLIT_SIZES[split]:
+        raise ValueError(f"expected {SPLIT_SIZES[split]} pages on {split}, got {len(ids)}")
+    for name in names:
+        for arm, data in (("base", base), ("candidate", cand)):
+            if data.get(name, {}).keys() != ids:
+                raise ValueError(f"missing strategy or mismatched page IDs for {arm} {name} on {split}")
+    return sorted(ids)
+
+
 def cmd_compare(args: argparse.Namespace) -> None:
     """Paired page-level delta between two runs, with a bootstrap 95% interval."""
     base, cand = _load_pages(args.base, args.split), _load_pages(args.candidate, args.split)
+    if not args.strategies and base.keys() != cand.keys():
+        raise ValueError("strategy sets differ; select a common subset explicitly")
+    names = args.strategies or sorted(base)
+    ids = paired_ids(base, cand, names, args.split)
+    reviews = []
     rng = random.Random(0)
     print("| Strategy | Pages | Base F1 | Cand F1 | ΔF1 | 95% CI | ΔPrec | ΔRec | Pages +0.10 | Pages −0.10 "
-          "| Rec<0.50 base | Rec<0.50 cand | Rec −0.30 |")
+          f"| Rec<0.50 base | Rec<0.50 cand | Rec −{REVIEW_DELTA:.2f} |")
     print("|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|")
-    for name in args.strategies or sorted(set(base) & set(cand)):
-        ids = sorted(set(base[name]) & set(cand[name]))
-        if not ids:
-            continue
+    for name in names:
         d = {k: [cand[name][i][k] - base[name][i][k] for i in ids] for k in ("f1", "prec", "rec")}
+        # Avoid treating 0.8 - 0.7 as strictly greater than 0.10 due to float noise.
+        gains = {i for i, x in zip(ids, d["f1"]) if round(x, 14) > REVIEW_DELTA}
+        losses = {k: {i for i, x in zip(ids, d[k]) if round(x, 14) < -REVIEW_DELTA}
+                  for k in ("f1", "rec")}
         boots = sorted(statistics.fmean(rng.choices(d["f1"], k=len(ids))) for _ in range(2000))
         print(f"| {name} | {len(ids)} | {statistics.fmean(base[name][i]['f1'] for i in ids):.4f} "
               f"| {statistics.fmean(cand[name][i]['f1'] for i in ids):.4f} | {statistics.fmean(d['f1']):+.4f} "
               f"| [{boots[50]:+.4f}, {boots[1949]:+.4f}] | {statistics.fmean(d['prec']):+.4f} "
-              f"| {statistics.fmean(d['rec']):+.4f} | {sum(x > 0.10 for x in d['f1'])} "
-              f"| {sum(x < -0.10 for x in d['f1'])} "
+              f"| {statistics.fmean(d['rec']):+.4f} | {len(gains)} "
+              f"| {len(losses['f1'])} "
               f"| {sum(base[name][i]['rec'] < LOW_RECALL for i in ids)} "
               f"| {sum(cand[name][i]['rec'] < LOW_RECALL for i in ids)} "
-              f"| {sum(x < -RECALL_DROP for x in d['rec'])} |")
-    if args.worst:
-        name = (args.strategies or sorted(set(base) & set(cand)))[0]
-        ids = sorted(set(base[name]) & set(cand[name]),
-                     key=lambda i: cand[name][i]["f1"] - base[name][i]["f1"])[: args.worst]
-        for i in ids:
-            print(f"{cand[name][i]['f1'] - base[name][i]['f1']:+.3f}  {i}")
-        for i in sorted(set(base[name]) & set(cand[name])):
-            drop = cand[name][i]["rec"] - base[name][i]["rec"]
-            if drop < -RECALL_DROP:
-                print(f"rec {drop:+.3f}  {i}")
+              f"| {len(losses['rec'])} |")
+        if args.worst:
+            reviews.append(f"\n{name}")
+            for rank, (delta, i) in enumerate(sorted(zip(d["f1"], ids))):
+                if rank < args.worst or i in losses["f1"]:
+                    reviews.append(f"{delta:+.3f}  {i}")
+            for i, delta in zip(ids, d["rec"]):
+                if i in losses["rec"]:
+                    reviews.append(f"rec {delta:+.3f}  {i}")
+                if cand[name][i]["rec"] < LOW_RECALL <= base[name][i]["rec"]:
+                    reviews.append(f"new tail  {i}")
+    if reviews:
+        print("\n".join(reviews))
 
 
 # ----------------------------------------------------------------- fine track
@@ -331,13 +356,16 @@ def main() -> None:
             p.add_argument("base", help="rouge_pages.jsonl from main")
             p.add_argument("candidate", help="rouge_pages.jsonl from the candidate")
             p.add_argument("--worst", type=int, default=0,
-                           help="also list the N most-regressed page ids (dev split only)")
+                           help="list worst N by F1 and all required reviews per strategy (dev only)")
     args = parser.parse_args()
     if args.split in ("vault", "all") and not args.milestone_claim:
         parser.error(f"--split {args.split} scores the sealed vault; it needs --milestone-claim (docs/36 §3)")
     if getattr(args, "worst", 0) and args.split != "dev":
         parser.error("--worst lists page ids and is allowed on --split dev only (docs/36 §3)")
-    args.fn(args)
+    try:
+        args.fn(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

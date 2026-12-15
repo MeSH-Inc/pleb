@@ -33,7 +33,9 @@ python score.py report  "$W/run/rouge_pages.jsonl" --split dev
 python score.py compare "$W/base/rouge_pages.jsonl" "$W/cand/rouge_pages.jsonl" --split dev --strategies pleb-article-md-renorm
 ```
 
-`compare` prints the paired page-level ΔF1 with a bootstrap 95% interval (2,000 resamples, fixed seed) and the count of pages that moved by more than 0.10 in each direction. It also prints the tail guard (pages with recall below 0.50) for both runs and the count of pages losing more than 0.30 recall; `--worst N` lists those pages after the N worst by F1. `report` prints the tail guard per strategy (`docs/36` §2, §5).
+`compare` requires the full split size and identical page IDs for every selected strategy on both arms. Duplicate rows invalidate a run. If the strategy sets differ, name the common strategies explicitly with `--strategies`. Use `report` for a limited smoke run.
+
+The comparison reports paired ΔF1 with a bootstrap 95% interval (2,000 resamples, fixed seed), counts of F1 changes greater than 0.10, recall losses greater than 0.10 and both tail counts (recall below 0.50). On dev, `--worst N` includes all required reviews for every selected strategy even if N is smaller. Check F1 losses, recall losses and new tail entries against [36 §5](../../docs/36-webmainbench-hillclimb-protocol.md#5-acceptance-gate-for-a-climb-commit). Run the synthetic tests from the repository root with `python3 -B -m unittest discover -s bench/webmainbench`.
 
 ## pleb strategies
 
