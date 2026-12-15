@@ -1,5 +1,4 @@
 use serde_json::{json, Value};
-use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -453,8 +452,7 @@ fn cut_feed_body(
             next_offset: visible_offset(next_offset, origin, false),
         };
     }
-    let (source_end, boundary_next_offset) = fetch::select_feed_boundary(ends, byte_cap);
-    let source_end = source_end.min(raw.len());
+    let (source_end, boundary_next_offset) = fetch::select_feed_boundary(raw, ends, byte_cap);
     BodyCut {
         text: raw[..source_end].to_owned(),
         source_end,
@@ -652,10 +650,7 @@ pub(super) fn fit_mcp_batch_output(
                     let bytes = cut
                         .as_ref()
                         .map_or(item.content_bytes, |cut| cut.text.len());
-                    let next_offset = cut
-                        .as_ref()
-                        .and_then(|cut| cut.next_offset)
-                        .filter(|_| item.find_result.is_none());
+                    let next_offset = cut.as_ref().and_then(|cut| cut.next_offset);
                     let shortened = cut.as_ref().is_some_and(|cut| cut.shortened);
                     let item_truncated = item.truncated || shortened;
                     truncated |= item_truncated;
@@ -788,7 +783,14 @@ pub(super) fn fit_mcp_batch_output(
         FindTrim::DropMatches,
     ] {
         let candidate = assemble(0, 0, false, find_trim);
-        if find_trim == FindTrim::DropMatches || budget.fits(&candidate) {
+        if budget.fits(&candidate) {
+            return Ok(if maximum > 0 {
+                budget.fit_prefix(maximum, |cap| assemble(cap, 0, false, find_trim))
+            } else {
+                candidate
+            });
+        }
+        if find_trim == FindTrim::DropMatches {
             return budget.require_fit(candidate);
         }
     }
@@ -812,7 +814,12 @@ pub(super) async fn call_extract(
     );
     let inline_content = input.content.as_deref();
 
-    let (raw_bytes, initial_content_type) = if let Some(text) = inline_content {
+    enum ExtractInput<'a> {
+        Utf8(&'a str),
+        Bytes(Vec<u8>),
+    }
+
+    let (source, initial_content_type) = if let Some(text) = inline_content {
         if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
             return Err(RpcError::invalid_params(format!(
                 "'content' exceeded {MAX_MCP_INLINE_EXTRACT_BYTES} byte inline limit; stage large inputs and pass 'artifact_path'"
@@ -844,7 +851,7 @@ pub(super) async fn call_extract(
         let ct = explicit_ct.unwrap_or_else(|| {
             fetch::infer_offline_content_type(None, parsed_url.path()).to_string()
         });
-        (Cow::Borrowed(bytes), ct)
+        (ExtractInput::Utf8(text), ct)
     } else {
         let raw_ref = input.artifact_path.expect("checked XOR above");
         let (basename, ext) =
@@ -856,20 +863,35 @@ pub(super) async fn call_extract(
             explicit_ct.as_deref(),
             parsed_url.path(),
         )?;
-        (Cow::Owned(bytes), ct)
+        (ExtractInput::Bytes(bytes), ct)
     };
 
-    let offline = match fetch::extract_offline_bytes(
-        &raw_bytes,
-        &parsed_url,
-        initial_content_type,
-        &extract_opts,
-        plan.resource_manifest,
-        plan.tool_manifest,
-        ctx.config.pdf_worker_executable.as_deref(),
-    )
-    .await
-    {
+    let offline = match match source {
+        ExtractInput::Utf8(text) => {
+            fetch::extract_offline_utf8(
+                text,
+                &parsed_url,
+                initial_content_type,
+                &extract_opts,
+                plan.resource_manifest,
+                plan.tool_manifest,
+                ctx.config.pdf_worker_executable.as_deref(),
+            )
+            .await
+        }
+        ExtractInput::Bytes(raw_bytes) => {
+            fetch::extract_offline_bytes(
+                &raw_bytes,
+                &parsed_url,
+                initial_content_type,
+                &extract_opts,
+                plan.resource_manifest,
+                plan.tool_manifest,
+                ctx.config.pdf_worker_executable.as_deref(),
+            )
+            .await
+        }
+    } {
         Ok(res) => res,
         Err(fetch::OfflineExtractError::UnsupportedContent(error)) => {
             return Ok(tool_error(
@@ -1599,5 +1621,66 @@ mod tests {
             batch_find["matches"][0]["snippet"],
             "needle hit in huge section"
         );
+        // After dropping oversized sections frees wire budget, batch body content is delivered.
+        assert_eq!(
+            batch_out["structuredContent"]["items"][0]["content_bytes"],
+            "needle hit in huge section".len()
+        );
+        assert!(batch_out["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("needle hit in huge section"));
+    }
+
+    #[tokio::test]
+    async fn inline_mcp_extract_does_not_double_decode_utf8_as_windows_1252() {
+        use crate::arguments::ValidationContext;
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use crate::mcp::plan::{plan_tool_call, ToolCall};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SEQ: AtomicUsize = AtomicUsize::new(9200);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+        let ctx = Arc::new(
+            RuntimeContext::new(RuntimeConfig {
+                state_dir: state_dir.clone(),
+                no_web_bot_auth: true,
+                use_daemon: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+
+        let args = json!({
+            "content_type": "text/html",
+            "content": "<html><head><meta charset=\"windows-1252\"></head><body><main><p>Café</p></main></body></html>",
+            "find": "Café"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let ToolCall::Extract { input, plan } =
+            plan_tool_call("pleb_extract", &args, &ValidationContext::default()).unwrap()
+        else {
+            unreachable!()
+        };
+        let result = call_extract(&ctx, true, input, plan).await.unwrap();
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Café") && !text.contains("CafÃ©"),
+            "inline UTF-8 MCP content must not be double-decoded: {text}"
+        );
+        let find = &result["structuredContent"]["find_result"];
+        assert_eq!(find["total_matches"], 1);
+        assert_eq!(find["certified_absent"], false);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

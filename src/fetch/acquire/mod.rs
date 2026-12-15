@@ -6,7 +6,9 @@ mod source;
 
 #[cfg(test)]
 pub(super) use escalation::is_non_retryable_cef_error;
-pub(super) use escalation::{classify_cdp_attach_result, map_cdp_error, map_transport_error};
+pub(super) use escalation::{
+    classify_cdp_attach_result, classify_cef_result, map_cdp_error, map_transport_error,
+};
 pub(super) use source::{acquire_raw_source, try_fetch_feed_rewrite, try_fetch_raw_source};
 
 use cache::{
@@ -15,9 +17,9 @@ use cache::{
     page_cache_url_allowed, revalidate_cached_page, try_daemon_digest_lookup,
 };
 use escalation::{
-    acquire_via_cdp, classify_cef_result, format_block_detail, is_non_fallback_render_error,
-    render_cef_checked, try_cdp_escalation, try_cef_escalation,
-    try_network_error_browser_escalation, RendererEscalation,
+    acquire_via_cdp, format_block_detail, is_non_fallback_render_error, render_cef_checked,
+    try_cdp_escalation, try_cef_escalation, try_network_error_browser_escalation,
+    RendererEscalation,
 };
 use source::try_fetch_markdown_mirror;
 
@@ -667,7 +669,9 @@ async fn acquire_page_inner(
         )
         .await
         {
-            Ok(cef_res) => return classify_cef_result(ctx, url_str, start, cef_res, false),
+            Ok((cef_res, parsed_html)) => {
+                return classify_cef_result(ctx, url_str, start, cef_res, parsed_html, false);
+            }
             Err(err) => {
                 let timing_ms = start.elapsed().as_millis() as u64;
                 if matches!(err, FetchError::Timeout { .. }) {
@@ -888,11 +892,11 @@ async fn acquire_page_inner(
                         };
                         match h1_res {
                             Ok((h1_strategy, h1_resp)) => {
-                                reject_probe_challenge(&h1_resp)?;
                                 if cfg!(feature = "cronet")
                                     && plan.escalation == EscalationBackend::None
                                     && matches!(h1_resp.status, 403 | 429 | 503)
                                 {
+                                    reject_probe_challenge(&h1_resp)?;
                                     return Err(map_acquisition_error(
                                         &current_url,
                                         primary_err,
@@ -1166,6 +1170,7 @@ async fn acquire_page_inner(
                     return Ok(AcquiredPage {
                         cache_evidence: Some(cache_evidence),
                         body: resp.body,
+                        body_is_utf8: false,
                         acquired_sha256: Some(acquired_sha256),
                         final_url,
                         extract_base_url: None,
@@ -1445,6 +1450,7 @@ async fn acquire_page_inner(
         Ok(AcquiredPage {
             cache_evidence: Some(admit_evidence.clone()),
             body,
+            body_is_utf8: false,
             acquired_sha256: Some(acquired_sha256),
             final_url,
             extract_base_url,
@@ -1719,6 +1725,7 @@ async fn acquire_page_inner(
             Ok(AcquiredPage {
                 cache_evidence: Some(cache_evidence),
                 body: raw_body,
+                body_is_utf8: false,
                 acquired_sha256: fresh_digest
                     .map(|digest| verify_acquired_digest(digest, expected_sha256))
                     .transpose()?,

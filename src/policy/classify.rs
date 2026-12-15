@@ -279,6 +279,37 @@ fn classify_body(
                 }
                 return ResponseClassification::Ok;
             }
+            if let Some((block_reason, reason)) = detect_interstitial_challenge_ci(body, true) {
+                return ResponseClassification::Challenge {
+                    status,
+                    block_reason,
+                    reason,
+                };
+            }
+            if crate::contains_ascii_ci(body.as_bytes(), b"<form")
+                && parsed
+                    .as_ref()
+                    .is_some_and(dom::ParsedHtml::has_hidden_js_challenge_form)
+            {
+                return ResponseClassification::Challenge {
+                    status,
+                    block_reason: BlockReason::BotChallenge,
+                    reason: "JavaScript challenge form interstitial".to_string(),
+                };
+            }
+            if status == 203
+                && m.unhidden_visible_text_len < 100
+                && m.script_count >= 1
+                && ["challenge", "captcha", "cookie", "verify"]
+                    .iter()
+                    .any(|sig| crate::contains_ascii_ci(body.as_bytes(), sig.as_bytes()))
+            {
+                return ResponseClassification::Challenge {
+                    status,
+                    block_reason: BlockReason::BotChallenge,
+                    reason: "HTTP 203 proof-of-work or browser challenge interstitial".to_string(),
+                };
+            }
             if let Some(reason) = detect_js_shell_with_parsed(body, None, parsed, rendered) {
                 return ResponseClassification::JavaScriptShell { reason };
             }
@@ -682,14 +713,41 @@ pub fn detect_interstitial_challenge(body: &str) -> Option<String> {
 }
 
 pub(crate) fn detect_interstitial_challenge_typed(body: &str) -> Option<(BlockReason, String)> {
+    detect_interstitial_challenge_with_parsed(body, &mut None)
+}
+
+pub(crate) fn detect_interstitial_challenge_with_parsed(
+    body: &str,
+    parsed: &mut Option<dom::ParsedHtml>,
+) -> Option<(BlockReason, String)> {
+    if body.len() > 2_000_000 {
+        if let Some(found) = detect_interstitial_challenge_ci(body, false) {
+            return Some(found);
+        }
+        let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
+        if doc.text_metrics().prose_bytes < 600 {
+            if let Some(found) = detect_interstitial_challenge_ci(body, true) {
+                return Some(found);
+            }
+            if crate::contains_ascii_ci(body.as_bytes(), b"<form")
+                && doc.has_hidden_js_challenge_form()
+            {
+                return Some((
+                    BlockReason::BotChallenge,
+                    "JavaScript challenge form interstitial".to_string(),
+                ));
+            }
+        }
+        return None;
+    }
+
     let lower = body.to_ascii_lowercase();
     if let Some(found) = detect_interstitial_challenge_lower(&lower, body.len(), false) {
         return Some(found);
     }
-    if body.len() <= 2_000_000 && (body.len() >= 50_000 || lower.contains("<form")) {
-        let doc = dom::ParsedHtml::parse(body);
-        let small_prose = doc.text_metrics().prose_bytes < 600;
-        if small_prose {
+    if body.len() >= 50_000 || lower.contains("<form") {
+        let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
+        if doc.text_metrics().prose_bytes < 600 {
             if let Some(found) = detect_interstitial_challenge_lower(&lower, body.len(), true) {
                 return Some(found);
             }
@@ -704,51 +762,66 @@ pub(crate) fn detect_interstitial_challenge_typed(body: &str) -> Option<(BlockRe
     None
 }
 
+fn detect_interstitial_challenge_ci(
+    body: &str,
+    prose_verified_small: bool,
+) -> Option<(BlockReason, String)> {
+    detect_interstitial_challenge_with_matcher(body.len(), prose_verified_small, |needle| {
+        crate::contains_ascii_ci(body.as_bytes(), needle.as_bytes())
+    })
+}
+
 fn detect_interstitial_challenge_lower(
     lower: &str,
     body_len: usize,
     prose_verified_small: bool,
 ) -> Option<(BlockReason, String)> {
-    if lower.contains("just a moment")
-        && (lower.contains("performing security verification")
-            || lower.contains("checking your browser")
-            || lower.contains("challenge-platform"))
+    detect_interstitial_challenge_with_matcher(body_len, prose_verified_small, |needle| {
+        lower.contains(needle)
+    })
+}
+
+fn detect_interstitial_challenge_with_matcher(
+    body_len: usize,
+    prose_verified_small: bool,
+    has: impl Fn(&str) -> bool,
+) -> Option<(BlockReason, String)> {
+    if has("just a moment")
+        && (has("performing security verification")
+            || has("checking your browser")
+            || has("challenge-platform"))
     {
         return Some((
             BlockReason::CloudflareChallenge,
             "Cloudflare challenge interstitial".to_string(),
         ));
     }
-    if lower.contains("captcha-delivery.com") && (prose_verified_small || body_len < 50_000) {
+    if has("captcha-delivery.com") && (prose_verified_small || body_len < 50_000) {
         return Some((
             BlockReason::BotChallenge,
             "DataDome interstitial".to_string(),
         ));
     }
-    let has_human_gate = lower.contains("prove your humanity")
-        || lower.contains("verify you are human")
-        || lower.contains("confirm you are human")
-        || lower.contains("are you a robot")
-        || lower.contains("complete the challenge below");
-    let has_challenge_ctx = lower.contains("challenge")
-        || lower.contains("captcha")
-        || lower.contains("bot")
-        || lower.contains("real person")
-        || lower.contains("security check");
+    let has_human_gate = has("prove your humanity")
+        || has("verify you are human")
+        || has("confirm you are human")
+        || has("are you a robot")
+        || has("complete the challenge below");
+    let has_challenge_ctx = has("challenge")
+        || has("captcha")
+        || has("bot")
+        || has("real person")
+        || has("security check");
     if has_human_gate && has_challenge_ctx && (prose_verified_small || body_len < 100_000) {
         return Some((
             BlockReason::BotChallenge,
             "Bot verification challenge interstitial".to_string(),
         ));
     }
-    let has_browser_verify =
-        lower.contains("verifying your browser") || lower.contains("verify your browser");
-    let has_check_below =
-        lower.contains("complete the check below") || lower.contains("complete the verification");
-    if ((has_browser_verify
-        && (has_challenge_ctx || has_check_below || lower.contains("verification")))
-        || (has_check_below
-            && (has_challenge_ctx || lower.contains("verification") || lower.contains("browser"))))
+    let has_browser_verify = has("verifying your browser") || has("verify your browser");
+    let has_check_below = has("complete the check below") || has("complete the verification");
+    if ((has_browser_verify && (has_challenge_ctx || has_check_below || has("verification")))
+        || (has_check_below && (has_challenge_ctx || has("verification") || has("browser"))))
         && (prose_verified_small || body_len < 100_000)
     {
         return Some((
@@ -756,12 +829,12 @@ fn detect_interstitial_challenge_lower(
             "Browser verification challenge interstitial".to_string(),
         ));
     }
-    let has_pow_script = (lower.contains("challengeid") || lower.contains("challenge_id"))
-        && (lower.contains("const bits")
-            || lower.contains("let bits")
-            || lower.contains("var bits")
-            || lower.contains("proof-of-work")
-            || lower.contains("cookies must be enabled"));
+    let has_pow_script = (has("challengeid") || has("challenge_id"))
+        && (has("const bits")
+            || has("let bits")
+            || has("var bits")
+            || has("proof-of-work")
+            || has("cookies must be enabled"));
     if has_pow_script && (prose_verified_small || body_len < 100_000) {
         return Some((
             BlockReason::BotChallenge,
@@ -1175,6 +1248,75 @@ mod tests {
             classify_response(200, true, &huge_article),
             ResponseClassification::Ok
         );
+    }
+
+    #[test]
+    fn over_2mb_script_padded_challenge_classifies_as_challenge_before_js_shell() {
+        let padding = " ".repeat(2_000_001);
+        let cf_challenge = format!(
+            "<!doctype html><html><head><title>Just a moment...</title></head>\
+             <body><div id=\"root\"></div><p>Performing security verification</p>\
+             <script>{padding}</script></body></html>"
+        );
+        assert!(cf_challenge.len() > 2_000_000);
+        let mut parsed = None;
+        let cls = classify_response_with_parsed(200, true, &cf_challenge, &mut parsed);
+        assert!(
+            matches!(
+                cls,
+                ResponseClassification::Challenge {
+                    status: 200,
+                    block_reason: BlockReason::CloudflareChallenge,
+                    ..
+                }
+            ),
+            "expected Challenge for >2MB Cloudflare interstitial, got {cls:?}"
+        );
+        assert!(parsed.is_some());
+
+        let human_gate = format!(
+            "<!doctype html><html><body><div id=\"root\"></div>\
+             <p>Verify you are human. Complete the challenge below.</p>\
+             <script>{padding}</script></body></html>"
+        );
+        assert!(matches!(
+            classify_response(200, true, &human_gate),
+            ResponseClassification::Challenge {
+                status: 200,
+                block_reason: BlockReason::BotChallenge,
+                ..
+            }
+        ));
+        assert!(detect_interstitial_challenge(&human_gate).is_some());
+
+        let hidden_form = format!(
+            "<!doctype html><html><body><form id=\"challenge-form\" action=\"/verify\" method=\"post\">\
+             <input type=\"hidden\" name=\"jschl_vc\" value=\"abc\">\
+             <input type=\"hidden\" name=\"jschl_answer\" value=\"\">\
+             </form><script>{padding}</script></body></html>"
+        );
+        assert!(matches!(
+            classify_response(200, true, &hidden_form),
+            ResponseClassification::Challenge {
+                status: 200,
+                block_reason: BlockReason::BotChallenge,
+                ..
+            }
+        ));
+        assert!(detect_interstitial_challenge(&hidden_form).is_some());
+
+        // Inverse guard: >2MB real article discussing challenges stays Ok.
+        let prose = "Modern anti-bot engineering compares cryptographic attestation against interactive challenges. ".repeat(15);
+        let huge_article = format!(
+            "<!doctype html><html><body><main><h1>Verify you are human</h1>\
+             <p>When a site asks you to complete the challenge below, inspect headers.</p>\
+             <p>{prose}</p></main><script>{padding}</script></body></html>"
+        );
+        assert_eq!(
+            classify_response(200, true, &huge_article),
+            ResponseClassification::Ok
+        );
+        assert!(detect_interstitial_challenge(&huge_article).is_none());
     }
 
     #[test]

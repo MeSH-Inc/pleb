@@ -806,6 +806,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             opts.extract.max_bytes,
                         );
                         res.content_bytes = res.content.len();
+                        res.feed_ends = None;
                     }
                     if !quiet {
                         let stderr_is_tty = std::io::stderr().is_terminal();
@@ -1009,6 +1010,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                 );
                                 s.content_bytes = page.len();
                                 s.content = Some(page);
+                                s.feed_ends = None;
                                 s.next_offset = next;
                                 s.truncated = truncated;
                                 s.slice_origin = pleb::extract::SliceOrigin {
@@ -1234,6 +1236,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     manifest_offset,
                     extract_opts.max_bytes,
                 );
+                doc.feed_ends = None;
             }
             let content_bytes = doc.content.len();
 
@@ -1955,5 +1958,50 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plain_metadata_only_feed_batch_clears_feed_ends_before_budget_truncation() {
+        use pleb::extract::{extract_document, ExtractOptions, ExtractionScope};
+
+        let title = format!("{}ééé", "A".repeat(68));
+        let rss = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>{title}</title><link>https://example.org/</link><item><title>Entry</title><description>Body text</description></item></channel></rss>"#
+        );
+        let url = url::Url::parse("https://example.org/feed.xml").unwrap();
+        let doc = extract_document(
+            &rss,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        let mut s = batch_success(doc.content);
+        s.title = doc.title;
+        s.content_type = Some("application/rss+xml".into());
+        s.feed_ends = doc.feed_ends;
+        assert!(s.feed_ends.is_some());
+
+        let (page, truncated, next) = plain_manifest(
+            &mut s.title,
+            s.content_type.as_deref(),
+            &s.resources,
+            ExtractionScope::Clean,
+            0,
+            None,
+        );
+        s.content_bytes = page.len();
+        s.content = Some(page);
+        s.feed_ends = None;
+        s.next_offset = next;
+        s.truncated = truncated;
+        s.slice_origin = pleb::extract::SliceOrigin {
+            start_offset: 0,
+            prefix_bytes: 0,
+            source_bytes: s.content_bytes,
+        };
+        s.limit_content(79, true);
+        assert!(s.truncated);
+        assert!(s.content_bytes <= 79);
     }
 }

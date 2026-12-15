@@ -461,6 +461,25 @@ pub(super) fn markdown_draft_decoded(
     Ok(draft)
 }
 
+pub(super) fn raw_forge_markdown_draft_decoded(
+    decoded: &str,
+    lossy: bool,
+    raw_url: &str,
+    logical_url: &str,
+    options: &ExtractOptions,
+) -> Result<extract::ExtractedDocumentDraft, FetchError> {
+    let mut draft = extract::extract_document_core(
+        decoded,
+        None,
+        &super::parse_http_url(raw_url)?,
+        &super::parse_http_url(logical_url)?,
+        Some("text/markdown"),
+        options,
+    )?;
+    draft.document.source_incomplete |= lossy;
+    Ok(draft)
+}
+
 pub(super) fn raw_forge_draft(
     bytes: &[u8],
     recipe: &ProjectionRecipe,
@@ -491,16 +510,7 @@ pub(super) fn raw_forge_draft(
             logical_url,
         } => {
             let (decoded, lossy) = extract::decode_text_bytes_with_status(bytes, content_type);
-            let mut draft = extract::extract_document_core(
-                &decoded,
-                None,
-                &super::parse_http_url(raw_url)?,
-                &super::parse_http_url(logical_url)?,
-                Some("text/markdown"),
-                options,
-            )?;
-            draft.document.source_incomplete |= lossy;
-            Ok(draft)
+            raw_forge_markdown_draft_decoded(&decoded, lossy, raw_url, logical_url, options)
         }
         ProjectionRecipe::StructuredData {
             content_type: mime,

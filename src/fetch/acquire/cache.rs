@@ -129,6 +129,7 @@ pub(super) fn cached_entry_to_acquired_page(
     AcquiredPage {
         cache_evidence: None,
         body: entry.body,
+        body_is_utf8: false,
         acquired_sha256,
         final_url: entry.final_url,
         extract_base_url,
@@ -303,10 +304,8 @@ fn digest_buffer_meta_compatible(
     respect_robots: bool,
 ) -> bool {
     let render_ok = match render_mode {
-        RenderMode::Auto => meta.strategy != "cdp",
-        RenderMode::Cronet => !matches!(meta.strategy.as_str(), "cef" | "cdp"),
-        RenderMode::Cef => meta.strategy == "cef",
-        RenderMode::Cdp => false,
+        RenderMode::Auto | RenderMode::Cronet => !matches!(meta.strategy.as_str(), "cef" | "cdp"),
+        RenderMode::Cef | RenderMode::Cdp => false,
     };
     if !render_ok {
         return false;
@@ -323,7 +322,7 @@ fn digest_buffer_meta_compatible(
         && !meta.markdown_discovery_checked
         && !matches!(
             meta.strategy.as_str(),
-            "markdown_mirror" | "markdown_negotiated" | "pdf" | "cef"
+            "markdown_mirror" | "markdown_negotiated" | "pdf"
         )
     {
         return false;
@@ -377,6 +376,9 @@ pub(super) async fn try_daemon_digest_lookup(
     let Some(expected) = expected_sha256 else {
         return Ok(None);
     };
+    if matches!(render_mode, RenderMode::Cef | RenderMode::Cdp) {
+        return Ok(None);
+    }
     if !digest_buffer_eligible(
         ctx,
         parsed,
@@ -446,6 +448,7 @@ pub(super) async fn try_daemon_digest_lookup(
     Ok(Some(AcquiredPage {
         cache_evidence: None,
         body,
+        body_is_utf8: false,
         acquired_sha256: Some(expected.to_ascii_lowercase()),
         final_url: meta.final_url,
         extract_base_url,
@@ -498,6 +501,34 @@ pub(super) async fn try_daemon_digest_lookup(
 }
 
 #[cfg(unix)]
+fn digest_buffer_page_evidence(page: &AcquiredPage) -> Option<&HttpCacheEvidence> {
+    if page.cached
+        || page.status_code != 200
+        || page.content_outcome != ContentOutcome::Complete
+        || matches!(page.strategy.as_str(), "cef" | "cdp")
+        || page.body.len() > crate::daemon::protocol::MAX_DIGEST_ENTRY_BYTES
+    {
+        return None;
+    }
+    let ev = page.cache_evidence.as_ref()?;
+    if !ev.cache_evidence_complete
+        || matches!(
+            ev.first_refusal,
+            Some(
+                PublicCaptureRefusal::NoStore
+                    | PublicCaptureRefusal::AuthenticatedRequest
+                    | PublicCaptureRefusal::InvalidCacheControl
+                    | PublicCaptureRefusal::IncompleteHeaders
+            )
+        )
+        || cache_control_forbids_digest_buffer(&ev.cache_control)
+    {
+        return None;
+    }
+    Some(ev)
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn maybe_store_daemon_digest(
     ctx: &RuntimeContext,
@@ -513,14 +544,9 @@ pub(super) async fn maybe_store_daemon_digest(
     expected_sha256: Option<&str>,
     page: &mut AcquiredPage,
 ) {
-    if page.cached
-        || page.status_code != 200
-        || page.content_outcome != ContentOutcome::Complete
-        || page.strategy == "cdp"
-        || page.body.len() > crate::daemon::protocol::MAX_DIGEST_ENTRY_BYTES
-    {
+    let Some(ev) = digest_buffer_page_evidence(page) else {
         return;
-    }
+    };
     if !matches!(
         digest_buffer_eligible(
             ctx,
@@ -535,26 +561,11 @@ pub(super) async fn maybe_store_daemon_digest(
     ) {
         return;
     }
-    if let Some(ev) = page.cache_evidence.as_ref() {
-        if matches!(
-            ev.first_refusal,
-            Some(
-                PublicCaptureRefusal::NoStore
-                    | PublicCaptureRefusal::AuthenticatedRequest
-                    | PublicCaptureRefusal::InvalidCacheControl
-            )
-        ) || cache_control_forbids_digest_buffer(&ev.cache_control)
-        {
-            return;
-        }
-    }
     let req_url = digest_buffer_request_url(parsed);
     let extract_base_str = page.extract_base_url.as_ref().map(|u| u.to_string());
-    let redirect_urls = page
-        .cache_evidence
-        .as_ref()
-        .map(|ev| ev.redirect_urls.clone())
-        .unwrap_or_default();
+    let redirect_urls = ev.redirect_urls.clone();
+    let verified_public_egress = ev.verified_public_egress;
+    let markdown_discovery_checked = ev.markdown_discovery_checked;
     if !cache_urls_safe(
         &req_url,
         &page.final_url,
@@ -577,14 +588,6 @@ pub(super) async fn maybe_store_daemon_digest(
     if expected_sha256.is_some_and(|exp| !digest.eq_ignore_ascii_case(exp)) {
         return;
     }
-    let verified_public_egress = page
-        .cache_evidence
-        .as_ref()
-        .is_some_and(|ev| ev.verified_public_egress);
-    let markdown_discovery_checked = page
-        .cache_evidence
-        .as_ref()
-        .is_some_and(|ev| ev.markdown_discovery_checked);
     let had_redirects = !redirect_urls.is_empty() || req_url != page.final_url;
     let meta = crate::daemon::protocol::DigestBufferMetadata {
         request_url: req_url.clone(),
@@ -632,4 +635,100 @@ pub(super) async fn maybe_store_daemon_digest(
     _expected_sha256: Option<&str>,
     _page: &mut AcquiredPage,
 ) {
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn sample_page(strategy: &str, cache_evidence: Option<HttpCacheEvidence>) -> AcquiredPage {
+        AcquiredPage {
+            cache_evidence,
+            body: b"<html><body><main><p>Content</p></main></body></html>".to_vec(),
+            body_is_utf8: strategy == "cef",
+            acquired_sha256: None,
+            final_url: "https://example.org/doc".into(),
+            extract_base_url: None,
+            status_code: 200,
+            content_type: Some("text/html".into()),
+            strategy: strategy.into(),
+            content_outcome: ContentOutcome::Complete,
+            escalated: false,
+            cached: false,
+            warning: None,
+            parsed: None,
+            axtree_text: None,
+            imperative_tools: Vec::new(),
+            capture_meta: Default::default(),
+            pending_pdf_cache: None,
+            mirror_metadata: None,
+            navigational_links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn digest_buffer_excludes_cef_and_missing_or_no_store_cache_evidence() {
+        // CEF lacks response Cache-Control evidence and must never enter the digest buffer.
+        assert!(digest_buffer_page_evidence(&sample_page("cef", None)).is_none());
+        let valid_ev = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            cache_control: vec!["private, max-age=60".into()],
+            ..Default::default()
+        };
+        assert!(digest_buffer_page_evidence(&sample_page("cef", Some(valid_ev.clone()))).is_none());
+
+        // Any strategy without affirmative cache_evidence is refused.
+        assert!(digest_buffer_page_evidence(&sample_page("cronet", None)).is_none());
+
+        // Incomplete header evidence or no-store is refused.
+        let incomplete_ev = HttpCacheEvidence {
+            cache_evidence_complete: false,
+            ..Default::default()
+        };
+        assert!(digest_buffer_page_evidence(&sample_page("cronet", Some(incomplete_ev))).is_none());
+        let nostore_ev = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            cache_control: vec!["private, no-store".into()],
+            ..Default::default()
+        };
+        assert!(digest_buffer_page_evidence(&sample_page("cronet", Some(nostore_ev))).is_none());
+
+        // Complete non-no-store network evidence is admissible.
+        assert!(digest_buffer_page_evidence(&sample_page("cronet", Some(valid_ev))).is_some());
+
+        // Even if a CEF record were somehow present, metadata compatibility rejects it for all modes.
+        let cef_meta = crate::daemon::protocol::DigestBufferMetadata {
+            request_url: "https://example.org/doc".into(),
+            final_url: "https://example.org/doc".into(),
+            extract_base_url: None,
+            status_code: 200,
+            content_type: Some("text/html".into()),
+            strategy: "cef".into(),
+            verified_public_egress: false,
+            markdown_discovery_checked: true,
+            redirect_urls: Vec::new(),
+            had_redirects: false,
+            mirror_metadata: None,
+            navigational_links: None,
+            capture_meta: Default::default(),
+        };
+        for mode in [
+            RenderMode::Auto,
+            RenderMode::Cronet,
+            RenderMode::Cef,
+            RenderMode::Cdp,
+        ] {
+            assert!(
+                !digest_buffer_meta_compatible(
+                    &cef_meta,
+                    mode,
+                    SourceMode::Auto,
+                    false,
+                    false,
+                    true,
+                ),
+                "CEF digest entry must not be compatible with {mode:?}"
+            );
+        }
+    }
 }

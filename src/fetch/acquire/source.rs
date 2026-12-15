@@ -12,7 +12,9 @@ use super::{
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::context::RuntimeContext;
 use crate::extract;
-use crate::fetch::representation::{combine_evidence, raw_forge_draft};
+use crate::fetch::representation::{
+    combine_evidence, raw_forge_draft, raw_forge_markdown_draft_decoded,
+};
 use crate::fetch::{
     acquired_digest, sha256_hex, verify_acquired_digest, AcquiredPage, AcquiredRepresentation,
     ContentOutcome, FetchError, FetchOptions, FetchOutput, NavigationLinks, ProjectionRecipe,
@@ -470,18 +472,6 @@ async fn raw_source_output(
             .as_deref()
             .unwrap_or(&representation.final_url),
     )?;
-    if let Some(links) = discovered_links {
-        if matches!(
-            representation.recipe,
-            ProjectionRecipe::RawForgeMarkdown { .. }
-        ) {
-            let body = extract::decode_text_bytes(
-                &representation.raw_bytes,
-                representation.content_type.as_deref(),
-            );
-            *links = crate::fetch::extract_markdown_links_with_titles(&body, effective_url);
-        }
-    }
     if !representation.cached {
         ctx.site_cache.record(
             &SiteCache::key(effective_url),
@@ -489,12 +479,27 @@ async fn raw_source_output(
             start.elapsed().as_millis() as u64,
         );
     }
-    let mut draft = raw_forge_draft(
-        &representation.raw_bytes,
-        &representation.recipe,
-        representation.content_type.as_deref(),
-        &options.extract,
-    )?;
+    let mut draft = if let ProjectionRecipe::RawForgeMarkdown {
+        ref raw_url,
+        ref logical_url,
+    } = representation.recipe
+    {
+        let (decoded, lossy) = extract::decode_text_bytes_with_status(
+            &representation.raw_bytes,
+            representation.content_type.as_deref(),
+        );
+        if let Some(links) = discovered_links {
+            *links = crate::fetch::extract_markdown_links_with_titles(&decoded, effective_url);
+        }
+        raw_forge_markdown_draft_decoded(&decoded, lossy, raw_url, logical_url, &options.extract)?
+    } else {
+        raw_forge_draft(
+            &representation.raw_bytes,
+            &representation.recipe,
+            representation.content_type.as_deref(),
+            &options.extract,
+        )?
+    };
     let document = &mut draft.document;
     if ctx.is_authenticated() {
         crate::fetch::sanitize_authenticated_extraction_warning(document);
@@ -966,6 +971,7 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
     Ok(Some(AcquiredPage {
         cache_evidence: Some(resp.cache_evidence),
         body: resp.body,
+        body_is_utf8: false,
         acquired_sha256: Some(digest),
         final_url: effective_url.to_string(),
         extract_base_url: Some(feed_final_url),

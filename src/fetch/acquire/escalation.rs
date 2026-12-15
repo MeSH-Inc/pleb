@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::context::RuntimeContext;
-use crate::extract;
+use crate::extract::{self, ParsedHtml};
 use crate::fetch::{AcquiredPage, ContentOutcome, FetchError};
-use crate::policy::classify::{classify_rendered_html, detect_interstitial_challenge_typed};
+use crate::policy::classify::{classify_rendered_html, detect_interstitial_challenge_with_parsed};
 use crate::policy::{BlockReason, EscalationBackend, ResponseClassification};
 use crate::transport::cdp::{CdpRenderOptions, CdpRenderResult, CdpRenderer};
 use crate::transport::cef::{CefRenderOptions, CefRenderResult, CefRenderer};
@@ -88,8 +88,8 @@ pub(super) async fn try_cef_escalation(
     )
     .await
     {
-        Ok(cef_res) => {
-            let result = classify_cef_result(ctx, url, start, cef_res, true);
+        Ok((cef_res, parsed_html)) => {
+            let result = classify_cef_result(ctx, url, start, cef_res, parsed_html, true);
             if wait_for_selector.is_none()
                 && result
                     .as_ref()
@@ -213,12 +213,16 @@ pub(super) async fn acquire_via_cdp(
         .render(url, &opts, ctx.config.cdp_timeout)
         .await
         .map_err(|err| map_cdp_error(url, err, max_bytes))?;
-    if let Some((block_reason, reason)) = detect_interstitial_challenge_typed(&res.html) {
+    let mut parsed_html = None;
+    if let Some((block_reason, reason)) =
+        detect_interstitial_challenge_with_parsed(&res.html, &mut parsed_html)
+    {
         return Err(challenge_error_from_cdp(res, block_reason, reason));
     }
-    classify_cdp_result(ctx, site_key, url, start, res, escalated)
+    classify_cdp_result(ctx, site_key, url, start, res, parsed_html, escalated)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn classify_rendered_result(
     ctx: &RuntimeContext,
@@ -235,6 +239,41 @@ pub(super) fn classify_rendered_result(
     capture_meta: crate::transport::BrowserCaptureMetadata,
     escalated: bool,
 ) -> std::result::Result<AcquiredPage, FetchError> {
+    classify_rendered_result_with_parsed(
+        ctx,
+        site_key,
+        requested_url,
+        start,
+        strategy,
+        final_url,
+        status_code,
+        html,
+        content_type,
+        None,
+        axtree_text,
+        imperative_tools,
+        capture_meta,
+        escalated,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_rendered_result_with_parsed(
+    ctx: &RuntimeContext,
+    site_key: Option<&str>,
+    requested_url: &str,
+    start: Instant,
+    strategy: &'static str,
+    final_url: String,
+    status_code: u16,
+    html: String,
+    content_type: Option<String>,
+    mut parsed_html: Option<ParsedHtml>,
+    axtree_text: Option<String>,
+    imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
+    capture_meta: crate::transport::BrowserCaptureMetadata,
+    escalated: bool,
+) -> std::result::Result<AcquiredPage, FetchError> {
     if status_code == 0 {
         return Err(FetchError::Transport(anyhow::anyhow!(
             "{} render did not capture an HTTP status code for {final_url}",
@@ -242,7 +281,6 @@ pub(super) fn classify_rendered_result(
         )));
     }
 
-    let mut parsed_html = None;
     let empty_headers = DiagnosticHeaders::default();
     match classify_rendered_html(
         status_code,
@@ -259,6 +297,7 @@ pub(super) fn classify_rendered_result(
             Ok(AcquiredPage {
                 cache_evidence: None,
                 body: html.into_bytes(),
+                body_is_utf8: true,
                 acquired_sha256: None,
                 final_url,
                 extract_base_url: None,
@@ -275,12 +314,13 @@ pub(super) fn classify_rendered_result(
                 capture_meta,
                 pending_pdf_cache: None,
                 mirror_metadata: None,
-        navigational_links: Vec::new(),
+                navigational_links: Vec::new(),
             })
         }
         ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
             cache_evidence: None,
             body: html.into_bytes(),
+            body_is_utf8: true,
             acquired_sha256: None,
             final_url,
             extract_base_url: None,
@@ -300,7 +340,7 @@ pub(super) fn classify_rendered_result(
             capture_meta,
             pending_pdf_cache: None,
             mirror_metadata: None,
-        navigational_links: Vec::new(),
+            navigational_links: Vec::new(),
         }),
         ResponseClassification::Blocked { status, reason } => Err(FetchError::Blocked {
             url: final_url,
@@ -366,7 +406,10 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
     expected_origin: Option<&str>,
     res: CdpRenderResult,
 ) -> std::result::Result<AcquiredPage, FetchError> {
-    if let Some((block_reason, reason)) = detect_interstitial_challenge_typed(&res.html) {
+    let mut parsed_html = None;
+    if let Some((block_reason, reason)) =
+        detect_interstitial_challenge_with_parsed(&res.html, &mut parsed_html)
+    {
         return Err(FetchError::Challenge {
             url: res.final_url,
             status: 0,
@@ -378,7 +421,6 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
         .content_type
         .filter(|c| extract::is_html_content_type(Some(c)))
         .or_else(|| Some("text/html".to_string()));
-    let mut parsed_html = None;
     let empty_headers = DiagnosticHeaders::default();
     match classify_rendered_html(
         200,
@@ -390,6 +432,7 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
         ResponseClassification::Ok => Ok(AcquiredPage {
             cache_evidence: None,
             body: res.html.into_bytes(),
+            body_is_utf8: true,
             acquired_sha256: None,
             final_url: res.final_url,
             extract_base_url: None,
@@ -406,11 +449,12 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
             capture_meta: Default::default(),
             pending_pdf_cache: None,
             mirror_metadata: None,
-        navigational_links: Vec::new(),
+            navigational_links: Vec::new(),
         }),
         ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
             cache_evidence: None,
             body: res.html.into_bytes(),
+            body_is_utf8: true,
             acquired_sha256: None,
             final_url: res.final_url,
             extract_base_url: None,
@@ -429,7 +473,7 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
             capture_meta: Default::default(),
             pending_pdf_cache: None,
             mirror_metadata: None,
-        navigational_links: Vec::new(),
+            navigational_links: Vec::new(),
         }),
         ResponseClassification::Blocked { reason, .. } => Err(FetchError::Blocked {
             url: res.final_url,
@@ -474,13 +518,14 @@ pub(super) fn classify_cdp_result(
     requested_url: &str,
     start: Instant,
     res: CdpRenderResult,
+    parsed_html: Option<ParsedHtml>,
     escalated: bool,
 ) -> std::result::Result<AcquiredPage, FetchError> {
     let content_type = res
         .content_type
         .filter(|c| extract::is_html_content_type(Some(c)))
         .or_else(|| Some("text/html".to_string()));
-    classify_rendered_result(
+    classify_rendered_result_with_parsed(
         ctx,
         Some(site_key),
         requested_url,
@@ -490,6 +535,7 @@ pub(super) fn classify_cdp_result(
         res.status_code,
         res.html,
         content_type,
+        parsed_html,
         res.axtree_text,
         res.imperative_tools,
         res.capture_meta,
@@ -532,14 +578,15 @@ pub(super) fn is_non_fallback_render_error(err: &FetchError) -> bool {
     }
 }
 
-pub(super) fn classify_cef_result(
+pub(in crate::fetch) fn classify_cef_result(
     ctx: &RuntimeContext,
     requested_url: &str,
     start: Instant,
     res: CefRenderResult,
+    parsed_html: Option<ParsedHtml>,
     escalated: bool,
 ) -> std::result::Result<AcquiredPage, FetchError> {
-    classify_rendered_result(
+    classify_rendered_result_with_parsed(
         ctx,
         None,
         requested_url,
@@ -549,6 +596,7 @@ pub(super) fn classify_cef_result(
         res.status_code,
         res.html,
         Some("text/html".to_string()),
+        parsed_html,
         None,
         Vec::new(),
         res.capture_meta,
@@ -563,7 +611,7 @@ pub(super) async fn render_cef_checked(
     reveal: crate::extract::RevealPolicy,
     scroll_steps: usize,
     timeout: Duration,
-) -> std::result::Result<CefRenderResult, FetchError> {
+) -> std::result::Result<(CefRenderResult, Option<ParsedHtml>), FetchError> {
     let deadline = Instant::now() + timeout;
     let opts = CefRenderOptions {
         wait_for_selector: wait_for_selector.map(|s| s.to_string()),
@@ -572,21 +620,27 @@ pub(super) async fn render_cef_checked(
     };
 
     let first_attempt = cef.render(url, &opts, timeout).await;
-    let result = match first_attempt {
+    let mut parsed_html = None;
+    let (result, checked) = match first_attempt {
         Ok(first) => {
-            if let Some((block_reason, reason)) = detect_interstitial_challenge_typed(&first.html) {
+            if let Some((block_reason, reason)) =
+                detect_interstitial_challenge_with_parsed(&first.html, &mut parsed_html)
+            {
                 return Err(challenge_error_from_cef(first, block_reason, reason));
             }
             if is_acceptable_cef_render(&first) {
-                first
+                (first, true)
             } else {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining > Duration::from_secs(2) {
-                    cef.render(url, &opts, remaining)
+                    parsed_html = None;
+                    let retried = cef
+                        .render(url, &opts, remaining)
                         .await
-                        .map_err(|err| map_cef_error(url, err))?
+                        .map_err(|err| map_cef_error(url, err))?;
+                    (retried, false)
                 } else {
-                    first
+                    (first, true)
                 }
             }
         }
@@ -596,20 +650,26 @@ pub(super) async fn render_cef_checked(
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining > Duration::from_secs(2) {
-                cef.render(url, &opts, remaining)
+                let retried = cef
+                    .render(url, &opts, remaining)
                     .await
-                    .map_err(|retry_err| map_cef_error(url, retry_err))?
+                    .map_err(|retry_err| map_cef_error(url, retry_err))?;
+                (retried, false)
             } else {
                 return Err(map_cef_error(url, err));
             }
         }
     };
 
-    if let Some((block_reason, reason)) = detect_interstitial_challenge_typed(&result.html) {
-        return Err(challenge_error_from_cef(result, block_reason, reason));
+    if !checked {
+        if let Some((block_reason, reason)) =
+            detect_interstitial_challenge_with_parsed(&result.html, &mut parsed_html)
+        {
+            return Err(challenge_error_from_cef(result, block_reason, reason));
+        }
     }
 
-    Ok(result)
+    Ok((result, parsed_html))
 }
 
 fn challenge_error_from_cef(

@@ -244,7 +244,14 @@ async fn fetch_single_subresource(
     )
     .await
     {
-        Ok(resp) if resp.status < 400 => SubresourceFetchOutcome::Fetched(item, Box::new(resp)),
+        Ok(resp)
+            if (item.kind == ResourceKind::Transcript && resp.status == 200)
+                || (item.kind != ResourceKind::Transcript
+                    && (200..300).contains(&resp.status)
+                    && resp.status != 206) =>
+        {
+            SubresourceFetchOutcome::Fetched(item, Box::new(resp))
+        }
         Ok(resp) => {
             if ctx.is_authenticated() {
                 crate::log::debug!(
@@ -502,6 +509,10 @@ pub(super) async fn enrich_document_resources(
             source_incomplete: false,
         });
     }
+    let selected_transcripts = selected
+        .iter()
+        .filter(|item| item.kind == ResourceKind::Transcript)
+        .count();
 
     let max_sub_bytes = ctx
         .config
@@ -584,6 +595,7 @@ pub(super) async fn enrich_document_resources(
 
     let mut empty_tracks = std::collections::HashSet::new();
     let mut source_incomplete = false;
+    let mut delivered_transcripts = 0usize;
     for outcome in fetched {
         let (item, resp) = match outcome {
             SubresourceFetchOutcome::Fetched(item, resp) => (item, *resp),
@@ -614,9 +626,13 @@ pub(super) async fn enrich_document_resources(
             if let Ok(doc) =
                 extract::extract_document_bytes(&resp.body, &res_final_url, ct, &transcript_opts)
             {
-                source_incomplete |= doc.source_incomplete || doc.truncated;
+                let track_incomplete = doc.source_incomplete || doc.truncated;
+                source_incomplete |= track_incomplete;
                 let text = doc.content.trim();
                 if !text.is_empty() {
+                    if !track_incomplete {
+                        delivered_transcripts += 1;
+                    }
                     if suppress_staging_markup {
                         content.push_str("\n\n");
                         content.push_str(text);
@@ -683,6 +699,8 @@ pub(super) async fn enrich_document_resources(
             }
         }
     }
+
+    source_incomplete |= delivered_transcripts < selected_transcripts;
 
     if !suppress_staging_markup && !staged_lines.is_empty() {
         content.push_str("\n\n## Staged Resources\n\n");

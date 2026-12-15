@@ -384,6 +384,55 @@ pub async fn extract_offline_bytes(
     include_tool_manifest: bool,
     pdf_worker_executable: Option<&std::path::Path>,
 ) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
+    extract_offline_inner(
+        raw_bytes,
+        None,
+        parsed_url,
+        initial_content_type,
+        extract_opts,
+        include_resource_manifest,
+        include_tool_manifest,
+        pdf_worker_executable,
+    )
+    .await
+}
+
+/// Run the canonical §5.1 offline extraction pipeline on an already-decoded UTF-8 string
+/// (such as inline MCP JSON `content`), skipping raw byte charset sniffing while computing
+/// `acquired_sha256` over the exact UTF-8 input bytes.
+pub async fn extract_offline_utf8(
+    text: &str,
+    parsed_url: &url::Url,
+    initial_content_type: String,
+    extract_opts: &ExtractOptions,
+    include_resource_manifest: bool,
+    include_tool_manifest: bool,
+    pdf_worker_executable: Option<&std::path::Path>,
+) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
+    extract_offline_inner(
+        text.as_bytes(),
+        Some(text),
+        parsed_url,
+        initial_content_type,
+        extract_opts,
+        include_resource_manifest,
+        include_tool_manifest,
+        pdf_worker_executable,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn extract_offline_inner(
+    raw_bytes: &[u8],
+    utf8_text: Option<&str>,
+    parsed_url: &url::Url,
+    initial_content_type: String,
+    extract_opts: &ExtractOptions,
+    include_resource_manifest: bool,
+    include_tool_manifest: bool,
+    pdf_worker_executable: Option<&std::path::Path>,
+) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
     debug_assert!(
         extract_opts.validate_projection().is_ok(),
         "unvalidated projection"
@@ -425,8 +474,36 @@ pub async fn extract_offline_bytes(
             )));
         }
         let (draft, content_outcome) = if extract::is_html_content_type(Some(&content_type)) {
-            extract_offline_html_draft(raw_bytes, parsed_url, Some(&content_type), extract_opts)
-                .map_err(OfflineExtractError::Extract)?
+            if let Some(text) = utf8_text {
+                let decoded = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+                let mut parsed = None;
+                let content_outcome = offline_html_outcome(decoded, &mut parsed);
+                let draft = extract::extract_document_parsed_draft(
+                    decoded,
+                    parsed,
+                    parsed_url,
+                    Some(&content_type),
+                    extract_opts,
+                )
+                .map_err(OfflineExtractError::Extract)?;
+                (draft, content_outcome)
+            } else {
+                extract_offline_html_draft(raw_bytes, parsed_url, Some(&content_type), extract_opts)
+                    .map_err(OfflineExtractError::Extract)?
+            }
+        } else if let Some(text) = utf8_text {
+            let decoded = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+            (
+                extract::extract_document_parsed_draft(
+                    decoded,
+                    None,
+                    parsed_url,
+                    Some(&content_type),
+                    extract_opts,
+                )
+                .map_err(OfflineExtractError::Extract)?,
+                ContentOutcome::Complete,
+            )
         } else {
             (
                 extract::extract_document_bytes_draft(
@@ -739,6 +816,7 @@ pub(super) struct PendingPdfCacheCommit {
 struct AcquiredPage {
     pub(super) cache_evidence: Option<crate::transport::HttpCacheEvidence>,
     pub(super) body: Vec<u8>,
+    pub(super) body_is_utf8: bool,
     pub(super) acquired_sha256: Option<String>,
     pub(super) final_url: String,
     pub(super) extract_base_url: Option<url::Url>,
@@ -759,6 +837,7 @@ struct AcquiredPage {
 }
 
 struct AcquiredPageDetails {
+    body_is_utf8: bool,
     extract_base_url: Option<url::Url>,
     final_url: url::Url,
     content_outcome: ContentOutcome,
@@ -768,6 +847,24 @@ struct AcquiredPageDetails {
     axtree_text: Option<String>,
     imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
     capture_meta: crate::transport::BrowserCaptureMetadata,
+}
+
+fn decode_acquired_body<'a>(
+    raw_bytes: &'a [u8],
+    content_type: Option<&str>,
+    body_is_utf8: bool,
+) -> (std::borrow::Cow<'a, str>, bool) {
+    if body_is_utf8 {
+        match std::str::from_utf8(raw_bytes) {
+            Ok(text) => (
+                std::borrow::Cow::Borrowed(text.strip_prefix('\u{FEFF}').unwrap_or(text)),
+                false,
+            ),
+            Err(_) => (String::from_utf8_lossy(raw_bytes), true),
+        }
+    } else {
+        crate::extract::decode_text_bytes_with_status(raw_bytes, content_type)
+    }
 }
 
 impl AcquiredPage {
@@ -812,6 +909,7 @@ impl AcquiredPage {
                 cached: self.cached,
             },
             AcquiredPageDetails {
+                body_is_utf8: self.body_is_utf8,
                 extract_base_url: self.extract_base_url,
                 final_url,
                 content_outcome: self.content_outcome,
@@ -1561,10 +1659,12 @@ async fn fetch_navigated_with_links(
                     && page
                         .parsed
                         .get_or_insert_with(|| {
-                            ParsedHtml::parse(&extract::decode_text_bytes_cow(
+                            let (decoded, _) = decode_acquired_body(
                                 &page.body,
                                 page.content_type.as_deref(),
-                            ))
+                                page.body_is_utf8,
+                            );
+                            ParsedHtml::parse(&decoded)
                         })
                         .satisfies_reveal(&options.extract);
                 complete.then_some(page)
@@ -1699,16 +1799,18 @@ async fn extract_and_finalize_page_with_links(
 
     let extract_url = page.extract_base_url.as_ref().unwrap_or(final_url_parsed);
     let mut decoded_body_cache: Option<(std::borrow::Cow<'_, str>, bool)> = None;
+    let decode_body = || {
+        decode_acquired_body(
+            &representation.raw_bytes,
+            representation.content_type.as_deref(),
+            page.body_is_utf8,
+        )
+    };
     let discovered_links_with_titles = if collect_links {
         if representation.strategy == "markdown_mirror" {
             std::mem::take(&mut representation.navigational_links)
         } else if extract::is_html_content_type(representation.content_type.as_deref()) {
-            let (body_text, _) = decoded_body_cache.get_or_insert_with(|| {
-                crate::extract::decode_text_bytes_with_status(
-                    &representation.raw_bytes,
-                    representation.content_type.as_deref(),
-                )
-            });
+            let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
             let parsed = page
                 .parsed
                 .get_or_insert_with(|| ParsedHtml::parse(body_text));
@@ -1719,12 +1821,7 @@ async fn extract_and_finalize_page_with_links(
                 "markdown_negotiated" | "markdown_mirror"
             )
         {
-            let (body_text, _) = decoded_body_cache.get_or_insert_with(|| {
-                crate::extract::decode_text_bytes_with_status(
-                    &representation.raw_bytes,
-                    representation.content_type.as_deref(),
-                )
-            });
+            let (body_text, _) = decoded_body_cache.get_or_insert_with(decode_body);
             let mut links = extract_markdown_links_with_titles(body_text, extract_url);
             if !representation.navigational_links.is_empty() {
                 let mut seen: std::collections::HashSet<_> = links
@@ -1767,12 +1864,7 @@ async fn extract_and_finalize_page_with_links(
         &representation.raw_bytes,
         representation.content_type.as_deref(),
     ) {
-        let (body_text, lossy) = decoded_body_cache.unwrap_or_else(|| {
-            crate::extract::decode_text_bytes_with_status(
-                &representation.raw_bytes,
-                representation.content_type.as_deref(),
-            )
-        });
+        let (body_text, lossy) = decoded_body_cache.unwrap_or_else(decode_body);
         representation::markdown_draft_decoded(
             &body_text,
             lossy,
@@ -1780,13 +1872,8 @@ async fn extract_and_finalize_page_with_links(
             extract_url,
             &initial_extract_opts,
         )?
-    } else if page.parsed.is_some() {
-        let (body_text, lossy) = decoded_body_cache.unwrap_or_else(|| {
-            crate::extract::decode_text_bytes_with_status(
-                &representation.raw_bytes,
-                representation.content_type.as_deref(),
-            )
-        });
+    } else if page.parsed.is_some() || page.body_is_utf8 {
+        let (body_text, lossy) = decoded_body_cache.unwrap_or_else(decode_body);
         let mut draft = extract::extract_document_parsed_draft(
             &body_text,
             page.parsed.take(),
@@ -2001,6 +2088,8 @@ pub async fn fetch_raw(
         .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
         let timing_ms = start.elapsed().as_millis() as u64;
 
+        acquire::reject_probe_challenge(&resp)?;
+
         if respect_robots && resp.final_url != parsed.as_str() {
             let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
             if !ctx.robots.is_allowed(&robots_client, &resp.final_url).await {
@@ -2014,8 +2103,7 @@ pub async fn fetch_raw(
             }
         }
 
-        if resp.status >= 400 {
-            acquire::reject_probe_challenge(&resp)?;
+        if resp.status >= 400 || resp.status == 206 {
             return Err(FetchError::HttpError {
                 url: resp.final_url,
                 status: resp.status,
@@ -2094,6 +2182,8 @@ pub async fn fetch_staged_asset(
         .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
         let timing_ms = start.elapsed().as_millis() as u64;
 
+        acquire::reject_probe_challenge(&resp)?;
+
         if respect_robots && resp.final_url != parsed.as_str() {
             let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
             if !ctx.robots.is_allowed(&robots_client, &resp.final_url).await {
@@ -2107,8 +2197,7 @@ pub async fn fetch_staged_asset(
             }
         }
 
-        if resp.status >= 400 {
-            acquire::reject_probe_challenge(&resp)?;
+        if resp.status >= 400 || resp.status == 206 {
             return Err(FetchError::HttpError {
                 url: resp.final_url,
                 status: resp.status,
@@ -3842,6 +3931,291 @@ mod tests {
         );
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn raw_and_staged_reject_206_and_prioritize_challenges_before_robots_and_downloads() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(8950);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/robots.txt" => {
+                            let body = "User-agent: *\nDisallow: /blocked/\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/partial" => {
+                            let body = "partial bytes";
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/redir-challenge" => "HTTP/1.1 302 Found\r\nLocation: /blocked/interstitial\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/blocked/interstitial" | "/ok-challenge" => {
+                            let body = "<!doctype html><html><head><title>Just a moment...</title></head><body><p>Performing security verification</p></body></html>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let partial_url = format!("http://{addr}/partial");
+        assert!(matches!(
+            fetch_raw(&ctx, &partial_url, false).await.unwrap_err(),
+            FetchError::HttpError { status: 206, .. }
+        ));
+        assert!(matches!(
+            fetch_staged_asset(&ctx, &partial_url, None, false)
+                .await
+                .unwrap_err(),
+            FetchError::HttpError { status: 206, .. }
+        ));
+
+        for (path, respect_robots) in [("/redir-challenge", true), ("/ok-challenge", false)] {
+            let target = format!("http://{addr}{path}");
+            assert!(
+                matches!(
+                    fetch_raw(&ctx, &target, respect_robots).await.unwrap_err(),
+                    FetchError::Challenge { status: 200, .. }
+                ),
+                "fetch_raw must classify {path} as Challenge"
+            );
+            assert!(
+                matches!(
+                    fetch_staged_asset(&ctx, &target, None, respect_robots)
+                        .await
+                        .unwrap_err(),
+                    FetchError::Challenge { status: 200, .. }
+                ),
+                "fetch_staged_asset must classify {path} as Challenge"
+            );
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn missing_partial_or_empty_selected_transcript_marks_source_incomplete() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(8970);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, ct, body) = match path {
+                        "/page-404" => (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            "<html><body><main><h1>Talk</h1><video><track kind=\"captions\" src=\"/missing.vtt\"></video><p>Summary.</p></main></body></html>",
+                        ),
+                        "/page-206" => (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            "<html><body><main><h1>Talk</h1><video><track kind=\"captions\" src=\"/partial.vtt\"></video><p>Summary.</p></main></body></html>",
+                        ),
+                        "/page-empty" => (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            "<html><body><main><h1>Talk</h1><video><track kind=\"captions\" src=\"/empty.vtt\"></video><p>Summary.</p></main></body></html>",
+                        ),
+                        "/missing.vtt" => ("404 Not Found", "text/plain", "not found"),
+                        "/partial.vtt" => (
+                            "206 Partial Content",
+                            "text/vtt; charset=utf-8",
+                            "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nTruncated cue.\n",
+                        ),
+                        "/empty.vtt" => ("200 OK", "text/vtt; charset=utf-8", ""),
+                        _ => ("404 Not Found", "text/plain", "not found"),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        for page_path in ["/page-404", "/page-206", "/page-empty"] {
+            let out = fetch_document(
+                &ctx,
+                &format!("http://{addr}{page_path}"),
+                &FetchOptions {
+                    resources: ResourcePolicy::Transcripts,
+                    extract: ExtractOptions {
+                        find: Some("absent_phrase".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let find = out.find_result.as_ref().unwrap();
+            assert!(
+                !find.complete && !find.certified_absent,
+                "{page_path} must mark source_incomplete and refuse certified_absent: {find:?}"
+            );
+            assert!(
+                !out.content.contains("Truncated cue."),
+                "{page_path} must not inline partial HTTP 206 transcript bytes"
+            );
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn browser_rendered_html_with_windows_1252_meta_preserves_utf8() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use crate::transport::cef::CefRenderResult;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SEQ: AtomicUsize = AtomicUsize::new(8990);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let url = "https://example.org/cafe";
+        let html = "<html><head><meta charset=\"windows-1252\"></head><body><main><p>Café</p></main></body></html>";
+        let page = acquire::classify_cef_result(
+            &ctx,
+            url,
+            Instant::now(),
+            CefRenderResult {
+                html: html.to_string(),
+                final_url: url.to_string(),
+                status_code: 200,
+                capture_meta: Default::default(),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(page.body_is_utf8);
+        assert_eq!(page.content_type.as_deref(), Some("text/html"));
+
+        let nav = extract_and_finalize_page_with_links(
+            &ctx,
+            url,
+            page,
+            &FetchOptions {
+                extract: ExtractOptions {
+                    find: Some("Café".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            false,
+            None,
+            Instant::now(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            nav.output.content.contains("Café") && !nav.output.content.contains("CafÃ©"),
+            "rendered DOM HTML must not be double-decoded as windows-1252: {}",
+            nav.output.content
+        );
+        let find = nav.output.find_result.as_ref().unwrap();
+        assert_eq!(find.total_matches, 1);
+        assert!(!find.certified_absent);
+
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

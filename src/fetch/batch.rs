@@ -60,12 +60,17 @@ pub struct BatchItemSuccess {
     pub ui_gates: Vec<crate::extract::UiGateDescriptor>,
 }
 
-/// Selects the last complete feed boundary whose byte end fits within `limit`.
+/// Selects the last complete feed boundary whose byte end fits within `limit`
+/// and lies on a UTF-8 character boundary of `content`.
 pub(crate) fn select_feed_boundary(
+    content: &str,
     ends: &[crate::extract::FeedBoundary],
     limit: usize,
 ) -> (usize, Option<usize>) {
-    let boundary = ends.iter().rev().find(|b| b.end <= limit);
+    let boundary = ends
+        .iter()
+        .rev()
+        .find(|b| b.end <= limit && b.end <= content.len() && content.is_char_boundary(b.end));
     (
         boundary.map_or(0, |b| b.end),
         boundary.and_then(|b| b.next_offset),
@@ -83,7 +88,8 @@ impl BatchItemSuccess {
             return;
         }
         let (retained_source_bytes, next_offset) = if let Some(ends) = &self.feed_ends {
-            let (end, next_offset) = select_feed_boundary(ends, limit);
+            let text = self.content.as_deref().unwrap_or("");
+            let (end, next_offset) = select_feed_boundary(text, ends, limit);
             if let Some(text) = &mut self.content {
                 text.truncate(end);
             }
@@ -171,7 +177,7 @@ impl BatchItemResult {
                 cached: out.cached,
                 truncated: out.truncated,
                 next_offset: out.next_offset,
-                feed_ends: out.feed_ends,
+                feed_ends: (!metadata_only).then_some(out.feed_ends).flatten(),
                 slice_origin: out.slice_origin,
                 timing_ms: out.timing_ms,
                 content_bytes: out.content_bytes,
@@ -644,5 +650,94 @@ mod tests {
             !item.find_result.as_ref().unwrap().expanded,
             "wire cut must clear stale find_result.expanded"
         );
+    }
+
+    #[test]
+    fn metadata_only_feed_batch_clears_feed_ends_and_guards_utf8_boundaries() {
+        use crate::extract::{extract_document, ExtractOptions, FeedBoundary};
+
+        let title = format!("{}ééé", "A".repeat(68));
+        let rss = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>{title}</title><link>https://example.org/</link><item><title>Entry</title><description>Body text</description></item></channel></rss>"#
+        );
+        let url = url::Url::parse("https://example.org/feed.xml").unwrap();
+        let doc = extract_document(
+            &rss,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        let feed_ends = doc
+            .feed_ends
+            .clone()
+            .expect("RSS feed extraction should populate feed_ends");
+
+        let out = FetchOutput {
+            url: url.to_string(),
+            final_url: url.to_string(),
+            representation_url: None,
+            status_code: 200,
+            content_type: Some("application/rss+xml".into()),
+            title: doc.title,
+            author: None,
+            published_date: None,
+            content: doc.content,
+            content_bytes: 0,
+            strategy: "http1".into(),
+            content_outcome: ContentOutcome::Complete,
+            acquired_sha256: "0".repeat(64),
+            escalated: false,
+            cached: false,
+            truncated: false,
+            next_offset: None,
+            feed_ends: Some(feed_ends),
+            slice_origin: doc.slice_origin,
+            pre_slice_sections: None,
+            timing_ms: 1,
+            warning: None,
+            focus_outcome: None,
+            find_result: None,
+            resources: Vec::new(),
+            sections: Vec::new(),
+            tools: Vec::new(),
+            ui_gates: Vec::new(),
+        };
+
+        // 1. Metadata-only BatchItemResult clears stale feed_ends.
+        let BatchItemResult::Success(mut meta_item) =
+            BatchItemResult::from_result(url.as_str(), Ok(out), true)
+        else {
+            unreachable!()
+        };
+        assert!(meta_item.feed_ends.is_none());
+        let manifest_text = format!("# {title}\n\nNo resources discovered.");
+        meta_item.content_bytes = manifest_text.len();
+        meta_item.content = Some(manifest_text.clone());
+        meta_item.limit_content(79, true);
+        assert!(meta_item.truncated);
+        assert!(meta_item.content_bytes <= 79);
+
+        // 2. Defensive guard: even if feed_ends points mid-codepoint (byte 71 inside `é`),
+        // select_feed_boundary and limit_content never panic.
+        let mut misaligned = meta_item;
+        misaligned.content = Some(manifest_text.clone());
+        misaligned.content_bytes = manifest_text.len();
+        misaligned.truncated = false;
+        assert!(!manifest_text.is_char_boundary(71));
+        misaligned.feed_ends = Some(vec![
+            FeedBoundary {
+                end: 71,
+                next_offset: Some(71),
+            },
+            FeedBoundary {
+                end: 73,
+                next_offset: Some(73),
+            },
+        ]);
+        misaligned.limit_content(79, true);
+        assert_eq!(misaligned.content.as_deref(), Some(""));
+        assert_eq!(misaligned.content_bytes, 0);
+        assert_eq!(misaligned.next_offset, None);
     }
 }
