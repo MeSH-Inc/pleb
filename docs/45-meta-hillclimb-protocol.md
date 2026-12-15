@@ -321,3 +321,176 @@ article allowance. Restoring the unmodified judge reproduced all case records.
 `RUST_TEST_THREADS=2` (1,142 passed, 5 ignored, excluding nested summaries).
 The existing nested-utilities timing test exceeded its limit twice under
 heavy host load before that run. Its threshold is unchanged.
+
+## 7. Wave 3 record · 2026-12-15
+
+**Decision.** Keep three measurements separate. A short research journey checks
+source choice, recovery and citations. Long documents test passage selection.
+A held MCP call tests whether the session can respond to cancellation. None
+measures how often an unaided researcher chooses the right tool.
+
+### Research journeys on signed RC.5
+
+[Questions](../bench/task_eval/research/panel.py) cover utilization versus
+availability, a seasonal exception, Spanish reference material, an API change,
+listings, an issue discussion, a two-page PDF and changing CSV data. A script
+ranks catalogue links by question overlap. It fetches the chosen page, checks
+the downloaded bytes against the projection's digest, imports those bytes,
+then reads the citation with blob verification. An import attests to local
+bytes. It cannot establish public HTTP custody. MCP performs discovery,
+acquisition and replay. Its download, read-only grant and import use the CLI.
+
+A blind reader received the question and passage or terminal signal for each
+distinct case. A different reviewer checked the [answers](../bench/task_eval/research/review.json)
+against that packet. All eight answers and four abstentions were supported.
+The filtered packet was 1,389 tokens. Actual model context is unknown.
+The [judge](../bench/task_eval/research/score.py) credits subsequent delivery
+of that same reviewed evidence, normalizing the loopback port in links. It
+checks the source, receipt, replay, integrity flags, ordered operations and
+request count. Five runs are repeatability checks on eight questions.
+
+| Fresh-state arm | ≤1,200 | ≤2,000 | ≤4,000 | Tokens | Operations | Origin requests |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CLI answers | 0/40 | 35/40 | 40/40 | 63,932 | 210 | 130 |
+| MCP answers | 0/40 | 10/40 | 40/40 | 87,304 | 290 | 130 |
+| CLI unavailable | 20/20 | 20/20 | 20/20 | 11,155 | 40 | 40 |
+| MCP unavailable | 20/20 | 20/20 | 20/20 | 20,025 | 60 | 40 |
+
+The [RC.6 comparison](47-rc6-integration.md) uses 2,000 tokens as its primary
+budget after the pilot. Budgets filter complete traces after charging both
+streams, initialization, retries and errors. CLI missed only the CSV budget.
+MCP fit only the definition and Spanish cases. Its PDF cost 2,002–2,016
+tokens here and crossed the boundary once in a development run. Inspect
+individual runs. MCP initialization cost 243 tokens each time. Catalogue
+discovery cost 435 CLI or 518 MCP tokens. At 4,000 the answerable arms cost
+1,598 and 2,183 tokens per verified delivery respectively.
+
+Both surfaces recovered the stale API digest and the changing dataset in
+one additional request each, **20/20** combined. The latter required a fresh
+projection pinned to the second download. The stale CSV value of 14 cm received no credit. The replay showed 17 cm. All
+unavailable cases stopped after one target request, including every challenge.
+The negative controls reject a duplicate challenge request, invalid receipt
+binding, false verification, omitted calls, cost tampering and cohort drift.
+
+**First use and persistence.** Three copies of the prebuilt CLI in fresh state
+ran `fetch -h` before the ferry task. Median copy-to-verified-passage time
+was 200 ms, including the help read (764 tokens), excluding archive download,
+compilation and human reading. Warm-host p95 to verified passage across
+answerable journeys was 493 ms CLI and 453 ms MCP. These timings are diagnostic.
+
+In [one MCP session](../bench/task_eval/research/session.py), 501 ordinary
+fetches and five held responses produced 506 requests. During each hold,
+send cancellation and ping. **0/5 pings** returned within 500 ms. All five
+cancelled calls delivered the body after release. After every drain the process
+had zero unanswered IDs, zero observed children and 17 descriptors. RSS went
+from 22,069,248 to 22,593,536 bytes. The samples count unanswered IDs. They cannot establish how many internal
+futures survived or whether memory leaks over longer runs.
+
+### Long-document controls
+
+[Six known targets](../bench/task_eval/research/navigation.py) span 19,264 to
+70,587 bytes, including SQLite and Rust documentation, two SDK or CLI manuals,
+a protocol and a benchmark table. Each result must preserve the required
+relationships, code, units and caveats. These are retrieval results. No
+discovery, evidence store or new reader answers enter this denominator.
+
+| Strategy | CLI at 1,200 / 2,000 / 4,000 | MCP at 1,200 / 2,000 / 4,000 |
+| --- | --- | --- |
+| Unsliced clean output | 0 / 0 / 3 | 0 / 0 / 2 |
+| Natural question as focus | 6 / 6 / 6 | 5 / 6 / 6 |
+| Outline then pinned sections | 3 / 3 / 3 | 1 / 3 / 3 |
+| Same, then pinned find if clipped | 3 / 5 / 6 | 1 / 5 / 6 |
+| Find a literal supplied in the question | 6 / 6 / 6 | 6 / 6 / 6 |
+| Certify a missing literal in complete clean scope | 6 / 6 / 6 | 6 / 6 / 6 |
+
+Each projected call has a 3,200-byte cap and links are disabled. The selector
+ranks returned headings by question overlap. It picked overly broad sections
+on NetPool, sync-index and Rust. A single extra literal lookup recovered all
+six clipped CLI/MCP attempts, with Rust exceeding 2,000 tokens on both.
+The 72 attempts used 102 origin requests. The recovery rule was tried after
+seeing the misses. Test its transfer on fresh questions.
+
+**Separate public smoke check.** Outside the gate, keyless search listed
+two of three exact documentation URLs. One public capture returned
+`invalid_input` and stopped. The first field script read the wrong search
+result field. After correcting it, I repeated only the two successful
+known-source captures. Search returned an error and stopped. SQLite and
+Rust citations both replayed exactly, but neither first snippet met the
+full evidence check. The two passes consumed 15 CLI results and 19,404
+tokens, including the failed pilot. No paid provider was used. Public
+origin counts and credits per verified answer remain unknown.
+
+### What to climb next
+
+1. **Protect retained evidence before more pruning.** Fix the four article
+   cases from §6 with inverse controls. Probe dominant-child descent and the
+   collective sibling test separately. A20 retained some earlier selections
+   that were already lossy. A16's direct-text guard can be defeated by a
+   wrapper. These mechanisms alone do not date the original defects.
+2. **Ablate before adding thresholds.** The production portion of `dom.rs`
+   grew from 5,366 nonblank, non-comment lines in RC.3 to 6,512 in RC.5.
+   Start with these root decisions on dev and measure interactions, inverse
+   failures and complexity removed. A numeric comparison count alone cannot
+   distinguish a tunable rule from a boundary check.
+3. **Keep the existing barrier rules.** [Barrier 2](35-hillclimb-record-and-sota-comparison.md)
+   gained 0.0043 on holdout after 0.0052. That is one sub-0.005 wave.
+   Holdout precision moved −0.0001 and recall +0.0082. Aggregate transfer
+   cannot assign gains to individual commits. Defer M2/M3 tuning. A15 and
+   A21 improved published F1 while losing on the climb row. Audit such
+   disagreements on dev alongside the structure guards. Preserve the fixed
+   split and label uncertainty on the 103-page structure panel. Open
+   0.7323 / 0.6842 is still short of M1's first threshold. Follow
+   [36 §8](36-webmainbench-hillclimb-protocol.md#8-targets-and-stopping) for any claim.
+4. **Validate tool choice in SREP09.** Repeat the 20 matched SREP08 tasks
+   with blind readers and add a separate fresh panel. Record spontaneous find
+   use and verified answers per emitted token. The offline results cannot
+   establish recovery of the earlier 14.4% efficiency loss. Compare Jina and
+   Firecrawl on permitted public inputs separately, with provider credits
+   per verified answer. Report first-attempt availability and honest challenge
+   stops separately. Never retry an active challenge.
+
+[Dev diagnostic](../bench/task_eval/research/dev_risk.py) on the retained
+`rc5-sub-dev` rows uses article Markdown characters divided by clean Markdown
+characters (floor denominator one). Flag ratios below each cutoff. A miss
+here means renormalized recall below 0.50, a proxy for evidence loss.
+
+| Cutoff | Accepted / 1,497 | Misses among accepted | Tail pages flagged / 120 | Other flags |
+| --- | ---: | ---: | ---: | ---: |
+| None | 1,497 | 120 | 0 | 0 |
+| 0.25 | 1,482 | 110 | 10 | 5 |
+| 0.50 | 1,421 | 91 | 29 | 47 |
+| 0.75 | 1,204 | 72 | 48 | 245 |
+| 0.90 | 873 | 48 | 72 | 552 |
+
+Do not ship a cutoff from this table. It requires both projections and misses
+most tail pages at 0.50. Test dropped sibling prose next. No new holdout or
+vault scores were computed.
+
+### Reproduction
+
+Use the [RC.5 macOS arm64 archive](46-v1-rc5-qualification-report.md) at
+`c98a97e`, Cronet build `358169483358401b`, executable SHA-256
+`c03a1ce05c218ef8dd42bed75b78fc71c67357aea30ae6a0db8ed9c862e1c484`.
+Keep the same absolute executable path and sibling installer layout across
+arms. The login and shell hints include a path. Keep raw reports private.
+The offline control needs only Python. For token runs use Python 3.12,
+tiktoken 0.14.0 with a prewarmed `o200k_base` cache and psutil 7.2.2 for
+the session probe. Collector commit `6ab24bd` produced contract
+`055bc31ca38c45caa047c4fc87f7a7843bbdf4b1e562b43ba09467da24fdcfe9`.
+Use `7095dd3` for the additional navigation and dev diagnostics. Set `P` to the executable, `OUT` to a private output
+directory and `W` to external benchmark storage.
+
+```sh
+R=bench/task_eval/research
+python3 -B -S "$R/check.py" --pleb-bin "$P"
+python3 -B -S "$R/test_navigation.py"
+python3 -B "$R/journey.py" --pleb-bin "$P" --repeats 5 --out "$OUT/base.json"
+python3 -B "$R/score.py" "$OUT/base.json"
+python3 -B "$R/session.py" --pleb-bin "$P" > "$OUT/session.json"
+python3 -B "$R/navigation.py" --pleb-bin "$P" --out "$OUT/navigation.json"
+python3 -B -S "$R/dev_risk.py" "$W/rc5-sub-dev/rouge_pages.jsonl"
+```
+
+For a candidate repeat the journey into `candidate.json` and run
+`score.py "$OUT/candidate.json" --baseline "$OUT/base.json"` with Python.
+Recheck the frozen cases in Wave 6. The delivery panel is a regression set.
