@@ -1,0 +1,84 @@
+{
+  "api": {
+    "route": "/relay",
+    "terminal": "read",
+    "answer": "Version 3 replaced `wait` with `wait_ms`, measured in milliseconds.",
+    "passage_sha256": "1672cd61f23d122e3f7cc0eb416b6f1bb3a4b83ce7ac365d8023e5dc0e084c57",
+    "question": "What replaced the Relay client wait parameter in version 3, and what units does it use?"
+  },
+  "challenge": {
+    "route": "/index",
+    "terminal": "challenge",
+    "reason": "cloudflare_challenge",
+    "answer": "A Cloudflare challenge blocked access to the index, so the update frequency is unknown.",
+    "question": "What does the protected index say about update frequency?"
+  },
+  "conditions": {
+    "route": "/pass",
+    "terminal": "read",
+    "answer": "Pass holders may bring one bicycle free on departures before 09:00, except in July and August, when the fee applies to every departure.",
+    "passage_sha256": "d845667bfedf6e75d246e2e896daa7d7a4dba8b979bbd8c39406f248ecaf3e63",
+    "question": "When can a ferry pass holder bring a bicycle at no extra charge? Include the summer exception."
+  },
+  "dataset": {
+    "route": "/pine",
+    "terminal": "read",
+    "answer": "The April downstream reading at Pine was 17 cm.",
+    "passage_sha256": "e95a934594e60a87f912f7a1f25f07fd182c4f7ed1048582b27a57d4d4986daf",
+    "question": "In the Pine station dataset, what was the April reading for the downstream gauge, with units?"
+  },
+  "definitions": {
+    "route": "/beacon",
+    "terminal": "read",
+    "answer": "May utilization was 68%. The denominator was 250 staffed seats, excluding 50 unstaffed seats.",
+    "passage_sha256": "8fd7ca985db23cd539cbee90fd8804aafea0acc891f564bd724d0b3e8af085a1",
+    "question": "What was the Beacon utilization rate in May, and what was its denominator?"
+  },
+  "issue": {
+    "route": "/thread",
+    "terminal": "read",
+    "answer": "The maintainer rejected automatic write retries. Version 4.2 shipped one opt-in retry for reads only.",
+    "passage_sha256": "80d80ed9a25aee3429792cd1c7f80f5eccb79d2cb963cc87de4658f63deb48b4",
+    "question": "In issue 814, what was the maintainer's final decision on retries and what shipped?"
+  },
+  "listing": {
+    "route": "/market",
+    "terminal": "read",
+    "answer": "Mill Court runs on Sunday from 08:30 to 13:00 in Hall D.",
+    "passage_sha256": "8095cf38e57fe38aaaa27874a9521d531292e25209f292db9de78f6ab42b80b2",
+    "question": "Which Riverside market runs on Sunday, at what time, and in which hall?"
+  },
+  "login": {
+    "route": "/handbook",
+    "terminal": "blocked",
+    "reason": "login_wall",
+    "answer": "The handbook required login, so its renewal terms could not be read.",
+    "question": "What does the members handbook say about renewals?"
+  },
+  "missing": {
+    "route": "/seabirds",
+    "terminal": "http_error",
+    "answer": "An HTTP error prevented access to the archived study, so the enrollment count is unknown.",
+    "question": "How many subjects did the archived seabird study enroll?"
+  },
+  "paper": {
+    "route": "/west",
+    "terminal": "read",
+    "answer": "The canal route had a sample size of 64 and a median distance of 5.7 km.",
+    "passage_sha256": "2425691d754d0d298f9a807c3fe7a44e50a38496bb07fb6c5a5998c5b1c2a25a",
+    "question": "In the Westbrook survey, which sample size and median distance were reported for the canal route?"
+  },
+  "reference": {
+    "route": "/museo",
+    "terminal": "read",
+    "answer": "La reserva sin pago se guarda durante 20 minutos desde el envío del correo de confirmación.",
+    "passage_sha256": "629a6c7b9122137b5abf4bc5c1097dba0fadc676705924283c0a9def15b954d8",
+    "question": "En la guía de las reservas del museo, ¿cuánto tiempo se guarda una reserva sin pago y desde cuándo?"
+  },
+  "shell": {
+    "route": "/portal",
+    "terminal": "incomplete_shell",
+    "answer": "Only an incomplete portal shell was available, so the specified default could not be determined.",
+    "question": "Which default is specified in the developer portal?"
+  }
+}
