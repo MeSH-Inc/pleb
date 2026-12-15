@@ -4174,6 +4174,36 @@ fn link_led_block(
     .then_some(m)
 }
 
+/// Count linked fields only if the row also has an independent text
+/// field. One anchor wrapping the whole row supplies no such evidence.
+fn linked_fields(row: NodeRef<'_>, metrics: &HashMap<NodeId, NodeMetrics>) -> usize {
+    let mut links = 0;
+    let mut label = false;
+    for field in row.child_elements().filter_map(|c| metrics.get(&c.id())) {
+        if field.link_count > 0 {
+            links += 1;
+        } else if field.prose_bytes > 0 {
+            label = true;
+        }
+    }
+    if label {
+        links
+    } else {
+        0
+    }
+}
+
+/// Repeated rows with a status and multiple linked columns are data.
+fn has_linked_rows(node: NodeRef<'_>, metrics: &HashMap<NodeId, NodeMetrics>) -> bool {
+    node.child_elements()
+        .filter(|row| {
+            matches!(row.value(), Node::Element(el) if el.name() == "div")
+                && linked_fields(*row, metrics) >= 2
+        })
+        .nth(1)
+        .is_some()
+}
+
 /// Comma-rich text is annotated prose (citations, credits); a block that is
 /// mostly list items is a link list the author placed in the body.
 fn link_led_block_is_content(
@@ -4189,6 +4219,7 @@ fn link_led_block_is_content(
             Node::Element(el) if matches!(el.name(), "ul" | "ol" | "dl") => {
                 list_bytes += metrics.get(&n.id()).map_or(0, |m| m.prose_bytes);
             }
+            Node::Element(_) if has_linked_rows(n, metrics) => return true,
             _ => pending.extend(n.children()),
         }
     }
@@ -4846,6 +4877,47 @@ pub(crate) fn select_root_id(
     select_article_landmark_id(doc, metrics, body_id)
 }
 
+/// A div wrapping one paragraph contributes the same direct prose as the
+/// paragraph itself. Whitespace and comments do not make it a section.
+fn wraps_paragraph(node: NodeRef<'_>) -> bool {
+    if !matches!(node.value(), Node::Element(el) if el.name() == "div") {
+        return false;
+    }
+    let mut children = node.children().filter(|c| match c.value() {
+        Node::Text(t) => !t.trim().is_empty(),
+        Node::Element(_) => true,
+        _ => false,
+    });
+    matches!(children.next().map(|c| c.value()), Some(Node::Element(el)) if el.name() == "p")
+        && children.next().is_none()
+}
+
+/// A heading introduces a list of records with distinct linked names
+/// and metadata. A sidebar containing unrelated headings and links does
+/// not make its parent a directory.
+fn headed_records(node: NodeRef<'_>, metrics: &HashMap<NodeId, NodeMetrics>) -> bool {
+    let mut siblings = node.child_elements();
+    if !siblings.any(|c| matches!(c.value(), Node::Element(el) if is_heading_tag(el.name()))) {
+        return false;
+    }
+    siblings.any(|section| {
+        section.elements().any(|(list, el)| {
+            matches!(el.name(), "ul" | "ol")
+                && list
+                    .child_elements()
+                    .filter(|item| {
+                        matches!(item.value(), Node::Element(e) if e.name() == "li")
+                            && item.child_elements().any(|row| {
+                                matches!(row.value(), Node::Element(e) if e.name() == "div")
+                                    && linked_fields(row, metrics) > 0
+                            })
+                    })
+                    .nth(1)
+                    .is_some()
+        })
+    })
+}
+
 /// Descends from the landmark root while one container child holds the dominant
 /// share of its parent's non-link prose, shedding minor sibling containers such
 /// as share bars, comment forms and recirculation blocks. Stops where prose is
@@ -4863,23 +4935,30 @@ fn narrow_article_root(
     };
     let mut current = root_id;
     while let Some(node) = doc.tree.get(current) {
-        let containers: Vec<(NodeId, usize)> = node
-            .children()
-            .filter(|child| {
+        let containers = || {
+            node.child_elements().filter(|child| {
                 matches!(child.value(), Node::Element(el)
-                    if matches!(el.name(), "div" | "section" | "article" | "main"))
+                if matches!(el.name(), "div" | "section" | "article" | "main"))
             })
-            .map(|child| (child.id(), content(child.id())))
-            .collect();
-        let Some(&(id, bytes)) = containers.iter().max_by_key(|(_, bytes)| *bytes) else {
+        };
+        let Some(best) = containers().max_by_key(|c| content(c.id())) else {
             break;
         };
-        // Paragraphs, lists and tables that sit beside the containers are body text.
-        let nested: usize = containers.iter().map(|(_, bytes)| *bytes).sum();
+        let id = best.id();
+        let bytes = content(id);
+        // The winning paragraph may be the whole article. Count *other*
+        // wrapped paragraphs as direct prose, just like bare siblings.
+        let nested: usize = containers()
+            .filter(|c| c.id() == id || !wraps_paragraph(*c))
+            .map(|c| content(c.id()))
+            .sum();
         let direct = content(current).saturating_sub(nested);
         if bytes < ARTICLE_NARROW_MIN_BYTES
             || bytes * 100 < content(current) * ARTICLE_NARROW_SHARE_PERCENT
             || direct * 100 > content(current) * ARTICLE_NARROW_DIRECT_PERCENT
+            || node
+                .child_elements()
+                .any(|c| c.id() != id && headed_records(c, metrics))
         {
             break;
         }
@@ -4944,13 +5023,22 @@ fn select_article_landmark_id(
             .unwrap_or(0)
     };
     let body_score = non_link_score(body_id);
-    let body_div_section_score: usize = doc
+    let body_layout_score: usize = doc
         .tree
         .get(body_id)
         .map(|body| {
-            body.children()
+            // A collection of sections, headed entries or table wrappers
+            // cannot lend its combined weight to one minority block.
+            body.child_elements()
                 .filter(|c| {
-                    matches!(c.value(), Node::Element(el) if matches!(el.name(), "div" | "section"))
+                    matches!(c.value(), Node::Element(el) if el.name() == "div")
+                        && !wraps_paragraph(*c)
+                        && !metrics
+                            .get(&c.id())
+                            .is_some_and(|m| m.heading_count > 0 && m.link_count == 0)
+                        && !c
+                            .child_elements()
+                            .any(|n| matches!(n.value(), Node::Element(e) if e.name() == "table"))
                 })
                 .map(|c| non_link_score(c.id()))
                 .sum()
@@ -4967,7 +5055,17 @@ fn select_article_landmark_id(
         }
     }
     if let Some((id, score)) = best {
-        if score * 2 >= body_score || body_div_section_score * 2 >= body_score {
+        if doc.tree.get(id).is_some_and(|winner| {
+            wraps_paragraph(winner)
+                && winner.parent().is_some_and(|parent| {
+                    parent
+                        .child_elements()
+                        .any(|c| c.id() != id && wraps_paragraph(c))
+                })
+        }) {
+            return body_id;
+        }
+        if score * 2 >= body_score || body_layout_score * 2 >= body_score {
             return id;
         }
     }

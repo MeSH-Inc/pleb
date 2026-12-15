@@ -8342,3 +8342,112 @@ fn wave2_find_exact_phrase_absence_single_expand_and_multi_match_behavior() {
         trunc_feed.content
     );
 }
+
+#[test]
+fn article_keeps_wrapped_prose_but_excludes_navigation_and_teaser_lists() {
+    let url = Url::parse("https://example.org/records").unwrap();
+    let opts = ExtractOptions {
+        scope: ExtractionScope::Article,
+        ..Default::default()
+    };
+    let text = "The log records deliveries to the harbour at each high tide. ".repeat(16);
+    let menu = r#"<nav><div><p>Browse the rest of the port archive, by subject, author and date.</p></div>
+        <h2>Elsewhere</h2><ul><li><a href="/a">Archive index</a> by year</li>
+        <li><a href="/b">Regional index</a> by region</li></ul></nav>"#;
+    for (start, end) in [("<body>", "</body>"), ("<main>", "</main>")] {
+        let html = format!(
+            "{start}{menu}<div><p>First watch recorded a large shipment of timber and a late arrival from the estuary.</p></div>
+            <div><p>{text}</p></div>{end}"
+        );
+        let doc = extract_document(&html, &url, Some("text/html"), &opts).unwrap();
+        assert!(doc.content.contains("First watch"));
+        assert!(doc.content.contains("harbour"));
+        assert!(!doc.content.contains("Browse"));
+        assert!(!doc.content.contains("Regional index"));
+    }
+}
+
+#[test]
+fn article_drops_linked_teasers_even_when_they_have_metadata() {
+    let url = Url::parse("https://example.org/records").unwrap();
+    let html = format!(
+        r#"<article><h1>Port traffic</h1><p>{}</p><div><h2>More stories</h2>
+        <div><a href="/1">Find out which shipping companies won awards</a><span>3 min</span></div>
+        <div><a href="/2">How to plan your first summer cruise</a><span>5 min</span></div>
+        </div></article>"#,
+        "The log records deliveries to the harbour at each high tide. ".repeat(16)
+    );
+    let opts = ExtractOptions {
+        scope: ExtractionScope::Article,
+        ..Default::default()
+    };
+    let doc = extract_document(&html, &url, Some("text/html"), &opts).unwrap();
+    assert!(doc.content.contains("harbour"));
+    assert!(!doc.content.contains("shipping companies"));
+    assert!(!doc.content.contains("summer cruise"));
+}
+
+#[test]
+fn article_preserves_peer_sections_and_unlinked_entries() {
+    let url = Url::parse("https://example.org/records").unwrap();
+    let opts = ExtractOptions {
+        scope: ExtractionScope::Article,
+        ..Default::default()
+    };
+    for (open, close) in [
+        ("<section>", "</section>"),
+        ("<div><h2>Ledger</h2>", "</div>"),
+        ("<div><table><tr><td>", "</td></tr></table></div>"),
+    ] {
+        let html = ["Willow", "Pine", "Birch"]
+            .map(|name| {
+                format!(
+                    "{open}{name} {}{close}",
+                    "Inventory of the district. ".repeat(8)
+                )
+            })
+            .join("");
+        let doc = extract_document(&html, &url, Some("text/html"), &opts).unwrap();
+        for entry in ["Willow", "Pine", "Birch"] {
+            assert!(doc.content.contains(entry), "{open} lost {entry}");
+        }
+    }
+}
+
+#[test]
+fn article_still_narrows_beside_a_plain_link_menu() {
+    let url = Url::parse("https://example.org/records").unwrap();
+    let html = format!(
+        r#"<main><div><p>{}</p><p>End of report.</p></div>
+        <div><h2>Browse more topics</h2><ul>
+        <li><a href="/a">Local news</a></li><li><a href="/b">National news</a></li>
+        </ul></div></main>"#,
+        "The log records deliveries to the harbour at each high tide. ".repeat(16)
+    );
+    let opts = ExtractOptions {
+        scope: ExtractionScope::Article,
+        ..Default::default()
+    };
+    let doc = extract_document(&html, &url, Some("text/html"), &opts).unwrap();
+    assert!(doc.content.contains("End of report."));
+    assert!(!doc.content.contains("Browse more topics"));
+    assert!(!doc.content.contains("National news"));
+}
+
+#[test]
+fn article_narrows_to_a_lone_wrapped_paragraph_beside_a_feed() {
+    let html = format!(
+        r#"<main><div><p>{}</p></div><div><h2>New posts</h2>
+        <ul><li><a href="/1">Marina news</a> <time>Monday</time></li>
+        <li><a href="/2">Sailing dates</a> <time>Tuesday</time></li></ul></div></main>"#,
+        "Several boats made the crossing before the weather turned. ".repeat(16)
+    );
+    let opts = ExtractOptions {
+        scope: ExtractionScope::Article,
+        ..Default::default()
+    };
+    let url = Url::parse("https://example.org/records").unwrap();
+    let doc = extract_document(&html, &url, Some("text/html"), &opts).unwrap();
+    assert!(doc.content.contains("the crossing"));
+    assert!(!doc.content.contains("Marina news"));
+}
