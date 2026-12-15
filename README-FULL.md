@@ -1,6 +1,6 @@
 # pleb — Full Documentation
 
-`pleb`, maintained by Memory Sync Hub LLC, is a local, zero-telemetry web acquisition and search CLI (`pleb`) and Rust library (`pleb`, Cargo package `pleb`) for AI agents, forked from [wickproject/wick](https://github.com/wickproject/wick). For a short overview and quick start, see [README.md](README.md).
+`pleb`, maintained by Memory Sync Hub LLC, is a local, zero-telemetry web acquisition and search CLI (`pleb`) and stdio MCP server for AI agents, forked from [wickproject/wick](https://github.com/wickproject/wick). The [Rust library target is private and unstable](STABILITY.md). For a short overview and quick start, see [README.md](README.md).
 
 ## Contents
 
@@ -108,10 +108,10 @@ Methodology notes:
   ```
 - **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz`, `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz`, or `pleb-v<VERSION>-aarch64-unknown-linux-gnu.tar.gz` (plus `.sha256` / `SHA256SUMS` and SPDX 2.3 SBOM) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum (see [SECURITY.md](SECURITY.md)), and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
 
-From `crates.io` (pure-Rust `http1` with `rustls` TLS fallback):
+From `crates.io`, use the published candidate for these examples. This build uses `http1` with `rustls`.
 
 ```bash
-cargo install pleb
+cargo install pleb --version '=1.0.0-rc.5' --locked
 ```
 
 From a repository checkout with Cronet on macOS Apple Silicon (recommended for Chrome TLS/HTTP2/QUIC):
@@ -169,7 +169,7 @@ bash scripts/install-skill.sh                 # source-checkout symlink helper
 # Homebrew tap (MeSH-Inc/tap)
 brew upgrade pleb
 
-# crates.io (pure-Rust http1/rustls)
+# crates.io stable releases (add --version for a specific candidate)
 cargo install pleb --locked
 
 # Repository checkout with Chromium 154 Cronet
@@ -240,7 +240,7 @@ CLI / Library Call
 | Path | Responsibility |
 | :--- | :--- |
 | `src/main.rs` | `clap` CLI definition, subcommand dispatch, TTY/stdin secret reading, JSON/text output and error envelopes |
-| `src/lib.rs` | Public Rust library surface (`pleb`) exposing all subsystems |
+| `src/lib.rs` | Private Rust library target shared by the CLI and tests |
 | `src/mcp.rs` | Stdio JSON-RPC 2.0 MCP server (`pleb mcp`) exposing `pleb_fetch` (single, passive `no_navigate`, and public batches `urls` or `requests`), `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract` (offline inline or confined artifact FD), `pleb_evidence` (local snapshots and citations), and `pleb_status` |
 | `src/setup.rs` | Claude Code and Codex MCP + skill registration helper (`pleb setup`) |
 | `src/context.rs` | `RuntimeConfig`, `RuntimeContext`, private directory/lock helpers (`0o700`/`0o600`), atomic writes, and `session clear` |
@@ -448,6 +448,10 @@ Resources: 1 diagram (r_a1b2c3d4) — pass --resources manifest or --stage-resou
 ### Extraction Modes and Context Controls
 
 For a known term, start with `--focus 'connect_pool v2.4' --max-bytes 4000`. For unfamiliar documents, use `--outline --max-bytes 2000 --json`, then copy the selector inside `[#3]` into `--section '#3' --max-bytes 8192 --expect-sha256 DIGEST`. Take the digest from `acquired_sha256`. MCP uses `outline=true`, then `sections=["#3"]` and `expected_sha256` in a separate call. Remove focus before an outline, section or offset read.
+
+If a section is truncated before the passage you need, try a distinctive literal from the question. For example, make a separate request with `--find 'connect_pool'` and the same `--expect-sha256 DIGEST` (MCP `find` and `expected_sha256`). On `digest_mismatch`, discard the old section selectors. Fetch a fresh outline, choose the section again and pin its new `acquired_sha256`. For literal checks use `--find` (MCP `find`). Trust absence only when `find_result.certified_absent` is true for the scope you need.
+
+A raw download can contain a login page. Before importing it as evidence, check the parsed response and compare the file's SHA-256 with the acquisition digest. A local import records the bytes you supplied, without independently authenticating their remote origin.
 
 `content_outcome` describes acquisition. On focused reads `focus_outcome` describes retrieval. `ranked` means relevant content was selected, `no_match` can return a prefix, and `missing_literal` warns that a requested identifier, version or double-quoted phrase was absent from the excerpt. Verify the passage before citing it.
 

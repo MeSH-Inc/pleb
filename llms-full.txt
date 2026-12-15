@@ -1,6 +1,8 @@
 # pleb — Complete Technical Reference for AI Agents
 
-> Local, MIT-licensed, zero-telemetry web acquisition CLI and stdio MCP server (`pleb`) by Memory Sync Hub LLC, forked from [wickproject/wick](https://github.com/wickproject/wick) to resolve agent-harness `403` blocks and empty JS shells.
+> Local, MIT-licensed, zero-telemetry web acquisition CLI and stdio MCP server (`pleb`) by Memory Sync Hub LLC, forked from [wickproject/wick](https://github.com/wickproject/wick) for local reads when a remote fetch gets a `403` or an empty JavaScript shell.
+
+Start with `pleb fetch https://example.com --focus "Example Domain"`. Use `--find` for literals. Only `find_result.certified_absent` confirms absence in the checked scope. Stop on an active challenge. Setup, provider keys and browser rendering are optional.
 
 Verify any host installation and wire Claude Code / Codex MCP integration:
 
@@ -88,6 +90,10 @@ Notes:
 ## Command Reference
 
 For a known term, start with `--focus 'connect_pool v2.4' --max-bytes 4000`. For unfamiliar documents, use `--outline --max-bytes 2000 --json`, then copy the selector inside `[#3]` into `--section '#3' --max-bytes 8192 --expect-sha256 DIGEST`. Take the digest from `acquired_sha256`. MCP uses `outline=true`, then `sections=["#3"]` and `expected_sha256` in a separate call. Remove focus before an outline, section or offset read.
+
+If a section is truncated before the passage you need, try a distinctive literal from the question. For example, make a separate request with `--find 'connect_pool'` and the same `--expect-sha256 DIGEST` (MCP `find` and `expected_sha256`). On `digest_mismatch`, discard the old section selectors. Fetch a fresh outline, choose the section again and pin its new `acquired_sha256`. For literal checks use `--find` (MCP `find`). Trust absence only when `find_result.certified_absent` is true for the scope you need.
+
+A raw download can contain a login page. Before importing it as evidence, check the parsed response and compare the file's SHA-256 with the acquisition digest. A local import records the bytes you supplied, without independently authenticating their remote origin.
 
 `content_outcome` describes acquisition. On focused reads `focus_outcome` describes retrieval. `ranked` means relevant content was selected, `no_match` can return a prefix, and `missing_literal` warns that a requested identifier, version or double-quoted phrase was absent from the excerpt. Verify the passage before citing it.
 

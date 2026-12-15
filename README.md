@@ -1,37 +1,44 @@
 # pleb
 
-`pleb`, developed by Memory Sync Hub LLC, is a local, zero-telemetry web fetcher (CLI + stdio MCP server + Claude Code hooks) that unblocks `403 Forbidden` responses and empty JavaScript shells encountered by built-in cloud agent fetchers. Forked from [wickproject/wick](https://github.com/wickproject/wick), it fetches from your host IP over Chrome's network stack (Cronet TLS/HTTP2/QUIC), escalates blocks and unhydrated SPAs to offscreen Chromium (`CEF v6-meta`) or WebSocket CDP/Kitesurf, signs public requests via RFC 9421 Web Bot Auth, and extracts compact Markdown.
+Read a web page from your machine and return the passage your agent needs. When a cloud fetch gets a `403` or an empty page, `pleb` can try locally and use an optional browser for JavaScript. It reports active challenges so you can stop. Save a local snapshot when you need a verifiable citation.
+
+`pleb` is a zero-telemetry CLI and stdio MCP server by Memory Sync Hub LLC, forked from [wickproject/wick](https://github.com/wickproject/wick).
 
 ## Install and Harness Setup
 
+Choose one installation route. You can read a page without registering hooks, adding search keys or installing a renderer.
+
+| Route | What you get |
+| --- | --- |
+| `brew install MeSH-Inc/tap/pleb` or a [verified release archive](README-FULL.md#distribution-and-packaging) | Chromium 154 Cronet with Chrome TLS, HTTP/2 and QUIC on Apple Silicon and Linux x86_64 or aarch64 |
+| `cargo install pleb --version '=1.0.0-rc.5' --locked` | Released candidate with Rust HTTP/1.1 with rustls and session cookies. No Chrome TLS. Intel Macs use a source build |
+| [Build from a checkout](README-FULL.md#installation-and-runtime-setup) | Download the pinned Cronet library for your platform, then run `cargo install --path . --features cronet --locked` |
+
+Read a page, then try a literal check on a small offline example.
+
 ```bash
-# Homebrew — prebuilt Chromium 154 Cronet binary on macOS arm64, Linux x86_64 & Linux aarch64 (no Rust required)
-brew install MeSH-Inc/tap/pleb
-# Optional CEF renderer on Apple Silicon with Homebrew
-bash "$(brew --prefix pleb)/share/pleb/scripts/install-cef-mac.sh"
+pleb fetch https://example.com --focus "Example Domain"
+printf '%s\n' '<main><h1>Train times</h1><p>The last train leaves at 22:40.</p></main>' | pleb extract --find 'last train' --json
+```
 
-# Or build from a repository checkout with Chromium 154 Cronet
-./scripts/download-cronet-macos.sh   # or ./scripts/download-cronet-linux.sh
-cargo install --path . --features cronet --locked
+The second command should report `find_result.total_matches` of 1. To check for absence, change the query to `first train`. Only a true `find_result.certified_absent` confirms absence in the checked extraction scope. A missed excerpt or an incomplete page leaves the question open.
 
-# Or install from crates.io (pure-Rust http1/rustls with session cookies; no Chrome TLS)
-cargo install pleb
+Run `pleb status --json` to inspect `cronet_enabled` and renderer availability. For a JavaScript shell, see [optional CEF and CDP setup](README-FULL.md#transport-and-rendering). For a bot challenge, stop.
 
-# Optional CEF v6-meta renderer from a source checkout for automatic 403/SPA escalation
-bash scripts/install-cef-mac.sh --force   # or bash scripts/install-cef-linux.sh --force
+### Optional agent setup
 
-# Register `pleb mcp`, bundled SKILL.md, and Claude Code WebFetch hook (PreToolUse redirect by default)
-pleb setup
+`pleb setup` registers MCP, installs the bundled skill and redirects Claude Code WebFetch by default. Use `pleb setup --hooks fallback` to intervene on errors, `pleb setup --hooks none` to skip the hook or `pleb setup --remove` to undo registration.
 
-# Optional: store and verify search provider keys (DuckDuckGo works without any key)
+```bash
+# DuckDuckGo works without a key. To enable another provider, run
 pleb auth setup
 
-# Or let the installing agent ask: it reads `search_onboarding` from `pleb setup --json`, then runs one of
+# An installing agent can check `search_onboarding` in `pleb setup --json` and offer either choice
 pleb auth setup --providers brave,tavily --dialog   # secure-input dialog; the agent never sees the key
 pleb auth setup --decline                           # no keys; agents stop offering
 ```
 
-See [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup) for prerequisites, `--hooks` options (`redirect`, `fallback`, `none`), and verification. `pleb` cuts releases frequently; because it is strictly zero-telemetry and never phones home for version checks, upgrade explicitly via Homebrew (`brew upgrade pleb`), `cargo install pleb --locked`, or `git pull && cargo install --path . --features cronet --locked` (see [Upgrading](README-FULL.md#upgrading)).
+See [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup) for prerequisites and verification. `pleb` never phones home for version checks. Upgrade explicitly via Homebrew (`brew upgrade pleb`), Cargo (`cargo install pleb --locked` for stable releases, specify `--version` for a candidate), or `git pull && cargo install --path . --features cronet --locked` (see [Upgrading](README-FULL.md#upgrading)).
 
 `pleb mcp` exposes seven tools (`pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`) in a `tools/list` catalog under 12,288 bytes, or a compact three-tool surface (`pleb_fetch`, `pleb_search`, `pleb_status`) under 4,096 bytes with `pleb mcp --profile core`. All tools carry MCP annotations. `pleb_evidence` can modify or delete snapshots when granted write access.
 
@@ -71,6 +78,10 @@ Use `pleb schema [operation]` to print the Draft 2020-12 contracts for MCP input
 `--focus` selects relevant sections even on short pages and reports misses. Exact identifiers and contiguous phrases take priority. For exact whole-document phrase presence/absence checks on the CLI, use `--find <QUERY>` (reports `certified_absent` only on complete extractions and auto-expands a single matching section). Use `--resources manifest --metadata-only` for a plain resource listing. Raw downloads reject `--max-bytes`. Use `--raw -o <path>` to save the response intact.
 
 For a known term, start with `--focus 'connect_pool v2.4' --max-bytes 4000`. For unfamiliar documents, use `--outline --max-bytes 2000 --json`, then copy the selector inside `[#3]` into `--section '#3' --max-bytes 8192 --expect-sha256 DIGEST`. Take the digest from `acquired_sha256`. MCP uses `outline=true`, then `sections=["#3"]` and `expected_sha256` in a separate call. Remove focus before an outline, section or offset read.
+
+If a section is truncated before the passage you need, try a distinctive literal from the question. For example, make a separate request with `--find 'connect_pool'` and the same `--expect-sha256 DIGEST` (MCP `find` and `expected_sha256`). On `digest_mismatch`, discard the old section selectors. Fetch a fresh outline, choose the section again and pin its new `acquired_sha256`.
+
+A raw download can contain a login page. Before importing it as evidence, check the parsed response and compare the file's SHA-256 with the acquisition digest. A local import records the bytes you supplied, without independently authenticating their remote origin.
 
 `content_outcome` describes acquisition. On focused reads `focus_outcome` describes retrieval. `ranked` means relevant content was selected, `no_match` can return a prefix, and `missing_literal` warns that a requested identifier, version or double-quoted phrase was absent from the excerpt. Verify the passage before citing it.
 
