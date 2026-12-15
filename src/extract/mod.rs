@@ -502,13 +502,18 @@ impl ExtractedDocument {
                 snapshot.scope,
                 snapshot.authenticated,
             );
-            self.warning = Some(match self.warning.take() {
-                Some(current) if current.contains(&snapshot.emitted_warning) => {
-                    current.replacen(&snapshot.emitted_warning, &regenerated, 1)
+            match &mut self.warning {
+                Some(current) => {
+                    if let Some(pos) = current.find(&snapshot.emitted_warning) {
+                        current
+                            .replace_range(pos..pos + snapshot.emitted_warning.len(), &regenerated);
+                    } else {
+                        current.push_str("; ");
+                        current.push_str(&regenerated);
+                    }
                 }
-                Some(current) => format!("{current}; {regenerated}"),
-                None => regenerated,
-            });
+                None => self.warning = Some(regenerated),
+            }
         }
     }
 

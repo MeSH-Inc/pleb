@@ -373,6 +373,14 @@ enum FeedBody {
     Plain(String),
 }
 
+impl FeedBody {
+    fn into_string(self) -> String {
+        match self {
+            Self::Html(s) | Self::Plain(s) => s,
+        }
+    }
+}
+
 fn excerpt(mut body: String, markdown: bool) -> (String, bool) {
     if body.len() <= MAX_FEED_EXCERPT_BYTES {
         return (body, false);
@@ -439,6 +447,7 @@ fn excerpt(mut body: String, markdown: bool) -> (String, bool) {
 fn select_and_render_item_body(
     item: &FeedItem,
     prefer_full_body: bool,
+    markdown: bool,
     mut render: impl FnMut(&FeedBody) -> String,
 ) -> (String, bool) {
     let (primary, secondary) = if prefer_full_body {
@@ -457,10 +466,16 @@ fn select_and_render_item_body(
         return (primary_rendered, false);
     }
     let other_rendered = render(other);
-    if other_rendered.is_empty()
-        || other_rendered == primary_rendered
-        || primary_rendered.contains(other_rendered.as_str())
-    {
+    let covered = if other_rendered.is_empty() || other_rendered == primary_rendered {
+        true
+    } else if markdown {
+        let primary_visible = super::focus::markdown_visible_text_cow(&primary_rendered);
+        let other_visible = super::focus::markdown_visible_text_cow(&other_rendered);
+        !other_visible.trim().is_empty() && primary_visible.contains(other_visible.as_ref())
+    } else {
+        primary_rendered.contains(other_rendered.as_str())
+    };
+    if covered {
         return (primary_rendered, false);
     }
     if prefer_full_body {
@@ -517,7 +532,7 @@ fn render_feed_markdown(
         }
 
         let (rendered_body, omitted_full) =
-            select_and_render_item_body(item, prefer_full_body, |body| match body {
+            select_and_render_item_body(item, prefer_full_body, true, |body| match body {
                 FeedBody::Html(html) => clean_fragment_markdown(html, true, page_url, options),
                 FeedBody::Plain(text) => clean_fragment_markdown(text, false, page_url, options),
             });
@@ -570,7 +585,7 @@ fn render_feed_text(
             lines.push(published.clone());
         }
         let (text, omitted_full) =
-            select_and_render_item_body(item, prefer_full_body, |body| match body {
+            select_and_render_item_body(item, prefer_full_body, false, |body| match body {
                 FeedBody::Html(html) => clean_fragment_text(html, true),
                 FeedBody::Plain(plain) => clean_fragment_text(plain, false),
             });
@@ -782,6 +797,7 @@ fn is_parseable_xml_feed(body: &str) -> bool {
         return false;
     };
     parsed.closed_explicitly
+        && !parsed.incomplete
         && parsed.root.name.eq_ignore_ascii_case(expected)
         && (expected != "rss" || parsed.root.child("channel").is_some())
 }
@@ -805,29 +821,33 @@ fn parse_xml_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
 
     if root_name == "feed" {
         let title = root
-            .child_text("title")
+            .child_descendant_text("title")
             .map(|s| collapse_inline(&s))
             .filter(|s| !s.is_empty());
         let description = root
-            .child_text("subtitle")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .child("subtitle")
+            .and_then(|el| extract_xml_body(el, true))
+            .map(FeedBody::into_string);
 
         let mut items = Vec::new();
         for entry in root.children_named("entry").take(limit) {
             let item_title = entry
-                .child_text("title")
+                .child_descendant_text("title")
                 .map(|s| collapse_inline(&s))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Untitled".to_string());
             let link = extract_atom_link(entry);
             let published = entry
-                .child_text("published")
-                .or_else(|| entry.child_text("updated"))
-                .map(|s| s.trim().to_string())
+                .child_descendant_text("published")
+                .or_else(|| entry.child_descendant_text("updated"))
+                .map(|s| collapse_inline(&s))
                 .filter(|s| !s.is_empty());
-            let summary = entry.child("summary").and_then(extract_atom_body);
-            let content = entry.child("content").and_then(extract_atom_body);
+            let summary = entry
+                .child("summary")
+                .and_then(|el| extract_xml_body(el, true));
+            let content = entry
+                .child("content")
+                .and_then(|el| extract_xml_body(el, true));
 
             items.push(FeedItem {
                 title: item_title,
@@ -857,18 +877,18 @@ fn parse_rss_channel(
     incomplete: bool,
 ) -> ParsedFeed {
     let title = channel
-        .child_text("title")
+        .child_descendant_text("title")
         .map(|s| collapse_inline(&s))
         .filter(|s| !s.is_empty());
     let description = channel
-        .child_text("description")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .child("description")
+        .and_then(|el| extract_xml_body(el, false))
+        .map(FeedBody::into_string);
 
     let mut items = Vec::new();
     for item in item_container.children_named("item").take(limit) {
         let item_title = item
-            .child_text("title")
+            .child_descendant_text("title")
             .map(|s| collapse_inline(&s))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Untitled".to_string());
@@ -889,19 +909,19 @@ fn parse_rss_channel(
                 })
             });
         let published = item
-            .child_text("pubdate")
-            .or_else(|| item.child_text("dc:date"))
-            .or_else(|| item.child_text("published"))
-            .or_else(|| item.child_text("updated"))
-            .map(|s| s.trim().to_string())
+            .child_descendant_text("pubdate")
+            .or_else(|| item.child_descendant_text("dc:date"))
+            .or_else(|| item.child_descendant_text("published"))
+            .or_else(|| item.child_descendant_text("updated"))
+            .map(|s| collapse_inline(&s))
             .filter(|s| !s.is_empty());
         let content = item
-            .child_text("content:encoded")
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| item.child_text("description"))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(FeedBody::Html);
+            .child("content:encoded")
+            .and_then(|el| extract_xml_body(el, false))
+            .or_else(|| {
+                item.child("description")
+                    .and_then(|el| extract_xml_body(el, false))
+            });
 
         items.push(FeedItem {
             title: item_title,
@@ -980,13 +1000,8 @@ fn serialize_xhtml_nodes(nodes: &[XmlNode], out: &mut String) {
     }
 }
 
-fn extract_atom_body(el: &XmlElement) -> Option<FeedBody> {
-    let kind = el.attr("type").map(str::trim);
-    let is_plain = kind.is_some_and(|t| t.eq_ignore_ascii_case("text"));
-    if el.has_child_elements()
-        && (kind.is_some_and(|t| t.eq_ignore_ascii_case("xhtml"))
-            || (!is_plain && el.text().trim().is_empty()))
-    {
+fn extract_xml_body(el: &XmlElement, honor_type_attr: bool) -> Option<FeedBody> {
+    if el.has_child_elements() {
         let mut html = String::new();
         serialize_xhtml_nodes(&el.nodes, &mut html);
         let trimmed = html.trim();
@@ -997,11 +1012,75 @@ fn extract_atom_body(el: &XmlElement) -> Option<FeedBody> {
     if raw.is_empty() {
         return None;
     }
+    let is_plain = honor_type_attr
+        && el
+            .attr("type")
+            .map(str::trim)
+            .is_some_and(|t| t.eq_ignore_ascii_case("text"));
     Some(if is_plain {
         FeedBody::Plain(raw.to_string())
     } else {
         FeedBody::Html(raw.to_string())
     })
+}
+
+fn is_xml_block_or_break(name: &str) -> bool {
+    let local = name.rsplit_once(':').map_or(name, |(_, l)| l);
+    matches!(
+        local.to_ascii_lowercase().as_str(),
+        "br" | "p"
+            | "div"
+            | "li"
+            | "tr"
+            | "td"
+            | "th"
+            | "dt"
+            | "dd"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "blockquote"
+            | "pre"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "hr"
+    )
+}
+
+fn collect_descendant_text(nodes: &[XmlNode], out: &mut String, pending_space: &mut bool) {
+    for node in nodes {
+        match node {
+            XmlNode::Text(text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                if *pending_space
+                    && !out.is_empty()
+                    && !out.ends_with(char::is_whitespace)
+                    && !text.starts_with(char::is_whitespace)
+                {
+                    out.push(' ');
+                }
+                *pending_space = false;
+                out.push_str(text);
+            }
+            XmlNode::Element(el) => {
+                let block = is_xml_block_or_break(&el.name);
+                if block && !out.is_empty() {
+                    *pending_space = true;
+                }
+                collect_descendant_text(&el.nodes, out, pending_space);
+                if block && !out.is_empty() {
+                    *pending_space = true;
+                }
+            }
+        }
+    }
 }
 
 fn extract_atom_link(entry: &XmlElement) -> Option<String> {
@@ -1080,6 +1159,20 @@ impl XmlElement {
 
     fn child_text(&self, name: &str) -> Option<std::borrow::Cow<'_, str>> {
         self.child(name).map(XmlElement::text)
+    }
+
+    fn descendant_text(&self) -> std::borrow::Cow<'_, str> {
+        if !self.has_child_elements() {
+            return self.text();
+        }
+        let mut out = String::new();
+        let mut pending_space = false;
+        collect_descendant_text(&self.nodes, &mut out, &mut pending_space);
+        std::borrow::Cow::Owned(out)
+    }
+
+    fn child_descendant_text(&self, name: &str) -> Option<std::borrow::Cow<'_, str>> {
+        self.child(name).map(XmlElement::descendant_text)
     }
 
     fn has_child_elements(&self) -> bool {
@@ -1862,6 +1955,171 @@ mod tests {
             "<item><title>Entry</title><description>Text</description></item>".repeat(2_000)
         );
         assert!(is_parseable_feed(&large_rss, Some("application/rss+xml")));
+    }
+
+    #[test]
+    fn round3_nested_xml_markup_visible_summary_dedupe_and_malformed_validation() {
+        let url = Url::parse("https://example.org/feed.xml").unwrap();
+
+        // 1. RSS & Atom nested element markup in descriptions/content/summary and titles/dates.
+        let nested_rss = r#"<?xml version="1.0"?>
+<rss version="2.0">
+  <channel>
+    <title>Feed <em>Title</em></title>
+    <item>
+      <title>Post <em>emph</em> end</title>
+      <pubDate><span>2026-12-14</span></pubDate>
+      <description><p>First mentions rustacean.</p></description>
+    </item>
+    <item>
+      <title>Mixed<br/>Break</title>
+      <description>Hello <b>needleword</b> tail.</description>
+    </item>
+    <item>
+      <title>Line Break</title>
+      <description>Line one<br/>breakneedle</description>
+    </item>
+  </channel>
+</rss>"#;
+        let rss_doc = extract_feed(
+            nested_rss,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rss_doc.title.as_deref(), Some("Feed Title"));
+        assert!(
+            rss_doc.content.contains("## Post emph end"),
+            "{}",
+            rss_doc.content
+        );
+        assert!(
+            rss_doc.content.contains("*2026-12-14*"),
+            "{}",
+            rss_doc.content
+        );
+        assert!(
+            rss_doc.content.contains("## Mixed Break"),
+            "{}",
+            rss_doc.content
+        );
+        assert!(
+            rss_doc.content.contains("First mentions rustacean."),
+            "{}",
+            rss_doc.content
+        );
+        assert!(
+            rss_doc.content.contains("Hello **needleword** tail."),
+            "{}",
+            rss_doc.content
+        );
+        assert!(
+            rss_doc.content.contains("Line one") && rss_doc.content.contains("breakneedle"),
+            "{}",
+            rss_doc.content
+        );
+
+        let atom_mixed = r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Atom <em>Feed</em></title>
+  <entry>
+    <title>Post <em>emph</em> end</title>
+    <summary>Hello <b>atomneedle</b> tail.</summary>
+    <content>Line one<br/>contentneedle</content>
+  </entry>
+</feed>"#;
+        let atom_find = crate::extract::extract_document(
+            atom_mixed,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                find: Some("Hello atomneedle tail.".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(atom_find.find_result.as_ref().unwrap().total_matches, 1);
+        let atom_find_content = crate::extract::extract_document(
+            atom_mixed,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                find: Some("contentneedle".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            atom_find_content
+                .find_result
+                .as_ref()
+                .unwrap()
+                .total_matches,
+            1
+        );
+
+        // 2. Summary dedupe compares visible Markdown text, never raw hidden link URLs.
+        let url_shadow_atom = r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Releases</title>
+  <entry>
+    <title>v2</title>
+    <summary>release-notes</summary>
+    <content type="html">&lt;p&gt;&lt;a href="https://example.org/release-notes"&gt;Read&lt;/a&gt;&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+        let found_summary = crate::extract::extract_document(
+            url_shadow_atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                find: Some("release-notes".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = found_summary.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1);
+        assert!(fr.complete && !fr.certified_absent);
+
+        // Inverse: summary link URL shadowing content text still reports omission honesty (`source_incomplete`).
+        let flipped_shadow_atom = r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Releases</title>
+  <entry>
+    <title>v2</title>
+    <summary type="html">&lt;p&gt;&lt;a href="https://example.org/release-notes"&gt;Read&lt;/a&gt;&lt;/p&gt;</summary>
+    <content>release-notes</content>
+  </entry>
+</feed>"#;
+        let flipped_ordinary = extract_feed(
+            flipped_shadow_atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(flipped_ordinary.source_incomplete);
+
+        // 3. `is_parseable_feed` rejects mismatched/unclosed child tags while direct `extract_feed` recovers.
+        let malformed_atom = "<feed><entry></feed>";
+        assert!(!is_parseable_feed(
+            malformed_atom,
+            Some("application/atom+xml")
+        ));
+        assert!(!is_parseable_feed(
+            "<rss><channel><item><title>A</title><description>ok</item></channel></rss>",
+            Some("application/rss+xml")
+        ));
+        let recovered = extract_feed(
+            malformed_atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(recovered.source_incomplete);
     }
 }
 
