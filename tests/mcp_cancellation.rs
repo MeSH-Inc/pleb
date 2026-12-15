@@ -460,7 +460,6 @@ async fn cancelling_crawl_drops_the_child_request_and_remaining_frontier() {
 
 #[tokio::test]
 async fn cancelling_a_held_cef_render_reaps_the_owned_process() {
-    use std::os::unix::fs::PermissionsExt;
     let state = TempStateDir::new();
     let renderer = state.path().join("cef/pleb-renderer");
     let marker = state.path().join("rendering");
@@ -478,8 +477,7 @@ exec sleep 30
 "#,
         marker = marker.display()
     );
-    std::fs::write(&renderer, script).unwrap();
-    std::fs::set_permissions(&renderer, std::fs::Permissions::from_mode(0o700)).unwrap();
+    common::write_executable(&renderer, &script);
     let mut s = Session::new(&state, false, McpProfile::Full);
     s.send(
         json!({"jsonrpc":"2.0","id":"render","method":"tools/call","params":{

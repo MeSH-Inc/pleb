@@ -204,10 +204,10 @@ struct DaemonProcess {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
-    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr: RendererStderr,
 }
 
-fn kill_child_process_group(child: &mut Child) {
+fn kill_child_process_group(child: &mut Child) -> Option<std::process::ExitStatus> {
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;
@@ -219,7 +219,7 @@ fn kill_child_process_group(child: &mut Child) {
         }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    child.wait().ok()
 }
 
 struct KillOnDrop(Option<Child>);
@@ -227,7 +227,7 @@ struct KillOnDrop(Option<Child>);
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            kill_child_process_group(&mut child);
+            let _ = kill_child_process_group(&mut child);
         }
     }
 }
@@ -432,7 +432,7 @@ impl CefRenderer {
             child,
             mut stdin,
             mut stdout,
-            stderr_tail,
+            stderr,
         } = proc;
 
         let mut kill_guard = KillOnDrop(Some(child));
@@ -475,43 +475,31 @@ impl CefRenderer {
                         child,
                         stdin,
                         stdout,
-                        stderr_tail,
+                        stderr,
                     });
                 }
                 page_res
             }
             Ok(Ok((_, _, Err(e)))) => {
                 drop(kill_guard);
-                match renderer_stderr_tail(&stderr_tail) {
-                    Some(stderr) => {
-                        let message = format!("{e}\nRenderer stderr:\n{stderr}");
-                        Err(e.context(message))
-                    }
-                    None => Err(e),
-                }
+                Err(stderr.context(e))
             }
             Ok(Err(_)) => {
                 drop(kill_guard);
                 bail!(
                     "{}",
-                    append_stderr_tail(
-                        format!(
-                            "CEF renderer I/O worker terminated unexpectedly for {}",
-                            url_for_err
-                        ),
-                        &stderr_tail,
-                    )
+                    stderr.append(format!(
+                        "CEF renderer I/O worker terminated unexpectedly for {}",
+                        url_for_err
+                    ))
                 )
             }
             Err(_) => {
                 drop(kill_guard);
-                let msg = append_stderr_tail(
-                    format!(
-                        "CEF render timed out after {:?} for {}",
-                        timeout, url_for_err
-                    ),
-                    &stderr_tail,
-                );
+                let msg = stderr.append(format!(
+                    "CEF render timed out after {:?} for {}",
+                    timeout, url_for_err
+                ));
                 Err(anyhow::Error::new(CefTimeoutError(msg)))
             }
         }
@@ -622,10 +610,8 @@ impl CefRenderer {
             .take()
             .ok_or_else(|| anyhow::anyhow!("CEF renderer stderr unavailable"))?;
 
-        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
-        spawn_stderr_drain(stderr, Arc::clone(&stderr_tail), self.verbose);
-
         let mut kill_guard = KillOnDrop(Some(child));
+        let mut stderr = RendererStderr::start(stderr, self.verbose)?;
         let (tx, rx) = oneshot::channel();
         std::thread::Builder::new()
             .name("pleb-cef-ready".into())
@@ -642,60 +628,37 @@ impl CefRenderer {
                     child,
                     stdin,
                     stdout,
-                    stderr_tail,
+                    stderr,
                 })
             }
             Ok(Ok((_, Err(e)))) => {
-                let exit_detail = if e.is::<ReadyEarlyEofError>() {
-                    reap_child_status(&mut kill_guard)
-                } else {
+                if !e.is::<ReadyEarlyEofError>() {
                     drop(kill_guard);
-                    None
-                };
-                let typed_err = if e.is::<ReadyEarlyEofError>() {
-                    let base = match exit_detail {
-                        Some(status_text) => format!(
-                            "pleb-renderer exited before sending ready handshake ({status_text})"
-                        ),
-                        None => {
-                            "pleb-renderer closed stdout before sending ready handshake".to_string()
-                        }
-                    };
-                    anyhow::Error::new(CefStartupError(base))
-                } else {
-                    e
-                };
-                match renderer_stderr_tail(&stderr_tail) {
-                    Some(stderr) => {
-                        let message = format!("{typed_err}\nRenderer stderr:\n{stderr}");
-                        Err(typed_err.context(message))
-                    }
-                    None => Err(typed_err),
+                    return Err(stderr.context(e));
                 }
+                let base = match reap_child_status(kill_guard, &mut stderr).await {
+                    Some(status) => {
+                        format!("pleb-renderer exited before sending ready handshake ({status})")
+                    }
+                    None => e.to_string(),
+                };
+                Err(stderr.context(anyhow::Error::new(CefStartupError(base))))
             }
             Ok(Err(_)) => {
-                let exit_detail = reap_child_status(&mut kill_guard);
-                let base = match exit_detail {
-                    Some(status_text) => {
-                        format!("CEF renderer exited before ready handshake ({status_text})")
+                let base = match reap_child_status(kill_guard, &mut stderr).await {
+                    Some(status) => {
+                        format!("CEF renderer exited before ready handshake ({status})")
                     }
                     None => "CEF renderer exited before ready handshake".to_string(),
                 };
-                let typed_err = anyhow::Error::new(CefStartupError(base));
-                match renderer_stderr_tail(&stderr_tail) {
-                    Some(stderr) => {
-                        let message = format!("{typed_err}\nRenderer stderr:\n{stderr}");
-                        Err(typed_err.context(message))
-                    }
-                    None => Err(typed_err),
-                }
+                Err(stderr.context(anyhow::Error::new(CefStartupError(base))))
             }
             Err(_) => {
                 drop(kill_guard);
-                let msg = append_stderr_tail(
-                    format!("CEF renderer ready handshake timed out after {:?}", timeout),
-                    &stderr_tail,
-                );
+                let msg = stderr.append(format!(
+                    "CEF renderer ready handshake timed out after {:?}",
+                    timeout
+                ));
                 Err(anyhow::Error::new(CefTimeoutError(msg)))
             }
         }
@@ -717,36 +680,31 @@ impl Drop for CefRenderer {
                     _ => break,
                 }
             }
-            kill_child_process_group(&mut proc.child);
+            let _ = kill_child_process_group(&mut proc.child);
         }
     }
 }
 
-fn reap_child_status(kill_guard: &mut KillOnDrop) -> Option<String> {
-    let mut child = kill_guard.0.take()?;
-    let deadline = Instant::now() + Duration::from_millis(250);
+async fn reap_child_status(mut guard: KillOnDrop, stderr: &mut RendererStderr) -> Option<String> {
+    // Share the existing exit grace with the pipe reader. A descendant can
+    // keep stderr open after the renderer closes stdout and exits.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    let child = guard.0.as_mut()?;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+            Ok(None) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep_until(
+                    (tokio::time::Instant::now() + Duration::from_millis(10)).min(deadline),
+                )
+                .await;
             }
-            _ => {
-                #[cfg(unix)]
-                {
-                    let pid = child.id() as libc::pid_t;
-                    if pid > 0 {
-                        // SAFETY: child was spawned in its own process group (`process_group(0)`).
-                        unsafe {
-                            let _ = libc::kill(-pid, libc::SIGKILL);
-                        }
-                    }
-                }
-                let _ = child.kill();
-                break child.wait().ok();
-            }
+            _ => break kill_child_process_group(child),
         }
-    }?;
+    };
+    guard.0.take();
+    let _ = tokio::time::timeout_at(deadline, &mut stderr.reader).await;
+    let status = status?;
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -1018,46 +976,71 @@ fn perform_render(
     }))
 }
 
-fn spawn_stderr_drain(
-    mut stderr: std::process::ChildStderr,
+struct RendererStderr {
     tail: Arc<Mutex<Vec<u8>>>,
-    verbose: bool,
-) {
-    let _ = std::thread::Builder::new()
-        .name("pleb-cef-stderr".into())
-        .spawn(move || {
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl RendererStderr {
+    fn start(pipe: std::process::ChildStderr, verbose: bool) -> std::io::Result<Self> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut pipe = tokio::process::ChildStderr::from_std(pipe)?;
+        let tail = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::clone(&tail);
+        let reader = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             loop {
-                match stderr.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if verbose {
-                            let _ = std::io::stderr().write_all(&buf[..n]);
-                        }
-                        if let Ok(mut guard) = tail.lock() {
-                            guard.extend_from_slice(&buf[..n]);
-                            if guard.len() > STDERR_TAIL_MAX_BYTES {
-                                let excess = guard.len() - STDERR_TAIL_MAX_BYTES;
-                                guard.drain(..excess);
-                            }
-                        }
+                let n = match pipe.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                if let Ok(mut bytes) = output.lock() {
+                    bytes.extend_from_slice(&buf[..n]);
+                    let excess = bytes.len().saturating_sub(STDERR_TAIL_MAX_BYTES);
+                    if excess > 0 {
+                        bytes.drain(..excess);
                     }
+                }
+                if verbose {
+                    let _ = tokio::io::stderr().write_all(&buf[..n]).await;
                 }
             }
         });
+        Ok(Self { tail, reader })
+    }
+
+    fn text(&self) -> Option<String> {
+        self.tail
+            .lock()
+            .ok()
+            .map(|buf| String::from_utf8_lossy(&buf).trim().to_string())
+            .filter(|text| !text.is_empty())
+    }
+
+    fn context(&self, error: anyhow::Error) -> anyhow::Error {
+        match self.text() {
+            Some(text) => {
+                let message = format!("{error}\nRenderer stderr:\n{text}");
+                error.context(message)
+            }
+            None => error,
+        }
+    }
+
+    fn append(&self, msg: String) -> String {
+        match self.text() {
+            Some(text) => format!("{msg}\nRenderer stderr:\n{text}"),
+            None => msg,
+        }
+    }
 }
 
-fn renderer_stderr_tail(tail: &Mutex<Vec<u8>>) -> Option<String> {
-    tail.lock()
-        .ok()
-        .map(|buf| String::from_utf8_lossy(&buf).trim().to_string())
-        .filter(|stderr| !stderr.is_empty())
-}
-
-fn append_stderr_tail(msg: String, tail: &Mutex<Vec<u8>>) -> String {
-    match renderer_stderr_tail(tail) {
-        Some(stderr) => format!("{msg}\nRenderer stderr:\n{stderr}"),
-        None => msg,
+impl Drop for RendererStderr {
+    fn drop(&mut self) {
+        // A cancelled render must not leave a reader waiting on an inherited pipe.
+        self.reader.abort();
     }
 }
 

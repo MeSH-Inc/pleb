@@ -68,6 +68,31 @@ impl AsRef<OsStr> for TempStateDir {
     }
 }
 
+#[cfg(unix)]
+pub fn write_executable(path: &Path, content: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    // Only the writer child may open the script for writing. On Linux, a
+    // concurrent fork in this test process could otherwise inherit a writable
+    // descriptor until exec and make the renderer launch fail with ETXTBSY.
+    let mut writer = Command::new("tee")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(content.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 impl Drop for TempStateDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);

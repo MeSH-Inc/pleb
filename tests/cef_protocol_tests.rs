@@ -1,5 +1,7 @@
 mod common;
 
+#[cfg(unix)]
+use common::write_executable;
 use common::TempStateDir;
 
 use pleb::context::{RuntimeConfig, RuntimeContext};
@@ -19,13 +21,6 @@ fn state_dir_with_cef() -> TempStateDir {
     let dir = TempStateDir::new();
     fs::create_dir(dir.path().join("cef")).unwrap();
     dir
-}
-
-#[cfg(unix)]
-fn write_executable(path: &std::path::Path, content: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, content).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[cfg(unix)]
@@ -1647,6 +1642,64 @@ if data:
     assert_eq!(fs::read_to_string(&eof_log).unwrap(), "launch\n");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn early_exit_collects_late_stderr_without_waiting_for_an_inherited_pipe() {
+    let dir = state_dir_with_cef();
+    let log = dir.path().join("events");
+    // Only the parent owns stdout. The helper writes after the parent exits,
+    // then holds stderr open until the client closes stdin or the failsafe fires.
+    write_executable(
+        &dir.path().join("cef/pleb-renderer"),
+        &format!(
+            r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+import os, select, time
+with open({log:?}, "ab", buffering=0) as events:
+    events.write(b"launch\n")
+    os.write(2, b"discarded prefix\n" + b"x" * 65536)
+    if os.fork():
+        os._exit(42)
+    os.close(1)
+    time.sleep(0.05)
+    os.write(2, b"delayed startup diagnostic\n")
+    if select.select([0], [], [], 4)[0]:
+        events.write(b"url\n" if os.read(0, 1) else b"closed\n")
+    else:
+        events.write(b"timeout\n")
+"#
+        ),
+    );
+    let renderer = CefRenderer::new_direct(dir.path().to_path_buf(), None, false);
+    let start = std::time::Instant::now();
+    let err = renderer
+        .render(
+            "https://mock.example/early-exit",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(2), "{err:?}");
+    assert!(err.is::<CefStartupError>(), "{err:?}");
+    let message = err.to_string();
+    assert!(message.contains("exit code 42"), "{message}");
+    let tail = message.split_once("Renderer stderr:\n").unwrap().1;
+    assert!(tail.ends_with("delayed startup diagnostic"));
+    assert_eq!(tail.len(), 65536 - 1); // trailing LF is trimmed
+    assert!(!tail.contains("discarded prefix"));
+    assert!(!renderer.has_live_process());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while fs::read(&log).unwrap() == b"launch\n" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("helper must see stdin close");
+    assert_eq!(fs::read_to_string(log).unwrap(), "launch\nclosed\n");
+}
+
 #[test]
 fn daemon_v6_header_decodes_additive_cef_startup_failure_compatibly() {
     #[derive(serde::Deserialize)]
@@ -1832,26 +1885,25 @@ async fn cef_renderer_preserves_typed_size_protocol_errors_and_recycles_on_crash
         ),
     );
     let r_crash = CefRenderer::new_direct(dir_crash.path().to_path_buf(), None, false);
-    let _ = r_crash
-        .render(
-            "https://example.com/crash",
-            &CefRenderOptions::default(),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        !r_crash.has_live_process(),
-        "crashed renderer must be evicted immediately"
-    );
-    let _ = r_crash
-        .render(
-            "https://example.com/crash",
-            &CefRenderOptions::default(),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
+    for _ in 0..2 {
+        let err = r_crash
+            .render(
+                "https://example.com/crash",
+                &CefRenderOptions::default(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&err),
+            Some(TransportErrorKind::LoadError),
+            "{err:?}"
+        );
+        assert!(
+            !r_crash.has_live_process(),
+            "crashed renderer must be evicted immediately"
+        );
+    }
     assert_eq!(
         fs::read_to_string(&launch_log).unwrap(),
         "launch\nlaunch\n",
