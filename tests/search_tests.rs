@@ -2224,9 +2224,19 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
     assert!(after.fallback_from.contains(&"serper"));
     assert_eq!(serper_reqs.lock().unwrap().len(), 1);
 
-    // 6. `ignore` keeps the fixed order and dispatches exhausted Brave first (after the
-    // Brave burst window, which would otherwise demote it).
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    // 6. Isolate budget policy from Brave's burst window. Age only its last
+    // reservation in this private fixture, keeping the exhausted budget.
+    let path = state_dir.join("search-state.json");
+    let mut health: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let last = &mut health["brave"]["last_used_epoch_ms"];
+    *last = last.as_u64().unwrap().checked_sub(60_000).unwrap().into();
+    std::fs::write(path, serde_json::to_vec(&health).unwrap()).unwrap();
+    let statuses = search_provider_statuses(&state_dir).unwrap();
+    assert_eq!(
+        statuses["brave"].budget.as_ref().unwrap().standing,
+        BudgetStanding::Exhausted
+    );
     let ignored = search_with_endpoints(
         &ctx,
         "how does rust async work",
