@@ -21,7 +21,7 @@
 | Live macOS CEF Sandbox (`v6-meta`) | `cargo test --features cronet --locked --test cef_protocol_tests -- --ignored` | PASS (`2/2`) |
 | Real Linux `aarch64` Kernel Qualification (AlmaLinux 9) | `extract::pdf`, `pdf_and_data_tests` (`13`, `AUDIT_ARCH_AARCH64` `seccomp-BPF` + `/proc` RSS watchdog), `daemon_tests` (`21`, `SO_PEERCRED`), `auth_tests` (`12`), `egress_and_robots_tests` (`3`), `http1_conformance_tests` (`4`), `parser_fuzz_regression_tests` (`4`), `corpus_evaluation` (`3`) | PASS (`113/113`) |
 | Real Linux `x86_64` Kernel Qualification (AlmaLinux 9) | Same full Linux suite under Rosetta `x86_64` (`AUDIT_ARCH_X86_64` `seccomp-BPF` + `/proc` RSS watchdog) | PASS (`113/113`) |
-| Standing Non-Regression Gates | `ratchet=163/163 (1.000)` (`165` contracts including `2` open `frontier`), `untyped_error_matches == 0`, MCP `--profile full` `< 12,288 B` (`11,312 B`), `--profile core` `< 4,096 B` (`2,359 B`) | PASS |
+| Standing Non-Regression Gates | `ratchet=163/163 (1.000)` (plus `4` open `frontier`, corrected after release), `untyped_error_matches == 0`, MCP `--profile full` `< 12,288 B` (`11,312 B`), `--profile core` `< 4,096 B` (`2,359 B`) | PASS |
 | WebMainBench Barrier 2 (`--split open`, `36bfb5d`) | `6,220` open ROUGE (`0.7323` climb, `0.6842` published, `0.6451` clean), holdout `+0.0043` `[+0.0023, +0.0064]` (`58.9%` transfer vs `+0.0073` dev), holdout tail `442 -> 383` (`-59`), open fine `434` pages `overall 0.5529 -> 0.5729` (all 6 metrics rose: `table_TEDS 0.6000`, `table_edit 0.4005`, `text_edit 0.7963`, `code_edit 0.7978`, `formula_edit 0.2701`), Scrapinghub `0.912` (`0.9115`), `0` waivers, `0` discounts, `0` holdout/vault pages opened | PASS |
 | Offline SREP Retrieval & Harness Suites | `bench/task_eval/retrieval.py` (`original` `9/9`, `question` `8/9` up from `7/9`, `default_original_cli/mcp` `9/9`, `default_question_cli/mcp` `8/9`, `outline_then_sections` `9/9`, `absent`/`present` CLI+MCP `24/24`) + `22/22` Python harness unit tests (`18` `task_eval` + `4` `webmainbench`) | PASS |
 | Daemon + MCP Stress Soak (60s) | `scripts/soak-daemon-mcp.sh --duration-secs 60 --pleb-bin target/release/pleb` (`2,904` CLI fetches + `726` MCP sessions = `3,630` ops, single daemon PID `79572`, `active_end=0`, RSS `19,328 -> 17,264 KiB`, `0` errors) | PASS |
@@ -66,6 +66,8 @@ Executed in isolated temporary state directories (`PLEB_NO_HOME_CEF=1`, `PLEB_NO
 
 ---
 
-## 5. Remaining Step for `v1.0.0` GA
+## 5. Original handoff for `v1.0.0` GA
+
+**Post-release update.** The [rc.6 integration record](47-rc6-integration.md) supersedes this handoff. The release tree has 163 passing ratchet contracts and four frontier failures, including both wrapped-paragraph cases. The original report counted two frontier failures. The live MCP figures above are observations from that run. Use the measured maximum-ID response sizes in the integration record for capacity planning.
 
 Follow the handoff checklist in [docs/44-post-rc5-engineering-roadmap.md](44-post-rc5-engineering-roadmap.md) (`G1`–`G2`: environment-independent help snapshot, max-ID MCP catalog bounds check, passive soak of installed `v1.0.0-rc.5`), then cut `v1.0.0` GA using this identical qualification, notarization, and 3-channel publication flow.

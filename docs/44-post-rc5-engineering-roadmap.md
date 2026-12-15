@@ -1,6 +1,8 @@
 # Engineering roadmap after rc.5
 
-**Recommendation for 2026-12-15.** Finish the rc.5 extraction and ranking work. At handoff, fix the help snapshot that fails with Buildkite's `PLEB_HOME` setting. Decide GA on the resulting qualification evidence and the installed candidate's soak. Keep the acquisition redesign, MCP cancellation and new public fields off that critical path unless a reproduced release blocker changes the decision.
+**After the rc.5 release.** See [47 — rc.6 scope, paired results and remaining gates](47-rc6-integration.md) for the current order. G1a and G1b have landed. The original assessment below records the pre-release baseline.
+
+**Original recommendation for 2026-12-15.** Finish the rc.5 extraction and ranking work. At handoff, fix the help snapshot that fails with Buildkite's `PLEB_HOME` setting. Decide GA on the resulting qualification evidence and the installed candidate's soak. Keep the acquisition redesign, MCP cancellation and new public fields off that critical path unless a reproduced release blocker changes the decision.
 
 This proposal leaves [STABILITY.md](../STABILITY.md) unchanged. The [rc.4 report](43-v1-rc4-qualification-report.md) qualifies tag `8de243a`. I checked a clean export of **`9f1476c` (A22)** on Apple Silicon with Cronet and repeated the corpus on **`764845f` (A23)** in both feature modes. Both revisions identify as rc.4. Use the actual rc.5 commit and its results at handoff. The active DOM and query-ranking work stays with its current owners.
 

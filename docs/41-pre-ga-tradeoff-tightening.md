@@ -53,7 +53,8 @@ Keep `SKILL.md` compact (~5 KB) and add four high-ROI behavioral nudges:
 ## 4. Agreed Decisions for `1.1.0` (Additive Capabilities)
 
 ### 4.1 Bounded In-Memory Daemon Digest Buffer (`(url, acquired_sha256)`)
-Eliminates `"each fetch re-acquires"` on two-step `--outline`/`--find` → `--section --expect-sha256 DIGEST` workflows for pages rejected by `page_cache` (`Vary: Cookie` such as Wikipedia, `Set-Cookie` such as GitHub, `Cache-Control: private`, and CEF renders) without weakening `page_cache` or `SECURITY.md`:
+**Implementation clarification after rc.5.** A pinned `--section --expect-sha256 DIGEST` read can reuse eligible HTTP responses after `--outline` or `--find`, even when `page_cache` declined them. [The buffer excludes CEF and CDP](../src/fetch/acquire/cache.rs) on both admission and replay. A browser read may reacquire the page.
+
 - **Storage:** Bounded LRU **in-memory only** inside `daemon.sock` (zero disk writes under `<state_dir>`; TTL capped to daemon idle lifetime, e.g., `<= 300s`, bounded entry/total bytes).
 - **Addressing:** Keyed by `(canonical_url, acquired_sha256, accept_class/render_class)`. **Never** returned on bare URL lookups — hit **only** when the caller explicitly passes `--expect-sha256` / `expected_sha256` matching the exact 256-bit digest they previously received.
 - **Hard exclusions (fail-closed):** Never admits authenticated requests (`--storage-state`, `--cookie-header`, `Authorization`, signed requests), `Cache-Control: no-store`, `--no-cache`, or `evidence capture`.
