@@ -273,6 +273,42 @@ fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
+fn escape_md_links_in_cell(s: &str) -> Cow<'_, str> {
+    if !s.contains("](") && !s.contains("][") {
+        return Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let mut stack = Vec::new();
+    let mut escape_positions = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'[' => stack.push(i),
+            b']' => {
+                if matches!(bytes.get(i + 1), Some(b'(' | b'[')) {
+                    escape_positions.append(&mut stack);
+                    escape_positions.push(i);
+                } else {
+                    stack.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    if escape_positions.is_empty() {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + escape_positions.len());
+    let mut last = 0usize;
+    for pos in escape_positions {
+        out.push_str(&s[last..pos]);
+        out.push('\\');
+        out.push(bytes[pos] as char);
+        last = pos + 1;
+    }
+    out.push_str(&s[last..]);
+    Cow::Owned(out)
+}
+
 fn is_md_emphasis_punct(c: char) -> bool {
     c.is_ascii_punctuation()
         || matches!(
@@ -411,15 +447,23 @@ fn escape_cell_inner(raw: &str, max_chars: usize, is_md: bool) -> (String, bool)
         return (cleaned, truncated);
     }
     let escaped_html = escape_html_tags_in_md_cell(&cleaned);
-    let escaped_emph = escape_md_emphasis_in_cell(escaped_html.as_ref());
+    let escaped_links = escape_md_links_in_cell(escaped_html.as_ref());
+    let escaped_emph = escape_md_emphasis_in_cell(escaped_links.as_ref());
     let mut result = match escaped_emph {
         Cow::Owned(s) => s,
-        Cow::Borrowed(_) => match escaped_html {
+        Cow::Borrowed(_) => match escaped_links {
             Cow::Owned(s) => s,
-            Cow::Borrowed(_) => cleaned,
+            Cow::Borrowed(_) => match escaped_html {
+                Cow::Owned(s) => s,
+                Cow::Borrowed(_) => cleaned,
+            },
         },
     };
-    if result.starts_with('#') {
+    if result.starts_with('#')
+        || (result.starts_with('[')
+            && super::native_markdown::parse_link_ref_definition(&result)
+                .is_some_and(|d| !d.bare_destination))
+    {
         result.insert(0, '\\');
     }
     (result, truncated)
@@ -2816,6 +2860,8 @@ fn project_json(
     if options.scope == ExtractionScope::Full {
         return render_full_mode(body, DataFormat::Json, options, input_too_large).into();
     }
+    let root_type = json_value_type_name(&val);
+    let val = preserve_focused_numbers(body, val, options);
     let is_md = options.format == OutputFormat::Markdown;
     let render = JsonRenderFlags {
         is_md,
@@ -2828,11 +2874,11 @@ fn project_json(
         w.push_line("## Summary");
         w.push_line("");
         w.push_line("- Format: JSON");
-        w.push_line(&format!("- Root type: {}", json_value_type_name(&val)));
+        w.push_line(&format!("- Root type: {root_type}"));
     } else {
         w.push_line("[Summary]");
         w.push_line("Format: JSON");
-        w.push_line(&format!("Root type: {}", json_value_type_name(&val)));
+        w.push_line(&format!("Root type: {root_type}"));
     }
 
     let allow_distill = options.focus.is_none();
@@ -3455,11 +3501,30 @@ impl<T> RowFocus<T> {
     }
 }
 
-// serde_json normalizes number spellings. On validated NDJSON lines with
-// dotted queries, quote numeric tokens for the display/search projection only.
-// Skip entire JSON strings, including escaped delimiters.
-fn preserve_numbers(line: &str, parsed: Value) -> Value {
-    let mut bytes = line.bytes().enumerate().peekable();
+fn is_normalizable_json_number(token: &str) -> bool {
+    let rest = token.strip_prefix('-').unwrap_or(token);
+    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && rest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'))
+        && (token == "-0"
+            || token.len() >= 19
+            || rest.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')))
+}
+
+fn query_has_numeric_literal(query: &str) -> bool {
+    query.split_whitespace().any(|word| {
+        let token = word
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
+        is_normalizable_json_number(token)
+    })
+}
+
+// serde_json normalizes floats, exponents, `-0`, and huge integers. On validated
+// focused JSON/NDJSON inputs with numeric queries, quote those numeric tokens for
+// the display/search projection only. Skip entire JSON strings, including escapes.
+fn preserve_numbers(raw: &str, parsed: Value) -> Value {
+    let mut bytes = raw.bytes().enumerate().peekable();
     let mut out = String::new();
     let mut copied = 0;
     while let Some((i, b)) = bytes.next() {
@@ -3480,12 +3545,18 @@ fn preserve_numbers(line: &str, parsed: Value) -> Value {
                     .next_if(|&(_, c)| matches!(c, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'))
                     .is_some()
                 {}
-                let end = bytes.peek().map_or(line.len(), |&(j, _)| j);
-                out.push_str(&line[copied..i]);
-                out.push('"');
-                out.push_str(&line[i..end]);
-                out.push('"');
-                copied = end;
+                let end = bytes.peek().map_or(raw.len(), |&(j, _)| j);
+                let num = &raw[i..end];
+                if is_normalizable_json_number(num) {
+                    if out.is_empty() {
+                        out.reserve(raw.len() + 16);
+                    }
+                    out.push_str(&raw[copied..i]);
+                    out.push('"');
+                    out.push_str(num);
+                    out.push('"');
+                    copied = end;
+                }
             }
             _ => {}
         }
@@ -3493,8 +3564,20 @@ fn preserve_numbers(line: &str, parsed: Value) -> Value {
     if copied == 0 {
         return parsed;
     }
-    out.push_str(&line[copied..]);
+    out.push_str(&raw[copied..]);
     serde_json::from_str(&out).unwrap_or(parsed)
+}
+
+fn preserve_focused_numbers(raw: &str, parsed: Value, options: &ExtractOptions) -> Value {
+    if options
+        .focus
+        .as_deref()
+        .is_some_and(query_has_numeric_literal)
+    {
+        preserve_numbers(raw, parsed)
+    } else {
+        parsed
+    }
 }
 
 fn project_ndjson(
@@ -3503,6 +3586,10 @@ fn project_ndjson(
     input_too_large: bool,
 ) -> ExtractedDocumentDraft {
     let mut focus = RowFocus::new(options);
+    let preserve_raw_numbers = options
+        .focus
+        .as_deref()
+        .is_some_and(query_has_numeric_literal);
     let phrase = options
         .focus
         .as_deref()
@@ -3525,10 +3612,10 @@ fn project_ndjson(
         if parsed.len() < MAX_DATA_TABLE_ROWS || want_rank || want_phrase {
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(v) => {
-                    let v = if focus.atomic.is_empty() {
-                        v
-                    } else {
+                    let v = if preserve_raw_numbers {
                         preserve_numbers(trimmed, v)
+                    } else {
+                        v
                     };
                     if want_phrase
                         && json_hit(&v, &|s| {
@@ -3609,12 +3696,16 @@ fn project_ndjson(
         focus.hits = key_hits;
     }
     let ndjson_all_objects = !parsed.is_empty() && parsed.iter().all(Value::is_object);
-    let ndjson_wide =
-        options.focus.is_some() && ndjson_all_objects && total_lines <= MAX_DATA_TABLE_ROWS && {
+    let precomputed_cols = (options.focus.is_some()
+        && options.scope != ExtractionScope::Full
+        && ndjson_all_objects
+        && total_lines <= MAX_DATA_TABLE_ROWS)
+        .then(|| {
             let obj_refs: Vec<&serde_json::Map<String, Value>> =
                 parsed.iter().filter_map(Value::as_object).collect();
-            collect_object_columns(&obj_refs).1
-        };
+            collect_object_columns(&obj_refs)
+        });
+    let ndjson_wide = precomputed_cols.as_ref().is_some_and(|&(_, wide)| wide);
     let preview_lossy = options.focus.is_some()
         && (options.scope == ExtractionScope::Full
             || json_rows_have_preview_loss(&parsed, ndjson_all_objects, ndjson_wide));
@@ -3641,8 +3732,14 @@ fn project_ndjson(
                 parsed.len()
             ));
             w.push_line("");
+            write_json_array(&mut w, &parsed, is_md, 3, 0);
+        } else if ndjson_all_objects {
+            let obj_refs: Vec<&serde_json::Map<String, Value>> =
+                parsed.iter().filter_map(Value::as_object).collect();
+            write_json_object_rows(&mut w, &obj_refs, precomputed_cols, is_md, 3);
+        } else {
+            write_json_array(&mut w, &parsed, is_md, 3, 0);
         }
-        write_json_array(&mut w, &parsed, is_md, 3, 0);
         use_focus_cells = ndjson_matched && (w.len() > budget || w.truncated);
     }
     if use_focus_cells {
@@ -6183,5 +6280,182 @@ fn truncate_chars_ignores_trailing_whitespace_parity() {
         !doc.truncated && !doc.content.contains('…'),
         "trailing whitespace past cell cap must not truncate CSV cell:\n{}",
         doc.content
+    );
+}
+
+#[test]
+fn structured_markdown_cells_escape_link_brackets_while_preserving_plain_brackets() {
+    assert_eq!(
+        escape_md_cell("callbacks[i](payload)", 128).0,
+        r"callbacks\[i\](payload)"
+    );
+    assert_eq!(
+        escape_md_cell("[queue][pending]", 128).0,
+        r"\[queue\][pending]"
+    );
+    assert_eq!(
+        escape_md_cell("arr[0] = callbacks[i](payload)", 128).0,
+        r"arr[0] = callbacks\[i\](payload)"
+    );
+    assert_eq!(escape_md_cell("[x [y](z)", 128).0, r"\[x \[y\](z)");
+    assert_eq!(
+        escape_md_cell("callbacks[*i*](payload)", 128).0,
+        r"callbacks\[\*i\*\](payload)"
+    );
+    assert_eq!(
+        escape_md_cell("[ref]: https://example.com/a", 128).0,
+        r"\[ref]: https://example.com/a"
+    );
+    // Ordinary non-link brackets remain clean and unescaped.
+    assert_eq!(escape_md_cell("[3 items]", 128).0, "[3 items]");
+    assert_eq!(escape_md_cell("arr[0]", 128).0, "arr[0]");
+    assert_eq!(escape_md_cell("[INFO]", 128).0, "[INFO]");
+
+    let csv = "fn,note\ncallbacks[i](payload),[3 items]\n[queue][pending],arr[0]\nfoo [open,bar](cross_payload)\n";
+    let json = r#"[{"fn":"callbacks[i](payload)","note":"[3 items]"},{"fn":"[queue][pending]","note":"arr[0]"},{"fn":"foo [open","note":"bar](cross_payload)"}]"#;
+    for (format, body) in [(DataFormat::Csv, csv), (DataFormat::Json, json)] {
+        for output_format in [OutputFormat::Markdown, OutputFormat::Text] {
+            for needle in [
+                "payload",
+                "callbacks[i](payload)",
+                "pending",
+                "[queue][pending]",
+                "cross_payload",
+            ] {
+                let found = extract_structured_data(
+                    body,
+                    format,
+                    &ExtractOptions {
+                        format: output_format,
+                        find: Some(needle.into()),
+                        ..Default::default()
+                    },
+                );
+                assert!(
+                    found
+                        .find_result
+                        .as_ref()
+                        .is_some_and(|r| r.total_matches >= 1),
+                    "find {needle:?} failed for {format:?}/{output_format:?}: {:?}",
+                    found.find_result
+                );
+            }
+        }
+        let plain_md = extract_structured_data(body, format, &ExtractOptions::default());
+        assert!(
+            plain_md.content.contains("| [3 items] |") && plain_md.content.contains("| arr[0] |"),
+            "{format:?} ordinary brackets must stay unescaped:\n{}",
+            plain_md.content
+        );
+    }
+}
+
+#[test]
+fn json_and_ndjson_focus_preserve_raw_numeric_spellings_identically() {
+    let json = r#"[{"n":{"v":1.2300}}]"#;
+    let ndjson = "{\"n\":{\"v\":1.2300}}\n";
+    for output_format in [OutputFormat::Markdown, OutputFormat::Text] {
+        let opts = ExtractOptions {
+            format: output_format,
+            focus: Some("1.2300".into()),
+            ..Default::default()
+        };
+        let jdoc = extract_structured_data(json, DataFormat::Json, &opts);
+        let ndoc = extract_structured_data(ndjson, DataFormat::Ndjson, &opts);
+        assert_eq!(
+            jdoc.focus_outcome,
+            Some(super::FocusOutcome::Ranked),
+            "json/{output_format:?}:\n{}",
+            jdoc.content
+        );
+        assert_eq!(
+            ndoc.focus_outcome,
+            Some(super::FocusOutcome::Ranked),
+            "ndjson/{output_format:?}:\n{}",
+            ndoc.content
+        );
+        assert!(
+            jdoc.content.contains("n.v: 1.2300"),
+            "json/{output_format:?}:\n{}",
+            jdoc.content
+        );
+        assert_eq!(jdoc.content, ndoc.content);
+    }
+
+    // Scientific notation, negative decimals, and non-matching normalized spelling match NDJSON parity.
+    let nums_json = r#"[{"a":-23.599},{"b":23.5990},{"c":2.3599e1}]"#;
+    let miss = extract_structured_data(
+        nums_json,
+        DataFormat::Json,
+        &ExtractOptions {
+            focus: Some("23.599".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        miss.focus_outcome,
+        Some(super::FocusOutcome::NoMatch),
+        "23.599 must not falsely match 23.5990 or 2.3599e1:\n{}",
+        miss.content
+    );
+    for q in ["23.5990", "-23.599", "2.3599e1"] {
+        let doc = extract_structured_data(
+            nums_json,
+            DataFormat::Json,
+            &ExtractOptions {
+                focus: Some(q.into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            doc.focus_outcome,
+            Some(super::FocusOutcome::Ranked),
+            "query={q}:\n{}",
+            doc.content
+        );
+        assert!(
+            doc.content.contains(q) && doc.content.contains("Showing 1 matching rows"),
+            "query={q}:\n{}",
+            doc.content
+        );
+    }
+
+    // Scalar number root keeps `- Root type: number` even under numeric focus, and
+    // ordinary unfocused JSON rendering remains unchanged.
+    let scalar_opts = ExtractOptions {
+        focus: Some("1.2300".into()),
+        ..Default::default()
+    };
+    let scalar_draft = extract_structured_data_draft("1.2300", DataFormat::Json, &scalar_opts);
+    assert!(
+        scalar_draft
+            .document
+            .content
+            .contains("- Root type: number")
+            && scalar_draft.document.content.contains("1.2300"),
+        "{}",
+        scalar_draft.document.content
+    );
+    let scalar_focused = extract_structured_data("1.2300", DataFormat::Json, &scalar_opts);
+    assert_eq!(
+        scalar_focused.focus_outcome,
+        Some(super::FocusOutcome::Ranked),
+        "{}",
+        scalar_focused.content
+    );
+    assert!(
+        scalar_focused.content.contains("1.2300"),
+        "{}",
+        scalar_focused.content
+    );
+    let ordinary = extract_structured_data(
+        r#"[{"v":1.2300}]"#,
+        DataFormat::Json,
+        &ExtractOptions::default(),
+    );
+    assert!(
+        ordinary.content.contains("| 1.23 |"),
+        "{}",
+        ordinary.content
     );
 }

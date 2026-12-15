@@ -1271,7 +1271,7 @@ fn is_spa_root(el: &Element) -> bool {
     matches!(el.attr("id"), Some("root" | "app" | "__next" | "__nuxt"))
 }
 
-fn has_role_token(el: &Element, roles: &[&str]) -> bool {
+pub(super) fn has_role_token(el: &Element, roles: &[&str]) -> bool {
     el.attr("role")
         .is_some_and(|r| r.split_ascii_whitespace().any(|tok| eq_any_ci(tok, roles)))
 }

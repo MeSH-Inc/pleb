@@ -8,11 +8,12 @@ use super::dom::{
     article_reply_depth, collapsed_node_text, collect_pre_code_text, extract_cell_svg_label,
     extract_cf_email, extract_eqno_tag_inner, extract_svg_diagram_summary, find_code_lang,
     find_ltx_note_parts, find_tex_annotation, for_each_ordered_child, for_each_ordered_child_rev,
-    has_class_token, hn_comment_depth, is_cf_email_placeholder, is_css_breadcrumb_container,
-    is_display_math, is_inert_tag, is_nested_layout_table, is_svg_chrome_ancestor,
-    is_valid_eqno_inner, parse_table_span_attr, resolve_img_src, resolve_picture_image,
-    should_emit_rescued_heading, subtree_has_table_content, try_extract_code_gutter_table,
-    try_extract_equation_layout_table, CfEmailDecoded, RescuedPanelKind, RescuedPanelMeta,
+    has_class_token, has_role_token, hn_comment_depth, is_cf_email_placeholder,
+    is_css_breadcrumb_container, is_display_math, is_inert_tag, is_nested_layout_table,
+    is_svg_chrome_ancestor, is_valid_eqno_inner, parse_table_span_attr, resolve_img_src,
+    resolve_picture_image, should_emit_rescued_heading, subtree_has_table_content,
+    try_extract_code_gutter_table, try_extract_equation_layout_table, CfEmailDecoded,
+    RescuedPanelKind, RescuedPanelMeta,
 };
 use super::markdown::{
     clean_alt_text, format_anchor_markdown, format_destination, format_title,
@@ -614,7 +615,7 @@ fn handle_element<'a>(
     }
 
     // Tables (code gutters, equation layout, nested layout, and normalized GFM pipe tables).
-    if tag != "table" && matches!(el.attr("role"), Some("table" | "grid" | "treegrid")) {
+    if tag != "table" && has_role_token(el, &["table", "grid", "treegrid"]) {
         if let Some(md) = render_markdown_table(node, in_interactive, hooks, opts, seen_hrefs) {
             push_block_output(frames, &md);
             return;
@@ -1337,10 +1338,7 @@ fn is_short_grid_cell(cell: NodeRef<'_>) -> bool {
             e.attr("data-grid").is_some()
                 || super::dom::is_heading_tag(e.name())
                 || matches!(e.name(), "ul" | "ol" | "dl" | "table")
-                || matches!(
-                    e.attr("role"),
-                    Some("grid" | "treegrid" | "table" | "heading" | "list")
-                )
+                || has_role_token(e, &["grid", "treegrid", "table", "heading", "list"])
         })
         && collapsed_node_text(cell).is_none_or(|t| t.len() <= 200)
 }
@@ -2248,12 +2246,12 @@ fn table_children(parent: NodeRef<'_>, aria: bool, cells: bool) -> Option<Vec<No
             && is_short_grid_cell(child);
         if section
             || (cells && super::dom::is_table_cell(el))
-            || (!cells && el.attr("role") == Some("row"))
+            || (!cells && has_role_token(el, &["row"]))
         {
             result.push(child);
-        } else if ((!cells && el.attr("role") == Some("rowgroup"))
+        } else if ((!cells && has_role_token(el, &["rowgroup"]))
             || (el.name() == "div"
-                && matches!(el.attr("role"), None | Some("none" | "presentation"))))
+                && (el.attr("role").is_none() || has_role_token(el, &["none", "presentation"]))))
             && !direct_text(child)
             && !super::dom::is_element_hidden_or_inert(el)
         {
@@ -2323,7 +2321,7 @@ fn table_rows<'a>(table: NodeRef<'a>) -> Option<TableRows<'a>> {
                         invalid_row = true;
                     }
                     let is_th =
-                        cel.name() == "th" || (aria && cel.attr("role") == Some("columnheader"));
+                        cel.name() == "th" || (aria && has_role_token(cel, &["columnheader"]));
                     let is_scope_row = cel.attr("scope").is_some_and(|s| {
                         matches!(s.trim().to_ascii_lowercase().as_str(), "row" | "rowgroup")
                     });
@@ -2399,7 +2397,7 @@ fn table_rows<'a>(table: NodeRef<'a>) -> Option<TableRows<'a>> {
                     && row.cells[0].node.descendants().any(|n| {
                         n.value()
                             .as_element()
-                            .is_some_and(|el| el.attr("role") == Some("combobox"))
+                            .is_some_and(|el| has_role_token(el, &["combobox"]))
                     })
             })
         {
@@ -2420,7 +2418,7 @@ fn table_rows<'a>(table: NodeRef<'a>) -> Option<TableRows<'a>> {
                     || row.cells[0].node.descendants().any(|n| {
                         n.value()
                             .as_element()
-                            .is_some_and(|e| e.attr("role") == Some("combobox"))
+                            .is_some_and(|e| has_role_token(e, &["combobox"]))
                     }))
             {
                 row.cells[0].colspan = cols;
@@ -2532,7 +2530,7 @@ pub(super) fn comparison_cells(doc: &super::html_tree::Html) -> HashSet<NodeId> 
 }
 
 pub(super) fn register_cells(node: NodeRef<'_>, el: &Element, cells: &mut HashSet<NodeId>) {
-    if el.name() == "table" || matches!(el.attr("role"), Some("grid" | "treegrid" | "table")) {
+    if el.name() == "table" || has_role_token(el, &["grid", "treegrid", "table"]) {
         if let Some(table) = table_rows(node) {
             cells.extend(
                 table
@@ -3212,5 +3210,39 @@ mod tests {
         assert!(doc.content.contains("[00:00] line 0"));
         assert!(doc.content.contains("[99:59] line 5999"));
         assert!(!doc.content.contains("\\[00:00\\]"));
+    }
+
+    #[test]
+    fn aria_table_roles_handle_padded_and_mixed_case_tokens_consistently() {
+        let base = Url::parse("https://docs.example.org/pricing").unwrap();
+        let html = concat!(
+            "<!doctype html><html><body><main>",
+            "<div role=\" table \">",
+            "<div role=\" rowgroup \">",
+            "<div role=\" row \">",
+            "<div role=\" columnheader \">Col</div>",
+            "<div role=\" COLUMNHEADER \">Plan</div>",
+            "</div>",
+            "<div role=\" row \">",
+            "<div role=\" cell \"><button role=\" combobox \">Plan</button></div>",
+            "</div>",
+            "</div>",
+            "<div role=\" presentation \">",
+            "<div role=\" row \">",
+            "<div role=\" cell \">Sync</div>",
+            "<div role=\" cell \">Included</div>",
+            "</div>",
+            "</div>",
+            "</div>",
+            "</main></body></html>"
+        );
+        let doc = extract_document(html, &base, Some("text/html"), &ExtractOptions::default())
+            .expect("extract padded aria table");
+        assert!(
+            doc.content
+                .contains("| Col | Plan |\n| --- | --- |\n| Sync | Included |"),
+            "padded ARIA roles must produce a standard header-backed pipe table and drop duplicate combobox picker:\n{}",
+            doc.content
+        );
     }
 }
