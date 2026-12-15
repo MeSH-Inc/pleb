@@ -443,34 +443,51 @@ assert "mcp_structured" in schema["outputs"], schema
 assert "cli_read_json" in schema["outputs"], schema
 PYTHON
 
-MCP_LIST_ID="$(python3 -c 'print("x" * 1022)')"
-MCP_OUT="$WORK_DIR/mcp.jsonl"
-printf '%s\n' \
-    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"release-smoke","version":"1.0"}}}' \
-    "{\"jsonrpc\":\"2.0\",\"id\":\"$MCP_LIST_ID\",\"method\":\"tools/list\",\"params\":{}}" \
-    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pleb_extract","arguments":{"content":"<main><p>Release smoke.</p></main>","content_type":"text/html"}}}' \
-    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pleb_evidence","arguments":{"action":"list"}}}' \
-    | "$PLEB_BIN" mcp > "$MCP_OUT"
-python3 - "$MCP_OUT" "$EXPECTED_VERSION" <<'PY'
-import json, sys
-with open(sys.argv[1], "rb") as responses:
-    wire_lines = responses.readlines()
-lines = [json.loads(line) for line in wire_lines]
-expected_ver = sys.argv[2]
-assert len(lines) == 4, f"expected 4 JSON-RPC responses, got {len(lines)}: {lines}"
-init_res = lines[0]["result"]
-assert init_res["protocolVersion"] == "2025-11-25", init_res
-assert init_res["serverInfo"]["name"] == "pleb", init_res
-assert init_res["serverInfo"]["version"] == expected_ver, init_res
-list_response = wire_lines[1]
-assert list_response.endswith(b"\n"), "MCP tools/list response lacks a newline"
-assert len(list_response) < 12288, f"MCP tools/list response is {len(list_response)} bytes"
-assert lines[1]["id"] == "x" * 1022, lines[1]["id"]
-assert len(json.dumps(lines[1]["id"]).encode("utf-8")) == 1024
+# Exercise the default full catalog and the opt-in core catalog on the shipped executable.
+unset PLEB_MCP_PROFILE
+python3 - "$PLEB_BIN" "$EXPECTED_VERSION" <<'PY'
+import json, subprocess, sys
+
+binary, expected_ver = sys.argv[1:]
+max_id = "x" * 1022
+assert len(json.dumps(max_id).encode()) == 1024
+
+
+def check_catalog(profile, limit, expected_tools, calls=()):
+    requests = [
+        (1, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                           "clientInfo": {"name": "release-smoke", "version": "1.0"}}),
+        (max_id, "tools/list", {}),
+        *calls,
+    ]
+    stdin = b"".join(json.dumps(dict(jsonrpc="2.0", id=i, method=m, params=p)).encode() + b"\n"
+                     for i, m, p in requests)
+    command = [binary, "mcp"] + (["--profile", profile] if profile == "core" else [])
+    output = subprocess.run(command, input=stdin, stdout=subprocess.PIPE, check=True, timeout=30)
+    wire = output.stdout.splitlines(keepends=True)
+    assert len(wire) == len(requests) and all(line.endswith(b"\n") for line in wire), profile
+    lines = [json.loads(line) for line in wire]
+    assert [line["id"] for line in lines] == [r[0] for r in requests], profile
+    info = lines[0]["result"]
+    assert info["protocolVersion"] == "2025-11-25", info
+    assert info["serverInfo"]["name"] == "pleb", info
+    assert info["serverInfo"]["version"] == expected_ver, info
+    size = len(wire[1])
+    print(f"MCP {profile} tools/list, 1024-byte ID including quotes, response including LF: {size} B")
+    assert size < limit, f"{profile} tools/list response is {size} bytes (limit < {limit})"
+    tools = lines[1]["result"]["tools"]
+    assert len(tools) == len(expected_tools) and {t["name"] for t in tools} == expected_tools, profile
+    return lines
+
+
+core = {"pleb_fetch", "pleb_search", "pleb_status"}
+check_catalog("core", 4096, core)
+lines = check_catalog("full", 12288, core | {"pleb_crawl", "pleb_map", "pleb_extract", "pleb_evidence"}, [
+    (3, "tools/call", {"name": "pleb_extract", "arguments": {
+        "content": "<main><p>Release smoke.</p></main>", "content_type": "text/html"}}),
+    (4, "tools/call", {"name": "pleb_evidence", "arguments": {"action": "list"}}),
+])
 tools = lines[1]["result"]["tools"]
-tool_names = {tool["name"] for tool in tools}
-assert len(tools) == 7, tool_names
-assert tool_names == {"pleb_fetch", "pleb_search", "pleb_crawl", "pleb_map", "pleb_extract", "pleb_evidence", "pleb_status"}, tool_names
 catalog_bytes = len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 assert catalog_bytes < 12288, f"MCP tool catalog is {catalog_bytes} bytes"
 assert all("outputSchema" not in tool for tool in tools), tools

@@ -177,39 +177,6 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
             "pleb_status"
         ]
     );
-    let tools = &list_resp["result"]["tools"];
-    let catalog_bytes = serde_json::to_string(tools).unwrap().len();
-    assert!(catalog_bytes < 12_288, "catalog is {catalog_bytes} bytes");
-    assert!(tools
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|tool| tool.get("outputSchema").is_none()));
-    let fetch_props = &list_resp["result"]["tools"][0]["inputSchema"]["properties"];
-    for param in [
-        "url",
-        "format",
-        "scope",
-        "render",
-        "source",
-        "resources",
-        "stage_resources",
-        "focus",
-        "sections",
-        "offset",
-        "max_bytes",
-        "no_images",
-        "no_links",
-        "metadata_only",
-        "tools",
-    ] {
-        assert!(
-            fetch_props[param]["description"]
-                .as_str()
-                .is_some_and(|d| !d.trim().is_empty()),
-            "pleb_fetch schema param '{param}' missing description"
-        );
-    }
 
     // 4. pleb_fetch returns clean Markdown.
     let fetch_ok = send_rpc(
@@ -2758,7 +2725,7 @@ async fn cli_focus_miss_can_resume_without_focus() {
 }
 
 #[tokio::test]
-async fn mcp_core_profile_wire_budget_tool_scoping_and_find_budget_support() {
+async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
     let base = spawn_mcp_test_origin().await;
     let state = TempStateDir::new();
     let cfg = RuntimeConfig {
@@ -2797,11 +2764,7 @@ async fn mcp_core_profile_wire_budget_tool_scoping_and_find_budget_support() {
         &json!({"jsonrpc": "2.0", "id": u64::MAX, "method": "tools/list"}),
     )
     .await;
-    let wire_bytes = serde_json::to_string(&list_resp).unwrap().len();
-    assert!(
-        wire_bytes < 4_096,
-        "core profile max-ID tools/list response is {wire_bytes} bytes (>= 4096)"
-    );
+    assert_eq!(list_resp["id"], u64::MAX);
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(tool_names, vec!["pleb_fetch", "pleb_search", "pleb_status"]);

@@ -497,7 +497,7 @@ fn mcp_exchange(
     requests: impl IntoIterator<Item = (usize, &'static str, Value)>,
 ) -> Vec<Value> {
     let stdout = mcp_wire(
-        state,
+        pleb(state).args(["mcp", "--no-daemon"]),
         requests.into_iter().map(|(id, method, params)| {
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
         }),
@@ -508,9 +508,11 @@ fn mcp_exchange(
         .collect()
 }
 
-fn mcp_wire(state: &Path, requests: impl IntoIterator<Item = Value>) -> String {
-    let mut child = pleb(state)
-        .args(["mcp", "--no-daemon"])
+fn mcp_wire(
+    command: &mut std::process::Command,
+    requests: impl IntoIterator<Item = Value>,
+) -> String {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1175,14 +1177,60 @@ fn assert_compacted(listed: &Value, catalog: &Value, top_level: bool, path: &str
     }
 }
 
+// The cap applies to the complete response line, including the echoed JSON ID and LF.
+fn checked_tools_list(profile: &str, cap: usize) -> Value {
+    let state = TempStateDir::new();
+    let max_id = json!("x".repeat(1022));
+    let too_long = json!("x".repeat(1023));
+    assert_eq!(max_id.to_string().len(), 1024);
+    assert_eq!(too_long.to_string().len(), 1025);
+    let ids = [json!(1), max_id];
+    let stdout = mcp_wire(
+        pleb(state.path()).args(["mcp", "--no-daemon", "--profile", profile]),
+        ids.iter()
+            .chain([&too_long])
+            .map(|id| json!({"jsonrpc":"2.0", "id":id, "method":"tools/list"}))
+            .chain([json!({"jsonrpc":"2.0","id":3,"method":"ping"})]),
+    );
+    let lines: Vec<_> = stdout.split_inclusive('\n').collect();
+    assert_eq!(lines.len(), 4);
+    assert!(lines.iter().all(|line| line.ends_with('\n')));
+    let replies: Vec<Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (i, id) in ids.iter().enumerate() {
+        let bytes = lines[i].len();
+        assert!(
+            bytes < cap,
+            "{profile} tools/list response is {bytes} bytes (limit < {cap})"
+        );
+        eprintln!(
+            "{profile} tools/list response with {}-byte ID: {bytes} bytes",
+            id.to_string().len()
+        );
+        assert_eq!(replies[i]["id"], *id);
+        assert_eq!(replies[i]["jsonrpc"], "2.0");
+    }
+    assert_eq!(replies[0]["result"], replies[1]["result"]);
+    assert_eq!(replies[2].get("id"), Some(&Value::Null));
+    assert_eq!(replies[2]["error"]["code"], -32600);
+    assert_eq!(replies[3], json!({"jsonrpc":"2.0","id":3,"result":{}}));
+    replies[1]["result"]["tools"].clone()
+}
+
+#[test]
+fn core_catalog_fits_the_wire_budget_and_recovers_after_an_oversize_id() {
+    let tools = checked_tools_list("core", 4096);
+    assert_eq!(tools.as_array().unwrap().len(), 3);
+}
+
 #[test]
 fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
     let catalog = schema_catalog();
     let state = TempStateDir::new();
-    let maximum_id = json!("x".repeat(1022));
-    assert_eq!(maximum_id.to_string().len(), 1024);
     let init = mcp_wire(
-        state.path(),
+        pleb(state.path()).args(["mcp", "--no-daemon"]),
         [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":initialize_params("2025-06-18")}),
         ],
@@ -1192,37 +1240,12 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
     for hint in ["--mcp-access", "cite:", "requests[]", "pleb_evidence"] {
         assert!(instructions.contains(hint));
     }
-    let stdout = mcp_wire(
-        state.path(),
-        [json!(1), maximum_id.clone()]
-            .map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"})),
-    );
-    let lines: Vec<_> = stdout.split_inclusive('\n').collect();
-    assert_eq!(lines.len(), 2);
-    let responses = [json!(1), maximum_id]
-        .into_iter()
-        .zip(lines)
-        .map(|(id, line)| {
-            assert!(line.ends_with('\n'));
-            let bytes = line.len();
-            assert!(bytes < 12_288, "tools/list response is {bytes} bytes");
-
-            eprintln!(
-                "tools/list response with {}-byte ID: {bytes} bytes",
-                id.to_string().len()
-            );
-            let response: Value = serde_json::from_str(line).unwrap();
-            assert_eq!(response["id"], id);
-            assert_eq!(response["jsonrpc"], "2.0");
-            response
-        })
-        .collect::<Vec<_>>();
-    let catalog_json = serde_json::to_string(&responses[1]["result"]["tools"]).unwrap();
+    let listed = checked_tools_list("full", 12_288);
+    let catalog_json = serde_json::to_string(&listed).unwrap();
     let catalog_bytes = catalog_json.len();
     assert!(catalog_bytes < 12_288, "catalog is {catalog_bytes} bytes");
     assert!(!catalog_json.contains("#/properties/"));
-    assert_eq!(responses[0]["result"], responses[1]["result"]);
-    let tools = responses[1]["result"]["tools"].as_array().unwrap();
+    let tools = listed.as_array().unwrap();
     assert_eq!(tools.len(), OPERATIONS.len());
     for name in OPERATIONS {
         let operation = &catalog["operations"][name];
@@ -2256,7 +2279,12 @@ fn help_names_environment_variables_without_echoing_local_settings() {
         .unwrap();
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
-    for name in ["PLEB_HOME", "PLEB_PROXY", "PLEB_CDP_URL", "PLEB_MCP_PROFILE"] {
+    for name in [
+        "PLEB_HOME",
+        "PLEB_PROXY",
+        "PLEB_CDP_URL",
+        "PLEB_MCP_PROFILE",
+    ] {
         assert!(help.contains(&format!("[env: {name}]")), "{name}");
     }
     assert!(!help.contains(state.path().to_str().unwrap()));
