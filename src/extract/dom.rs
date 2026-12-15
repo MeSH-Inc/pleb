@@ -1274,11 +1274,13 @@ fn is_spa_root(el: &Element) -> bool {
     matches!(el.attr("id"), Some("root" | "app" | "__next" | "__nuxt"))
 }
 
+fn has_role_token(el: &Element, roles: &[&str]) -> bool {
+    el.attr("role")
+        .is_some_and(|r| r.split_ascii_whitespace().any(|tok| eq_any_ci(tok, roles)))
+}
+
 pub(crate) fn is_landmark_element(el: &Element) -> bool {
-    matches!(el.name(), "main" | "article")
-        || el
-            .attr("role")
-            .is_some_and(|r| r.eq_ignore_ascii_case("main"))
+    matches!(el.name(), "main" | "article") || has_role_token(el, &["main"])
 }
 
 pub(crate) fn is_inert_tag(tag: &str) -> bool {
@@ -1520,12 +1522,10 @@ fn walk_node_metrics(
                             let login_excluded = in_login_excluded
                                 || hidden
                                 || matches!(tag, "header" | "nav" | "aside" | "dialog")
-                                || el.attr("role").is_some_and(|r| {
-                                    eq_any_ci(
-                                        r.trim(),
-                                        &["navigation", "search", "banner", "dialog"],
-                                    )
-                                });
+                                || has_role_token(
+                                    el,
+                                    &["navigation", "search", "banner", "dialog"],
+                                );
                             (hidden, login_excluded)
                         } else {
                             (false, false)
@@ -1604,13 +1604,26 @@ fn walk_node_metrics(
                             exits_form,
                             exits_button,
                         });
+                        let closed_details =
+                            scan.is_some() && tag == "details" && el.attr("open").is_none();
+                        let visible_summary_id = if closed_details && !child_in_hidden {
+                            node.children()
+                                .find(|c| {
+                                    matches!(c.value(), Node::Element(ce) if ce.name() == "summary")
+                                })
+                                .map(|c| c.id())
+                        } else {
+                            None
+                        };
                         for child in node.children().rev() {
+                            let hidden_by_details =
+                                closed_details && Some(child.id()) != visible_summary_id;
                             stack.push(Step::Enter {
                                 node: child,
                                 in_link: child_in_link,
                                 in_code: child_in_code,
-                                in_hidden: child_in_hidden,
-                                in_login_excluded: child_in_login_excluded,
+                                in_hidden: child_in_hidden || hidden_by_details,
+                                in_login_excluded: child_in_login_excluded || hidden_by_details,
                                 parent_acc_idx: acc_idx,
                             });
                         }
@@ -2671,9 +2684,7 @@ struct PreSubtreeStats {
 
 fn is_pre_interactive_control(el: &Element) -> bool {
     matches!(el.name(), "button" | "input" | "select" | "textarea")
-        || el
-            .attr("role")
-            .is_some_and(|r| r.eq_ignore_ascii_case("button"))
+        || has_role_token(el, &["button"])
 }
 
 fn is_pre_toolbar_block_tag(tag: &str) -> bool {
@@ -2834,9 +2845,7 @@ fn is_excluded_code_wrapper_parent(el: &Element) -> bool {
             | "aside"
             | "blockquote"
             | "dialog"
-    ) || el
-        .attr("role")
-        .is_some_and(|r| eq_any_ci(r, PRE_TOOLBAR_LANDMARK_ROLES))
+    ) || has_role_token(el, PRE_TOOLBAR_LANDMARK_ROLES)
 }
 
 fn is_codemirror_line_or_gutter(el: &Element) -> bool {
@@ -2872,10 +2881,8 @@ fn is_disallowed_external_toolbar_element(el: &Element) -> bool {
             | "table"
             | "form"
     ) || is_codemirror_line_or_gutter(el)
-        || el.attr("role").is_some_and(|r| {
-            eq_any_ci(r, PRE_TOOLBAR_LANDMARK_ROLES)
-                || eq_any_ci(r, &["tablist", "tab", "tabpanel"])
-        })
+        || has_role_token(el, PRE_TOOLBAR_LANDMARK_ROLES)
+        || has_role_token(el, &["tablist", "tab", "tabpanel"])
 }
 
 fn is_navigable_anchor(el: &Element) -> bool {
@@ -3271,6 +3278,8 @@ fn prune_dom(
     hints.tex_typesetter = super::html_markdown::ships_tex_typesetter(doc);
     hints.cells.extend(&hints.comparison_cells);
     let mut landmarks = HashMap::new();
+    let mut protected_desc_memo: HashMap<NodeId, bool> = HashMap::new();
+    let mut h1_desc_memo: HashMap<NodeId, bool> = HashMap::new();
     let mut tabs = Vec::new();
     let doc_root_id = doc.root_element().id();
 
@@ -3352,9 +3361,7 @@ fn prune_dom(
                 || pre_toolbars.contains(&id)
                 || (ctx.in_pre
                     && (tag == "button"
-                        || el
-                            .attr("role")
-                            .is_some_and(|r| r.eq_ignore_ascii_case("button"))
+                        || has_role_token(el, &["button"])
                         || has_class_token(el, "line-numbers-rows")))
                 || (ctx.in_heading && tag == "button")
             {
@@ -3390,7 +3397,7 @@ fn prune_dom(
                             && el.attr("inert").is_some()
                             && !rescued_ids.contains(&id))
                         || (tag == "header"
-                            && (!has_h1_descendant(node)
+                            && (!subtree_has_memo(node, &mut h1_desc_memo, |e| e.name() == "h1")
                                 || (!ctx.in_landmark && is_chrome_header(node, &mut landmarks))));
 
                 let mut mark_math_only = false;
@@ -3443,7 +3450,11 @@ fn prune_dom(
                                 .attr("id")
                                 .is_some_and(|id_attr| collapsed_ids.contains(id_attr));
                         if (has_bp_pattern || has_disc_hidden || is_collapsed_panel)
-                            && !contains_heading_or_landmark(node)
+                            && !subtree_has_memo(
+                                node,
+                                &mut protected_desc_memo,
+                                is_heading_or_landmark,
+                            )
                         {
                             if !has_bp_pattern && find_tex_annotation(node).is_some() {
                                 mark_math_only = true;
@@ -3484,7 +3495,7 @@ fn prune_dom(
                 if !detach_self
                     && tag.contains('-')
                     && contains_ascii_ci(tag.as_bytes(), b"screen-reader")
-                    && !contains_heading_or_landmark(node)
+                    && !subtree_has_memo(node, &mut protected_desc_memo, is_heading_or_landmark)
                 {
                     detach_self = true;
                 }
@@ -3492,7 +3503,7 @@ fn prune_dom(
                 if !detach_self
                     && !matches!(tag, "html" | "body" | "main" | "article")
                     && is_ad_wrapper_element(el)
-                    && !contains_heading_or_landmark(node)
+                    && !subtree_has_memo(node, &mut protected_desc_memo, is_heading_or_landmark)
                     && collapsed_node_text(node).is_none_or(|t| t.len() <= 60)
                 {
                     detach_self = true;
@@ -3513,7 +3524,13 @@ fn prune_dom(
                             parent.value(),
                             Node::Element(p) if !matches!(p.name(), "html" | "body" | "main" | "article" | "header" | "form" | "section")
                         );
-                        if is_safe_box && !contains_heading_or_landmark(parent) {
+                        if is_safe_box
+                            && !subtree_has_memo(
+                                parent,
+                                &mut protected_desc_memo,
+                                is_heading_or_landmark,
+                            )
+                        {
                             to_detach.push(parent.id());
                         }
                     }
@@ -4508,9 +4525,7 @@ fn is_copy_page_action_button(node: NodeRef<'_>, el: &Element) -> bool {
         .is_some_and(|t| t.eq_ignore_ascii_case("submit"))
         || el.attr("aria-controls").is_some()
         || el.attr("aria-expanded").is_some()
-        || el
-            .attr("role")
-            .is_some_and(|r| r.eq_ignore_ascii_case("tab"))
+        || has_role_token(el, &["tab"])
     {
         return false;
     }
@@ -4693,10 +4708,43 @@ fn is_heading_permalink_anchor(node: NodeRef<'_>) -> bool {
     (has_permalink_class || inside_heading) && matches!(cleaned.as_str(), "" | "#" | "§")
 }
 
-pub(crate) fn contains_heading_or_landmark(node: NodeRef<'_>) -> bool {
-    node.descendants().any(
-        |d| matches!(d.value(), Node::Element(e) if e.name() == "h1" || is_landmark_element(e)),
-    )
+fn is_heading_or_landmark(el: &Element) -> bool {
+    el.name() == "h1" || is_landmark_element(el)
+}
+
+fn subtree_has_memo(
+    root: NodeRef<'_>,
+    memo: &mut HashMap<NodeId, bool>,
+    pred: fn(&Element) -> bool,
+) -> bool {
+    if let Some(&cached) = memo.get(&root.id()) {
+        return cached;
+    }
+    let mut stack = vec![(root, false)];
+    while let Some((node, expanded)) = stack.pop() {
+        let id = node.id();
+        if memo.contains_key(&id) {
+            continue;
+        }
+        if expanded {
+            let has = node
+                .children()
+                .any(|c| memo.get(&c.id()).copied().unwrap_or(false));
+            memo.insert(id, has);
+        } else if matches!(node.value(), Node::Element(e) if pred(e)) {
+            memo.insert(id, true);
+        } else {
+            stack.push((node, true));
+            for child in node.children() {
+                if !matches!(child.value(), Node::Text(_) | Node::Comment(_))
+                    && !memo.contains_key(&child.id())
+                {
+                    stack.push((child, false));
+                }
+            }
+        }
+    }
+    memo.get(&root.id()).copied().unwrap_or(false)
 }
 
 fn has_boilerplate_pattern(val: &str) -> bool {
@@ -7600,5 +7648,98 @@ mod meta_refresh_tests {
                 "must NOT set has_visible_password_input: {html}"
             );
         }
+    }
+
+    #[test]
+    fn closed_details_hides_non_summary_login_forms_while_open_details_exposes_them() {
+        let closed = r#"<main><p>Short article.</p><details><summary>Account</summary><form><input type="password"><button>Sign in</button></form></details></main>"#;
+        let mc = ParsedHtml::parse(closed).text_metrics();
+        assert!(mc.has_password_input);
+        assert!(!mc.has_visible_password_input);
+        assert!(!mc.has_visible_login_form);
+
+        let open = r#"<main><p>Short article.</p><details open><summary>Account</summary><form><input type="password"><button>Sign in</button></form></details></main>"#;
+        let mo = ParsedHtml::parse(open).text_metrics();
+        assert!(mo.has_password_input);
+        assert!(mo.has_visible_password_input);
+        assert!(mo.has_visible_login_form);
+
+        // Only the first direct `<summary>` child is visible in a closed `<details>`.
+        let second_summary = r#"<main><details><summary>First</summary><summary><form><input type="password"><button>Log in</button></form></summary></details></main>"#;
+        let ms = ParsedHtml::parse(second_summary).text_metrics();
+        assert!(ms.has_password_input);
+        assert!(!ms.has_visible_password_input);
+        assert!(!ms.has_visible_login_form);
+    }
+
+    #[test]
+    fn deeply_nested_hidden_divs_wrapping_h1_prune_in_linear_time() {
+        let depth = 1_400usize;
+        let mut html = String::with_capacity(depth * 25 + 64);
+        html.push_str("<!doctype html><html><body>");
+        for _ in 0..depth {
+            html.push_str("<div class=\"hidden\">");
+        }
+        html.push_str("<h1>Heading</h1><p>Protected prose.</p>");
+        for _ in 0..depth {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+
+        let base = Url::parse("https://deep.example.org/hidden-h1").unwrap();
+        let started = std::time::Instant::now();
+        let (md, _, _) = ParsedHtml::parse(&html).into_markdown_with_gates(
+            ExtractionScope::Clean,
+            RevealPolicy::None,
+            &base,
+            true,
+            true,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "expected O(N) pruning on deep hidden chain with <h1>, took {elapsed:?}"
+        );
+        assert!(md.contains("Heading"), "{md}");
+        assert!(md.contains("Protected prose."), "{md}");
+    }
+
+    #[test]
+    fn whitespace_padded_aria_roles_preserve_external_tablist_and_landmark_parents() {
+        let base = Url::parse("https://docs.example.dev/tabs").unwrap();
+        let html = r#"<!doctype html><html><body>
+            <div role=" main ">
+                <div class="code-tabs">
+                    <div role=" tablist "><button type="button">RustTab</button><button type="button">GoTab</button></div>
+                    <pre><code class="language-rust">fn tab_code() {}</code></pre>
+                </div>
+                <div class="code-block">
+                    <div class="code-toolbar"><span role=" button ">CopyTrim</span></div>
+                    <pre><code class="language-rust">fn trimmed_btn() {}</code></pre>
+                </div>
+                <pre><code class="language-rust">fn main_sibling() {}</code></pre>
+                <button type="button">MainAction</button>
+            </div>
+        </body></html>"#;
+
+        let (md, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
+            ExtractionScope::Clean,
+            RevealPolicy::None,
+            &base,
+            true,
+            true,
+        );
+        assert!(md.contains("RustTab"), "padded tablist must survive: {md}");
+        assert!(md.contains("GoTab"), "padded tablist must survive: {md}");
+        assert!(md.contains("fn tab_code() {}"), "{md}");
+        assert!(md.contains("fn trimmed_btn() {}"), "{md}");
+        assert!(
+            !md.contains("CopyTrim"),
+            "padded role=\" button \" toolbar control must be pruned: {md}"
+        );
+        assert!(
+            md.contains("MainAction"),
+            "padded role=\" main \" parent must not treat sibling button as code toolbar: {md}"
+        );
     }
 }

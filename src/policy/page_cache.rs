@@ -82,28 +82,7 @@ impl PageCacheKey {
 }
 
 pub(crate) fn credential_query(url: &url::Url) -> bool {
-    let (mut sig, mut sas, mut signature, mut expires) = (false, false, false, false);
-    for (key, _) in url.query_pairs() {
-        match key.to_ascii_lowercase().as_str() {
-            "x-amz-signature"
-            | "x-amz-credential"
-            | "x-amz-security-token"
-            | "x-goog-signature"
-            | "x-goog-credential"
-            | "access_token"
-            | "auth_token"
-            | "id_token"
-            | "api_key"
-            | "apikey"
-            | "token" => return true,
-            "sig" => sig = true,
-            "se" | "sp" | "sv" => sas = true,
-            "signature" => signature = true,
-            "expires" | "expire" => expires = true,
-            _ => {}
-        }
-    }
-    sig && sas || signature && expires
+    crate::extract::url::has_signed_url_params(url)
 }
 
 pub(crate) fn cache_urls_safe(

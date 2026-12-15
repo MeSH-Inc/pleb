@@ -57,13 +57,7 @@ fn resolve_and_clean_url_inner(raw: &str, base: &Url, unwrap_redirect: bool) -> 
         return ResolvedUrl::UnwrapText;
     }
 
-    if unwrap_redirect {
-        if let Some(unwrapped) = unwrap_tracking_redirect(&resolved) {
-            resolved = unwrapped;
-        }
-    }
-
-    strip_tracking_parameters(&mut resolved);
+    clean_query_inner(&mut resolved, unwrap_redirect, true);
     ResolvedUrl::Resolved(resolved.to_string())
 }
 
@@ -73,16 +67,26 @@ pub fn clean_url(url: &Url) -> Url {
     cleaned
 }
 
-/// Incremental single-pass detector for credential-bearing (matching
-/// `crate::policy::page_cache::credential_query`) and cloud presigned URL parameters.
+const REDIRECT_PATHS: &[&str] = &[
+    "/l",
+    "/l.php",
+    "/url",
+    "/out",
+    "/redirect",
+    "/away",
+    "/link",
+];
+
+const REDIRECT_TARGET_PARAMS: &[&str] = &["uddg", "url", "u", "q", "target", "to", "dest"];
+
+/// Incremental single-pass detector for credential-bearing and cloud presigned URL parameters.
 #[derive(Default)]
 struct SignedParamState {
     signed: bool,
     has_sig: bool,
     has_sas: bool,
-    has_sas_or_exp: bool,
     has_signature: bool,
-    has_policy_or_exp: bool,
+    has_exp_or_policy: bool,
 }
 
 impl SignedParamState {
@@ -123,10 +127,9 @@ impl SignedParamState {
                 self.signed = true;
             }
             b"sig" => self.has_sig = true,
-            b"se" | b"sp" | b"sv" => self.has_sas = true,
-            b"sr" | b"st" | b"expires" | b"expire" => self.has_sas_or_exp = true,
+            b"se" | b"sp" | b"sv" | b"sr" | b"st" => self.has_sas = true,
             b"signature" => self.has_signature = true,
-            b"policy" | b"exp" => self.has_policy_or_exp = true,
+            b"expires" | b"expire" | b"exp" | b"policy" => self.has_exp_or_policy = true,
             _ => {}
         }
         self.is_signed()
@@ -134,21 +137,22 @@ impl SignedParamState {
 
     fn is_signed(&self) -> bool {
         self.signed
-            || (self.has_sig && (self.has_sas || self.has_sas_or_exp))
-            || (self.has_signature && (self.has_sas_or_exp || self.has_policy_or_exp))
+            || (self.has_sig && self.has_sas)
+            || (self.has_signature && self.has_exp_or_policy)
     }
 }
 
 /// Returns `true` when `url` carries presigned/cryptographically signed or
-/// credential-bearing query parameters whose query string must be preserved verbatim.
-fn has_signed_url_params(url: &Url) -> bool {
+/// credential-bearing query parameters that must never be cached publicly,
+/// unwrapped as a redirect, or stripped.
+pub(crate) fn has_signed_url_params(url: &Url) -> bool {
     let Some(query) = url.query() else {
         return false;
     };
     let mut state = SignedParamState::default();
     for segment in query.split('&') {
         let raw_key = segment.split('=').next().unwrap_or(segment);
-        if !raw_key.is_empty() {
+        if !raw_key.is_empty() && raw_key.len() <= SignedParamState::MAX_KEY_LEN * 3 {
             let decoded = percent_decode(raw_key).unwrap_or(Cow::Borrowed(raw_key));
             if state.observe_key(&decoded) {
                 return true;
@@ -158,72 +162,64 @@ fn has_signed_url_params(url: &Url) -> bool {
     false
 }
 
-/// Unwrap a single hop of a well-known tracking/outbound redirect URL (`/l`, `/l.php`,
-/// `/url`, `/out`, `/redirect`, `/away`, `/link`) carrying a target in `uddg`, `url`,
-/// `u`, `q`, `target`, `to`, or `dest`.
-///
-/// Never recurses, preserves presigned/signed outer URLs verbatim, rejects non-HTTP(S)
-/// targets or targets carrying credentials, and blocks public→local/private host pivots.
-/// Callers should preserve the outer URL whenever this returns `None`.
-fn unwrap_tracking_redirect(url: &Url) -> Option<Url> {
+fn is_redirect_candidate(url: &Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
-        return None;
+        return false;
     }
     let trimmed_path = url.path().strip_suffix('/').unwrap_or(url.path());
-    let is_redirect_path = [
-        "/l",
-        "/l.php",
-        "/url",
-        "/out",
-        "/redirect",
-        "/away",
-        "/link",
-    ]
-    .iter()
-    .any(|p| trimmed_path.eq_ignore_ascii_case(p));
-    if !is_redirect_path || url.query().is_none_or(str::is_empty) || has_signed_url_params(url) {
-        return None;
-    }
-    let src_host = url.host_str()?;
-    let src_is_private = crate::policy::is_local_or_private_host(src_host);
-
-    for (key, value) in url.query_pairs() {
-        let is_target_param = ["uddg", "url", "u", "q", "target", "to", "dest"]
-            .iter()
-            .any(|p| key.eq_ignore_ascii_case(p));
-        if !is_target_param {
-            continue;
-        }
-        let raw_target = value.trim();
-        let Ok(target) = Url::parse(raw_target) else {
-            continue;
-        };
-        if !matches!(target.scheme(), "http" | "https") {
-            return None;
-        }
-        if !target.username().is_empty() || target.password().is_some() {
-            return None;
-        }
-        let dst_host = target.host_str()?;
-        if !src_is_private && crate::policy::is_local_or_private_host(dst_host) {
-            return None;
-        }
-        return Some(target);
-    }
-    None
+    REDIRECT_PATHS
+        .iter()
+        .any(|p| trimmed_path.eq_ignore_ascii_case(p))
 }
 
-/// Strip known tracking parameters without re-encoding queries that contain none
-/// or disturbing presigned/signed URLs.
-pub fn strip_tracking_parameters(url: &mut Url) {
+enum RedirectTargetCheck {
+    Ignore,
+    Reject,
+    Accept(Url),
+}
+
+fn check_redirect_target(segment: &str, src_is_private: bool) -> RedirectTargetCheck {
+    let Some((_, value)) = ::url::form_urlencoded::parse(segment.as_bytes()).next() else {
+        return RedirectTargetCheck::Ignore;
+    };
+    let Ok(target) = Url::parse(value.trim()) else {
+        return RedirectTargetCheck::Ignore;
+    };
+    if !matches!(target.scheme(), "http" | "https")
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return RedirectTargetCheck::Reject;
+    }
+    let Some(dst_host) = target.host_str() else {
+        return RedirectTargetCheck::Reject;
+    };
+    if !src_is_private && crate::policy::is_local_or_private_host(dst_host) {
+        return RedirectTargetCheck::Reject;
+    }
+    RedirectTargetCheck::Accept(target)
+}
+
+/// Single-pass query cleaner that strips tracking parameters and, when `allow_unwrap`
+/// is set, unwraps at most one hop of an unsigned tracking redirect without re-scanning
+/// retained outer query parameters. Returns `true` if a redirect was unwrapped.
+fn clean_query_inner(url: &mut Url, allow_unwrap: bool, strip_dest: bool) -> bool {
     let Some(query) = url.query() else {
-        return;
+        return false;
     };
     if query.is_empty() {
-        return;
+        return false;
     }
 
+    let unwrap_src_private = if allow_unwrap && is_redirect_candidate(url) {
+        url.host_str().map(crate::policy::is_local_or_private_host)
+    } else {
+        None
+    };
+
     let mut signed = SignedParamState::default();
+    let mut unwrap_done = unwrap_src_private.is_none();
+    let mut unwrapped_target: Option<Url> = None;
     let mut first_tracking_idx: Option<usize> = None;
     let mut kept: Vec<&str> = Vec::new();
 
@@ -232,7 +228,23 @@ pub fn strip_tracking_parameters(url: &mut Url) {
         if !raw_key.is_empty() {
             let decoded = percent_decode(raw_key).unwrap_or(Cow::Borrowed(raw_key));
             if signed.observe_key(&decoded) {
-                return;
+                return false;
+            }
+            if !unwrap_done
+                && REDIRECT_TARGET_PARAMS
+                    .iter()
+                    .any(|p| decoded.eq_ignore_ascii_case(p))
+            {
+                match check_redirect_target(segment, unwrap_src_private.unwrap_or(false)) {
+                    RedirectTargetCheck::Accept(target) => {
+                        unwrapped_target = Some(target);
+                        unwrap_done = true;
+                    }
+                    RedirectTargetCheck::Reject => {
+                        unwrap_done = true;
+                    }
+                    RedirectTargetCheck::Ignore => {}
+                }
             }
             if is_tracking_parameter_key(&decoded) {
                 if first_tracking_idx.is_none() {
@@ -247,8 +259,16 @@ pub fn strip_tracking_parameters(url: &mut Url) {
         }
     }
 
+    if let Some(mut target) = unwrapped_target {
+        if strip_dest {
+            clean_query_inner(&mut target, false, false);
+        }
+        *url = target;
+        return true;
+    }
+
     if first_tracking_idx.is_none() {
-        return;
+        return false;
     }
 
     if kept.is_empty() {
@@ -257,6 +277,13 @@ pub fn strip_tracking_parameters(url: &mut Url) {
         let joined = kept.join("&");
         url.set_query(Some(&joined));
     }
+    false
+}
+
+/// Strip known tracking parameters without re-encoding queries that contain none
+/// or disturbing presigned/signed URLs.
+pub fn strip_tracking_parameters(url: &mut Url) {
+    clean_query_inner(url, false, false);
 }
 
 pub fn normalize_crawl_url(url: &Url) -> String {
@@ -365,6 +392,11 @@ fn hex_nibble(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod percent_tests {
     use super::*;
+
+    fn unwrap_tracking_redirect(url: &Url) -> Option<Url> {
+        let mut candidate = url.clone();
+        clean_query_inner(&mut candidate, true, false).then_some(candidate)
+    }
 
     #[test]
     fn percent_encode_preserves_unreserved_and_encodes_utf8() {
@@ -548,5 +580,40 @@ mod percent_tests {
         assert!(has_signed_url_params(&with_token));
         strip_tracking_parameters(&mut with_token);
         assert_eq!(with_token.as_str(), before);
+
+        // Unified classifier matches page_cache::credential_query on every edge case.
+        for (raw, expected) in [
+            (
+                "https://example.org/?AWSAccessKeyId=AKIA&Signature=abc&Expires=1",
+                true,
+            ),
+            ("https://example.org/?Key-Pair-Id=K1&Policy=eyJ9", true),
+            ("https://example.org/?x-oss-signature=abc", true),
+            ("https://example.org/?sig=abc&sr=b", true),
+            ("https://example.org/?signature=abc&policy=eyJ9", true),
+            ("https://example.org/?%74oken=secret", true),
+            ("https://example.org/?expires=y&sig=x", false),
+            ("https://example.org/?signature=x&sr=y", false),
+            ("https://example.org/?token+x=1", false),
+        ] {
+            let parsed = Url::parse(raw).unwrap();
+            assert_eq!(has_signed_url_params(&parsed), expected, "raw={raw}");
+            assert_eq!(
+                crate::policy::page_cache::credential_query(&parsed),
+                expected,
+                "page_cache mismatch for {raw}"
+            );
+        }
+
+        // Retained unsigned redirect candidate strips tracking params in a single pass.
+        assert_eq!(
+            resolve_and_clean_anchor_url(
+                "https://duckduckgo.com/out?id=7&utm_source=serp&url=http%3A%2F%2F127.0.0.1%2Fadmin",
+                &base,
+            ),
+            ResolvedUrl::Resolved(
+                "https://duckduckgo.com/out?id=7&url=http%3A%2F%2F127.0.0.1%2Fadmin".to_string()
+            )
+        );
     }
 }
