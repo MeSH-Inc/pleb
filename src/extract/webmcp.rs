@@ -645,16 +645,6 @@ fn synthesize_form_schema(
     serde_json::Value::Object(schema)
 }
 
-fn format_inline_code(raw: &str) -> String {
-    let cleaned = strip_controls_and_bidi(raw);
-    let ticks = "`".repeat((longest_backtick_run(&cleaned) + 1).max(1));
-    if cleaned.starts_with('`') || cleaned.ends_with('`') {
-        format!("{ticks} {cleaned} {ticks}")
-    } else {
-        format!("{ticks}{cleaned}{ticks}")
-    }
-}
-
 pub fn format_webmcp_manifest_markdown(tools: &[WebMcpToolDescriptor]) -> String {
     if tools.is_empty() {
         return String::new();
@@ -714,7 +704,7 @@ pub fn format_webmcp_manifest_markdown(tools: &[WebMcpToolDescriptor]) -> String
         let fence = "`".repeat((longest_backtick_run(&pretty) + 1).max(3));
         out.push_str(&format!(
             "\n### {} schema\n\n{fence}json\n{pretty}\n{fence}\n",
-            format_inline_code(&tool.name)
+            super::format_markdown_inline_code(&strip_controls_and_bidi(&tool.name))
         ));
     }
 

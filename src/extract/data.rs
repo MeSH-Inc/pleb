@@ -1904,7 +1904,7 @@ fn render_embedded_html(fragment: &str, render: JsonRenderFlags) -> String {
     let mut raw = if render.is_md {
         let base =
             ::url::Url::parse(super::url::OFFLINE_NO_BASE_URL).expect("valid offline sentinel URL");
-        let (md, _, _) = parsed.into_markdown_with_gates(
+        let (md, _, _, _) = parsed.into_markdown_with_gates(
             ExtractionScope::Clean,
             super::RevealPolicy::None,
             &base,
@@ -3903,12 +3903,9 @@ fn preserve_numbers(raw: &str, parsed: Value) -> Value {
 }
 
 fn query_wants_raw_numbers(options: &ExtractOptions) -> bool {
-    options
-        .focus
-        .as_deref()
-        .is_some_and(query_has_numeric_literal)
+    options.find.is_some()
         || options
-            .find
+            .focus
             .as_deref()
             .is_some_and(query_has_numeric_literal)
 }
@@ -7444,4 +7441,45 @@ fn full_scope_json_streams_large_arrays_and_rejects_excess_depth_or_lone_surroga
         sectioned.warning.is_some(),
         "unmatched section should warn, got: {sectioned:?}"
     );
+}
+
+#[test]
+fn round10_json_and_ndjson_find_preserves_numeric_spellings_for_substring_queries() {
+    let url = ::url::Url::parse("https://api.example.org/ledger").unwrap();
+    let payload = r#"{"amount":1.2300,"id":123456789098765432109876543210}"#;
+
+    for (mime, body) in [
+        ("application/json", payload.to_string()),
+        (
+            "application/x-ndjson",
+            format!("{payload}\n{{\"amount\":2,\"id\":99}}\n"),
+        ),
+    ] {
+        for (query, expected) in [
+            ("2300", 1),
+            ("1.2300", 1),
+            ("9876543210", 2),
+            ("123456789098765432109876543210", 1),
+        ] {
+            let doc = super::extract_document(
+                &body,
+                &url,
+                Some(mime),
+                &ExtractOptions {
+                    find: Some(query.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let fr = doc.find_result.as_ref().unwrap();
+            assert_eq!(
+                fr.total_matches, expected,
+                "mime={mime} query={query:?} expected {expected} match(es):\n{doc:?}"
+            );
+            assert!(
+                !fr.certified_absent,
+                "mime={mime} query={query:?} must not be certified_absent"
+            );
+        }
+    }
 }

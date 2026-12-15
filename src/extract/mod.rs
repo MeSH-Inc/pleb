@@ -607,14 +607,45 @@ pub(super) fn format_markdown_inline_code(s: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    let delim = "`".repeat(longest_backtick_run(s) + 1);
-    let needs_pad = s.starts_with('`')
-        || s.ends_with('`')
-        || (s.starts_with(' ') && s.ends_with(' ') && s.bytes().any(|b| b != b' '));
-    if needs_pad {
-        format!("{delim} {s} {delim}")
+    let normalized: std::borrow::Cow<'_, str> = if s.contains(['\r', '\n']) {
+        let mut out = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(b"  \r\n") {
+                out.push(' ');
+                i += 4;
+            } else if bytes[i..].starts_with(b"  \n") {
+                out.push(' ');
+                i += 3;
+            } else if bytes[i..].starts_with(b"\r\n") {
+                out.push(' ');
+                i += 2;
+            } else if matches!(bytes[i], b'\r' | b'\n') {
+                out.push(' ');
+                i += 1;
+            } else {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && !matches!(bytes[i], b' ' | b'\r' | b'\n') {
+                    i += 1;
+                }
+                out.push_str(&s[start..i]);
+            }
+        }
+        std::borrow::Cow::Owned(out)
     } else {
-        format!("{delim}{s}{delim}")
+        std::borrow::Cow::Borrowed(s)
+    };
+    let code = normalized.as_ref();
+    let delim = "`".repeat(longest_backtick_run(code) + 1);
+    let needs_pad = code.starts_with('`')
+        || code.ends_with('`')
+        || (code.starts_with(' ') && code.ends_with(' ') && code.bytes().any(|b| b != b' '));
+    if needs_pad {
+        format!("{delim} {code} {delim}")
+    } else {
+        format!("{delim}{code}{delim}")
     }
 }
 
@@ -1257,11 +1288,11 @@ fn extract_document_parsed_inner(
     let effective_base = doc.effective_base_url(page_url);
     let tools = doc.extract_webmcp_tools(page_url);
 
-    let (raw_content, resources, ui_gates) = match options.format {
+    let (raw_content, resources, ui_gates, reveal_capped) = match options.format {
         OutputFormat::Html => {
             let (resources, ui_gates) =
                 doc.extract_resources_and_gates(options.scope, OutputFormat::Html, &effective_base);
-            (body.to_string(), resources, ui_gates)
+            (body.to_string(), resources, ui_gates, false)
         }
         OutputFormat::Text => {
             doc.into_plain_text_with_gates(options.scope, options.reveal, Some(&effective_base))
@@ -1271,7 +1302,7 @@ fn extract_document_parsed_inner(
             if strip_concealed {
                 sanitize_title_field(&mut masthead);
             }
-            let (md, resources, ui_gates) = doc.into_markdown_with_gates(
+            let (md, resources, ui_gates, reveal_capped) = doc.into_markdown_with_gates(
                 options.scope,
                 options.reveal,
                 &effective_base,
@@ -1307,7 +1338,7 @@ fn extract_document_parsed_inner(
                 }
                 _ => trimmed_md.to_string(),
             };
-            (raw_content, resources, ui_gates)
+            (raw_content, resources, ui_gates, reveal_capped)
         }
         OutputFormat::Axtree => unreachable!(),
     };
@@ -1331,6 +1362,7 @@ fn extract_document_parsed_inner(
         resources,
         tools,
         ui_gates,
+        source_incomplete: reveal_capped,
         ..ExtractedDocument::default()
     }
     .into())

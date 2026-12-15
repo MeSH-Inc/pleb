@@ -2526,28 +2526,25 @@ fn render_markdown_table<'a>(
         (has_any_th || has_any_thead) && (has_spans || !row0_col_header || ragged);
 
     let mut grid: Vec<Vec<(bool, String)>> = Vec::with_capacity(rows.len());
-    let mut active_rowspans: Vec<(usize, String)> = Vec::new();
+    let mut active_rowspans: Vec<usize> = Vec::new();
     let mut max_cols = 0usize;
 
-    for raw_row in &rows {
+    for (row_idx, raw_row) in rows.iter().enumerate() {
         let column_header = raw_row.column_header();
         let mut out_row: Vec<(bool, String)> = Vec::new();
         let mut col = 0usize;
 
-        let flush_active = |col: &mut usize,
-                            active: &mut Vec<(usize, String)>,
-                            out_row: &mut Vec<(bool, String)>| {
-            while *col < active.len() && active[*col].0 > 0 {
-                let carried = active[*col].1.clone();
-                active[*col].0 -= 1;
-                out_row.push((false, carried));
-                *col += 1;
-            }
-        };
+        let flush_active =
+            |col: &mut usize, active: &[usize], out_row: &mut Vec<(bool, String)>| {
+                while *col < active.len() && active[*col] > row_idx {
+                    out_row.push((false, String::new()));
+                    *col += 1;
+                }
+            };
 
-        flush_active(&mut col, &mut active_rowspans, &mut out_row);
+        flush_active(&mut col, &active_rowspans, &mut out_row);
         for cell in &raw_row.cells {
-            flush_active(&mut col, &mut active_rowspans, &mut out_row);
+            flush_active(&mut col, &active_rowspans, &mut out_row);
             let cell_md = render_children(
                 cell.node.children(),
                 in_interactive,
@@ -2564,16 +2561,17 @@ fn render_markdown_table<'a>(
                     String::new()
                 };
                 if col >= active_rowspans.len() {
-                    active_rowspans.resize(col + 1, (0, String::new()));
+                    active_rowspans.resize(col + 1, 0);
                 }
                 if cell.rowspan > 1 {
-                    active_rowspans[col] = (cell.rowspan - 1, String::new());
+                    active_rowspans[col] =
+                        active_rowspans[col].max(row_idx.saturating_add(cell.rowspan));
                 }
                 out_row.push((bold_row_hdr && offset == 0, text));
                 col += 1;
             }
         }
-        flush_active(&mut col, &mut active_rowspans, &mut out_row);
+        flush_active(&mut col, &active_rowspans, &mut out_row);
         max_cols = max_cols.max(out_row.len());
         grid.push(out_row);
     }
@@ -3282,5 +3280,149 @@ mod tests {
             assert_eq!(fr.total_matches, 1, "format={format:?} {found:?}");
             assert!(!fr.certified_absent, "format={format:?} {fr:?}");
         }
+    }
+
+    #[test]
+    fn round10_inline_code_normalizes_br_and_newlines_without_fake_headings_or_fences() {
+        let base = Url::parse("https://docs.example.org/setup").unwrap();
+
+        // 1. `<br>` inside inline `<code>` before `# start the service` must not emit a fake heading.
+        let html_heading = "<!doctype html><html><body><main>\
+            <p><code>sudo apt update<br>sudo apt install nginx<br># start the service<br>sudo systemctl start nginx</code></p>\
+            <h2>Configure</h2><p>Edit nginx.conf.</p>\
+            </main></body></html>";
+        let outline = extract_document(
+            html_heading,
+            &base,
+            Some("text/html"),
+            &ExtractOptions {
+                outline: true,
+                ..Default::default()
+            },
+        )
+        .expect("extract outline");
+        assert!(
+            !outline.content.contains("start the service"),
+            "inline <code><br># ...</code> must not create a fake outline heading:\n{}",
+            outline.content
+        );
+        assert!(
+            outline.content.contains("Configure"),
+            "real <h2>Configure</h2> must survive in outline:\n{}",
+            outline.content
+        );
+
+        // 2. `<br>` + triple backticks inside inline `<code>` must stay single-line and never emit an unclosed fence.
+        let html_fence = "<!doctype html><html><body><main>\
+            <p><code>#!/bin/bash<br>```<br>echo done</code></p>\
+            <h2>Next</h2><p>Continue setup.</p>\
+            </main></body></html>";
+        let md_fence = extract_document(
+            html_fence,
+            &base,
+            Some("text/html"),
+            &ExtractOptions::default(),
+        )
+        .expect("extract fence html");
+        assert!(
+            md_fence
+                .content
+                .contains("````#!/bin/bash ``` echo done````"),
+            "expected single-line 4-backtick inline code:\n{}",
+            md_fence.content
+        );
+        assert!(
+            md_fence.content.contains("## Next"),
+            "following heading must survive:\n{}",
+            md_fence.content
+        );
+        let fence_outline = extract_document(
+            html_fence,
+            &base,
+            Some("text/html"),
+            &ExtractOptions {
+                outline: true,
+                ..Default::default()
+            },
+        )
+        .expect("extract fence outline");
+        assert!(
+            fence_outline.content.contains("Next"),
+            "real <h2>Next</h2> must not be swallowed by an unclosed fence:\n{}",
+            fence_outline.content
+        );
+
+        // 3. Multiline literal newline inside HTML `<code>` preserves both `payload` occurrences
+        //    in Markdown, Text, and re-extraction under `--no-links`.
+        let html_multi = "<!doctype html><html><body><main>\
+            <p>Use <code>callbacks[i](payload)\n and handlers[j](payload)</code> now.</p>\
+            </main></body></html>";
+        for format in [
+            crate::extract::OutputFormat::Markdown,
+            crate::extract::OutputFormat::Text,
+        ] {
+            let found = extract_document(
+                html_multi,
+                &base,
+                Some("text/html"),
+                &ExtractOptions {
+                    format,
+                    find: Some("payload".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("find payload");
+            let fr = found.find_result.as_ref().unwrap();
+            assert_eq!(fr.total_matches, 2, "format={format:?} {found:?}");
+            assert!(!fr.certified_absent, "format={format:?} {fr:?}");
+        }
+        let md_multi = extract_document(
+            html_multi,
+            &base,
+            Some("text/html"),
+            &ExtractOptions::default(),
+        )
+        .expect("extract markdown");
+        let reextracted = extract_document(
+            &md_multi.content,
+            &base,
+            Some("text/markdown"),
+            &ExtractOptions {
+                include_links: false,
+                ..Default::default()
+            },
+        )
+        .expect("reextract --no-links");
+        assert!(
+            reextracted.content.contains("callbacks[i](payload)")
+                && reextracted.content.contains("handlers[j](payload)"),
+            "re-extracting with --no-links must preserve both code calls:\n{}",
+            reextracted.content
+        );
+    }
+
+    #[test]
+    fn round10_short_row_does_not_freeze_trailing_column_rowspan_expiration() {
+        let base = Url::parse("https://docs.example.org/table").unwrap();
+        let html = "<!doctype html><html><body><main><table>\
+            <thead><tr><th>Item</th><th>Owner</th><th>Status</th></tr></thead>\
+            <tbody>\
+              <tr><td>A</td><td>Alice</td><td rowspan=\"2\">Pending</td></tr>\
+              <tr><td>B</td></tr>\
+              <tr><td>C</td><td>Chris</td><td>Due</td></tr>\
+            </tbody></table></main></body></html>";
+
+        let doc = extract_document(html, &base, Some("text/html"), &ExtractOptions::default())
+            .expect("extract table");
+        assert!(
+            doc.content.contains("| C | Chris | Due |"),
+            "row 3 must stay aligned under Status without shifting into a 4th column:\n{}",
+            doc.content
+        );
+        assert!(
+            !doc.content.contains("| C | Chris |  | Due |"),
+            "expired rowspan must not leave a phantom empty column:\n{}",
+            doc.content
+        );
     }
 }

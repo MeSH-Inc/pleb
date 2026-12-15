@@ -670,7 +670,7 @@ fn select_and_render_item_body(
     let mut after_primary: Vec<String> = Vec::new();
     let mut primary_cov: Option<BodyCoverage> = None;
     let mut primary_has_find_match: Option<bool> = None;
-    let mut kept_extra_covs: Vec<(String, BodyCoverage)> = Vec::new();
+    let mut kept_extra_covs: Vec<(bool, usize, BodyCoverage)> = Vec::new();
     let mut omitted = false;
 
     for (rel_idx, &(prepend_if_kept, candidate)) in ordered[primary_idx + 1..].iter().enumerate() {
@@ -698,9 +698,14 @@ fn select_and_render_item_body(
             &other_rendered,
             &other_tokens,
             &other_urls,
-        ) || kept_extra_covs
-            .iter()
-            .any(|(kept, cov)| cov.covers(kept, &other_rendered, &other_tokens, &other_urls));
+        ) || kept_extra_covs.iter().any(|(in_before, idx, cov)| {
+            let kept = if *in_before {
+                &before_primary[*idx]
+            } else {
+                &after_primary[*idx]
+            };
+            cov.covers(kept, &other_rendered, &other_tokens, &other_urls)
+        });
         if covered {
             let preserve_find_match = find_query.is_some_and(|query| {
                 super::focus::has_find_match(&other_rendered, query, markdown)
@@ -716,14 +721,21 @@ fn select_and_render_item_body(
             }
         }
         if prefer_full_body {
-            if primary_idx + 1 + rel_idx + 1 < ordered.len() {
-                let cov = BodyCoverage::from_rendered(&other_rendered, markdown);
-                kept_extra_covs.push((other_rendered.clone(), cov));
-            }
-            if prepend_if_kept {
+            let cov = ordered[primary_idx + 1 + rel_idx + 1..]
+                .iter()
+                .any(|(_, next)| next.is_some())
+                .then(|| BodyCoverage::from_rendered(&other_rendered, markdown));
+            let stored_idx = if prepend_if_kept {
+                let idx = before_primary.len();
                 before_primary.push(other_rendered);
+                idx
             } else {
+                let idx = after_primary.len();
                 after_primary.push(other_rendered);
+                idx
+            };
+            if let Some(cov) = cov {
+                kept_extra_covs.push((prepend_if_kept, stored_idx, cov));
             }
         } else {
             omitted = true;
@@ -878,7 +890,7 @@ fn clean_fragment_markdown(
     }
     let body = if may_be_html && (looks_like_html_fragment(trimmed) || trimmed.contains('&')) {
         let wrapped = format!("<html><body>{trimmed}</body></html>");
-        let (md, _, _) = ParsedHtml::parse(&wrapped).into_markdown_with_gates(
+        let (md, _, _, _) = ParsedHtml::parse(&wrapped).into_markdown_with_gates(
             ExtractionScope::Clean,
             super::RevealPolicy::None,
             page_url,
@@ -1284,7 +1296,7 @@ fn extract_xml_body(el: &XmlElement, honor_type_attr: bool) -> Option<FeedBody> 
         && el
             .attr("type")
             .map(str::trim)
-            .is_some_and(|t| t.eq_ignore_ascii_case("text"));
+            .is_none_or(|t| t.eq_ignore_ascii_case("text"));
     Some(if is_plain {
         FeedBody::Plain(raw.to_string())
     } else {
@@ -3563,6 +3575,82 @@ fn round9_plain_feed_description_and_entity_ellipsis_teaser_dedupe() {
             atom_hex_find.find_result.as_ref().unwrap().total_matches,
             1,
             "fmt={fmt:?} Atom uppercase-hex ellipsis teaser must not double-count: {atom_hex_find:?}"
+        );
+    }
+}
+
+#[test]
+fn round10_untyped_atom_text_constructs_default_to_plain_per_rfc4287() {
+    let url = Url::parse("https://example.org/feed.atom").unwrap();
+    let atom = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>API Status</title>
+  <subtitle>Rates https://example.org/?id=1&amp;region=us</subtitle>
+  <entry>
+    <title>Update</title>
+    <summary>Check https://example.org/?a=1&amp;copy=true</summary>
+    <content type="html">&lt;p&gt;Explicit HTML &lt;strong&gt;stays HTML&lt;/strong&gt;.&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+
+    for fmt in [OutputFormat::Markdown, OutputFormat::Text] {
+        let doc = extract_feed(
+            atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                format: fmt,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            doc.content.contains("?id=1&region=us"),
+            "fmt={fmt:?} untyped Atom <subtitle> must keep &region=us verbatim:\n{}",
+            doc.content
+        );
+        assert!(
+            !doc.content.contains("®ion=us"),
+            "fmt={fmt:?} untyped Atom <subtitle> must not double-decode entities:\n{}",
+            doc.content
+        );
+        assert!(
+            doc.content.contains("?a=1&copy=true") && !doc.content.contains("©=true"),
+            "fmt={fmt:?} untyped Atom <summary> must keep &copy=true verbatim:\n{}",
+            doc.content
+        );
+
+        let found = super::extract_document(
+            atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                format: fmt,
+                find: Some("region=us".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = found.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1, "fmt={fmt:?} {found:?}");
+        assert!(!fr.certified_absent, "fmt={fmt:?} {fr:?}");
+
+        let html_found = super::extract_document(
+            atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                format: fmt,
+                find: Some("stays HTML".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            html_found.find_result.as_ref().unwrap().total_matches,
+            1,
+            "fmt={fmt:?} explicit type=html content must still render:\n{}",
+            html_found.content
         );
     }
 }

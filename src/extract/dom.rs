@@ -834,9 +834,10 @@ impl ParsedHtml {
         format: OutputFormat,
         resources_base: Option<&Url>,
         render: impl FnOnce(NodeRef<'_>, &HashMap<NodeId, RescuedPanelMeta>, &RenderHints, &mut String),
-    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
+    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>, bool) {
         let (plan, root_id, hints, surviving_rescued) =
             Self::prune_with_gates(&mut self.doc, mode, reveal, format, resources_base);
+        let reveal_capped = plan.reveal_capped;
         let ui_gates = finalize_ui_gates(&plan.pending_gates, &surviving_rescued);
 
         let mut out = String::new();
@@ -847,7 +848,7 @@ impl ParsedHtml {
             }
             render(root, &plan.rescued_panels, &hints, &mut out);
         }
-        (out, resources, ui_gates)
+        (out, resources, ui_gates, reveal_capped)
     }
 
     pub(crate) fn into_markdown_with_gates(
@@ -857,14 +858,14 @@ impl ParsedHtml {
         base_url: &Url,
         include_images: bool,
         include_links: bool,
-    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
+    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>, bool) {
         let opts = super::html_markdown::MarkdownRenderOptions {
             full: mode == ExtractionScope::Full,
             base_url,
             include_images,
             include_links,
         };
-        let (raw, resources, ui_gates) = self.prune_and_render_with_gates(
+        let (raw, resources, ui_gates, reveal_capped) = self.prune_and_render_with_gates(
             mode,
             reveal,
             OutputFormat::Markdown,
@@ -877,6 +878,7 @@ impl ParsedHtml {
             super::markdown::compact_html_markdown(&raw, opts.full),
             resources,
             ui_gates,
+            reveal_capped,
         )
     }
 
@@ -884,7 +886,7 @@ impl ParsedHtml {
         self,
         base_url: &Url,
     ) -> (String, Vec<ResourceDescriptor>) {
-        let (html, resources, _) = self.prune_and_render_with_gates(
+        let (html, resources, _, _) = self.prune_and_render_with_gates(
             ExtractionScope::Clean,
             RevealPolicy::None,
             OutputFormat::Html,
@@ -904,15 +906,20 @@ impl ParsedHtml {
         mode: ExtractionScope,
         reveal: RevealPolicy,
         base_url: Option<&Url>,
-    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
-        let (raw, resources, ui_gates) = self.prune_and_render_with_gates(
+    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>, bool) {
+        let (raw, resources, ui_gates, reveal_capped) = self.prune_and_render_with_gates(
             mode,
             reveal,
             OutputFormat::Text,
             base_url,
             |r, rescued, hints, o| collect_plain_text(r, false, false, rescued, hints, o),
         );
-        (normalize_plain_text(&raw), resources, ui_gates)
+        (
+            normalize_plain_text(&raw),
+            resources,
+            ui_gates,
+            reveal_capped,
+        )
     }
 
     pub(crate) fn extract_resources_and_gates(
@@ -921,7 +928,7 @@ impl ParsedHtml {
         format: OutputFormat,
         base_url: &Url,
     ) -> (Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
-        let (_, resources, ui_gates) = self.prune_and_render_with_gates(
+        let (_, resources, ui_gates, _) = self.prune_and_render_with_gates(
             mode,
             RevealPolicy::None,
             format,
@@ -7121,7 +7128,7 @@ mod meta_refresh_tests {
             </div>
         </main></body></html>"#;
 
-        let (md, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
+        let (md, _, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
             ExtractionScope::Clean,
             RevealPolicy::None,
             &base,
@@ -7399,7 +7406,7 @@ mod meta_refresh_tests {
 
         let base = Url::parse("https://deep.example.org/thread").unwrap();
         let started = std::time::Instant::now();
-        let (md, _, _) = ParsedHtml::parse(&html).into_markdown_with_gates(
+        let (md, _, _, _) = ParsedHtml::parse(&html).into_markdown_with_gates(
             ExtractionScope::Clean,
             RevealPolicy::None,
             &base,
@@ -7427,7 +7434,7 @@ mod meta_refresh_tests {
             <pre><code>with_gutter()</code><div><div class="cm-gutters"><span role="button">▾</span></div><span>gutter_sibling_kept()</span></div></pre>
         </main></body></html>"#;
 
-        let (md, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
+        let (md, _, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
             ExtractionScope::Clean,
             RevealPolicy::None,
             &base,
@@ -7479,7 +7486,7 @@ mod meta_refresh_tests {
             </div>
         </main></body></html>"#;
 
-        let (md, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
+        let (md, _, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
             ExtractionScope::Clean,
             RevealPolicy::None,
             &base,
@@ -7572,7 +7579,7 @@ mod meta_refresh_tests {
             </div>
         </main></body></html>"#;
 
-        let (md, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
+        let (md, _, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
             ExtractionScope::Clean,
             RevealPolicy::None,
             &base,
@@ -7671,7 +7678,7 @@ mod meta_refresh_tests {
 
         let base = Url::parse("https://deep.example.org/hidden-h1").unwrap();
         let started = std::time::Instant::now();
-        let (md, _, _) = ParsedHtml::parse(&html).into_markdown_with_gates(
+        let (md, _, _, _) = ParsedHtml::parse(&html).into_markdown_with_gates(
             ExtractionScope::Clean,
             RevealPolicy::None,
             &base,
@@ -7705,7 +7712,7 @@ mod meta_refresh_tests {
             </div>
         </body></html>"#;
 
-        let (md, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
+        let (md, _, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
             ExtractionScope::Clean,
             RevealPolicy::None,
             &base,

@@ -3756,7 +3756,7 @@ fn visible_markdown_hit_excerpt(
         out.push_str("\n\n[...]\n\n");
     }
     let rem = budget.saturating_sub(out.len());
-    let (excerpt, _) = window_snippet_in_line(&vis_line, vis_s, vis_e, rem);
+    let (excerpt, _, _) = window_snippet_in_line(&vis_line, vis_s, vis_e, rem);
     out.push_str(&excerpt);
     if append_truncated {
         let trailing_marker = "\n\n[... truncated]";
@@ -3772,17 +3772,17 @@ fn window_snippet_in_line(
     rel_start: usize,
     rel_end: usize,
     max_bytes: usize,
-) -> (String, usize) {
+) -> (String, usize, usize) {
     if raw_line.len() <= max_bytes + 64 {
         let line = raw_line.trim();
         if !line.is_empty() && line.len() <= max_bytes {
-            return (line.to_string(), raw_line.len());
+            return (line.to_string(), 0, raw_line.len());
         }
     }
     let hit_len = rel_end.saturating_sub(rel_start);
     if hit_len >= max_bytes {
         let end = rel_start + raw_line[rel_start..].floor_char_boundary(max_bytes);
-        return (raw_line[rel_start..end].trim().to_string(), end);
+        return (raw_line[rel_start..end].trim().to_string(), rel_start, end);
     }
     let ellipsis_budget = 6; // two UTF-8 `…`
     let room = max_bytes.saturating_sub(ellipsis_budget).max(hit_len);
@@ -3819,7 +3819,148 @@ fn window_snippet_in_line(
     } else {
         ("", "")
     };
-    (format!("{prefix}{core}{suffix}"), win_end)
+    (format!("{prefix}{core}{suffix}"), win_start, win_end)
+}
+
+struct InlineCodeSpanBounds {
+    open_start: usize,
+    inner_start: usize,
+    inner_end: usize,
+    close_end: usize,
+}
+
+/// Find the matched inline code span containing `rel_start..rel_end` and whether
+/// `win_start` straddles any earlier matched inline code span on `line`.
+fn inspect_inline_code_for_window(
+    line: &str,
+    rel_start: usize,
+    rel_end: usize,
+    win_start: usize,
+) -> (Option<InlineCodeSpanBounds>, bool) {
+    let bytes = line.as_bytes();
+    let Some(bt) = LineBacktickIndex::build(bytes, 0, bytes.len()) else {
+        return (None, false);
+    };
+    let mut containing = None;
+    let mut straddles_win_start = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => i += 2,
+            b'`' => {
+                let run = count_byte_run(bytes, i, b'`');
+                if let Some(close_end) = bt.find_close(i + run, run, bytes.len()) {
+                    if i < win_start && win_start < close_end {
+                        straddles_win_start = true;
+                    }
+                    let mut inner_start = i + run;
+                    let mut inner_end = close_end - run;
+                    if inner_end >= inner_start + 2
+                        && bytes[inner_start] == b' '
+                        && bytes[inner_end - 1] == b' '
+                        && bytes[inner_start..inner_end].iter().any(|&b| b != b' ')
+                    {
+                        inner_start += 1;
+                        inner_end -= 1;
+                    }
+                    if rel_start >= inner_start && rel_end <= inner_end {
+                        containing = Some(InlineCodeSpanBounds {
+                            open_start: i,
+                            inner_start,
+                            inner_end,
+                            close_end,
+                        });
+                        break;
+                    }
+                    i = close_end;
+                } else {
+                    i += run;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    (containing, straddles_win_start)
+}
+
+/// Collapse whitespace runs to a single space outside matched inline code spans while
+/// preserving interior spaces inside inline code spans.
+fn collapse_ws_outside_inline_code(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    let Some(bt) = trimmed
+        .contains('`')
+        .then(|| LineBacktickIndex::build(bytes, 0, bytes.len()))
+        .flatten()
+    else {
+        return trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    };
+    let mut out = String::with_capacity(trimmed.len());
+    let mut pending_space = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let flush_space = |pending: &mut bool, dst: &mut String| {
+            if *pending && !dst.is_empty() {
+                dst.push(' ');
+            }
+            *pending = false;
+        };
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+            flush_space(&mut pending_space, &mut out);
+            out.push_str(&trimmed[i..i + 2]);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let run = count_byte_run(bytes, i, b'`');
+            flush_space(&mut pending_space, &mut out);
+            if let Some(close_end) = bt.find_close(i + run, run, bytes.len()) {
+                out.push_str(&trimmed[i..close_end]);
+                i = close_end;
+            } else {
+                out.push_str(&trimmed[i..i + run]);
+                i += run;
+            }
+            continue;
+        }
+        let ch = trimmed[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            pending_space = true;
+        } else {
+            flush_space(&mut pending_space, &mut out);
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn format_find_snippet_line(
+    section: Option<&str>,
+    snippet: &str,
+    is_markdown: bool,
+    is_literal: bool,
+) -> String {
+    let rendered_snippet = if is_literal {
+        super::format_markdown_inline_code(snippet.trim())
+    } else if !is_markdown {
+        snippet
+            .replace("\r\n", " ")
+            .replace(['\r', '\n'], " ")
+            .trim()
+            .to_string()
+    } else {
+        collapse_ws_outside_inline_code(snippet)
+    };
+    match (section, is_markdown) {
+        (Some(sec), true) => format!("\n- **{sec}**: {rendered_snippet}"),
+        (None, true) => format!("\n- {rendered_snippet}"),
+        (Some(sec), false) => format!("\n[{sec}] {rendered_snippet}"),
+        (None, false) => format!("\n- {rendered_snippet}"),
+    }
 }
 
 fn make_find_snippet(
@@ -3832,8 +3973,7 @@ fn make_find_snippet(
 ) -> (String, usize, bool) {
     let (hit_start, hit_end) = span;
     let (line_start, line_end) = scanner.bounds_for(span);
-    let raw_line = &scanner.text[line_start..line_end];
-    if raw_line.is_empty() {
+    if line_start == line_end {
         return (String::new(), line_end, false);
     }
     let rel_start = hit_start.saturating_sub(line_start);
@@ -3850,7 +3990,8 @@ fn make_find_snippet(
         if let Some((vis_line, (vis_s, vis_e))) =
             scanner.visible_line_and_span(line_start, line_end, rel_start, rel_end, defined_refs)
         {
-            let (snippet, vis_covered) = window_snippet_in_line(vis_line, vis_s, vis_e, max_bytes);
+            let (snippet, _, vis_covered) =
+                window_snippet_in_line(vis_line, vis_s, vis_e, max_bytes);
             let covered_end = if vis_covered >= vis_line.len() {
                 line_end
             } else {
@@ -3860,7 +4001,28 @@ fn make_find_snippet(
         }
     }
     let raw_line = &scanner.text[line_start..line_end];
-    let (snippet, rel_covered) = window_snippet_in_line(raw_line, rel_start, rel_end, max_bytes);
+    let (snippet, win_start, rel_covered) =
+        window_snippet_in_line(raw_line, rel_start, rel_end, max_bytes);
+    if is_markdown && !is_literal && raw_line.contains('`') {
+        let (containing, straddles_win_start) =
+            inspect_inline_code_for_window(raw_line, rel_start, rel_end, win_start);
+        if let Some(cs) = containing {
+            if win_start > cs.open_start || rel_covered < cs.close_end || straddles_win_start {
+                let code_inner = &raw_line[cs.inner_start..cs.inner_end];
+                let (inner_snippet, _, inner_covered) = window_snippet_in_line(
+                    code_inner,
+                    rel_start - cs.inner_start,
+                    rel_end - cs.inner_start,
+                    max_bytes,
+                );
+                return (
+                    inner_snippet,
+                    line_start + cs.inner_start + inner_covered,
+                    true,
+                );
+            }
+        }
+    }
     (snippet, line_start + rel_covered, is_literal)
 }
 
@@ -4289,13 +4451,23 @@ pub(super) fn apply_find(
         .map(|&idx| regions[idx].normalized_section_label())
         .collect();
 
+    // Count matching named sections by region index so duplicate heading names count distinctly.
+    let named_section_count = matching_sections.iter().filter(|s| s.is_some()).count();
+    let header = if named_section_count > 0 {
+        format!(
+            "Found {total_matches} matches for \"{phrase}\" across {named_section_count} section(s):"
+        )
+    } else {
+        format!("Found {total_matches} matches for \"{phrase}\":")
+    };
+
     let mut scanner = LineBoundsScanner::new(content);
-    let mut dedup_matches: Vec<(usize, String, bool)> = Vec::new();
+    let mut dedup_matches: Vec<(usize, String, String)> = Vec::new();
     // Deduplicate by region index (not normalized heading string) so duplicate heading names
     // (e.g. two `## Details` sections) preserve distinct snippets.
     let mut seen_snippets: std::collections::HashSet<(usize, String, bool)> =
         std::collections::HashSet::new();
-    let mut est_snippet_bytes = 0usize;
+    let mut est_snippet_bytes = header.len().saturating_add(1);
     let mut snippets_capped = false;
     'snippet_build: for (m_pos, (&r_idx, section_label)) in matching_region_indices
         .iter()
@@ -4322,10 +4494,14 @@ pub(super) fn apply_find(
             last_covered_end = last_covered_end.max(covered_end);
             let key = (r_idx, snippet.clone(), is_literal);
             if seen_snippets.insert(key) {
-                let sec_overhead = section_label.as_deref().map_or(4, |s| s.len() + 8)
-                    + usize::from(is_literal) * 2;
-                est_snippet_bytes = est_snippet_bytes.saturating_add(sec_overhead + snippet.len());
-                dedup_matches.push((m_pos, snippet, is_literal));
+                let rendered_line = format_find_snippet_line(
+                    section_label.as_deref(),
+                    &snippet,
+                    is_markdown,
+                    is_literal,
+                );
+                est_snippet_bytes = est_snippet_bytes.saturating_add(rendered_line.len());
+                dedup_matches.push((m_pos, snippet, rendered_line));
             }
         }
     }
@@ -4514,15 +4690,6 @@ pub(super) fn apply_find(
     }
 
     // 3) Snippet fallback bounded by budget with exact total_matches header.
-    // Count matching named sections by region index so duplicate heading names count distinctly.
-    let named_section_count = matching_sections.iter().filter(|s| s.is_some()).count();
-    let header = if named_section_count > 0 {
-        format!(
-            "Found {total_matches} matches for \"{phrase}\" across {named_section_count} section(s):"
-        )
-    } else {
-        format!("Found {total_matches} matches for \"{phrase}\":")
-    };
     let mut out = String::new();
     let mut delivered_matches: Vec<super::FindMatch> = Vec::new();
     let total_dedup = dedup_matches.len();
@@ -4569,28 +4736,8 @@ pub(super) fn apply_find(
     };
 
     let mut line_starts: Vec<usize> = Vec::new();
-    for (m_pos, snippet, is_literal) in dedup_matches {
+    for (m_pos, snippet, line) in dedup_matches {
         let section = &matching_sections[m_pos];
-        let single_line_snippet = if is_literal || !is_markdown {
-            snippet
-                .replace("\r\n", " ")
-                .replace(['\r', '\n'], " ")
-                .trim()
-                .to_string()
-        } else {
-            snippet.split_whitespace().collect::<Vec<_>>().join(" ")
-        };
-        let rendered_snippet = if is_literal {
-            Cow::Owned(super::format_markdown_inline_code(&single_line_snippet))
-        } else {
-            Cow::Borrowed(single_line_snippet.as_str())
-        };
-        let line = match (section, is_markdown) {
-            (Some(sec), true) => format!("\n- **{sec}**: {rendered_snippet}"),
-            (None, true) => format!("\n- {rendered_snippet}"),
-            (Some(sec), false) => format!("\n[{sec}] {rendered_snippet}"),
-            (None, false) => format!("\n- {rendered_snippet}"),
-        };
         if out.len() + line.len() > budget {
             truncated = true;
             break;
@@ -9819,5 +9966,148 @@ fn round9_optimistic_snippet_packing_frontmatter_protection_and_literal_spaces()
             && spaces_doc.content.contains("`beta two  spaces two`"),
         "literal code snippets must preserve consecutive spaces:\n{}",
         spaces_doc.content
+    );
+}
+
+#[test]
+fn round10_exact_snippet_budgeting_and_inline_code_snippet_protection() {
+    use super::{extract_document, ExtractOptions};
+    use ::url::Url;
+
+    let url = Url::parse("https://example.org/log").unwrap();
+
+    // 1. 800 `ERR 000..799` lines + 200 normal lines under `text/plain` total 8,029 rendered bytes,
+    //    which fit completely inside an 8,192-byte budget without false truncation.
+    let mut log_body = String::new();
+    for i in 0..800 {
+        log_body.push_str(&format!("ERR {i:03}\n"));
+    }
+    for i in 0..200 {
+        log_body.push_str(&format!("normal line {i:03} with extra padding text\n"));
+    }
+    let log_doc = extract_document(
+        &log_body,
+        &url,
+        Some("text/plain"),
+        &ExtractOptions {
+            find: Some("ERR".into()),
+            max_bytes: Some(8192),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let log_fr = log_doc.find_result.as_ref().unwrap();
+    assert_eq!(log_fr.total_matches, 800, "{log_fr:?}");
+    assert!(!log_doc.truncated, "len={}", log_doc.content.len());
+    assert!(log_doc.content.len() <= 8192);
+    assert_eq!(log_doc.content.matches("\n- ERR ").count(), 800);
+    assert!(log_doc.content.contains("- ERR 799"));
+
+    // 2. Inline code spans on prose lines preserve interior multi-space runs in snippet fallback.
+    let mut inline_spaces = String::from("Lead `alpha two  spaces one` end.\n");
+    for _ in 0..15 {
+        inline_spaces.push_str("Filler prose line inside the same paragraph block.\n");
+    }
+    inline_spaces.push_str("Tail `beta two  spaces two` end.\n");
+    let inline_spaces_doc = extract_document(
+        &inline_spaces,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            find: Some("two  spaces".into()),
+            max_bytes: Some(150),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inline_spaces_fr = inline_spaces_doc.find_result.as_ref().unwrap();
+    assert_eq!(inline_spaces_fr.total_matches, 2, "{inline_spaces_doc:?}");
+    assert!(!inline_spaces_fr.expanded, "{inline_spaces_doc:?}");
+    assert!(!inline_spaces_doc.truncated, "{inline_spaces_doc:?}");
+    assert!(
+        inline_spaces_doc
+            .content
+            .contains("`alpha two  spaces one`")
+            && inline_spaces_doc.content.contains("`beta two  spaces two`"),
+        "inline code spans in prose snippets must preserve multi-space runs:\n{}",
+        inline_spaces_doc.content
+    );
+
+    // 3. Long inline-code spans exceeding `MAX_FIND_SNIPPET_BYTES` whose snippet window clips
+    //    opening/closing backticks must rewrap in backticks so `--no-links` keeps both hits.
+    let pad = "x".repeat(160);
+    let long_inline = format!(
+        "See `{pad} callbacks[i](payload) {pad}` first.\n\nSee `{pad} handlers[j](payload) {pad}` second.\n"
+    );
+    let clipped_doc = extract_document(
+        &long_inline,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            include_links: false,
+            find: Some("payload".into()),
+            max_bytes: Some(600),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let clipped_fr = clipped_doc.find_result.as_ref().unwrap();
+    assert_eq!(clipped_fr.total_matches, 2, "{clipped_doc:?}");
+    assert!(!clipped_fr.expanded, "{clipped_doc:?}");
+    assert!(!clipped_doc.truncated, "{clipped_doc:?}");
+    let clipped_reextracted = extract_document(
+        &clipped_doc.content,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            include_links: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        clipped_reextracted
+            .content
+            .contains("callbacks[i](payload)")
+            && clipped_reextracted.content.contains("handlers[j](payload)"),
+        "re-extracting clipped inline-code snippets under --no-links lost payload:\n{}",
+        clipped_reextracted.content
+    );
+
+    // 4. An earlier inline-code span straddled by `win_start` must not leave a stray closing
+    //    backtick that inverts backtick parity around `callbacks[i](payload)` / `handlers[j](payload)`.
+    let earlier_code = "z".repeat(220);
+    let straddled = format!(
+        "`{earlier_code}` prose `lead callbacks[i](payload) tail`\n\n`{earlier_code}` prose `lead handlers[j](payload) tail`\n"
+    );
+    let prose_clipped = extract_document(
+        &straddled,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            include_links: false,
+            find: Some("payload".into()),
+            max_bytes: Some(250),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(prose_clipped.find_result.as_ref().unwrap().total_matches, 2);
+    assert!(!prose_clipped.truncated, "{prose_clipped:?}");
+    let prose_reextracted = extract_document(
+        &prose_clipped.content,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            include_links: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        prose_reextracted.content.contains("callbacks[i](payload)")
+            && prose_reextracted.content.contains("handlers[j](payload)"),
+        "re-extracting straddled inline-code snippets lost payload:\n{}",
+        prose_reextracted.content
     );
 }

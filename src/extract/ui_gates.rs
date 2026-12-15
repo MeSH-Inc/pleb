@@ -413,6 +413,7 @@ pub fn format_ui_gates_cue_with_details(
 
 pub(crate) struct DisclosurePlan {
     unresolved_trigger: bool,
+    pub(crate) reveal_capped: bool,
     pub(crate) baseline_root_id: Option<NodeId>,
     pub(crate) rescued_panels: HashMap<NodeId, RescuedPanelMeta>,
     pub(crate) pending_gates: Vec<PendingUiGate>,
@@ -542,6 +543,7 @@ pub(crate) fn plan_disclosures_and_gates(
     if !matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
         return DisclosurePlan {
             unresolved_trigger: false,
+            reveal_capped: false,
             baseline_root_id: None,
             rescued_panels: HashMap::new(),
             pending_gates: Vec::new(),
@@ -1199,8 +1201,11 @@ pub(crate) fn plan_disclosures_and_gates(
         }
     }
 
+    let reveal_capped = pending_gates.iter().any(|g| g.capped);
+
     DisclosurePlan {
         unresolved_trigger,
+        reveal_capped,
         baseline_root_id: Some(baseline_root_id),
         rescued_panels,
         pending_gates,
@@ -2429,4 +2434,127 @@ fn css_disclosures_require_a_live_unambiguous_neighbor() {
             "<div style='height:0;opacity:0'>Cloaked content</div>"
         ));
     }
+}
+
+#[test]
+fn round10_capped_reveal_marks_source_incomplete_and_refuses_false_certified_absent() {
+    use crate::extract::{extract_document, ExtractOptions};
+    use url::Url;
+
+    let url = Url::parse("https://docs.example.org/faq").unwrap();
+    let build_faq = |count: usize, needle_panel: Option<usize>| {
+        let mut html = String::from("<!doctype html><html><body><main><h1>FAQ</h1>");
+        for idx in 1..=count {
+            let body = if needle_panel == Some(idx) {
+                format!("Panel {idx} contains capybara details.")
+            } else {
+                format!("Panel {idx} routine answer text.")
+            };
+            html.push_str(&format!(
+                "<button aria-expanded=\"false\" aria-controls=\"p{idx}\">Question {idx}</button>\
+                 <div id=\"p{idx}\" hidden><p>{body}</p></div>"
+            ));
+        }
+        html.push_str("</main></body></html>");
+        html
+    };
+
+    // 1. 33 in-landmark disclosures with `capybara` exclusively in panel 33 (beyond MAX_EXPANDED_PANELS=32):
+    //    must mark `ui_gates[0].capped`, `source_incomplete`, `complete == false`, `certified_absent == false`.
+    let html_33_tail = build_faq(33, Some(33));
+    for format in [OutputFormat::Markdown, OutputFormat::Text] {
+        let doc = extract_document(
+            &html_33_tail,
+            &url,
+            Some("text/html"),
+            &ExtractOptions {
+                format,
+                reveal: RevealPolicy::Disclosures,
+                find: Some("capybara".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            doc.ui_gates.first().is_some_and(|g| g.capped),
+            "format={format:?} expected ui_gates[0].capped == true: {:?}",
+            doc.ui_gates
+        );
+        assert!(doc.source_incomplete, "format={format:?} {doc:?}");
+        let fr = doc.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 0, "format={format:?} {fr:?}");
+        assert!(!fr.complete, "format={format:?} {fr:?}");
+        assert!(!fr.certified_absent, "format={format:?} {fr:?}");
+    }
+
+    // 2. Moving `capybara` to panel 32 finds 1 match (while still marking source_incomplete for panel 33).
+    let html_33_at_32 = build_faq(33, Some(32));
+    let found_32 = extract_document(
+        &html_33_at_32,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            reveal: RevealPolicy::Disclosures,
+            find: Some("capybara".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(found_32.find_result.as_ref().unwrap().total_matches, 1);
+
+    // 3. <= 32 panels expands completely with `source_incomplete == false` and exact `complete == true`.
+    let html_32_absent = build_faq(32, None);
+    let doc_32 = extract_document(
+        &html_32_absent,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            reveal: RevealPolicy::Disclosures,
+            find: Some("capybara".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!doc_32.source_incomplete, "{doc_32:?}");
+    let fr_32 = doc_32.find_result.as_ref().unwrap();
+    assert!(fr_32.complete, "{fr_32:?}");
+    assert!(fr_32.certified_absent, "{fr_32:?}");
+
+    // 4. Even when > MAX_UI_GATES (16) separate disclosure sections exist so the capped gate is
+    //    truncated from `ui_gates`, `source_incomplete` is still preserved from the full plan.
+    let mut html_many_sections = String::from("<!doctype html><html><body><main><h1>Docs</h1>");
+    let mut idx = 0usize;
+    for sec in 1..=18 {
+        html_many_sections.push_str(&format!("<h2>Section {sec}</h2>"));
+        for _ in 0..2 {
+            idx += 1;
+            let body = if idx == 36 {
+                "Hidden capybara beyond gate descriptor cap."
+            } else {
+                "Standard disclosure answer."
+            };
+            html_many_sections.push_str(&format!(
+                "<button aria-expanded=\"false\" aria-controls=\"s{idx}\">Item {idx}</button>\
+                 <div id=\"s{idx}\" hidden><p>{body}</p></div>"
+            ));
+        }
+    }
+    html_many_sections.push_str("</main></body></html>");
+    let many_doc = extract_document(
+        &html_many_sections,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            reveal: RevealPolicy::Disclosures,
+            find: Some("capybara".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(many_doc.source_incomplete, "{many_doc:?}");
+    let many_fr = many_doc.find_result.as_ref().unwrap();
+    assert!(
+        !many_fr.complete && !many_fr.certified_absent,
+        "{many_fr:?}"
+    );
 }
