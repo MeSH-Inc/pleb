@@ -134,8 +134,20 @@ fn render_parsed_feed(
     let total = feed.total_entries;
     let (parts, any_omitted) = match options.format {
         // Fragments are compacted separately so adjacent equal entry titles survive.
-        OutputFormat::Markdown => render_feed_markdown(&feed, page_url, &inner, prefer_full_body),
-        OutputFormat::Text => render_feed_text(&feed, page_url, &inner, prefer_full_body),
+        OutputFormat::Markdown => render_feed_markdown(
+            &feed,
+            page_url,
+            &inner,
+            prefer_full_body,
+            options.find.as_deref(),
+        ),
+        OutputFormat::Text => render_feed_text(
+            &feed,
+            page_url,
+            &inner,
+            prefer_full_body,
+            options.find.as_deref(),
+        ),
         OutputFormat::Html | OutputFormat::Axtree => unreachable!(),
     };
     let header = parts.len() - feed.items.len();
@@ -467,34 +479,39 @@ struct BodyCoverage {
     urls: std::collections::HashSet<String>,
 }
 
-fn strip_list_marker_prefix(line: &str) -> &str {
-    let trimmed = line.trim_start();
-    if let Some(rest) = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .or_else(|| trimmed.strip_prefix("+ "))
-    {
-        return rest;
-    }
-    let bytes = trimmed.as_bytes();
-    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    if (1..=2).contains(&digits)
-        && matches!(bytes.get(digits), Some(b'.' | b')'))
-        && bytes.get(digits + 1) == Some(&b' ')
-    {
-        return &trimmed[digits + 2..];
-    }
-    trimmed
+fn is_gfm_table_delimiter_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && trimmed.contains('-')
+        && trimmed.contains('|')
+        && trimmed
+            .bytes()
+            .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
 }
 
-fn strip_ascii_ci_suffix<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    if s.len() >= suffix.len() {
-        let cut = s.len() - suffix.len();
-        if s.is_char_boundary(cut) && s[cut..].eq_ignore_ascii_case(suffix) {
-            return Some(&s[..cut]);
+fn strip_markdown_block_prefix(mut line: &str) -> Option<&str> {
+    loop {
+        line = line.trim_start();
+        if line.is_empty()
+            || super::markdown::is_thematic_break(line, false)
+            || is_gfm_table_delimiter_line(line)
+            || super::markdown::is_empty_atx_heading(line)
+        {
+            return None;
         }
+        if let Some(rest) = line.strip_prefix('>') {
+            line = rest;
+            continue;
+        }
+        if let Some(rest) = super::focus::strip_list_marker(line) {
+            line = rest;
+            continue;
+        }
+        if let Some((_, _, heading_text)) = super::markdown::split_atx_heading(line) {
+            return Some(heading_text);
+        }
+        return Some(line);
     }
-    None
 }
 
 fn normalized_coverage_tokens(
@@ -502,18 +519,7 @@ fn normalized_coverage_tokens(
     markdown: bool,
     strip_teaser_tail: bool,
 ) -> Vec<String> {
-    const TEASER_SUFFIXES: &[&str] = &[
-        "[…]",
-        "[...]",
-        "[&#8230;]",
-        "[&#x2026;]",
-        "[&hellip;]",
-        "…",
-        "...",
-        "&#8230;",
-        "&#x2026;",
-        "&hellip;",
-    ];
+    const TEASER_SUFFIXES: &[&str] = &["[…]", "[...]", "…", "..."];
     let visible = if markdown {
         super::focus::markdown_visible_text_cow(rendered)
     } else {
@@ -525,7 +531,7 @@ fn normalized_coverage_tokens(
             let trimmed = text.trim_end();
             let stripped = TEASER_SUFFIXES
                 .iter()
-                .find_map(|suffix| strip_ascii_ci_suffix(trimmed, suffix));
+                .find_map(|suffix| trimmed.strip_suffix(suffix));
             match stripped {
                 Some(rest) if rest.len() < text.len() => text = rest,
                 _ => break,
@@ -534,8 +540,22 @@ fn normalized_coverage_tokens(
     }
     let mut tokens = Vec::new();
     for line in text.lines() {
-        let content = strip_list_marker_prefix(line);
-        tokens.extend(content.split_whitespace().map(str::to_ascii_lowercase));
+        if markdown {
+            let Some(content) = strip_markdown_block_prefix(line) else {
+                continue;
+            };
+            let is_table_row = content.starts_with('|') && content.ends_with('|');
+            tokens.extend(
+                content
+                    .split_whitespace()
+                    .filter(|tok| !(is_table_row && tok.bytes().all(|b| b == b'|')))
+                    .map(str::to_ascii_lowercase),
+            );
+        } else {
+            let trimmed = line.trim_start();
+            let content = super::focus::strip_list_marker(trimmed).unwrap_or(trimmed);
+            tokens.extend(content.split_whitespace().map(str::to_ascii_lowercase));
+        }
     }
     tokens
 }
@@ -613,8 +633,10 @@ fn select_and_render_item_body(
     item: &FeedItem,
     prefer_full_body: bool,
     markdown: bool,
+    find_query: Option<&str>,
     mut render: impl FnMut(&FeedBody) -> String,
 ) -> (String, bool) {
+    let find_query = find_query.map(str::trim).filter(|q| !q.is_empty());
     let ordered: [(bool, Option<&FeedBody>); 3] = if prefer_full_body || item.prefer_content_primary
     {
         [
@@ -651,6 +673,7 @@ fn select_and_render_item_body(
     let mut before_primary: Vec<String> = Vec::new();
     let mut after_primary: Vec<String> = Vec::new();
     let mut primary_cov: Option<BodyCoverage> = None;
+    let mut primary_has_find_match: Option<bool> = None;
     let mut kept_extra_covs: Vec<(String, BodyCoverage)> = Vec::new();
     let mut omitted = false;
 
@@ -683,7 +706,19 @@ fn select_and_render_item_body(
             .iter()
             .any(|(kept, cov)| cov.covers(kept, &other_rendered, &other_tokens, &other_urls));
         if covered {
-            continue;
+            let preserve_find_match = prefer_full_body
+                && find_query.is_some_and(|query| {
+                    super::focus::has_find_match(&other_rendered, query, markdown)
+                        && !(*primary_has_find_match.get_or_insert_with(|| {
+                            super::focus::has_find_match(&primary_rendered, query, markdown)
+                        }) || before_primary
+                            .iter()
+                            .chain(&after_primary)
+                            .any(|kept| super::focus::has_find_match(kept, query, markdown)))
+                });
+            if !preserve_find_match {
+                continue;
+            }
         }
         if prefer_full_body {
             if primary_idx + 1 + rel_idx + 1 < ordered.len() {
@@ -716,6 +751,7 @@ fn render_feed_markdown(
     page_url: &Url,
     options: &ExtractOptions,
     prefer_full_body: bool,
+    find_query: Option<&str>,
 ) -> (Vec<String>, bool) {
     let mut parts: Vec<String> = Vec::new();
     let mut any_omitted = false;
@@ -758,11 +794,16 @@ fn render_feed_markdown(
             section.push_str(&format!("\n*{published}*"));
         }
 
-        let (rendered_body, omitted_full) =
-            select_and_render_item_body(item, prefer_full_body, true, |body| match body {
+        let (rendered_body, omitted_full) = select_and_render_item_body(
+            item,
+            prefer_full_body,
+            true,
+            find_query,
+            |body| match body {
                 FeedBody::Html(html) => clean_fragment_markdown(html, true, page_url, options),
                 FeedBody::Plain(text) => clean_fragment_markdown(text, false, page_url, options),
-            });
+            },
+        );
         any_omitted |= omitted_full;
         if !rendered_body.is_empty() {
             section.push_str("\n\n");
@@ -785,6 +826,7 @@ fn render_feed_text(
     page_url: &Url,
     options: &ExtractOptions,
     prefer_full_body: bool,
+    find_query: Option<&str>,
 ) -> (Vec<String>, bool) {
     let mut parts: Vec<String> = Vec::new();
     let mut any_omitted = false;
@@ -811,11 +853,16 @@ fn render_feed_text(
         if let Some(published) = &item.published {
             lines.push(published.clone());
         }
-        let (text, omitted_full) =
-            select_and_render_item_body(item, prefer_full_body, false, |body| match body {
+        let (text, omitted_full) = select_and_render_item_body(
+            item,
+            prefer_full_body,
+            false,
+            find_query,
+            |body| match body {
                 FeedBody::Html(html) => clean_fragment_text(html, true),
                 FeedBody::Plain(plain) => clean_fragment_text(plain, false),
-            });
+            },
+        );
         any_omitted |= omitted_full;
         if !text.is_empty() {
             if prefer_full_body {
@@ -842,7 +889,7 @@ fn clean_fragment_markdown(
     if trimmed.is_empty() {
         return String::new();
     }
-    let body = if may_be_html && looks_like_html_fragment(trimmed) {
+    let body = if may_be_html && (looks_like_html_fragment(trimmed) || trimmed.contains('&')) {
         let wrapped = format!("<html><body>{trimmed}</body></html>");
         let (md, _, _) = ParsedHtml::parse(&wrapped).into_markdown_with_gates(
             ExtractionScope::Clean,
@@ -864,7 +911,7 @@ fn clean_fragment_text(fragment: &str, may_be_html: bool) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if may_be_html && looks_like_html_fragment(trimmed) {
+    if may_be_html && (looks_like_html_fragment(trimmed) || trimmed.contains('&')) {
         let wrapped = format!("<html><body>{trimmed}</body></html>");
         ParsedHtml::parse(&wrapped)
             .into_plain_text(ExtractionScope::Clean)
@@ -3046,11 +3093,11 @@ More details.</content>
             assert!(found.content.contains(summary), "query={query} {found:?}");
         }
 
-        // 4. Case-insensitive hex/named ellipsis teaser suffixes still deduplicate cleanly.
+        // 4. Hex/named HTML5 ellipsis teaser entities decode cleanly and deduplicate.
         for teaser in [
             "<![CDATA[We shipped offline sync for mobile clients [&#x2026;]]]>",
             "<![CDATA[We shipped offline sync for mobile clients [&#X2026;]]]>",
-            "<![CDATA[We shipped offline sync for mobile clients &HELLIP;]]>",
+            "<![CDATA[We shipped offline sync for mobile clients &hellip;]]>",
         ] {
             let rss = format!(
                 r#"<?xml version="1.0"?>
@@ -3073,6 +3120,210 @@ More details.</content>
             )
             .unwrap();
             assert!(!ord.source_incomplete, "teaser={teaser:?} {ord:?}");
+        }
+    }
+
+    #[test]
+    fn round8_feed_entities_markdown_block_coverage_and_find_protection() {
+        let url = Url::parse("https://blog.example.org/feed.xml").unwrap();
+
+        // 1. RSS with heading and blockquote between sentences deduplicates cleanly.
+        let rss_blocks = r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Eng Blog</title>
+    <item>
+      <title>Sync</title>
+      <description><![CDATA[We shipped sync. Details The mobile clients [&#8230;]]]></description>
+      <content:encoded><![CDATA[<p>We shipped sync.</p><h2>Details</h2><blockquote><p>The mobile clients across iOS and Android.</p></blockquote>]]></content:encoded>
+    </item>
+  </channel>
+</rss>"#;
+        let blocks_ord = extract_feed(
+            rss_blocks,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(!blocks_ord.source_incomplete, "{blocks_ord:?}");
+        let blocks_find = crate::extract::extract_document(
+            rss_blocks,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions {
+                find: Some("The mobile clients".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!blocks_find.source_incomplete, "{blocks_find:?}");
+        assert_eq!(
+            blocks_find.find_result.as_ref().unwrap().total_matches,
+            1,
+            "{blocks_find:?}"
+        );
+
+        // Also verify table + hr + ordered list (>99) block markers deduplicate cleanly.
+        let rss_table = r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Eng Blog</title>
+    <item>
+      <title>Matrix</title>
+      <description><![CDATA[Name Role Alice Admin]]></description>
+      <content:encoded><![CDATA[<table><tr><th>Name</th><th>Role</th></tr><tr><td>Alice</td><td>Admin</td></tr></table><hr><ol start="100"><li>Note</li></ol>]]></content:encoded>
+    </item>
+  </channel>
+</rss>"#;
+        let table_ord = extract_feed(
+            rss_table,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(!table_ord.source_incomplete, "{table_ord:?}");
+
+        // 2. Tagless HTML entities in WordPress/Hugo/Jekyll teasers decode cleanly in Markdown
+        //    and plain-text outputs, match decoded `--find` queries, and deduplicate teasers.
+        let rss_entities = r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>WP Blog</title>
+    <item>
+      <title>Entities</title>
+      <description><![CDATA[We can&#8217;t ship &#8230; [&#8230;]]]></description>
+      <content:encoded><![CDATA[<p>We can&#8217;t ship yet. Don&rsquo;t ship &ldquo;offline&rdquo; yet. Q&amp;A with AT&amp;T engineers.</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Tagless Only</title>
+      <description><![CDATA[Don&rsquo;t ship &ldquo;offline&rdquo; yet. Q&amp;A with AT&amp;T engineers.]]></description>
+    </item>
+  </channel>
+</rss>"#;
+        for fmt in [OutputFormat::Markdown, OutputFormat::Text] {
+            let doc = extract_feed(
+                rss_entities,
+                &url,
+                Some("application/rss+xml"),
+                &ExtractOptions {
+                    format: fmt,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(!doc.source_incomplete, "fmt={fmt:?} {doc:?}");
+            assert!(
+                doc.content.contains("We can\u{2019}t ship"),
+                "fmt={fmt:?} {}",
+                doc.content
+            );
+            assert!(
+                doc.content
+                    .contains("Don\u{2019}t ship \u{201c}offline\u{201d} yet."),
+                "fmt={fmt:?} {}",
+                doc.content
+            );
+            assert!(
+                doc.content.contains("Q&A with AT&T engineers"),
+                "fmt={fmt:?} {}",
+                doc.content
+            );
+            assert!(
+                !doc.content.contains("&#8217;"),
+                "fmt={fmt:?} {}",
+                doc.content
+            );
+            assert!(
+                !doc.content.contains("&rsquo;"),
+                "fmt={fmt:?} {}",
+                doc.content
+            );
+            assert!(
+                !doc.content.contains("&amp;"),
+                "fmt={fmt:?} {}",
+                doc.content
+            );
+        }
+        for (query, expected) in [("Don\u{2019}t ship", 2), ("AT&T", 2)] {
+            let found = crate::extract::extract_document(
+                rss_entities,
+                &url,
+                Some("application/rss+xml"),
+                &ExtractOptions {
+                    find: Some(query.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let fr = found.find_result.as_ref().unwrap();
+            assert_eq!(fr.total_matches, expected, "query={query:?} {found:?}");
+            assert!(!fr.certified_absent, "query={query:?} {fr:?}");
+        }
+        // Teaser deduplication does not double-count matches already present in primary body.
+        let wp_dup_find = crate::extract::extract_document(
+            rss_entities,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions {
+                find: Some("We can\u{2019}t ship".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            wp_dup_find.find_result.as_ref().unwrap().total_matches,
+            1,
+            "{wp_dup_find:?}"
+        );
+
+        // 3. Astra P0-1: `--find` never falsely certifies an alternate body's exact match absent
+        //    when token coverage collapses structural separators (e.g. list breaks).
+        let json_protocols = serde_json::json!({
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Protocols",
+            "items": [{
+                "id": "1",
+                "title": "Transports",
+                "summary": "Supported protocols: HTTP SSH",
+                "content_html": "<p>Supported protocols:</p><ul><li>HTTP</li><li>SSH</li></ul>"
+            }]
+        })
+        .to_string();
+        for fmt in [OutputFormat::Markdown, OutputFormat::Text] {
+            let found = crate::extract::extract_document(
+                &json_protocols,
+                &url,
+                Some("application/feed+json"),
+                &ExtractOptions {
+                    format: fmt,
+                    find: Some("HTTP SSH".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let fr = found.find_result.as_ref().unwrap();
+            assert_eq!(fr.total_matches, 1, "fmt={fmt:?} {found:?}");
+            assert!(!fr.certified_absent, "fmt={fmt:?} {fr:?}");
+
+            // Query already matched in primary body does not duplicate the summary.
+            let primary_hit = crate::extract::extract_document(
+                &json_protocols,
+                &url,
+                Some("application/feed+json"),
+                &ExtractOptions {
+                    format: fmt,
+                    find: Some("HTTP".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                primary_hit.find_result.as_ref().unwrap().total_matches,
+                1,
+                "fmt={fmt:?} {primary_hit:?}"
+            );
         }
     }
 }

@@ -2640,9 +2640,9 @@ fn render_markdown_table<'a>(
         }
     }
 
-    let push_row = |out: &mut String, cells: &[(bool, String)]| {
+    let push_row = |out: &mut String, cells: &[(bool, String)], width: usize| {
         out.push('|');
-        for c in 0..max_cols {
+        for c in 0..width {
             out.push(' ');
             if let Some((bold, text)) = cells.get(c) {
                 if *bold && !text.is_empty() {
@@ -2679,12 +2679,18 @@ fn render_markdown_table<'a>(
     if (opts.full && (has_any_th || has_any_thead) && !row0_col_header)
         || (!opts.full && rows.get(first).is_some_and(|row| !row.column_header()))
     {
-        push_row(&mut out, &[]);
+        push_row(&mut out, &[], max_cols);
         push_sep(&mut out);
     }
     for (idx, row) in grid.iter().enumerate().skip(first) {
-        push_row(&mut out, row);
-        if idx == first && rows[idx].column_header() {
+        let is_header = idx == first && rows[idx].column_header();
+        let width = if is_header {
+            max_cols
+        } else {
+            row.len().max(1)
+        };
+        push_row(&mut out, row, width);
+        if is_header {
             push_sep(&mut out);
         }
     }
@@ -3245,5 +3251,43 @@ mod tests {
             "padded ARIA roles must produce a standard header-backed pipe table and drop duplicate combobox picker:\n{}",
             doc.content
         );
+    }
+
+    #[test]
+    fn sparse_html_table_scales_linearly_without_trailing_empty_cell_padding() {
+        let base = Url::parse("https://docs.example.org/sparse").unwrap();
+        let render_sparse = |n: usize| -> String {
+            let mut html = String::from("<!doctype html><html><body><main><table><tr>");
+            for i in 0..n {
+                html.push_str(&format!("<th>col{i}</th>"));
+            }
+            html.push_str("</tr>");
+            for i in 0..n {
+                html.push_str(&format!("<tr><td>item{i}</td></tr>"));
+            }
+            html.push_str("</table></main></body></html>");
+            extract_document(&html, &base, Some("text/html"), &ExtractOptions::default())
+                .expect("extract sparse table")
+                .content
+        };
+
+        let out_128 = render_sparse(128);
+        let out_256 = render_sparse(256);
+
+        assert!(
+            out_256.len() < 25_000,
+            "sparse 256-col table expanded unexpectedly to {} bytes",
+            out_256.len()
+        );
+        // Doubling N should scale roughly linearly (~2x), nowhere near quadratic (~4x).
+        assert!(
+            out_256.len() < out_128.len() * 3,
+            "expected linear scaling: len(128)={}, len(256)={}",
+            out_128.len(),
+            out_256.len()
+        );
+        assert!(out_256.contains("| item0 |\n"));
+        assert!(out_256.contains("| item255 |"));
+        assert!(out_256.contains("| col0 | col1 |"));
     }
 }

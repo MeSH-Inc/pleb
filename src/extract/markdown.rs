@@ -314,10 +314,15 @@ fn rewind_before_fence(
 /// code block according to CommonMark rules (shared with `MarkdownCodeTracker`).
 pub(crate) fn open_fence_info_at(md: &str, cut: usize) -> Option<ActiveOpenFence> {
     let cut = floor_char_boundary(md, cut.min(md.len()));
+    let fm_end =
+        super::native_markdown::parse_leading_frontmatter(md).map_or(0, |fm| fm.end_offset);
+    if cut <= fm_end {
+        return None;
+    }
     let mut tracker = MarkdownCodeTracker::default();
-    let mut offset = 0usize;
+    let mut offset = fm_end;
 
-    for raw_line in md.split_inclusive('\n') {
+    for raw_line in md[fm_end..].split_inclusive('\n') {
         let line_start = offset;
         let line_end = offset + raw_line.len();
         offset = line_end;
@@ -363,18 +368,35 @@ struct CompactTableRow {
 }
 
 /// Build the reopening fence prefix when slicing into an active fenced code block at `start`.
-/// When `start` lands mid-line inside a container-nested fence (blockquote or list item),
-/// append `fence.closing_prefix` so the resumed line remains inside the enclosing container.
+/// Prepends any enclosing list-container preamble needed so a list-continuation fence opener
+/// parses as a fenced code block at column 0, and appends `fence.closing_prefix` when `start`
+/// lands mid-line inside a container-nested fence so the resumed line remains inside the container.
 pub(crate) fn reopen_fence_prefix<'a>(
     text: &'a str,
     fence: &ActiveOpenFence,
     start: usize,
 ) -> Cow<'a, str> {
     let open_line = &text[fence.open_line_start..fence.open_line_end];
-    if !fence.closing_prefix.is_empty() && start > 0 && text.as_bytes()[start - 1] != b'\n' {
-        Cow::Owned(format!("{open_line}{}", fence.closing_prefix))
-    } else {
+    let need_mid_line =
+        !fence.closing_prefix.is_empty() && start > 0 && text.as_bytes()[start - 1] != b'\n';
+    if fence.container_preamble.is_empty() && !need_mid_line {
         Cow::Borrowed(open_line)
+    } else {
+        let mut out = String::with_capacity(
+            fence.container_preamble.len()
+                + open_line.len()
+                + if need_mid_line {
+                    fence.closing_prefix.len()
+                } else {
+                    0
+                },
+        );
+        out.push_str(&fence.container_preamble);
+        out.push_str(open_line);
+        if need_mid_line {
+            out.push_str(&fence.closing_prefix);
+        }
+        Cow::Owned(out)
     }
 }
 
@@ -460,14 +482,14 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
         let col_count = kept_rows[0].cells.len();
         let keep_cols: Option<Vec<bool>> = if has_data_row
             && col_count >= 2
-            && kept_rows.iter().all(|r| r.cells.len() == col_count)
+            && kept_rows.iter().all(|r| r.cells.len() <= col_count)
         {
             let col_empty: Vec<bool> = (0..col_count)
                 .map(|c| {
                     kept_rows
                         .iter()
                         .filter(|r| !r.is_sep)
-                        .all(|r| r.cells[c].is_empty())
+                        .all(|r| r.cells.get(c).is_none_or(String::is_empty))
                 })
                 .collect();
             let empty_count = col_empty.iter().filter(|&&e| e).count();
@@ -507,6 +529,9 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
                 }
                 line.push(' ');
                 line.push_str(cell);
+                line.push_str(" |");
+            }
+            if line.len() == 1 {
                 line.push_str(" |");
             }
             out.push(Cow::Owned(line));
@@ -653,7 +678,7 @@ pub(super) fn is_empty_atx_heading(line: &str) -> bool {
 
 pub(super) fn is_thematic_break(line: &str, allow_setext_dash: bool) -> bool {
     let t = line.trim();
-    let Some(m) = t.bytes().find(|b| !b.is_ascii_whitespace()) else {
+    let Some(m) = t.bytes().next() else {
         return false;
     };
     matches!(m, b'*' | b'-' | b'_')
@@ -840,8 +865,10 @@ pub(crate) enum FenceLine {
 /// Returns the text that closes a code fence left open at the end of `prefix` (a newline when
 /// needed, then the fence), or an empty string when every fence is closed.
 pub(crate) fn fence_closure(prefix: &str) -> String {
+    let fm_end =
+        super::native_markdown::parse_leading_frontmatter(prefix).map_or(0, |fm| fm.end_offset);
     let mut tracker = FenceTracker::default();
-    for line in prefix.lines() {
+    for line in prefix[fm_end..].lines() {
         tracker.step(line);
     }
     match tracker.closing_fence() {
@@ -915,6 +942,24 @@ mod tests {
         assert_eq!(
             demote_nested_headings(with_indented_comment),
             "### Intro\n\n    # comment\n    x = 1\n\n#### Details"
+        );
+    }
+
+    #[test]
+    fn round8_ragged_gfm_table_prunes_all_empty_columns_and_keeps_valid_rows() {
+        // Trailing all-empty column pruned on a ragged GFM table where body rows omit trailing cells.
+        let ragged = "| Name | Value |  |\n| --- | --- | --- |\n| Alpha |\n| Beta | 2 |";
+        assert_eq!(
+            compact_markdown(ragged),
+            "| Name | Value |\n| --- | --- |\n| Alpha |\n| Beta | 2 |"
+        );
+
+        // When 2+ all-empty columns are pruned and a preserved short row loses every cell,
+        // emit at least `| |` rather than a bare `|`.
+        let pruned_to_empty = "|  | Keep |  |\n| --- | --- | --- |\n|  |\n|  | Val |";
+        assert_eq!(
+            compact_html_markdown(pruned_to_empty, false),
+            "| Keep |\n| --- |\n| |\n| Val |"
         );
     }
 }

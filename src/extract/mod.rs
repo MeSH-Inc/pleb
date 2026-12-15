@@ -2168,13 +2168,23 @@ fn project_document(
                     let prefixed = format!("{fp}{rem}");
                     let (out, trunc, resume, delivered) =
                         markdown::truncate_markdown_with_source(&prefixed, max);
-                    (
-                        out,
-                        trunc,
-                        resume.saturating_sub(fp.len()),
-                        delivered.saturating_sub(fp.len()),
-                        delivered.min(fp.len()),
-                    )
+                    if trunc && delivered <= fp.len() {
+                        let empty_out = if max <= TRUNCATED_SUFFIX.len() {
+                            String::new()
+                        } else {
+                            let trimmed = TRUNCATED_SUFFIX.trim_start_matches('\n');
+                            trimmed[..floor_char_boundary(trimmed, max)].to_string()
+                        };
+                        (empty_out, true, 0, 0, 0)
+                    } else {
+                        (
+                            out,
+                            trunc,
+                            resume.saturating_sub(fp.len()),
+                            delivered.saturating_sub(fp.len()),
+                            delivered.min(fp.len()),
+                        )
+                    }
                 } else {
                     let (out, trunc, resume, delivered) = if options.focus.is_some() {
                         markdown::truncate_focused_markdown(rem, max)
