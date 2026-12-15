@@ -5896,8 +5896,11 @@ pub(super) fn is_nested_layout_table(table: NodeRef<'_>) -> bool {
         return true;
     }
     let mut has_nested_table = false;
+    let mut has_pre = false;
     let mut has_actions = false;
-    let mut cell_count = 0;
+    let mut nonempty_rows = 0usize;
+    let mut active_col: Option<usize> = None;
+    let mut multiple_active_cols = false;
     for section in table.children() {
         let Some(tag) = section.value().as_element().map(|e| e.name()) else {
             continue;
@@ -5914,34 +5917,53 @@ pub(super) fn is_nested_layout_table(table: NodeRef<'_>) -> bool {
             if !matches!(row.value(), Node::Element(e) if e.name() == "tr") {
                 continue;
             }
+            let mut col = 0usize;
+            let mut row_has_content = false;
             for cell in row.children() {
-                let Some(ctag) = cell.value().as_element().map(|e| e.name()) else {
+                let Some(el) = cell.value().as_element() else {
                     continue;
                 };
-                has_actions |= cell.value().as_element().is_some_and(|e| {
-                    has_class_token(e, "votelinks") || has_class_token(e, "actions")
-                });
-                cell_count += usize::from(ctag == "td");
+                let ctag = el.name();
                 if ctag == "th" {
                     return false;
                 }
-                if ctag == "td"
-                    && cell
-                        .descendants()
-                        .skip(1)
-                        .any(|d| matches!(d.value(), Node::Element(e) if e.name() == "table"))
-                {
-                    has_nested_table = true;
+                if ctag != "td" {
+                    continue;
                 }
+                has_actions |= has_class_token(el, "votelinks") || has_class_token(el, "actions");
+                let mut has_visual = false;
+                for d in cell.descendants().skip(1) {
+                    if let Some(de) = d.value().as_element() {
+                        match de.name() {
+                            "table" => has_nested_table = true,
+                            "pre" => has_pre = true,
+                            "img" | "svg" | "math" => has_visual = true,
+                            _ => {}
+                        }
+                    }
+                }
+                if has_visual || cell.text().any(|t| !t.trim().is_empty()) {
+                    row_has_content = true;
+                    match active_col {
+                        None => active_col = Some(col),
+                        Some(prev) if prev != col => multiple_active_cols = true,
+                        _ => {}
+                    }
+                }
+                col += parse_table_span_attr(el, "colspan");
+            }
+            if row_has_content {
+                nonempty_rows += 1;
             }
         }
     }
     has_nested_table
-        || cell_count == 1
+        || !multiple_active_cols
+        || (nonempty_rows == 1 && has_pre)
         || (has_actions
             && table
                 .ancestors()
-                .any(|a| matches!(a.value(),Node::Element(e) if e.name()=="table")))
+                .any(|a| matches!(a.value(), Node::Element(e) if e.name() == "table")))
 }
 
 pub(super) fn parse_table_span_attr(el: &Element, attr: &str) -> usize {

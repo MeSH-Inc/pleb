@@ -558,6 +558,23 @@ Condition 6 verdicts (0 pages lost >0.10 recall; both >0.10 F1 losers opened and
 - `1d928b60`: ΔF1 −0.274, ΔRec +0.082 — **Addition** (0 annotated lines removed; widened from partial div to full body).
 Ratio: 2 addition losers vs 15 gainers (≤ 3 limit). Holdout and open 545 subset deferred to Barrier 2.
 
+### A21. H3: unwrap 1-active-column and 1-row `<pre>` headerless layout tables (2026-12-15)
+
+Pattern (classified in §A19 across 6 of 8 dev-subset zero-scoring table pages and dozens of full-dev pages): HTML4/classic sites wrap headings, forum threads, spacer-column bios, or `<pre>` code/diff panes in headerless `<table>` elements (no `<thead>`, `<caption>`, `<tfoot>`, or `<th>`) where either all non-empty cells lie in at most one column (1-column stacks and spacer-column wrappers) or a single headerless row wraps `<pre>` blocks. `is_nested_layout_table` (`src/extract/dom.rs`) previously unwrapped only `cell_count == 1` or nested tables, emitting the rest as malformed pipe tables (`||` / `| --- |`). Fix: track `nonempty_rows` and whether more than one column index ever holds content (`multiple_active_cols`, subsuming `cell_count == 1`), unwrapping headerless tables when `!multiple_active_cols || (nonempty_rows == 1 && has_pre)`. Headered tables, 2D headerless key-value data tables, and multi-row `<pre>` tables (`git blame`) stay GFM tables. Fixtures `frontier_layout_table_one_dim_unwrapped.html` and inverse guard `frontier_data_table_headerless_2d_preserved.html` (both `ratchet`). Net +28 lines.
+
+Structure-commit dev gate against A20 (`8acf997`, `rc5-hilla2-dev` and `fine-dev-hilla2`; attempt 1 unwrapped any headerless table containing block tags, which broke 2 multi-row data tables `54aa3595` and `cb45f64a`; attempt 2 restricted to `!multiple_active_cols || (nonempty_rows == 1 && has_pre)` and passed all `docs/36` §5 conditions with zero waivers and zero discounts):
+
+| Metric | After A20 | After A21 | Delta |
+| :--- | ---: | ---: | :--- |
+| `overall` (103-page dev subset) | 0.4937 | 0.5429 | **+0.0492** |
+| `table_edit` / `table_TEDS` (dev subset) | 0.2589 / 0.5375 | 0.3149 / 0.6561 | **+0.0560 / +0.1186** |
+| `code_edit` / `text_edit` / `formula_edit` (dev subset) | 0.5797 / 0.7734 / 0.3187 | 0.6507 / 0.7739 / 0.3187 | **+0.0710 / +0.0005 / +0.0000** |
+| Published row F1 (`pleb-article-md`, 1,497 dev) | 0.6822 | 0.6834 | **+0.0012** `[+0.0005, +0.0021]`; 2 gainers, 1 loser; tail 174 → 173 |
+| Default-scope row F1 (`pleb-clean-md`) | 0.6382 | 0.6395 | **+0.0013** `[+0.0005, +0.0022]` |
+| Climb row F1 / Recall / Tail (`pleb-article-md-renorm`) | 0.7304 / 0.8386 / 120 | 0.7301 / 0.8373 / 120 | −0.0003 / −0.0013 / 120 → 120 |
+
+Condition 6 verdicts (every page losing >0.10 F1 or >0.10 recall on either row opened, plus `21646b42` which shifted 0.558 → 0.488 on climb while `3c1ec233` left the tail): all 7 opened pages (`ba9db3d3`, `86879f6e`, `fd837d1b`, `313d5a67`, `cb6ed664`, `97cf07fd`, `21646b42`) had **0 annotated words removed** (`gt_words_lost == 0`; ROUGE-5 formatting shift only from unwrapping single-column pipe cells into separate paragraphs). Published-row ratio: 1 loser (`ba9db3d3`) vs 2 gainers (≤ ceil(2/2) = 1). Holdout and open 545 subset deferred to Barrier 2.
+
 
 
 ## Part B — The Field on 2026-12-13
