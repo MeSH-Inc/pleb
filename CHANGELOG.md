@@ -6,6 +6,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.0.0-rc.5] - 2026-12-15
+
+Fifth `1.0.0` release candidate landing the zero-waiver WebMainBench Wave 2 extraction hill-climb (`A20`–`A23`, verified at Barrier 2 on `6,220` open pages and `434` fine-subset pages in [docs/35-hillclimb-record-and-sota-comparison.md](docs/35-hillclimb-record-and-sota-comparison.md)), BM25 stopword and inflectional ranking in `--focus`, and a net-negative extraction subtraction pass.
+
+### Changed
+
+- **Landmark-free article root selection (`A20`)**: Require a non-landmark `div`/`section` root candidate in `select_article_landmark_id` (`src/extract/dom.rs`) to hold at least half of body prose when bare body or table-layout content is dominant, preventing footer/sidebar `<div>` hijacking while keeping dominant-article narrowing intact.
+- **One-dimensional & single-row `<pre>` layout table unwrapping (`A21`)**: Unwrap headerless 1-active-column and single-row `<pre>` wrapper tables in `is_nested_layout_table` (`src/extract/dom.rs`) while preserving genuine multi-column headerless data tables, raising WebMainBench open-subset `table_TEDS` (`0.5725 → 0.6000`), `table_edit` (`0.3853 → 0.4005`), and `code_edit` (`0.7918 → 0.7978`).
+- **Link-dominated sidebar & non-ASCII link-density pruning (`A22`, `A23`)**: Lift flat `180 B`/`240 B` non-link caps for link-dominated (`>= 5` links, `>= 65%` link text) `aside` and `is_link_chrome` panels while preserving landmark/H1/code/table-header guards and explanatory prose sidebars; measure average link length in Unicode scalar characters (`NodeMetrics::link_text_chars`) with exact `<= 20 * link_count` / `<= 32 * link_count` multiplication so multi-byte CJK/Arabic/Cyrillic nav and recirculation bars prune fairly without clipping prose controls.
+- **Natural-language `--focus` BM25 ranking (`src/extract/focus.rs`)**: Filter unquoted English function stopwords when content terms exist and apply zero-allocation light English inflectional stemming (`panic`/`panicked`, `error`/`errors`, `entry`/`entries`, `drop`/`dropped`, `sign`/`signing`, preserving `-us`/`-ss`/`-is` words and atomic identifiers) in `QueryTermIndex`, lifting blind natural-question SREP retrieval from `7/9` to `8/9` (`original` `9/9`, `outline_then_sections` `9/9`, `absent`/`present` `24/24`).
+- **Extraction subtraction pass**: Consolidated `NodeMetrics` text/element constructors and `has_class_token` across `dom.rs` and `ui_gates.rs`, unified hex decoding (`url::hex_byte`), `trim_trailing_spaces`, `QueryTermIndex` feed focus, `RowFocus` helpers, and binary-searched lookup tables across `src/extract/` (`-55` prod LOC, `ΔF1 +0.0000` across all `1,497` dev pages).
+- **Evaluation & roadmap documentation**: Added Barrier 2 verification (`6,220` open ROUGE climb `0.7323`, holdout `+0.0043` `[+0.0023, +0.0064]`, holdout tail `442 → 383`, open fine `overall` `0.5529 → 0.5729`, Scrapinghub `0.912`), paired evidence-relationship checks in `bench/task_eval/`, unpaired-run guards in `bench/webmainbench/score.py`, and post-rc.5 planning docs ([docs/44-post-rc5-engineering-roadmap.md](docs/44-post-rc5-engineering-roadmap.md), [docs/45-meta-hillclimb-protocol.md](docs/45-meta-hillclimb-protocol.md)).
+
 ## [1.0.0-rc.4] - 2026-12-15
 
 Fourth `1.0.0` release candidate consolidating pre-GA defaults tightening ([docs/41-pre-ga-tradeoff-tightening.md](docs/41-pre-ga-tradeoff-tightening.md)), `only-cli/oc` ergonomics & security adoption ([docs/40-oc-lessons-swarm-plan.md](docs/40-oc-lessons-swarm-plan.md)), Exa `lite` search routing & key onboarding, dual-model `xhigh` hardening, and the 4-wave extraction parser consolidation & completeness ledger ([docs/42-extract-parser-consolidation.md](docs/42-extract-parser-consolidation.md)).
