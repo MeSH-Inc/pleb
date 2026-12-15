@@ -55,14 +55,6 @@ pub(super) async fn try_network_error_browser_escalation(
     };
     match outcome {
         RendererEscalation::Completed(res) => Some(*res),
-        RendererEscalation::RenderFailed(err)
-            if matches!(
-                err,
-                FetchError::Challenge { .. } | FetchError::HttpError { .. }
-            ) =>
-        {
-            Some(Err(err))
-        }
         RendererEscalation::Unavailable(err) | RendererEscalation::RenderFailed(err) => {
             crate::log::warn!("network error and {} escalation failed: {}", backend, err);
             None
@@ -104,6 +96,9 @@ pub(super) async fn try_cef_escalation(
             RendererEscalation::Completed(Box::new(result))
         }
         Err(err @ FetchError::CefUnavailable(_)) => RendererEscalation::Unavailable(err),
+        Err(err @ FetchError::Challenge { .. }) => {
+            RendererEscalation::Completed(Box::new(Err(err)))
+        }
         Err(err) => RendererEscalation::RenderFailed(err),
     }
 }

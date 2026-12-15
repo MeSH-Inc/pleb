@@ -110,7 +110,7 @@ pub(super) fn octet_transcript(path: &str, body: &[u8]) -> bool {
     for raw in lines {
         let line = raw.trim();
         if line.is_empty() {
-            if timed && !raw.is_empty() {
+            if timed && vtt && !raw.is_empty() {
                 continue;
             }
             skip = false;
@@ -277,7 +277,7 @@ fn parse_vtt_or_srt(stripped: &str, is_markdown: bool) -> Option<ParsedTranscrip
         let trimmed = raw.trim();
 
         if trimmed.is_empty() {
-            if in_cue && !raw.is_empty() {
+            if in_cue && has_vtt_header && !raw.is_empty() {
                 i += 1;
                 continue;
             }
@@ -623,10 +623,6 @@ fn extract_voice_segments(
             && (bytes[i + 2] == b'v' || bytes[i + 2] == b'V')
             && bytes[i + 3] == b'>'
         {
-            if !cur_text.is_empty() {
-                segments.push((cur_speaker.take(), std::mem::take(&mut cur_text)));
-            }
-            cur_speaker = None;
             *pending_voice = None;
             i += 4;
             continue;
@@ -1094,5 +1090,60 @@ REGION\n";
         );
         let unclosed_tags = "<a".repeat(1000);
         assert_eq!(strip_inline_cue_tags(&unclosed_tags), unclosed_tags);
+    }
+
+    #[test]
+    fn closing_voice_tag_keeps_inline_text_contiguous_and_srt_space_separator_ends_cue() {
+        let opts = ExtractOptions::default();
+
+        // 1. `<v Alice>Yes</v> Yes` stays on one line and never deduplicates away the trailing `Yes`.
+        let repeated = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n<v Alice>Yes</v> Yes\n";
+        let repeated_doc = extract_transcript(repeated, &opts).unwrap();
+        assert_eq!(repeated_doc.content, "[00:00] **[Alice]:** Yes Yes");
+        assert!(!repeated_doc.source_incomplete);
+
+        // 2. `<v Alice>One</v> more thing.` stays contiguous so `--find "One more thing"` matches.
+        let inline_tail = "WEBVTT\n\n00:00:00.000 --> 00:00:03.000\n<v Alice>One</v> more thing.\n";
+        let tail_doc = extract_transcript(inline_tail, &opts).unwrap();
+        assert_eq!(tail_doc.content, "[00:00] **[Alice]:** One more thing.");
+        assert!(!tail_doc.source_incomplete);
+
+        let vtt_url = ::url::Url::parse("https://example.org/inline-voice.vtt").unwrap();
+        let find_doc = super::super::extract_document(
+            inline_tail,
+            &vtt_url,
+            Some("text/vtt"),
+            &ExtractOptions {
+                find: Some("One more thing".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = find_doc.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1);
+        assert!(fr.complete);
+        assert!(!fr.certified_absent);
+
+        // 3. SRT with a space-only separator line ends cue 1 cleanly without leaking cue ID `2`.
+        let srt_space_sep =
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n \n2\n00:00:03,000 --> 00:00:04,000\nWorld\n";
+        let (srt_doc, fmt) = extract_validated_transcript(
+            srt_space_sep.as_bytes(),
+            Some("application/x-subrip"),
+            &opts,
+        )
+        .expect("SRT with space-only separator must parse");
+        assert_eq!(fmt, DetectedTranscriptFormat::Srt);
+        assert_eq!(srt_doc.content, "[00:01] Hello\nWorld");
+        assert!(!srt_doc.source_incomplete);
+        assert!(octet_transcript("/captions.srt", srt_space_sep.as_bytes()));
+
+        // Inverse for octet_transcript: in SRT, a space-only line ends the cue so a trailing
+        // non-timing line after an empty cue is not mistaken for cue payload.
+        let srt_empty_then_garbage = "1\n00:00:01,000 --> 00:00:02,000\n<i></i>\n \nnot a cue\n";
+        assert!(!octet_transcript(
+            "/garbage.srt",
+            srt_empty_then_garbage.as_bytes()
+        ));
     }
 }

@@ -3541,6 +3541,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
     let akamai_cronet_hits = Arc::new(AtomicUsize::new(0));
     let akamai_auto_hits = Arc::new(AtomicUsize::new(0));
     let challenge_hits = Arc::new(AtomicUsize::new(0));
+    let rate_limit_hits = Arc::new(AtomicUsize::new(0));
     let drop_escalate_hits = Arc::new(AtomicUsize::new(0));
 
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3551,6 +3552,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
     let akamai_cronet_srv = Arc::clone(&akamai_cronet_hits);
     let akamai_auto_srv = Arc::clone(&akamai_auto_hits);
     let challenge_srv = Arc::clone(&challenge_hits);
+    let rate_limit_srv = Arc::clone(&rate_limit_hits);
     let drop_escalate_srv = Arc::clone(&drop_escalate_hits);
 
     tokio::spawn(async move {
@@ -3563,6 +3565,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
             let akamai_cronet_c = Arc::clone(&akamai_cronet_srv);
             let akamai_auto_c = Arc::clone(&akamai_auto_srv);
             let challenge_c = Arc::clone(&challenge_srv);
+            let rate_limit_c = Arc::clone(&rate_limit_srv);
             let drop_escalate_c = Arc::clone(&drop_escalate_srv);
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
@@ -3633,6 +3636,20 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
                                 .write_all(b"HTTP/1.1 403 Forbidden\r\nCF-Mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                 .await;
                         }
+                    }
+                    "/rate-limit-h1" => {
+                        let hit = rate_limit_c.fetch_add(1, Ordering::SeqCst);
+                        if hit < primary_attempts {
+                            drop(socket);
+                            return;
+                        }
+                        let body = b"<html><head><title>Too Many Requests</title></head><body>Slow down</body></html>";
+                        let hdr = format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
                     }
                     _ => {
                         let _ = socket
@@ -3836,6 +3853,25 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
         FetchError::Challenge { status: 403, .. }
     ));
     assert_eq!(challenge_hits.load(Ordering::SeqCst), primary_attempts + 1);
+
+    let rate_limit = fetch_document(&cronet_ctx, &format!("{base}/rate-limit-h1"), &cronet_opts)
+        .await
+        .unwrap_err();
+    match rate_limit {
+        FetchError::Blocked {
+            status: 429,
+            reason: pleb::policy::BlockReason::RateLimited,
+            ref detail,
+            ..
+        } => {
+            assert!(
+                detail.contains("Retry-After: 60s") && detail.contains("retry-after=60"),
+                "expected Retry-After interval in 429 detail, got: {detail}"
+            );
+        }
+        other => panic!("expected Blocked(429, RateLimited), got: {other:?}"),
+    }
+    assert_eq!(rate_limit_hits.load(Ordering::SeqCst), primary_attempts + 1);
 
     // 4. Inverse false-positive guard: non-retryable Network error (connection refused)
     //    must NOT invoke browser escalation.

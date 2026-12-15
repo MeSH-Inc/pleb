@@ -2004,7 +2004,7 @@ fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
         std::fs::set_permissions(&entry_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     };
 
-    // 1. Legacy schema_version 2 and 3 records fail safely to Miss.
+    // 1. Legacy schema_version 2, 3, and 4 records fail safely to Miss.
     let body = b"<html><body>old legacy record</body></html>";
     let mut legacy_hdr = serde_json::json!({
         "schema_version": 2,
@@ -2021,7 +2021,7 @@ fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
         "stored_at_unix": 1000,
         "expires_at_unix": 9999999999u64
     });
-    for legacy_version in [2u32, 3u32] {
+    for legacy_version in [2u32, 3u32, 4u32] {
         legacy_hdr["schema_version"] = serde_json::json!(legacy_version);
         write_framed(&serde_json::to_vec(&legacy_hdr).unwrap(), body);
         assert!(
@@ -2172,6 +2172,244 @@ async fn negotiate_406_fallback_clears_stale_markdown_conditional_validators() {
     );
     assert_eq!(md_hits.load(Ordering::SeqCst), 2);
     assert_eq!(html_hits.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn redirect_hop_freshness_bounds_and_stale_redirect_origin_revalidation() {
+    use pleb::policy::page_cache::{now_unix_secs, AcceptClass};
+    use pleb::policy::{PageCacheKey, PageCacheLookup};
+
+    let latest_points_to_v2 = Arc::new(AtomicBool::new(false));
+    let latest_short_points_to_v2 = Arc::new(AtomicBool::new(false));
+    let latest_zero_points_to_v2 = Arc::new(AtomicBool::new(false));
+    let latest_hits = Arc::new(AtomicUsize::new(0));
+    let latest_short_hits = Arc::new(AtomicUsize::new(0));
+    let v1_hits = Arc::new(AtomicUsize::new(0));
+    let v1_conditional_hits = Arc::new(AtomicUsize::new(0));
+    let v2_hits = Arc::new(AtomicUsize::new(0));
+
+    let lp2_s = Arc::clone(&latest_points_to_v2);
+    let lsp2_s = Arc::clone(&latest_short_points_to_v2);
+    let lzp2_s = Arc::clone(&latest_zero_points_to_v2);
+    let lh_s = Arc::clone(&latest_hits);
+    let lsh_s = Arc::clone(&latest_short_hits);
+    let v1h_s = Arc::clone(&v1_hits);
+    let v1ch_s = Arc::clone(&v1_conditional_hits);
+    let v2h_s = Arc::clone(&v2_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let lp2 = Arc::clone(&lp2_s);
+            let lsp2 = Arc::clone(&lsp2_s);
+            let lzp2 = Arc::clone(&lzp2_s);
+            let lh = Arc::clone(&lh_s);
+            let lsh = Arc::clone(&lsh_s);
+            let v1h = Arc::clone(&v1h_s);
+            let v1ch = Arc::clone(&v1ch_s);
+            let v2h = Arc::clone(&v2h_s);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let lower = req.to_ascii_lowercase();
+                let has_inm = lower.lines().any(|l| l.starts_with("if-none-match:"));
+
+                let resp = match path {
+                    "/latest" => {
+                        lh.fetch_add(1, Ordering::SeqCst);
+                        let loc = if lp2.load(Ordering::SeqCst) {
+                            "/v2"
+                        } else {
+                            "/v1-no-cache"
+                        };
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nCache-Control: no-cache\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    }
+                    "/latest-zero" => {
+                        let loc = if lzp2.load(Ordering::SeqCst) {
+                            "/v2"
+                        } else {
+                            "/v1-zero"
+                        };
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nCache-Control: max-age=0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    }
+                    "/latest-short" => {
+                        lsh.fetch_add(1, Ordering::SeqCst);
+                        let loc = if lsp2.load(Ordering::SeqCst) {
+                            "/v2"
+                        } else {
+                            "/v1-short"
+                        };
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nCache-Control: max-age=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    }
+                    "/v1-no-cache" | "/v1-zero" | "/v1-short" => {
+                        v1h.fetch_add(1, Ordering::SeqCst);
+                        if has_inm {
+                            v1ch.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: public, max-age=600\r\nConnection: close\r\n\r\n".to_string()
+                        } else {
+                            let body = "<html><head><title>Release V1</title></head><body><main><h1>Release V1</h1><p>Old version one body.</p></main></body></html>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=600\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                    }
+                    "/v2" => {
+                        v2h.fetch_add(1, Ordering::SeqCst);
+                        let body = "<html><head><title>Release V2</title></head><body><main><h1>Release V2</h1><p>New version two body.</p></main></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=600\r\nETag: \"v2\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = HermeticStateDir::new();
+    let ctx = cache_ctx(&dir);
+    let opts = FetchOptions {
+        render: RenderMode::Cronet,
+        respect_robots: false,
+        ..Default::default()
+    };
+
+    // Case 1: `/latest` -> 302 Cache-Control: no-cache -> `/v1-no-cache` (200 max-age=600, ETag "v1").
+    // Must not cache `/v1-no-cache` as fresh under `/latest`; switching `/latest` -> `/v2` returns `/v2`.
+    let latest_url = format!("http://{addr}/latest");
+    let first = fetch_document(&ctx, &latest_url, &opts).await.unwrap();
+    assert!(!first.cached);
+    assert!(first.final_url.ends_with("/v1-no-cache"));
+    assert!(first.content.contains("Old version one body."));
+
+    let latest_key =
+        PageCacheKey::build(&url::Url::parse(&latest_url).unwrap(), AcceptClass::Html).key_hex();
+    assert!(
+        matches!(
+            ctx.page_cache.lookup(&latest_key, now_unix_secs()),
+            PageCacheLookup::Miss
+        ),
+        "no-cache redirect hop must prevent admitting /v1 under /latest"
+    );
+
+    latest_points_to_v2.store(true, Ordering::SeqCst);
+    let second = fetch_document(&ctx, &latest_url, &opts).await.unwrap();
+    assert!(!second.cached);
+    assert!(
+        second.final_url.ends_with("/v2"),
+        "expected /v2 after /latest switched, got {}",
+        second.final_url
+    );
+    assert!(second.content.contains("New version two body."));
+    assert_eq!(latest_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(v1_conditional_hits.load(Ordering::SeqCst), 0);
+
+    // Case 2a: `/latest-zero` -> 302 Cache-Control: max-age=0 -> `/v1-zero` (200 max-age=600, ETag "v1").
+    let latest_zero_url = format!("http://{addr}/latest-zero");
+    let z1 = fetch_document(&ctx, &latest_zero_url, &opts).await.unwrap();
+    assert!(z1.final_url.ends_with("/v1-zero"));
+    let zero_key = PageCacheKey::build(
+        &url::Url::parse(&latest_zero_url).unwrap(),
+        AcceptClass::Html,
+    )
+    .key_hex();
+    assert!(
+        matches!(
+            ctx.page_cache.lookup(&zero_key, now_unix_secs()),
+            PageCacheLookup::Miss
+        ),
+        "max-age=0 redirect hop must prevent admitting /v1 under /latest-zero"
+    );
+    latest_zero_points_to_v2.store(true, Ordering::SeqCst);
+    let z2 = fetch_document(&ctx, &latest_zero_url, &opts).await.unwrap();
+    assert!(!z2.cached);
+    assert!(
+        z2.final_url.ends_with("/v2"),
+        "expected /v2 after /latest-zero switched, got {}",
+        z2.final_url
+    );
+    assert!(z2.content.contains("New version two body."));
+    assert_eq!(v1_conditional_hits.load(Ordering::SeqCst), 0);
+
+    // Case 2b: `/latest-short` -> 302 Cache-Control: max-age=1 -> `/v1-short` (200 max-age=600, ETag "v1").
+    // Stored expiry is capped at 1s; once stale, next fetch MUST contact `/latest-short` (NOT `/v1-short`!)
+    // so `/v1-short` returning 304 can never perpetuate the stale `/latest-short -> /v1-short` mapping.
+    let latest_short_url = format!("http://{addr}/latest-short");
+    let s1 = fetch_document(&ctx, &latest_short_url, &opts)
+        .await
+        .unwrap();
+    assert!(!s1.cached);
+    assert!(s1.final_url.ends_with("/v1-short"));
+
+    let short_key = PageCacheKey::build(
+        &url::Url::parse(&latest_short_url).unwrap(),
+        AcceptClass::Html,
+    )
+    .key_hex();
+    let stored_expires_at = match ctx.page_cache.lookup(&short_key, 0) {
+        PageCacheLookup::Fresh(entry) => {
+            assert!(
+                entry.expires_at_unix <= entry.stored_at_unix + 1,
+                "intermediate max-age=1 must cap stored TTL (stored={}, expires={})",
+                entry.stored_at_unix,
+                entry.expires_at_unix
+            );
+            entry.expires_at_unix
+        }
+        other => panic!("expected cached /latest-short entry bounded to 1s, got {other:?}"),
+    };
+
+    latest_short_points_to_v2.store(true, Ordering::SeqCst);
+    let v1_hits_before = v1_hits.load(Ordering::SeqCst);
+    while now_unix_secs() < stored_expires_at {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let s2 = fetch_document(&ctx, &latest_short_url, &opts)
+        .await
+        .unwrap();
+    assert!(!s2.cached);
+    assert!(
+        s2.final_url.ends_with("/v2"),
+        "stale redirected entry must re-fetch /latest-short and observe /v2, got {}",
+        s2.final_url
+    );
+    assert!(s2.content.contains("New version two body."));
+    assert_eq!(latest_short_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        v1_hits.load(Ordering::SeqCst),
+        v1_hits_before,
+        "stale redirected entry must never contact old /v1 target directly"
+    );
+    assert_eq!(v1_conditional_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(v2_hits.load(Ordering::SeqCst), 3);
 
     server.abort();
 }

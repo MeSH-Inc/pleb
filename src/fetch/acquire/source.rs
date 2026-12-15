@@ -127,6 +127,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
         cache_eligible.then(|| PageCacheKey::build(&candidate.raw_url, AcceptClass::Raw).key_hex());
     let mut cache_gen = None;
     let mut observed_revision = None;
+    let mut stale_evict_revision = None;
     let mut stale_entry = None;
 
     if let Some(ref key_hex) = cache_key {
@@ -163,7 +164,8 @@ pub(in crate::fetch) async fn acquire_raw_source(
                 }
             }
             crate::policy::PageCacheLookup::Stale(entry)
-                if entry.replay_allowed(options.public_only, options.respect_robots) =>
+                if entry.replay_allowed(options.public_only, options.respect_robots)
+                    && entry.supports_conditional_revalidation() =>
             {
                 check_cached_robots(
                     ctx,
@@ -173,7 +175,14 @@ pub(in crate::fetch) async fn acquire_raw_source(
                     options.public_only,
                 )
                 .await?;
+                stale_evict_revision = Some(entry.revision);
                 stale_entry = Some(entry);
+            }
+            crate::policy::PageCacheLookup::Stale(entry) => {
+                stale_evict_revision = Some(entry.revision);
+            }
+            crate::policy::PageCacheLookup::Miss => {
+                stale_evict_revision = revision;
             }
             _ => {}
         }
@@ -194,8 +203,15 @@ pub(in crate::fetch) async fn acquire_raw_source(
         .as_ref()
         .map(|e| e.representation_url())
         .unwrap_or(raw_str);
-    let evict_raw_stale =
-        || evict_stale(ctx, cache_gen, cache_key.as_deref(), stale_entry.as_ref());
+    let evict_raw_stale = || {
+        if stale_entry.is_some() {
+            evict_stale(ctx, cache_gen, cache_key.as_deref(), stale_entry.as_ref());
+        } else if let (Some(gen), Some(key), Some(rev)) =
+            (cache_gen, cache_key.as_deref(), stale_evict_revision)
+        {
+            let _ = ctx.page_cache.evict_if_matches(gen, key, rev);
+        }
+    };
     let map_raw_error = |err| {
         let error = map_acquisition_error(raw_str, err, max_bytes);
         if matches!(error, FetchError::Challenge { .. }) {
@@ -353,7 +369,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
             now,
         );
     if !can_store {
-        evict_stale(ctx, cache_gen, cache_key.as_deref(), stale_entry.as_ref());
+        evict_raw_stale();
     }
     if !usable {
         return Ok(None);

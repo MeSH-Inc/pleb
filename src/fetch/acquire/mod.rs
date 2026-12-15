@@ -969,7 +969,7 @@ async fn acquire_page_inner(
                             Ok((h1_strategy, h1_resp)) => {
                                 if cfg!(feature = "cronet")
                                     && plan.escalation == EscalationBackend::None
-                                    && matches!(h1_resp.status, 403 | 429 | 503)
+                                    && matches!(h1_resp.status, 403 | 503)
                                 {
                                     reject_probe_challenge(&h1_resp)?;
                                     return Err(map_acquisition_error(
@@ -1832,18 +1832,14 @@ async fn acquire_page_inner(
                     detail: format_block_detail("cookies required", &diagnostics),
                 });
             }
-            // Preserve a challenge or HTTP error observed by the renderer.
-            let render_failure = |backend: &str, err: FetchError| match err {
-                FetchError::Challenge { .. } | FetchError::HttpError { .. } => err,
-                _ => FetchError::Blocked {
-                    url: final_url.clone(),
-                    status,
-                    reason,
-                    detail: format_block_detail(
-                        &format!("network blocked and {backend} escalation failed: {err}"),
-                        &diagnostics,
-                    ),
-                },
+            let render_failure = |backend: &str, err: FetchError| FetchError::Blocked {
+                url: final_url.clone(),
+                status,
+                reason,
+                detail: format_block_detail(
+                    &format!("network blocked and {backend} escalation failed: {err}"),
+                    &diagnostics,
+                ),
             };
             match plan.escalation {
                 EscalationBackend::Cef => {

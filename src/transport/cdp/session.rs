@@ -1550,15 +1550,8 @@ impl CdpSession {
             }
             if let Some(challenge) = self.definitive_header_challenge() {
                 if let Some(script_id) = local_storage_script_id.take() {
-                    let _ = tokio::time::timeout(
-                        TEARDOWN_GRACE,
-                        self.call_best_effort(
-                            "Page.removeScriptToEvaluateOnNewDocument",
-                            serde_json::json!({ "identifier": script_id }),
-                            true,
-                        ),
-                    )
-                    .await;
+                    self.remove_local_storage_script_best_effort(script_id)
+                        .await;
                 }
                 return Err(challenge.into());
             }
@@ -1578,6 +1571,14 @@ impl CdpSession {
         }
         if let Some(err) = self.state.terminal_error.take() {
             return Err(anyhow::Error::new(err));
+        }
+
+        if let Some(challenge) = self.definitive_header_challenge() {
+            if let Some(script_id) = local_storage_script_id.take() {
+                self.remove_local_storage_script_best_effort(script_id)
+                    .await;
+            }
+            return Err(challenge.into());
         }
 
         if let Some(script_id) = local_storage_script_id.take() {
@@ -1724,6 +1725,18 @@ impl CdpSession {
         self.finish_render_result(outer_html, axtree_text, capture_meta)
     }
 
+    async fn remove_local_storage_script_best_effort(&mut self, script_id: String) {
+        let _ = tokio::time::timeout(
+            TEARDOWN_GRACE,
+            self.call_best_effort(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                serde_json::json!({ "identifier": script_id }),
+                true,
+            ),
+        )
+        .await;
+    }
+
     fn definitive_header_challenge(&self) -> Option<ChallengeTransportError> {
         let status = self.state.status_code;
         let challenge = crate::policy::classify::classify_definitive_challenge_headers(
@@ -1794,13 +1807,18 @@ impl CdpSession {
         parsed: &mut Option<crate::extract::ParsedHtml>,
     ) -> bool {
         let (pre_class, interstitial) = self.classify_document_gate(html, parsed);
-        matches!(
-            pre_class,
-            ResponseClassification::Challenge { .. }
+        interstitial
+            || match pre_class {
+                ResponseClassification::Challenge { .. }
                 | ResponseClassification::Blocked { status: 400.., .. }
-                | ResponseClassification::RateLimited { .. }
-                | ResponseClassification::HttpError { .. }
-        ) || interstitial
+                | ResponseClassification::RateLimited { .. } => true,
+                ResponseClassification::HttpError { .. }
+                    if self.state.status_code >= 400 || self.state.status_code == 206 =>
+                {
+                    true
+                }
+                _ => false,
+            }
     }
 
     fn finish_render_result(
@@ -2457,6 +2475,8 @@ mod tests {
                                             "immediate_match" => "<html><head><title>Ready</title></head><body><main><article id=\"article\"><h1>Ready</h1><p>Already present on initial load.</p></article></main></body></html>",
                                             "login_then_dashboard" if hydrated => "<html><head><title>Dashboard</title></head><body><main><div class=\"dashboard\"><h1>Dashboard</h1><p>Full hydrated dashboard metrics and reports.</p></div></main></body></html>",
                                             "login_then_dashboard" => "<html><head><title>Sign in</title></head><body><main><h1>Sign in</h1><form action=\"/login\"><label>Email<input type=\"email\" name=\"email\"></label><label>Password<input type=\"password\" name=\"password\"></label><button type=\"submit\">Log in</button></form></main></body></html>",
+                                            "soft_404_then_article" if hydrated => "<html><head><title>Hydrated Article</title></head><body><main><article id=\"article\"><h1>Hydrated Article</h1><p>Hydrated after temporary soft-404 title.</p></article></main></body></html>",
+                                            "soft_404_then_article" => "<html><head><title>Page not found</title></head><body><main><p>Page not found</p></main></body></html>",
                                             "spa_then_interstitial" | "spa_stale_then_interstitial" if replaced_with_challenge => "<html><head><title>Verify you are human</title></head><body><main><p>Verify you are human. Complete the challenge below.</p></main></body></html>",
                                             "spa" if hydrated => "<html><head><title>Hydrated Article</title></head><body><main><article id=\"article\"><h1>Hydrated Article</h1><p>Full article body rendered after SPA hydration.</p></article></main></body></html>",
                                             _ => "<html><body><div id=\"root\"></div><script>/* hydrating */</script></body></html>",
@@ -2471,7 +2491,9 @@ mod tests {
                                             "immediate_match" => {
                                                 vec![reply(json!({ "nodeId": 42 }))]
                                             }
-                                            "spa" | "login_then_dashboard" => {
+                                            "spa"
+                                            | "login_then_dashboard"
+                                            | "soft_404_then_article" => {
                                                 let n = conn_queries;
                                                 conn_queries += 1;
                                                 if n >= 1 {
@@ -2644,6 +2666,34 @@ mod tests {
             .contains("Full hydrated dashboard metrics and reports."));
         assert!(query_calls.load(Ordering::SeqCst) >= 2);
 
+        // 4b. Initial HTTP-200 SPA shell with temporary soft-404 `<title>Page not found</title>`
+        //     hydrates cleanly under `--wait-for-selector '#article'` instead of aborting prematurely.
+        assert_eq!(
+            crate::policy::classify::classify_response(
+                200,
+                true,
+                "<html><head><title>Page not found</title></head><body><main><p>Page not found</p></main></body></html>",
+            ),
+            crate::policy::ResponseClassification::HttpError { status: 404 }
+        );
+        *mode.lock().unwrap() = "soft_404_then_article";
+        query_calls.store(0, Ordering::SeqCst);
+        let soft_404_hydrated = fetch_document(
+            &ctx,
+            "https://verify.example.com/article",
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("HTTP-200 soft-404 SPA shell hydrating to #article must not abort early");
+        assert!(soft_404_hydrated
+            .content
+            .contains("Hydrated after temporary soft-404 title."));
+        assert!(query_calls.load(Ordering::SeqCst) >= 2);
+
         // 5a. Initial SPA shell replaced in-place by verification interstitial returns Challenge via bounded recheck.
         *mode.lock().unwrap() = "spa_then_interstitial";
         let started = std::time::Instant::now();
@@ -2808,8 +2858,10 @@ mod tests {
 
         let scenario = Arc::new(Mutex::new("cf_403"));
         let removed_scripts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let runtime_eval_calls = Arc::new(AtomicU64::new(0));
         let scenario_bg = Arc::clone(&scenario);
         let removed_bg = Arc::clone(&removed_scripts);
+        let runtime_eval_bg = Arc::clone(&runtime_eval_calls);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2820,6 +2872,7 @@ mod tests {
                 };
                 let scenario = Arc::clone(&scenario_bg);
                 let removed_scripts = Arc::clone(&removed_bg);
+                let runtime_eval_calls = Arc::clone(&runtime_eval_bg);
                 tokio::spawn(async move {
                     let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
                         return;
@@ -2890,9 +2943,15 @@ mod tests {
                                     | "WebMCP.enable"
                                     | "Target.closeTarget"
                                     | "Target.disposeBrowserContext" => vec![reply(json!({}))],
+                                    "Runtime.evaluate" => {
+                                        runtime_eval_calls.fetch_add(1, Ordering::SeqCst);
+                                        vec![reply(json!({ "result": { "value": false } }))]
+                                    }
                                     "Page.navigate" => {
                                         let (status, headers) = match current {
-                                            "aws_202" | "aws_202_hang_remove" => (
+                                            "aws_202"
+                                            | "aws_202_hang_remove"
+                                            | "aws_202_with_load_event" => (
                                                 202,
                                                 json!({
                                                     "Content-Type": "text/html",
@@ -2907,27 +2966,30 @@ mod tests {
                                                 }),
                                             ),
                                         };
-                                        // Intentionally DO NOT emit Page.loadEventFired so a regression
-                                        // that waits for load_fired burns the entire 10s deadline.
-                                        vec![
-                                            event(
-                                                "Network.responseReceived",
-                                                json!({
-                                                    "requestId": "req-auth",
-                                                    "frameId": "mf-auth",
-                                                    "type": "Document",
-                                                    "response": {
-                                                        "url": "https://portal.example.com/private",
-                                                        "status": status,
-                                                        "mimeType": "text/html",
-                                                        "headers": headers
-                                                    }
-                                                }),
-                                            ),
-                                            reply(
-                                                json!({ "frameId": "mf-auth", "loaderId": "req-auth" }),
-                                            ),
-                                        ]
+                                        let mut out = vec![event(
+                                            "Network.responseReceived",
+                                            json!({
+                                                "requestId": "req-auth",
+                                                "frameId": "mf-auth",
+                                                "type": "Document",
+                                                "response": {
+                                                    "url": "https://portal.example.com/private",
+                                                    "status": status,
+                                                    "mimeType": "text/html",
+                                                    "headers": headers
+                                                }
+                                            }),
+                                        )];
+                                        if current == "aws_202_with_load_event" {
+                                            // Both challenge headers and loadEventFired arrive
+                                            // before Page.navigate completes: header challenge
+                                            // must still win without running verify_local_storage_seeded.
+                                            out.push(event("Page.loadEventFired", json!({})));
+                                        }
+                                        out.push(reply(
+                                            json!({ "frameId": "mf-auth", "loaderId": "req-auth" }),
+                                        ));
+                                        out
                                     }
                                     _ => vec![reply(json!({}))],
                                 };
@@ -3048,8 +3110,8 @@ mod tests {
                 target_url.as_str(),
                 &CdpRenderOptions {
                     auth_seed: Some(Arc::new(CdpAuthSeed {
-                        authorized_origin: origin,
-                        pin,
+                        authorized_origin: origin.clone(),
+                        pin: pin.clone(),
                         cookies: vec![make_cookie()],
                         local_storage: vec![("token".to_string(), SecretString::new("ls-secret"))],
                     })),
@@ -3069,6 +3131,45 @@ mod tests {
             .expect("expected ChallengeTransportError");
         assert_eq!(challenge3.status, 202);
         assert_eq!(challenge3.block_reason, BlockReason::BotChallenge);
+
+        // 4. When both definitive challenge headers and Page.loadEventFired arrive before
+        //    Page.navigate completes, challenge fails fast BEFORE verify_local_storage_seeded.
+        *scenario.lock().unwrap() = "aws_202_with_load_event";
+        removed_scripts.lock().unwrap().clear();
+        runtime_eval_calls.store(0, Ordering::SeqCst);
+        let err4 = renderer
+            .render(
+                target_url.as_str(),
+                &CdpRenderOptions {
+                    auth_seed: Some(Arc::new(CdpAuthSeed {
+                        authorized_origin: origin,
+                        pin,
+                        cookies: vec![make_cookie()],
+                        local_storage: vec![("token".to_string(), SecretString::new("ls-secret"))],
+                    })),
+                    ..Default::default()
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .expect_err(
+                "challenge headers + loadEventFired before navigate reply must return challenge",
+            );
+        let challenge4 = err4
+            .downcast_ref::<ChallengeTransportError>()
+            .expect("expected ChallengeTransportError");
+        assert_eq!(challenge4.status, 202);
+        assert_eq!(challenge4.block_reason, BlockReason::BotChallenge);
+        assert_eq!(
+            removed_scripts.lock().unwrap().as_slice(),
+            &["ls-script-1"],
+            "bootstrap localStorage script must be removed best-effort before returning challenge"
+        );
+        assert_eq!(
+            runtime_eval_calls.load(Ordering::SeqCst),
+            0,
+            "verify_local_storage_seeded must not run after definitive challenge headers"
+        );
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);

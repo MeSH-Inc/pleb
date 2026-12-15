@@ -16,7 +16,7 @@ pub const PAGE_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const PAGE_CACHE_MAX_ENTRIES: usize = 256;
 
 const RECORD_MAGIC: &[u8; 8] = b"PLEBPGC1";
-const RECORD_SCHEMA_VERSION: u32 = 4;
+const RECORD_SCHEMA_VERSION: u32 = 5;
 const MAX_RECORD_HEADER_BYTES: usize = 64 * 1024;
 const TRAILER_SHA256_BYTES: usize = 32;
 const PAGE_CACHE_DIR_NAME: &str = "page-cache";
@@ -197,15 +197,16 @@ pub struct CachedPageEntry {
 impl CachedPageEntry {
     pub(crate) fn replay_allowed(&self, public_only: bool, robots: bool) -> bool {
         (!public_only || self.verified_public_egress)
-            && (!robots
-                || !(self.had_redirects || self.request_url != self.final_url)
-                || !self.redirect_urls.is_empty())
+            && (!robots || !self.is_redirected_representation() || !self.redirect_urls.is_empty())
     }
     pub(crate) fn is_mirror_representation(&self) -> bool {
         self.strategy == "markdown_mirror" || self.extract_base_url.is_some()
     }
+    pub(crate) fn is_redirected_representation(&self) -> bool {
+        self.had_redirects || self.request_url != self.final_url
+    }
     pub(crate) fn supports_conditional_revalidation(&self) -> bool {
-        !self.is_mirror_representation()
+        !self.is_mirror_representation() && !self.is_redirected_representation()
     }
     pub fn representation_url(&self) -> &str {
         self.extract_base_url
@@ -307,6 +308,7 @@ struct CacheControlDirectives {
     saw_no_store: bool,
     saw_private: bool,
     saw_invalid: bool,
+    saw_must_revalidate: bool,
     must_revalidate_immediately: bool,
     max_age_canonical: Option<String>,
     max_age_secs: Option<u64>,
@@ -335,6 +337,7 @@ impl CacheControlDirectives {
             }
             self.saw_no_store |= name.eq_ignore_ascii_case("no-store");
             self.saw_private |= name.eq_ignore_ascii_case("private");
+            self.saw_must_revalidate |= name.eq_ignore_ascii_case("must-revalidate");
 
             element = remainder.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
             let mut value = None;
@@ -564,6 +567,40 @@ pub fn is_hop_evidence_disqualifying(evidence: &HttpCacheEvidence) -> bool {
     classify_hop_evidence_refusal(evidence).is_some()
 }
 
+/// Returns the explicit freshness bound declared on a single HTTP hop, if any.
+/// Returns `None` when the hop declares no explicit freshness header (e.g. a bare `302`).
+pub(crate) fn explicit_hop_ttl_secs(evidence: &HttpCacheEvidence, now_unix: u64) -> Option<u64> {
+    let directives = parse_cache_control_directives(&evidence.cache_control);
+    if directives.saw_no_store || directives.saw_private || directives.saw_invalid {
+        return Some(0);
+    }
+    let age = evidence.age_secs.unwrap_or(0);
+    if directives.must_revalidate_immediately || directives.max_age_secs == Some(0) {
+        return Some(0);
+    }
+    if let Some(max_age) = directives.max_age_secs {
+        return Some(max_age.saturating_sub(age));
+    }
+    if let Some(exp_raw) = evidence.expires.as_deref() {
+        let raw_ttl = match parse_http_date_unix(exp_raw) {
+            Some(exp) => {
+                let reference = evidence
+                    .date
+                    .as_deref()
+                    .and_then(parse_http_date_unix)
+                    .unwrap_or(now_unix);
+                exp.saturating_sub(reference)
+            }
+            None => 0,
+        };
+        return Some(raw_ttl.saturating_sub(age));
+    }
+    if directives.saw_must_revalidate {
+        return Some(0);
+    }
+    None
+}
+
 /// Evaluate Phase B post-acquisition cache admission and compute `expires_at_unix`.
 /// Returns `None` if the response is NOT eligible for caching.
 pub fn evaluate_admission_expiry(
@@ -614,10 +651,11 @@ pub fn evaluate_admission_expiry(
 
     let adjusted_ttl = raw_ttl
         .saturating_sub(evidence.age_secs.unwrap_or(0))
+        .min(evidence.max_chain_ttl_secs.unwrap_or(u64::MAX))
         .min(PAGE_CACHE_MAX_TTL_SECS);
 
     let has_validator = effective_etag.is_some() || effective_last_modified.is_some();
-    if adjusted_ttl == 0 && !has_validator {
+    if adjusted_ttl == 0 && (!has_validator || !evidence.redirect_urls.is_empty()) {
         return None;
     }
 
@@ -853,6 +891,11 @@ impl PageCache {
         ) else {
             return Ok(false);
         };
+        let had_redirects =
+            !evidence.redirect_urls.is_empty() || input.request_url != input.final_url;
+        if had_redirects && expires_at_unix <= now_unix {
+            return Ok(false);
+        }
 
         let header = PageCacheRecordHeader {
             schema_version: RECORD_SCHEMA_VERSION,
@@ -860,8 +903,7 @@ impl PageCache {
             verified_public_egress: evidence.verified_public_egress,
             markdown_discovery_checked: evidence.markdown_discovery_checked,
             redirect_urls: evidence.redirect_urls.clone(),
-            had_redirects: !evidence.redirect_urls.is_empty()
-                || input.request_url != input.final_url,
+            had_redirects,
             key_hex: key_hex.to_string(),
             request_url: input.request_url.clone(),
             final_url: input.final_url.clone(),
@@ -1153,6 +1195,7 @@ fn merge_304_evidence(
             .or_else(|| stale.expires.clone()),
         date: evidence_304.date.clone().or_else(|| stale.date.clone()),
         age_secs: merged_age_secs,
+        max_chain_ttl_secs: evidence_304.max_chain_ttl_secs,
         had_set_cookie_any_hop: false,
         disqualified_any_hop: false,
         first_refusal: None,
@@ -2046,7 +2089,6 @@ fn mirror_cas_and_public_provenance_survive_revalidation() {
         verified_public_egress: true,
         etag: Some("v1".into()),
         cache_control: vec!["max-age=1".into()],
-        redirect_urls: vec!["https://example.org/via".into(), url.into()],
         ..Default::default()
     };
     let (_, generation, miss) = cache.lookup_for_acquisition(&key, 100);
@@ -2067,11 +2109,12 @@ fn mirror_cas_and_public_provenance_survive_revalidation() {
         )
     };
     commit(miss, &evidence);
-    let (PageCacheLookup::Stale(mut old), _, stale) = cache.lookup_for_acquisition(&key, 102)
-    else {
+    let (PageCacheLookup::Stale(old), _, stale) = cache.lookup_for_acquisition(&key, 102) else {
         panic!()
     };
     assert!(old.replay_allowed(true, true));
+    assert!(!old.is_redirected_representation());
+    assert!(old.supports_conditional_revalidation());
     commit(miss, &evidence);
     let newer = cache
         .refresh_on_304(
@@ -2089,9 +2132,22 @@ fn mirror_cas_and_public_provenance_survive_revalidation() {
     assert!(old.mirror_metadata.is_some());
     assert!(newer.mirror_metadata.is_none());
     assert!(!newer.replay_allowed(true, false));
-    assert_eq!(newer.redirect_urls, old.redirect_urls);
-    old.redirect_urls.clear();
-    assert!(!old.replay_allowed(false, true));
+
+    // Redirected entries must never conditionally revalidate via refresh_on_304,
+    // and still enforce redirect_urls provenance under robots replay checks.
+    let mut redirected_entry = old.clone();
+    redirected_entry.had_redirects = true;
+    redirected_entry.redirect_urls = vec!["https://example.org/via".into(), url.into()];
+    assert!(redirected_entry.is_redirected_representation());
+    assert!(!redirected_entry.supports_conditional_revalidation());
+    assert!(redirected_entry.replay_allowed(true, true));
+    assert!(cache
+        .refresh_on_304(generation, &key, &redirected_entry, &evidence, 102)
+        .unwrap()
+        .is_none());
+    redirected_entry.redirect_urls.clear();
+    assert!(!redirected_entry.replay_allowed(false, true));
+
     commit(stale, &evidence);
     let disallowed = HttpCacheEvidence {
         had_set_cookie_any_hop: true,
@@ -2107,39 +2163,46 @@ fn mirror_cas_and_public_provenance_survive_revalidation() {
 }
 
 #[test]
-fn legacy_v3_record_is_rejected_and_mirror_predicate_unifies_revalidation() {
+fn legacy_v3_and_v4_records_are_rejected_and_revalidation_predicates_enforce_redirects() {
     let state = crate::evidence::tests::StateDirectory::new();
     let cache = PageCache::new(state.path().to_owned());
     let url = url::Url::parse("https://example.org/docs/guide").unwrap();
-    let v4_key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
-    let v3_key = sha256_hex(
-        &serde_json::to_vec(&PageCacheKey {
-            schema_version: 3,
-            request_url: url.as_str().to_owned(),
-            accept: AcceptClass::Html,
-        })
-        .unwrap(),
-    );
-    assert_ne!(v4_key, v3_key, "v4 schema bump must isolate cache keys");
+    let v5_key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+    let legacy_key = |version: u32| {
+        sha256_hex(
+            &serde_json::to_vec(&PageCacheKey {
+                schema_version: version,
+                request_url: url.as_str().to_owned(),
+                accept: AcceptClass::Html,
+            })
+            .unwrap(),
+        )
+    };
+    let v3_key = legacy_key(3);
+    let v4_key = legacy_key(4);
+    assert_ne!(v5_key, v3_key, "v5 schema bump must isolate v3 cache keys");
+    assert_ne!(v5_key, v4_key, "v5 schema bump must isolate v4 cache keys");
 
-    let body = b"# Legacy mirror stored under v3 without provenance";
+    let body = b"# Legacy record stored under an older schema";
     let dir = cache.cache_dir();
     ensure_private_dir(&dir).unwrap();
 
-    // Even if a serialized v3 PLEBPGC1 record (fresh or stale with ETag) exists
-    // under either the v3 key or the v4 key filename, lookup must reject it cleanly
-    // as PageCacheLookup::Miss so it can never be served for --source literal or revalidation.
-    for (key, expires_at_unix) in [
-        (&v3_key, 9_999_999_999u64),
-        (&v4_key, 9_999_999_999u64),
-        (&v4_key, 500u64),
+    // Even if a serialized v3 or v4 PLEBPGC1 record (fresh or stale with ETag) exists
+    // under either its legacy key or the v5 key filename, lookup must reject it cleanly
+    // as PageCacheLookup::Miss so it can never be served or revalidated.
+    for (schema_version, key, expires_at_unix) in [
+        (3u32, &v3_key, 9_999_999_999u64),
+        (3u32, &v5_key, 9_999_999_999u64),
+        (4u32, &v4_key, 9_999_999_999u64),
+        (4u32, &v5_key, 9_999_999_999u64),
+        (4u32, &v5_key, 500u64),
     ] {
         let header = PageCacheRecordHeader {
             verified_public_egress: true,
             markdown_discovery_checked: true,
             redirect_urls: Vec::new(),
             had_redirects: false,
-            schema_version: 3,
+            schema_version,
             revision: 7,
             key_hex: (*key).clone(),
             request_url: url.as_str().to_owned(),
@@ -2150,7 +2213,7 @@ fn legacy_v3_record_is_rejected_and_mirror_predicate_unifies_revalidation() {
             status_code: 200,
             content_type: Some("text/markdown".into()),
             strategy: "cronet".into(),
-            etag: Some("\"v3\"".into()),
+            etag: Some("\"legacy\"".into()),
             last_modified: None,
             cache_control: vec!["max-age=600".into()],
             vary: Vec::new(),
@@ -2199,6 +2262,7 @@ fn legacy_v3_record_is_rejected_and_mirror_predicate_unifies_revalidation() {
     };
     let html_entry = make_entry("cronet", None);
     assert!(!html_entry.is_mirror_representation());
+    assert!(!html_entry.is_redirected_representation());
     assert!(html_entry.supports_conditional_revalidation());
 
     let mirror_by_strategy = make_entry("markdown_mirror", None);
@@ -2211,4 +2275,104 @@ fn legacy_v3_record_is_rejected_and_mirror_predicate_unifies_revalidation() {
     );
     assert!(mirror_by_base.is_mirror_representation());
     assert!(!mirror_by_base.supports_conditional_revalidation());
+
+    let mut redirected_by_flag = make_entry("cronet", None);
+    redirected_by_flag.had_redirects = true;
+    assert!(redirected_by_flag.is_redirected_representation());
+    assert!(!redirected_by_flag.supports_conditional_revalidation());
+
+    let mut redirected_by_url = make_entry("cronet", None);
+    redirected_by_url.final_url = "https://example.org/docs/guide-v2".into();
+    assert!(redirected_by_url.is_redirected_representation());
+    assert!(!redirected_by_url.supports_conditional_revalidation());
+
+    // Redirected responses with ttl == 0 must not be admitted even with validators,
+    // both via redirect_urls and via request_url != final_url.
+    let zero_ttl_ev = HttpCacheEvidence {
+        cache_evidence_complete: true,
+        etag: Some("\"v1\"".into()),
+        cache_control: vec!["max-age=600".into()],
+        max_chain_ttl_secs: Some(0),
+        ..Default::default()
+    };
+    let mut zero_ttl_with_redirects = zero_ttl_ev.clone();
+    zero_ttl_with_redirects
+        .redirect_urls
+        .push("https://example.org/docs/guide-v1".into());
+    assert_eq!(
+        evaluate_admission_expiry(
+            &zero_ttl_with_redirects,
+            200,
+            ContentOutcome::Complete,
+            10,
+            Some("\"v1\""),
+            None,
+            1000
+        ),
+        None
+    );
+    let stored = cache
+        .store(
+            cache.current_generation(),
+            None,
+            &v5_key,
+            &PageCacheStoreInput {
+                request_url: url.as_str().to_owned(),
+                final_url: "https://example.org/docs/guide-v1".into(),
+                extract_base_url: None,
+                navigational_links: None,
+                status_code: 200,
+                content_type: Some("text/html".into()),
+                strategy: "cronet".into(),
+                content_outcome: ContentOutcome::Complete,
+                body: b"<html>v1</html>",
+            },
+            &zero_ttl_ev,
+            1000,
+        )
+        .unwrap();
+    assert!(
+        !stored,
+        "redirected response with adjusted_ttl == 0 must not be admitted even with ETag"
+    );
+
+    // explicit_hop_ttl_secs handles no-cache, must-revalidate, max-age, Expires, and bare hops.
+    let bare = HttpCacheEvidence {
+        cache_evidence_complete: true,
+        ..Default::default()
+    };
+    assert_eq!(explicit_hop_ttl_secs(&bare, 1000), None);
+    for zero_cc in ["no-cache", "must-revalidate", "max-age=0"] {
+        let ev = HttpCacheEvidence {
+            cache_control: vec![zero_cc.into()],
+            ..bare.clone()
+        };
+        assert_eq!(explicit_hop_ttl_secs(&ev, 1000), Some(0), "{zero_cc}");
+    }
+    let max_age_must_revalidate = HttpCacheEvidence {
+        cache_control: vec!["max-age=60, must-revalidate".into()],
+        ..bare.clone()
+    };
+    assert_eq!(
+        explicit_hop_ttl_secs(&max_age_must_revalidate, 1000),
+        Some(60)
+    );
+    let aged = HttpCacheEvidence {
+        cache_control: vec!["max-age=100".into()],
+        age_secs: Some(35),
+        ..bare.clone()
+    };
+    assert_eq!(explicit_hop_ttl_secs(&aged, 1000), Some(65));
+    let invalid_expires = HttpCacheEvidence {
+        expires: Some("0".into()),
+        ..bare.clone()
+    };
+    assert_eq!(explicit_hop_ttl_secs(&invalid_expires, 1000), Some(0));
+    let dated_expires = HttpCacheEvidence {
+        date: Some("Sun, 06 Nov 1994 08:49:00 GMT".into()),
+        expires: Some("Sun, 06 Nov 1994 08:50:00 GMT".into()),
+        age_secs: Some(15),
+        ..bare
+    };
+    assert_eq!(explicit_hop_ttl_secs(&dated_expires, 1000), Some(45));
 }
