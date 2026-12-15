@@ -484,14 +484,16 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
             && col_count >= 2
             && kept_rows.iter().all(|r| r.cells.len() <= col_count)
         {
-            let col_empty: Vec<bool> = (0..col_count)
-                .map(|c| {
-                    kept_rows
-                        .iter()
-                        .filter(|r| !r.is_sep)
-                        .all(|r| r.cells.get(c).is_none_or(String::is_empty))
-                })
-                .collect();
+            let mut col_empty = vec![true; col_count];
+            for row in &kept_rows {
+                if !row.is_sep {
+                    for (c, cell) in row.cells.iter().enumerate() {
+                        if !cell.is_empty() {
+                            col_empty[c] = false;
+                        }
+                    }
+                }
+            }
             let empty_count = col_empty.iter().filter(|&&e| e).count();
             let last_non_empty = col_empty.iter().rposition(|&e| !e);
             if empty_count > 0 {
@@ -961,5 +963,54 @@ mod tests {
             compact_html_markdown(pruned_to_empty, false),
             "| Keep |\n| --- |\n| |\n| Val |"
         );
+    }
+
+    #[test]
+    fn round9_sparse_ragged_table_prunes_empty_columns_in_linear_time() {
+        let cols = 4_000usize;
+        let rows = 4_000usize;
+        let mut md = String::with_capacity(cols * 14 + rows * 16);
+        md.push('|');
+        for c in 0..cols {
+            if c == 1 || c == cols - 1 {
+                md.push_str("  |");
+            } else {
+                md.push_str(&format!(" h{c} |"));
+            }
+        }
+        md.push_str("\n|");
+        for _ in 0..cols {
+            md.push_str(" --- |");
+        }
+        for r in 0..rows {
+            md.push_str(&format!("\n| item{r} |"));
+        }
+
+        let started = std::time::Instant::now();
+        let compacted = compact_markdown(&md);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "expected linear-time compaction for {cols}x{rows} sparse ragged table, took {elapsed:?}"
+        );
+        let mut lines = compacted.lines();
+        let header = lines.next().expect("header row");
+        let sep = lines.next().expect("separator row");
+        assert!(
+            header.starts_with("| h0 | h2 |"),
+            "empty col 1 must be pruned: {}",
+            &header[..40]
+        );
+        assert!(
+            header.ends_with(&format!("| h{} |", cols - 2)),
+            "trailing empty column must be pruned: {}",
+            &header[header.len().saturating_sub(40)..]
+        );
+        // 2 empty columns pruned from 4,000 -> 3,998 columns remain.
+        assert_eq!(header.matches('|').count(), (cols - 2) + 1);
+        assert_eq!(sep.matches('|').count(), (cols - 2) + 1);
+        assert_eq!(lines.next(), Some("| item0 |"));
+        assert_eq!(lines.last(), Some("| item3999 |"));
     }
 }

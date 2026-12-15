@@ -603,6 +603,21 @@ pub(crate) fn longest_backtick_run(s: &str) -> usize {
     best
 }
 
+pub(super) fn format_markdown_inline_code(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    let delim = "`".repeat(longest_backtick_run(s) + 1);
+    let needs_pad = s.starts_with('`')
+        || s.ends_with('`')
+        || (s.starts_with(' ') && s.ends_with(' ') && s.bytes().any(|b| b != b' '));
+    if needs_pad {
+        format!("{delim} {s} {delim}")
+    } else {
+        format!("{delim}{s}{delim}")
+    }
+}
+
 pub(crate) fn effective_data_format(
     mime: Option<&str>,
     page_url: &::url::Url,
@@ -2140,6 +2155,20 @@ fn project_document(
                 }
                 fence_prefix = Some(markdown::reopen_fence_prefix(working_str, &fence, start));
             }
+        } else if working_str.as_bytes()[start - 1] == b'\n' {
+            let line_end = working_str[start..]
+                .find('\n')
+                .map_or(working_str.len(), |n| start + n + 1);
+            let opener_line = &working_str[start..line_end];
+            if line_end < working_str.len()
+                && (opener_line.contains("```") || opener_line.contains("~~~"))
+            {
+                if let Some(fence) = markdown::open_fence_info_at(working_str, line_end) {
+                    if fence.open_line_start == start && !fence.container_preamble.is_empty() {
+                        fence_prefix = Some(std::borrow::Cow::Owned(fence.container_preamble));
+                    }
+                }
+            }
         }
     }
 
@@ -3561,5 +3590,81 @@ fn round6_html_title_markdown_bracket_escaping() {
         1,
         "{}",
         h1_doc.content
+    );
+}
+
+#[test]
+fn round9_offset_landing_on_list_continuation_fence_opener_preserves_preamble() {
+    let url = ::url::Url::parse("https://example.org/guide.md").unwrap();
+    let md = "1. Install and configure the application locally before deployment.\n\n    ~~~js\n   callbacks[i](payload);\n   ~~~\n\nSee [docs](manual).";
+    let expected_fence_start = md.find("    ~~~js").unwrap();
+
+    let page1 = extract_document(
+        md,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            max_bytes: Some(97),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(page1.truncated, "{page1:?}");
+    let next_offset = page1.next_offset.expect("page1 next_offset");
+    assert_eq!(
+        next_offset, expected_fence_start,
+        "page1 should rewind cleanly to the list-continuation fence opener: {page1:?}"
+    );
+
+    let page2 = extract_document(
+        md,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            offset: next_offset,
+            max_bytes: Some(97),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!page2.truncated, "{page2:?}");
+    assert!(
+        page2.content.starts_with("1.\n    ~~~js\n"),
+        "resumed page must prepend list-container preamble before `    ~~~js`:\n{:?}",
+        page2.content
+    );
+    assert!(
+        markdown::open_fence_at(&page2.content, page2.content.len()).is_none(),
+        "resumed page must keep the tilde fence balanced:\n{}",
+        page2.content
+    );
+    assert_eq!(page2.slice_origin.start_offset, next_offset);
+    assert_eq!(page2.slice_origin.prefix_bytes, "1.\n".len());
+    assert_eq!(
+        page2.slice_origin.prefix_bytes + page2.slice_origin.source_bytes,
+        page2.content.len()
+    );
+
+    let reextracted = extract_document(
+        &page2.content,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            include_links: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        reextracted.content.contains("callbacks[i](payload);"),
+        "code inside resumed list-continuation fence must not be stripped as a link:\n{}",
+        reextracted.content
+    );
+    assert!(
+        reextracted.content.contains("See docs.")
+            && !reextracted.content.contains("[docs](")
+            && !reextracted.content.contains("manual"),
+        "prose link after closed fence must still be stripped under --no-links:\n{}",
+        reextracted.content
     );
 }

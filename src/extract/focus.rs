@@ -2502,7 +2502,7 @@ fn push_list_indent_markers(out: &mut String, mut target: usize) {
         } else {
             debug_assert!((3..=11).contains(&step));
             out.push('1');
-            for _ in 0..(step - 3) {
+            for _ in 0..step.saturating_sub(3) {
                 out.push('0');
             }
             out.push('.');
@@ -3377,13 +3377,22 @@ fn for_each_folded_span(text: &str, phrase: &str, on_span: impl FnMut(usize, usi
     for_each_folded_span_in(text, &folded, ascii, phrase, on_span);
 }
 
-fn find_all_folded_spans(text: &str, phrase: &str) -> Vec<(usize, usize)> {
+fn collect_folded_spans(text: &str, phrase: &str, stop_after_first: bool) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     for_each_folded_span(text, phrase, |s, e| {
         spans.push((s, e));
-        FoldedStep::AdvanceEnd
+        if stop_after_first {
+            FoldedStep::Break
+        } else {
+            FoldedStep::AdvanceEnd
+        }
     });
     spans
+}
+
+#[cfg(test)]
+fn find_all_folded_spans(text: &str, phrase: &str) -> Vec<(usize, usize)> {
+    collect_folded_spans(text, phrase, false)
 }
 
 fn map_visible_span_to_source(
@@ -3412,35 +3421,42 @@ fn map_visible_span_to_source(
     .then_some((src_start, src_end))
 }
 
-fn find_all_exact_phrase_spans_with_refs(
+fn find_exact_phrase_spans_inner(
     text: &str,
     phrase: &str,
     is_markdown: bool,
     defined_refs: Option<&HashSet<String>>,
+    stop_after_first: bool,
 ) -> Vec<(usize, usize)> {
     if phrase.is_empty() || text.is_empty() {
         return Vec::new();
     }
     if !is_markdown || !text.contains(['\\', '[', '*', '_', '`']) {
-        return find_all_folded_spans(text, phrase);
+        return collect_folded_spans(text, phrase, stop_after_first);
     }
     let (visible, pieces) = build_markdown_searchable_with_refs(text, defined_refs);
     // `build_markdown_searchable` only omits Markdown syntax bytes, so equal length implies
     // identical bytes and zero need for piece mapping or raw-target rescanning.
     if visible.len() == text.len() {
-        return find_all_folded_spans(text, phrase);
+        return collect_folded_spans(text, phrase, stop_after_first);
     }
     let mut out = Vec::new();
     if !pieces.is_empty() {
         for_each_folded_span(&visible, phrase, |vs, ve| {
             if let Some(span) = map_visible_span_to_source(&pieces, text, vs, ve) {
                 out.push(span);
+                if stop_after_first {
+                    return FoldedStep::Break;
+                }
             }
             FoldedStep::AdvanceEnd
         });
     }
+    if stop_after_first && !out.is_empty() {
+        return out;
+    }
     if is_raw_target_query(phrase) {
-        let raw_spans = find_all_folded_spans(text, phrase);
+        let raw_spans = collect_folded_spans(text, phrase, stop_after_first);
         if raw_spans.is_empty() {
             return out;
         }
@@ -3475,13 +3491,13 @@ fn find_all_exact_phrase_spans_with_refs(
     out
 }
 
-fn has_folded_span(text: &str, phrase: &str) -> bool {
-    let mut found = false;
-    for_each_folded_span(text, phrase, |_, _| {
-        found = true;
-        FoldedStep::Break
-    });
-    found
+fn find_all_exact_phrase_spans_with_refs(
+    text: &str,
+    phrase: &str,
+    is_markdown: bool,
+    defined_refs: Option<&HashSet<String>>,
+) -> Vec<(usize, usize)> {
+    find_exact_phrase_spans_inner(text, phrase, is_markdown, defined_refs, false)
 }
 
 pub(super) fn has_find_match(text: &str, query: &str, is_markdown: bool) -> bool {
@@ -3489,29 +3505,11 @@ pub(super) fn has_find_match(text: &str, query: &str, is_markdown: bool) -> bool
     if phrase.is_empty() || text.is_empty() {
         return false;
     }
-    if !is_markdown || !text.contains(['\\', '[', '*', '_', '`']) {
-        return has_folded_span(text, phrase);
-    }
-    let defined_refs = collect_doc_ref_labels(text);
-    let (visible, pieces) = build_markdown_searchable_with_refs(text, defined_refs.as_ref());
-    if visible.len() == text.len() {
-        return has_folded_span(text, phrase);
-    }
-    if !pieces.is_empty() {
-        let mut found = false;
-        for_each_folded_span(&visible, phrase, |vs, ve| {
-            if map_visible_span_to_source(&pieces, text, vs, ve).is_some() {
-                found = true;
-                FoldedStep::Break
-            } else {
-                FoldedStep::AdvanceEnd
-            }
-        });
-        if found {
-            return true;
-        }
-    }
-    is_raw_target_query(phrase) && has_folded_span(text, phrase)
+    let defined_refs = (is_markdown && text.contains(['\\', '[', '*', '_', '`']))
+        .then(|| collect_doc_ref_labels(text))
+        .flatten();
+    !find_exact_phrase_spans_inner(text, phrase, is_markdown, defined_refs.as_ref(), true)
+        .is_empty()
 }
 
 struct CachedVisibleLine {
@@ -3824,21 +3822,6 @@ fn window_snippet_in_line(
     (format!("{prefix}{core}{suffix}"), win_end)
 }
 
-fn format_markdown_inline_code(code: &str) -> String {
-    if code.is_empty() {
-        return String::new();
-    }
-    let ticks = "`".repeat(super::longest_backtick_run(code) + 1);
-    let needs_pad = code.starts_with('`')
-        || code.ends_with('`')
-        || (code.starts_with(' ') && code.ends_with(' ') && code.bytes().any(|b| b != b' '));
-    if needs_pad {
-        format!("{ticks} {code} {ticks}")
-    } else {
-        format!("{ticks}{code}{ticks}")
-    }
-}
-
 fn make_find_snippet(
     scanner: &mut LineBoundsScanner<'_>,
     span: (usize, usize),
@@ -3857,11 +3840,12 @@ fn make_find_snippet(
     let rel_end = hit_end
         .saturating_sub(line_start)
         .min(line_end - line_start);
-    let is_code = is_markdown && scanner.is_code_line_at(line_start, line_end);
+    let is_literal = is_markdown
+        && (line_start < scanner.fm_end || scanner.is_code_line_at(line_start, line_end));
     if is_markdown
         && !raw_target_query
         && rel_end.saturating_sub(rel_start) >= max_bytes
-        && !is_code
+        && !is_literal
     {
         if let Some((vis_line, (vis_s, vis_e))) =
             scanner.visible_line_and_span(line_start, line_end, rel_start, rel_end, defined_refs)
@@ -3877,7 +3861,7 @@ fn make_find_snippet(
     }
     let raw_line = &scanner.text[line_start..line_end];
     let (snippet, rel_covered) = window_snippet_in_line(raw_line, rel_start, rel_end, max_bytes);
-    (snippet, line_start + rel_covered, is_code)
+    (snippet, line_start + rel_covered, is_literal)
 }
 
 fn bounded_single_match_region(
@@ -4327,7 +4311,7 @@ pub(super) fn apply_find(
                 snippets_capped = true;
                 break 'snippet_build;
             }
-            let (snippet, covered_end, is_code) = make_find_snippet(
+            let (snippet, covered_end, is_literal) = make_find_snippet(
                 &mut scanner,
                 span,
                 MAX_FIND_SNIPPET_BYTES,
@@ -4336,12 +4320,12 @@ pub(super) fn apply_find(
                 defined_refs,
             );
             last_covered_end = last_covered_end.max(covered_end);
-            let key = (r_idx, snippet.clone(), is_code);
+            let key = (r_idx, snippet.clone(), is_literal);
             if seen_snippets.insert(key) {
                 let sec_overhead = section_label.as_deref().map_or(4, |s| s.len() + 8)
-                    + usize::from(is_markdown && is_code) * 2;
+                    + usize::from(is_literal) * 2;
                 est_snippet_bytes = est_snippet_bytes.saturating_add(sec_overhead + snippet.len());
-                dedup_matches.push((m_pos, snippet, is_code));
+                dedup_matches.push((m_pos, snippet, is_literal));
             }
         }
     }
@@ -4563,9 +4547,10 @@ pub(super) fn apply_find(
 
     out.push_str(&header);
     out.push('\n');
+    let header_end = out.len();
 
     let mut shown_count = 0usize;
-    let mut omitted = 0usize;
+    let mut truncated = snippets_capped;
     let total_dedup_label = if snippets_capped {
         format!("{total_dedup}+")
     } else {
@@ -4583,11 +4568,20 @@ pub(super) fn apply_find(
         }
     };
 
-    for (idx, (m_pos, snippet, is_code)) in dedup_matches.into_iter().enumerate() {
+    let mut line_starts: Vec<usize> = Vec::new();
+    for (m_pos, snippet, is_literal) in dedup_matches {
         let section = &matching_sections[m_pos];
-        let single_line_snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-        let rendered_snippet = if is_markdown && is_code {
-            Cow::Owned(format_markdown_inline_code(&single_line_snippet))
+        let single_line_snippet = if is_literal || !is_markdown {
+            snippet
+                .replace("\r\n", " ")
+                .replace(['\r', '\n'], " ")
+                .trim()
+                .to_string()
+        } else {
+            snippet.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let rendered_snippet = if is_literal {
+            Cow::Owned(super::format_markdown_inline_code(&single_line_snippet))
         } else {
             Cow::Borrowed(single_line_snippet.as_str())
         };
@@ -4597,16 +4591,11 @@ pub(super) fn apply_find(
             (Some(sec), false) => format!("\n[{sec}] {rendered_snippet}"),
             (None, false) => format!("\n- {rendered_snippet}"),
         };
-        let remaining_after = (total_dedup - idx - 1) + usize::from(snippets_capped);
-        let footer_reserve = if remaining_after > 0 {
-            footer_for(shown_count + 1).len()
-        } else {
-            0
-        };
-        if out.len() + line.len() + footer_reserve > budget {
-            omitted = (total_dedup - idx) + usize::from(snippets_capped);
+        if out.len() + line.len() > budget {
+            truncated = true;
             break;
         }
+        line_starts.push(out.len());
         out.push_str(&line);
         shown_count += 1;
         if delivered_matches.len() < MAX_FIND_RESULT_MATCHES {
@@ -4616,19 +4605,20 @@ pub(super) fn apply_find(
             });
         }
     }
-    if omitted == 0 && snippets_capped {
-        omitted = 1;
-    }
 
-    let mut truncated = omitted > 0;
-    if omitted > 0 {
-        let footer = footer_for(shown_count);
+    if truncated && header_end + footer_for(0).len() <= budget {
+        let mut footer = footer_for(shown_count);
+        while out.len() + footer.len() > budget {
+            let Some(prev_len) = line_starts.pop() else {
+                break;
+            };
+            out.truncate(prev_len);
+            shown_count -= 1;
+            footer = footer_for(shown_count);
+        }
+        delivered_matches.truncate(shown_count);
         if out.len() + footer.len() <= budget {
             out.push_str(&footer);
-        } else if out.len() > budget {
-            let cut = floor_char_boundary(&out, budget);
-            out.truncate(cut);
-            truncated = true;
         }
     }
 
@@ -8015,13 +8005,27 @@ fn find_round2_link_grammar_cross_heading_long_url_and_heading_cap() {
         "token\n## More",
         super::ExtractionScope::Clean,
         true,
-        Some(128),
+        Some(100),
         false,
     );
     assert_eq!(cross_tight.result.total_matches, 2);
     assert!(!cross_tight.result.expanded && cross_tight.truncated);
-    assert!(cross_tight.content.len() <= 128);
+    assert!(cross_tight.content.len() <= 100);
     assert!(!cross_tight.content.contains("# token\n\n# token"));
+
+    let cross_fit = apply_find(
+        &cross_md,
+        "token\n## More",
+        super::ExtractionScope::Clean,
+        true,
+        Some(128),
+        false,
+    );
+    assert_eq!(cross_fit.result.total_matches, 2);
+    assert!(!cross_fit.result.expanded && !cross_fit.truncated);
+    assert!(cross_fit.content.len() <= 128);
+    assert!(!cross_fit.content.contains("# token\n\n# token"));
+    assert_eq!(cross_fit.result.matches.len(), 2);
 
     let cross_out = apply_find(
         &cross_md,
@@ -9539,9 +9543,12 @@ fn round8_multi_match_find_snippets_preserve_code_protection() {
     );
 
     // CommonMark §6.1 backtick-containing snippets use longer delimiters + boundary space padding.
-    assert_eq!(format_markdown_inline_code("`payload`"), "`` `payload` ``");
     assert_eq!(
-        format_markdown_inline_code("let s = `a ${payload}`;"),
+        super::format_markdown_inline_code("`payload`"),
+        "`` `payload` ``"
+    );
+    assert_eq!(
+        super::format_markdown_inline_code("let s = `a ${payload}`;"),
         "``let s = `a ${payload}`;``"
     );
 }
@@ -9650,5 +9657,167 @@ fn round8_full_scope_yaml_frontmatter_is_literal_for_markdown_search() {
         body_url.find_result.as_ref().unwrap().total_matches,
         0,
         "YAML frontmatter triple backticks must not open a Markdown code fence: {body_url:?}"
+    );
+}
+
+#[test]
+fn round9_optimistic_snippet_packing_frontmatter_protection_and_literal_spaces() {
+    use super::{extract_document, ExtractOptions, ExtractionScope};
+    use ::url::Url;
+    let url = Url::parse("https://example.org/code.md").unwrap();
+
+    // 1. Astra P1-3: Round 8 2-match code fixture fits completely inside `--max-bytes 100`
+    //    without false footer truncation.
+    let mut two_match_md = String::from("```js\ncallbacks[i](payload);\n");
+    for _ in 0..30 {
+        two_match_md.push_str("let p = 1;\n");
+    }
+    two_match_md.push_str("handlers[i](payload);\n```");
+    let tight = extract_document(
+        &two_match_md,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            include_links: false,
+            find: Some("payload".into()),
+            max_bytes: Some(100),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tight_fr = tight.find_result.as_ref().unwrap();
+    assert_eq!(tight_fr.total_matches, 2, "{tight:?}");
+    assert!(!tight_fr.expanded, "{tight:?}");
+    assert!(
+        !tight.truncated,
+        "84-byte result must not falsely truncate under 100-byte budget:\n{}",
+        tight.content
+    );
+    assert!(tight.content.len() <= 100, "len={}", tight.content.len());
+    assert!(
+        tight.content.contains("`callbacks[i](payload);`")
+            && tight.content.contains("`handlers[i](payload);`"),
+        "{}",
+        tight.content
+    );
+    assert_eq!(tight_fr.matches.len(), 2, "{tight_fr:?}");
+
+    // When a 3rd match genuinely overflows budget, rollback trims just enough lines so the
+    // accurate truncation footer fits within budget.
+    let mut three_match_md = String::from("```js\ncallbacks[i](payload);\n");
+    for _ in 0..20 {
+        three_match_md.push_str("let p = 1;\n");
+    }
+    three_match_md.push_str("handlers[i](payload);\n");
+    for _ in 0..20 {
+        three_match_md.push_str("let q = 2;\n");
+    }
+    three_match_md.push_str(&format!(
+        "const long_handler_{} = handlers[j](payload);\n```",
+        "x".repeat(60)
+    ));
+    let rolled = extract_document(
+        &three_match_md,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            include_links: false,
+            find: Some("payload".into()),
+            max_bytes: Some(140),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rolled_fr = rolled.find_result.as_ref().unwrap();
+    assert!(rolled.truncated, "{rolled:?}");
+    assert!(
+        rolled.content.len() <= 140,
+        "len={}: {}",
+        rolled.content.len(),
+        rolled.content
+    );
+    assert!(
+        rolled
+            .content
+            .contains("_Showing 1 of 3 snippets (3 total matches; truncated to 140 bytes)._"),
+        "expected rollback to 1 snippet + accurate footer:\n{}",
+        rolled.content
+    );
+    assert_eq!(rolled_fr.matches.len(), 1, "{rolled_fr:?}");
+
+    // 2. Astra P1-4: Multi-field YAML frontmatter snippets are protected as inline code so
+    //    re-extracting with `--no-links` retains both `payload` occurrences.
+    let fm_md = format!(
+        "---\ntitle: \"Using callbacks[i](payload)\"\ndescription: \"Try handlers[j](payload)\"\nnotes: \"{}\"\n---\n\nBody text.",
+        "n".repeat(500)
+    );
+    let fm_doc = extract_document(
+        &fm_md,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            scope: ExtractionScope::Full,
+            find: Some("payload".into()),
+            max_bytes: Some(220),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fm_fr = fm_doc.find_result.as_ref().unwrap();
+    assert_eq!(fm_fr.total_matches, 2, "{fm_doc:?}");
+    assert!(!fm_fr.expanded, "{fm_doc:?}");
+    assert!(!fm_doc.truncated, "{fm_doc:?}");
+    assert!(
+        fm_doc
+            .content
+            .contains("`title: \"Using callbacks[i](payload)\"`")
+            && fm_doc
+                .content
+                .contains("`description: \"Try handlers[j](payload)\"`"),
+        "YAML frontmatter snippets must be protected in backticks:\n{}",
+        fm_doc.content
+    );
+    let fm_reextracted = extract_document(
+        &fm_doc.content,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            include_links: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        fm_reextracted.content.contains("callbacks[i](payload)")
+            && fm_reextracted.content.contains("handlers[j](payload)"),
+        "re-extracting YAML frontmatter snippets under --no-links lost payload:\n{}",
+        fm_reextracted.content
+    );
+
+    // 3. Astra P2-1: Code snippets matching `"two  spaces"` preserve consecutive spaces.
+    let mut spaces_md = String::from("```txt\nalpha two  spaces one\n");
+    for _ in 0..30 {
+        spaces_md.push_str("filler line\n");
+    }
+    spaces_md.push_str("beta two  spaces two\n```");
+    let spaces_doc = extract_document(
+        &spaces_md,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            find: Some("two  spaces".into()),
+            max_bytes: Some(150),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let spaces_fr = spaces_doc.find_result.as_ref().unwrap();
+    assert_eq!(spaces_fr.total_matches, 2, "{spaces_doc:?}");
+    assert!(!spaces_fr.expanded, "{spaces_doc:?}");
+    assert!(
+        spaces_doc.content.contains("`alpha two  spaces one`")
+            && spaces_doc.content.contains("`beta two  spaces two`"),
+        "literal code snippets must preserve consecutive spaces:\n{}",
+        spaces_doc.content
     );
 }

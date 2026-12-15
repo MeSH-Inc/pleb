@@ -120,7 +120,6 @@ fn render_parsed_feed(
     options: &ExtractOptions,
 ) -> ExtractedDocument {
     let inner = options.without_projection_or_slice();
-    let prefer_full_body = options.find.is_some();
     let budget = if options.focus.is_none()
         && options.find.is_none()
         && options.sections.is_empty()
@@ -134,20 +133,10 @@ fn render_parsed_feed(
     let total = feed.total_entries;
     let (parts, any_omitted) = match options.format {
         // Fragments are compacted separately so adjacent equal entry titles survive.
-        OutputFormat::Markdown => render_feed_markdown(
-            &feed,
-            page_url,
-            &inner,
-            prefer_full_body,
-            options.find.as_deref(),
-        ),
-        OutputFormat::Text => render_feed_text(
-            &feed,
-            page_url,
-            &inner,
-            prefer_full_body,
-            options.find.as_deref(),
-        ),
+        OutputFormat::Markdown => {
+            render_feed_markdown(&feed, page_url, &inner, options.find.as_deref())
+        }
+        OutputFormat::Text => render_feed_text(&feed, page_url, &inner, options.find.as_deref()),
         OutputFormat::Html | OutputFormat::Axtree => unreachable!(),
     };
     let header = parts.len() - feed.items.len();
@@ -381,7 +370,7 @@ pub(super) fn project(
 
 struct ParsedFeed {
     title: Option<String>,
-    description: Option<String>,
+    description: Option<FeedBody>,
     items: Vec<FeedItem>,
     total_entries: usize,
     incomplete: bool,
@@ -401,14 +390,6 @@ struct FeedItem {
 enum FeedBody {
     Html(String),
     Plain(String),
-}
-
-impl FeedBody {
-    fn into_string(self) -> String {
-        match self {
-            Self::Html(s) | Self::Plain(s) => s,
-        }
-    }
 }
 
 fn excerpt(mut body: String, markdown: bool) -> (String, bool) {
@@ -519,7 +500,18 @@ fn normalized_coverage_tokens(
     markdown: bool,
     strip_teaser_tail: bool,
 ) -> Vec<String> {
-    const TEASER_SUFFIXES: &[&str] = &["[…]", "[...]", "…", "..."];
+    const TEASER_SUFFIXES: &[&str] = &[
+        "[…]",
+        "[...]",
+        "[&hellip;]",
+        "[&#8230;]",
+        "[&#x2026;]",
+        "…",
+        "...",
+        "&hellip;",
+        "&#8230;",
+        "&#x2026;",
+    ];
     let visible = if markdown {
         super::focus::markdown_visible_text_cow(rendered)
     } else {
@@ -529,9 +521,13 @@ fn normalized_coverage_tokens(
     if strip_teaser_tail {
         loop {
             let trimmed = text.trim_end();
-            let stripped = TEASER_SUFFIXES
-                .iter()
-                .find_map(|suffix| trimmed.strip_suffix(suffix));
+            let stripped = TEASER_SUFFIXES.iter().find_map(|suffix| {
+                let start = trimmed.len().checked_sub(suffix.len())?;
+                trimmed
+                    .get(start..)
+                    .filter(|tail| tail.eq_ignore_ascii_case(suffix))
+                    .map(|_| &trimmed[..start])
+            });
             match stripped {
                 Some(rest) if rest.len() < text.len() => text = rest,
                 _ => break,
@@ -631,11 +627,11 @@ impl BodyCoverage {
 
 fn select_and_render_item_body(
     item: &FeedItem,
-    prefer_full_body: bool,
     markdown: bool,
     find_query: Option<&str>,
     mut render: impl FnMut(&FeedBody) -> String,
 ) -> (String, bool) {
+    let prefer_full_body = find_query.is_some();
     let find_query = find_query.map(str::trim).filter(|q| !q.is_empty());
     let ordered: [(bool, Option<&FeedBody>); 3] = if prefer_full_body || item.prefer_content_primary
     {
@@ -706,16 +702,15 @@ fn select_and_render_item_body(
             .iter()
             .any(|(kept, cov)| cov.covers(kept, &other_rendered, &other_tokens, &other_urls));
         if covered {
-            let preserve_find_match = prefer_full_body
-                && find_query.is_some_and(|query| {
-                    super::focus::has_find_match(&other_rendered, query, markdown)
-                        && !(*primary_has_find_match.get_or_insert_with(|| {
-                            super::focus::has_find_match(&primary_rendered, query, markdown)
-                        }) || before_primary
-                            .iter()
-                            .chain(&after_primary)
-                            .any(|kept| super::focus::has_find_match(kept, query, markdown)))
-                });
+            let preserve_find_match = find_query.is_some_and(|query| {
+                super::focus::has_find_match(&other_rendered, query, markdown)
+                    && !(*primary_has_find_match.get_or_insert_with(|| {
+                        super::focus::has_find_match(&primary_rendered, query, markdown)
+                    }) || before_primary
+                        .iter()
+                        .chain(&after_primary)
+                        .any(|kept| super::focus::has_find_match(kept, query, markdown)))
+            });
             if !preserve_find_match {
                 continue;
             }
@@ -750,16 +745,20 @@ fn render_feed_markdown(
     feed: &ParsedFeed,
     page_url: &Url,
     options: &ExtractOptions,
-    prefer_full_body: bool,
     find_query: Option<&str>,
 ) -> (Vec<String>, bool) {
+    let prefer_full_body = find_query.is_some();
+    let render_body = |body: &FeedBody| match body {
+        FeedBody::Html(html) => clean_fragment_markdown(html, true, page_url, options),
+        FeedBody::Plain(text) => clean_fragment_markdown(text, false, page_url, options),
+    };
     let mut parts: Vec<String> = Vec::new();
     let mut any_omitted = false;
     if let Some(title) = &feed.title {
         parts.push(format!("# {}", super::escape_md_link_brackets(title)));
     }
     if let Some(desc) = &feed.description {
-        let cleaned = clean_fragment_markdown(desc, true, page_url, options);
+        let cleaned = render_body(desc);
         if !cleaned.is_empty() && feed.title.as_deref() != Some(cleaned.as_str()) {
             parts.push(cleaned);
         }
@@ -794,16 +793,8 @@ fn render_feed_markdown(
             section.push_str(&format!("\n*{published}*"));
         }
 
-        let (rendered_body, omitted_full) = select_and_render_item_body(
-            item,
-            prefer_full_body,
-            true,
-            find_query,
-            |body| match body {
-                FeedBody::Html(html) => clean_fragment_markdown(html, true, page_url, options),
-                FeedBody::Plain(text) => clean_fragment_markdown(text, false, page_url, options),
-            },
-        );
+        let (rendered_body, omitted_full) =
+            select_and_render_item_body(item, true, find_query, render_body);
         any_omitted |= omitted_full;
         if !rendered_body.is_empty() {
             section.push_str("\n\n");
@@ -825,16 +816,20 @@ fn render_feed_text(
     feed: &ParsedFeed,
     page_url: &Url,
     options: &ExtractOptions,
-    prefer_full_body: bool,
     find_query: Option<&str>,
 ) -> (Vec<String>, bool) {
+    let prefer_full_body = find_query.is_some();
+    let render_body = |body: &FeedBody| match body {
+        FeedBody::Html(html) => clean_fragment_text(html, true),
+        FeedBody::Plain(plain) => clean_fragment_text(plain, false),
+    };
     let mut parts: Vec<String> = Vec::new();
     let mut any_omitted = false;
     if let Some(title) = &feed.title {
         parts.push(title.clone());
     }
     if let Some(desc) = &feed.description {
-        let cleaned = clean_fragment_text(desc, true);
+        let cleaned = render_body(desc);
         if !cleaned.is_empty() && feed.title.as_deref() != Some(cleaned.as_str()) {
             parts.push(cleaned);
         }
@@ -853,16 +848,8 @@ fn render_feed_text(
         if let Some(published) = &item.published {
             lines.push(published.clone());
         }
-        let (text, omitted_full) = select_and_render_item_body(
-            item,
-            prefer_full_body,
-            false,
-            find_query,
-            |body| match body {
-                FeedBody::Html(html) => clean_fragment_text(html, true),
-                FeedBody::Plain(plain) => clean_fragment_text(plain, false),
-            },
-        );
+        let (text, omitted_full) =
+            select_and_render_item_body(item, false, find_query, render_body);
         any_omitted |= omitted_full;
         if !text.is_empty() {
             if prefer_full_body {
@@ -959,7 +946,7 @@ fn parse_json_feed(body: &str, limit: usize, require_version: bool) -> Option<Pa
     }
     let arr = obj.get("items")?.as_array()?;
     let title = json_trimmed_str(obj, "title").map(|s| collapse_inline(&s));
-    let description = json_trimmed_str(obj, "description");
+    let description = json_trimmed_str(obj, "description").map(FeedBody::Plain);
 
     let mut items = Vec::new();
     let entries = arr.iter().filter_map(serde_json::Value::as_object);
@@ -1106,8 +1093,7 @@ fn parse_xml_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
             .filter(|s| !s.is_empty());
         let description = root
             .child("subtitle")
-            .and_then(|el| extract_xml_body(el, true))
-            .map(FeedBody::into_string);
+            .and_then(|el| extract_xml_body(el, true));
 
         let mut items = Vec::new();
         for entry in root.children_named("entry").take(limit) {
@@ -1164,8 +1150,7 @@ fn parse_rss_channel(
         .filter(|s| !s.is_empty());
     let description = channel
         .child("description")
-        .and_then(|el| extract_xml_body(el, false))
-        .map(FeedBody::into_string);
+        .and_then(|el| extract_xml_body(el, false));
 
     let mut items = Vec::new();
     for item in item_container.children_named("item").take(limit) {
@@ -3428,4 +3413,156 @@ fn projections_never_split_entries_or_hide_header_truncation() {
     )
     .unwrap();
     assert!(doc.truncated && doc.content.is_empty());
+}
+
+#[test]
+fn round9_plain_feed_description_and_entity_ellipsis_teaser_dedupe() {
+    let url = Url::parse("https://example.org/feed").unwrap();
+
+    // 1. Astra P0-2: Atom `<subtitle type="text">` must preserve `&region=us` verbatim
+    //    (never double-entity-decoded into `®ion=us`) in both Markdown and Text.
+    let atom_subtitle = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>API Status</title>
+  <subtitle type="text">Rates https://example.org/?id=1&amp;region=us</subtitle>
+  <entry>
+    <title>Update</title>
+    <summary type="text">All regions operational.</summary>
+  </entry>
+</feed>"#;
+    for fmt in [OutputFormat::Markdown, OutputFormat::Text] {
+        let doc = extract_feed(
+            atom_subtitle,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                format: fmt,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            doc.content.contains("?id=1&region=us"),
+            "fmt={fmt:?} expected verbatim query string:\n{}",
+            doc.content
+        );
+        assert!(
+            !doc.content.contains("®ion=us"),
+            "fmt={fmt:?} must not double-decode HTML entities:\n{}",
+            doc.content
+        );
+
+        let found = super::extract_document(
+            atom_subtitle,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                format: fmt,
+                find: Some("region=us".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = found.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1, "fmt={fmt:?} {found:?}");
+        assert!(!fr.certified_absent, "fmt={fmt:?} {fr:?}");
+    }
+
+    // 2. Opus P1-1: Plain summaries ending in entity-encoded ellipsis (`[&hellip;]`,
+    //    `[&#8230;]`, `[&#X2026;]`) deduplicate cleanly under `--find` without double-counting.
+    let json_teaser = serde_json::json!({
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Sync Feed",
+        "description": "Rates https://example.org/?id=1&region=us",
+        "items": [{
+            "id": "1",
+            "title": "Mobile Sync",
+            "summary": "We shipped offline sync for mobile clients [&hellip;]",
+            "content_html": "<p>We shipped offline sync for mobile clients with full conflict resolution.</p>"
+        }]
+    })
+    .to_string();
+    let atom_teaser = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Sync Feed</title>
+  <entry>
+    <title>Mobile Sync</title>
+    <summary type="text">We shipped offline sync for mobile clients [&amp;#8230;]</summary>
+    <content type="html">&lt;p&gt;We shipped offline sync for mobile clients with full conflict resolution.&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <title>Hex Teaser</title>
+    <summary type="text">Delta sync works reliably [&amp;#X2026;]</summary>
+    <content type="html">&lt;p&gt;Delta sync works reliably across offline restarts.&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+    for fmt in [OutputFormat::Markdown, OutputFormat::Text] {
+        let json_plain_desc = extract_feed(
+            &json_teaser,
+            &url,
+            Some("application/feed+json"),
+            &ExtractOptions {
+                format: fmt,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            json_plain_desc.content.contains("?id=1&region=us")
+                && !json_plain_desc.content.contains("®ion=us"),
+            "fmt={fmt:?} JSON Feed plain description must stay verbatim:\n{}",
+            json_plain_desc.content
+        );
+
+        let json_find = super::extract_document(
+            &json_teaser,
+            &url,
+            Some("application/feed+json"),
+            &ExtractOptions {
+                format: fmt,
+                find: Some("offline sync".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            json_find.find_result.as_ref().unwrap().total_matches,
+            1,
+            "fmt={fmt:?} JSON Feed teaser must not double-count: {json_find:?}"
+        );
+
+        let atom_find = super::extract_document(
+            atom_teaser,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                format: fmt,
+                find: Some("offline sync".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            atom_find.find_result.as_ref().unwrap().total_matches,
+            1,
+            "fmt={fmt:?} Atom plain teaser must not double-count: {atom_find:?}"
+        );
+
+        let atom_hex_find = super::extract_document(
+            atom_teaser,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                format: fmt,
+                find: Some("Delta sync".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            atom_hex_find.find_result.as_ref().unwrap().total_matches,
+            1,
+            "fmt={fmt:?} Atom uppercase-hex ellipsis teaser must not double-count: {atom_hex_find:?}"
+        );
+    }
 }

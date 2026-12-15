@@ -1057,40 +1057,12 @@ fn format_inline_code(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut single_backtick = false;
-    let mut pad_spaces = false;
-    let bytes = trimmed.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'`' {
-            let prev = idx.checked_sub(1).and_then(|i| bytes.get(i).copied());
-            let next = bytes.get(idx + 1).copied();
-            if prev != Some(b'`') && next != Some(b'`') {
-                single_backtick = true;
-                pad_spaces = idx == 0 || idx + 1 == bytes.len();
-                break;
-            }
-        }
-    }
-    if single_backtick {
-        if pad_spaces || trimmed.starts_with('`') || trimmed.ends_with('`') {
-            Some(format!("`` {trimmed} ``"))
-        } else {
-            Some(format!("``{trimmed}``"))
-        }
-    } else if trimmed.starts_with('`') || trimmed.ends_with('`') {
-        // Starts or ends with multi-backtick run: use 1 backtick + space padding if safe,
-        // otherwise pick a delimiter strictly longer than max consecutive backtick run.
-        let max_run = max_backtick_run(trimmed);
-        let delim = "`".repeat(max_run + 1);
-        Some(format!("{delim} {trimmed} {delim}"))
-    } else {
-        Some(format!("`{trimmed}`"))
-    }
+    Some(super::format_markdown_inline_code(trimmed))
 }
 
 fn format_fenced_code_block(lang: Option<&str>, raw_code: &str) -> String {
     let code = raw_code.strip_suffix('\n').unwrap_or(raw_code);
-    let fence_len = (max_backtick_run(code) + 1).max(3);
+    let fence_len = (super::longest_backtick_run(code) + 1).max(3);
     let fence = "`".repeat(fence_len);
     let mut out = String::with_capacity(code.len() + fence_len * 2 + 16);
     out.push_str("\n\n");
@@ -1104,20 +1076,6 @@ fn format_fenced_code_block(lang: Option<&str>, raw_code: &str) -> String {
     out.push_str(&fence);
     out.push_str("\n\n");
     out
-}
-
-fn max_backtick_run(s: &str) -> usize {
-    let mut max_run = 0usize;
-    let mut cur = 0usize;
-    for b in s.bytes() {
-        if b == b'`' {
-            cur += 1;
-            max_run = max_run.max(cur);
-        } else {
-            cur = 0;
-        }
-    }
-    max_run
 }
 
 /// TeX source of a formula that the page shows as a server-rendered image: the
@@ -3289,5 +3247,40 @@ mod tests {
         assert!(out_256.contains("| item0 |\n"));
         assert!(out_256.contains("| item255 |"));
         assert!(out_256.contains("| col0 | col1 |"));
+    }
+
+    #[test]
+    fn round9_inline_code_with_mixed_backtick_runs_uses_longer_delimiter() {
+        let base = Url::parse("https://docs.example.org/code").unwrap();
+        let html = "<!doctype html><html><body><main><p>Try <code>x=`one`; y=``; callbacks[i](payload);</code>.</p></main></body></html>";
+
+        let md = extract_document(html, &base, Some("text/html"), &ExtractOptions::default())
+            .expect("extract markdown");
+        assert!(
+            md.content
+                .contains("```x=`one`; y=``; callbacks[i](payload);```"),
+            "inline code containing both single and double backticks must use triple backticks:\n{}",
+            md.content
+        );
+
+        for format in [
+            crate::extract::OutputFormat::Markdown,
+            crate::extract::OutputFormat::Text,
+        ] {
+            let found = extract_document(
+                html,
+                &base,
+                Some("text/html"),
+                &ExtractOptions {
+                    format,
+                    find: Some("payload".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("find payload");
+            let fr = found.find_result.as_ref().unwrap();
+            assert_eq!(fr.total_matches, 1, "format={format:?} {found:?}");
+            assert!(!fr.certified_absent, "format={format:?} {fr:?}");
+        }
     }
 }
