@@ -148,3 +148,74 @@ aggregates. Revisit each accepted wave three waves later.
 See [37](37-goodhart-risks-blind-spots-and-automated-climbing.md) for benchmark
 risks and [38](38-srep08-agent-ergonomics.md) for a run where median bytes
 improved while verified answers per emitted token fell.
+
+## 5. Wave 1 record · 2026-12-15
+
+**Decision.** Use the stricter judge for future waves. The old scorer accepted
+a response with the p99 values for GroupCommit v2 and v3 swapped, scoring 7/7
+hits on both responses. The [mutation suite](../bench/task_eval/test_judge.py)
+now rejects **10/10** corruptions and accepts **4/4** valid controls. Seven of
+the corruptions preserve every required substring. The other three substitute
+the PDF origin, remove the formula condition or include a forbidden marker.
+The checks cover the two declared Markdown relationships and the named controls.
+Other tasks still depend on literal evidence and require independent review for
+answer-quality claims.
+
+**Reproduction.** Use [the paired commands](../bench/task_eval/README.md#paired-offline-gate)
+at `5d75da6` on macOS arm64 with tiktoken 0.14.0 and `o200k_base`. Compare
+like builds across revisions. The contract SHA-256 was
+`4faa1c105db6a6aef715beb50b094a255d734c4084e32c29c442441a9eeb2ba8`.
+Pinned binaries were copied outside the shared build tree and checked against
+the build IDs derived from the source inputs. The product comparison became
+available when a separate session landed `54cf1f1` during this wave. Only
+`src/extract/focus.rs` changed in the product between these arms.
+
+| Product | Build | Build ID | Binary SHA-256 |
+| --- | --- | --- | --- |
+| `764845f` | HTTP/1.1 release | `54fbf454e2b48bdb` | `eab5730bb8bb52684c4164a495abeea28d9f7e326f64f5ceb5e8ccdd337dfab4` |
+| `54cf1f1` | HTTP/1.1 release | `44fdace30d7c592f` | `681ccfc3663f52d125b51356333ca829a009fcdb4b861639c1fb65822f74c244` |
+| `764845f` | Cronet debug | `4ff1ca83cab59696` | `b6945969cbe787240de9af0636123ab1035cc559b6363800b676f90f5ffb6c22` |
+| `54cf1f1` | Cronet debug | `4be5c5130795460a` | `d87c7786e4421d62b4fde385e7164fe4a4efd362a4dbe457517a138b6ff701de` |
+
+**Evidence delivered.** Both builds and surfaces gave the following counts on
+the nine answerable questions. The explicit question and navigation controls
+are MCP only. Dashes mark unrequested budget combinations.
+
+| Query and mode | 1,200 tokens | 2,000 tokens | 4,000 tokens |
+| --- | ---: | ---: | ---: |
+| Original, default focus | 6 → 6 | 7 → 7 | 8 → 9 |
+| Paraphrase, default focus | 6 → 6 | 6 → 6 | 7 → 8 |
+| Original, explicit byte cap per budget | 7 → 7 | 7 → 7 | 9 → 9 |
+| Paraphrase, explicit 11,580 bytes | — | — | 7 → 8 |
+| Outline then known pinned sections | — | — | 9 → 9 |
+
+The gained case is Rust mutex recovery. The gain belongs to the parallel focus
+change. The default MCP paraphrases on the release build cost 10,645 → 11,332
+emitted tokens in total, or 1,521 → 1,417 per supported result including failures.
+The four unavailable sources were diagnosed correctly throughout. All six
+present and six absent focus controls passed per surface. No fresh blind tasks,
+live acquisition, provider calls or latency comparisons were included.
+
+**Remaining work.** The RFC 9421 paraphrase still missed the required evidence.
+Focused batch remained 1/2 at 4,000 tokens. The mixed Rust workflow stayed
+within budget but still lacked one of four facts. Both clean batches failed.
+Keep these as separate failures. Start Wave 2 with the two paragraph-wrapper
+cases above and carry forward the known linked results and member list losses.
+
+**WebMainBench.** With `score.py compare` at `49359ca`, use retained
+`rc5-hillc-dev` and `rc5-hilld2-dev` ROUGE files and pass
+`--split dev --strategies pleb-article-md-renorm,pleb-article-md,pleb-clean-md --worst 1`.
+All three strategies paired on 1,497 IDs. Climb F1 reproduced 0.7309 → 0.7315,
+the tail stayed 120 and no recall loss exceeded 0.10. This replays earlier
+extraction work. No additional holdout or vault looks were consumed.
+
+**Verification.** The existing Buildkite qualification script now runs both
+standard-library judge suites. Locally, all 22 tests passed on Python 3.9.6 and
+3.14.11. Removing one row from either real report returned exit 2. Changing a
+supported result to a miss returned exit 1. All four like-build comparisons
+returned 0. A clean export of `5d75da6` passed formatting, Cronet all-target
+Clippy with warnings denied and the Cronet suite (1,139 passed, 5 ignored,
+excluding nested worker summaries). Corpus ratchet 163/163, frontier 0/2,
+baseline density 0.523. This was local verification. Independent blind review,
+transfer and three-wave durability remain unmeasured. Recheck at the Wave 4
+barrier and keep the two product revisions separate in the ledger.
