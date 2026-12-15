@@ -257,15 +257,99 @@ impl BoundedWriter {
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
-    let mut out = String::new();
-    for (idx, ch) in s.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            return (out, true);
-        }
+    let mut out = String::with_capacity(s.len().min(max_chars + 3));
+    let mut chars = s.chars();
+    for _ in 0..max_chars {
+        let Some(ch) = chars.next() else {
+            return (out, false);
+        };
         out.push(ch);
     }
-    (out, false)
+    if chars.any(|c| !c.is_whitespace()) {
+        out.push('…');
+        (out, true)
+    } else {
+        (out, false)
+    }
+}
+
+fn is_md_emphasis_punct(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '\u{2010}'..='\u{2027}'
+                | '\u{2030}'..='\u{205E}'
+                | '\u{3001}'..='\u{301F}'
+                | '\u{FF01}'..='\u{FF0F}'
+                | '\u{FF1A}'..='\u{FF20}'
+                | '\u{FF3B}'..='\u{FF40}'
+                | '\u{FF5B}'..='\u{FF65}'
+        )
+}
+
+fn escape_md_emphasis_in_cell(s: &str) -> Cow<'_, str> {
+    if !s.contains(['*', '_']) {
+        return Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut saw_star_open = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'*' => {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'*' {
+                    i += 1;
+                }
+                let prev = s[..start].chars().next_back();
+                let next = s[i..].chars().next();
+                let prev_ws = prev.is_none_or(char::is_whitespace);
+                let next_ws = next.is_none_or(char::is_whitespace);
+                let prev_punct = prev.is_some_and(is_md_emphasis_punct);
+                let next_punct = next.is_some_and(is_md_emphasis_punct);
+                let left_flanking = !next_ws && (!next_punct || prev_ws || prev_punct);
+                let right_flanking = !prev_ws && (!prev_punct || next_ws || next_punct);
+                if left_flanking {
+                    saw_star_open = true;
+                }
+                if left_flanking || (right_flanking && saw_star_open) {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 4));
+                    buf.push_str(&s[last..start]);
+                    for _ in start..i {
+                        buf.push_str("\\*");
+                    }
+                    last = i;
+                }
+            }
+            b'_' => {
+                let start = i;
+                let prev = s[..start].chars().next_back();
+                let next = s[start + 1..].chars().next();
+                i += 1;
+                if !(prev.is_some_and(char::is_alphanumeric)
+                    && next.is_some_and(char::is_alphanumeric))
+                {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 4));
+                    buf.push_str(&s[last..start]);
+                    buf.push_str("\\_");
+                    last = i;
+                }
+            }
+            _ => {
+                // `b'*'` and `b'_'` are ASCII and never occur inside multi-byte UTF-8 sequences.
+                i += 1;
+            }
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&s[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(s),
+    }
 }
 
 fn escape_cell_inner(raw: &str, max_chars: usize, is_md: bool) -> (String, bool) {
@@ -326,20 +410,18 @@ fn escape_cell_inner(raw: &str, max_chars: usize, is_md: bool) -> (String, bool)
     if !is_md {
         return (cleaned, truncated);
     }
-    let result = match escape_html_tags_in_md_cell(&cleaned) {
-        Cow::Owned(mut s) => {
-            if s.starts_with('#') {
-                s.insert(0, '\\');
-            }
-            s
-        }
-        Cow::Borrowed(_) => {
-            if cleaned.starts_with('#') {
-                cleaned.insert(0, '\\');
-            }
-            cleaned
-        }
+    let escaped_html = escape_html_tags_in_md_cell(&cleaned);
+    let escaped_emph = escape_md_emphasis_in_cell(escaped_html.as_ref());
+    let mut result = match escaped_emph {
+        Cow::Owned(s) => s,
+        Cow::Borrowed(_) => match escaped_html {
+            Cow::Owned(s) => s,
+            Cow::Borrowed(_) => cleaned,
+        },
     };
+    if result.starts_with('#') {
+        result.insert(0, '\\');
+    }
     (result, truncated)
 }
 
@@ -2822,8 +2904,8 @@ fn project_json_array(
     let allow_distill = options.focus.is_none();
     let obj_refs: Vec<&serde_json::Map<String, Value>> =
         arr.iter().filter_map(Value::as_object).collect();
-    let (cols, wide) = if envelope.is_none() && !obj_refs.is_empty() && obj_refs.len() == arr.len()
-    {
+    let all_objects = !obj_refs.is_empty() && obj_refs.len() == arr.len();
+    let (cols, wide) = if all_objects && (envelope.is_none() || options.focus.is_some()) {
         collect_object_columns(&obj_refs)
     } else {
         (Vec::new(), false)
@@ -2838,12 +2920,13 @@ fn project_json_array(
         .as_deref()
         .and_then(super::focus::priority_phrase);
     let mut preferred = Vec::new();
-    let focused = (arr.len() > MAX_DATA_TABLE_ROWS || !focus.atomic.is_empty())
-        && options.focus.is_some()
-        && arr.len() == obj_refs.len();
+    let focused = options.focus.is_some()
+        && (arr.len() > MAX_DATA_TABLE_ROWS
+            || !focus.atomic.is_empty()
+            || json_rows_have_preview_loss(arr, all_objects, wide));
     if emit_column_stats || focused {
         let mut stats: Vec<ColumnStats> = cols.iter().map(|_| ColumnStats::default()).collect();
-        for (row, obj) in arr.iter().zip(&obj_refs) {
+        for row in arr {
             if focused && preferred.len() < MAX_DATA_TABLE_ROWS {
                 if phrase.is_some()
                     && json_hit(row, &|s| {
@@ -2862,9 +2945,11 @@ fn project_json_array(
                 }
             }
             if emit_column_stats {
-                for (col, stat) in cols.iter().zip(&mut stats) {
-                    if let Some(value) = obj.get(col).filter(|v| !v.is_null()) {
-                        stat.observe(&scalar_summary_cow(value));
+                if let Some(obj) = row.as_object() {
+                    for (col, stat) in cols.iter().zip(&mut stats) {
+                        if let Some(value) = obj.get(col).filter(|v| !v.is_null()) {
+                            stat.observe(&scalar_summary_cow(value));
+                        }
                     }
                 }
             }
@@ -2888,12 +2973,11 @@ fn project_json_array(
             .take(MAX_DATA_TABLE_ROWS - preferred_count),
     );
     focus.hits = preferred;
-    let mut key_hits: Vec<(String, &Value, std::ops::Range<usize>)> = Vec::new();
-    if focused && focus.hits.is_empty() {
+    let has_value_hits = !focus.hits.is_empty();
+    if focused && !has_value_hits {
         for row in arr {
-            if let Some(hit) = focus.key_hit(row) {
+            if focus.key_hit(row).is_some() {
                 focus.hits.push(row);
-                key_hits.push(hit);
                 if focus.hits.len() >= MAX_DATA_TABLE_ROWS {
                     break;
                 }
@@ -2955,7 +3039,8 @@ fn project_json_array(
         // the table would summarize a nested hit or bury it beyond the cap.
         let selected_objs: Vec<&serde_json::Map<String, Value>> =
             focus.hits.iter().filter_map(|v| v.as_object()).collect();
-        let mut use_focus_cells = wide
+        let mut use_focus_cells = selected_objs.len() != focus.hits.len()
+            || wide
             || selected_objs
                 .iter()
                 .any(|m| row_exceeds_table_cells(m, MAX_DATA_TABLE_COLS));
@@ -2974,38 +3059,22 @@ fn project_json_array(
             }
         }
         if use_focus_cells {
-            *w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
             summary.clear();
-            if !key_hits.is_empty() {
-                for (path, value, span) in key_hits {
-                    if !write_focus_key(w, is_md, budget, &path, value, span) {
-                        break;
-                    }
-                }
-            } else {
-                for (i, row) in focus.hits.iter().enumerate() {
-                    let hit = json_hit(row, &|s| {
-                        if i < preferred_count {
-                            phrase
-                                .as_deref()
-                                .and_then(|p| super::focus::literal_span(s, p))
-                        } else {
-                            focus.hit(s)
-                        }
-                    });
-                    if let Some((path, value, start, end)) = hit {
-                        if !write_focus_cell(w, is_md, budget, &path, &value, start..end) {
-                            break;
-                        }
-                    }
-                }
-            }
+            write_json_focus_cells(
+                w,
+                &focus,
+                focus.hits.iter().copied(),
+                has_value_hits,
+                phrase.as_deref(),
+                is_md,
+                budget,
+            );
         }
         w.mark_structural_truncation();
     } else if allow_distill {
         write_distilled_json_array_with_objs(w, arr, &obj_refs, render, 3, 0);
-    } else if !obj_refs.is_empty() && obj_refs.len() == arr.len() {
-        let pre = envelope.is_none().then_some((cols, wide));
+    } else if all_objects {
+        let pre = (envelope.is_none() || options.focus.is_some()).then_some((cols, wide));
         write_json_object_rows(w, &obj_refs, pre, is_md, 3);
     } else {
         write_json_array_with_objs(w, arr, &obj_refs, is_md, 3, 0);
@@ -3019,10 +3088,81 @@ fn project_json_array(
     selection
 }
 
+fn value_has_preview_loss(v: &Value) -> bool {
+    match v {
+        Value::String(s) => {
+            s.len() > MAX_DATA_CELL_CHARS && s.chars().count() > MAX_DATA_CELL_CHARS
+        }
+        Value::Array(arr) => {
+            is_lossy_scalar_summary(v)
+                || (!arr.is_empty() && scalar_summary(v).chars().count() > MAX_DATA_CELL_CHARS)
+        }
+        Value::Object(map) => !map.is_empty(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn json_rows_have_preview_loss(rows: &[Value], all_objects: bool, wide: bool) -> bool {
+    if all_objects {
+        wide || rows.iter().any(|row| {
+            row.as_object().is_some_and(|m| {
+                m.len() > MAX_DATA_TOP_KEYS || m.values().any(value_has_preview_loss)
+            })
+        })
+    } else {
+        rows.iter().any(value_has_preview_loss)
+    }
+}
+
 fn row_exceeds_table_cells(m: &serde_json::Map<String, Value>, max_cols: usize) -> bool {
-    m.len() > max_cols
-        || m.values()
-            .any(|v| !is_scalar(v) || v.as_str().is_some_and(|s| s.len() > MAX_DATA_CELL_CHARS))
+    m.len() > max_cols || m.values().any(value_has_preview_loss)
+}
+
+fn write_json_focus_cells<'a, T>(
+    w: &mut BoundedWriter,
+    focus: &RowFocus<T>,
+    rows: impl IntoIterator<Item = &'a Value>,
+    has_value_hits: bool,
+    phrase: Option<&str>,
+    is_md: bool,
+    budget: usize,
+) {
+    *w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
+    if has_value_hits {
+        for row in rows {
+            if let Some((path, value, start, end)) = focus.best_json_hit(row, phrase) {
+                if !write_focus_cell(w, is_md, budget, &path, &value, start..end) {
+                    break;
+                }
+            }
+        }
+    } else {
+        for row in rows {
+            if let Some((path, value, span)) = focus.key_hit(row) {
+                if !write_focus_key(w, is_md, budget, &path, value, span) {
+                    break;
+                }
+            }
+        }
+    }
+    w.mark_structural_truncation();
+}
+
+fn write_focus_pair(
+    w: &mut BoundedWriter,
+    budget: usize,
+    left: &str,
+    right: &str,
+    fallback: impl FnOnce(&mut BoundedWriter) -> String,
+) -> bool {
+    if w.len() + left.len() + right.len() + 2 <= budget {
+        w.push_line(&format!("{left}: {right}"))
+    } else if w.buf.is_empty() {
+        let line = fallback(w);
+        w.push_line(&line)
+    } else {
+        false
+    }
 }
 
 fn write_focus_cell(
@@ -3039,18 +3179,14 @@ fn write_focus_cell(
         is_md,
     );
     let path = w.escape_cell(path, 128, is_md);
-    if w.len() + path.len() + cell.len() + 2 <= budget {
-        w.push_line(&format!("{path}: {cell}"))
-    } else if w.buf.is_empty() {
-        let hit = &value[span];
+    write_focus_pair(w, budget, &path, &cell, |w| {
+        let hit = w.escape_cell(&value[span], MAX_DATA_CELL_CHARS, is_md);
         if path.len() + 2 + hit.len() <= budget {
-            w.push_line(&format!("{path}: {hit}"))
+            format!("{path}: {hit}")
         } else {
-            w.push_line(hit)
+            hit
         }
-    } else {
-        false
-    }
+    })
 }
 
 fn write_focus_key(
@@ -3071,18 +3207,13 @@ fn write_focus_key(
         MAX_DATA_CELL_CHARS,
         is_md,
     );
-    if w.len() + focused_path.len() + cell.len() + 2 <= budget {
-        w.push_line(&format!("{focused_path}: {cell}"))
-    } else if w.buf.is_empty() {
+    write_focus_pair(w, budget, &focused_path, &cell, |w| {
         if focused_path.len() <= budget {
-            w.push_line(&focused_path)
+            focused_path.clone()
         } else {
-            let hit = w.escape_cell(&path[span], MAX_DATA_CELL_CHARS, is_md);
-            w.push_line(&hit)
+            w.escape_cell(&path[span], MAX_DATA_CELL_CHARS, is_md)
         }
-    } else {
-        false
-    }
+    })
 }
 
 // Search decoded leaves and reconstruct the winning path on the way out.
@@ -3227,11 +3358,29 @@ impl<T> RowFocus<T> {
         Some(i)
     }
 
-    fn hit(&self, text: &str) -> Option<(usize, usize)> {
+    fn atomic_hit(&self, text: &str) -> Option<(usize, usize)> {
         self.atomic
             .iter()
             .find_map(|p| super::focus::literal_span(text, p))
-            .or_else(|| self.word_hit(text))
+    }
+
+    fn hit(&self, text: &str) -> Option<(usize, usize)> {
+        self.atomic_hit(text).or_else(|| self.word_hit(text))
+    }
+
+    fn best_json_hit(
+        &self,
+        row: &Value,
+        phrase: Option<&str>,
+    ) -> Option<(String, String, usize, usize)> {
+        phrase
+            .and_then(|p| json_hit(row, &|s| super::focus::literal_span(s, p)))
+            .or_else(|| {
+                (!self.atomic.is_empty())
+                    .then(|| json_hit(row, &|s| self.atomic_hit(s)))
+                    .flatten()
+            })
+            .or_else(|| json_hit(row, &|s| self.word_hit(s)))
     }
 
     fn word_hit(&self, text: &str) -> Option<(usize, usize)> {
@@ -3289,11 +3438,12 @@ impl<T> RowFocus<T> {
         total: usize,
         options: &ExtractOptions,
         preview_lossy: bool,
+        fallback_on_miss: bool,
     ) -> super::AppliedSelection {
         if options.focus.is_none()
             || (self.atomic.is_empty()
                 && total <= MAX_DATA_TABLE_ROWS
-                && (!preview_lossy || self.hits.is_empty()))
+                && (!preview_lossy || (fallback_on_miss && self.hits.is_empty())))
         {
             return super::AppliedSelection::None;
         }
@@ -3353,9 +3503,13 @@ fn project_ndjson(
     input_too_large: bool,
 ) -> ExtractedDocumentDraft {
     let mut focus = RowFocus::new(options);
+    let phrase = options
+        .focus
+        .as_deref()
+        .and_then(super::focus::priority_phrase);
+    let mut preferred: Vec<Value> = Vec::new();
     let mut parsed: Vec<Value> = Vec::new();
     let mut key_hits = Vec::new();
-    let mut cells = Vec::new();
     let mut total_lines = 0usize;
     let mut bad_lines = 0usize;
 
@@ -3365,7 +3519,10 @@ fn project_ndjson(
             continue;
         }
         total_lines += 1;
-        if parsed.len() < MAX_DATA_TABLE_ROWS || focus.scanning() {
+        let under_cap = preferred.len() < MAX_DATA_TABLE_ROWS;
+        let want_phrase = under_cap && phrase.is_some();
+        let want_rank = under_cap && focus.scanning();
+        if parsed.len() < MAX_DATA_TABLE_ROWS || want_rank || want_phrase {
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(v) => {
                     let v = if focus.atomic.is_empty() {
@@ -3373,26 +3530,23 @@ fn project_ndjson(
                     } else {
                         preserve_numbers(trimmed, v)
                     };
-                    if focus.scanning() {
+                    if want_phrase
+                        && json_hit(&v, &|s| {
+                            phrase
+                                .as_deref()
+                                .and_then(|p| super::focus::literal_span(s, p))
+                        })
+                        .is_some()
+                    {
+                        key_hits.clear();
+                        preferred.push(v.clone());
+                    } else if want_rank {
                         let rank = focus.json_rank(&v);
                         if rank.0 > 0 {
                             key_hits.clear();
-                            if let Some(i) = focus.insert(v.clone(), rank) {
-                                let cell = json_hit(&v, &|s| {
-                                    if rank.1 > 0 {
-                                        focus
-                                            .atomic
-                                            .iter()
-                                            .find_map(|p| super::focus::literal_span(s, p))
-                                    } else {
-                                        focus.word_hit(s)
-                                    }
-                                })
-                                .expect("ranked value contains a matching leaf");
-                                cells.insert(i, cell);
-                                cells.truncate(MAX_DATA_TABLE_ROWS);
-                            }
-                        } else if focus.hits.is_empty()
+                            focus.insert(v.clone(), rank);
+                        } else if preferred.is_empty()
+                            && focus.hits.is_empty()
                             && key_hits.len() < MAX_DATA_TABLE_ROWS
                             && focus.key_hit(&v).is_some()
                         {
@@ -3441,14 +3595,34 @@ fn project_ndjson(
         w.push_line("");
     }
 
+    let preferred_count = preferred.len();
+    preferred.extend(
+        focus
+            .hits
+            .into_iter()
+            .take(MAX_DATA_TABLE_ROWS - preferred_count),
+    );
+    focus.hits = preferred;
+    let has_value_hits = !focus.hits.is_empty();
     // Keys are useful only if no decoded value matched anywhere.
-    if focus.hits.is_empty() {
+    if !has_value_hits {
         focus.hits = key_hits;
     }
+    let ndjson_all_objects = !parsed.is_empty() && parsed.iter().all(Value::is_object);
+    let ndjson_wide =
+        options.focus.is_some() && ndjson_all_objects && total_lines <= MAX_DATA_TABLE_ROWS && {
+            let obj_refs: Vec<&serde_json::Map<String, Value>> =
+                parsed.iter().filter_map(Value::as_object).collect();
+            collect_object_columns(&obj_refs).1
+        };
+    let preview_lossy = options.focus.is_some()
+        && (options.scope == ExtractionScope::Full
+            || json_rows_have_preview_loss(&parsed, ndjson_all_objects, ndjson_wide));
     let selection = focus.select(
         &mut parsed,
         total_lines,
         options,
+        preview_lossy,
         options.scope == ExtractionScope::Full,
     );
     let budget = options
@@ -3472,23 +3646,15 @@ fn project_ndjson(
         use_focus_cells = ndjson_matched && (w.len() > budget || w.truncated);
     }
     if use_focus_cells {
-        w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
-        if !cells.is_empty() {
-            for (path, value, a, b) in cells {
-                if !write_focus_cell(&mut w, is_md, budget, &path, &value, a..b) {
-                    break;
-                }
-            }
-        } else {
-            for row in &parsed {
-                if let Some((path, value, span)) = focus.key_hit(row) {
-                    if !write_focus_key(&mut w, is_md, budget, &path, value, span) {
-                        break;
-                    }
-                }
-            }
-        }
-        w.mark_structural_truncation();
+        write_json_focus_cells(
+            &mut w,
+            &focus,
+            parsed.iter(),
+            has_value_hits,
+            phrase.as_deref(),
+            is_md,
+            budget,
+        );
     }
     if !matches!(selection, super::AppliedSelection::Rows { matched: true })
         && total_lines > MAX_DATA_TABLE_ROWS
@@ -3937,6 +4103,7 @@ fn project_delimited(
         total_rows,
         options,
         wide || cell_truncated || body.len() > budget,
+        true,
     );
     let matched = matches!(selection, super::AppliedSelection::Rows { matched: true });
     // A schema hit describes the column, not a set of matching values.
@@ -5771,6 +5938,250 @@ fn distilled_path_hash_eq_non_ascii_bounds_and_collision_date_semantics() {
         doc.content
             .contains("| 1700000000 (2023-11-14 22:13:20 UTC) | 1700000000 |"),
         "{}",
+        doc.content
+    );
+}
+
+#[test]
+fn structured_markdown_emphasis_delimiters_remain_searchable_without_breaking_snake_case() {
+    assert_eq!(escape_md_cell("__init__", 128).0, r"\_\_init\_\_");
+    assert_eq!(escape_md_cell("_foo_", 128).0, r"\_foo\_");
+    assert_eq!(escape_md_cell("*bar*", 128).0, r"\*bar\*");
+    assert_eq!(escape_md_cell("**bold**", 128).0, r"\*\*bold\*\*");
+    assert_eq!(escape_md_cell("foo*bar*baz", 128).0, r"foo\*bar\*baz");
+    assert_eq!(
+        escape_md_cell("User {name*: string}", 128).0,
+        "User {name*: string}"
+    );
+    assert_eq!(escape_md_cell("2 * 3", 128).0, "2 * 3");
+    assert_eq!(escape_md_cell("a__b", 128).0, r"a\_\_b");
+    assert_eq!(escape_md_cell("foo_bar", 128).0, "foo_bar");
+    assert_eq!(escape_md_cell("created_at", 128).0, "created_at");
+    assert_eq!(escape_md_cell("foo_bar", 4), (r"foo\_…".to_string(), true));
+    assert_eq!(escape_md_cell(r"foo\_bar", 128).0, r"foo\\\_bar");
+
+    let csv = "name\n__init__\n_foo_\n*bar*\nfoo_bar\n";
+    let json = r#"[{"name":"__init__"},{"name":"_foo_"},{"name":"*bar*"},{"name":"foo_bar"}]"#;
+    for (format, body) in [(DataFormat::Csv, csv), (DataFormat::Json, json)] {
+        for output_format in [OutputFormat::Markdown, OutputFormat::Text] {
+            for needle in ["__init__", "_foo_", "*bar*", "foo_bar"] {
+                let found = extract_structured_data(
+                    body,
+                    format,
+                    &ExtractOptions {
+                        format: output_format,
+                        find: Some(needle.into()),
+                        ..Default::default()
+                    },
+                );
+                assert!(
+                    found
+                        .find_result
+                        .as_ref()
+                        .is_some_and(|r| r.total_matches >= 1),
+                    "find {needle:?} failed for {format:?}/{output_format:?}: {:?}",
+                    found.find_result
+                );
+            }
+            for needle in ["__init__", "_foo_", "foo_bar"] {
+                let focused = extract_structured_data(
+                    body,
+                    format,
+                    &ExtractOptions {
+                        format: output_format,
+                        focus: Some(needle.into()),
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    focused.focus_outcome,
+                    Some(super::FocusOutcome::Ranked),
+                    "focus {needle:?} failed for {format:?}/{output_format:?}:\n{}",
+                    focused.content
+                );
+            }
+        }
+    }
+    let plain_md = extract_structured_data(json, DataFormat::Json, &ExtractOptions::default());
+    assert!(
+        plain_md.content.contains("| foo_bar |"),
+        "ordinary snake_case must remain unescaped:\n{}",
+        plain_md.content
+    );
+}
+
+#[test]
+fn tight_structured_focus_fallback_escapes_markdown_cells() {
+    let json = r#"[{"meta":{"message":"see notes before alpha <br> foo_bar read more"}}]"#;
+    let ndjson = "{\"meta\":{\"message\":\"see notes before alpha <br> foo_bar read more\"}}\n";
+    for (format, body) in [(DataFormat::Json, json), (DataFormat::Ndjson, ndjson)] {
+        let md = extract_structured_data(
+            body,
+            format,
+            &ExtractOptions {
+                format: OutputFormat::Markdown,
+                focus: Some("alpha <br> foo_bar".into()),
+                max_bytes: Some(30),
+                ..Default::default()
+            },
+        );
+        assert!(md.content.len() <= 30, "{format:?}: {}", md.content);
+        assert!(
+            !md.content.contains("<br>") && md.content.contains("alpha &lt;br&gt; foo_bar"),
+            "{format:?} tight fallback must escape HTML tag:\n{}",
+            md.content
+        );
+
+        let text = extract_structured_data(
+            body,
+            format,
+            &ExtractOptions {
+                format: OutputFormat::Text,
+                focus: Some("alpha <br> foo_bar".into()),
+                max_bytes: Some(30),
+                ..Default::default()
+            },
+        );
+        assert!(text.content.len() <= 30, "{format:?}: {}", text.content);
+        assert!(
+            text.content.contains("alpha <br> foo_bar"),
+            "{format:?} text fallback:\n{}",
+            text.content
+        );
+    }
+}
+
+#[test]
+fn nested_json_and_ndjson_focus_surfaces_hidden_values_while_preserving_flat_tables() {
+    for (format, body) in [
+        (DataFormat::Json, r#"[{"meta":{"status":"approved"}}]"#),
+        (
+            DataFormat::Json,
+            r#"{"version":"1","items":[{"meta":{"status":"approved"}}]}"#,
+        ),
+        (DataFormat::Ndjson, "{\"meta\":{\"status\":\"approved\"}}\n"),
+    ] {
+        for output_format in [OutputFormat::Markdown, OutputFormat::Text] {
+            let doc = extract_structured_data(
+                body,
+                format,
+                &ExtractOptions {
+                    format: output_format,
+                    focus: Some("approved".into()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                doc.focus_outcome,
+                Some(super::FocusOutcome::Ranked),
+                "{format:?}/{output_format:?}:\n{}",
+                doc.content
+            );
+            assert!(
+                doc.content.contains("meta.status: approved") && !doc.content.contains("{1 keys}"),
+                "{format:?}/{output_format:?}:\n{}",
+                doc.content
+            );
+        }
+
+        let synthetic_miss = extract_structured_data(
+            body,
+            format,
+            &ExtractOptions {
+                focus: Some("keys".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            synthetic_miss.focus_outcome,
+            Some(super::FocusOutcome::NoMatch),
+            "{format:?} must not falsely match synthetic {{1 keys}} placeholder:\n{}",
+            synthetic_miss.content
+        );
+    }
+
+    // Flat tables without preview loss keep their ordinary Markdown table projection.
+    for (format, body) in [
+        (
+            DataFormat::Json,
+            r#"[{"id":1,"status":"approved"},{"id":2,"status":"pending"}]"#,
+        ),
+        (
+            DataFormat::Ndjson,
+            "{\"id\":1,\"status\":\"approved\"}\n{\"id\":2,\"status\":\"pending\"}\n",
+        ),
+    ] {
+        let doc = extract_structured_data(
+            body,
+            format,
+            &ExtractOptions {
+                focus: Some("approved".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            doc.content.contains("| id | status |") && doc.content.contains("| 1 | approved |"),
+            "{format:?} flat table should remain a table:\n{}",
+            doc.content
+        );
+    }
+}
+
+#[test]
+fn json_and_ndjson_rank_aware_leaf_selection_parity() {
+    let json = r#"[{"a":"new","nested":{"k":"foo_bar"}}]"#;
+    let ndjson = "{\"a\":\"new\",\"nested\":{\"k\":\"foo_bar\"}}\n";
+    for output_format in [OutputFormat::Markdown, OutputFormat::Text] {
+        let opts = ExtractOptions {
+            format: output_format,
+            focus: Some("new foo_bar".into()),
+            ..Default::default()
+        };
+        let jdoc = extract_structured_data(json, DataFormat::Json, &opts);
+        let ndoc = extract_structured_data(ndjson, DataFormat::Ndjson, &opts);
+        for (label, doc) in [("json", &jdoc), ("ndjson", &ndoc)] {
+            assert_eq!(
+                doc.focus_outcome,
+                Some(super::FocusOutcome::Ranked),
+                "{label}/{output_format:?}:\n{}",
+                doc.content
+            );
+            assert!(
+                doc.content.contains("nested.k: foo_bar"),
+                "{label}/{output_format:?}:\n{}",
+                doc.content
+            );
+        }
+        assert_eq!(jdoc.content, ndoc.content);
+    }
+
+    // Full-phrase hit beats an earlier atomic-only leaf in both JSON and NDJSON.
+    let phrase_json = r#"[{"a":"foo_bar","nested":{"k":"new foo_bar"}}]"#;
+    let phrase_ndjson = "{\"a\":\"foo_bar\",\"nested\":{\"k\":\"new foo_bar\"}}\n";
+    let opts = ExtractOptions {
+        focus: Some("new foo_bar".into()),
+        ..Default::default()
+    };
+    let jdoc = extract_structured_data(phrase_json, DataFormat::Json, &opts);
+    let ndoc = extract_structured_data(phrase_ndjson, DataFormat::Ndjson, &opts);
+    assert!(
+        jdoc.content.contains("nested.k: new foo_bar"),
+        "{}",
+        jdoc.content
+    );
+    assert_eq!(jdoc.content, ndoc.content);
+}
+
+#[test]
+fn truncate_chars_ignores_trailing_whitespace_parity() {
+    assert_eq!(truncate_chars("abc   ", 3), ("abc".to_string(), false));
+    assert_eq!(truncate_chars("abc  d", 3), ("abc…".to_string(), true));
+
+    let padded = format!("col\n\"{}   \"\n", "a".repeat(MAX_DATA_CELL_CHARS));
+    let doc = extract_structured_data(&padded, DataFormat::Csv, &ExtractOptions::default());
+    assert!(
+        !doc.truncated && !doc.content.contains('…'),
+        "trailing whitespace past cell cap must not truncate CSV cell:\n{}",
         doc.content
     );
 }

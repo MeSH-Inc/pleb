@@ -2891,16 +2891,26 @@ fn escape_markdown_text(text: Cow<'_, str>, heading: bool, line_start: bool) -> 
         text
     } else {
         let literal = literal_bracket_pairs(src);
+        let mut lit_idx = 0usize;
         let mut out = String::with_capacity(src.len() + 8);
         for (at, ch) in src.char_indices() {
             match ch {
-                '[' | ']' if literal.contains(&at) => out.push(ch),
+                '[' | ']' => {
+                    while lit_idx < literal.len() && literal[lit_idx] < at {
+                        lit_idx += 1;
+                    }
+                    if literal.get(lit_idx) == Some(&at) {
+                        out.push(ch);
+                        lit_idx += 1;
+                    } else {
+                        out.push('\\');
+                        out.push(ch);
+                    }
+                }
                 '\\' => out.push_str("\\\\"),
                 '*' => out.push_str("\\*"),
                 '_' => out.push_str("\\_"),
                 '`' => out.push_str("\\`"),
-                '[' => out.push_str("\\["),
-                ']' => out.push_str("\\]"),
                 _ => out.push(ch),
             }
         }
@@ -3174,5 +3184,33 @@ mod tests {
             "signed unwrapped destination URL must keep exact query including utm_source:\n{}",
             doc.content
         );
+    }
+
+    #[test]
+    fn large_transcript_paragraph_with_literal_brackets_escapes_in_linear_time() {
+        let base = Url::parse("https://transcript.example.org/episode").unwrap();
+        let mut body = String::with_capacity(140_000);
+        for i in 0..6_000usize {
+            let mm = i / 60;
+            let ss = i % 60;
+            if i > 0 {
+                body.push(' ');
+            }
+            body.push_str(&format!("[{mm:02}:{ss:02}] line {i}"));
+        }
+        let html = format!("<!doctype html><html><body><main><p>{body}</p></main></body></html>");
+
+        let started = std::time::Instant::now();
+        let doc = extract_document(&html, &base, Some("text/html"), &ExtractOptions::default())
+            .expect("extract transcript");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "expected linear-time escaping for 6,000 bracketed transcript segments, took {elapsed:?}"
+        );
+        assert!(doc.content.contains("[00:00] line 0"));
+        assert!(doc.content.contains("[99:59] line 5999"));
+        assert!(!doc.content.contains("\\[00:00\\]"));
     }
 }

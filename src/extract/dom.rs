@@ -90,7 +90,7 @@ const CODE_GUTTER_CLASSES: &[&str] = &[
 
 #[inline]
 fn is_main_landmark(el: &Element) -> bool {
-    el.name() == "main" || el.attr("role") == Some("main")
+    el.name() == "main" || has_role_token(el, &["main"])
 }
 
 /// Unified structural visibility classification shared across pruning, disclosure rescue,
@@ -157,10 +157,9 @@ fn inherited_priority(node: NodeRef<'_>, tag: &Element, parent: LinkPriority) ->
     if parent == LinkPriority::Chrome {
         return parent;
     }
-    let role = tag.attr("role").unwrap_or_default();
     if matches!(tag.name(), "nav" | "header" | "footer" | "menu")
-        || eq_any_ci(
-            role,
+        || has_role_token(
+            tag,
             &["navigation", "menubar", "menu", "banner", "contentinfo"],
         )
         || [tag.attr("class"), tag.attr("id")]
@@ -188,7 +187,8 @@ fn inherited_priority(node: NodeRef<'_>, tag: &Element, parent: LinkPriority) ->
         || (tag.name() == "table" && navigation_table(node, true))
     {
         LinkPriority::Chrome
-    } else if matches!(tag.name(), "main" | "article") || eq_any_ci(role, &["main", "article"]) {
+    } else if matches!(tag.name(), "main" | "article") || has_role_token(tag, &["main", "article"])
+    {
         LinkPriority::Content
     } else {
         parent
@@ -566,10 +566,7 @@ impl ParsedHtml {
                 matches!(
                     el.name(),
                     "nav" | "footer" | "aside" | "dialog" | "header" | "form" | "button" | "svg"
-                ) || matches!(
-                    el.attr("role"),
-                    Some("navigation" | "search" | "banner" | "dialog")
-                )
+                ) || has_role_token(el, &["navigation", "search", "banner", "dialog"])
             });
         }
         text
@@ -590,7 +587,7 @@ impl ParsedHtml {
         let mut text = String::new();
         walk_bounded_visible_text(landmark, 4096, &mut text, |el| {
             matches!(el.name(), "nav" | "footer" | "aside" | "form" | "button")
-                || matches!(el.attr("role"), Some("navigation" | "search" | "banner"))
+                || has_role_token(el, &["navigation", "search", "banner"])
         });
         Some(text)
     }
@@ -1280,7 +1277,7 @@ fn has_role_token(el: &Element, roles: &[&str]) -> bool {
 }
 
 pub(crate) fn is_landmark_element(el: &Element) -> bool {
-    matches!(el.name(), "main" | "article") || has_role_token(el, &["main"])
+    is_main_landmark(el) || el.name() == "article"
 }
 
 pub(crate) fn is_inert_tag(tag: &str) -> bool {
@@ -1311,8 +1308,7 @@ pub(crate) fn has_h1_descendant(node: NodeRef<'_>) -> bool {
 }
 
 pub(crate) fn doc_has_content_landmark(doc: &Html) -> bool {
-    doc.elements()
-        .any(|(_, el)| is_main_landmark(el) || el.name() == "article")
+    doc.elements().any(|(_, el)| is_landmark_element(el))
 }
 
 fn collect_doc_metrics(
@@ -1675,9 +1671,7 @@ fn collect_collapsed_panel_ids<'a>(root: NodeRef<'a>) -> HashSet<&'a str> {
             continue;
         };
         let tag = el.name();
-        if !doc_has_landmark
-            && (matches!(tag, "main" | "article") || el.attr("role") == Some("main"))
-        {
+        if !doc_has_landmark && is_landmark_element(el) {
             doc_has_landmark = true;
         }
         if el.attr("aria-expanded") == Some("false") {
@@ -1701,18 +1695,18 @@ fn collect_collapsed_panel_ids<'a>(root: NodeRef<'a>) -> HashSet<&'a str> {
 }
 
 fn is_aria_boilerplate_element(el: &Element, tag: &str) -> bool {
-    matches!(
-        el.attr("role"),
-        Some(
-            "navigation"
-                | "search"
-                | "banner"
-                | "contentinfo"
-                | "complementary"
-                | "menu"
-                | "menubar"
-                | "tooltip"
-        )
+    has_role_token(
+        el,
+        &[
+            "navigation",
+            "search",
+            "banner",
+            "contentinfo",
+            "complementary",
+            "menu",
+            "menubar",
+            "tooltip",
+        ],
     ) || el.attr("aria-hidden") == Some("true")
         || el.attr("hidden").is_some()
         || (tag == "dialog" && el.attr("open").is_none())
@@ -1730,9 +1724,7 @@ fn is_prunable_img(el: &Element, in_button: bool, in_figure: bool) -> bool {
         return true;
     }
     let empty_alt = el.attr("alt").is_some_and(|a| a.trim().is_empty());
-    let decorative_empty = el
-        .attr("role")
-        .is_some_and(|r| eq_any_ci(r.trim(), &["presentation", "none"]))
+    let decorative_empty = has_role_token(el, &["presentation", "none"])
         && el.attr("alt").is_none_or(|a| a.trim().is_empty());
     if decorative_empty {
         return true;
@@ -1783,8 +1775,7 @@ fn is_chrome_header(node: NodeRef<'_>, landmarks: &mut HashMap<NodeId, Option<bo
     while let Some(n) = stack.pop() {
         match n.value() {
             Node::Element(e)
-                if e.name() == "nav"
-                    || (e.name() == "form" && e.attr("role") == Some("search")) =>
+                if e.name() == "nav" || (e.name() == "form" && has_role_token(e, &["search"])) =>
             {
                 return true
             }
@@ -1845,10 +1836,7 @@ pub(super) fn grid_column(el: &Element) -> Option<&str> {
 pub(super) fn is_table_cell(el: &Element) -> bool {
     matches!(el.name(), "th" | "td")
         || (el.attr("data-grid-cell").is_some() && grid_column(el).is_some())
-        || matches!(
-            el.attr("role"),
-            Some("columnheader" | "rowheader" | "cell" | "gridcell")
-        )
+        || has_role_token(el, &["columnheader", "rowheader", "cell", "gridcell"])
 }
 
 #[derive(Default)]
@@ -1889,7 +1877,7 @@ pub(super) fn separate_action_links(node: NodeRef<'_>) -> bool {
     };
     if in_action_bar(node)
         || parent.value().as_element().is_some_and(|e| {
-            matches!(e.name(), "nav" | "header" | "th") || e.attr("role") == Some("navigation")
+            matches!(e.name(), "nav" | "header" | "th") || has_role_token(e, &["navigation"])
         })
     {
         return true;
@@ -2115,9 +2103,7 @@ fn counter_pair(node: NodeRef<'_>) -> Option<NodeId> {
                         e.name(),
                         "a" | "button" | "input" | "select" | "textarea" | "summary" | "label"
                     ) || e.attr("tabindex").is_some()
-                        || e.attr("role").is_some_and(|r| {
-                            matches!(r, "button" | "link" | "checkbox" | "switch")
-                        }) =>
+                        || has_role_token(e, &["button", "link", "checkbox", "switch"]) =>
                 {
                     return None
                 }
@@ -2214,7 +2200,7 @@ fn navigation_table(node: NodeRef<'_>, ranking: bool) -> bool {
             if previous.next().is_some()
                 || !logo.value().as_element().is_some_and(|e| {
                     matches!(e.name(), "header" | "img")
-                        || e.attr("role") == Some("banner")
+                        || has_role_token(e, &["banner"])
                         || has_class_token(e, "logo")
                         || has_class_token(e, "banner")
                         || (e.name() == "a"
@@ -2451,7 +2437,7 @@ fn hidden_warning(el: &Element) -> bool {
     warning_class(el)
         && (el.classes().any(|c| matches!(c, "go-Hidden" | "u-hidden"))
             || el.attr("class").is_some_and(has_disclosure_hidden_class))
-        && el.attr("role") != Some("alert")
+        && !has_role_token(el, &["alert"])
         && el.attr("aria-hidden") != Some("false")
         && !el.attr("style").is_some_and(|style| {
             style
@@ -5371,9 +5357,7 @@ pub(crate) fn parse_html_dimension(raw: &str) -> Option<u32> {
 
 pub(super) fn is_svg_chrome_ancestor(el: &Element) -> bool {
     matches!(el.name(), "a" | "button" | "nav" | "header" | "footer")
-        || el
-            .attr("role")
-            .is_some_and(|r| r.trim().eq_ignore_ascii_case("button"))
+        || has_role_token(el, &["button"])
 }
 
 pub(super) fn is_css_breadcrumb_container(el: &Element) -> bool {
@@ -5399,10 +5383,7 @@ fn has_svg_icon_class(el: &Element) -> bool {
 }
 
 pub(super) fn extract_svg_diagram_summary(node: NodeRef<'_>, el: &Element) -> Option<String> {
-    if el
-        .attr("role")
-        .is_some_and(|r| r.trim().eq_ignore_ascii_case("button"))
-    {
+    if has_role_token(el, &["button"]) {
         return None;
     }
     if has_svg_icon_class(el) {
@@ -5555,9 +5536,7 @@ pub(super) fn extract_cell_svg_label(
     if el
         .attr("aria-hidden")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-        || el
-            .attr("role")
-            .is_some_and(|r| eq_any_ci(r.trim(), &["presentation", "none", "button"]))
+        || has_role_token(el, &["presentation", "none", "button"])
     {
         return None;
     }
@@ -7740,6 +7719,49 @@ mod meta_refresh_tests {
         assert!(
             md.contains("MainAction"),
             "padded role=\" main \" parent must not treat sibling button as code toolbar: {md}"
+        );
+    }
+
+    #[test]
+    fn article_scope_matches_whitespace_padded_and_mixed_case_main_landmark() {
+        let base = Url::parse("https://docs.example.dev/guide").unwrap();
+        let make_html = |role: &str| {
+            format!(
+                r#"<!doctype html><html><body>
+                <section class="intro-shell"><p>{filler}</p></section>
+                <div role="{role}">
+                    <h1>Guide</h1>
+                    <p>Primary guide body with plenty of substantive prose so it exceeds the one hundred byte article root landmark threshold comfortably.</p>
+                </div>
+            </body></html>"#,
+                filler = "Peripheral marketing copy outside the main landmark. ".repeat(8),
+            )
+        };
+
+        let render = |role: &str| {
+            ParsedHtml::parse(&make_html(role))
+                .into_markdown_with_gates(
+                    ExtractionScope::Article,
+                    RevealPolicy::None,
+                    &base,
+                    true,
+                    true,
+                )
+                .0
+        };
+
+        let canonical = render("main");
+        assert!(canonical.contains("Primary guide body"), "{canonical}");
+        assert!(
+            !canonical.contains("Peripheral marketing copy"),
+            "article scope should isolate role=\"main\": {canonical}"
+        );
+        assert_eq!(render(" main "), canonical);
+        assert_eq!(render(" MAIN "), canonical);
+        assert_eq!(render("region main"), canonical);
+        assert!(
+            render("note").contains("Peripheral marketing copy"),
+            "control without main role should fall back to longer section"
         );
     }
 }

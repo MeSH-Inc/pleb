@@ -200,9 +200,10 @@ fn check_redirect_target(segment: &str, src_is_private: bool) -> RedirectTargetC
     RedirectTargetCheck::Accept(target)
 }
 
-/// Single-pass query cleaner that strips tracking parameters and, when `allow_unwrap`
-/// is set, unwraps at most one hop of an unsigned tracking redirect without re-scanning
-/// retained outer query parameters. Returns `true` if a redirect was unwrapped.
+/// Strips tracking parameters and, when `allow_unwrap` is set, unwraps at most
+/// one hop of an unsigned tracking redirect in one decode pass (allocating `kept`
+/// lazily only once a tracking parameter is seen). Returns `true` if a redirect
+/// was unwrapped.
 fn clean_query_inner(url: &mut Url, allow_unwrap: bool, strip_dest: bool) -> bool {
     let Some(query) = url.query() else {
         return false;
