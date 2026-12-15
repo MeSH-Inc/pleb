@@ -3144,13 +3144,17 @@ fn format_region_lines(
                 out.push('#');
             }
             out.push(' ');
-            out.push_str(&line.text);
+            out.push_str(&super::escape_md_link_brackets(&line.text));
             prev_was_heading = true;
         } else {
             if outside && line.text.starts_with('#') {
                 out.push('\\');
             }
-            out.push_str(&line.text);
+            if outside {
+                out.push_str(&super::escape_md_link_brackets(&line.text));
+            } else {
+                out.push_str(&line.text);
+            }
             prev_was_heading = false;
         }
         prev_y = Some(line.y);
@@ -4353,5 +4357,33 @@ mod tests {
         assert_eq!(outline[1].page_index, Some(1));
         assert_eq!(outline[2].title, "Chapter Three");
         assert_eq!(outline[2].page_index, Some(2));
+    }
+
+    #[test]
+    fn round5_pdf_markdown_escapes_link_brackets_for_find() {
+        let stream = "BT /F1 12 Tf 72 720 Td (callbacks[i]\\(payload\\) and arr[0]) Tj ET\n";
+        let objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{}endstream", stream.len(), stream),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).expect("valid PDF");
+        let (md, _) = pdf.extract_page(0, true).expect("markdown page");
+        assert!(md.contains(r"callbacks\[i\](payload)"), "{md}");
+        assert!(md.contains("arr[0]"), "{md}");
+        let find = crate::extract::focus::apply_find(
+            &md,
+            "payload",
+            crate::extract::ExtractionScope::Clean,
+            true,
+            None,
+            false,
+        );
+        assert_eq!(find.result.total_matches, 1);
+
+        let (plain, _) = pdf.extract_page(0, false).expect("plain page");
+        assert!(plain.contains("callbacks[i](payload)"), "{plain}");
     }
 }

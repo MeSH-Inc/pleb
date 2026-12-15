@@ -4,8 +4,10 @@ use std::collections::{HashMap, HashSet};
 use unicase::UniCase;
 use url::Url;
 
-use super::focus::{heading_boundaries, MarkdownBlocks, MarkdownLine};
-use super::markdown::{compact_markdown, format_destination, FenceLine, FenceTracker};
+use super::focus::{
+    heading_boundaries, CodeLineKind, MarkdownBlocks, MarkdownCodeTracker, MarkdownLine,
+};
+use super::markdown::{compact_markdown, format_destination};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
 use super::{
     floor_char_boundary, starts_with_title_heading, ExtractOptions, ExtractedDocument,
@@ -496,6 +498,7 @@ fn rewrite_markdown_links(
     for raw_line in md.split_inclusive('\n') {
         let line = raw_line.trim_end_matches(['\r', '\n']);
         let newline = &raw_line[line.len()..];
+        let was_in_paragraph = blocks.in_paragraph();
         match blocks.step(line) {
             MarkdownLine::Text => {}
             MarkdownLine::Comment(comment) => {
@@ -518,14 +521,16 @@ fn rewrite_markdown_links(
         if strip_skip_lines && is_standalone_markdown_skip_link(line) {
             continue;
         }
-        if let Some(definition) = parse_link_ref_definition(line) {
-            deferred.push((
-                out.len(),
-                normalize_ref_label(definition.label),
-                raw_line,
-                newline,
-            ));
-            continue;
+        if !was_in_paragraph {
+            if let Some(definition) = parse_link_ref_definition(line) {
+                deferred.push((
+                    out.len(),
+                    normalize_ref_label(definition.label),
+                    raw_line,
+                    newline,
+                ));
+                continue;
+            }
         }
         rewrite_inline_segment(line, &rewrite, &mut uses, &mut out);
         out.push_str(newline);
@@ -565,10 +570,10 @@ fn rewrite_markdown_links(
 
 fn is_standalone_markdown_skip_link(line: &str) -> bool {
     let t = line.trim();
-    if !t.starts_with('[') || !t.ends_with(')') {
+    if !t.starts_with('[') || !t.ends_with(')') || !t.contains("](") {
         return false;
     }
-    let Some(close) = find_matching_bracket(t, 0) else {
+    let Some(close) = InlineMarkdownIndex::build(t, 0, t.len()).matching_bracket(0) else {
         return false;
     };
     let label = t[1..close].trim();
@@ -685,7 +690,8 @@ fn reference_definitions(
     let mut definitions = HashMap::new();
     let mut blocks = MarkdownBlocks::default();
     for line in md.lines() {
-        if !matches!(blocks.step(line), MarkdownLine::Text) {
+        let was_in_paragraph = blocks.in_paragraph();
+        if !matches!(blocks.step(line), MarkdownLine::Text) || was_in_paragraph {
             continue;
         }
         if let Some(definition) = parse_link_ref_definition(line) {
@@ -1164,44 +1170,6 @@ pub(super) fn count_byte_run(bytes: &[u8], start: usize, target: u8) -> usize {
     bytes[start..].iter().take_while(|&&b| b == target).count()
 }
 
-fn find_matching_bracket(s: &str, open_idx: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let backticks = LineBacktickIndex::build(bytes, open_idx, bytes.len());
-    let mut depth = 0usize;
-    let mut i = open_idx;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if i + 1 < bytes.len() => {
-                let next_ch = s[i + 1..].chars().next().unwrap();
-                i += 1 + next_ch.len_utf8();
-            }
-            b'`' => {
-                let run = count_byte_run(bytes, i, b'`');
-                i = backticks
-                    .as_ref()
-                    .and_then(|bt| bt.find_close(i + run, run, bytes.len()))
-                    .unwrap_or(i + run);
-            }
-            b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    None
-}
-
 pub(super) struct ParenDestination<'a> {
     pub(super) dest: &'a str,
     pub(super) title_suffix: &'a str,
@@ -1433,11 +1401,11 @@ fn parse_paren_title_and_close<'a>(
     res.map(|cp| (&s[suffix_start..title_end], cp))
 }
 
-/// Visit inline link labels and destinations outside code spans and fenced blocks.
+/// Visit inline link labels and destinations outside code spans, fenced blocks, and indented code.
 pub(crate) fn visit_inline_links(markdown: &str, mut visit: impl FnMut(&str, &str)) {
-    let mut fence = FenceTracker::default();
+    let mut code = MarkdownCodeTracker::default();
     for line in markdown.lines() {
-        if fence.step(line) != FenceLine::Outside || !line.contains("](") {
+        if code.step(line) || !line.contains("](") {
             continue;
         }
         let bytes = line.as_bytes();
@@ -1481,55 +1449,58 @@ pub(crate) fn visit_inline_links(markdown: &str, mut visit: impl FnMut(&str, &st
     }
 }
 
-fn markdown_to_plain_text(md: &str) -> String {
-    let defined_refs = collect_defined_ref_labels(md);
-    let cleaned_tags = strip_markdown_html_mdx_tags(md);
-    let mut lines: Vec<String> = Vec::new();
-    let mut fence = FenceTracker::default();
-    let mut blank_run = 0usize;
-
-    for raw_line in cleaned_tags.lines() {
-        match fence.step(raw_line) {
-            FenceLine::Opening | FenceLine::Closing => continue,
-            FenceLine::Inside => {
-                lines.push(raw_line.trim_end().to_string());
-                blank_run = 0;
-                continue;
-            }
-            FenceLine::Outside => {}
-        }
-        if parse_link_ref_definition(raw_line)
-            .is_some_and(|definition| !definition.bare_destination)
-        {
-            continue;
-        }
-
-        let stripped = strip_line_markdown(raw_line.trim_end(), &defined_refs);
+fn flush_plain_text_segment(
+    segment: &mut String,
+    defined_refs: &HashSet<String>,
+    lines: &mut Vec<String>,
+    blank_run: &mut usize,
+) {
+    if segment.is_empty() {
+        return;
+    }
+    for raw_line in segment.lines() {
+        let stripped = strip_line_markdown(raw_line.trim_end(), defined_refs);
         let trimmed = stripped.trim();
         if trimmed.is_empty() {
-            blank_run += 1;
-            if blank_run <= 1 && !lines.is_empty() {
+            *blank_run += 1;
+            if *blank_run <= 1 && !lines.is_empty() {
                 lines.push(String::new());
             }
             continue;
         }
-        blank_run = 0;
+        *blank_run = 0;
         lines.push(trimmed.to_string());
     }
-
-    while lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-
-    lines.join("\n")
+    segment.clear();
 }
 
-fn strip_markdown_html_mdx_tags(md: &str) -> String {
+fn sync_blocks_through_offset(
+    md: &str,
+    target_i: usize,
+    cur_line_end: &mut usize,
+    blocks: &mut MarkdownBlocks,
+) {
+    while *cur_line_end < target_i && *cur_line_end < md.len() {
+        let next_end = md[*cur_line_end..]
+            .find('\n')
+            .map(|n| *cur_line_end + n + 1)
+            .unwrap_or(md.len());
+        let skipped = md[*cur_line_end..next_end].trim_end_matches(['\r', '\n']);
+        blocks.step(skipped);
+        *cur_line_end = next_end;
+    }
+}
+
+fn markdown_to_plain_text(md: &str) -> String {
+    let defined_refs = collect_defined_ref_labels(md);
     let bytes = md.as_bytes();
     let backticks = LineBacktickIndex::build(bytes, 0, bytes.len());
-    let mut out = String::with_capacity(md.len());
-    let mut fence = FenceTracker::default();
+    let mut blocks = MarkdownBlocks::default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut blank_run = 0usize;
+    let mut non_code = String::with_capacity(md.len().min(4096));
     let mut i = 0usize;
+    let mut cur_line_end = 0usize;
     let mut at_line_start = true;
     let mut no_close_comment = false;
     let mut no_close_script = false;
@@ -1539,8 +1510,27 @@ fn strip_markdown_html_mdx_tags(md: &str) -> String {
         if at_line_start {
             let line_end = md[i..].find('\n').map(|n| i + n + 1).unwrap_or(bytes.len());
             let raw_line = md[i..line_end].trim_end_matches(['\r', '\n']);
-            if fence.step(raw_line) != FenceLine::Outside {
-                out.push_str(&md[i..line_end]);
+            cur_line_end = line_end;
+            let was_in_paragraph = blocks.in_paragraph();
+            let md_line = blocks.step(raw_line);
+            if matches!(md_line, MarkdownLine::Code) {
+                flush_plain_text_segment(&mut non_code, &defined_refs, &mut lines, &mut blank_run);
+                match blocks.last_code_kind() {
+                    CodeLineKind::FenceOpening | CodeLineKind::FenceClosing => {}
+                    CodeLineKind::FenceBody | CodeLineKind::IndentedCode => {
+                        lines.push(raw_line.trim_end().to_string());
+                        blank_run = 0;
+                    }
+                    CodeLineKind::Text => {}
+                }
+                i = line_end;
+                continue;
+            }
+            if matches!(md_line, MarkdownLine::Text)
+                && !was_in_paragraph
+                && parse_link_ref_definition(raw_line)
+                    .is_some_and(|definition| !definition.bare_destination)
+            {
                 i = line_end;
                 continue;
             }
@@ -1548,7 +1538,7 @@ fn strip_markdown_html_mdx_tags(md: &str) -> String {
         }
 
         if bytes[i] == b'\n' {
-            out.push('\n');
+            non_code.push('\n');
             at_line_start = true;
             i += 1;
             continue;
@@ -1560,12 +1550,13 @@ fn strip_markdown_html_mdx_tags(md: &str) -> String {
                 .and_then(|bt| bt.find_close(i + run, run, bytes.len()))
             {
                 if !md[i..close_end].contains("\n\n") {
-                    out.push_str(&md[i..close_end]);
+                    non_code.push_str(&md[i..close_end]);
                     i = close_end;
+                    sync_blocks_through_offset(md, i, &mut cur_line_end, &mut blocks);
                     continue;
                 }
             }
-            out.push_str(&md[i..i + run]);
+            non_code.push_str(&md[i..i + run]);
             i += run;
             continue;
         }
@@ -1573,6 +1564,7 @@ fn strip_markdown_html_mdx_tags(md: &str) -> String {
             if !no_close_comment && md[i..].starts_with("<!--") {
                 if let Some(end) = md[i + 4..].find("-->") {
                     i += 4 + end + 3;
+                    sync_blocks_through_offset(md, i, &mut cur_line_end, &mut blocks);
                     continue;
                 }
                 no_close_comment = true;
@@ -1583,19 +1575,26 @@ fn strip_markdown_html_mdx_tags(md: &str) -> String {
                 if let Some((tag_len, block_break)) =
                     match_html_or_mdx_tag(&md[i..], &mut no_close_script, &mut no_close_style)
                 {
-                    if block_break && !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
+                    if block_break && !non_code.is_empty() && !non_code.ends_with('\n') {
+                        non_code.push('\n');
                     }
                     i += tag_len;
+                    sync_blocks_through_offset(md, i, &mut cur_line_end, &mut blocks);
                     continue;
                 }
             }
         }
         let ch = md[i..].chars().next().unwrap();
-        out.push(ch);
+        non_code.push(ch);
         i += ch.len_utf8();
     }
-    out
+
+    flush_plain_text_segment(&mut non_code, &defined_refs, &mut lines, &mut blank_run);
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+
+    lines.join("\n")
 }
 
 fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1747,7 +1746,8 @@ pub(super) fn collect_defined_ref_labels(md: &str) -> HashSet<String> {
     let mut blocks = MarkdownBlocks::default();
     md.lines()
         .filter_map(|line| {
-            matches!(blocks.step(line), MarkdownLine::Text)
+            let was_in_paragraph = blocks.in_paragraph();
+            (matches!(blocks.step(line), MarkdownLine::Text) && !was_in_paragraph)
                 .then(|| parse_link_ref_definition(line))
                 .flatten()
                 .filter(|definition| !definition.bare_destination)
@@ -2024,4 +2024,109 @@ fn round4_link_ref_label_limits_and_nested_brackets_stay_linear() {
         "{rewritten_badge}"
     );
     assert_eq!(markdown_to_plain_text(&rewritten_badge), "alt");
+}
+
+#[test]
+fn round5_list_and_continuation_link_rewrite_and_indented_code_text() {
+    let base = Url::parse("https://example.org/docs/index.md").unwrap();
+
+    // 1. 4-space paragraph continuation and list continuation both rewrite & clean tracking params,
+    //    while genuine indented code blocks remain untouched.
+    let md = "# Doc\n\nRead the docs\n    [click here](/guide?utm_source=x) for more.\n\nAlso [inline](/other?utm_source=y).";
+    let doc = super::extract_document(md, &base, Some("text/markdown"), &ExtractOptions::default())
+        .unwrap();
+    assert!(
+        doc.content
+            .contains("[click here](https://example.org/guide)"),
+        "{}",
+        doc.content
+    );
+    assert!(
+        doc.content.contains("[inline](https://example.org/other)"),
+        "{}",
+        doc.content
+    );
+    assert!(!doc.content.contains("utm_source"), "{}", doc.content);
+
+    let list_md = "- Install.\n\n    See [guide](/guide?utm_source=z).\n\n      [literal](/keep?utm_source=k)";
+    let list_doc = super::extract_document(
+        list_md,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        list_doc
+            .content
+            .contains("[guide](https://example.org/guide)"),
+        "{}",
+        list_doc.content
+    );
+    assert!(
+        list_doc
+            .content
+            .contains("      [literal](/keep?utm_source=k)"),
+        "{}",
+        list_doc.content
+    );
+
+    // 2. Native Markdown `--format text` preserves indented code blocks verbatim so `--find`
+    //    finds `payload`, while still stripping inline Markdown in list continuations.
+    let indented = "A guide\n\n    callbacks[i](payload)";
+    let plain = super::extract_document(
+        indented,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions {
+            format: OutputFormat::Text,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        plain.content.contains("callbacks[i](payload)"),
+        "{}",
+        plain.content
+    );
+
+    let plain_find = super::extract_document(
+        indented,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions {
+            format: OutputFormat::Text,
+            find: Some("payload".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fr = plain_find.find_result.as_ref().unwrap();
+    assert_eq!(fr.total_matches, 1);
+    assert!(fr.complete && !fr.certified_absent);
+
+    let list_plain = super::extract_document(
+        "- Install the tool.\n\n    Then run **quick start** with [the wizard](https://example.org/hidden_wiz) today.",
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions {
+            format: OutputFormat::Text,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        list_plain
+            .content
+            .contains("Then run quick start with the wizard today."),
+        "{}",
+        list_plain.content
+    );
+    assert!(!list_plain.content.contains("hidden_wiz"));
+
+    // 3. Standalone skip link detection via InlineMarkdownIndex.
+    assert!(is_standalone_markdown_skip_link("[Skip to content](#main)"));
+    assert!(!is_standalone_markdown_skip_link(
+        "[Skip to content](https://example.org)"
+    ));
 }

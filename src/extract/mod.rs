@@ -1018,12 +1018,52 @@ pub(crate) fn extract_document_parsed_draft(
     extract_document_core(body, parsed, page_url, page_url, content_type, options)
 }
 
+/// Escape inline and reference link bracket pairs (`[...](...)` / `[...][...]`) in literal
+/// prose emitted into Markdown so source expressions like `callbacks[i](payload)` are not parsed
+/// as Markdown links, while leaving ordinary bracketed text (`[3 items]`, `arr[0]`) unescaped.
+pub(super) fn escape_md_link_brackets(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains("](") && !s.contains("][") {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let mut stack = Vec::new();
+    let mut escape_positions = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'[' => stack.push(i),
+            b']' => {
+                if matches!(bytes.get(i + 1), Some(b'(' | b'[')) {
+                    escape_positions.append(&mut stack);
+                    escape_positions.push(i);
+                } else {
+                    stack.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    if escape_positions.is_empty() {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + escape_positions.len());
+    let mut last = 0usize;
+    for pos in escape_positions {
+        out.push_str(&s[last..pos]);
+        out.push('\\');
+        out.push(bytes[pos] as char);
+        last = pos + 1;
+    }
+    out.push_str(&s[last..]);
+    std::borrow::Cow::Owned(out)
+}
+
 enum AppliedSelection {
     PdfPages,
     Rows {
         matched: bool,
     },
     None,
+    LiteralSource,
     Outline,
     SingleSection {
         matched: bool,
@@ -1050,6 +1090,14 @@ impl From<ExtractedDocument> for ExtractedDocumentDraft {
 }
 
 impl ExtractedDocumentDraft {
+    pub(super) fn literal(document: ExtractedDocument) -> Self {
+        Self {
+            document,
+            selection: AppliedSelection::LiteralSource,
+            open_api_spans: Vec::new(),
+        }
+    }
+
     pub(crate) fn finalize(
         self,
         options: &ExtractOptions,
@@ -1104,8 +1152,10 @@ pub(crate) fn extract_document_core(
     let draft = if native_markdown::is_markdown_mime(mime.as_deref()) {
         native_markdown::extract_native_markdown_with_bases(body, link_base_url, page_url, &inner)?
             .into()
-    } else if let Some(doc) = feed::try_extract_feed(body, page_url, mime.as_deref(), options)? {
-        doc.into()
+    } else if let Some(draft) =
+        feed::try_extract_feed_draft(body, page_url, mime.as_deref(), options)?
+    {
+        draft
     } else if let Some(data_format) =
         effective_data_format(mime.as_deref(), page_url, body.as_bytes())
     {
@@ -1119,7 +1169,6 @@ pub(crate) fn extract_document_core(
             mime.as_deref(),
             &inner,
         )?
-        .into()
     };
 
     Ok(draft)
@@ -1132,7 +1181,7 @@ fn extract_document_parsed_inner(
     content_type: Option<&str>,
     mime: Option<&str>,
     options: &ExtractOptions,
-) -> Result<ExtractedDocument> {
+) -> Result<ExtractedDocumentDraft> {
     if mime == Some("image/svg+xml")
         || (matches!(
             mime,
@@ -1140,8 +1189,8 @@ fn extract_document_parsed_inner(
         ) && ends_with_ascii_ignore_case(page_url.path().as_bytes(), b".svg")
             && !has_positive_html_prefix(body.as_bytes(), None))
     {
-        if let Some(doc) = standalone_svg(body, options) {
-            return Ok(doc);
+        if let Some(draft) = standalone_svg(body, options) {
+            return Ok(draft);
         }
     }
     let is_transcript = if mime == Some("application/octet-stream") {
@@ -1150,17 +1199,23 @@ fn extract_document_parsed_inner(
         transcript::is_transcript_document(mime, body)
     };
     if is_transcript {
-        return transcript::extract_transcript(body, options);
+        return Ok(ExtractedDocumentDraft::literal(
+            transcript::extract_transcript(body, options)?,
+        ));
     }
 
     if options.format != OutputFormat::Html {
         if let Some(doc) = youtube::extract_youtube_watch(body, page_url, options) {
-            return Ok(doc);
+            return Ok(doc.into());
         }
     }
 
     if is_passthrough_non_html(content_type) {
-        return Ok(ExtractedDocument::plain(None, body.to_string(), false));
+        return Ok(ExtractedDocumentDraft::literal(ExtractedDocument::plain(
+            None,
+            body.to_string(),
+            false,
+        )));
     }
 
     let doc = parsed.unwrap_or_else(|| ParsedHtml::parse(body));
@@ -1247,10 +1302,11 @@ fn extract_document_parsed_inner(
         tools,
         ui_gates,
         ..ExtractedDocument::default()
-    })
+    }
+    .into())
 }
 
-fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocument> {
+fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocumentDraft> {
     let doc = html_tree::Html::parse_document(body);
     let root = doc.tree.get(dom::body_or_root_id(&doc))?;
     let svg = root.children().find(|child| child.value().is_element())?;
@@ -1259,7 +1315,11 @@ fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocum
         return None;
     }
     if options.scope == ExtractionScope::Full || options.format == OutputFormat::Html {
-        return Some(ExtractedDocument::plain(None, body.to_owned(), false));
+        return Some(ExtractedDocumentDraft::literal(ExtractedDocument::plain(
+            None,
+            body.to_owned(),
+            false,
+        )));
     }
     let child_text = |tag| {
         svg.children()
@@ -1288,19 +1348,27 @@ fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocum
         format!("[SVG graphic: no embedded text labels; pass {hint} for XML]")
     } else {
         let heading = title.as_deref().unwrap_or("SVG Diagram");
-        let mut parts = vec![if options.format == OutputFormat::Markdown {
-            format!("# {heading}")
+        let is_md = options.format == OutputFormat::Markdown;
+        let escape = |s: &str| {
+            if is_md {
+                escape_md_link_brackets(s).into_owned()
+            } else {
+                s.to_owned()
+            }
+        };
+        let mut parts = vec![if is_md {
+            format!("# {}", escape(heading))
         } else {
             heading.to_owned()
         }];
-        parts.extend(description);
+        parts.extend(description.as_deref().map(escape));
         if !labels.is_empty() {
-            parts.push(labels.join(", "));
+            parts.push(escape(&labels.join(", ")));
         }
         parts.push(format!("Vector paths omitted; pass {hint} for raw SVG XML"));
         parts.join("\n\n")
     };
-    Some(ExtractedDocument::plain(title, content, false))
+    Some(ExtractedDocument::plain(title, content, false).into())
 }
 
 fn looks_paywall_truncated(content: &str) -> bool {
@@ -1509,6 +1577,8 @@ fn finalize_document(
         }
     }
     sanitize_extracted_document(doc, options);
+    let literal_source = matches!(selection, AppliedSelection::LiteralSource);
+    let is_markdown = options.format == OutputFormat::Markdown && !literal_source;
     let source_truncated = doc.truncated
         || doc.source_incomplete
         || matches!(selection, AppliedSelection::Rows { .. });
@@ -1517,7 +1587,7 @@ fn finalize_document(
             &doc.content,
             query,
             options.scope,
-            options.format == OutputFormat::Markdown,
+            is_markdown,
             options.max_bytes,
             source_truncated,
         );
@@ -1531,7 +1601,7 @@ fn finalize_document(
         doc.find_result = Some(outcome.result);
         return;
     }
-    doc.pre_slice_sections = if options.shows_sections_cue() {
+    doc.pre_slice_sections = if !literal_source && options.shows_sections_cue() {
         PreSliceSections::scan(&doc.content, doc.content.len())
     } else {
         None
@@ -1545,13 +1615,17 @@ fn finalize_document(
                 redact_authenticated_misses,
                 pre_projection.as_deref(),
                 !source_truncated,
+                is_markdown,
             );
             return;
         }
     }
     let pdf_pages = matches!(selection, AppliedSelection::PdfPages);
     let (selection, section_truncated) = match (selection, options.sections.as_slice()) {
-        (AppliedSelection::None | AppliedSelection::PdfPages, [selector]) => {
+        (
+            AppliedSelection::None | AppliedSelection::LiteralSource | AppliedSelection::PdfPages,
+            [selector],
+        ) => {
             let section = focus::extract_section_with_redaction(
                 &doc.content,
                 selector,
@@ -1567,9 +1641,10 @@ fn finalize_document(
                 false,
             )
         }
-        (AppliedSelection::None | AppliedSelection::PdfPages, selectors)
-            if !selectors.is_empty() =>
-        {
+        (
+            AppliedSelection::None | AppliedSelection::LiteralSource | AppliedSelection::PdfPages,
+            selectors,
+        ) if !selectors.is_empty() => {
             let (content, truncated, matches) = focus::extract_sections(
                 &doc.content,
                 selectors,
@@ -1596,6 +1671,7 @@ fn finalize_document(
             options,
             redact_authenticated_misses,
             doc.transcript,
+            is_markdown,
             &mut doc.focus_outcome,
         )
     };
@@ -1677,9 +1753,11 @@ fn finalize_document(
         AppliedSelection::Outline => options
             .max_bytes
             .map(|max| bounded_markdown_projection(&doc.content, Some(max), None)),
-        AppliedSelection::None | AppliedSelection::PdfPages => options
-            .has_projection_or_slice()
-            .then(|| project(&doc.content)),
+        AppliedSelection::None | AppliedSelection::LiteralSource | AppliedSelection::PdfPages => {
+            options
+                .has_projection_or_slice()
+                .then(|| project(&doc.content))
+        }
     };
     let pre_projection = if let Some(projection) = projection {
         if options.condense_focus_misses && projection.content == "[No focus matches]" {
@@ -1698,6 +1776,7 @@ fn finalize_document(
         redact_authenticated_misses,
         pre_projection.as_deref(),
         !source_truncated,
+        is_markdown,
     );
     if let (Some(matched), [selector]) = (single, options.sections.as_slice()) {
         let bytes = if matched {
@@ -1938,7 +2017,14 @@ pub(crate) fn apply_projection_or_slice(
     content: &str,
     options: &ExtractOptions,
 ) -> ProjectionResult {
-    project_document(content, options, false, false, &mut None)
+    project_document(
+        content,
+        options,
+        false,
+        false,
+        options.format == OutputFormat::Markdown,
+        &mut None,
+    )
 }
 
 fn project_document(
@@ -1946,6 +2032,7 @@ fn project_document(
     options: &ExtractOptions,
     authenticated: bool,
     transcript: bool,
+    is_markdown: bool,
     outcome: &mut Option<FocusOutcome>,
 ) -> ProjectionResult {
     let mut max_bytes = options.max_bytes;
@@ -1957,7 +2044,7 @@ fn project_document(
                 content,
                 query,
                 budget,
-                options.format == OutputFormat::Markdown,
+                is_markdown,
                 transcript,
             ) {
                 return ProjectionResult {
@@ -2029,7 +2116,7 @@ fn project_document(
     }
 
     let mut fence_prefix: Option<&str> = None;
-    if start > 0 && options.format == OutputFormat::Markdown {
+    if start > 0 && is_markdown {
         if let Some((_, _, open_start, open_line_end)) =
             markdown::open_fence_at(&working_str[..start], start)
         {
@@ -2061,7 +2148,7 @@ fn project_document(
                 warning,
             }
         }
-        Some(max) if options.format == OutputFormat::Markdown => {
+        Some(max) if is_markdown => {
             let (out, trunc, resume, delivered, prefix_bytes) = if let Some(fp) = fence_prefix {
                 let prefixed = format!("{fp}{rem}");
                 let (out, trunc, resume, delivered) =
@@ -3325,4 +3412,86 @@ fn completeness_honesty_for_lossy_charset_and_focus_provenance() {
             && !downgraded.contains("checked full extracted text"),
         "{downgraded:?}"
     );
+}
+
+#[test]
+fn round5_literal_source_and_md_link_bracket_escaper() {
+    let url = ::url::Url::parse("https://example.org/app.js").unwrap();
+    let js = "const msg = callbacks[i](payload);";
+
+    // 1. Pass-through JS/plain text under default Markdown format treats source literally.
+    for mime in ["application/javascript", "text/plain"] {
+        let found = extract_document(
+            js,
+            &url,
+            Some(mime),
+            &ExtractOptions {
+                find: Some("payload".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = found.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1, "mime={mime}: {found:?}");
+        assert!(fr.complete && !fr.certified_absent);
+
+        let focused = extract_document(
+            js,
+            &url,
+            Some(mime),
+            &ExtractOptions {
+                focus: Some("payload".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(focused.focus_outcome, Some(FocusOutcome::Ranked));
+        assert!(
+            focused.warning.is_none(),
+            "mime={mime}: {:?}",
+            focused.warning
+        );
+    }
+
+    // 2. Transcripts and full-scope passthrough feeds treat source literally too.
+    let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\ncallbacks[i](payload)\n";
+    let vtt_find = extract_document(
+        vtt,
+        &::url::Url::parse("https://example.org/talk.vtt").unwrap(),
+        Some("text/vtt"),
+        &ExtractOptions {
+            find: Some("payload".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(vtt_find.find_result.as_ref().unwrap().total_matches, 1);
+
+    let full_feed = r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><title>E</title><summary>callbacks[i](payload)</summary></entry></feed>"#;
+    let feed_find = extract_document(
+        full_feed,
+        &::url::Url::parse("https://example.org/feed.xml").unwrap(),
+        Some("application/atom+xml"),
+        &ExtractOptions {
+            scope: ExtractionScope::Full,
+            find: Some("payload".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(feed_find.find_result.as_ref().unwrap().total_matches, 1);
+
+    // 3. Shared `escape_md_link_brackets` escapes `](` and `][` while leaving `[3 items]`/`arr[0]` borrowed.
+    assert_eq!(
+        escape_md_link_brackets("callbacks[i](payload)"),
+        r"callbacks\[i\](payload)"
+    );
+    assert_eq!(
+        escape_md_link_brackets("see [a][b] now"),
+        r"see \[a\][b] now"
+    );
+    assert!(matches!(
+        escape_md_link_brackets("[3 items] and arr[0]"),
+        std::borrow::Cow::Borrowed("[3 items] and arr[0]")
+    ));
 }

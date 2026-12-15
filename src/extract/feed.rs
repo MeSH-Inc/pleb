@@ -4,7 +4,10 @@ use url::Url;
 use super::dom::ParsedHtml;
 use super::markdown::{compact_markdown, format_destination};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
-use super::{ExtractOptions, ExtractedDocument, ExtractionScope, FeedBoundary, OutputFormat};
+use super::{
+    ExtractOptions, ExtractedDocument, ExtractedDocumentDraft, ExtractionScope, FeedBoundary,
+    OutputFormat,
+};
 
 const MAX_FEED_ITEMS: usize = 50;
 const MAX_FEED_EXCERPT_BYTES: usize = 360;
@@ -36,11 +39,15 @@ fn extract_feed_inner(
     mime: Option<&str>,
     options: &ExtractOptions,
     fallback_plain: bool,
-) -> Option<ExtractedDocument> {
+) -> Option<ExtractedDocumentDraft> {
     let passthrough =
         options.scope == ExtractionScope::Full || options.format == OutputFormat::Html;
     if passthrough && fallback_plain {
-        return Some(ExtractedDocument::plain(None, body.to_string(), false));
+        return Some(ExtractedDocumentDraft::literal(ExtractedDocument::plain(
+            None,
+            body.to_string(),
+            false,
+        )));
     }
     let limit = if passthrough {
         0
@@ -53,21 +60,29 @@ fn extract_feed_inner(
         _ => parse_xml_feed(body, limit),
     };
     match parsed {
-        Some(_) if passthrough => Some(ExtractedDocument::plain(None, body.to_string(), false)),
-        Some(feed) => Some(render_parsed_feed(feed, page_url, options)),
-        None if fallback_plain => Some(ExtractedDocument::plain(None, body.to_string(), false)),
+        Some(_) if passthrough => Some(ExtractedDocumentDraft::literal(ExtractedDocument::plain(
+            None,
+            body.to_string(),
+            false,
+        ))),
+        Some(feed) => Some(render_parsed_feed(feed, page_url, options).into()),
+        None if fallback_plain => Some(ExtractedDocumentDraft::literal(ExtractedDocument::plain(
+            None,
+            body.to_string(),
+            false,
+        ))),
         None => None,
     }
 }
 
 /// Single-pass feed detection and extraction used by `extract_document_core` so
 /// `application/json` JSON Feeds are never parsed more than once.
-pub(super) fn try_extract_feed(
+pub(super) fn try_extract_feed_draft(
     body: &str,
     page_url: &Url,
     mime: Option<&str>,
     options: &ExtractOptions,
-) -> Result<Option<ExtractedDocument>> {
+) -> Result<Option<ExtractedDocumentDraft>> {
     let fallback_plain = match mime {
         Some(
             "application/rss+xml"
@@ -95,7 +110,8 @@ pub fn extract_feed(
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
     Ok(extract_feed_inner(body, page_url, mime, options, true)
-        .expect("fallback_plain always yields a document"))
+        .expect("fallback_plain always yields a document")
+        .document)
 }
 
 fn render_parsed_feed(
@@ -365,6 +381,7 @@ struct FeedItem {
     published: Option<String>,
     summary: Option<FeedBody>,
     content: Option<FeedBody>,
+    alt_content: Option<FeedBody>,
     prefer_content_primary: bool,
 }
 
@@ -445,47 +462,117 @@ fn excerpt(mut body: String, markdown: bool) -> (String, bool) {
     (body, true)
 }
 
+fn is_body_covered(primary: &str, other: &str, markdown: bool) -> bool {
+    if other.is_empty() || other == primary {
+        return true;
+    }
+    if !markdown {
+        return primary.contains(other);
+    }
+    let primary_visible = super::focus::markdown_visible_text_cow(primary);
+    let other_visible = super::focus::markdown_visible_text_cow(other);
+    if other_visible.trim().is_empty() {
+        return primary.contains(other);
+    }
+    if !primary_visible.contains(other_visible.as_ref()) {
+        return false;
+    }
+    let mut other_urls: Vec<String> = Vec::new();
+    super::native_markdown::visit_inline_links(other, |_, url| {
+        other_urls.push(url.to_string());
+    });
+    if other_urls.is_empty() {
+        return true;
+    }
+    let mut primary_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    super::native_markdown::visit_inline_links(primary, |_, url| {
+        primary_urls.insert(url.to_string());
+    });
+    other_urls.iter().all(|url| primary_urls.contains(url))
+}
+
 fn select_and_render_item_body(
     item: &FeedItem,
     prefer_full_body: bool,
     markdown: bool,
     mut render: impl FnMut(&FeedBody) -> String,
 ) -> (String, bool) {
-    let (primary, secondary) = if prefer_full_body || item.prefer_content_primary {
-        (item.content.as_ref(), item.summary.as_ref())
+    let ordered: [(bool, Option<&FeedBody>); 3] = if prefer_full_body || item.prefer_content_primary
+    {
+        [
+            (false, item.content.as_ref()),
+            (true, item.summary.as_ref()),
+            (false, item.alt_content.as_ref()),
+        ]
     } else {
-        (item.summary.as_ref(), item.content.as_ref())
+        [
+            (false, item.summary.as_ref()),
+            (false, item.content.as_ref()),
+            (false, item.alt_content.as_ref()),
+        ]
     };
-    let primary_rendered = primary.map(&mut render).unwrap_or_default();
-    if primary_rendered.is_empty() {
-        return (secondary.map(render).unwrap_or_default(), false);
-    }
-    let Some(other) = secondary else {
-        return (primary_rendered, false);
-    };
-    if primary == Some(other) {
-        return (primary_rendered, false);
-    }
-    let other_rendered = render(other);
-    let covered = if other_rendered.is_empty() || other_rendered == primary_rendered {
-        true
-    } else if markdown {
-        primary_rendered.contains(other_rendered.as_str()) && {
-            let primary_visible = super::focus::markdown_visible_text_cow(&primary_rendered);
-            let other_visible = super::focus::markdown_visible_text_cow(&other_rendered);
-            !other_visible.trim().is_empty() && primary_visible.contains(other_visible.as_ref())
+
+    let mut primary_idx = None;
+    let mut primary_body: Option<&FeedBody> = None;
+    let mut primary_rendered = String::new();
+    for (idx, &(_, candidate)) in ordered.iter().enumerate() {
+        if let Some(body) = candidate {
+            let rendered = render(body);
+            if !rendered.is_empty() {
+                primary_idx = Some(idx);
+                primary_body = Some(body);
+                primary_rendered = rendered;
+                break;
+            }
         }
-    } else {
-        primary_rendered.contains(other_rendered.as_str())
+    }
+    let Some(primary_idx) = primary_idx else {
+        return (String::new(), false);
     };
-    if covered {
-        return (primary_rendered, false);
+
+    let mut before_primary: Vec<String> = Vec::new();
+    let mut after_primary: Vec<String> = Vec::new();
+    let mut omitted = false;
+
+    for (idx, &(prepend_if_kept, candidate)) in ordered.iter().enumerate() {
+        if idx == primary_idx {
+            continue;
+        }
+        let Some(other) = candidate else {
+            continue;
+        };
+        if primary_body == Some(other) {
+            continue;
+        }
+        let other_rendered = render(other);
+        let covered = is_body_covered(&primary_rendered, &other_rendered, markdown)
+            || before_primary
+                .iter()
+                .chain(after_primary.iter())
+                .any(|kept| is_body_covered(kept, &other_rendered, markdown));
+        if covered {
+            continue;
+        }
+        if prefer_full_body {
+            if prepend_if_kept {
+                before_primary.push(other_rendered);
+            } else {
+                after_primary.push(other_rendered);
+            }
+        } else {
+            omitted = true;
+            break;
+        }
     }
-    if prefer_full_body {
-        (format!("{other_rendered}\n\n{primary_rendered}"), false)
-    } else {
-        (primary_rendered, true)
+
+    if !prefer_full_body || (before_primary.is_empty() && after_primary.is_empty()) {
+        return (primary_rendered, omitted);
     }
+
+    let mut parts = before_primary;
+    parts.push(primary_rendered);
+    parts.extend(after_primary);
+    (parts.join("\n\n"), false)
 }
 
 fn render_feed_markdown(
@@ -629,7 +716,8 @@ fn clean_fragment_markdown(
         );
         md
     } else {
-        compact_markdown(trimmed)
+        let escaped = super::escape_md_link_brackets(trimmed);
+        compact_markdown(&escaped)
     };
     super::markdown::demote_nested_headings(body.trim())
 }
@@ -701,9 +789,14 @@ fn parse_json_feed(body: &str, limit: usize, require_version: bool) -> Option<Pa
         let published = json_trimmed_str(item_obj, "date_published")
             .or_else(|| json_trimmed_str(item_obj, "date_modified"));
         let summary = json_trimmed_str(item_obj, "summary").map(FeedBody::Plain);
-        let content = json_trimmed_str(item_obj, "content_html")
-            .map(FeedBody::Html)
-            .or_else(|| json_trimmed_str(item_obj, "content_text").map(FeedBody::Plain));
+        let content_html = json_trimmed_str(item_obj, "content_html").map(FeedBody::Html);
+        let content_text = json_trimmed_str(item_obj, "content_text").map(FeedBody::Plain);
+        let (content, alt_content) = match (content_html, content_text) {
+            (Some(html), Some(text)) => (Some(html), Some(text)),
+            (Some(html), None) => (Some(html), None),
+            (None, Some(text)) => (Some(text), None),
+            (None, None) => (None, None),
+        };
 
         items.push(FeedItem {
             title: item_title,
@@ -711,6 +804,7 @@ fn parse_json_feed(body: &str, limit: usize, require_version: bool) -> Option<Pa
             published,
             summary,
             content,
+            alt_content,
             prefer_content_primary: false,
         });
     }
@@ -859,6 +953,7 @@ fn parse_xml_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
                 published,
                 summary,
                 content,
+                alt_content: None,
                 prefer_content_primary: false,
             });
         }
@@ -933,6 +1028,7 @@ fn parse_rss_channel(
             published,
             summary,
             content,
+            alt_content: None,
             prefer_content_primary: true,
         });
     }
@@ -2302,6 +2398,146 @@ More details.</content>
             "<feed><title>A</title></feed>\n<!-- trailing comment --><?pi ok?>\n",
             Some("application/atom+xml")
         ));
+    }
+
+    #[test]
+    fn round5_wordpress_dedupe_json_content_text_and_plain_bracket_escaping() {
+        let url = Url::parse("https://blog.example.org/feed.xml").unwrap();
+
+        // 1. WordPress RSS: plain `<description>` covered by richer HTML `<content:encoded>`
+        //    is cleanly deduplicated with zero duplicate text and `source_incomplete == false`.
+        let wp_rss = r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>WP Blog</title>
+    <item>
+      <title>Release</title>
+      <description>Hello world, see the release notes.</description>
+      <content:encoded>&lt;p&gt;Hello &lt;em&gt;world&lt;/em&gt;, see the &lt;a href="https://blog.example.org/notes"&gt;release notes&lt;/a&gt;.&lt;/p&gt;</content:encoded>
+    </item>
+  </channel>
+</rss>"#;
+        let wp_ordinary = extract_feed(
+            wp_rss,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(!wp_ordinary.source_incomplete, "{wp_ordinary:?}");
+        assert_eq!(wp_ordinary.content.matches("Hello").count(), 1);
+        assert!(wp_ordinary
+            .content
+            .contains("[release notes](https://blog.example.org/notes)"));
+
+        let wp_find = crate::extract::extract_document(
+            wp_rss,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions {
+                find: Some("release notes".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(wp_find.find_result.as_ref().unwrap().total_matches, 1);
+
+        // 2. JSON Feed retains `content_text` alongside `content_html` when distinct,
+        //    while deduplicating plaintext-equivalent `content_text` cleanly.
+        let json_distinct = serde_json::json!({
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Updates",
+            "items": [{
+                "id": "1",
+                "title": "v3",
+                "content_html": "<p>Release notes.</p>",
+                "content_text": "Release notes. Offline support: 555-0199"
+            }]
+        })
+        .to_string();
+        let json_ordinary = extract_feed(
+            &json_distinct,
+            &url,
+            Some("application/feed+json"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(json_ordinary.source_incomplete);
+        assert!(json_ordinary.content.contains("Release notes."));
+        assert!(!json_ordinary.content.contains("555-0199"));
+
+        let json_find = crate::extract::extract_document(
+            &json_distinct,
+            &url,
+            Some("application/feed+json"),
+            &ExtractOptions {
+                find: Some("555-0199".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = json_find.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1);
+        assert!(fr.complete && !fr.certified_absent);
+
+        let json_equiv = serde_json::json!({
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Updates",
+            "items": [{
+                "id": "1",
+                "title": "v3",
+                "content_html": "<p>Hello <em>world</em>, see the <a href=\"https://blog.example.org/notes\">release notes</a>.</p>",
+                "content_text": "Hello world, see the release notes."
+            }]
+        })
+        .to_string();
+        let json_equiv_ord = extract_feed(
+            &json_equiv,
+            &url,
+            Some("application/feed+json"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(!json_equiv_ord.source_incomplete);
+        let json_equiv_find = crate::extract::extract_document(
+            &json_equiv,
+            &url,
+            Some("application/feed+json"),
+            &ExtractOptions {
+                find: Some("Hello world".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            json_equiv_find.find_result.as_ref().unwrap().total_matches,
+            1
+        );
+
+        // 3. Plain-text Atom `<summary type="text">` escapes Markdown link brackets so
+        //    `callbacks[i](payload)` is searchable via `--find payload`.
+        let plain_atom = r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Code Feed</title>
+  <entry>
+    <title>Dispatch</title>
+    <summary type="text">callbacks[i](payload) and arr[0]</summary>
+  </entry>
+</feed>"#;
+        let atom_find = crate::extract::extract_document(
+            plain_atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                find: Some("payload".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let atom_fr = atom_find.find_result.as_ref().unwrap();
+        assert_eq!(atom_fr.total_matches, 1);
+        assert!(atom_fr.complete && !atom_fr.certified_absent);
+        assert!(atom_find.content.contains("arr[0]"));
     }
 }
 
