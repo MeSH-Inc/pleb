@@ -1,4 +1,6 @@
 mod common;
+#[path = "corpus_evaluation/metamorphic.rs"]
+mod metamorphic;
 
 use common::build_minimal_text_pdf;
 
@@ -392,8 +394,7 @@ fn count_structure(md: &str, links_count: usize, code_blocks: usize) -> [usize; 
     [headings, code_blocks, tables, list_items, links_count]
 }
 
-fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
-    let raw = fs::read(path).expect("read fixture");
+fn parse_fixture(raw: &[u8]) -> (FixtureSpec, &[u8]) {
     let nl = raw
         .iter()
         .position(|&b| b == b'\n')
@@ -405,7 +406,94 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
         .expect("pleb-fixture frontmatter")
         .trim();
     let spec: FixtureSpec = serde_json::from_str(json).expect("valid fixture json");
-    let body_bytes = &raw[nl + 1..];
+    (spec, &raw[nl + 1..])
+}
+
+fn variant_options(v: &VariantSpec, path: &Path) -> ExtractOptions {
+    let format = match v.format.as_str() {
+        "text" => OutputFormat::Text,
+        "html" => OutputFormat::Html,
+        _ => OutputFormat::Markdown,
+    };
+    let scope = match v.scope.as_str() {
+        "article" => ExtractionScope::Article,
+        "full" => ExtractionScope::Full,
+        _ => ExtractionScope::Clean,
+    };
+    let reveal = match v.reveal.as_deref().unwrap_or("none") {
+        "none" => RevealPolicy::None,
+        "tabs" => RevealPolicy::Tabs,
+        "disclosures" => RevealPolicy::Disclosures,
+        "all" => RevealPolicy::All,
+        other => panic!("unknown reveal policy in {}: {other}", path.display()),
+    };
+    ExtractOptions {
+        format,
+        scope,
+        reveal,
+        include_images: v.include_images,
+        include_links: v.include_links,
+        max_bytes: v.max_bytes,
+        focus: v.focus.clone(),
+        outline: v.outline,
+        sections: v.section.clone().into_iter().collect(),
+        ..Default::default()
+    }
+}
+
+fn ordered_facts(
+    doc: &pleb::extract::ExtractedDocument,
+    format: OutputFormat,
+    facts: &[String],
+) -> (Vec<usize>, usize) {
+    let body = if format == OutputFormat::Markdown {
+        strip_synthesized_title(&doc.content, doc.title.as_deref())
+    } else {
+        &doc.content
+    };
+    let text = normalize_ws(body);
+    let (mut cursor, mut matched_bytes) = (0, 0);
+    let mut missing = Vec::new();
+    for (index, fact) in facts.iter().enumerate() {
+        let needle = normalize_ws(fact);
+        if let Some(pos) = text[cursor..].find(&needle) {
+            cursor += pos + needle.len();
+            matched_bytes += needle.len();
+        } else {
+            missing.push(index);
+        }
+    }
+    (missing, matched_bytes)
+}
+
+fn combined_outputs(
+    doc: &pleb::extract::ExtractedDocument,
+    format: OutputFormat,
+    scope: ExtractionScope,
+) -> String {
+    let in_dom_rescue = InDomRescue::for_document(format, scope, true);
+    format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        doc.content,
+        doc.title.as_deref().unwrap_or(""),
+        serde_json::to_string(&doc.resources).unwrap_or_default(),
+        serde_json::to_string(&doc.tools).unwrap_or_default(),
+        serde_json::to_string(&doc.ui_gates).unwrap_or_default(),
+        format_resource_manifest_markdown(&doc.resources),
+        format_webmcp_manifest_markdown(&doc.tools),
+        format_ui_gates_cue(
+            &doc.ui_gates,
+            in_dom_rescue,
+            pleb::arguments::Surface::CliFetch
+        )
+        .unwrap_or_default(),
+    )
+    .to_ascii_lowercase()
+}
+
+fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
+    let raw = fs::read(path).expect("read fixture");
+    let (spec, body_bytes) = parse_fixture(&raw);
     let body_str = decode_text_bytes(body_bytes, spec.content_type.as_deref());
 
     let mut out = FixtureOutcome::default();
@@ -490,35 +578,8 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
     }
     let mut densities = Vec::new();
     for v in &spec.variants {
-        let format = match v.format.as_str() {
-            "text" => OutputFormat::Text,
-            "html" => OutputFormat::Html,
-            _ => OutputFormat::Markdown,
-        };
-        let scope = match v.scope.as_str() {
-            "article" => ExtractionScope::Article,
-            "full" => ExtractionScope::Full,
-            _ => ExtractionScope::Clean,
-        };
-        let reveal = match v.reveal.as_deref().unwrap_or("none") {
-            "none" => RevealPolicy::None,
-            "tabs" => RevealPolicy::Tabs,
-            "disclosures" => RevealPolicy::Disclosures,
-            "all" => RevealPolicy::All,
-            other => panic!("unknown reveal policy in {}: {other}", path.display()),
-        };
-        let opts = ExtractOptions {
-            format,
-            scope,
-            reveal,
-            include_images: v.include_images,
-            include_links: v.include_links,
-            max_bytes: v.max_bytes,
-            focus: v.focus.clone(),
-            outline: v.outline,
-            sections: v.section.clone().into_iter().collect(),
-            ..Default::default()
-        };
+        let opts = variant_options(v, path);
+        let (format, scope) = (opts.format, opts.scope);
         let doc = if let Some(expected) = &spec.expected_offline_content_type {
             let result = tokio::runtime::Builder::new_current_thread()
                 .build()
@@ -600,24 +661,14 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             }
         }
 
-        let body_for_sub = if format == OutputFormat::Markdown {
-            strip_synthesized_title(&doc.content, doc.title.as_deref())
-        } else {
-            &doc.content
-        };
-        let norm_body = normalize_ws(body_for_sub);
-        let (mut cursor, mut matched_bytes) = (0usize, 0usize);
-        for exp in &v.expected_substrings {
-            out.expected_total += 1;
-            let needle = normalize_ws(exp);
-            if let Some(pos) = norm_body[cursor..].find(&needle) {
-                cursor += pos + needle.len();
-                matched_bytes += needle.len();
-                out.expected_hits += 1;
-            } else {
-                out.failures
-                    .push(format!("{}: missing ordered substring {:?}", v.name, exp));
-            }
+        let (missing, mut matched_bytes) = ordered_facts(&doc, format, &v.expected_substrings);
+        out.expected_total += v.expected_substrings.len();
+        out.expected_hits += v.expected_substrings.len() - missing.len();
+        for index in missing {
+            out.failures.push(format!(
+                "{}: missing ordered substring {:?}",
+                v.name, v.expected_substrings[index]
+            ));
         }
 
         let blocks = parse_fenced_blocks(&doc.content);
@@ -674,24 +725,7 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
         }
 
         if !v.forbidden_all_outputs_substrings.is_empty() {
-            let in_dom_rescue = InDomRescue::for_document(format, scope, true);
-            let combined_outputs = format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-                doc.content,
-                doc.title.as_deref().unwrap_or(""),
-                serde_json::to_string(&doc.resources).unwrap_or_default(),
-                serde_json::to_string(&doc.tools).unwrap_or_default(),
-                serde_json::to_string(&doc.ui_gates).unwrap_or_default(),
-                format_resource_manifest_markdown(&doc.resources),
-                format_webmcp_manifest_markdown(&doc.tools),
-                format_ui_gates_cue(
-                    &doc.ui_gates,
-                    in_dom_rescue,
-                    pleb::arguments::Surface::CliFetch
-                )
-                .unwrap_or_default(),
-            )
-            .to_ascii_lowercase();
+            let combined_outputs = combined_outputs(&doc, format, scope);
             for forb in &v.forbidden_all_outputs_substrings {
                 out.forbidden_total += 1;
                 if combined_outputs.contains(&forb.to_ascii_lowercase()) {

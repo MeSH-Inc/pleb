@@ -219,3 +219,105 @@ excluding nested worker summaries). Corpus ratchet 163/163, frontier 0/2,
 baseline density 0.523. This was local verification. Independent blind review,
 transfer and three-wave durability remain unmeasured. Recheck at the Wave 4
 barrier and keep the two product revisions separate in the ledger.
+
+## 6. Wave 2 record · 2026-12-15
+
+**Decision.** Keep the offline regression test. Leave runtime policy unchanged.
+All 579 outputs reported complete, with no warning or truncation, yet **12 lost
+protected evidence**. Every miss was in article scope (12/185). Clean (0/386)
+and full (0/8) preserved the evidence on their respective inputs. Only four
+pages were paired across all three scopes. The counts measure correlated
+variants on selected fixtures and cannot estimate a failure rate on the web.
+
+### What failed
+
+| Article input | Facts retained | Affected attempts | Evidence |
+| --- | ---: | ---: | --- |
+| Ledger with wrapped paragraphs | 5/9 | 1 | The first four sheets disappear. [Minimal main case](../tests/corpus/frontier_article_main_wrapped_paragraphs.html) |
+| Review with wrapped paragraphs | 1/4 | 1 | The real heading and two paragraphs disappear. Counting the generated title gives a misleading 2/4. [Minimal body case](../tests/corpus/frontier_article_body_wrapped_paragraphs.html) |
+| [Linked results](../tests/corpus/frontier_article_linked_result_rows_kept.html) | 1/7 | 5 | The introduction survives without either results section |
+| [Member list](../tests/corpus/frontier_article_member_list_beside_description.html) | 2/5 | 5 | The heading survives without the count, name or membership history |
+
+The two wrapper losses occurred in 555 attempts derived from ratchets. The ten
+others repeat two known frontier failures in 24 attempts. All four pages kept
+every required fact in clean and full. Navigation before or after the body
+contents and an unrelated footer caused no additional loss. Four useful lists
+(directory, link-led content, linked sources and non-ASCII headings) passed
+20/20 article checks. All 579 repeats agreed on content, title, outcome,
+warning, truncation and UI gates.
+
+The reduced cases distinguish two decisions in [dom.rs](../src/extract/dom.rs).
+Inside a main landmark, wrapping moves direct prose into sibling containers.
+`narrow_article_root` can then descend into just the dominant child. On a bare
+body, `select_article_landmark_id` can count the siblings together to qualify
+the largest one alone. Removing the wrappers restores both examples. Keep
+these cases with the [H2 owner](36-webmainbench-hillclimb-protocol.md#9-roles-and-concurrency)
+for a separate repair and promotion. No holdout or vault look was used.
+
+### Would escalation help?
+
+| Diagnostic acceptance rule | Coverage | Risk among accepted | Misses flagged | Needless escalations |
+| --- | ---: | ---: | ---: | ---: |
+| Complete | 579/579 | 12/579 (2.07%) | 0 | 0 |
+| Clear (complete, no warning, no truncation) | 579/579 | 12/579 (2.07%) | 0 | 0 |
+| Clear and no UI gates | 527/579 | 12/527 (2.28%) | 0 | 52 |
+| Clear and, for articles, byte-identical clean output | 518/579 | 0/518 | 12 | 49 |
+
+Rejecting every UI gate would escalate 52 good outputs while missing every
+loss. Comparing scopes would require 185 extra local extractions and escalate
+61 articles, of which 49 already preserved the required evidence. Use the
+comparison to investigate root selection. Agreement alone cannot establish
+that either projection retained the source.
+
+### Replay and enforcement
+
+Run `PLEB_NO_HOME_CEF=1 PLEB_NO_KEYCHAIN=1 ~/.local/bin/cargo test --offline --locked --features cronet --test corpus_evaluation -- --nocapture`.
+The [panel](../tests/corpus_evaluation/wave2.txt) fixes 112 fixture/variant
+pairs across 97 HTML files. It covers 110 successful ratchet contracts for
+uncapped clean or article text and Markdown without focus, outline, section
+selection or passthrough, plus the two known frontiers. Expanding the four
+named cases across scopes gives 120 originals, 111 paragraph edits and 116
+each of two navigation placements and a footer. Full retains chrome by design
+and receives only original and paragraph checks. Repeats and comparison reads
+do not inflate the denominator.
+
+The [test](../tests/corpus_evaluation/metamorphic.rs) checks parsed wrapper
+equivalence, ordered body facts, forbidden text and injected markers. For
+Markdown it also compares headings, lists, link and image destinations and
+literal code spans with the original in the same scope. Controls catch changed
+heading depth, list nesting, reference URL, image URL and code indentation.
+Only the recorded missing positions and one specific heading are allowed.
+They still count as losses. Remove allowances when promoting a fix. A new
+loss fails even if another page improves. A changed input fingerprint requires
+a paired rebaseline under §2.
+
+`[WAVE2]` reports counts by policy, scope and edit. `[WAVE2-CASE]` lists every
+loss or escalation, and `[WAVE2-LOSS]` gives zero-based missing fact positions.
+The remaining IDs passed every policy. The same judge on clean exports of
+`ef3aeb1` and the parallel refactor `36bfb5d` produced identical case records
+and totals. The new fixtures bring frontier to 0/4. Ratchet stayed **163/163**
+and baseline density stayed 0.523. Recheck in Wave 5. Independent blind review
+and transfer to fresh pages remain unmeasured.
+
+| Local run | Build ID | SHA-256 of executable |
+| --- | --- | --- |
+| `ef3aeb1` Cronet corpus test | `4be5c5130795460a` | `21e60890c1ee91cf864b1bb61838af9ab7a64ef920f16ed8ba796268a5bb1972` |
+| `36bfb5d` Cronet corpus test | `2b3bf9fb52bfa4ea` | `a2441cf64b49ed9d3bf4a7c278f1c864f09dc241d49cd03ff15a7d43f1bbe78b` |
+| `54cf1f1` release CLI, default features | `44fdace30d7c592f` | `681ccfc3663f52d125b51356333ca829a009fcdb4b861639c1fb65822f74c244` |
+
+The release CLI has the same product source as `ef3aeb1`. An offline
+`pleb extract --json` cross-check on the generated inputs reproduced the
+same 12 affected IDs, 52 UI flags and 61 article disagreements. The Rust
+judge supplies the body-only counts and structural checks.
+
+**Negative control.** In a temporary copy, replacing `Sheet one` in the
+wrapped ledger's clean output produced a thirteenth loss. The test failed
+on `nested_direct_paragraphs_kept/clean/paragraphs` at fact zero despite the
+article allowance. Restoring the unmodified judge reproduced all case records.
+
+**Verification.** Default-feature and Cronet corpus reports matched on
+`36bfb5d`. Formatting, all-target Cronet Clippy with warnings denied and
+22 Python judge tests passed. The full Cronet suite passed with
+`RUST_TEST_THREADS=2` (1,142 passed, 5 ignored, excluding nested summaries).
+The existing nested-utilities timing test exceeded its limit twice under
+heavy host load before that run. Its threshold is unchanged.
