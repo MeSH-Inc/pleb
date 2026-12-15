@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 
 use serde_json::Value;
 
@@ -512,138 +513,7 @@ impl std::io::Write for BoundedIoWriter {
     }
 }
 
-const MAX_RAW_JSON_DEPTH: usize = 128;
-
-enum RawJson<'a> {
-    RawToken(&'a str),
-    DecodedStr(String),
-    Array(Vec<RawJson<'a>>),
-    Object(std::collections::BTreeMap<Cow<'a, str>, RawJson<'a>>),
-}
-
-fn skip_json_ws(bytes: &[u8], i: &mut usize) {
-    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
-        *i += 1;
-    }
-}
-
-fn scan_json_string_token<'a>(raw: &'a str, i: &mut usize) -> Option<(&'a str, bool)> {
-    let bytes = raw.as_bytes();
-    if bytes.get(*i) != Some(&b'"') {
-        return None;
-    }
-    let start = *i;
-    *i += 1;
-    let mut has_escape = false;
-    while *i < bytes.len() {
-        match bytes[*i] {
-            b'\\' => {
-                has_escape = true;
-                *i = (*i + 2).min(bytes.len());
-            }
-            b'"' => {
-                *i += 1;
-                return Some((&raw[start..*i], has_escape));
-            }
-            _ => *i += 1,
-        }
-    }
-    None
-}
-
-// Parse validated RFC 8259 JSON into a key-sorted tree that keeps raw numeric
-// token slices verbatim (`1.2300`, `2.3599e1`, `-0`) without f64 normalization.
-fn parse_raw_json_value<'a>(raw: &'a str, i: &mut usize, depth: usize) -> Option<RawJson<'a>> {
-    let bytes = raw.as_bytes();
-    skip_json_ws(bytes, i);
-    match *bytes.get(*i)? {
-        b'{' => {
-            if depth >= MAX_RAW_JSON_DEPTH {
-                return None;
-            }
-            *i += 1;
-            let mut map = std::collections::BTreeMap::new();
-            skip_json_ws(bytes, i);
-            if bytes.get(*i) == Some(&b'}') {
-                *i += 1;
-                return Some(RawJson::Object(map));
-            }
-            loop {
-                skip_json_ws(bytes, i);
-                let (key_tok, has_escape) = scan_json_string_token(raw, i)?;
-                let key = if has_escape {
-                    Cow::Owned(serde_json::from_str::<String>(key_tok).ok()?)
-                } else {
-                    Cow::Borrowed(&key_tok[1..key_tok.len() - 1])
-                };
-                skip_json_ws(bytes, i);
-                if bytes.get(*i) != Some(&b':') {
-                    return None;
-                }
-                *i += 1;
-                let val = parse_raw_json_value(raw, i, depth + 1)?;
-                map.insert(key, val);
-                skip_json_ws(bytes, i);
-                match *bytes.get(*i)? {
-                    b',' => *i += 1,
-                    b'}' => {
-                        *i += 1;
-                        return Some(RawJson::Object(map));
-                    }
-                    _ => return None,
-                }
-            }
-        }
-        b'[' => {
-            if depth >= MAX_RAW_JSON_DEPTH {
-                return None;
-            }
-            *i += 1;
-            let mut items = Vec::new();
-            skip_json_ws(bytes, i);
-            if bytes.get(*i) == Some(&b']') {
-                *i += 1;
-                return Some(RawJson::Array(items));
-            }
-            loop {
-                items.push(parse_raw_json_value(raw, i, depth + 1)?);
-                skip_json_ws(bytes, i);
-                match *bytes.get(*i)? {
-                    b',' => *i += 1,
-                    b']' => {
-                        *i += 1;
-                        return Some(RawJson::Array(items));
-                    }
-                    _ => return None,
-                }
-            }
-        }
-        b'"' => {
-            let (tok, has_escape) = scan_json_string_token(raw, i)?;
-            if has_escape {
-                Some(RawJson::DecodedStr(
-                    serde_json::from_str::<String>(tok).ok()?,
-                ))
-            } else {
-                Some(RawJson::RawToken(tok))
-            }
-        }
-        _ => {
-            let start = *i;
-            while *i < bytes.len()
-                && !matches!(
-                    bytes[*i],
-                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']' | b':'
-                )
-            {
-                *i += 1;
-            }
-            (*i > start).then_some(RawJson::RawToken(&raw[start..*i]))
-        }
-    }
-}
-
-fn write_json_indent(w: &mut impl std::io::Write, depth: usize) -> std::io::Result<()> {
+fn write_json_indent(w: &mut impl Write, depth: usize) -> std::io::Result<()> {
     const SPACES: &[u8] = &[b' '; 64];
     let mut rem = depth.saturating_mul(2);
     while rem > 0 {
@@ -654,118 +524,127 @@ fn write_json_indent(w: &mut impl std::io::Write, depth: usize) -> std::io::Resu
     Ok(())
 }
 
-fn write_raw_json_pretty(
-    w: &mut impl std::io::Write,
-    node: &RawJson<'_>,
+struct StreamingArrayPretty<'a> {
+    w: &'a mut BoundedIoWriter,
     depth: usize,
-) -> std::io::Result<()> {
-    match node {
-        RawJson::RawToken(tok) => w.write_all(tok.as_bytes()),
-        RawJson::DecodedStr(s) => {
-            serde_json::to_writer(&mut *w, s).map_err(|e| std::io::Error::other(e.to_string()))
-        }
-        RawJson::Array(items) => {
-            if items.is_empty() {
-                return w.write_all(b"[]");
-            }
-            w.write_all(b"[\n")?;
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    w.write_all(b",\n")?;
-                }
-                write_json_indent(w, depth + 1)?;
-                write_raw_json_pretty(w, item, depth + 1)?;
-            }
-            w.write_all(b"\n")?;
-            write_json_indent(w, depth)?;
-            w.write_all(b"]")
-        }
-        RawJson::Object(map) => {
-            if map.is_empty() {
-                return w.write_all(b"{}");
-            }
-            w.write_all(b"{\n")?;
-            for (idx, (k, v)) in map.iter().enumerate() {
-                if idx > 0 {
-                    w.write_all(b",\n")?;
-                }
-                write_json_indent(w, depth + 1)?;
-                serde_json::to_writer(&mut *w, k.as_ref())
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                w.write_all(b": ")?;
-                write_raw_json_pretty(w, v, depth + 1)?;
-            }
-            w.write_all(b"\n")?;
-            write_json_indent(w, depth)?;
-            w.write_all(b"}")
-        }
+    budget: &'a mut usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for StreamingArrayPretty<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
     }
 }
 
-// Stream validated RFC 8259 JSON into a bounded writer: arrays stream element
-// by element and stop as soon as the output limit is hit, while objects and
-// scalars reuse `parse_raw_json_value` (single tree, canonical sorted keys).
-fn stream_raw_json_pretty(
-    raw: &str,
-    i: &mut usize,
-    w: &mut impl std::io::Write,
-    depth: usize,
-) -> std::io::Result<()> {
-    let bytes = raw.as_bytes();
-    skip_json_ws(bytes, i);
-    if bytes.get(*i) == Some(&b'[') {
-        if depth >= MAX_RAW_JSON_DEPTH {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "JSON nesting depth limit exceeded",
-            ));
-        }
-        *i += 1;
-        skip_json_ws(bytes, i);
-        if bytes.get(*i) == Some(&b']') {
-            *i += 1;
-            return w.write_all(b"[]");
-        }
-        w.write_all(b"[\n")?;
-        let mut idx = 0usize;
-        loop {
-            if idx > 0 {
-                w.write_all(b",\n")?;
-            }
-            write_json_indent(w, depth + 1)?;
-            stream_raw_json_pretty(raw, i, w, depth + 1)?;
-            idx += 1;
-            skip_json_ws(bytes, i);
-            match bytes.get(*i).copied() {
-                Some(b',') => *i += 1,
-                Some(b']') => {
-                    *i += 1;
-                    w.write_all(b"\n")?;
-                    write_json_indent(w, depth)?;
-                    return w.write_all(b"]");
-                }
-                _ => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "malformed JSON array",
-                    ));
-                }
-            }
-        }
+impl<'de> serde::de::Visitor<'de> for StreamingArrayPretty<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON array")
     }
-    let Some(node) = parse_raw_json_value(raw, i, depth) else {
-        return Err(std::io::Error::new(
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        use serde::de::Error as _;
+        let Some(first) = seq.next_element::<&'de serde_json::value::RawValue>()? else {
+            return self.w.write_all(b"[]").map_err(A::Error::custom);
+        };
+        self.w.write_all(b"[\n").map_err(A::Error::custom)?;
+        let mut next = Some(first);
+        let mut idx = 0usize;
+        while let Some(elem) = next {
+            if idx > 0 {
+                self.w.write_all(b",\n").map_err(A::Error::custom)?;
+            }
+            write_json_indent(self.w, self.depth + 1).map_err(A::Error::custom)?;
+            pretty_raw_json(elem.get(), self.w, self.depth + 1, self.budget)
+                .map_err(A::Error::custom)?;
+            idx += 1;
+            next = seq.next_element::<&'de serde_json::value::RawValue>()?;
+        }
+        self.w.write_all(b"\n").map_err(A::Error::custom)?;
+        write_json_indent(self.w, self.depth).map_err(A::Error::custom)?;
+        self.w.write_all(b"]").map_err(A::Error::custom)
+    }
+}
+
+const MAX_RAW_JSON_DEPTH: usize = 128;
+
+// Stream validated RFC 8259 JSON into a bounded writer via `serde_json::value::RawValue`:
+// arrays stream element-by-element, objects emit canonical sorted keys, and raw numeric
+// tokens (`1.2300`, `2.3599e1`, `-0`) stay verbatim. Bounding `&RawValue` re-scanning by
+// `budget` keeps pathological deep nesting strictly O(N).
+fn pretty_raw_json(
+    raw: &str,
+    w: &mut BoundedIoWriter,
+    depth: usize,
+    budget: &mut usize,
+) -> serde_json::Result<()> {
+    let s = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    if depth >= MAX_RAW_JSON_DEPTH && matches!(s.as_bytes().first(), Some(b'[' | b'{')) {
+        return Err(serde_json::Error::io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "malformed JSON value",
-        ));
-    };
-    write_raw_json_pretty(w, &node, depth)
+            "JSON nesting depth limit exceeded",
+        )));
+    }
+    match s.as_bytes().first().copied() {
+        Some(b'[') if s.len() <= *budget => {
+            *budget -= s.len();
+            let mut de = serde_json::Deserializer::from_str(s);
+            serde::de::DeserializeSeed::deserialize(
+                StreamingArrayPretty { w, depth, budget },
+                &mut de,
+            )
+        }
+        Some(b'{') if s.len() <= *budget => {
+            *budget -= s.len();
+            let map: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+                serde_json::from_str(s)?;
+            if map.is_empty() {
+                return w.write_all(b"{}").map_err(serde_json::Error::io);
+            }
+            w.write_all(b"{\n").map_err(serde_json::Error::io)?;
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if idx > 0 {
+                    w.write_all(b",\n").map_err(serde_json::Error::io)?;
+                }
+                write_json_indent(w, depth + 1).map_err(serde_json::Error::io)?;
+                w.write_all(serde_json::to_string(k)?.as_bytes())
+                    .map_err(serde_json::Error::io)?;
+                w.write_all(b": ").map_err(serde_json::Error::io)?;
+                pretty_raw_json(v.get(), w, depth + 1, budget)?;
+            }
+            w.write_all(b"\n").map_err(serde_json::Error::io)?;
+            write_json_indent(w, depth).map_err(serde_json::Error::io)?;
+            w.write_all(b"}").map_err(serde_json::Error::io)
+        }
+        Some(b'"') if s.as_bytes().contains(&b'\\') => {
+            let decoded: String = serde_json::from_str(s)?;
+            w.write_all(serde_json::to_string(&decoded)?.as_bytes())
+                .map_err(serde_json::Error::io)
+        }
+        Some(b'[' | b'{') => {
+            let val: Value = serde_json::from_str(s)?;
+            let pretty = serde_json::to_string_pretty(&val)?;
+            for (idx, line) in pretty.split('\n').enumerate() {
+                if idx > 0 {
+                    w.write_all(b"\n").map_err(serde_json::Error::io)?;
+                    write_json_indent(w, depth).map_err(serde_json::Error::io)?;
+                }
+                w.write_all(line.as_bytes())
+                    .map_err(serde_json::Error::io)?;
+            }
+            Ok(())
+        }
+        _ => w.write_all(s.as_bytes()).map_err(serde_json::Error::io),
+    }
 }
 
 fn pretty_json_bounded(raw: &str, max_bytes: usize) -> Option<(String, bool)> {
     let mut w = BoundedIoWriter::new(max_bytes);
-    let mut i = 0usize;
-    if stream_raw_json_pretty(raw, &mut i, &mut w, 0).is_err() && !w.truncated {
+    let mut budget = raw.len().saturating_mul(16).max(65_536);
+    if pretty_raw_json(raw, &mut w, 0, &mut budget).is_err() && !w.truncated {
         return None;
     }
     let mut bytes = w.buf;
