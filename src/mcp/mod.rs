@@ -372,7 +372,14 @@ async fn dispatch_method(
                 .unwrap_or(DEFAULT_PROTOCOL);
             *negotiated_protocol = Some(negotiated);
             let instructions = match ctx.config.mcp_profile {
-                McpProfile::Full => "pleb fetches web pages locally via Chrome's network stack (Cronet) and offscreen Chromium (CEF) to resolve datacenter-IP and bot-User-Agent 403 blocks cleanly. Use pleb_fetch whenever a remote fetch is blocked or returns an empty JS shell. For batch pleb_fetch use requests[] with a public url and optional overrides per item, without top-level url or urls. Use pleb_extract offline, pleb_search for queries, pleb_map for URLs, pleb_crawl for pages and pleb_status for diagnostics. First session: if pleb_status reports search_onboarding.state pending, follow its next field once; never ask for an API key in chat. Before pleb_evidence run pleb evidence init <col> --mcp-access read-only or read-write (required for capture/delete). Read cite:<col>/<id>#<locator>[@start..end].",
+                McpProfile::Full => concat!(
+                    "Use pleb_fetch locally for blocked or empty pages. ",
+                    "For batches use requests[] with public URLs and per-item options. Omit top-level url and urls. ",
+                    "Use focus for ranked passages and find for literals. Trust absence only when certified_absent is true. ",
+                    "If pleb_status reports search_onboarding.state pending, follow next once. Never ask for API keys in chat. ",
+                    "Before pleb_evidence run pleb evidence init <col> --mcp-access read-only (read-write for capture/delete). ",
+                    "Read cite:<col>/<id>#<locator>[@start..end].",
+                ),
                 McpProfile::Core => "pleb fetches web pages locally via Chrome's network stack (Cronet) and offscreen Chromium (CEF). Use pleb_fetch with focus, find, or outline then sections + expected_sha256; use pleb_search for web queries and pleb_status for diagnostics. First session: if pleb_status reports search_onboarding.state pending, follow its next field once; never ask for an API key in chat.",
             };
             Ok(json!({

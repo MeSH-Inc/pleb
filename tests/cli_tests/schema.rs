@@ -1237,8 +1237,23 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
     );
     let init: Value = serde_json::from_str(&init).unwrap();
     let instructions = init["result"]["instructions"].as_str().unwrap();
-    for hint in ["--mcp-access", "cite:", "requests[]", "pleb_evidence"] {
-        assert!(instructions.contains(hint));
+    for hint in [
+        "--mcp-access",
+        "read-only",
+        "read-write",
+        "cite:",
+        "requests[]",
+        "pleb_evidence",
+        "focus",
+        "find",
+        "certified_absent",
+        "search_onboarding",
+        "Never ask for API keys",
+    ] {
+        assert!(
+            instructions.contains(hint),
+            "missing initialization guidance for {hint}"
+        );
     }
     let listed = checked_tools_list("full", 12_288);
     let catalog_json = serde_json::to_string(&listed).unwrap();
