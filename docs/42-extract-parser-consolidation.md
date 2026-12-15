@@ -1,6 +1,6 @@
 # 42 — Extraction Parser Consolidation & Completeness Ledger
 
-> **Status:** Approved Tier 3 Cross-Seam Specification (Baseline `HEAD` = `54f27ea`, `v1.0.0-rc.3`)
+> **Status:** Completed on linear `main` (`54f27ea..ad22c94`, `v1.0.0-rc.3+`; all hard gates passed)
 > **Protocol:** `AGENTS.md` Tier 3 — Four strictly net-negative-LOC waves executed linearly on `main` behind standing Gate 0, prod-LOC ratchets, binary-size ceilings, and single-pass post-wave diff reviews after Waves 2 & 3.
 > **Locked Scope:** Waves 1–3 (`serde_json`, `pulldown-cmark`, `quick-xml`) + Wave 4 (`CompletenessLedger`). `src/extract/html_markdown.rs` and `src/extract/dom.rs` stay untouched (no HTML-to-IR rewrite). Zero CLI, exit-code, `pleb schema`, MCP tool catalog, or `cite:` wire-contract changes.
 
@@ -113,3 +113,26 @@ Every wave must pass all of the following before pushing `origin/main` and advan
 4. `PLEB_NO_HOME_CEF=1 cargo test --test corpus_evaluation -- --nocapture` (`ratchet == 1.000`)
 5. Prod-LOC delta check (`<=` wave hard gate) + `cargo tree` dependency audit (0 unexpected transitive crates) + release binary size check (`cargo build --release --features cronet`, within per-wave budget)
 6. After Waves 2 & 3: `cargo check --manifest-path fuzz/Cargo.toml` + **1 single-pass read-only diff review** (Astra 6.3 / Opus 1M) verifying zero regressions before advancing.
+
+---
+
+## 6. Final Verified Results (`54f27ea..ad22c94`)
+
+All four waves landed sequentially on linear `main`, passing every hard gate (prod-LOC ratchet, release binary ceiling, crate budget, corpus ratchet, unit/integration suites, and both single-pass Astra 6.3 diff reviews):
+
+| Wave | Commit(s) | Crate Change (`direct/trans`) | Prod-LOC Delta (Gate) | Release Binary (`--features cronet`) | Binary Delta vs `17,041,984 B` (Gate) | Review & Gate 0 |
+|---|---|---|---:|---:|---:|---|
+| **Baseline** | `54f27ea` | — | — | `17,041,984 B` | `0 B` | `567` lib, `ratchet=154/154` |
+| **Spec** | `567f4f7` | — | — | — | — | Approved |
+| **Wave 1** | `f879d37` | `0 / 0` (`serde_json` `raw_value`) | **`-121`** (`<= -100`) | `17,091,584 B` | `+48.4 KiB` (`+22.2 KiB` `__text`/`__const`, 16 KiB Mach-O align) | Gate 0 PASS |
+| **Wave 2** | `21665b1`, `515fcdd` | **`+1 / 0`** (`pulldown-cmark 0.13.6`) | **`-1,514`** (`<= -1,500`) | `17,290,096 B` | `+242.3 KiB` (`+193.9 KiB` incr., `<= +250 KiB`) | Astra 6.3 (11 P1 fixes) + Gate 0 PASS |
+| **Wave 3** | `f7723eb`, `5738ef1` | **`+1 / 0`** (`quick-xml 0.42.0`) | **`-373`** (`<= -350`) | `17,306,688 B` | `+258.5 KiB` (`+16.2 KiB` incr., `<= +150 KiB`) | Astra 6.3 (10 findings fixed) + Gate 0 PASS (`571` lib) |
+| **Wave 4** | `ad22c94` | `0 / 0` (`bitflags 2.11.0`, pre-locked) | **`-92`** (`<= 0`) | `17,306,688 B` (`__text -2,944 B`) | `+258.5 KiB` (`+0 B` incr., `<= +32 KiB`) | Gate 0 PASS (`572` lib + `17` bin + 20 suites) |
+| **Cumulative** | `54f27ea..ad22c94` | **`+2 / 0`** (`140` lockfile pkgs) | **`-2,100`** (`<= -2,100`) | **`17,306,688 B`** | **`+258.5 KiB`** (`<= +450 KiB`, `~191.5 KiB` headroom) | **`ratchet=154/154 (1.000)`** |
+
+### Per-File Prod-LOC Breakdown (`54f27ea..ad22c94`)
+
+- Deletions: `src/extract/focus.rs` (`-1,578`), `src/extract/native_markdown.rs` (`-654`), `src/extract/feed.rs` (`-644`), `src/extract/data.rs` (`-190`), `src/extract/markdown.rs` (`-60`), `src/crawl.rs` (`-9`), `src/extract/transcript.rs` (`-5`).
+- Additions / new thin adapters & ledger plumbing: `src/extract/cmark.rs` (`+654`), `src/extract/xml.rs` (`+306`), `src/extract/mod.rs` (`+63`), `src/fetch/representation.rs` (`+8`), `src/fetch/resources.rs` (`+6`), `src/fetch/mod.rs` (`+2`), `src/extract/pdf.rs` (`+1`).
+- Unchanged (0 diff vs `54f27ea`): `src/extract/html_markdown.rs`, `src/extract/dom.rs`, and all `tests/golden/` schema/MCP catalogs.
+- Fuzz targets: All 6 `fuzz/fuzz_targets/*.rs` targets remain compatible with unchanged public API signatures (`extract_feed`, `fuzz_parse_sitemap`, `extract_outline`, `focus_document`, `extract_document_bytes`).
