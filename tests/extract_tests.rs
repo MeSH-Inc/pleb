@@ -7670,6 +7670,22 @@ fn stream_completion_requires_executable_calls_and_owned_panels() {
 #[test]
 fn nested_utilities_and_shared_preview_scale_linearly() {
     fn check(label: &str, build: impl Fn(usize) -> String, preparse: bool) {
+        // All the measured work runs on this thread. Exclude time spent
+        // descheduled behind other tests and record wall time separately.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        fn now() -> std::time::Duration {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: ts is writable for the duration of clock_gettime.
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+            std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let now = std::time::Instant::now;
+
         let url = Url::parse("https://example.org/").unwrap();
         let options = ExtractOptions {
             scope: ExtractionScope::Clean,
@@ -7681,7 +7697,7 @@ fn nested_utilities_and_shared_preview_scale_linearly() {
                 .map(|_| {
                     let begin = std::time::Instant::now();
                     let parsed = preparse.then(|| ParsedHtml::parse(&html));
-                    let start = std::time::Instant::now();
+                    let start = now();
                     let doc = pleb::extract::extract_document_parsed(
                         &html,
                         parsed,
@@ -7691,7 +7707,7 @@ fn nested_utilities_and_shared_preview_scale_linearly() {
                     )
                     .unwrap();
                     assert!(doc.content.contains("Value"));
-                    (start.elapsed(), begin.elapsed())
+                    (now() - start, begin.elapsed())
                 })
                 .min()
                 .unwrap()
