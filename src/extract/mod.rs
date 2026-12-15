@@ -671,7 +671,18 @@ pub(crate) fn extract_document_bytes_draft(
         body
     };
     let (decoded, lossy_decode) = decode_text_bytes_with_status(slice, content_type);
-    let mut draft = extract(&decoded)?;
+    let mut draft = if let Some(data_format) = oversized_data {
+        debug_assert!(
+            options.validate_projection().is_ok(),
+            "unvalidated projection"
+        );
+        if options.format == OutputFormat::Axtree {
+            bail!("OutputFormat::Axtree requires CDP Accessibility.getFullAXTree");
+        }
+        data::extract_structured_data_draft_with_clip(&decoded, data_format, options, true)
+    } else {
+        extract(&decoded)?
+    };
     if lossy_decode {
         draft.document.source_incomplete = true;
     }
@@ -1021,7 +1032,7 @@ pub(crate) fn extract_document_parsed_draft(
 /// Escape inline and reference link bracket pairs (`[...](...)` / `[...][...]`) in literal
 /// prose emitted into Markdown so source expressions like `callbacks[i](payload)` are not parsed
 /// as Markdown links, while leaving ordinary bracketed text (`[3 items]`, `arr[0]`) unescaped.
-pub(super) fn escape_md_link_brackets(s: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn escape_md_link_brackets(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains(']')
         || (!s.contains("](") && !s.contains("][") && !s.chars().any(is_concealed_unicode))
     {

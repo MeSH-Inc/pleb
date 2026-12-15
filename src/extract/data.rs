@@ -4569,7 +4569,16 @@ pub(super) fn extract_structured_data_draft(
     format: DataFormat,
     options: &ExtractOptions,
 ) -> ExtractedDocumentDraft {
-    let input_too_large = body.len() > MAX_DATA_EXTRACT_BYTES;
+    extract_structured_data_draft_with_clip(body, format, options, false)
+}
+
+pub(super) fn extract_structured_data_draft_with_clip(
+    body: &str,
+    format: DataFormat,
+    options: &ExtractOptions,
+    upstream_clipped: bool,
+) -> ExtractedDocumentDraft {
+    let input_too_large = upstream_clipped || body.len() > MAX_DATA_EXTRACT_BYTES;
     let slice = if input_too_large {
         let cut = floor_char_boundary(body, MAX_DATA_EXTRACT_BYTES);
         &body[..cut]
