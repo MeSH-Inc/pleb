@@ -512,6 +512,8 @@ impl std::io::Write for BoundedIoWriter {
     }
 }
 
+const MAX_RAW_JSON_DEPTH: usize = 128;
+
 enum RawJson<'a> {
     RawToken(&'a str),
     DecodedStr(String),
@@ -551,11 +553,14 @@ fn scan_json_string_token<'a>(raw: &'a str, i: &mut usize) -> Option<(&'a str, b
 
 // Parse validated RFC 8259 JSON into a key-sorted tree that keeps raw numeric
 // token slices verbatim (`1.2300`, `2.3599e1`, `-0`) without f64 normalization.
-fn parse_raw_json_value<'a>(raw: &'a str, i: &mut usize) -> Option<RawJson<'a>> {
+fn parse_raw_json_value<'a>(raw: &'a str, i: &mut usize, depth: usize) -> Option<RawJson<'a>> {
     let bytes = raw.as_bytes();
     skip_json_ws(bytes, i);
     match *bytes.get(*i)? {
         b'{' => {
+            if depth >= MAX_RAW_JSON_DEPTH {
+                return None;
+            }
             *i += 1;
             let mut map = std::collections::BTreeMap::new();
             skip_json_ws(bytes, i);
@@ -576,7 +581,7 @@ fn parse_raw_json_value<'a>(raw: &'a str, i: &mut usize) -> Option<RawJson<'a>> 
                     return None;
                 }
                 *i += 1;
-                let val = parse_raw_json_value(raw, i)?;
+                let val = parse_raw_json_value(raw, i, depth + 1)?;
                 map.insert(key, val);
                 skip_json_ws(bytes, i);
                 match *bytes.get(*i)? {
@@ -590,6 +595,9 @@ fn parse_raw_json_value<'a>(raw: &'a str, i: &mut usize) -> Option<RawJson<'a>> 
             }
         }
         b'[' => {
+            if depth >= MAX_RAW_JSON_DEPTH {
+                return None;
+            }
             *i += 1;
             let mut items = Vec::new();
             skip_json_ws(bytes, i);
@@ -598,7 +606,7 @@ fn parse_raw_json_value<'a>(raw: &'a str, i: &mut usize) -> Option<RawJson<'a>> 
                 return Some(RawJson::Array(items));
             }
             loop {
-                items.push(parse_raw_json_value(raw, i)?);
+                items.push(parse_raw_json_value(raw, i, depth + 1)?);
                 skip_json_ws(bytes, i);
                 match *bytes.get(*i)? {
                     b',' => *i += 1,
@@ -694,13 +702,71 @@ fn write_raw_json_pretty(
     }
 }
 
-fn pretty_json_bounded(raw: &str, val: &Value, max_bytes: usize) -> (String, bool) {
+// Stream validated RFC 8259 JSON into a bounded writer: arrays stream element
+// by element and stop as soon as the output limit is hit, while objects and
+// scalars reuse `parse_raw_json_value` (single tree, canonical sorted keys).
+fn stream_raw_json_pretty(
+    raw: &str,
+    i: &mut usize,
+    w: &mut impl std::io::Write,
+    depth: usize,
+) -> std::io::Result<()> {
+    let bytes = raw.as_bytes();
+    skip_json_ws(bytes, i);
+    if bytes.get(*i) == Some(&b'[') {
+        if depth >= MAX_RAW_JSON_DEPTH {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "JSON nesting depth limit exceeded",
+            ));
+        }
+        *i += 1;
+        skip_json_ws(bytes, i);
+        if bytes.get(*i) == Some(&b']') {
+            *i += 1;
+            return w.write_all(b"[]");
+        }
+        w.write_all(b"[\n")?;
+        let mut idx = 0usize;
+        loop {
+            if idx > 0 {
+                w.write_all(b",\n")?;
+            }
+            write_json_indent(w, depth + 1)?;
+            stream_raw_json_pretty(raw, i, w, depth + 1)?;
+            idx += 1;
+            skip_json_ws(bytes, i);
+            match bytes.get(*i).copied() {
+                Some(b',') => *i += 1,
+                Some(b']') => {
+                    *i += 1;
+                    w.write_all(b"\n")?;
+                    write_json_indent(w, depth)?;
+                    return w.write_all(b"]");
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "malformed JSON array",
+                    ));
+                }
+            }
+        }
+    }
+    let Some(node) = parse_raw_json_value(raw, i, depth) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "malformed JSON value",
+        ));
+    };
+    write_raw_json_pretty(w, &node, depth)
+}
+
+fn pretty_json_bounded(raw: &str, max_bytes: usize) -> Option<(String, bool)> {
     let mut w = BoundedIoWriter::new(max_bytes);
     let mut i = 0usize;
-    if let Some(node) = parse_raw_json_value(raw, &mut i) {
-        let _ = write_raw_json_pretty(&mut w, &node, 0);
-    } else {
-        let _ = serde_json::to_writer_pretty(&mut w, val);
+    if stream_raw_json_pretty(raw, &mut i, &mut w, 0).is_err() && !w.truncated {
+        return None;
     }
     let mut bytes = w.buf;
     // Trim any incomplete trailing UTF-8 sequence created at the byte boundary.
@@ -708,7 +774,7 @@ fn pretty_json_bounded(raw: &str, val: &Value, max_bytes: usize) -> (String, boo
         bytes.pop();
     }
     let text = String::from_utf8(bytes).unwrap_or_default();
-    (text, w.truncated)
+    Some((text, w.truncated))
 }
 
 fn scalar_summary_cow(val: &Value) -> Cow<'_, str> {
@@ -856,8 +922,10 @@ fn render_full_mode(
     let mut pretty_truncated = false;
     let source = match format {
         DataFormat::Json => {
-            if let Ok(val) = serde_json::from_str::<Value>(body) {
-                let (rendered, trunc) = pretty_json_bounded(body, &val, MAX_DATA_OUTPUT_BYTES);
+            let rendered = serde_json::from_str::<serde::de::IgnoredAny>(body)
+                .ok()
+                .and_then(|_| pretty_json_bounded(body, MAX_DATA_OUTPUT_BYTES));
+            if let Some((rendered, trunc)) = rendered {
                 pretty_buf = rendered;
                 pretty_truncated = trunc;
                 pretty_buf.as_str()
@@ -2551,19 +2619,29 @@ fn write_distilled_vertical_records<'a>(
 fn write_distilled_json_array(
     w: &mut BoundedWriter,
     arr: &[Value],
+    typed_arr: Option<&[Value]>,
     render: JsonRenderFlags,
     heading_level: usize,
     depth: usize,
 ) {
     let obj_refs: Vec<&serde_json::Map<String, Value>> =
         arr.iter().filter_map(Value::as_object).collect();
-    write_distilled_json_array_with_objs(w, arr, &obj_refs, render, heading_level, depth);
+    write_distilled_json_array_with_objs(
+        w,
+        arr,
+        &obj_refs,
+        typed_arr,
+        render,
+        heading_level,
+        depth,
+    );
 }
 
 fn write_distilled_json_array_with_objs(
     w: &mut BoundedWriter,
     arr: &[Value],
     obj_refs: &[&serde_json::Map<String, Value>],
+    typed_arr: Option<&[Value]>,
     render: JsonRenderFlags,
     heading_level: usize,
     depth: usize,
@@ -2635,11 +2713,20 @@ fn write_distilled_json_array_with_objs(
     let mut varying_indices: Vec<usize> = Vec::new();
 
     if hoist {
+        let typed_objs: Option<Vec<&serde_json::Map<String, Value>>> = typed_arr
+            .filter(|ta| ta.len() == arr.len())
+            .map(|ta| ta.iter().filter_map(Value::as_object).collect())
+            .filter(|to: &Vec<_>| to.len() == obj_refs.len());
         for (idx, col) in all_cols.iter().enumerate() {
             let first_raw = col.path.get(obj_refs[0]);
-            let all_same_typed = obj_refs[1..]
-                .iter()
-                .all(|map| col.path.get(map) == first_raw);
+            let first_typed = typed_objs.as_deref().map(|to| col.path.get(to[0]));
+            let all_same_typed = obj_refs[1..].iter().enumerate().all(|(i, map)| {
+                col.path.get(map) == first_raw
+                    && typed_objs
+                        .as_deref()
+                        .zip(first_typed)
+                        .is_none_or(|(to, ft)| col.path.get(to[i + 1]) == ft)
+            });
             if !all_same_typed {
                 varying_indices.push(idx);
                 continue;
@@ -2847,6 +2934,7 @@ fn write_distilled_json_array_with_objs(
 fn write_json_object(
     w: &mut BoundedWriter,
     map: &serde_json::Map<String, Value>,
+    typed_map: Option<&serde_json::Map<String, Value>>,
     render: JsonRenderFlags,
     heading_level: usize,
     depth: usize,
@@ -2945,9 +3033,14 @@ fn write_json_object(
         match val {
             Value::Array(arr) => {
                 if distill {
+                    let typed_arr = typed_map
+                        .and_then(|tm| tm.get(key))
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice);
                     write_distilled_json_array(
                         w,
                         arr,
+                        typed_arr,
                         render,
                         (heading_level + 1).min(6),
                         depth + 1,
@@ -2957,9 +3050,13 @@ fn write_json_object(
                 }
             }
             Value::Object(sub) => {
+                let typed_sub = typed_map
+                    .and_then(|tm| tm.get(key))
+                    .and_then(Value::as_object);
                 write_json_object(
                     w,
                     sub,
+                    typed_sub,
                     render,
                     (heading_level + 1).min(6),
                     depth + 1,
@@ -2994,9 +3091,6 @@ fn project_json(
     let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(_) => {
-            if options.scope == ExtractionScope::Full {
-                return render_full_mode(body, DataFormat::Json, options, input_too_large).into();
-            }
             return render_malformed_fallback(
                 body,
                 DataFormat::Json,
@@ -3038,10 +3132,19 @@ fn project_json(
         };
     }
     if options.scope == ExtractionScope::Full {
+        drop(val);
         return render_full_mode(body, DataFormat::Json, options, input_too_large).into();
     }
     let root_type = json_value_type_name(&val);
-    let val = preserve_focused_numbers(body, val, options);
+    let allow_distill = options.focus.is_none();
+    let (val, typed_val) = if query_wants_raw_numbers(options) {
+        match preserve_numbers_rewritten(body) {
+            Some(preserved) => (preserved, allow_distill.then_some(val)),
+            None => (val, None),
+        }
+    } else {
+        (val, None)
+    };
     let is_md = options.format == OutputFormat::Markdown;
     let render = JsonRenderFlags {
         is_md,
@@ -3061,13 +3164,23 @@ fn project_json(
         w.push_line(&format!("Root type: {root_type}"));
     }
 
-    let allow_distill = options.focus.is_none();
     let mut selection = super::AppliedSelection::None;
     match &val {
         Value::Object(map) => {
+            let typed_map = typed_val.as_ref().and_then(Value::as_object);
             if let Some((container_key, arr)) = detect_single_array_envelope(map) {
-                selection =
-                    project_json_array(&mut w, arr, options, render, Some((map, container_key)));
+                let typed_arr = typed_map
+                    .and_then(|tm| tm.get(container_key))
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice);
+                selection = project_json_array(
+                    &mut w,
+                    arr,
+                    typed_arr,
+                    options,
+                    render,
+                    Some((map, container_key)),
+                );
             } else {
                 if is_md {
                     w.push_line(&format!("- Top-level keys: {}", map.len()));
@@ -3076,11 +3189,15 @@ fn project_json(
                     w.push_line(&format!("Top-level keys: {}", map.len()));
                     w.push_line("");
                 }
-                write_json_object(&mut w, map, render, 2, 0, allow_distill);
+                write_json_object(&mut w, map, typed_map, render, 2, 0, allow_distill);
             }
         }
         Value::Array(arr) => {
-            selection = project_json_array(&mut w, arr, options, render, None);
+            let typed_arr = typed_val
+                .as_ref()
+                .and_then(Value::as_array)
+                .map(Vec::as_slice);
+            selection = project_json_array(&mut w, arr, typed_arr, options, render, None);
         }
         _ => {
             let s = scalar_summary(&val);
@@ -3144,6 +3261,7 @@ fn project_json(
 fn project_json_array(
     w: &mut BoundedWriter,
     arr: &[Value],
+    typed_arr: Option<&[Value]>,
     options: &ExtractOptions,
     render: JsonRenderFlags,
     envelope: Option<(&serde_json::Map<String, Value>, &str)>,
@@ -3320,7 +3438,7 @@ fn project_json_array(
         }
         w.mark_structural_truncation();
     } else if allow_distill {
-        write_distilled_json_array_with_objs(w, arr, &obj_refs, render, 3, 0);
+        write_distilled_json_array_with_objs(w, arr, &obj_refs, typed_arr, render, 3, 0);
     } else if all_objects {
         let pre = (envelope.is_none() || options.focus.is_some()).then_some((cols, wide));
         write_json_object_rows(w, &obj_refs, pre, is_md, 3);
@@ -3735,7 +3853,7 @@ fn query_has_numeric_literal(query: &str) -> bool {
 // serde_json normalizes floats, exponents, `-0`, and huge integers. On validated
 // focused JSON/NDJSON inputs with numeric queries, quote those numeric tokens for
 // the display/search projection only. Skip entire JSON strings, including escapes.
-fn preserve_numbers(raw: &str, parsed: Value) -> Value {
+fn preserve_numbers_rewritten(raw: &str) -> Option<Value> {
     let mut bytes = raw.bytes().enumerate().peekable();
     let mut out = String::new();
     let mut copied = 0;
@@ -3774,10 +3892,14 @@ fn preserve_numbers(raw: &str, parsed: Value) -> Value {
         }
     }
     if copied == 0 {
-        return parsed;
+        return None;
     }
     out.push_str(&raw[copied..]);
-    serde_json::from_str(&out).unwrap_or(parsed)
+    serde_json::from_str(&out).ok()
+}
+
+fn preserve_numbers(raw: &str, parsed: Value) -> Value {
+    preserve_numbers_rewritten(raw).unwrap_or(parsed)
 }
 
 fn query_wants_raw_numbers(options: &ExtractOptions) -> bool {
@@ -3791,19 +3913,23 @@ fn query_wants_raw_numbers(options: &ExtractOptions) -> bool {
             .is_some_and(query_has_numeric_literal)
 }
 
-fn preserve_focused_numbers(raw: &str, parsed: Value, options: &ExtractOptions) -> Value {
-    if query_wants_raw_numbers(options) {
-        preserve_numbers(raw, parsed)
-    } else {
-        parsed
-    }
-}
-
 fn project_ndjson(
     body: &str,
     options: &ExtractOptions,
     input_too_large: bool,
 ) -> ExtractedDocumentDraft {
+    let raw_body = body;
+    let body = if input_too_large {
+        if body.ends_with(['\n', '\r']) {
+            body
+        } else if let Some(pos) = body.rfind('\n') {
+            &body[..=pos]
+        } else {
+            ""
+        }
+    } else {
+        body
+    };
     let mut focus = RowFocus::new(options);
     let preserve_raw_numbers = query_wants_raw_numbers(options);
     let phrase = options
@@ -3865,9 +3991,11 @@ fn project_ndjson(
         }
     }
 
-    if total_lines > 0 && parsed.is_empty() {
+    if (total_lines > 0 && parsed.is_empty())
+        || (input_too_large && total_lines == 0 && !raw_body.trim().is_empty())
+    {
         return render_malformed_fallback(
-            body,
+            raw_body,
             DataFormat::Ndjson,
             options,
             input_too_large.then_some(DataWarningKind::InputTooLarge),
@@ -4242,20 +4370,20 @@ fn project_delimited(
     } else {
         b','
     };
-    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let raw_body = body.strip_prefix('\u{feff}').unwrap_or(body);
     let mut scratch = String::new();
     // Locate the last complete CSV boundary without decoding any fields.
     let body = if input_too_large {
-        let mut scan = DelimitedScanner::new(body, delim);
+        let mut scan = DelimitedScanner::new(raw_body, delim);
         let mut end = 0;
         while scan.next_record(0, true, &mut scratch, |_, _| {}).is_some() {
             if scan.terminated {
                 end = scan.pos;
             }
         }
-        &body[..end]
+        &raw_body[..end]
     } else {
-        body
+        raw_body
     };
     let mut scanner = DelimitedScanner::new(body, delim);
     let mut cell_truncated = false;
@@ -4286,7 +4414,7 @@ fn project_delimited(
         })
     else {
         return render_malformed_fallback(
-            body,
+            raw_body,
             format,
             options,
             input_too_large.then_some(DataWarningKind::InputTooLarge),
@@ -4381,7 +4509,7 @@ fn project_delimited(
 
     if headers.is_empty() && rows.is_empty() {
         return render_malformed_fallback(
-            body,
+            raw_body,
             format,
             options,
             input_too_large.then_some(DataWarningKind::InputTooLarge),
@@ -7026,4 +7154,294 @@ fn concealed_unicode_cannot_bypass_markdown_cell_escaping_after_clean_sanitizati
             found.content
         );
     }
+}
+
+#[test]
+fn oversized_delimited_and_ndjson_bytes_drop_incomplete_final_record_end_to_end() {
+    let csv = format!("amount,pad\n{}9876,B\n", "100,value\n".repeat(419_429));
+    assert!(csv.len() > MAX_DATA_EXTRACT_BYTES);
+    let csv_url = ::url::Url::parse("https://data.example.com/amounts.csv").unwrap();
+    let csv_doc = super::extract_document_bytes(
+        csv.as_bytes(),
+        &csv_url,
+        Some("text/csv; charset=utf-8"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(csv_doc.truncated);
+    assert!(
+        csv_doc
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("exceeded")),
+        "{:?}",
+        csv_doc.warning
+    );
+    assert!(
+        csv_doc.content.contains("- Rows: 419429")
+            && !csv_doc.content.contains("- Rows: 419430")
+            && csv_doc.content.contains("min 100, max 100")
+            && !csv_doc.content.contains("max 987"),
+        "{}",
+        csv_doc.content
+    );
+
+    let tsv = format!("amount\tpad\n{}9876\tB\n", "100\tvalue\n".repeat(419_429));
+    assert!(tsv.len() > MAX_DATA_EXTRACT_BYTES);
+    let tsv_url = ::url::Url::parse("https://data.example.com/amounts.tsv").unwrap();
+    let tsv_doc = super::extract_document_bytes(
+        tsv.as_bytes(),
+        &tsv_url,
+        Some("text/tab-separated-values; charset=utf-8"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(tsv_doc.truncated);
+    assert!(
+        tsv_doc.content.contains("- Rows: 419429")
+            && !tsv_doc.content.contains("- Rows: 419430")
+            && tsv_doc.content.contains("min 100, max 100")
+            && !tsv_doc.content.contains("max 987"),
+        "{}",
+        tsv_doc.content
+    );
+
+    // Multi-byte UTF-8 character (`é` = 0xC3 0xA9) split right across the 4 MiB boundary.
+    let utf8_csv = format!("amount,pad\n{}98é,B\n", "100,value\n".repeat(419_429));
+    assert_eq!(utf8_csv.as_bytes()[MAX_DATA_EXTRACT_BYTES - 1], 0xC3);
+    let utf8_doc = super::extract_document_bytes(
+        utf8_csv.as_bytes(),
+        &csv_url,
+        Some("text/csv; charset=utf-8"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(utf8_doc.truncated);
+    assert!(
+        utf8_doc.content.contains("- Rows: 419429")
+            && utf8_doc.content.contains("min 100, max 100")
+            && !utf8_doc.content.contains("max 98"),
+        "{}",
+        utf8_doc.content
+    );
+
+    // Clipped NDJSON drops an incomplete trailing scalar or object line cleanly.
+    let ndjson_url = ::url::Url::parse("https://data.example.com/events.ndjson").unwrap();
+    let ndjson_many = format!("{}98765\n", "{\"amount\":100}\n".repeat(279_620));
+    assert!(ndjson_many.len() > MAX_DATA_EXTRACT_BYTES);
+    let ndjson_many_doc = super::extract_document_bytes(
+        ndjson_many.as_bytes(),
+        &ndjson_url,
+        Some("application/x-ndjson"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(ndjson_many_doc.truncated);
+    assert!(
+        ndjson_many_doc.content.contains("- Lines: 279620")
+            && !ndjson_many_doc.content.contains("- Lines: 279621")
+            && !ndjson_many_doc.content.contains("Malformed lines skipped"),
+        "{}",
+        ndjson_many_doc.content
+    );
+
+    let big_line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(26_200));
+    let ndjson_few = format!("{}{big_line}", big_line.repeat(160));
+    assert!(ndjson_few.len() > MAX_DATA_EXTRACT_BYTES);
+    let ndjson_few_doc = super::extract_document_bytes(
+        ndjson_few.as_bytes(),
+        &ndjson_url,
+        Some("application/x-ndjson"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(ndjson_few_doc.truncated);
+    assert!(
+        ndjson_few_doc.content.contains("- Lines: 160")
+            && !ndjson_few_doc.content.contains("Malformed lines skipped"),
+        "{}",
+        ndjson_few_doc.content
+    );
+}
+
+#[test]
+fn numeric_find_preserves_typed_equality_during_shared_field_hoisting() {
+    let find_opts = ExtractOptions {
+        find: Some("1.2300".into()),
+        ..Default::default()
+    };
+    let mixed = r#"[
+        {"id":1,"a":"same_a","b":"same_b","c":"same_c","n":1.2300},
+        {"id":2,"a":"same_a","b":"same_b","c":"same_c","n":"1.2300"},
+        {"id":3,"a":"same_a","b":"same_b","c":"same_c","n":1.2300}
+    ]"#;
+    let draft = extract_structured_data_draft(mixed, DataFormat::Json, &find_opts);
+    let (shared, table) = draft
+        .document
+        .content
+        .split_once("| id | n |")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected varying id/n table, got:\n{}",
+                draft.document.content
+            )
+        });
+    assert!(
+        shared.contains("### Shared fields")
+            && shared.contains("- **a**: same_a")
+            && !shared.contains("- **n**:"),
+        "mixed number/string column `n` must not hoist into shared fields:\n{}",
+        draft.document.content
+    );
+    assert_eq!(
+        table.matches("1.2300").count(),
+        3,
+        "all 3 occurrences of 1.2300 must remain in the table:\n{}",
+        draft.document.content
+    );
+    let found = extract_structured_data(mixed, DataFormat::Json, &find_opts);
+    assert_eq!(
+        found.find_result.as_ref().map(|r| r.total_matches),
+        Some(3),
+        "{}",
+        found.content
+    );
+
+    // Envelopes, nested arrays inside objects, flattened nested subkeys, and scalar arrays also stay typed.
+    for body in [
+        format!(r#"{{"items":{mixed}}}"#),
+        format!(r#"{{"title":"Report","rows":{mixed}}}"#),
+        r#"[
+            {"id":1,"a":"x","b":"y","c":"z","meta":{"n":1.2300}},
+            {"id":2,"a":"x","b":"y","c":"z","meta":{"n":"1.2300"}},
+            {"id":3,"a":"x","b":"y","c":"z","meta":{"n":1.2300}}
+        ]"#
+        .to_string(),
+        r#"[
+            {"id":1,"a":"x","b":"y","c":"z","tags":[1.2300]},
+            {"id":2,"a":"x","b":"y","c":"z","tags":["1.2300"]},
+            {"id":3,"a":"x","b":"y","c":"z","tags":[1.2300]}
+        ]"#
+        .to_string(),
+    ] {
+        let doc = extract_structured_data(&body, DataFormat::Json, &find_opts);
+        assert_eq!(
+            doc.find_result.as_ref().map(|r| r.total_matches),
+            Some(3),
+            "all 3 occurrences must remain unhoisted for:\n{body}\ngot:\n{}",
+            doc.content
+        );
+    }
+
+    // Genuine all-numeric constant column still hoists cleanly with raw spelling preserved.
+    let uniform = r#"[
+        {"id":1,"a":"same_a","b":"same_b","c":"same_c","n":1.2300},
+        {"id":2,"a":"same_a","b":"same_b","c":"same_c","n":1.2300},
+        {"id":3,"a":"same_a","b":"same_b","c":"same_c","n":1.2300}
+    ]"#;
+    let uniform_draft = extract_structured_data_draft(uniform, DataFormat::Json, &find_opts);
+    assert!(
+        uniform_draft.document.content.contains("- **n**: 1.2300"),
+        "{}",
+        uniform_draft.document.content
+    );
+    let uniform_found = extract_structured_data(uniform, DataFormat::Json, &find_opts);
+    assert_eq!(
+        uniform_found.find_result.as_ref().map(|r| r.total_matches),
+        Some(1),
+        "{}",
+        uniform_found.content
+    );
+}
+
+#[test]
+fn full_scope_json_streams_large_arrays_and_rejects_excess_depth_or_lone_surrogates() {
+    // Large top-level array streams directly into the bounded writer without materializing a duplicate tree.
+    let mut big_array = String::with_capacity(3_900_000);
+    big_array.push('[');
+    for i in 0..500_001 {
+        if i > 0 {
+            big_array.push(',');
+        }
+        big_array.push_str(&i.to_string());
+    }
+    big_array.push(']');
+    assert!(big_array.len() < MAX_DATA_EXTRACT_BYTES);
+
+    let full_text = extract_structured_data(
+        &big_array,
+        DataFormat::Json,
+        &ExtractOptions {
+            scope: ExtractionScope::Full,
+            format: OutputFormat::Text,
+            ..Default::default()
+        },
+    );
+    assert!(full_text.truncated);
+    assert!(full_text.content.len() <= MAX_DATA_OUTPUT_BYTES);
+    assert!(
+        full_text.content.starts_with("[\n  0,\n  1,\n  2,"),
+        "{}",
+        &full_text.content[..full_text.content.len().min(64)]
+    );
+
+    // Top-level array of objects keeps canonical sorted keys and verbatim numeric tokens.
+    let arr_objs = r#"[{"z":1,"a":1.2300},{"b":2.3599e1,"a":-0}]"#;
+    let rendered = extract_structured_data(
+        arr_objs,
+        DataFormat::Json,
+        &ExtractOptions {
+            scope: ExtractionScope::Full,
+            format: OutputFormat::Text,
+            ..Default::default()
+        },
+    );
+    assert!(
+        rendered.content.find("\"a\": 1.2300") < rendered.content.find("\"z\": 1")
+            && rendered.content.contains("\"a\": -0")
+            && rendered.content.contains("\"b\": 2.3599e1")
+            && serde_json::from_str::<Value>(&rendered.content).is_ok(),
+        "{}",
+        rendered.content
+    );
+
+    // Excess nesting depth (> MAX_RAW_JSON_DEPTH) and lone UTF-16 surrogates fall back cleanly.
+    let deep_arr = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let deep_obj = format!("{}1{}", "{\"a\":".repeat(200), "}".repeat(200));
+    for bad in [
+        deep_arr.as_str(),
+        deep_obj.as_str(),
+        r#"{"a":"\uD800"}"#,
+        r#"["\uD800"]"#,
+    ] {
+        let doc = extract_structured_data(
+            bad,
+            DataFormat::Json,
+            &ExtractOptions {
+                scope: ExtractionScope::Full,
+                ..Default::default()
+            },
+        );
+        assert!(
+            doc.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("malformed JSON")),
+            "expected malformed fallback for {bad:?}, got: {doc:?}"
+        );
+    }
+
+    // Full-scope non-OpenAPI JSON with --section drops the OpenAPI probe Value before rendering.
+    let sectioned = extract_structured_data(
+        r#"{"z":1,"a":1.2300}"#,
+        DataFormat::Json,
+        &ExtractOptions {
+            scope: ExtractionScope::Full,
+            sections: vec!["Summary".into()],
+            ..Default::default()
+        },
+    );
+    assert!(
+        sectioned.warning.is_some(),
+        "unmatched section should warn, got: {sectioned:?}"
+    );
 }
