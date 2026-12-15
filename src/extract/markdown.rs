@@ -391,92 +391,86 @@ pub(super) fn compact_html_markdown(md: &str, full: bool) -> String {
     compact_rows(md, true, full)
 }
 
-fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
-    let code_blocks = code_block_ranges(md);
-    let mut out_lines: Vec<Cow<'_, str>> = Vec::new();
-    let mut pending_table: Vec<CompactTableRow> = Vec::new();
-    let mut blank_run = 0usize;
-    let mut last_was_hr = false;
-    let mut last_heading: Option<&str> = None;
+struct CompactState<'a> {
+    out: Vec<Cow<'a, str>>,
+    pending: Vec<CompactTableRow>,
+    blank_run: usize,
+    last_was_hr: bool,
+    last_heading: Option<&'a str>,
+    preserve_rows: bool,
+    full: bool,
+}
 
-    let flush_table = |pending: &mut Vec<CompactTableRow>,
-                       out: &mut Vec<Cow<'_, str>>,
-                       blank_run: &mut usize,
-                       last_was_hr: &mut bool,
-                       last_heading: &mut Option<&str>| {
-        if pending.is_empty() {
+impl<'a> CompactState<'a> {
+    fn flush_table(&mut self) {
+        if self.pending.is_empty() {
             return;
         }
-        let has_data_row = pending.iter().any(|r| !r.is_sep);
-        let all_data_empty = has_data_row && pending.iter().all(|r| r.is_sep || r.all_empty);
-        if all_data_empty && !full {
-            pending.clear();
-            if out.last().is_some_and(|l| l.is_empty()) {
-                *blank_run = 1;
+        let has_data_row = self.pending.iter().any(|r| !r.is_sep);
+        let all_data_empty = has_data_row && self.pending.iter().all(|r| r.is_sep || r.all_empty);
+        if all_data_empty && !self.full {
+            self.pending.clear();
+            if self.out.last().is_some_and(|l| l.is_empty()) {
+                self.blank_run = 1;
             }
             return;
         }
 
-        // Drop all-empty spacer rows inside tables, except row 0 when row 1 is a GFM separator.
-        let keep_row0_for_sep = pending.get(1).is_some_and(|r| r.is_sep);
-        let mut kept_rows: Vec<CompactTableRow> = pending
+        let keep_row0_for_sep = self.pending.get(1).is_some_and(|r| r.is_sep);
+        let mut kept_rows: Vec<CompactTableRow> = self
+            .pending
             .drain(..)
             .enumerate()
             .filter_map(|(idx, row)| {
-                (preserve_rows || row.is_sep || !row.all_empty || (idx == 0 && keep_row0_for_sep))
+                (self.preserve_rows
+                    || row.is_sep
+                    || !row.all_empty
+                    || (idx == 0 && keep_row0_for_sep))
                     .then_some(row)
             })
             .collect();
         if kept_rows.is_empty() {
-            if out.last().is_some_and(|l| l.is_empty()) {
-                *blank_run = 1;
+            if self.out.last().is_some_and(|l| l.is_empty()) {
+                self.blank_run = 1;
             }
             return;
         }
 
-        // Prune all-empty padding columns (trailing empty columns, or any all-empty columns in
-        // tables with 2+ all-empty columns such as SEC EDGAR financial layout grids).
         let col_count = kept_rows[0].cells.len();
         let keep_cols: Option<Vec<bool>> = if has_data_row
             && col_count >= 2
             && kept_rows.iter().all(|r| r.cells.len() <= col_count)
         {
             let mut col_empty = vec![true; col_count];
-            for row in &kept_rows {
-                if !row.is_sep {
-                    for (c, cell) in row.cells.iter().enumerate() {
-                        if !cell.is_empty() {
-                            col_empty[c] = false;
-                        }
+            for row in kept_rows.iter().filter(|r| !r.is_sep) {
+                for (c, cell) in row.cells.iter().enumerate() {
+                    if !cell.is_empty() {
+                        col_empty[c] = false;
                     }
                 }
             }
             let empty_count = col_empty.iter().filter(|&&e| e).count();
             let last_non_empty = col_empty.iter().rposition(|&e| !e);
-            if empty_count > 0 {
-                let mask: Vec<bool> = (0..col_count)
-                    .map(|c| {
-                        if !col_empty[c] {
-                            true
-                        } else if empty_count >= 2 {
-                            false
-                        } else {
-                            !last_non_empty.is_some_and(|last| c > last)
-                        }
-                    })
-                    .collect();
-                (mask.iter().any(|&k| k) && mask.iter().any(|&k| !k)).then_some(mask)
-            } else {
-                None
-            }
+            (empty_count > 0)
+                .then(|| {
+                    (0..col_count)
+                        .map(|c| {
+                            !col_empty[c]
+                                || (empty_count < 2 && !last_non_empty.is_some_and(|last| c > last))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|mask| mask.iter().any(|&k| k) && mask.iter().any(|&k| !k))
         } else {
             None
         };
 
         for (index, row) in kept_rows.drain(..).enumerate() {
-            // Use compact empty GFM cells for a synthetic HTML header.
-            let blank_header =
-                preserve_rows && !full && index == 0 && keep_row0_for_sep && row.all_empty;
+            let blank_header = self.preserve_rows
+                && !self.full
+                && index == 0
+                && keep_row0_for_sep
+                && row.all_empty;
             let mut line = String::from("|");
             for (idx, cell) in row.cells.iter().enumerate() {
                 if keep_cols.as_ref().is_some_and(|mask| !mask[idx]) {
@@ -484,20 +478,33 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
                 }
                 if blank_header {
                     line.push('|');
-                    continue;
+                } else {
+                    line.push(' ');
+                    line.push_str(cell);
+                    line.push_str(" |");
                 }
-                line.push(' ');
-                line.push_str(cell);
-                line.push_str(" |");
             }
             if line.len() == 1 {
                 line.push_str(" |");
             }
-            out.push(Cow::Owned(line));
+            self.out.push(Cow::Owned(line));
         }
-        *last_was_hr = false;
-        *blank_run = 0;
-        *last_heading = None;
+        self.last_was_hr = false;
+        self.blank_run = 0;
+        self.last_heading = None;
+    }
+}
+
+fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
+    let code_blocks = code_block_ranges(md);
+    let mut st = CompactState {
+        out: Vec::new(),
+        pending: Vec::new(),
+        blank_run: 0,
+        last_was_hr: false,
+        last_heading: None,
+        preserve_rows,
+        full,
     };
 
     let mut offset = 0usize;
@@ -506,124 +513,89 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
         offset += raw_line_nl.len();
         let raw_line = raw_line_nl.trim_end_matches(['\r', '\n']);
         if let Some(span) = code_block_at(&code_blocks, line_start) {
-            flush_table(
-                &mut pending_table,
-                &mut out_lines,
-                &mut blank_run,
-                &mut last_was_hr,
-                &mut last_heading,
-            );
-            last_was_hr = false;
-            blank_run = 0;
-            last_heading = None;
+            st.flush_table();
+            st.last_was_hr = false;
+            st.blank_run = 0;
+            st.last_heading = None;
             let kept = if span.is_fenced && line_start == span.open_line_start {
                 raw_line.trim_end()
             } else {
                 raw_line
             };
-            out_lines.push(Cow::Borrowed(kept));
+            st.out.push(Cow::Borrowed(kept));
             continue;
         }
 
         let trimmed_end = raw_line.trim_end();
         if trimmed_end.is_empty() {
-            flush_table(
-                &mut pending_table,
-                &mut out_lines,
-                &mut blank_run,
-                &mut last_was_hr,
-                &mut last_heading,
-            );
-            blank_run += 1;
-            if blank_run <= 1 && !out_lines.is_empty() {
-                out_lines.push(Cow::Borrowed(""));
+            st.flush_table();
+            st.blank_run += 1;
+            if st.blank_run <= 1 && !st.out.is_empty() {
+                st.out.push(Cow::Borrowed(""));
             }
             continue;
         }
         if is_empty_atx_heading(trimmed_end) {
-            flush_table(
-                &mut pending_table,
-                &mut out_lines,
-                &mut blank_run,
-                &mut last_was_hr,
-                &mut last_heading,
-            );
+            st.flush_table();
             continue;
         }
-        let allow_setext = pending_table.is_empty()
-            && !last_was_hr
-            && out_lines.last().is_some_and(|p| !p.is_empty());
+        let allow_setext = st.pending.is_empty()
+            && !st.last_was_hr
+            && st.out.last().is_some_and(|p| !p.is_empty());
         if is_thematic_break(trimmed_end, allow_setext) {
-            flush_table(
-                &mut pending_table,
-                &mut out_lines,
-                &mut blank_run,
-                &mut last_was_hr,
-                &mut last_heading,
-            );
-            if out_lines.is_empty() || last_was_hr {
+            st.flush_table();
+            if st.out.is_empty() || st.last_was_hr {
                 continue;
             }
-            last_was_hr = true;
-            blank_run = 0;
-            last_heading = None;
-            out_lines.push(Cow::Borrowed(trimmed_end));
+            st.last_was_hr = true;
+            st.blank_run = 0;
+            st.last_heading = None;
+            st.out.push(Cow::Borrowed(trimmed_end));
             continue;
         }
 
         let deduped = dedup_adjacent_empty_alt_images(trimmed_end);
-        let expect_separator = pending_table.len() == 1;
-        if let Some(table_row) = compact_table_row(&deduped, expect_separator, preserve_rows) {
-            pending_table.push(table_row);
+        if let Some(table_row) = compact_table_row(&deduped, st.pending.len() == 1, preserve_rows) {
+            st.pending.push(table_row);
             continue;
         }
 
-        flush_table(
-            &mut pending_table,
-            &mut out_lines,
-            &mut blank_run,
-            &mut last_was_hr,
-            &mut last_heading,
-        );
-        last_was_hr = false;
-        blank_run = 0;
+        st.flush_table();
+        st.last_was_hr = false;
+        st.blank_run = 0;
 
         if split_atx_heading(trimmed_end).is_some() {
             let trimmed_h = trimmed_end.trim();
-            if last_heading.is_some_and(|prev| prev.eq_ignore_ascii_case(trimmed_h)) {
+            if st
+                .last_heading
+                .is_some_and(|prev| prev.eq_ignore_ascii_case(trimmed_h))
+            {
                 continue;
             }
-            last_heading = Some(trimmed_h);
+            st.last_heading = Some(trimmed_h);
         } else {
-            last_heading = None;
+            st.last_heading = None;
         }
-
-        out_lines.push(deduped);
+        st.out.push(deduped);
     }
 
-    flush_table(
-        &mut pending_table,
-        &mut out_lines,
-        &mut blank_run,
-        &mut last_was_hr,
-        &mut last_heading,
-    );
-
-    while let Some(last) = out_lines.last() {
-        if last.is_empty() || std::mem::take(&mut last_was_hr) {
-            out_lines.pop();
+    st.flush_table();
+    while let Some(last) = st.out.last() {
+        if last.is_empty() || std::mem::take(&mut st.last_was_hr) {
+            st.out.pop();
         } else {
             break;
         }
     }
 
-    let total_len = out_lines
+    let total_len = st
+        .out
         .iter()
         .map(|l| l.len())
         .sum::<usize>()
-        .saturating_add(out_lines.len().saturating_sub(1));
+        .saturating_add(st.out.len().saturating_sub(1));
     let mut out = String::with_capacity(total_len);
-    for (idx, line) in out_lines.iter().enumerate() {
+    for (idx, line) in st.out.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
@@ -705,12 +677,12 @@ fn compact_table_row(
     let is_sep = if generated {
         expect_separator && raw_cells.iter().all(|c| c.trim() == "---")
     } else {
-        raw_cells.iter().all(|c| is_separator_cell(c))
+        raw_cells.iter().all(|c| is_sep_cell(c, 1))
             || (raw_cells
                 .iter()
-                .all(|c| c.trim().is_empty() || is_separator_cell(c))
-                && ((expect_separator && raw_cells.iter().any(|c| is_separator_cell(c)))
-                    || raw_cells.iter().any(|c| is_multi_dash_separator_cell(c))))
+                .all(|c| c.trim().is_empty() || is_sep_cell(c, 1))
+                && ((expect_separator && raw_cells.iter().any(|c| is_sep_cell(c, 1)))
+                    || raw_cells.iter().any(|c| is_sep_cell(c, 3))))
     };
     let all_empty = raw_cells.iter().all(|c| c.trim().is_empty());
     let cells = raw_cells
@@ -772,22 +744,9 @@ fn split_table_cells(inner: &str) -> Vec<&str> {
     cells
 }
 
-fn is_separator_cell(cell: &str) -> bool {
-    let t = cell.trim();
-    if t.is_empty() {
-        return false;
-    }
-    let core = t.trim_start_matches(':').trim_end_matches(':');
-    !core.is_empty() && core.chars().all(|c| c == '-')
-}
-
-fn is_multi_dash_separator_cell(cell: &str) -> bool {
-    let t = cell.trim();
-    if t.is_empty() {
-        return false;
-    }
-    let core = t.trim_start_matches(':').trim_end_matches(':');
-    core.len() >= 3 && core.chars().all(|c| c == '-')
+fn is_sep_cell(cell: &str, min_dashes: usize) -> bool {
+    let core = cell.trim().trim_start_matches(':').trim_end_matches(':');
+    core.len() >= min_dashes && core.chars().all(|c| c == '-')
 }
 
 fn compact_separator_cell(cell: &str) -> &'static str {

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use pulldown_cmark::{
-    BrokenLink, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+    BrokenLink, CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
 };
 
 use super::native_markdown::{normalize_ref_label, parse_leading_frontmatter};
@@ -27,28 +27,135 @@ pub(super) fn is_bare_ref_def(md: &str, dest: &str, has_title: bool, span: Range
     !after_colon.starts_with('<')
 }
 
+pub(super) fn is_ignored_ref_def(
+    md: &str,
+    label: &str,
+    dest: &str,
+    has_title: bool,
+    span: Range<usize>,
+) -> bool {
+    label.trim_start().starts_with('^') || is_bare_ref_def(md, dest, has_title, span)
+}
+
 pub(super) fn is_non_bare_ref_def(line: &str) -> bool {
-    let parser = Parser::new_ext(line, options());
-    let found = parser.reference_definitions().iter().any(|(label, def)| {
-        label.chars().count() <= 999
-            && !is_bare_ref_def(line, &def.dest, def.title.is_some(), def.span.clone())
-    });
-    found
+    !collect_defined_ref_labels(line).is_empty()
 }
 
 pub(super) fn collect_defined_ref_labels(md: &str) -> HashSet<String> {
     let body = &md[frontmatter_end(md)..];
-    let parser = Parser::new_ext(body, options());
-    let labels = parser
+    let labels = Parser::new_ext(body, options())
         .reference_definitions()
         .iter()
         .filter(|(label, def)| {
             label.chars().count() <= 999
-                && !is_bare_ref_def(body, &def.dest, def.title.is_some(), def.span.clone())
+                && !is_ignored_ref_def(
+                    body,
+                    label,
+                    &def.dest,
+                    def.title.is_some(),
+                    def.span.clone(),
+                )
         })
         .map(|(label, _)| normalize_ref_label(label))
         .collect();
     labels
+}
+
+pub(super) enum WalkItem<'a> {
+    Def(&'a str, &'a str, Option<&'a str>, Range<usize>),
+    Ev(&'a str, Event<'a>, Range<usize>),
+}
+
+struct RefLinkCb<'a>(Option<&'a HashSet<String>>, Option<&'a HashSet<String>>);
+
+impl<'i> pulldown_cmark::BrokenLinkCallback<'i> for RefLinkCb<'_> {
+    fn handle_broken_link(&mut self, link: BrokenLink<'i>) -> Option<(CowStr<'i>, CowStr<'i>)> {
+        let norm = normalize_ref_label(&link.reference);
+        (self.0.is_some_and(|r| r.contains(&norm)) || self.1.is_some_and(|r| r.contains(&norm)))
+            .then(|| ("".into(), "".into()))
+    }
+}
+
+/// Walk `pulldown-cmark` events for `body` without exhausting `link_ref_expansion_limit`.
+pub(super) fn walk_events(
+    body: &str,
+    extra_refs: Option<&HashSet<String>>,
+    skip_bare: bool,
+    on_item: &mut dyn FnMut(WalkItem<'_>),
+) {
+    let valid_def = |src: &str, label: &str, dest: &str, has_title: bool, span: Range<usize>| {
+        !label.trim_start().starts_with('^')
+            && !(skip_bare && is_bare_ref_def(src, dest, has_title, span))
+    };
+    let parser =
+        Parser::new_with_broken_link_callback(body, options(), Some(RefLinkCb(extra_refs, None)));
+    let mut max_cost = 0usize;
+    for (label, def) in parser.reference_definitions().iter() {
+        on_item(WalkItem::Def(
+            label,
+            &def.dest,
+            def.title.as_deref(),
+            def.span.clone(),
+        ));
+        if valid_def(
+            body,
+            label,
+            &def.dest,
+            def.title.is_some(),
+            def.span.clone(),
+        ) {
+            max_cost = max_cost.max(def.dest.len() + def.title.as_deref().map_or(0, str::len));
+        }
+    }
+    if (body.len() / 3).saturating_mul(max_cost) < body.len().max(100_000) {
+        parser
+            .into_offset_iter()
+            .for_each(|(ev, r)| on_item(WalkItem::Ev(body, ev, r)));
+        return;
+    }
+    drop(parser);
+    let mut bytes = body.as_bytes().to_vec();
+    let mut masked = HashSet::new();
+    for pass in 0..4 {
+        let Ok(cur) = std::str::from_utf8(&bytes) else {
+            return;
+        };
+        let batch: Vec<(String, Range<usize>)> = Parser::new_ext(cur, options())
+            .reference_definitions()
+            .iter()
+            .filter(|(l, d)| valid_def(cur, l, &d.dest, d.title.is_some(), d.span.clone()))
+            .map(|(l, d)| {
+                if pass > 0 {
+                    on_item(WalkItem::Def(
+                        l,
+                        &d.dest,
+                        d.title.as_deref(),
+                        d.span.clone(),
+                    ));
+                }
+                (normalize_ref_label(l), d.span.clone())
+            })
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+        for (norm, span) in batch {
+            masked.insert(norm);
+            bytes[span]
+                .iter_mut()
+                .filter(|b| !matches!(**b, b'\r' | b'\n'))
+                .for_each(|b| *b = b' ');
+        }
+    }
+    if let Ok(scratch) = std::str::from_utf8(&bytes) {
+        Parser::new_with_broken_link_callback(
+            scratch,
+            options(),
+            Some(RefLinkCb(extra_refs, Some(&masked))),
+        )
+        .into_offset_iter()
+        .for_each(|(ev, r)| on_item(WalkItem::Ev(scratch, ev, r)));
+    }
 }
 
 pub(super) fn effective_link_end(md: &str, link_type: LinkType, range_end: usize) -> usize {
@@ -90,11 +197,20 @@ impl CodeBlockSpan {
 
     pub(crate) fn standalone_fence_delim(&self, body: &str) -> String {
         let ch = if self.fence_char == '~' { '~' } else { '`' };
-        let (mut best, mut cur) = (0usize, 0usize);
-        for b in body.bytes() {
-            cur = if b == ch as u8 { cur + 1 } else { 0 };
-            best = best.max(cur);
-        }
+        let best = body
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim_start_matches(' ');
+                let run = rest.bytes().take_while(|&b| b == ch as u8).count();
+                (line.len() - rest.len() <= 3
+                    && run > 0
+                    && rest[run..]
+                        .bytes()
+                        .all(|b| matches!(b, b' ' | b'\t' | b'\r')))
+                .then_some(run)
+            })
+            .max()
+            .unwrap_or(0);
         ch.to_string().repeat(self.fence_len.max(best + 1).max(3))
     }
 
@@ -135,60 +251,44 @@ pub(super) fn code_block_ranges(md: &str) -> Vec<CodeBlockSpan> {
                     continue;
                 };
                 let open_line_start = md[..abs.start].rfind('\n').map_or(0, |n| n + 1);
-                let CodeBlockKind::Fenced(lang) = kind else {
-                    out.push(CodeBlockSpan {
-                        range: abs.clone(),
-                        open_line_start,
-                        open_line_end: open_line_start,
-                        close_line_start: abs.end,
-                        is_fenced: false,
-                        fence_char: '\0',
-                        fence_len: 0,
-                        lang: String::new(),
-                    });
-                    continue;
-                };
-                let open_line_end = md[abs.start..abs.end]
-                    .find('\n')
-                    .map_or(abs.end, |n| abs.start + n + 1);
-                let open_slice = md[abs.start..open_line_end].trim_start_matches([' ', '\t', '>']);
-                let fence_char = if open_slice.starts_with('~') {
-                    '~'
-                } else {
-                    '`'
-                };
-                let fence_len = open_slice
-                    .bytes()
-                    .take_while(|&b| b == fence_char as u8)
-                    .count()
-                    .max(3);
-                let trimmed_end = open_line_end
-                    + md[open_line_end..abs.end]
-                        .trim_end_matches(['\r', '\n'])
-                        .len();
-                let close_line_start = (trimmed_end > open_line_end)
-                    .then(|| {
-                        let last = md[open_line_end..trimmed_end]
-                            .rfind('\n')
-                            .map_or(open_line_end, |n| open_line_end + n + 1);
-                        let rem = md[last..trimmed_end].trim_start_matches([' ', '\t', '>']);
-                        let run = rem.bytes().take_while(|&b| b == fence_char as u8).count();
-                        (last >= last_text_end
-                            && run >= fence_len
-                            && rem[run..].bytes().all(|b| matches!(b, b' ' | b'\t')))
-                        .then_some(last)
-                    })
-                    .flatten()
-                    .unwrap_or(abs.end);
+                let (open_line_end, close_line_start, is_fenced, fence_char, fence_len, lang) =
+                    if let CodeBlockKind::Fenced(lang) = kind {
+                        let ole = md[abs.start..abs.end]
+                            .find('\n')
+                            .map_or(abs.end, |n| abs.start + n + 1);
+                        let open = md[abs.start..ole].trim_start_matches([' ', '\t', '>']);
+                        let ch = if open.starts_with('~') { '~' } else { '`' };
+                        let flen = open.bytes().take_while(|&b| b == ch as u8).count().max(3);
+                        let trimmed_end =
+                            ole + md[ole..abs.end].trim_end_matches(['\r', '\n']).len();
+                        let cls = (trimmed_end > ole)
+                            .then(|| {
+                                let last = md[ole..trimmed_end]
+                                    .rfind('\n')
+                                    .map_or(ole, |n| ole + n + 1);
+                                let rem =
+                                    md[last..trimmed_end].trim_start_matches([' ', '\t', '>']);
+                                let run = rem.bytes().take_while(|&b| b == ch as u8).count();
+                                (last >= last_text_end
+                                    && run >= flen
+                                    && rem[run..].bytes().all(|b| matches!(b, b' ' | b'\t')))
+                                .then_some(last)
+                            })
+                            .flatten()
+                            .unwrap_or(abs.end);
+                        (ole, cls, true, ch, flen, lang.into_string())
+                    } else {
+                        (open_line_start, abs.end, false, '\0', 0, String::new())
+                    };
                 out.push(CodeBlockSpan {
                     range: abs,
                     open_line_start,
                     open_line_end,
                     close_line_start,
-                    is_fenced: true,
+                    is_fenced,
                     fence_char,
                     fence_len,
-                    lang: lang.into_string(),
+                    lang,
                 });
             }
             _ => {}
@@ -318,10 +418,10 @@ pub(super) fn html_comment_ranges(md: &str, starts_inside_comment: bool) -> Vec<
 
 pub(super) fn strip_ranges<'a>(s: &'a str, ranges: &[Range<usize>]) -> Cow<'a, str> {
     if ranges.is_empty() {
-        return Cow::Borrowed(s);
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(emit_unmasked(s, &mut ranges.to_vec(), None))
     }
-    let mut sorted = ranges.to_vec();
-    Cow::Owned(emit_unmasked(s, &mut sorted, None))
 }
 
 pub(super) struct VisiblePiece {
@@ -341,142 +441,137 @@ pub(super) fn visible_text_with_pieces(
     let body = &md[fm_end..];
     let bytes = md.as_bytes();
     let mut hidden: Vec<Range<usize>> = Vec::new();
-    let mut bare_refs: HashSet<String> = HashSet::new();
+    let mut ignored_refs: HashSet<String> = HashSet::new();
+    let (mut in_code, mut autolink_depth, mut prev_text_end) = (false, 0usize, fm_end);
+    let mut link_stack: Vec<(bool, bool, Range<usize>, usize)> = Vec::new();
 
-    let mut callback = |broken: BrokenLink<'_>| {
-        defined_refs
-            .filter(|refs| refs.contains(&normalize_ref_label(&broken.reference)))
-            .map(|_| ("".into(), "".into()))
-    };
-    let parser = Parser::new_with_broken_link_callback(body, options(), Some(&mut callback));
-
-    if strip_emphasis {
-        for (label, def) in parser.reference_definitions().iter() {
-            if is_bare_ref_def(body, &def.dest, def.title.is_some(), def.span.clone()) {
-                bare_refs.insert(normalize_ref_label(label));
-            } else {
-                let mut e = fm_end + def.span.end;
+    walk_events(body, defined_refs, true, &mut |item| match item {
+        WalkItem::Def(label, dest, title, span) => {
+            if is_ignored_ref_def(body, label, dest, title.is_some(), span.clone()) {
+                ignored_refs.insert(normalize_ref_label(label));
+            } else if strip_emphasis {
+                let mut e = fm_end + span.end;
                 if bytes.get(e) == Some(&b'\r') {
                     e += 1;
                 }
                 if bytes.get(e) == Some(&b'\n') {
                     e += 1;
                 }
-                hidden.push((fm_end + def.span.start)..e);
+                hidden.push((fm_end + span.start)..e);
             }
         }
-    }
-
-    let mut in_code = false;
-    let mut prev_text_end = fm_end;
-    let mut link_stack: Vec<(bool, bool, Range<usize>, usize)> = Vec::new();
-    for (ev, range) in parser.into_offset_iter() {
-        let abs = (fm_end + range.start)..(fm_end + range.end);
-        match ev {
-            Event::Start(Tag::CodeBlock(_)) => in_code = true,
-            Event::End(TagEnd::CodeBlock) => {
-                in_code = false;
-                prev_text_end = prev_text_end.max(abs.end);
-            }
-            _ if in_code => {}
-            Event::Start(Tag::Emphasis) if strip_emphasis && abs.len() >= 2 => {
-                hidden.push(abs.start..abs.start + 1);
-                hidden.push(abs.end - 1..abs.end);
-            }
-            Event::Start(Tag::Strong) if strip_emphasis && abs.len() >= 4 => {
-                hidden.push(abs.start..abs.start + 2);
-                hidden.push(abs.end - 2..abs.end);
-            }
-            Event::Code(_) => {
-                if let Some(cs) = decode_code_span(bytes, &abs) {
-                    hidden.push(cs.open_start..cs.inner_start);
-                    hidden.push(cs.inner_end..cs.close_end);
+        WalkItem::Ev(_, ev, range) => {
+            let abs = (fm_end + range.start)..(fm_end + range.end);
+            let bump =
+                |end: usize, prev: &mut usize, stack: &mut [(bool, bool, Range<usize>, usize)]| {
+                    *prev = (*prev).max(end);
+                    if let Some(top) = stack.last_mut() {
+                        top.3 = top.3.max(end);
+                    }
+                };
+            match ev {
+                Event::Start(Tag::CodeBlock(_)) => in_code = true,
+                Event::End(TagEnd::CodeBlock) => {
+                    in_code = false;
+                    prev_text_end = prev_text_end.max(abs.end);
                 }
-                prev_text_end = prev_text_end.max(abs.end);
-                if let Some(top) = link_stack.last_mut() {
-                    top.3 = top.3.max(abs.end);
+                _ if in_code => {}
+                Event::Start(Tag::Emphasis) if strip_emphasis && abs.len() >= 2 => {
+                    hidden.extend([abs.start..abs.start + 1, abs.end - 1..abs.end]);
                 }
-            }
-            Event::Text(_) => {
-                if abs.start > prev_text_end
-                    && bytes[abs.start - 1] == b'\\'
-                    && bytes[abs.start].is_ascii_punctuation()
-                {
-                    hidden.push(abs.start - 1..abs.start);
+                Event::Start(Tag::Strong) if strip_emphasis && abs.len() >= 4 => {
+                    hidden.extend([abs.start..abs.start + 2, abs.end - 2..abs.end]);
                 }
-                if bytes[abs.start..abs.end].contains(&b'\\') {
-                    let mut i = abs.start;
-                    while i + 1 < abs.end {
-                        if bytes[i] == b'\\' && bytes[i + 1].is_ascii_punctuation() {
-                            hidden.push(i..i + 1);
-                            i += 2;
-                        } else {
-                            i += 1;
+                Event::Code(_) => {
+                    if let Some(cs) = decode_code_span(bytes, &abs) {
+                        hidden.extend([cs.open_start..cs.inner_start, cs.inner_end..cs.close_end]);
+                    }
+                    bump(abs.end, &mut prev_text_end, &mut link_stack);
+                }
+                Event::Text(text) => {
+                    let escaped = abs.start > prev_text_end
+                        && bytes[abs.start - 1] == b'\\'
+                        && bytes[abs.start].is_ascii_punctuation();
+                    if escaped {
+                        hidden.push(abs.start - 1..abs.start);
+                    }
+                    if text.len() < abs.len() && bytes[abs.start..abs.end].contains(&b'\\') {
+                        let mut i = abs.start + usize::from(escaped);
+                        while i + 1 < abs.end {
+                            if bytes[i] == b'\\' && bytes[i + 1] == b'|' {
+                                hidden.push(i..i + 1);
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
                         }
                     }
+                    bump(abs.end, &mut prev_text_end, &mut link_stack);
                 }
-                prev_text_end = prev_text_end.max(abs.end);
-                if let Some(top) = link_stack.last_mut() {
-                    top.3 = top.3.max(abs.end);
+                Event::Start(Tag::Link {
+                    link_type: LinkType::Autolink | LinkType::Email,
+                    ..
+                }) => {
+                    autolink_depth += 1;
+                    bump(abs.end, &mut prev_text_end, &mut link_stack);
                 }
-            }
-            Event::Start(
-                Tag::Link {
-                    link_type, ref id, ..
-                }
-                | Tag::Image {
-                    link_type, ref id, ..
-                },
-            ) if strip_emphasis && !matches!(link_type, LinkType::Autolink | LinkType::Email) => {
-                let is_image = matches!(ev, Event::Start(Tag::Image { .. }));
-                let is_bare = matches!(
-                    link_type,
-                    LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
-                ) && bare_refs.contains(&normalize_ref_label(id));
-                let after = abs.start
-                    + 1
-                    + usize::from(is_image && bytes.get(abs.start..abs.start + 2) == Some(b"!["));
-                link_stack.push((
-                    is_image,
-                    is_bare,
-                    abs.start..effective_link_end(md, link_type, abs.end),
-                    after,
-                ));
-            }
-            Event::End(TagEnd::Link | TagEnd::Image) => {
-                if let Some((is_image, is_bare, link_range, last_inner_end)) = link_stack.pop() {
-                    if !is_bare {
-                        let open = link_range.start
-                            + usize::from(
-                                is_image
-                                    && bytes.get(link_range.start..link_range.start + 2)
-                                        == Some(b"!["),
-                            );
-                        if open < link_range.end && bytes[open] == b'[' {
-                            hidden.push(open..open + 1);
-                        }
-                        if let Some(rel) = md[last_inner_end..link_range.end].find(']') {
-                            hidden.push((last_inner_end + rel)..link_range.end);
-                        }
+                Event::End(TagEnd::Link) if autolink_depth > 0 => autolink_depth -= 1,
+                Event::Start(
+                    Tag::Link {
+                        link_type, ref id, ..
                     }
-                    prev_text_end = prev_text_end.max(link_range.end);
-                    if let Some(parent) = link_stack.last_mut() {
-                        parent.3 = parent.3.max(link_range.end);
+                    | Tag::Image {
+                        link_type, ref id, ..
+                    },
+                ) if strip_emphasis => {
+                    let is_image = matches!(ev, Event::Start(Tag::Image { .. }));
+                    let is_ignored = matches!(
+                        link_type,
+                        LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
+                    ) && ignored_refs.contains(&normalize_ref_label(id));
+                    let after = abs.start
+                        + 1
+                        + usize::from(
+                            is_image && bytes.get(abs.start..abs.start + 2) == Some(b"!["),
+                        );
+                    link_stack.push((
+                        is_image,
+                        is_ignored,
+                        abs.start..effective_link_end(md, link_type, abs.end),
+                        after,
+                    ));
+                }
+                Event::End(TagEnd::Link | TagEnd::Image) => {
+                    if let Some((is_image, is_ignored, link_range, last_inner_end)) =
+                        link_stack.pop()
+                    {
+                        if !is_ignored {
+                            let open = link_range.start
+                                + usize::from(
+                                    is_image
+                                        && bytes.get(link_range.start..link_range.start + 2)
+                                            == Some(b"!["),
+                                );
+                            if open < link_range.end && bytes[open] == b'[' {
+                                hidden.push(open..open + 1);
+                            }
+                            if let Some(rel) = md[last_inner_end..link_range.end].find(']') {
+                                hidden.push((last_inner_end + rel)..link_range.end);
+                            }
+                        }
+                        bump(link_range.end, &mut prev_text_end, &mut link_stack);
                     }
                 }
-            }
-            Event::InlineHtml(_)
-            | Event::SoftBreak
-            | Event::HardBreak
-            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
-                prev_text_end = prev_text_end.max(abs.end);
-                if let Some(top) = link_stack.last_mut() {
-                    top.3 = top.3.max(abs.end);
+                Event::InlineHtml(_)
+                | Event::SoftBreak
+                | Event::HardBreak
+                | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
+                    bump(abs.end, &mut prev_text_end, &mut link_stack);
                 }
+                _ => {}
             }
-            _ => {}
         }
-    }
+    });
     emit_unmasked(md, &mut hidden, pieces)
 }
 
@@ -525,30 +620,26 @@ pub(super) fn visit_inline_destinations(
     mut visit: impl FnMut(&str, &str),
 ) {
     let body = &md[frontmatter_end(md)..];
-    let mut stack: Vec<(bool, String, Range<usize>)> = Vec::new();
+    let mut stack: Vec<Option<(bool, String, Range<usize>)>> = Vec::new();
     for (ev, range) in Parser::new_ext(body, options()).into_offset_iter() {
         match ev {
             Event::Start(Tag::Link {
-                link_type: LinkType::Inline,
+                link_type,
                 dest_url,
                 ..
-            }) => {
-                stack.push((false, dest_url.into_string(), range));
-            }
+            }) => stack.push(
+                (link_type == LinkType::Inline).then(|| (false, dest_url.into_string(), range)),
+            ),
             Event::Start(Tag::Image {
-                link_type: LinkType::Inline,
+                link_type,
                 dest_url,
                 ..
-            }) if include_images => {
-                stack.push((true, dest_url.into_string(), range));
-            }
+            }) => stack.push(
+                (include_images && link_type == LinkType::Inline)
+                    .then(|| (true, dest_url.into_string(), range)),
+            ),
             Event::End(TagEnd::Link | TagEnd::Image) => {
-                let is_img = matches!(ev, Event::End(TagEnd::Image));
-                if stack
-                    .last()
-                    .is_some_and(|&(top_img, _, _)| top_img == is_img)
-                {
-                    let (_, dest, r) = stack.pop().unwrap();
+                if let Some(Some((is_img, dest, r))) = stack.pop() {
                     let label = body
                         .get(r.start + 1 + usize::from(is_img)..r.end)
                         .and_then(|s| s.rsplit_once("]("))
@@ -609,5 +700,284 @@ mod tests {
             with_imgs.push((l.to_string(), u.to_string()))
         });
         assert_eq!(with_imgs.len(), 2);
+    }
+
+    #[test]
+    fn wave2_astra_p1_regressions() {
+        use crate::extract::{extract_document, ExtractOptions, OutputFormat};
+        use url::Url;
+
+        let url = Url::parse("https://example.org/doc.md").unwrap();
+
+        // P1-1: Widened standalone opener also widens closer (and inline `~~~` does not widen).
+        let md1 = "~~~js\nlet x = '~~~';\n~~~\n\nAfter";
+        let d1 = extract_document(
+            md1,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                offset: 6,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(d1.content.starts_with("~~~js\n"), "{}", d1.content);
+        assert!(open_fence_at(&d1.content, d1.content.len()).is_none());
+        let blocks1 = code_block_ranges(&d1.content);
+        assert_eq!(blocks1.len(), 1);
+        assert!(!d1.content[blocks1[0].range.clone()].contains("After"));
+
+        // Literal `~~~` line exposed by mid-line offset widens both opener and closer to `~~~~`.
+        let md1b = "~~~js\nfoo ~~~\n~~~\n\nAfter";
+        let d1b = extract_document(
+            md1b,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                offset: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(d1b.content.starts_with("~~~~js\n"), "{}", d1b.content);
+        assert!(d1b.content.contains("\n~~~~\n\nAfter"), "{}", d1b.content);
+        assert!(open_fence_at(&d1b.content, d1b.content.len()).is_none());
+
+        // P1-2: Rewritten closer preserves exact original next_offset and drops zero tail bytes.
+        let md2 = format!(
+            "> ~~~js\n> a~~~~~~~~~\n> ~~~\n\n0123456789abcdefghijklmnopqrstuvwxyz{}",
+            "B".repeat(55)
+        );
+        let p1 = extract_document(
+            &md2,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                offset: 10,
+                max_bytes: Some(60),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let next = p1.next_offset.expect("should paginate");
+        let p2 = extract_document(
+            &md2,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                offset: next,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tail_start = md2.find("0123456789").unwrap();
+        let p1_tail = p1.content.split("\n\n").nth(1).unwrap_or("");
+        let p1_tail = p1_tail.trim_end_matches("[... truncated]").trim_end();
+        let combined = format!("{p1_tail}{}", p2.content);
+        assert!(
+            combined.starts_with(&md2[tail_start..tail_start + 36]),
+            "next={next} p1={:?} p2={:?}",
+            p1.content,
+            p2.content
+        );
+
+        // P1-3: Container-terminated unclosed fence inserts synthetic closer before trailing prose.
+        let md3 = "> ~~~\n> first\n\nTail paragraph";
+        let d3 = extract_document(
+            md3,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                offset: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            open_fence_at(&d3.content, d3.content.len()).is_none(),
+            "{}",
+            d3.content
+        );
+        let blocks3 = code_block_ranges(&d3.content);
+        assert_eq!(blocks3.len(), 1, "{blocks3:?}");
+        assert!(!d3.content[blocks3[0].range.clone()].contains("Tail paragraph"));
+        assert!(d3.content.contains("Tail paragraph"));
+
+        // P1-4: Escaped backslash before punctuation (`x\\.exe` -> `x\.exe`), while GFM `\|` works.
+        let md4 = "Use x\\\\.exe instead\n\n| a | b |\n| --- | --- |\n| x \\| y | z |";
+        let hit_bs = extract_document(
+            md4,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                find: Some(r"x\.exe".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hit_bs.find_result.as_ref().unwrap().total_matches, 1);
+        let miss_bs = extract_document(
+            md4,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                find: Some("x.exe".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(miss_bs.find_result.as_ref().unwrap().total_matches, 0);
+        assert!(miss_bs.find_result.as_ref().unwrap().certified_absent);
+        let hit_pipe = extract_document(
+            md4,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                find: Some("x | y".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hit_pipe.find_result.as_ref().unwrap().total_matches, 1);
+
+        // P1-5: Reference link expansion beyond pulldown-cmark's default fuel limit.
+        let long_url = format!("https://example.org/{}", "a".repeat(1000));
+        let md5 = format!(
+            "[r]: {long_url}\n\n{}Read [final][r] now",
+            "[ok][r] ".repeat(105)
+        );
+        let d5_find = extract_document(
+            &md5,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                find: Some("final now".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(d5_find.find_result.as_ref().unwrap().total_matches, 1);
+        let d5_nolinks = extract_document(
+            &md5,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                include_links: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            d5_nolinks.content.contains("Read final now"),
+            "{}",
+            d5_nolinks.content
+        );
+        let d5_text = extract_document(
+            &md5,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                format: OutputFormat::Text,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            d5_text.content.contains("Read final now"),
+            "{}",
+            d5_text.content
+        );
+
+        // P1-6: Caret-prefixed footnote definitions preserved verbatim and searchable.
+        let md6 = "Read [^1].\n\n[^1]: SecretVersion";
+        let d6 =
+            extract_document(md6, &url, Some("text/markdown"), &ExtractOptions::default()).unwrap();
+        assert!(d6.content.contains("[^1]: SecretVersion"), "{}", d6.content);
+        assert!(!d6.content.contains("https://example.org/SecretVersion"));
+        for fmt in [OutputFormat::Markdown, OutputFormat::Text] {
+            let f6 = extract_document(
+                md6,
+                &url,
+                Some("text/markdown"),
+                &ExtractOptions {
+                    format: fmt,
+                    find: Some("SecretVersion".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(f6.find_result.as_ref().unwrap().total_matches, 1);
+        }
+
+        // P1-7: Autolink nested inside linked image does not pop enclosing rewrite frame.
+        let md7 = "Read [![<https://a.test>](pic.jpg)](target)";
+        let d7 = extract_document(
+            md7,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                include_images: false,
+                include_links: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(d7.content, "Read");
+        let mut seen = Vec::new();
+        visit_inline_destinations("[<https://a.test>](target)", false, |_, u| {
+            seen.push(u.to_string())
+        });
+        assert_eq!(seen, vec!["target"]);
+
+        // P1-8: Skip-link removal does not touch `<pre>` HTML blocks or multiline inline code.
+        let md8 = "<pre>\n[Skip to specialCode](#test)\n</pre>\n\n[Skip to content](#main)\n\nBody";
+        let d8 = extract_document(
+            md8,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                find: Some("specialCode".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(d8.find_result.as_ref().unwrap().total_matches, 1);
+        let d8_plain =
+            extract_document(md8, &url, Some("text/markdown"), &ExtractOptions::default()).unwrap();
+        assert!(d8_plain.content.contains("[Skip to specialCode](#test)"));
+        assert!(!d8_plain.content.contains("[Skip to content](#main)"));
+
+        // P1-9: Bare reference definition retained in `--format text`.
+        let md9 = "Summary\n\n[status]: PENDING";
+        let d9 = extract_document(
+            md9,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                format: OutputFormat::Text,
+                find: Some("PENDING".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(d9.find_result.as_ref().unwrap().total_matches, 1);
+
+        // P1-10 & P1-11: Linear scaling on commented headings and consecutive JSON-LD blocks.
+        let md10 = "## x <!-- note -->\n\n".repeat(1500);
+        let headings: Vec<_> = super::super::focus::heading_boundaries(&md10).collect();
+        assert_eq!(headings.len(), 1500);
+
+        let md11 = format!(
+            "`open\n{}close`",
+            "<script type=\"application/ld+json\">{\"a\":1}</script>\n".repeat(400)
+        );
+        let d11 = extract_document(
+            &md11,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(d11.content.contains("application/ld+json"));
     }
 }

@@ -6,12 +6,7 @@ use super::markdown::{
     is_empty_atx_heading, open_fence_at, open_fence_info_at, split_atx_heading,
     standalone_fence_lines, truncate_markdown_with_source,
 };
-use super::{
-    floor_char_boundary,
-    native_markdown::{collect_defined_ref_labels, parse_leading_frontmatter},
-    webmcp::sanitize_collapsed_text,
-    SectionMatch,
-};
+use super::{floor_char_boundary, webmcp::sanitize_collapsed_text, SectionMatch};
 use crate::arguments::Surface;
 
 /// Default byte budget (~2,000 tokens) when `--focus` is used without explicit `--max-bytes`.
@@ -306,11 +301,12 @@ pub(super) fn select_sections(
         .map(|(index, selector)| {
             let selector = selector.as_ref();
             // Prefer a literal code identifier over a possible emphasis interpretation.
-            let literal = markdown_inline_visible(selector.trim_start_matches('#').trim(), false)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase();
+            let literal =
+                markdown_inline_visible(selector.trim_start_matches('#').trim(), false, None)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
             let query = if lowercase.contains(&literal) {
                 literal
             } else {
@@ -608,7 +604,7 @@ pub(super) fn focused_projection_with_source(
         .iter()
         .map(|s| {
             if is_markdown {
-                markdown_inline_visible_with_refs(&s.heading, true, defined_refs)
+                markdown_inline_visible(&s.heading, true, defined_refs)
             } else {
                 s.heading.to_string()
             }
@@ -697,8 +693,11 @@ pub(super) fn focused_projection_with_source(
                 && raw_len > max_bytes
                 && !phrase.as_deref().is_some_and(is_raw_target_query)
             {
-                visible_markdown_hit_line_and_span(&primary.body, (start, end), defined_refs)
-                    .map_or(raw_len, |(_, _, _, (vs, ve))| ve - vs)
+                let mut scanner = LineBoundsScanner::new(&primary.body);
+                let (ls, le) = scanner.bounds_for((start, end));
+                scanner
+                    .visible_line_and_span(ls, le, start - ls, end - ls, defined_refs)
+                    .map_or(raw_len, |(_, (vs, ve))| ve - vs)
             } else {
                 raw_len
             }
@@ -1318,7 +1317,7 @@ fn is_link_heavy_markdown(body: &str) -> bool {
 
 pub(crate) fn normalize_heading_label(raw_heading: &str) -> String {
     let trimmed = raw_heading.trim_start_matches('#').trim();
-    let visible = markdown_inline_visible(trimmed, true);
+    let visible = markdown_inline_visible(trimmed, true, None);
     visible.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -2070,13 +2069,8 @@ fn is_raw_target_query(q: &str) -> bool {
         || q.contains("](")
 }
 
-fn leading_frontmatter_end(text: &str) -> usize {
-    parse_leading_frontmatter(text).map_or(0, |fm| fm.end_offset)
-}
-
 fn collect_doc_ref_labels(text: &str) -> Option<HashSet<String>> {
-    let fm_end = leading_frontmatter_end(text);
-    let refs = collect_defined_ref_labels(&text[fm_end..]);
+    let refs = cmark::collect_defined_ref_labels(text);
     (!refs.is_empty()).then_some(refs)
 }
 
@@ -2117,7 +2111,7 @@ pub(super) fn strip_list_marker(rest: &str) -> Option<&str> {
     }
 }
 
-fn markdown_inline_visible_with_refs(
+fn markdown_inline_visible(
     line: &str,
     strip_emphasis: bool,
     defined_refs: Option<&HashSet<String>>,
@@ -2128,24 +2122,12 @@ fn markdown_inline_visible_with_refs(
     cmark::visible_text_with_pieces(line, defined_refs, strip_emphasis, None)
 }
 
-fn markdown_inline_visible(line: &str, strip_emphasis: bool) -> String {
-    markdown_inline_visible_with_refs(line, strip_emphasis, None)
-}
-
-fn build_markdown_searchable_into(
-    text: &str,
-    defined_refs: Option<&HashSet<String>>,
-    pieces: Option<&mut Vec<SearchPiece>>,
-) -> String {
-    cmark::visible_text_with_pieces(text, defined_refs, true, pieces)
-}
-
 fn build_markdown_searchable_with_refs(
     text: &str,
     defined_refs: Option<&HashSet<String>>,
 ) -> (String, Vec<SearchPiece>) {
     let mut pieces = Vec::new();
-    let visible = build_markdown_searchable_into(text, defined_refs, Some(&mut pieces));
+    let visible = cmark::visible_text_with_pieces(text, defined_refs, true, Some(&mut pieces));
     (visible, pieces)
 }
 
@@ -2156,7 +2138,12 @@ fn markdown_visible_text_cow_with_refs<'a>(
     if !text.contains(['\\', '[', '*', '_', '`']) {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(build_markdown_searchable_into(text, defined_refs, None))
+    Cow::Owned(cmark::visible_text_with_pieces(
+        text,
+        defined_refs,
+        true,
+        None,
+    ))
 }
 
 pub(super) fn markdown_visible_text_cow(text: &str) -> Cow<'_, str> {
@@ -2392,30 +2379,10 @@ fn find_exact_phrase_spans_inner(
         if out.is_empty() {
             return raw_spans;
         }
-        // Both `out` and `raw_spans` are sorted and non-overlapping; merge in O(A + B).
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(out.len().max(raw_spans.len()));
-        let (mut ia, mut ib) = (0usize, 0usize);
-        while ia < out.len() || ib < raw_spans.len() {
-            let next = match (out.get(ia), raw_spans.get(ib)) {
-                (Some(&a), Some(&b)) if a <= b => {
-                    ia += 1;
-                    a
-                }
-                (_, Some(&b)) => {
-                    ib += 1;
-                    b
-                }
-                (Some(&a), None) => {
-                    ia += 1;
-                    a
-                }
-                (None, None) => break,
-            };
-            if merged.last().is_none_or(|&(_, prev_e)| next.0 >= prev_e) {
-                merged.push(next);
-            }
-        }
-        return merged;
+        out.extend(raw_spans);
+        out.sort_unstable();
+        out.dedup_by(|next, prev| next.0 < prev.1);
+        return out;
     }
     out
 }
@@ -2460,7 +2427,7 @@ struct LineBoundsScanner<'a> {
 
 impl<'a> LineBoundsScanner<'a> {
     fn new(text: &'a str) -> Self {
-        let fm_end = leading_frontmatter_end(text);
+        let fm_end = cmark::frontmatter_end(text);
         Self {
             text,
             fm_end,
@@ -2593,33 +2560,6 @@ fn map_source_span_to_visible(
     .then_some((vis_s, vis_e))
 }
 
-fn visible_markdown_hit_line_and_span(
-    text: &str,
-    hit: (usize, usize),
-    defined_refs: Option<&HashSet<String>>,
-) -> Option<(usize, usize, String, (usize, usize))> {
-    let (hit_start, hit_end) = hit;
-    let line_start = text[..hit_start].rfind('\n').map_or(0, |nl| nl + 1);
-    if line_start < leading_frontmatter_end(text) {
-        return None;
-    }
-    let line_end = text[hit_end..]
-        .find('\n')
-        .map_or(text.len(), |nl| hit_end + nl);
-    let code_blocks = cmark::code_block_ranges(text);
-    if cmark::code_block_at(&code_blocks, line_start).is_some() {
-        return None;
-    }
-    let (vis_line, pieces) = visible_single_line(&text[line_start..line_end], defined_refs)?;
-    let vis_span = map_source_span_to_visible(
-        &pieces,
-        &vis_line,
-        hit_start - line_start,
-        hit_end - line_start,
-    )?;
-    Some((line_start, line_end, vis_line, vis_span))
-}
-
 fn visible_markdown_hit_excerpt(
     text: &str,
     hit: (usize, usize),
@@ -2628,8 +2568,15 @@ fn visible_markdown_hit_excerpt(
     append_truncated: bool,
     defined_refs: Option<&HashSet<String>>,
 ) -> Option<String> {
-    let (line_start, line_end, vis_line, (vis_s, vis_e)) =
-        visible_markdown_hit_line_and_span(text, hit, defined_refs)?;
+    let mut scanner = LineBoundsScanner::new(text);
+    let (line_start, line_end) = scanner.bounds_for(hit);
+    let (vis_line, (vis_s, vis_e)) = scanner.visible_line_and_span(
+        line_start,
+        line_end,
+        hit.0 - line_start,
+        hit.1 - line_start,
+        defined_refs,
+    )?;
     let mut out = String::new();
     if !heading.is_empty()
         && line_start > heading.len()
@@ -2639,7 +2586,7 @@ fn visible_markdown_hit_excerpt(
         out.push_str("\n\n[...]\n\n");
     }
     let rem = budget.saturating_sub(out.len());
-    let (excerpt, _, _) = window_snippet_in_line(&vis_line, vis_s, vis_e, rem);
+    let (excerpt, _, _) = window_snippet_in_line(vis_line, vis_s, vis_e, rem);
     out.push_str(&excerpt);
     if append_truncated {
         let trailing_marker = "\n\n[... truncated]";
@@ -2920,24 +2867,17 @@ fn bounded_single_match_region(
     } else {
         body_budget
     };
-    let min_start = if use_open_fence {
-        open_fence_info.as_ref().map_or(0, |f| f.open_line_end)
-    } else {
-        0
-    };
-    let max_end = if use_open_fence {
-        open_fence_info
-            .as_ref()
-            .map_or(full_text.len(), |f| f.close_line_start.max(hit_end))
-    } else {
-        full_text.len()
+    let (min_start, max_end) = match open_fence_info.as_ref().filter(|_| use_open_fence) {
+        Some(f) => (f.open_line_end, f.close_line_start.max(hit_end)),
+        None => (0, full_text.len()),
     };
     let before = core_budget.saturating_sub(hit_len) / 3;
     let mut start = full_text.ceil_char_boundary(hit_start.saturating_sub(before).max(min_start));
-    if let Some(nl) = full_text[start..hit_start].find('\n') {
-        if start > 0 && nl <= 80 {
-            start += nl + 1;
-        }
+    if let Some(nl) = full_text[start..hit_start]
+        .find('\n')
+        .filter(|&nl| start > 0 && nl <= 80)
+    {
+        start += nl + 1;
     }
     let mut end = full_text.floor_char_boundary(start.saturating_add(core_budget).min(max_end));
     if end < hit_end {
@@ -2946,19 +2886,15 @@ fn bounded_single_match_region(
     }
     let snap_floor = hit_end.max(start);
     if end < max_end && end > snap_floor {
-        if let Some(nl) = full_text[snap_floor..end].rfind('\n') {
-            if nl > 0 {
-                end = snap_floor + nl;
-            }
+        if let Some(nl) = full_text[snap_floor..end].rfind('\n').filter(|&nl| nl > 0) {
+            end = snap_floor + nl;
         }
     }
     let end = end.max(start);
     let mut out = String::with_capacity(budget.min(full_text.len() + 32));
     out.push_str(&header_prefix);
-    if use_open_fence {
-        if let Some((open_line, _)) = standalone_fence.as_ref() {
-            out.push_str(open_line);
-        }
+    if let Some((open_line, _)) = standalone_fence.as_ref().filter(|_| use_open_fence) {
+        out.push_str(open_line);
     }
     let body_offset = out.len();
     out.push_str(&full_text[start..end]);
@@ -4011,7 +3947,7 @@ fn compress_blocks(
                     phrase_span_for_mode_with_refs(heading, Some(p), true, defined_refs).is_some()
                 }
                 None => first_hit(
-                    &markdown_inline_visible_with_refs(heading, true, defined_refs),
+                    &markdown_inline_visible(heading, true, defined_refs),
                     &index,
                 )
                 .is_some(),
@@ -4249,36 +4185,21 @@ fn split_sections(markdown: &str) -> (Cow<'_, str>, Vec<SectionBlock<'_>>) {
 fn section_text(text: &str, comment_open: bool) -> Cow<'_, str> {
     if !comment_open && !text.contains("<!--") && !text.contains('\r') {
         let mut start = 0usize;
-        let mut found = false;
         for line in text.split('\n') {
             if !line.trim().is_empty() {
-                found = true;
-                break;
+                return Cow::Borrowed(text[start..].trim_end());
             }
             start += line.len() + 1;
         }
-        return if found {
-            Cow::Borrowed(text[start..].trim_end())
-        } else {
-            Cow::Borrowed("")
-        };
+        return Cow::Borrowed("");
     }
-
     let comments = cmark::html_comment_ranges(text, comment_open);
     let stripped = cmark::strip_ranges(text, &comments);
-    let mut output = String::with_capacity(stripped.len());
-    let mut started = false;
-    for line in stripped.lines() {
-        if !started && line.trim().is_empty() {
-            continue;
-        }
-        started = true;
-        output.push_str(line);
-        output.push('\n');
-    }
-    let trimmed_len = output.trim_end().len();
-    output.truncate(trimmed_len);
-    Cow::Owned(output)
+    let lines: Vec<&str> = stripped
+        .lines()
+        .skip_while(|l| l.trim().is_empty())
+        .collect();
+    Cow::Owned(lines.join("\n").trim_end().to_string())
 }
 
 pub(crate) struct HeadingBoundary<'a> {
@@ -4294,12 +4215,13 @@ pub(crate) struct HeadingBoundary<'a> {
 pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = HeadingBoundary<'_>> {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
-    let fm_end = leading_frontmatter_end(markdown);
+    let fm_end = cmark::frontmatter_end(markdown);
     let body = &markdown[fm_end..];
     let comments = cmark::html_comment_ranges(markdown, false);
     let bytes = markdown.as_bytes();
     let mut out: Vec<HeadingBoundary<'_>> = Vec::new();
     let mut container_depth = 0usize;
+    let mut c_idx = 0usize;
 
     for (ev, range) in Parser::new_ext(body, cmark::options()).into_offset_iter() {
         match ev {
@@ -4310,7 +4232,10 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
             Event::Start(Tag::Heading { level, .. }) if container_depth == 0 => {
                 let abs_start = fm_end + range.start;
                 let start = markdown[..abs_start].rfind('\n').map_or(0, |n| n + 1);
-                if comments.iter().any(|c| start >= c.start && start < c.end) {
+                while c_idx < comments.len() && comments[c_idx].end <= start {
+                    c_idx += 1;
+                }
+                if comments.get(c_idx).is_some_and(|c| start >= c.start) {
                     continue;
                 }
                 let mut end = fm_end + range.end;
@@ -4324,17 +4249,17 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
                 let raw_end = start + raw_no_nl.len();
                 let mut comment_open = false;
                 let mut local_comments = Vec::new();
-                for c in &comments {
-                    if c.start < end && c.end > start {
-                        if c.end > end {
-                            comment_open = true;
-                        }
-                        let cs = c.start.max(start) - start;
-                        let ce = c.end.min(raw_end).saturating_sub(start);
-                        if cs < ce {
-                            local_comments.push(cs..ce);
-                        }
+                let mut j = c_idx;
+                while let Some(c) = comments.get(j).filter(|c| c.start < end) {
+                    if c.end > end {
+                        comment_open = true;
                     }
+                    let cs = c.start.max(start) - start;
+                    let ce = c.end.min(raw_end).saturating_sub(start);
+                    if cs < ce {
+                        local_comments.push(cs..ce);
+                    }
+                    j += 1;
                 }
                 let has_comment = !local_comments.is_empty();
                 let visible = cmark::strip_ranges(raw_no_nl, &local_comments);
@@ -4343,59 +4268,52 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
                 let is_atx = !visible.contains('\n')
                     && visible.len() - trimmed_block.len() <= 3
                     && trimmed_block.starts_with('#');
-                if is_atx {
+                let (label, source, setext) = if is_atx {
                     let Some((_, raw_label)) = atx_heading_label(trimmed_block) else {
                         continue;
                     };
-                    let (label, source) = if has_comment {
+                    if has_comment {
                         let collapsed = raw_label.split_whitespace().collect::<Vec<_>>().join(" ");
                         let src = format!("{} {collapsed}", "#".repeat(lvl.into()));
-                        (Cow::Owned(collapsed), Cow::Owned(src))
+                        (Cow::Owned(collapsed), Cow::Owned(src), false)
                     } else {
                         let raw_block = raw_no_nl.trim_start_matches(' ');
                         let (_, lbl) = atx_heading_label(raw_block).unwrap_or((lvl, ""));
-                        (Cow::Borrowed(lbl), Cow::Borrowed(raw_block))
-                    };
-                    out.push(HeadingBoundary {
-                        start,
-                        end,
-                        level: lvl,
-                        label,
-                        source,
-                        setext: false,
-                        comment_open,
-                    });
+                        (Cow::Borrowed(lbl), Cow::Borrowed(raw_block), false)
+                    }
                 } else {
                     let text_part = visible
                         .rsplit_once('\n')
                         .map_or(visible.as_ref(), |(head, _)| head)
                         .trim();
-                    let pipe_delimited = text_part
+                    if text_part
                         .strip_prefix('|')
                         .or_else(|| text_part.strip_suffix('|'))
-                        .is_some_and(|row| row.contains('|'));
-                    if pipe_delimited {
+                        .is_some_and(|row| row.contains('|'))
+                    {
                         continue;
                     }
                     let label = if has_comment {
                         Cow::Owned(text_part.split_whitespace().collect::<Vec<_>>().join(" "))
                     } else {
-                        let raw_text = raw_no_nl
-                            .rsplit_once('\n')
-                            .map_or(raw_no_nl, |(head, _)| head)
-                            .trim();
-                        Cow::Borrowed(raw_text)
+                        Cow::Borrowed(
+                            raw_no_nl
+                                .rsplit_once('\n')
+                                .map_or(raw_no_nl, |(head, _)| head)
+                                .trim(),
+                        )
                     };
-                    out.push(HeadingBoundary {
-                        start,
-                        end,
-                        level: lvl,
-                        label,
-                        source: Cow::Borrowed(""),
-                        setext: true,
-                        comment_open,
-                    });
-                }
+                    (label, Cow::Borrowed(""), true)
+                };
+                out.push(HeadingBoundary {
+                    start,
+                    end,
+                    level: lvl,
+                    label,
+                    source,
+                    setext,
+                    comment_open,
+                });
             }
             _ => {}
         }
@@ -4487,18 +4405,10 @@ fn split_subblock_ranges(
         let line_start = offset;
         let line_end = offset + line.len();
         offset += raw_line.len();
-        if !is_markdown {
-            if line.trim().is_empty() {
-                flush(&mut cur, &mut ranges);
-            } else if transcript && timestamp(line) {
-                flush(&mut cur, &mut ranges);
-                push_line(&mut cur, line_start, line_end, false);
-            } else {
-                push_line(&mut cur, line_start, line_end, false);
-            }
-            continue;
-        }
-        if let Some(span) = cmark::code_block_at(&code_blocks, line_start) {
+        let span = is_markdown
+            .then(|| cmark::code_block_at(&code_blocks, line_start))
+            .flatten();
+        if let Some(span) = span {
             if span.is_fenced {
                 if line_start == span.open_line_start {
                     flush(&mut cur, &mut ranges);
@@ -4512,10 +4422,10 @@ fn split_subblock_ranges(
             }
         } else if line.trim().is_empty() {
             flush(&mut cur, &mut ranges);
-        } else if transcript && timestamp(line) {
-            flush(&mut cur, &mut ranges);
-            push_line(&mut cur, line_start, line_end, false);
         } else {
+            if transcript && timestamp(line) {
+                flush(&mut cur, &mut ranges);
+            }
             push_line(&mut cur, line_start, line_end, false);
         }
     }

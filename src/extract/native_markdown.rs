@@ -197,6 +197,7 @@ fn strip_json_ld(md: &str) -> Cow<'_, str> {
     let mut strip: Vec<Range<usize>> = Vec::new();
     let mut container_depth = 0usize;
     let mut html_block: Option<Range<usize>> = None;
+    let mut backticks = MultilineBacktickScanner::new(md);
     for (ev, range) in Parser::new_ext(md, cmark::options()).into_offset_iter() {
         match ev {
             Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) => container_depth += 1,
@@ -243,7 +244,7 @@ fn strip_json_ld(md: &str) -> Cow<'_, str> {
                         let t = l.trim_start_matches(' ');
                         l.len() - t.len() <= 3 && (t.starts_with("```") || t.starts_with("~~~"))
                     })
-                    || inside_multiline_inline_code(md, &block_range);
+                    || backticks.contains(&block_range);
                 if !has_ambiguous_boundary && rest[close + 9..].trim().is_empty() {
                     strip.push(block_range);
                 }
@@ -254,46 +255,86 @@ fn strip_json_ld(md: &str) -> Cow<'_, str> {
     cmark::strip_ranges(md, &strip)
 }
 
-fn inside_multiline_inline_code(md: &str, block_range: &Range<usize>) -> bool {
-    let before = &md[..block_range.start];
-    let prefix = &before[before.rfind("\n\n").map_or(0, |i| i + 2)..];
-    let after = &md[block_range.end..];
-    let suffix = &after[..after.find("\n\n").unwrap_or(after.len())];
-    if !prefix.contains('`') || !suffix.contains('`') {
-        return false;
-    }
-    let (mut open_run, mut i, bytes) = (None, 0usize, prefix.as_bytes());
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && open_run.is_none() {
-            i += 2;
-        } else if bytes[i] == b'`' {
-            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            open_run = if open_run == Some(run) {
-                None
-            } else {
-                open_run.or(Some(run))
-            };
-            i += run;
-        } else {
-            i += 1;
+struct MultilineBacktickScanner<'a> {
+    md: &'a str,
+    chunk_end: usize,
+    scan_pos: usize,
+    open_run: Option<usize>,
+    last_run_pos: HashMap<usize, usize>,
+}
+
+impl<'a> MultilineBacktickScanner<'a> {
+    fn new(md: &'a str) -> Self {
+        Self {
+            md,
+            chunk_end: 0,
+            scan_pos: 0,
+            open_run: None,
+            last_run_pos: HashMap::new(),
         }
     }
-    let Some(target) = open_run else {
-        return false;
-    };
-    let (mut j, sbytes) = (0usize, suffix.as_bytes());
-    while j < sbytes.len() {
-        if sbytes[j] == b'`' {
-            let run = sbytes[j..].iter().take_while(|&&b| b == b'`').count();
-            if run == target {
-                return true;
+
+    fn contains(&mut self, block_range: &Range<usize>) -> bool {
+        let bytes = self.md.as_bytes();
+        if block_range.start >= self.chunk_end {
+            let start = self.md[..block_range.start]
+                .rfind("\n\n")
+                .map_or(0, |i| i + 2);
+            self.chunk_end = block_range.end
+                + self.md[block_range.end..]
+                    .find("\n\n")
+                    .unwrap_or(self.md.len() - block_range.end);
+            self.scan_pos = start;
+            self.open_run = None;
+            self.last_run_pos.clear();
+            if self.md[start..self.chunk_end].contains('`') {
+                let mut j = start;
+                while j < self.chunk_end {
+                    let run = bytes[j..self.chunk_end]
+                        .iter()
+                        .take_while(|&&b| b == b'`')
+                        .count();
+                    if run > 0 {
+                        self.last_run_pos.insert(run, j);
+                        j += run;
+                    } else {
+                        j += 1;
+                    }
+                }
             }
-            j += run;
-        } else {
-            j += 1;
         }
+        if self.last_run_pos.is_empty() {
+            return false;
+        }
+        let mut i = self.scan_pos;
+        while i < block_range.start {
+            if bytes[i] == b'\n' && bytes.get(i + 1) == Some(&b'\n') {
+                self.open_run = None;
+                i += 2;
+            } else if bytes[i] == b'\\' && self.open_run.is_none() {
+                i = (i + 2).min(block_range.start);
+            } else if bytes[i] == b'`' {
+                let run = bytes[i..block_range.start]
+                    .iter()
+                    .take_while(|&&b| b == b'`')
+                    .count();
+                self.open_run = if self.open_run == Some(run) {
+                    None
+                } else {
+                    self.open_run.or(Some(run))
+                };
+                i += run;
+            } else {
+                i += 1;
+            }
+        }
+        self.scan_pos = block_range.start;
+        self.open_run.is_some_and(|t| {
+            self.last_run_pos
+                .get(&t)
+                .is_some_and(|&p| p >= block_range.end)
+        })
     }
-    false
 }
 
 pub(super) struct Frontmatter {
@@ -480,39 +521,28 @@ pub(super) fn normalize_ref_label(label: &str) -> String {
 fn extract_title_suffix(after_open: &str) -> &str {
     let trimmed = after_open.trim_start_matches([' ', '\t', '\r', '\n']);
     let bytes = trimmed.as_bytes();
-    let dest_end = if bytes.first() == Some(&b'<') {
-        let mut i = 1;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\\' if i + 1 < bytes.len() => i += 2,
-                b'>' => {
-                    i += 1;
-                    break;
-                }
-                _ => i += 1,
+    let (mut i, mut depth) = (usize::from(bytes.first() == Some(&b'<')), 0usize);
+    let angle = i == 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'>' if angle => {
+                i += 1;
+                break;
             }
-        }
-        i
-    } else {
-        let (mut i, mut depth) = (0usize, 0usize);
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\\' if i + 1 < bytes.len() => i += 2,
-                b'(' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b')' if depth > 0 => {
-                    depth -= 1;
-                    i += 1;
-                }
-                c if c.is_ascii_whitespace() => break,
-                _ => i += 1,
+            b'(' if !angle => {
+                depth += 1;
+                i += 1;
             }
+            b')' if !angle && depth > 0 => {
+                depth -= 1;
+                i += 1;
+            }
+            c if !angle && c.is_ascii_whitespace() => break,
+            _ => i += 1,
         }
-        i
-    };
-    let tail = &trimmed[dest_end..];
+    }
+    let tail = &trimmed[i..];
     if tail.trim().is_empty() {
         ""
     } else {
@@ -520,28 +550,8 @@ fn extract_title_suffix(after_open: &str) -> &str {
     }
 }
 
-fn is_standalone_markdown_skip_link(line: &str) -> bool {
-    let t = line.trim();
-    if !t.starts_with('[') || !t.ends_with(')') || !t.contains("](") {
-        return false;
-    }
-    let mut found = None;
-    for (ev, range) in Parser::new_ext(t, cmark::options()).into_offset_iter() {
-        if let Event::Start(Tag::Link {
-            link_type: LinkType::Inline,
-            dest_url,
-            ..
-        }) = ev
-        {
-            if range == (0..t.len()) {
-                found = Some(dest_url.into_string());
-            }
-        }
-    }
-    let Some(dest) = found else {
-        return false;
-    };
-    let label = t[1..].rsplit_once("](").map_or("", |(l, _)| l.trim());
+fn is_skip_link(label: &str, dest: &str) -> bool {
+    let label = label.trim();
     label.len() <= 48
         && label.to_ascii_lowercase().starts_with("skip to ")
         && dest.starts_with('#')
@@ -585,46 +595,62 @@ fn rewrite_markdown_links(
     include_links: bool,
     strip_skip_lines: bool,
 ) -> String {
-    let parser = Parser::new_ext(md, cmark::options());
     let mut resolved_defs: HashMap<String, (Range<usize>, Option<String>)> = HashMap::new();
-    for (label, def) in parser.reference_definitions().iter() {
-        let path = def.dest.split(['?', '#']).next().unwrap_or("");
-        let base = if super::resources::infer_image_mime(path).is_some() {
-            image_base_url
-        } else {
-            link_base_url
-        };
-        let resolved = match resolve_and_clean_url(&def.dest, base) {
-            ResolvedUrl::Resolved(cleaned) => {
-                let raw = &md[def.span.start..def.span.end];
-                let colon = raw.find("]:").map_or(raw.len(), |i| i + 2);
-                let title = extract_title_suffix(raw.get(colon..).unwrap_or(""));
-                Some(format!(
-                    "{} {}{title}",
-                    &raw[..colon],
-                    format_destination(&cleaned)
-                ))
-            }
-            ResolvedUrl::Drop | ResolvedUrl::UnwrapText => None,
-        };
-        resolved_defs.insert(normalize_ref_label(label), (def.span.clone(), resolved));
-    }
-
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut uses: HashMap<String, bool> = HashMap::new();
     let mut stack: Vec<RewriteFrame> = Vec::new();
-    let mut in_code = false;
+    let (mut in_code, mut autolink_depth) = (false, 0usize);
     let unwrap_link =
         |edits: &mut Vec<(Range<usize>, String)>, start: usize, close: usize, end: usize| {
             edits.push((start..start + 1, String::new()));
             edits.push((close..end, String::new()));
         };
 
-    for (ev, range) in parser.into_offset_iter() {
-        match ev {
+    cmark::walk_events(md, None, false, &mut |item| match item {
+        cmark::WalkItem::Def(label, dest, _, span) => {
+            if label.trim_start().starts_with('^') {
+                return;
+            }
+            resolved_defs
+                .entry(normalize_ref_label(label))
+                .or_insert_with(|| {
+                    let path = dest.split(['?', '#']).next().unwrap_or("");
+                    let base = if super::resources::infer_image_mime(path).is_some() {
+                        image_base_url
+                    } else {
+                        link_base_url
+                    };
+                    let resolved = match resolve_and_clean_url(dest, base) {
+                        ResolvedUrl::Resolved(cleaned) => {
+                            let raw = &md[span.start..span.end];
+                            let colon = raw.find("]:").map_or(raw.len(), |i| i + 2);
+                            let title = extract_title_suffix(raw.get(colon..).unwrap_or(""));
+                            Some(format!(
+                                "{} {}{title}",
+                                &raw[..colon],
+                                format_destination(&cleaned)
+                            ))
+                        }
+                        ResolvedUrl::Drop | ResolvedUrl::UnwrapText => None,
+                    };
+                    (span, resolved)
+                });
+        }
+        cmark::WalkItem::Ev(_, ev, range) => match ev {
             Event::Start(Tag::CodeBlock(_)) => in_code = true,
             Event::End(TagEnd::CodeBlock) => in_code = false,
             _ if in_code => {}
+            Event::Start(Tag::Link {
+                link_type: LinkType::Autolink | LinkType::Email,
+                ..
+            }) => {
+                autolink_depth += 1;
+                if let Some(frame) = stack.last_mut() {
+                    frame.last_inner_end = frame.last_inner_end.max(range.end);
+                    frame.has_surviving_content = true;
+                }
+            }
+            Event::End(TagEnd::Link) if autolink_depth > 0 => autolink_depth -= 1,
             Event::Start(
                 Tag::Link {
                     link_type,
@@ -638,7 +664,7 @@ fn rewrite_markdown_links(
                     ref id,
                     ..
                 },
-            ) if !matches!(link_type, LinkType::Autolink | LinkType::Email) => {
+            ) => {
                 let is_image = matches!(ev, Event::Start(Tag::Image { .. }));
                 let after = range.start
                     + 1
@@ -659,82 +685,116 @@ fn rewrite_markdown_links(
             Event::End(TagEnd::Link | TagEnd::Image) => {
                 let want_img = matches!(ev, Event::End(TagEnd::Image));
                 let Some(frame) = stack.pop().filter(|f| f.is_image == want_img) else {
-                    continue;
+                    return;
                 };
                 let close = md[frame.last_inner_end..frame.range.end]
                     .find(']')
                     .map(|rel| frame.last_inner_end + rel);
                 let is_ref = matches!(
                     frame.link_type,
-                    LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
+                    LinkType::Reference
+                        | LinkType::Collapsed
+                        | LinkType::Shortcut
+                        | LinkType::ReferenceUnknown
+                        | LinkType::CollapsedUnknown
+                        | LinkType::ShortcutUnknown
                 );
+                if is_ref && frame.id.trim_start().starts_with('^') {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.last_inner_end = parent.last_inner_end.max(frame.range.end);
+                        parent.has_surviving_content = true;
+                    }
+                    return;
+                }
                 let norm = is_ref.then(|| normalize_ref_label(&frame.id));
                 let mut survived = true;
-
-                if frame.is_image {
-                    if let Some(norm) = norm {
-                        let ok = include_images
-                            && resolved_defs.get(&norm).is_some_and(|(_, r)| r.is_some());
-                        uses.entry(norm.clone()).or_insert(false);
-                        if ok {
-                            uses.insert(norm, true);
-                        } else {
-                            edits.push((frame.range.clone(), String::new()));
-                            survived = false;
-                        }
-                    } else if include_images {
-                        if let Some((c, rep)) = close.and_then(|c| {
-                            rewrite_inline_dest(md, c, frame.range.end, &frame.dest, image_base_url)
-                                .map(|r| (c, r))
-                        }) {
-                            edits.push(((c + 1)..frame.range.end, rep));
-                        } else {
-                            edits.push((frame.range.clone(), String::new()));
-                            survived = false;
-                        }
+                let allow = if frame.is_image {
+                    include_images
+                } else {
+                    include_links
+                };
+                let base = if frame.is_image {
+                    image_base_url
+                } else {
+                    link_base_url
+                };
+                let fail_link = |edits: &mut Vec<(Range<usize>, String)>, close: Option<usize>| {
+                    if frame.is_image {
+                        edits.push((frame.range.clone(), String::new()));
+                        false
                     } else {
-                        edits.push((frame.range.clone(), String::new()));
-                        survived = false;
+                        if let Some(c) = close {
+                            unwrap_link(edits, frame.range.start, c, frame.range.end);
+                        }
+                        true
                     }
-                } else if let Some(close) = close {
-                    let drop_empty = frame.had_dropped_image && !frame.has_surviving_content;
-                    if drop_empty {
-                        if let Some(norm) = norm {
-                            uses.entry(norm).or_insert(false);
-                        }
-                        edits.push((frame.range.clone(), String::new()));
-                        survived = false;
-                    } else if !include_links {
-                        if let Some(norm) = norm {
-                            uses.entry(norm).or_insert(false);
-                        }
-                        unwrap_link(&mut edits, frame.range.start, close, frame.range.end);
-                    } else if let Some(norm) = norm {
-                        let ok = resolved_defs.get(&norm).is_some_and(|(_, r)| r.is_some());
-                        uses.entry(norm.clone()).or_insert(false);
-                        if ok {
-                            uses.insert(norm, true);
-                            if frame.had_dropped_image
-                                && matches!(
-                                    frame.link_type,
-                                    LinkType::Collapsed | LinkType::Shortcut
-                                )
+                };
+
+                let standalone_skip = (!frame.is_image
+                    && strip_skip_lines
+                    && stack.is_empty()
+                    && frame.link_type == LinkType::Inline)
+                    .then(|| {
+                        let c = close?;
+                        let ls = md[..frame.range.start].rfind('\n').map_or(0, |n| n + 1);
+                        let le = md[frame.range.end..]
+                            .find('\n')
+                            .map_or(md.len(), |n| frame.range.end + n + 1);
+                        (md[ls..frame.range.start]
+                            .bytes()
+                            .all(|b| matches!(b, b' ' | b'\t'))
+                            && md[frame.range.end..le]
+                                .bytes()
+                                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                            && is_skip_link(&md[frame.range.start + 1..c], &frame.dest))
+                        .then_some(ls..le)
+                    })
+                    .flatten();
+
+                if let Some(line_range) = standalone_skip {
+                    edits.push((line_range, String::new()));
+                    survived = false;
+                } else if !frame.is_image && frame.had_dropped_image && !frame.has_surviving_content
+                {
+                    if let Some(norm) = norm {
+                        uses.entry(norm).or_insert(false);
+                    }
+                    edits.push((frame.range.clone(), String::new()));
+                    survived = false;
+                } else if !allow {
+                    if let Some(norm) = norm {
+                        uses.entry(norm).or_insert(false);
+                    }
+                    survived = fail_link(&mut edits, close);
+                } else if let Some(norm) = norm {
+                    let ok = resolved_defs.get(&norm).is_some_and(|(_, r)| r.is_some());
+                    uses.entry(norm.clone()).or_insert(false);
+                    if ok {
+                        uses.insert(norm, true);
+                        if !frame.is_image && frame.had_dropped_image {
+                            if let (
+                                Some(c),
+                                LinkType::Collapsed
+                                | LinkType::Shortcut
+                                | LinkType::CollapsedUnknown
+                                | LinkType::ShortcutUnknown,
+                            ) = (close, frame.link_type)
                             {
                                 edits.push((
-                                    (close + 1)..frame.range.end,
-                                    format!("[{}]", &md[frame.range.start + 1..close]),
+                                    (c + 1)..frame.range.end,
+                                    format!("[{}]", &md[frame.range.start + 1..c]),
                                 ));
                             }
-                        } else {
-                            unwrap_link(&mut edits, frame.range.start, close, frame.range.end);
                         }
-                    } else if let Some(rep) =
-                        rewrite_inline_dest(md, close, frame.range.end, &frame.dest, link_base_url)
-                    {
-                        edits.push(((close + 1)..frame.range.end, rep));
                     } else {
-                        unwrap_link(&mut edits, frame.range.start, close, frame.range.end);
+                        survived = fail_link(&mut edits, close);
                     }
+                } else if let Some((c, rep)) = close.and_then(|c| {
+                    rewrite_inline_dest(md, c, frame.range.end, &frame.dest, base).map(|r| (c, r))
+                }) {
+                    edits.push(((c + 1)..frame.range.end, rep));
+                } else {
+                    survived = fail_link(&mut edits, close);
                 }
                 if let Some(parent) = stack.last_mut() {
                     parent.last_inner_end = parent.last_inner_end.max(frame.range.end);
@@ -762,8 +822,8 @@ fn rewrite_markdown_links(
                 }
             }
             _ => {}
-        }
-    }
+        },
+    });
 
     let bytes = md.as_bytes();
     for (norm, (span, replacement)) in resolved_defs {
@@ -799,20 +859,6 @@ fn rewrite_markdown_links(
         }
     }
 
-    if strip_skip_lines {
-        let code_blocks = code_block_ranges(md);
-        let mut offset = 0usize;
-        for raw_line in md.split_inclusive('\n') {
-            let line_start = offset;
-            offset += raw_line.len();
-            if cmark::code_block_at(&code_blocks, line_start).is_none()
-                && is_standalone_markdown_skip_link(raw_line.trim_end_matches(['\r', '\n']))
-            {
-                edits.push((line_start..offset, String::new()));
-            }
-        }
-    }
-
     if edits.is_empty() {
         return md.to_string();
     }
@@ -835,23 +881,10 @@ fn rewrite_markdown_links(
     out
 }
 
-/// Visit inline link (and optionally image) labels and destinations outside code spans,
-/// fenced blocks, and indented code.
-pub(super) fn visit_inline_destinations(
-    markdown: &str,
-    include_images: bool,
-    visit: impl FnMut(&str, &str),
-) {
-    cmark::visit_inline_destinations(markdown, include_images, visit);
-}
+pub(super) use cmark::{collect_defined_ref_labels, visit_inline_destinations};
 
-/// Visit inline link labels and destinations outside code spans, fenced blocks, and indented code.
 pub(crate) fn visit_inline_links(markdown: &str, visit: impl FnMut(&str, &str)) {
     cmark::visit_inline_destinations(markdown, false, visit);
-}
-
-pub(super) fn collect_defined_ref_labels(md: &str) -> HashSet<String> {
-    cmark::collect_defined_ref_labels(md)
 }
 
 pub(super) fn markdown_to_plain_text(md: &str) -> String {
@@ -886,16 +919,46 @@ fn markdown_to_plain_text_into(
     allow_html_reparse: bool,
     out: &mut String,
 ) {
-    let bytes = md.as_bytes();
+    // Escape bare and footnote-style reference definitions (`[status]: PENDING`, `[^1]: note`)
+    // so `pulldown-cmark` preserves them as visible paragraph text instead of swallowing them.
+    let mut working = Cow::Borrowed(md);
+    for _ in 0..4 {
+        let cur = working.as_ref();
+        let mut starts: Vec<usize> = Parser::new_ext(cur, cmark::options())
+            .reference_definitions()
+            .iter()
+            .filter(|(label, def)| {
+                cmark::is_ignored_ref_def(
+                    cur,
+                    label,
+                    &def.dest,
+                    def.title.is_some(),
+                    def.span.clone(),
+                )
+            })
+            .map(|(_, def)| def.span.start)
+            .collect();
+        if starts.is_empty() {
+            break;
+        }
+        starts.sort_unstable();
+        let mut escaped = String::with_capacity(cur.len() + starts.len());
+        let mut pos = 0usize;
+        for s in starts {
+            escaped.push_str(&cur[pos..s]);
+            escaped.push('\\');
+            pos = s;
+        }
+        escaped.push_str(&cur[pos..]);
+        working = Cow::Owned(escaped);
+    }
+
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut pending_item_prefix: Option<String> = None;
-    let mut in_code_block = false;
-    let mut in_table_row = false;
-    let mut table_cell_idx = 0usize;
+    let (mut in_code_block, mut in_table_row, mut table_cell_idx) = (false, false, 0usize);
     let mut autolink_stack: Vec<bool> = Vec::new();
     let mut html_block_buf: Option<String> = None;
-    let mut no_close_script = false;
-    let mut no_close_style = false;
+    let (mut no_close_script, mut no_close_style) = (false, false);
 
     let push_block_sep = |out: &mut String| {
         let trimmed = out.trim_end_matches([' ', '\t', '\r', '\n']);
@@ -910,14 +973,10 @@ fn markdown_to_plain_text_into(
         }
     };
 
-    let mut callback = |broken: pulldown_cmark::BrokenLink<'_>| {
-        defined_refs
-            .contains(&normalize_ref_label(&broken.reference))
-            .then(|| ("".into(), "".into()))
-    };
-    let parser = Parser::new_with_broken_link_callback(md, cmark::options(), Some(&mut callback));
-
-    for (ev, range) in parser.into_offset_iter() {
+    cmark::walk_events(&working, Some(defined_refs), true, &mut |item| {
+        let cmark::WalkItem::Ev(src, ev, range) = item else {
+            return;
+        };
         match ev {
             Event::Start(Tag::HtmlBlock) => html_block_buf = Some(String::new()),
             Event::End(TagEnd::HtmlBlock) => {
@@ -979,16 +1038,12 @@ fn markdown_to_plain_text_into(
                     push_block_sep(out);
                 }
             }
-            Event::End(TagEnd::Heading(_) | TagEnd::Paragraph) => {
-                pending_item_prefix = None;
-            }
+            Event::End(TagEnd::Heading(_) | TagEnd::Paragraph) => pending_item_prefix = None,
             Event::Start(Tag::CodeBlock(_)) => {
                 push_block_sep(out);
                 in_code_block = true;
             }
-            Event::End(TagEnd::CodeBlock) => {
-                in_code_block = false;
-            }
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
             Event::Start(Tag::Link { link_type, .. }) => {
                 let is_auto = matches!(link_type, LinkType::Autolink | LinkType::Email);
                 autolink_stack.push(is_auto);
@@ -1025,8 +1080,7 @@ fn markdown_to_plain_text_into(
                 flush_item_prefix(out, &mut pending_item_prefix);
                 if in_code_block {
                     for line in t.split_inclusive('\n') {
-                        let clean = line.trim_end_matches(['\r', '\n']).trim_end();
-                        out.push_str(clean);
+                        out.push_str(line.trim_end_matches(['\r', '\n']).trim_end());
                         if line.ends_with('\n') {
                             out.push('\n');
                         }
@@ -1039,13 +1093,11 @@ fn markdown_to_plain_text_into(
                 flush_item_prefix(out, &mut pending_item_prefix);
                 out.push_str(&c);
             }
-            Event::SoftBreak | Event::HardBreak => {
-                out.push('\n');
-            }
+            Event::SoftBreak | Event::HardBreak => out.push('\n'),
             Event::Html(h) | Event::InlineHtml(h) => {
                 let prev_is_ident = range.start > 0
                     && matches!(
-                        bytes[range.start - 1],
+                        src.as_bytes()[range.start - 1],
                         b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b':'
                     );
                 if prev_is_ident {
@@ -1063,7 +1115,7 @@ fn markdown_to_plain_text_into(
             }
             _ => {}
         }
-    }
+    });
 }
 
 fn strip_html_or_mdx_to_plain(
@@ -1120,58 +1172,7 @@ fn match_html_or_mdx_tag(
         "a", "abbr", "b", "code", "del", "em", "font", "i", "ins", "kbd", "mark", "q", "s",
         "small", "span", "strong", "sub", "sup", "u",
     ];
-    const BLOCK_HTML_TAGS: &[&str] = &[
-        "article",
-        "aside",
-        "audio",
-        "blockquote",
-        "br",
-        "caption",
-        "center",
-        "col",
-        "colgroup",
-        "dd",
-        "details",
-        "div",
-        "dl",
-        "dt",
-        "figcaption",
-        "figure",
-        "footer",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "header",
-        "hr",
-        "iframe",
-        "img",
-        "li",
-        "main",
-        "nav",
-        "ol",
-        "p",
-        "picture",
-        "pre",
-        "script",
-        "section",
-        "source",
-        "style",
-        "summary",
-        "svg",
-        "table",
-        "tbody",
-        "td",
-        "tfoot",
-        "th",
-        "thead",
-        "tr",
-        "track",
-        "ul",
-        "video",
-    ];
+    const BLOCK_HTML_TAGS: &str = "article aside audio blockquote br caption center col colgroup dd details div dl dt figcaption figure footer h1 h2 h3 h4 h5 h6 header hr iframe img li main nav ol p picture pre script section source style summary svg table tbody td tfoot th thead tr track ul video";
 
     let bytes = s.as_bytes();
     let is_close = bytes.get(1) == Some(&b'/');
@@ -1185,13 +1186,12 @@ fn match_html_or_mdx_tag(
         j += 1;
     }
     let name = &s[name_start..j];
-    let after = *bytes.get(j)?;
-    if !matches!(after, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+    if !matches!(*bytes.get(j)?, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
         return None;
     }
     let lower = name.to_ascii_lowercase();
     let is_inline_html = INLINE_HTML_TAGS.binary_search(&lower.as_str()).is_ok();
-    let is_block_html = !is_inline_html && BLOCK_HTML_TAGS.binary_search(&lower.as_str()).is_ok();
+    let is_block_html = !is_inline_html && BLOCK_HTML_TAGS.split(' ').any(|t| t == lower);
     let is_mdx = first.is_ascii_uppercase()
         && name.bytes().any(|b| b.is_ascii_lowercase())
         && !name.contains('-');
@@ -1215,27 +1215,20 @@ fn match_html_or_mdx_tag(
             None if brace_depth == 0 && b == b'<' => return None,
             None if brace_depth == 0 && b == b'>' => {
                 let mut total = j + 1;
-                if !is_close && matches!(lower.as_str(), "script" | "style") {
-                    let missing = if lower == "script" {
-                        no_close_script
-                    } else {
-                        no_close_style
+                if !is_close {
+                    let close_target: Option<(&mut bool, &[u8])> = match lower.as_str() {
+                        "script" => Some((no_close_script, b"</script>")),
+                        "style" => Some((no_close_style, b"</style>")),
+                        _ => None,
                     };
-                    if !*missing {
-                        let close_pat: &[u8] = if lower == "script" {
-                            b"</script>"
-                        } else {
-                            b"</style>"
-                        };
-                        if let Some(rel) = find_ascii_ci(&bytes[total..], close_pat) {
-                            total += rel + close_pat.len();
-                        } else {
-                            *missing = true;
+                    if let Some((missing, pat)) = close_target.filter(|(m, _)| !**m) {
+                        match find_ascii_ci(&bytes[total..], pat) {
+                            Some(rel) => total += rel + pat.len(),
+                            None => *missing = true,
                         }
                     }
                 }
-                let block_break = is_mdx || !is_inline_html;
-                return Some((total, block_break));
+                return Some((total, is_mdx || !is_inline_html));
             }
             None => {}
         }
@@ -1465,11 +1458,30 @@ fn round5_list_and_continuation_link_rewrite_and_indented_code_text() {
     );
     assert!(!list_plain.content.contains("hidden_wiz"));
 
-    // 3. Standalone skip link detection via pulldown-cmark.
-    assert!(is_standalone_markdown_skip_link("[Skip to content](#main)"));
-    assert!(!is_standalone_markdown_skip_link(
-        "[Skip to content](https://example.org)"
-    ));
+    // 3. Standalone skip links stripped only when genuine top-level Markdown links.
+    let base = Url::parse("https://example.org/").unwrap();
+    assert_eq!(
+        rewrite_markdown_links(
+            "[Skip to content](#main)\nBody",
+            &base,
+            &base,
+            true,
+            true,
+            true
+        ),
+        "Body"
+    );
+    assert_eq!(
+        rewrite_markdown_links(
+            "[Skip to content](https://example.org/)\nBody",
+            &base,
+            &base,
+            true,
+            true,
+            true
+        ),
+        "[Skip to content](https://example.org/)\nBody"
+    );
 }
 
 #[test]
