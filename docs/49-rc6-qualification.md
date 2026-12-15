@@ -1,5 +1,9 @@
 # 49 — Combined rc.6 qualification
 
+**Follow-up.** [The versioned rc.6 record](50-rc6-candidate.md) covers the
+two Linux renderer issues and the new build. The numbers below describe
+the earlier comparison.
+
 **Scope.** The candidate combines [first-session changes](47-rc6-integration.md)
 with article selection (`03f751f`), stricter fixtures (`bb2948b`) and MCP
 cancellation (`bea6a10`). The last test revision is `4ebd871`. All
