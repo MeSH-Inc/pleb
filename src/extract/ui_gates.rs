@@ -1545,6 +1545,11 @@ fn analyze_tree<'a>(
                             m.prose_bytes = bytes;
                             if ctx.in_link {
                                 m.link_text_bytes = bytes;
+                                m.link_text_chars = if text.is_ascii() {
+                                    bytes
+                                } else {
+                                    text.split_whitespace().map(|w| w.chars().count()).sum()
+                                };
                             }
                         }
                     }

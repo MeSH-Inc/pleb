@@ -30,6 +30,7 @@ pub struct DomTextMetrics {
 pub struct NodeMetrics {
     pub prose_bytes: usize,
     pub link_text_bytes: usize,
+    pub link_text_chars: usize,
     pub link_count: usize,
     pub code_bytes: usize,
     pub heading_count: usize,
@@ -1389,6 +1390,7 @@ impl NodeMetrics {
     pub(crate) fn accumulate(&mut self, child: Self) {
         self.prose_bytes += child.prose_bytes;
         self.link_text_bytes += child.link_text_bytes;
+        self.link_text_chars += child.link_text_chars;
         self.link_count += child.link_count;
         self.code_bytes += child.code_bytes;
         self.heading_count += child.heading_count;
@@ -1503,6 +1505,11 @@ fn walk_node_metrics(
                             m.prose_bytes = bytes;
                             if in_link {
                                 m.link_text_bytes = bytes;
+                                m.link_text_chars = if text.is_ascii() {
+                                    bytes
+                                } else {
+                                    text.split_whitespace().map(|w| w.chars().count()).sum()
+                                };
                             }
                         }
                         accumulators[parent_acc_idx].accumulate(m);
@@ -3885,7 +3892,7 @@ fn collect_link_density_prune_ids(
             && matches!(tag, "center" | "span")
             && metrics.get(&node.id()).is_some_and(|m| {
                 m.link_count >= 5
-                    && m.link_text_bytes <= 20 * m.link_count
+                    && m.link_text_chars <= 20 * m.link_count
                     && m.link_text_bytes * 100 > m.prose_bytes * 80
                     && m.heading_count == 0
                     && m.code_bytes == 0
@@ -3908,7 +3915,7 @@ fn collect_link_density_prune_ids(
                     && m.link_count >= min_links
                     && m.prose_bytes > 0
                     && m.link_text_bytes * 100 > m.prose_bytes * 65
-                    && (m.link_text_bytes / m.link_count) <= 32
+                    && m.link_text_chars <= 32 * m.link_count
                 {
                     out.push(node.id());
                     continue;

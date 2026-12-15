@@ -590,6 +590,21 @@ Dev gate against A21 (`8d70e68`, `rc5-hillb2-dev`), 1,497 dev pages (all 16 movi
 
 Condition 6 verdicts: 0 losers, 0 recall regressions, 0 new tail pages. Holdout and open 545 subset deferred to Barrier 2.
 
+### A23. Non-ASCII multi-byte link-length measurement in link-density pruning (2026-12-15)
+
+Pattern (observed on 10 dev article pages and 47 dev clean pages across >10 domains, led in article mode by `46af99ed` `caijing.com.cn` +0.464, `c2e8e4c0` `weather.com.cn` +0.121, `50c37653` `xpgod.com` +0.105, `b5cb3752` `yc.cn` +0.103, `a1b62197` `xbshare.com` +0.099): `collect_link_density_prune_ids` in `src/extract/dom.rs` gated average link length using raw UTF-8 `link_text_bytes` (`<= 20 * link_count` and `/ link_count <= 32`), penalizing 3-byte CJK and 2-byte Arabic/Cyrillic characters by 2–3× so short non-ASCII nav and recirculation link lists escaped pruning. Fix: track `NodeMetrics::link_text_chars` alongside `link_text_bytes` in `src/extract/dom.rs` and `src/extract/ui_gates.rs`, and gate with exact multiplication `link_text_chars <= 20 * link_count` and `link_text_chars <= 32 * link_count` (Attempt 1 used truncating integer division `(link_text_chars / link_count) <= 32`, which pruned `93a8876e`'s 4 `<button>` MCQ options at 32.75 chars/link and failed Condition 5/6; Attempt 2 replaced truncating division with exact `<= 32 * link_count`, matching the `<= 20 * link_count` check directly above it). Fixtures `frontier_non_ascii_link_nav_pruned.html` and inverse guard `frontier_non_ascii_headed_link_list_preserved.html` (both `ratchet`). Net +14 lines.
+
+Dev gate against A22 (`9f1476c`, `rc5-hillc-dev`), 1,497 dev pages:
+
+| Metric | After A22 | After A23 | Delta |
+| :--- | ---: | ---: | :--- |
+| Climb row F1 (`pleb-article-md-renorm`) | 0.7309 | 0.7315 | **+0.0006** `[+0.0001, +0.0015]`; 4 gainers, 0 losers |
+| Climb row Precision / Recall / Tail | 0.6989 / 0.8373 / 120 | 0.6995 / 0.8372 / 120 | +0.0006 / −0.0001 / 120 → 120 |
+| Published row F1 (`pleb-article-md`) | 0.6842 | 0.6848 | **+0.0006** `[+0.0001, +0.0014]`; 2 gainers, 0 losers |
+| Default-scope row F1 (`pleb-clean-md`) | 0.6408 | 0.6431 | **+0.0024** `[+0.0016, +0.0033]`; 17 gainers, 0 losers |
+
+Condition 6 verdicts: 0 pages lost >0.10 F1 or >0.10 recall across all 3 rows, 0 new tail pages (`93a8876e` preserved all 4 MCQ options at 0.964 recall; `f8d16975` moved −0.039 F1 / −0.096 recall while remaining at 0.737 recall). Holdout and open 545 subset deferred to Barrier 2.
+
 
 
 ## Part B — The Field on 2026-12-13
