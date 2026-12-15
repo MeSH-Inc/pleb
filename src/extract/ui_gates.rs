@@ -2480,7 +2480,7 @@ fn round10_capped_reveal_marks_source_incomplete_and_refuses_false_certified_abs
             "format={format:?} expected ui_gates[0].capped == true: {:?}",
             doc.ui_gates
         );
-        assert!(doc.source_incomplete, "format={format:?} {doc:?}");
+        assert!(doc.is_source_incomplete(), "format={format:?} {doc:?}");
         let fr = doc.find_result.as_ref().unwrap();
         assert_eq!(fr.total_matches, 0, "format={format:?} {fr:?}");
         assert!(!fr.complete, "format={format:?} {fr:?}");
@@ -2515,7 +2515,7 @@ fn round10_capped_reveal_marks_source_incomplete_and_refuses_false_certified_abs
         },
     )
     .unwrap();
-    assert!(!doc_32.source_incomplete, "{doc_32:?}");
+    assert!(!doc_32.is_source_incomplete(), "{doc_32:?}");
     let fr_32 = doc_32.find_result.as_ref().unwrap();
     assert!(fr_32.complete, "{fr_32:?}");
     assert!(fr_32.certified_absent, "{fr_32:?}");
@@ -2551,7 +2551,7 @@ fn round10_capped_reveal_marks_source_incomplete_and_refuses_false_certified_abs
         },
     )
     .unwrap();
-    assert!(many_doc.source_incomplete, "{many_doc:?}");
+    assert!(many_doc.is_source_incomplete(), "{many_doc:?}");
     let many_fr = many_doc.find_result.as_ref().unwrap();
     assert!(
         !many_fr.complete && !many_fr.certified_absent,

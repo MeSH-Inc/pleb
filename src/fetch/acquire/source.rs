@@ -526,7 +526,7 @@ async fn raw_source_output(
         options,
     )
     .await?;
-    document.source_incomplete |= enriched.source_incomplete;
+    document.mark_incomplete(enriched.completeness);
     let mut extracted = draft.finish(
         &options.extract,
         options.resources == crate::policy::ResourcePolicy::Manifest,

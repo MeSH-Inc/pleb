@@ -7,8 +7,8 @@ use super::markdown::{compact_markdown, format_destination};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
 use super::xml::{self, XmlElement, XmlNode};
 use super::{
-    ExtractOptions, ExtractedDocument, ExtractedDocumentDraft, ExtractionScope, FeedBoundary,
-    OutputFormat,
+    CompletenessFlags, ExtractOptions, ExtractedDocument, ExtractedDocumentDraft, ExtractionScope,
+    FeedBoundary, OutputFormat,
 };
 
 const MAX_FEED_ITEMS: usize = 50;
@@ -41,15 +41,15 @@ fn extract_feed_inner(
     options: &ExtractOptions,
     fallback_plain: bool,
 ) -> Option<ExtractedDocumentDraft> {
-    let literal = |incomplete| {
+    let literal = |flags| {
         let mut doc = ExtractedDocument::plain(None, body.to_string(), false);
-        doc.source_incomplete = incomplete;
+        doc.mark_incomplete(flags);
         Some(ExtractedDocumentDraft::literal(doc))
     };
     let passthrough =
         options.scope == ExtractionScope::Full || options.format == OutputFormat::Html;
     if passthrough && fallback_plain {
-        return literal(false);
+        return literal(CompletenessFlags::empty());
     }
     let limit = if passthrough {
         0
@@ -62,9 +62,9 @@ fn extract_feed_inner(
         _ => parse_xml_feed(body, limit),
     };
     match parsed {
-        Some(_) if passthrough => literal(false),
+        Some(_) if passthrough => literal(CompletenessFlags::empty()),
         Some(feed) => Some(render_parsed_feed(feed, page_url, options).into()),
-        None if fallback_plain => literal(true),
+        None if fallback_plain => literal(CompletenessFlags::MALFORMED_RECORD),
         None => None,
     }
 }
@@ -131,7 +131,7 @@ fn render_parsed_feed(
     ));
     let markdown = options.format == OutputFormat::Markdown;
     // Fragments are compacted separately so adjacent equal entry titles survive.
-    let (parts, any_omitted) =
+    let (parts, omitted_flags) =
         render_feed_parts(&feed, page_url, &inner, options.find.as_deref(), markdown);
     let header = parts.len() - feed.items.len();
     let mut rendered = String::new();
@@ -197,7 +197,8 @@ fn render_parsed_feed(
     // warrants a warning, even if the user also supplied an entry cap.
     let warning = warning.filter(|_| clipped || options.max_entries.is_none());
     let mut doc = ExtractedDocument::plain(feed.title, rendered, truncated).with_warning(warning);
-    doc.source_incomplete |= feed.incomplete || any_omitted;
+    doc.mark_incomplete_if(feed.incomplete, CompletenessFlags::MALFORMED_RECORD);
+    doc.mark_incomplete(omitted_flags);
     if !options.outline {
         doc.feed_ends = Some(ends);
         doc.next_offset = resume;
@@ -687,7 +688,7 @@ fn render_feed_parts(
     options: &ExtractOptions,
     find_query: Option<&str>,
     markdown: bool,
-) -> (Vec<String>, bool) {
+) -> (Vec<String>, CompletenessFlags) {
     let prefer_full_body = find_query.is_some();
     let strip_concealed = super::strips_concealed_unicode(options);
     let render_body = |body: &FeedBody| {
@@ -701,7 +702,7 @@ fn render_feed_parts(
         s
     };
     let mut parts = Vec::new();
-    let mut any_omitted = false;
+    let mut flags = CompletenessFlags::empty();
     if let Some(title) = &feed.title {
         parts.push(if markdown {
             format!("# {}", super::escape_md_link_brackets(title))
@@ -727,12 +728,16 @@ fn render_feed_parts(
             });
         let (rendered_body, omitted_full) =
             select_and_render_item_body(item, markdown, find_query, render_body);
-        any_omitted |= omitted_full;
+        if omitted_full {
+            flags |= CompletenessFlags::ALTERNATE_OMITTED;
+        }
         let final_body = if rendered_body.is_empty() || prefer_full_body {
             rendered_body
         } else {
             let (ex, cut) = excerpt(rendered_body, markdown);
-            any_omitted |= cut;
+            if cut {
+                flags |= CompletenessFlags::EXCERPT_CLIPPED;
+            }
             ex
         };
 
@@ -765,7 +770,7 @@ fn render_feed_parts(
         }
     }
 
-    (parts, any_omitted)
+    (parts, flags)
 }
 
 fn clean_fragment(
@@ -1279,7 +1284,7 @@ mod tests {
         )
         .unwrap();
         assert!(!ordinary.truncated);
-        assert!(ordinary.source_incomplete);
+        assert!(ordinary.is_source_incomplete());
         assert!(!ordinary.content.contains("deep_needle_past_360"));
 
         // 2. Direct `extract_feed` with `--find` and tight `--max-bytes` neither pre-clips entries
@@ -1290,7 +1295,7 @@ mod tests {
             ..Default::default()
         };
         let raw_find = extract_feed(&rss, &url, Some("application/rss+xml"), &find_opts).unwrap();
-        assert!(!raw_find.source_incomplete);
+        assert!(!raw_find.is_source_incomplete());
         assert!(raw_find.content.contains("deep_needle_past_360"));
 
         // End-to-end `extract_document` finds the needle past byte 360 and bounds output to max_bytes.
@@ -1423,7 +1428,7 @@ mod tests {
             )
             .unwrap();
             assert!(
-                ordinary.source_incomplete,
+                ordinary.is_source_incomplete(),
                 "{mime}: expected source_incomplete when full body omitted"
             );
             assert!(
@@ -1538,7 +1543,7 @@ mod tests {
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(!dtd_doc.source_incomplete);
+        assert!(!dtd_doc.is_source_incomplete());
         assert!(dtd_doc.content.contains("Alpha") && dtd_doc.content.contains("Body text."));
 
         // 2. Truncated/unclosed CDATA or unclosed tags mark `source_incomplete` so `--find`
@@ -1558,7 +1563,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(doc.source_incomplete, "broken={broken}");
+            assert!(doc.is_source_incomplete(), "broken={broken}");
             let fr = doc.find_result.as_ref().unwrap();
             assert_eq!(fr.total_matches, 0);
             assert!(!fr.certified_absent, "broken={broken}");
@@ -1758,7 +1763,7 @@ mod tests {
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(flipped_ordinary.source_incomplete);
+        assert!(flipped_ordinary.is_source_incomplete());
 
         // 3. `is_parseable_feed` rejects mismatched/unclosed child tags while direct `extract_feed` recovers.
         let malformed_atom = "<feed><entry></feed>";
@@ -1777,7 +1782,7 @@ mod tests {
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(recovered.source_incomplete);
+        assert!(recovered.is_source_incomplete());
     }
 
     #[test]
@@ -1816,7 +1821,7 @@ mod tests {
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(ordinary_diff.source_incomplete);
+        assert!(ordinary_diff.is_source_incomplete());
 
         // True duplicate stays deduplicated cleanly.
         let dup_atom = r#"<?xml version="1.0"?>
@@ -1864,7 +1869,7 @@ More details.</content>
         .unwrap();
         assert!(rss_ordinary.content.contains("Release notes"));
         assert!(!rss_ordinary.content.contains("embargo"));
-        assert!(rss_ordinary.source_incomplete);
+        assert!(rss_ordinary.is_source_incomplete());
 
         let rss_find = crate::extract::extract_document(
             rss_both,
@@ -1899,7 +1904,7 @@ More details.</content>
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(!rss_cov_ordinary.source_incomplete);
+        assert!(!rss_cov_ordinary.is_source_incomplete());
 
         // 3. Concatenated XML roots / trailing junk are rejected by `is_parseable_feed`
         //    and flagged `source_incomplete`, while trailing comments/PIs remain valid.
@@ -1915,7 +1920,7 @@ More details.</content>
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(recovered_concat.source_incomplete);
+        assert!(recovered_concat.is_source_incomplete());
 
         assert!(!is_parseable_feed(
             "<rss><channel><title>A</title></channel></rss>trailing",
@@ -1955,7 +1960,7 @@ More details.</content>
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(!wp_ordinary.source_incomplete, "{wp_ordinary:?}");
+        assert!(!wp_ordinary.is_source_incomplete(), "{wp_ordinary:?}");
         assert_eq!(wp_ordinary.content.matches("Hello").count(), 1);
         assert!(wp_ordinary
             .content
@@ -1993,7 +1998,7 @@ More details.</content>
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(json_ordinary.source_incomplete);
+        assert!(json_ordinary.is_source_incomplete());
         assert!(json_ordinary.content.contains("Release notes."));
         assert!(!json_ordinary.content.contains("555-0199"));
 
@@ -2029,7 +2034,7 @@ More details.</content>
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(!json_equiv_ord.source_incomplete);
+        assert!(!json_equiv_ord.is_source_incomplete());
         let json_equiv_find = crate::extract::extract_document(
             &json_equiv,
             &url,
@@ -2094,7 +2099,7 @@ More details.</content>
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(!multi_ord.source_incomplete, "{multi_ord:?}");
+        assert!(!multi_ord.is_source_incomplete(), "{multi_ord:?}");
         assert_eq!(multi_ord.content.matches("Second paragraph").count(), 1);
         let multi_find = crate::extract::extract_document(
             &json_multi,
@@ -2138,7 +2143,10 @@ More details.</content>
                 &ExtractOptions::default(),
             )
             .unwrap();
-            assert!(!wp_ord.source_incomplete, "teaser={teaser:?} {wp_ord:?}");
+            assert!(
+                !wp_ord.is_source_incomplete(),
+                "teaser={teaser:?} {wp_ord:?}"
+            );
             let wp_find = crate::extract::extract_document(
                 &wp_rss,
                 &url,
@@ -2200,7 +2208,7 @@ More details.</content>
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(dl_ord.source_incomplete);
+        assert!(dl_ord.is_source_incomplete());
         let dl_find = crate::extract::extract_document(
             distinct_link,
             &url,
@@ -2234,7 +2242,10 @@ More details.</content>
                 &ExtractOptions::default(),
             )
             .unwrap();
-            assert!(img_ord.source_incomplete, "alt={alt_attr:?} {img_ord:?}");
+            assert!(
+                img_ord.is_source_incomplete(),
+                "alt={alt_attr:?} {img_ord:?}"
+            );
             let img_find = crate::extract::extract_document(
                 &distinct_img,
                 &url,
@@ -2343,7 +2354,7 @@ More details.</content>
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(cpp_ord.source_incomplete, "{cpp_ord:?}");
+        assert!(cpp_ord.is_source_incomplete(), "{cpp_ord:?}");
         let cpp_find = crate::extract::extract_document(
             &json_cpp,
             &url,
@@ -2377,7 +2388,7 @@ More details.</content>
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(apo_ord.source_incomplete, "{apo_ord:?}");
+        assert!(apo_ord.is_source_incomplete(), "{apo_ord:?}");
         let apo_find = crate::extract::extract_document(
             rss_apostrophe,
             &url,
@@ -2421,7 +2432,7 @@ More details.</content>
                 &ExtractOptions::default(),
             )
             .unwrap();
-            assert!(ord.source_incomplete, "query={query} {ord:?}");
+            assert!(ord.is_source_incomplete(), "query={query} {ord:?}");
             let found = crate::extract::extract_document(
                 &body,
                 &url,
@@ -2467,7 +2478,7 @@ More details.</content>
                 &ExtractOptions::default(),
             )
             .unwrap();
-            assert!(!ord.source_incomplete, "teaser={teaser:?} {ord:?}");
+            assert!(!ord.is_source_incomplete(), "teaser={teaser:?} {ord:?}");
         }
     }
 
@@ -2494,7 +2505,7 @@ More details.</content>
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(!blocks_ord.source_incomplete, "{blocks_ord:?}");
+        assert!(!blocks_ord.is_source_incomplete(), "{blocks_ord:?}");
         let blocks_find = crate::extract::extract_document(
             rss_blocks,
             &url,
@@ -2505,7 +2516,7 @@ More details.</content>
             },
         )
         .unwrap();
-        assert!(!blocks_find.source_incomplete, "{blocks_find:?}");
+        assert!(!blocks_find.is_source_incomplete(), "{blocks_find:?}");
         assert_eq!(
             blocks_find.find_result.as_ref().unwrap().total_matches,
             1,
@@ -2531,7 +2542,7 @@ More details.</content>
             &ExtractOptions::default(),
         )
         .unwrap();
-        assert!(!table_ord.source_incomplete, "{table_ord:?}");
+        assert!(!table_ord.is_source_incomplete(), "{table_ord:?}");
 
         // 2. Tagless HTML entities in WordPress/Hugo/Jekyll teasers decode cleanly in Markdown
         //    and plain-text outputs, match decoded `--find` queries, and deduplicate teasers.
@@ -2561,7 +2572,7 @@ More details.</content>
                 },
             )
             .unwrap();
-            assert!(!doc.source_incomplete, "fmt={fmt:?} {doc:?}");
+            assert!(!doc.is_source_incomplete(), "fmt={fmt:?} {doc:?}");
             assert!(
                 doc.content.contains("We can\u{2019}t ship"),
                 "fmt={fmt:?} {}",

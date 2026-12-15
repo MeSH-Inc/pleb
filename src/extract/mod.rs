@@ -417,6 +417,25 @@ pub struct WholeDocFocusSnapshot {
     authenticated: bool,
 }
 
+bitflags::bitflags! {
+    /// Structured ledger of source-fidelity losses incurred during acquisition or extraction.
+    /// Any non-empty flag set invalidates `--find` absence certification and whole-document
+    /// `--focus` absence claims even when `truncated` is `false`.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct CompletenessFlags: u16 {
+        const UPSTREAM_CLIPPED   = 1 << 0;
+        const REVEAL_CAPPED      = 1 << 1;
+        const MALFORMED_RECORD   = 1 << 2;
+        const ALTERNATE_OMITTED  = 1 << 3;
+        const LOSSY_DECODE       = 1 << 4;
+        const ROW_CAP_TRUNCATED  = 1 << 5;
+        const SCANNED_PDF_PAGES  = 1 << 6;
+        const INCOMPLETE_SHELL   = 1 << 7;
+        const TRANSCRIPT_OMITTED = 1 << 8;
+        const EXCERPT_CLIPPED    = 1 << 9;
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDocument {
     pub focus_outcome: Option<FocusOutcome>,
@@ -432,10 +451,10 @@ pub struct ExtractedDocument {
     pub published_date: Option<String>,
     pub content: String,
     pub truncated: bool,
-    /// Set when extraction lost source fidelity (e.g. excerpted feed bodies, failed/scanned
-    /// PDF pages, or lossy/unsupported charset decoding) even when `truncated` is `false`.
+    /// Structured ledger of source-fidelity losses (excerpted feed bodies, failed/scanned
+    /// PDF pages, lossy charset decoding, capped reveals, etc.) even when `truncated` is `false`.
     #[doc(hidden)]
-    pub source_incomplete: bool,
+    pub completeness: CompletenessFlags,
     pub next_offset: Option<usize>,
     /// Complete rendered feed part boundaries, for subsequent wire cuts.
     pub feed_ends: Option<Vec<crate::extract::FeedBoundary>>,
@@ -465,11 +484,29 @@ pub fn format_provenance_line(
 }
 
 impl ExtractedDocument {
+    /// Returns `true` when any source-fidelity loss flag has been recorded.
+    pub fn is_source_incomplete(&self) -> bool {
+        !self.completeness.is_empty()
+    }
+
+    /// Record one or more source-fidelity loss flags into the completeness ledger.
+    pub fn mark_incomplete(&mut self, flags: CompletenessFlags) {
+        self.completeness |= flags;
+    }
+
+    /// Conditionally record completeness flags when `cond` holds.
+    pub fn mark_incomplete_if(&mut self, cond: bool, flags: CompletenessFlags) {
+        if cond {
+            self.completeness |= flags;
+        }
+    }
+
     /// Attach acquisition provenance to `find_result` and keep 0-match absence
     /// message text aligned with `certified_absent` (e.g. on `IncompleteShell` or
     /// truncated upstream acquisitions).
     pub fn finalize_find_provenance(&mut self, digest: String, source_complete: bool) {
-        let effective_complete = source_complete && !self.source_incomplete;
+        self.mark_incomplete_if(!source_complete, CompletenessFlags::INCOMPLETE_SHELL);
+        let effective_complete = self.completeness.is_empty();
         if let Some(ref mut find_result) = self.find_result {
             let prev_certified = find_result.certified_absent;
             find_result.finalize_provenance(digest, effective_complete);
@@ -494,7 +531,8 @@ impl ExtractedDocument {
     /// Downgrade whole-document `--focus` absence wording when upstream acquisition
     /// or extraction was incomplete so callers never claim absence from the entire document.
     pub fn finalize_focus_provenance(&mut self, source_complete: bool) {
-        if source_complete && !self.source_incomplete {
+        self.mark_incomplete_if(!source_complete, CompletenessFlags::INCOMPLETE_SHELL);
+        if self.completeness.is_empty() {
             return;
         }
         if let Some(snapshot) = self.whole_doc_focus_absent.take() {
@@ -731,12 +769,13 @@ pub(crate) fn extract_document_bytes_draft(
     } else {
         extract(&decoded)?
     };
-    if lossy_decode {
-        draft.document.source_incomplete = true;
-    }
+    draft
+        .document
+        .mark_incomplete_if(lossy_decode, CompletenessFlags::LOSSY_DECODE);
     if let Some(data_format) = oversized_data {
         let doc = &mut draft.document;
         doc.truncated = true;
+        doc.mark_incomplete(CompletenessFlags::UPSTREAM_CLIPPED);
         let size_warning = data::DataWarningKind::InputTooLarge.message(data_format);
         doc.warning = Some(match doc.warning.take() {
             Some(prev) if prev.contains(&size_warning) => prev,
@@ -1364,7 +1403,11 @@ fn extract_document_parsed_inner(
         resources,
         tools,
         ui_gates,
-        source_incomplete: reveal_capped,
+        completeness: if reveal_capped {
+            CompletenessFlags::REVEAL_CAPPED
+        } else {
+            CompletenessFlags::empty()
+        },
         ..ExtractedDocument::default()
     }
     .into())
@@ -1508,17 +1551,10 @@ pub fn merge_revealed_panels(
             "<!doctype html><html><body><main>{}</main></body></html>",
             snap.html
         );
-        let panel_content = if format == OutputFormat::Html {
-            let (pruned, panel_resources) =
-                dom::ParsedHtml::parse(&wrapped).into_sanitized_html_fragment(base_url);
-            for res in panel_resources {
-                if seen_res_ids.insert(res.identifier.clone()) {
-                    doc.resources.push(res);
-                }
-            }
-            pruned
+        let (panel_content, panel_resources) = if format == OutputFormat::Html {
+            dom::ParsedHtml::parse(&wrapped).into_sanitized_html_fragment(base_url)
         } else {
-            let Ok(mut panel_doc) = extract_document_parsed(
+            let Ok(panel_doc) = extract_document_parsed(
                 &wrapped,
                 None,
                 base_url,
@@ -1527,13 +1563,13 @@ pub fn merge_revealed_panels(
             ) else {
                 continue;
             };
-            for res in panel_doc.resources.drain(..) {
-                if seen_res_ids.insert(res.identifier.clone()) {
-                    doc.resources.push(res);
-                }
-            }
-            panel_doc.content
+            (panel_doc.content, panel_doc.resources)
         };
+        for res in panel_resources {
+            if seen_res_ids.insert(res.identifier.clone()) {
+                doc.resources.push(res);
+            }
+        }
         let body = panel_content.trim();
         if body.is_empty() {
             continue;
@@ -1566,10 +1602,7 @@ pub fn merge_revealed_panels(
                 appended.push_str(&format!("\n\n[{heading}]\n\n{body}"));
             }
             OutputFormat::Html => {
-                let escaped_h = heading
-                    .replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;");
+                let escaped_h = quick_xml::escape::partial_escape(&heading);
                 appended.push_str(&format!(
                     "\n<section data-pleb-revealed=\"true\"><h{level}>{escaped_h}</h{level}>\n{body}\n</section>"
                 ));
@@ -1578,15 +1611,20 @@ pub fn merge_revealed_panels(
         }
     }
 
-    if !appended.is_empty() {
-        let trimmed = appended.trim();
-        if !doc.content.trim().is_empty() {
-            doc.content.push_str("\n\n");
-        }
-        doc.content.push_str(trimmed);
-    }
-
+    append_markdown_block(&mut doc.content, &appended);
+    doc.mark_incomplete_if(reveal_capped, CompletenessFlags::REVEAL_CAPPED);
     reconcile_revealed_gates(&mut doc.ui_gates, &revealed_gate_labels, reveal_capped);
+}
+
+fn append_markdown_block(content: &mut String, block: &str) {
+    let trimmed = block.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !content.trim().is_empty() {
+        content.push_str("\n\n");
+    }
+    content.push_str(trimmed);
 }
 
 /// Finalize an extracted document by appending optional resource/tool manifests before running
@@ -1624,29 +1662,25 @@ fn finalize_document(
     let preselected_union = matches!(selection, AppliedSelection::MultiSection(_));
     let skip_manifests = preselected_union || options.find.is_some();
     if append_resources_manifest && !skip_manifests && !doc.resources.is_empty() {
-        let manifest = resources::format_resource_manifest_markdown(&doc.resources);
-        if !manifest.trim().is_empty() {
-            if !doc.content.trim().is_empty() {
-                doc.content.push_str("\n\n");
-            }
-            doc.content.push_str(manifest.trim());
-        }
+        append_markdown_block(
+            &mut doc.content,
+            &resources::format_resource_manifest_markdown(&doc.resources),
+        );
     }
     if append_tools_manifest && !skip_manifests && !doc.tools.is_empty() {
-        let manifest = webmcp::format_webmcp_manifest_markdown(&doc.tools);
-        if !manifest.trim().is_empty() {
-            if !doc.content.trim().is_empty() {
-                doc.content.push_str("\n\n");
-            }
-            doc.content.push_str(manifest.trim());
-        }
+        append_markdown_block(
+            &mut doc.content,
+            &webmcp::format_webmcp_manifest_markdown(&doc.tools),
+        );
     }
     sanitize_extracted_document(doc, options);
     let literal_source = matches!(selection, AppliedSelection::LiteralSource);
     let is_markdown = options.format == OutputFormat::Markdown && !literal_source;
-    let source_truncated = doc.truncated
-        || doc.source_incomplete
-        || matches!(selection, AppliedSelection::Rows { .. });
+    doc.mark_incomplete_if(
+        matches!(selection, AppliedSelection::Rows { .. }),
+        CompletenessFlags::ROW_CAP_TRUNCATED,
+    );
+    let source_truncated = doc.truncated || doc.is_source_incomplete();
     if let Some(query) = options.find.as_deref() {
         let outcome = focus::apply_find(
             &doc.content,
@@ -1872,22 +1906,12 @@ fn sanitize_extracted_document(doc: &mut ExtractedDocument, options: &ExtractOpt
     if strips_concealed_unicode(options) {
         strip_concealed_unicode(&mut doc.content);
         sanitize_title_field(&mut doc.title);
-        if let Some(author) = &mut doc.author {
-            strip_concealed_unicode(author);
-            if author.trim().is_empty() {
-                doc.author = None;
-            }
-        }
-        if let Some(published_date) = &mut doc.published_date {
-            strip_concealed_unicode(published_date);
-            if published_date.trim().is_empty() {
-                doc.published_date = None;
-            }
-        }
-        if let Some(warning) = &mut doc.warning {
-            strip_concealed_unicode(warning);
-            if warning.trim().is_empty() {
-                doc.warning = None;
+        for field in [&mut doc.author, &mut doc.published_date, &mut doc.warning] {
+            if let Some(val) = field {
+                strip_concealed_unicode(val);
+                if val.trim().is_empty() {
+                    *field = None;
+                }
             }
         }
     }
@@ -2139,16 +2163,25 @@ fn project_document(
     }
 
     let working_str = content;
-    let mut start = options.offset;
+    let mut start = if options.offset >= working_str.len() {
+        working_str.len()
+    } else {
+        ceil_char_boundary(working_str, options.offset)
+    };
     if start >= working_str.len() {
-        let warning = warning.or_else(|| {
-            (start > 0 && !working_str.is_empty()).then(|| {
-                format!(
-                    "offset {start} exceeds extracted content length ({} bytes)",
-                    working_str.len()
-                )
-            })
-        });
+        let exceeded = options.offset > 0 && !working_str.is_empty();
+        let warn_msg = || {
+            format!(
+                "offset {} exceeds extracted content length ({} bytes)",
+                options.offset,
+                working_str.len()
+            )
+        };
+        let warning = if options.offset < working_str.len() {
+            Some(warn_msg())
+        } else {
+            warning.or_else(|| exceeded.then(warn_msg))
+        };
         return ProjectionResult {
             content: String::new(),
             truncated: false,
@@ -2159,24 +2192,6 @@ fn project_document(
                 source_bytes: 0,
             },
             warning,
-        };
-    }
-    start = ceil_char_boundary(working_str, start);
-    if start >= working_str.len() {
-        return ProjectionResult {
-            content: String::new(),
-            truncated: false,
-            next_offset: None,
-            slice_origin: SliceOrigin {
-                start_offset: working_str.len(),
-                prefix_bytes: 0,
-                source_bytes: 0,
-            },
-            warning: Some(format!(
-                "offset {} exceeds extracted content length ({} bytes)",
-                options.offset,
-                working_str.len()
-            )),
         };
     }
 
@@ -2280,41 +2295,48 @@ fn project_document(
                 warning,
             }
         }
-        Some(max) if is_markdown => {
-            let (out, trunc, resume, delivered, prefix_bytes) =
-                if let Some(fp) = fence_prefix.as_deref() {
-                    let prefixed = format!("{fp}{rem}");
-                    let (out, trunc, resume, delivered) =
-                        markdown::truncate_markdown_with_source(&prefixed, max);
-                    if trunc && delivered <= fp.len() {
-                        let empty_out = if max <= TRUNCATED_SUFFIX.len() {
-                            String::new()
-                        } else {
-                            let trimmed = TRUNCATED_SUFFIX.trim_start_matches('\n');
-                            trimmed[..floor_char_boundary(trimmed, max)].to_string()
-                        };
-                        (empty_out, true, 0, 0, 0)
+        Some(max) => {
+            let (out, trunc, resume, delivered, prefix_bytes) = if !is_markdown {
+                let (out, trunc, resume, delivered) = truncate_utf8_with_source(rem, max);
+                (out, trunc, resume, delivered, 0)
+            } else if let Some(fp) = fence_prefix.as_deref() {
+                let prefixed = format!("{fp}{rem}");
+                let (out, trunc, resume, delivered) =
+                    markdown::truncate_markdown_with_source(&prefixed, max);
+                if trunc && delivered <= fp.len() {
+                    let empty_out = if max <= TRUNCATED_SUFFIX.len() {
+                        String::new()
                     } else {
-                        (
-                            out,
-                            trunc,
-                            map_pos(resume.saturating_sub(fp.len()), true),
-                            map_pos(delivered.saturating_sub(fp.len()), false),
-                            delivered.min(fp.len()),
-                        )
-                    }
-                } else {
-                    let (out, trunc, resume, delivered) = if options.focus.is_some() {
-                        markdown::truncate_focused_markdown(rem, max)
-                    } else {
-                        markdown::truncate_markdown_with_source(rem, max)
+                        let trimmed = TRUNCATED_SUFFIX.trim_start_matches('\n');
+                        trimmed[..floor_char_boundary(trimmed, max)].to_string()
                     };
-                    (out, trunc, resume, delivered, 0)
+                    (empty_out, true, 0, 0, 0)
+                } else {
+                    (
+                        out,
+                        trunc,
+                        map_pos(resume.saturating_sub(fp.len()), true),
+                        map_pos(delivered.saturating_sub(fp.len()), false),
+                        delivered.min(fp.len()),
+                    )
+                }
+            } else {
+                let (out, trunc, resume, delivered) = if options.focus.is_some() {
+                    markdown::truncate_focused_markdown(rem, max)
+                } else {
+                    markdown::truncate_markdown_with_source(rem, max)
                 };
+                (out, trunc, resume, delivered, 0)
+            };
             let next_offset =
                 (trunc && delivered > 0 && resume > 0 && start + resume < working_str.len())
                     .then_some(start + resume);
-            if trunc && delivered == 0 && warning.is_none() && options.focus.is_none() {
+            if is_markdown
+                && trunc
+                && delivered == 0
+                && warning.is_none()
+                && options.focus.is_none()
+            {
                 warning = Some(format!(
                     "No source bytes fit. Raise --max-bytes above {max} or use --scope full."
                 ));
@@ -2326,23 +2348,6 @@ fn project_document(
                 slice_origin: SliceOrigin {
                     start_offset: start,
                     prefix_bytes,
-                    source_bytes: delivered,
-                },
-                warning,
-            }
-        }
-        Some(max) => {
-            let (out, trunc, resume, delivered) = truncate_utf8_with_source(rem, max);
-            let next_offset =
-                (trunc && delivered > 0 && resume > 0 && start + resume < working_str.len())
-                    .then_some(start + resume);
-            ProjectionResult {
-                content: out,
-                truncated: trunc,
-                next_offset,
-                slice_origin: SliceOrigin {
-                    start_offset: start,
-                    prefix_bytes: 0,
                     source_bytes: delivered,
                 },
                 warning,
@@ -3480,7 +3485,10 @@ fn completeness_honesty_for_lossy_charset_and_focus_provenance() {
         },
     )
     .unwrap();
-    assert!(find_doc.source_incomplete);
+    assert!(find_doc.is_source_incomplete());
+    assert!(find_doc
+        .completeness
+        .contains(CompletenessFlags::LOSSY_DECODE));
     let fr = find_doc.find_result.as_ref().unwrap();
     assert!(!fr.complete && !fr.certified_absent);
     assert!(find_doc.content.contains("absence not certified"));
@@ -3495,7 +3503,10 @@ fn completeness_honesty_for_lossy_charset_and_focus_provenance() {
         },
     )
     .unwrap();
-    assert!(focus_doc.source_incomplete);
+    assert!(focus_doc.is_source_incomplete());
+    assert!(focus_doc
+        .completeness
+        .contains(CompletenessFlags::LOSSY_DECODE));
     assert_eq!(focus_doc.focus_outcome, Some(FocusOutcome::MissingLiteral));
     let focus_warn = focus_doc.warning.as_deref().unwrap_or("");
     assert!(
@@ -3517,7 +3528,7 @@ fn completeness_honesty_for_lossy_charset_and_focus_provenance() {
         },
     )
     .unwrap();
-    assert!(!ascii_find.source_incomplete);
+    assert!(!ascii_find.is_source_incomplete());
     assert!(ascii_find.find_result.as_ref().unwrap().certified_absent);
 
     // `finalize_focus_provenance(false)` downgrades whole-document absence wording.
@@ -3759,4 +3770,61 @@ fn round9_offset_landing_on_list_continuation_fence_opener_preserves_preamble() 
         "prose link after closed fence must still be stripped under --no-links:\n{}",
         reextracted.content
     );
+}
+
+#[test]
+fn wave4_completeness_ledger_records_exact_loss_reasons() {
+    let url = ::url::Url::parse("https://example.org/ledger").unwrap();
+
+    // 1. Excerpted feed entry sets EXCERPT_CLIPPED, and omitted alternate sets ALTERNATE_OMITTED.
+    let long_body = "Long release notes body explaining transport details. ".repeat(12);
+    let atom = format!(
+        "<feed><title>Feed</title><entry><title>Item</title>\
+         <summary>{long_body}</summary><content>Distinct full content body.</content></entry></feed>"
+    );
+    let doc = extract_document(
+        &atom,
+        &url,
+        Some("application/atom+xml"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(doc
+        .completeness
+        .contains(CompletenessFlags::EXCERPT_CLIPPED));
+    assert!(doc
+        .completeness
+        .contains(CompletenessFlags::ALTERNATE_OMITTED));
+
+    // 2. Malformed XML feed sets MALFORMED_RECORD.
+    let broken = extract_document(
+        "<feed><title>ok</TITLE></feed>",
+        &url,
+        Some("application/atom+xml"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(broken
+        .completeness
+        .contains(CompletenessFlags::MALFORMED_RECORD));
+
+    // 3. NDJSON with skipped bad line sets MALFORMED_RECORD; finalize_find_provenance(false) sets INCOMPLETE_SHELL.
+    let mut ndjson = extract_document(
+        "{\"a\":1}\nnot-json\n{\"a\":2}\n",
+        &url,
+        Some("application/x-ndjson"),
+        &ExtractOptions {
+            find: Some("missing".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(ndjson
+        .completeness
+        .contains(CompletenessFlags::MALFORMED_RECORD));
+    assert!(!ndjson.find_result.as_ref().unwrap().certified_absent);
+    ndjson.finalize_find_provenance("deadbeef".into(), false);
+    assert!(ndjson
+        .completeness
+        .contains(CompletenessFlags::INCOMPLETE_SHELL));
 }

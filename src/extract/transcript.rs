@@ -173,16 +173,17 @@ pub fn extract_transcript(body: &str, options: &ExtractOptions) -> Result<Extrac
     if options.scope == ExtractionScope::Full || options.format == OutputFormat::Html {
         return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     }
-    let (cleaned, source_incomplete) =
+    let (cleaned, incomplete) =
         match parse_transcript(body, options.format == OutputFormat::Markdown) {
             Some(parsed) => (parsed.text, parsed.incomplete),
             None => (String::new(), true),
         };
-    Ok(ExtractedDocument {
+    let mut doc = ExtractedDocument {
         transcript: true,
-        source_incomplete,
         ..ExtractedDocument::plain(None, cleaned, false)
-    })
+    };
+    doc.mark_incomplete_if(incomplete, super::CompletenessFlags::MALFORMED_RECORD);
+    Ok(doc)
 }
 
 pub(crate) fn extract_validated_transcript(
@@ -212,12 +213,16 @@ pub(crate) fn extract_validated_transcript(
     } else {
         parsed.text
     };
-    let doc = super::ExtractedDocumentDraft::from(ExtractedDocument {
+    let mut raw = ExtractedDocument {
         transcript: !is_passthrough,
-        source_incomplete: lossy_decode || (!is_passthrough && parsed.incomplete),
         ..ExtractedDocument::plain(None, content, false)
-    })
-    .finalize(options, false, false);
+    };
+    raw.mark_incomplete_if(lossy_decode, super::CompletenessFlags::LOSSY_DECODE);
+    raw.mark_incomplete_if(
+        !is_passthrough && parsed.incomplete,
+        super::CompletenessFlags::MALFORMED_RECORD,
+    );
+    let doc = super::ExtractedDocumentDraft::from(raw).finalize(options, false, false);
     (!doc.content.trim().is_empty()).then_some((doc, parsed.format))
 }
 
@@ -817,7 +822,7 @@ REGION\n";
         let cr_vtt = "WEBVTT\r\r00:00:01.000 --> 00:00:03.000\r<v Alice>CR-only line\r";
         let doc = extract_transcript(cr_vtt, &opts).unwrap();
         assert_eq!(doc.content, "[00:01] **[Alice]:** CR-only line");
-        assert!(!doc.source_incomplete);
+        assert!(!doc.is_source_incomplete());
         assert!(octet_transcript("/talk.vtt", cr_vtt.as_bytes()));
 
         let cr_srt = "1\r00:00:02,000 --> 00:00:04,000\rCR-only SRT\r";
@@ -826,12 +831,12 @@ REGION\n";
                 .expect("CR-only SRT must parse");
         assert_eq!(fmt, DetectedTranscriptFormat::Srt);
         assert_eq!(srt_doc.content, "[00:02] CR-only SRT");
-        assert!(!srt_doc.source_incomplete);
+        assert!(!srt_doc.is_source_incomplete());
         assert!(octet_transcript("/talk.srt", cr_srt.as_bytes()));
 
         let unparsed = extract_transcript("WEBVTT\n\nNo timing lines here\n", &opts).unwrap();
         assert!(unparsed.content.is_empty());
-        assert!(unparsed.source_incomplete);
+        assert!(unparsed.is_source_incomplete());
     }
 
     #[test]
@@ -843,7 +848,7 @@ REGION\n";
         let direct = extract_transcript(srt, &opts).unwrap();
         assert_eq!(direct.content, "[00:01] First");
         assert!(
-            direct.source_incomplete,
+            direct.is_source_incomplete(),
             "malformed second cue must mark extract_transcript incomplete"
         );
 
@@ -853,7 +858,7 @@ REGION\n";
         assert_eq!(fmt, DetectedTranscriptFormat::Srt);
         assert_eq!(validated.content, "[00:01] First");
         assert!(
-            validated.source_incomplete,
+            validated.is_source_incomplete(),
             "malformed second cue must mark extract_validated_transcript incomplete"
         );
 
@@ -877,13 +882,13 @@ REGION\n";
         let orphan_vtt = "WEBVTT\n\nStray dropped line\n\n00:00:01.000 --> 00:00:02.000\nKept\n";
         let orphan_doc = extract_transcript(orphan_vtt, &opts).unwrap();
         assert_eq!(orphan_doc.content, "[00:01] Kept");
-        assert!(orphan_doc.source_incomplete);
+        assert!(orphan_doc.is_source_incomplete());
 
         // Literal `-->` inside an active cue payload (e.g. an HTML comment) must stay intact and complete.
         let arrow_in_cue = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\ncfg = '<!-- needle -->'\n";
         let arrow_doc = extract_transcript(arrow_in_cue, &opts).unwrap();
         assert_eq!(arrow_doc.content, "[00:01] cfg = '<!-- needle -->'");
-        assert!(!arrow_doc.source_incomplete);
+        assert!(!arrow_doc.is_source_incomplete());
 
         // Inverse: valid WebVTT with header metadata, NOTE/STYLE/REGION blocks, and cue IDs stays complete.
         let valid_vtt = "WEBVTT - Intro\nKind: captions\nLanguage: en\n\n\
@@ -893,10 +898,10 @@ REGION\n";
                          cue-1\n00:00:01.000 --> 00:00:02.000\nHello world\n";
         let valid_direct = extract_transcript(valid_vtt, &opts).unwrap();
         assert_eq!(valid_direct.content, "[00:01] Hello world");
-        assert!(!valid_direct.source_incomplete);
+        assert!(!valid_direct.is_source_incomplete());
         let (valid_checked, _) =
             extract_validated_transcript(valid_vtt.as_bytes(), Some("text/vtt"), &opts).unwrap();
-        assert!(!valid_checked.source_incomplete);
+        assert!(!valid_checked.is_source_incomplete());
         let vtt_url = ::url::Url::parse("https://example.org/captions.vtt").unwrap();
         let valid_find = super::super::extract_document(
             valid_vtt,
@@ -920,7 +925,7 @@ REGION\n";
             md_doc.content,
             "[00:01] **[Alice]:** Hello!\n[00:01] **[Bob]:** Hi!"
         );
-        assert!(!md_doc.source_incomplete);
+        assert!(!md_doc.is_source_incomplete());
 
         let text_doc = extract_transcript(
             vtt,
@@ -961,7 +966,7 @@ REGION\n";
             complex_doc.content,
             "[00:01] **[Alice & Co]:** Hi\n[00:01] **[Bob]:** Bye\nStill Bob"
         );
-        assert!(!complex_doc.source_incomplete);
+        assert!(!complex_doc.is_source_incomplete());
     }
 
     #[test]
@@ -977,7 +982,7 @@ REGION\n";
         );
         let yt_doc = extract_transcript(yt_vtt, &opts).unwrap();
         assert_eq!(yt_doc.content, "[00:00] hey guys welcome");
-        assert!(!yt_doc.source_incomplete);
+        assert!(!yt_doc.is_source_incomplete());
         assert!(octet_transcript("/auto.vtt", yt_vtt.as_bytes()));
 
         let yt_url = ::url::Url::parse("https://example.org/auto.vtt").unwrap();
@@ -1004,7 +1009,7 @@ REGION\n";
                             kept\n";
         let adj_doc = extract_transcript(adjacent_vtt, &opts).unwrap();
         assert_eq!(adj_doc.content, "[00:00] needle\nkept");
-        assert!(!adj_doc.source_incomplete);
+        assert!(!adj_doc.is_source_incomplete());
         let adj_find = super::super::extract_document(
             adjacent_vtt,
             &yt_url,
@@ -1032,7 +1037,7 @@ REGION\n";
         )
         .unwrap();
         assert_eq!(fmt, DetectedTranscriptFormat::TimedTextXml);
-        assert!(bad_xml_doc.source_incomplete);
+        assert!(bad_xml_doc.is_source_incomplete());
         let bad_xml_fr = bad_xml_doc.find_result.as_ref().unwrap();
         assert_eq!(bad_xml_fr.total_matches, 0);
         assert!(!bad_xml_fr.complete);
@@ -1042,7 +1047,7 @@ REGION\n";
         let (bad_srv3_doc, _) =
             extract_validated_transcript(bad_srv3.as_bytes(), Some("application/xml"), &opts)
                 .unwrap();
-        assert!(bad_srv3_doc.source_incomplete);
+        assert!(bad_srv3_doc.is_source_incomplete());
 
         let valid_meta_xml = r#"<timedtext format="3"><head><pen id="1"/><ws id="0"/></head><body><p t="2000">kept</p><p>   </p><text></text></body></timedtext>"#;
         let (valid_meta_xml_doc, _) = extract_validated_transcript(
@@ -1054,7 +1059,7 @@ REGION\n";
             },
         )
         .unwrap();
-        assert!(!valid_meta_xml_doc.source_incomplete);
+        assert!(!valid_meta_xml_doc.is_source_incomplete());
         let valid_xml_fr = valid_meta_xml_doc.find_result.as_ref().unwrap();
         assert!(valid_xml_fr.complete && valid_xml_fr.certified_absent);
 
@@ -1069,7 +1074,7 @@ REGION\n";
         )
         .unwrap();
         assert_eq!(fmt, DetectedTranscriptFormat::TimedTextJson3);
-        assert!(bad_json3_doc.source_incomplete);
+        assert!(bad_json3_doc.is_source_incomplete());
         let bad_json3_fr = bad_json3_doc.find_result.as_ref().unwrap();
         assert_eq!(bad_json3_fr.total_matches, 0);
         assert!(!bad_json3_fr.complete);
@@ -1085,7 +1090,7 @@ REGION\n";
             },
         )
         .unwrap();
-        assert!(!valid_meta_json3_doc.source_incomplete);
+        assert!(!valid_meta_json3_doc.is_source_incomplete());
         let valid_json3_fr = valid_meta_json3_doc.find_result.as_ref().unwrap();
         assert!(valid_json3_fr.complete && valid_json3_fr.certified_absent);
 
@@ -1100,7 +1105,7 @@ REGION\n";
             multiline_doc.content,
             "[00:01] **[Alice]:** Yes\n[00:01] **[Bob]:** Yes"
         );
-        assert!(!multiline_doc.source_incomplete);
+        assert!(!multiline_doc.is_source_incomplete());
         let find_bob = super::super::extract_document(
             multiline_vtt,
             &yt_url,
@@ -1134,13 +1139,13 @@ REGION\n";
         let repeated = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n<v Alice>Yes</v> Yes\n";
         let repeated_doc = extract_transcript(repeated, &opts).unwrap();
         assert_eq!(repeated_doc.content, "[00:00] **[Alice]:** Yes Yes");
-        assert!(!repeated_doc.source_incomplete);
+        assert!(!repeated_doc.is_source_incomplete());
 
         // 2. `<v Alice>One</v> more thing.` stays contiguous so `--find "One more thing"` matches.
         let inline_tail = "WEBVTT\n\n00:00:00.000 --> 00:00:03.000\n<v Alice>One</v> more thing.\n";
         let tail_doc = extract_transcript(inline_tail, &opts).unwrap();
         assert_eq!(tail_doc.content, "[00:00] **[Alice]:** One more thing.");
-        assert!(!tail_doc.source_incomplete);
+        assert!(!tail_doc.is_source_incomplete());
 
         let vtt_url = ::url::Url::parse("https://example.org/inline-voice.vtt").unwrap();
         let find_doc = super::super::extract_document(
@@ -1169,7 +1174,7 @@ REGION\n";
         .expect("SRT with space-only separator must parse");
         assert_eq!(fmt, DetectedTranscriptFormat::Srt);
         assert_eq!(srt_doc.content, "[00:01] Hello\nWorld");
-        assert!(!srt_doc.source_incomplete);
+        assert!(!srt_doc.is_source_incomplete());
         assert!(octet_transcript("/captions.srt", srt_space_sep.as_bytes()));
 
         // Exercise the `timed && vtt` space-only separator branch directly:
@@ -1195,7 +1200,7 @@ REGION\n";
                 .unwrap();
         assert_eq!(fmt, DetectedTranscriptFormat::Srt);
         assert_eq!(code_doc.content, "[00:01] if (count<10 && size>0) retry();");
-        assert!(!code_doc.source_incomplete);
+        assert!(!code_doc.is_source_incomplete());
 
         let srt_url = ::url::Url::parse("https://example.org/code.srt").unwrap();
         let find_size = super::super::extract_document(

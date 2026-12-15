@@ -331,7 +331,7 @@ mod tests {
             let (doc, _) =
                 extract_validated_transcript(bad.as_bytes(), Some("application/xml"), &find_needle)
                     .unwrap_or_else(|| panic!("expected transcript for {bad}"));
-            assert!(doc.source_incomplete, "must be incomplete: {bad}");
+            assert!(doc.is_source_incomplete(), "must be incomplete: {bad}");
             let fr = doc.find_result.as_ref().unwrap();
             assert!(!fr.certified_absent, "must not certify absent: {bad}");
         }
@@ -362,7 +362,7 @@ mod tests {
         assert!(!is_parseable_feed(&dup_xml, Some("application/atom+xml")));
         let dup_doc =
             extract_document(&dup_xml, &url, Some("application/atom+xml"), &find_needle).unwrap();
-        assert!(dup_doc.source_incomplete);
+        assert!(dup_doc.is_source_incomplete());
         assert!(!dup_doc.find_result.as_ref().unwrap().certified_absent);
 
         // 4. Malformed XML feeds (case-mismatched end tag, inner DOCTYPE, `--` in comment,
@@ -379,7 +379,7 @@ mod tests {
             );
             let doc =
                 extract_document(bad, &url, Some("application/atom+xml"), &find_needle).unwrap();
-            assert!(doc.source_incomplete, "{bad}");
+            assert!(doc.is_source_incomplete(), "{bad}");
             assert!(!doc.find_result.as_ref().unwrap().certified_absent, "{bad}");
         }
 
@@ -391,7 +391,7 @@ mod tests {
             &find_needle,
         )
         .unwrap();
-        assert!(trunc_doc.source_incomplete);
+        assert!(trunc_doc.is_source_incomplete());
         assert!(!trunc_doc.find_result.as_ref().unwrap().certified_absent);
 
         // 6. Namespace-qualified Atom entries and roots are preserved for extraction & --find.
@@ -403,7 +403,7 @@ mod tests {
                 .unwrap();
             let fr = doc.find_result.as_ref().unwrap();
             assert_eq!(fr.total_matches, 1, "{ns_atom}");
-            assert!(!doc.source_incomplete, "{ns_atom}");
+            assert!(!doc.is_source_incomplete(), "{ns_atom}");
         }
 
         // 7. Plain-text teaser dedupe strips `1)`, `*`, `+`, and tab-separated list markers.
@@ -435,7 +435,7 @@ mod tests {
         let (styled_doc, _) =
             extract_validated_transcript(styled.as_bytes(), Some("application/xml"), &find_needle)
                 .unwrap();
-        assert!(!styled_doc.source_incomplete);
+        assert!(!styled_doc.is_source_incomplete());
         let styled_fr = styled_doc.find_result.as_ref().unwrap();
         assert_eq!(styled_fr.total_matches, 0);
         assert!(styled_fr.certified_absent);
@@ -448,7 +448,7 @@ mod tests {
         );
         let deep_doc =
             extract_document(&deep_feed, &url, Some("application/atom+xml"), &find_needle).unwrap();
-        assert!(deep_doc.source_incomplete);
+        assert!(deep_doc.is_source_incomplete());
         let deep_tt = format!(
             r#"<transcript><text start="0">ok</text>{}{}</transcript>"#,
             "<x>".repeat(512),
@@ -457,6 +457,6 @@ mod tests {
         let (deep_tt_doc, _) =
             extract_validated_transcript(deep_tt.as_bytes(), Some("application/xml"), &find_needle)
                 .unwrap();
-        assert!(deep_tt_doc.source_incomplete);
+        assert!(deep_tt_doc.is_source_incomplete());
     }
 }

@@ -403,7 +403,9 @@ pub(super) fn extract_offline_html_draft(
     let (decoded, lossy) = extract::decode_text_bytes_with_status(raw_bytes, content_type);
     let (mut draft, content_outcome) =
         extract_offline_html_text_draft(&decoded, page_url, content_type, options)?;
-    draft.document.source_incomplete |= lossy;
+    draft
+        .document
+        .mark_incomplete_if(lossy, extract::CompletenessFlags::LOSSY_DECODE);
     Ok((draft, content_outcome))
 }
 
@@ -1912,7 +1914,9 @@ async fn extract_and_finalize_page_with_links(
             representation.content_type.as_deref(),
             &initial_extract_opts,
         )?;
-        draft.document.source_incomplete |= lossy;
+        draft
+            .document
+            .mark_incomplete_if(lossy, extract::CompletenessFlags::LOSSY_DECODE);
         draft
     } else {
         extract::extract_document_bytes_draft(
@@ -1944,9 +1948,7 @@ async fn extract_and_finalize_page_with_links(
             &options.extract,
         );
     }
-    if reveal_capped {
-        extracted.source_incomplete = true;
-    }
+    extracted.mark_incomplete_if(reveal_capped, extract::CompletenessFlags::REVEAL_CAPPED);
 
     // Spec §4.2: disable passive XHR dataset indexing by default when
     // authenticated so opaque token-bearing API URLs are never promoted.
@@ -2000,7 +2002,7 @@ async fn extract_and_finalize_page_with_links(
             options,
         )
         .await?;
-        extracted.source_incomplete |= enriched.source_incomplete;
+        extracted.mark_incomplete(enriched.completeness);
         merge_warning(
             &mut warning,
             missing_resources_warning(&enriched.missing_explicit, ctx.is_authenticated()),
@@ -3077,7 +3079,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!enriched.source_incomplete);
+        assert!(enriched.completeness.is_empty());
 
         let staged_png = resources[0].staged_path.as_deref().unwrap();
         assert!(std::path::Path::new(staged_png).exists());
@@ -3295,7 +3297,9 @@ mod tests {
         )
         .unwrap();
         // Simulate reveal_capped=true propagation before finalizing.
-        draft.document.source_incomplete = true;
+        draft
+            .document
+            .mark_incomplete(extract::CompletenessFlags::REVEAL_CAPPED);
         let doc = draft.finish(&find_opts, false, false, false);
         let out = FetchOutput::from_document(
             url.as_str(),

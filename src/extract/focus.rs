@@ -1921,26 +1921,32 @@ pub(super) fn annotate_with_whole_doc(
     let defined_refs = is_markdown
         .then(|| collect_doc_ref_labels(pre_projection.unwrap_or(doc.content.as_str())))
         .flatten();
-    let visible: Cow<'_, str> = if is_markdown {
-        markdown_visible_text_cow_with_refs(excerpt, defined_refs.as_ref())
-    } else {
-        Cow::Borrowed(excerpt)
+    let missing_in = |target: &str, words: &[String]| -> Vec<String> {
+        let visible: Cow<'_, str> = if is_markdown {
+            markdown_visible_text_cow_with_refs(target, defined_refs.as_ref())
+        } else {
+            Cow::Borrowed(target)
+        };
+        let (vis_folded, vis_ascii) = fold_case_with_ascii(&visible);
+        let mut raw_folded: Option<(Cow<'_, str>, bool)> = None;
+        words
+            .iter()
+            .filter(|word| {
+                if literal_span_in(&visible, &vis_folded, vis_ascii, word).is_some() {
+                    return false;
+                }
+                if is_markdown && is_raw_target_query(word) {
+                    let (rf, ra) = raw_folded.get_or_insert_with(|| fold_case_with_ascii(target));
+                    if literal_span_in(target, rf, *ra, word).is_some() {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect()
     };
-    let (vis_folded, vis_ascii) = fold_case_with_ascii(&visible);
-    let mut raw_excerpt_folded: Option<(Cow<'_, str>, bool)> = None;
-    literals.retain(|word| {
-        if literal_span_in(&visible, &vis_folded, vis_ascii, word).is_some() {
-            return false;
-        }
-        if is_markdown && is_raw_target_query(word) {
-            let (raw_folded, raw_ascii) =
-                raw_excerpt_folded.get_or_insert_with(|| fold_case_with_ascii(excerpt));
-            if literal_span_in(excerpt, raw_folded, *raw_ascii, word).is_some() {
-                return false;
-            }
-        }
-        true
-    });
+    literals = missing_in(excerpt, &literals);
     if literals.is_empty() {
         return;
     }
@@ -1948,32 +1954,9 @@ pub(super) fn annotate_with_whole_doc(
     // Lazily verify missing literals against the complete pre-projection document
     // only after confirming at least one literal is absent from the excerpt.
     let whole_doc = if source_complete {
-        let full = pre_projection.unwrap_or(doc.content.as_str());
-        let full_visible: Cow<'_, str> = if is_markdown {
-            markdown_visible_text_cow_with_refs(full, defined_refs.as_ref())
-        } else {
-            Cow::Borrowed(full)
-        };
-        let (full_folded, full_ascii) = fold_case_with_ascii(&full_visible);
-        let mut raw_full_folded: Option<(Cow<'_, str>, bool)> = None;
-        let absent_from_doc = literals
-            .iter()
-            .filter(|word| {
-                if literal_span_in(&full_visible, &full_folded, full_ascii, word).is_some() {
-                    return false;
-                }
-                if is_markdown && is_raw_target_query(word) {
-                    let (raw_folded, raw_ascii) =
-                        raw_full_folded.get_or_insert_with(|| fold_case_with_ascii(full));
-                    if literal_span_in(full, raw_folded, *raw_ascii, word).is_some() {
-                        return false;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect();
-        WholeDocLiteralCheck::Complete { absent_from_doc }
+        WholeDocLiteralCheck::Complete {
+            absent_from_doc: missing_in(pre_projection.unwrap_or(doc.content.as_str()), &literals),
+        }
     } else {
         WholeDocLiteralCheck::Unknown
     };
@@ -3044,6 +3027,19 @@ pub(super) fn apply_find(
     let all_spans =
         find_all_exact_phrase_spans_with_refs(content, phrase, is_markdown, defined_refs);
     let total_matches = all_spans.len();
+    let outcome = |content, truncated, expanded, certified_absent, matches| FindOutcome {
+        content,
+        truncated,
+        result: super::FindResult {
+            digest: None,
+            checked_scope: scope.as_str().to_string(),
+            complete,
+            certified_absent,
+            total_matches,
+            expanded,
+            matches,
+        },
+    };
 
     if total_matches == 0 {
         let certified_absent = complete;
@@ -3054,19 +3050,13 @@ pub(super) fn apply_find(
         } else {
             (msg, false)
         };
-        return FindOutcome {
-            content: out_content,
-            truncated: out_truncated,
-            result: super::FindResult {
-                digest: None,
-                checked_scope: scope.as_str().to_string(),
-                complete,
-                certified_absent,
-                total_matches: 0,
-                expanded: false,
-                matches: Vec::new(),
-            },
-        };
+        return outcome(
+            out_content,
+            out_truncated,
+            false,
+            certified_absent,
+            Vec::new(),
+        );
     }
 
     let mut regions: Vec<FindRegion<'_>> = Vec::new();
@@ -3174,19 +3164,13 @@ pub(super) fn apply_find(
                 );
                 (trimmed, false, true)
             };
-        return FindOutcome {
-            content: out_content,
-            truncated: out_truncated,
-            result: super::FindResult {
-                digest: None,
-                checked_scope: scope.as_str().to_string(),
-                complete,
-                certified_absent: false,
-                total_matches: 1,
-                expanded,
-                matches: vec![single_match],
-            },
-        };
+        return outcome(
+            out_content,
+            out_truncated,
+            expanded,
+            false,
+            vec![single_match],
+        );
     }
 
     // total_matches > 1: build bounded deduplicated section-anchored snippets in document order.
@@ -3315,30 +3299,27 @@ pub(super) fn apply_find(
             }
         }
     }
+    let into_matches = |dedup: Vec<(usize, String, String)>| -> Vec<super::FindMatch> {
+        dedup
+            .into_iter()
+            .take(MAX_FIND_RESULT_MATCHES)
+            .map(|(m_pos, snippet, _)| super::FindMatch {
+                section: matching_sections[m_pos].clone(),
+                snippet,
+            })
+            .collect()
+    };
+
     if sections_fit {
         let joined_sections = section_parts.join("\n\n");
         if fits_safely(&joined_sections, budget, is_markdown) {
-            let matches = dedup_matches
-                .into_iter()
-                .take(MAX_FIND_RESULT_MATCHES)
-                .map(|(m_pos, snippet, _)| super::FindMatch {
-                    section: matching_sections[m_pos].clone(),
-                    snippet,
-                })
-                .collect();
-            return FindOutcome {
-                content: joined_sections,
-                truncated: false,
-                result: super::FindResult {
-                    digest: None,
-                    checked_scope: scope.as_str().to_string(),
-                    complete,
-                    certified_absent: false,
-                    total_matches,
-                    expanded: true,
-                    matches,
-                },
-            };
+            return outcome(
+                joined_sections,
+                false,
+                true,
+                false,
+                into_matches(dedup_matches),
+            );
         }
     }
 
@@ -3415,27 +3396,13 @@ pub(super) fn apply_find(
     if blocks_fit {
         let joined_blocks = block_parts.join("\n\n");
         if !joined_blocks.is_empty() && fits_safely(&joined_blocks, budget, is_markdown) {
-            let matches = dedup_matches
-                .into_iter()
-                .take(MAX_FIND_RESULT_MATCHES)
-                .map(|(m_pos, snippet, _)| super::FindMatch {
-                    section: matching_sections[m_pos].clone(),
-                    snippet,
-                })
-                .collect();
-            return FindOutcome {
-                content: joined_blocks,
-                truncated: false,
-                result: super::FindResult {
-                    digest: None,
-                    checked_scope: scope.as_str().to_string(),
-                    complete,
-                    certified_absent: false,
-                    total_matches,
-                    expanded: true,
-                    matches,
-                },
-            };
+            return outcome(
+                joined_blocks,
+                false,
+                true,
+                false,
+                into_matches(dedup_matches),
+            );
         }
     }
 
@@ -3447,19 +3414,7 @@ pub(super) fn apply_find(
     if header.len() >= budget {
         let cut = floor_char_boundary(&header, budget);
         out.push_str(&header[..cut]);
-        return FindOutcome {
-            content: out,
-            truncated: true,
-            result: super::FindResult {
-                digest: None,
-                checked_scope: scope.as_str().to_string(),
-                complete,
-                certified_absent: false,
-                total_matches,
-                expanded: false,
-                matches: Vec::new(),
-            },
-        };
+        return outcome(out, true, false, false, Vec::new());
     }
 
     out.push_str(&header);
@@ -3519,19 +3474,7 @@ pub(super) fn apply_find(
         }
     }
 
-    FindOutcome {
-        content: out,
-        truncated,
-        result: super::FindResult {
-            digest: None,
-            checked_scope: scope.as_str().to_string(),
-            complete,
-            certified_absent: false,
-            total_matches,
-            expanded: false,
-            matches: delivered_matches,
-        },
-    }
+    outcome(out, truncated, false, false, delivered_matches)
 }
 
 pub(super) fn atomic_identifier(phrase: &str) -> bool {

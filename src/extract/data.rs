@@ -248,6 +248,48 @@ impl BoundedWriter {
         cell
     }
 
+    fn push_kv(&mut self, is_md: bool, key: &str, val: &str) {
+        if is_md {
+            self.push_line(&format!("- **{key}**: {val}"));
+        } else {
+            self.push_line(&format!("{key}: {val}"));
+        }
+    }
+
+    fn push_note(&mut self, is_md: bool, text: &str) {
+        if is_md {
+            self.push_line(&format!("_{text}._"));
+        } else {
+            self.push_line(&format!("[{text}]"));
+        }
+    }
+
+    fn push_key_heading(&mut self, hashes: &str, key: &str, is_md: bool) {
+        if is_md {
+            let h = self.escape_md_heading(key, 128);
+            self.push_line(&format!("{hashes} {h}"));
+            self.push_line("");
+        } else {
+            let k = self.escape_text_cell(key, 128);
+            self.push_line(&format!("[{k}]"));
+        }
+    }
+
+    fn push_summary_header(&mut self, is_md: bool, entries: &[String]) {
+        if is_md {
+            self.push_line("## Summary");
+            self.push_line("");
+            for entry in entries {
+                self.push_line(&format!("- {entry}"));
+            }
+        } else {
+            self.push_line("[Summary]");
+            for entry in entries {
+                self.push_line(entry);
+            }
+        }
+    }
+
     fn escape_cell(&mut self, raw: &str, max_chars: usize, is_md: bool) -> String {
         if is_md {
             self.escape_md_cell(raw, max_chars)
@@ -769,8 +811,10 @@ fn render_malformed_fallback(
         OutputFormat::Axtree => excerpt.to_string(),
     };
 
-    ExtractedDocument::plain(None, content, truncated)
-        .with_warning(Some(warning_kind.message(format)))
+    let mut doc = ExtractedDocument::plain(None, content, truncated)
+        .with_warning(Some(warning_kind.message(format)));
+    doc.mark_incomplete(super::CompletenessFlags::MALFORMED_RECORD);
+    doc
 }
 
 fn data_warning(
@@ -906,16 +950,11 @@ fn write_table(
     if total_rows > MAX_DATA_TABLE_ROWS && !w.is_full() {
         if is_md {
             w.push_line("");
-            w.push_line(&format!(
-                "_Showing {} of {} rows._",
-                MAX_DATA_TABLE_ROWS, total_rows
-            ));
-        } else {
-            w.push_line(&format!(
-                "[Showing {} of {} rows]",
-                MAX_DATA_TABLE_ROWS, total_rows
-            ));
         }
+        w.push_note(
+            is_md,
+            &format!("Showing {MAX_DATA_TABLE_ROWS} of {total_rows} rows"),
+        );
     }
 }
 
@@ -943,26 +982,15 @@ fn write_vertical_records(
             }
             let ek = w.escape_cell(k, MAX_DATA_CELL_CHARS, is_md);
             let ev = w.escape_cell(v, MAX_DATA_CELL_CHARS, is_md);
-            if is_md {
-                w.push_line(&format!("- **{ek}**: {ev}"));
-            } else {
-                w.push_line(&format!("{ek}: {ev}"));
-            }
+            w.push_kv(is_md, &ek, &ev);
         }
         w.push_line("");
     }
     if total_rows > MAX_DATA_TABLE_ROWS && !w.is_full() {
-        if is_md {
-            w.push_line(&format!(
-                "_Showing {} of {} records._",
-                MAX_DATA_TABLE_ROWS, total_rows
-            ));
-        } else {
-            w.push_line(&format!(
-                "[Showing {} of {} records]",
-                MAX_DATA_TABLE_ROWS, total_rows
-            ));
-        }
+        w.push_note(
+            is_md,
+            &format!("Showing {MAX_DATA_TABLE_ROWS} of {total_rows} records"),
+        );
     }
 }
 
@@ -1086,16 +1114,13 @@ fn write_json_array_with_objs(
     if arr.len() > MAX_DATA_TABLE_ROWS {
         w.mark_structural_truncation();
         if !w.is_full() {
-            let note = if is_md {
-                format!(
-                    "\n_Showing {} of {} items._",
-                    MAX_DATA_TABLE_ROWS,
-                    arr.len()
-                )
-            } else {
-                format!("[Showing {} of {} items]", MAX_DATA_TABLE_ROWS, arr.len())
-            };
-            w.push_line(&note);
+            if is_md {
+                w.push_line("");
+            }
+            w.push_note(
+                is_md,
+                &format!("Showing {MAX_DATA_TABLE_ROWS} of {} items", arr.len()),
+            );
         }
     }
 }
@@ -2336,10 +2361,8 @@ fn write_omitted_columns_footer(
     }
     if is_md {
         w.push_line("");
-        w.push_line(&format!("_Omitted columns: {body}._"));
-    } else {
-        w.push_line(&format!("[Omitted columns: {body}]"));
     }
+    w.push_note(is_md, &format!("Omitted columns: {body}"));
 }
 
 fn is_empty_json_cell(val: Option<&Value>) -> bool {
@@ -2373,25 +2396,14 @@ fn write_shared_fields_block(
         }
         let ek = escape_col_name(w, *k, is_md, MAX_DATA_CELL_CHARS);
         let ev = w.escape_cell(v, MAX_DATA_CELL_CHARS, is_md);
-        if is_md {
-            w.push_line(&format!("- **{ek}**: {ev}"));
-        } else {
-            w.push_line(&format!("{ek}: {ev}"));
-        }
+        w.push_kv(is_md, &ek, &ev);
     }
     if !empty_fields.is_empty() && !w.check_full_before_item() {
         let names: Vec<String> = empty_fields
             .iter()
             .map(|&name| escape_col_name(w, name, is_md, 128))
             .collect();
-        if is_md {
-            w.push_line(&format!(
-                "- **Empty/null in all records**: {}",
-                names.join(", ")
-            ));
-        } else {
-            w.push_line(&format!("Empty/null in all records: {}", names.join(", ")));
-        }
+        w.push_kv(is_md, "Empty/null in all records", &names.join(", "));
     }
     w.push_line("");
 }
@@ -2470,27 +2482,15 @@ fn write_distilled_vertical_records<'a>(
                 })
                 .unwrap_or_default();
             let ev = w.escape_cell(&formatted, MAX_DATA_CELL_CHARS, is_md);
-            if is_md {
-                w.push_line(&format!("- **{ek}**: {ev}"));
-            } else {
-                w.push_line(&format!("{ek}: {ev}"));
-            }
+            w.push_kv(is_md, ek, &ev);
         }
         w.push_line("");
     }
     if total_rows > MAX_DATA_TABLE_ROWS && !w.is_full() {
-        let note = if is_md {
-            format!(
-                "_Showing {} of {} records._",
-                MAX_DATA_TABLE_ROWS, total_rows
-            )
-        } else {
-            format!(
-                "[Showing {} of {} records]",
-                MAX_DATA_TABLE_ROWS, total_rows
-            )
-        };
-        w.push_line(&note);
+        w.push_note(
+            is_md,
+            &format!("Showing {MAX_DATA_TABLE_ROWS} of {total_rows} records"),
+        );
     }
 }
 
@@ -2525,21 +2525,11 @@ fn write_distilled_json_array_with_objs(
     depth: usize,
 ) {
     let is_md = render.is_md;
-    if arr.is_empty() {
-        w.push_line(if is_md { "_Empty array._" } else { "(empty)" });
-        return;
-    }
-    if depth >= MAX_DATA_NESTING_DEPTH {
-        w.mark_structural_truncation();
-        w.push_line(&format!(
-            "{}[{} items; max nesting depth reached]{}",
-            if is_md { "_" } else { "" },
-            arr.len(),
-            if is_md { "_" } else { "" }
-        ));
-        return;
-    }
-    if obj_refs.is_empty() || obj_refs.len() != arr.len() {
+    if arr.is_empty()
+        || depth >= MAX_DATA_NESTING_DEPTH
+        || obj_refs.is_empty()
+        || obj_refs.len() != arr.len()
+    {
         write_json_array_with_objs(w, arr, obj_refs, is_md, heading_level, depth);
         return;
     }
@@ -2625,48 +2615,25 @@ fn write_distilled_json_array_with_objs(
         if varying_indices.is_empty() {
             if structural_omission || arr.len() > sample_len {
                 w.mark_structural_truncation();
-                let note = if arr.len() > sample_len {
+                let msg = if arr.len() > sample_len {
                     if has_unseen_tail_keys {
-                        if is_md {
-                            format!(
-                                "_Showing shared fields for first {} of {} records; later records contain additional fields._",
-                                sample_len,
-                                arr.len()
-                            )
-                        } else {
-                            format!(
-                                "[Showing shared fields for first {} of {} records; later records contain additional fields]",
-                                sample_len,
-                                arr.len()
-                            )
-                        }
-                    } else if is_md {
-                        format!(
-                            "_Showing {} of {} records (shared fields above)._",
-                            sample_len,
-                            arr.len()
-                        )
+                        format!("Showing shared fields for first {sample_len} of {} records; later records contain additional fields", arr.len())
                     } else {
                         format!(
-                            "[Showing {} of {} records (shared fields above)]",
-                            sample_len,
+                            "Showing {sample_len} of {} records (shared fields above)",
                             arr.len()
                         )
                     }
-                } else if is_md {
-                    format!("_All {} records share the scalar fields above._", arr.len())
                 } else {
-                    format!("[All {} records share the scalar fields above]", arr.len())
+                    format!("All {} records share the scalar fields above", arr.len())
                 };
-                w.push_line(&note);
+                w.push_note(is_md, &msg);
                 write_omitted_columns_footer(w, &dropped_cols, dropped_overflow, is_md);
             } else {
-                let note = if is_md {
-                    format!("_All {} records share the fields above._", arr.len())
-                } else {
-                    format!("[All {} records share the fields above]", arr.len())
-                };
-                w.push_line(&note);
+                w.push_note(
+                    is_md,
+                    &format!("All {} records share the fields above", arr.len()),
+                );
             }
             return;
         }
@@ -2883,16 +2850,8 @@ fn write_json_object(
             break;
         }
         let rendered = render_embedded_html(raw_html, render);
-        if is_md {
-            let h = w.escape_md_heading(key, 128);
-            w.push_line(&format!("{hashes} {h}"));
-            w.push_line("");
-            w.push_line(&rendered);
-        } else {
-            let k = w.escape_text_cell(key, 128);
-            w.push_line(&format!("[{k}]"));
-            w.push_line(&rendered);
-        }
+        w.push_key_heading(&hashes, key, is_md);
+        w.push_line(&rendered);
         w.push_line("");
     }
 
@@ -2900,14 +2859,7 @@ fn write_json_object(
         if w.check_full_before_item() {
             break;
         }
-        if is_md {
-            let h = w.escape_md_heading(key, 128);
-            w.push_line(&format!("{hashes} {h}"));
-            w.push_line("");
-        } else {
-            let k = w.escape_text_cell(key, 128);
-            w.push_line(&format!("[{k}]"));
-        }
+        w.push_key_heading(&hashes, key, is_md);
         match val {
             Value::Array(arr) => {
                 if distill {
@@ -2949,12 +2901,10 @@ fn write_json_object(
     if map.len() > MAX_DATA_TOP_KEYS {
         w.mark_structural_truncation();
         if !w.is_full() {
-            let note = if is_md {
-                format!("_Showing {} of {} keys._", MAX_DATA_TOP_KEYS, map.len())
-            } else {
-                format!("[Showing {} of {} keys]", MAX_DATA_TOP_KEYS, map.len())
-            };
-            w.push_line(&note);
+            w.push_note(
+                is_md,
+                &format!("Showing {MAX_DATA_TOP_KEYS} of {} keys", map.len()),
+            );
         }
     }
 }
@@ -3031,16 +2981,10 @@ fn project_json(
     };
     let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
 
-    if is_md {
-        w.push_line("## Summary");
-        w.push_line("");
-        w.push_line("- Format: JSON");
-        w.push_line(&format!("- Root type: {root_type}"));
-    } else {
-        w.push_line("[Summary]");
-        w.push_line("Format: JSON");
-        w.push_line(&format!("Root type: {root_type}"));
-    }
+    w.push_summary_header(
+        is_md,
+        &["Format: JSON".into(), format!("Root type: {root_type}")],
+    );
 
     let mut selection = super::AppliedSelection::None;
     match &val {
@@ -3060,13 +3004,9 @@ fn project_json(
                     Some((map, container_key)),
                 );
             } else {
-                if is_md {
-                    w.push_line(&format!("- Top-level keys: {}", map.len()));
-                    w.push_line("");
-                } else {
-                    w.push_line(&format!("Top-level keys: {}", map.len()));
-                    w.push_line("");
-                }
+                let bullet = if is_md { "- " } else { "" };
+                w.push_line(&format!("{bullet}Top-level keys: {}", map.len()));
+                w.push_line("");
                 write_json_object(&mut w, map, typed_map, render, 2, 0, allow_distill);
             }
         }
@@ -3079,18 +3019,15 @@ fn project_json(
         }
         _ => {
             let s = scalar_summary(&val);
+            w.push_line("");
             if is_md {
-                w.push_line("");
                 w.push_line("## Value");
                 w.push_line("");
-                let cell = w.escape_md_cell(&s, MAX_DATA_CELL_CHARS);
-                w.push_line(&cell);
             } else {
-                w.push_line("");
                 w.push_line("[Value]");
-                let cell = w.escape_text_cell(&s, MAX_DATA_CELL_CHARS);
-                w.push_line(&cell);
             }
+            let cell = w.escape_cell(&s, MAX_DATA_CELL_CHARS, is_md);
+            w.push_line(&cell);
         }
     }
 
@@ -3126,10 +3063,11 @@ fn project_json(
         }
     }
     let truncated = w.is_truncated() || input_too_large;
-    let document =
+    let mut document =
         ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated).with_warning(
             data_warning(DataFormat::Json, input_too_large, false, w.truncated),
         );
+    document.mark_incomplete_if(input_too_large, super::CompletenessFlags::UPSTREAM_CLIPPED);
     ExtractedDocumentDraft {
         selection,
         ..document.into()
@@ -3880,24 +3818,14 @@ fn project_ndjson(
 
     let is_md = options.format == OutputFormat::Markdown;
     let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
+    let mut summary = vec!["Format: NDJSON".into(), format!("Lines: {total_lines}")];
+    if bad_lines > 0 {
+        summary.push(format!("Malformed lines skipped: {bad_lines}"));
+    }
+    w.push_summary_header(is_md, &summary);
+    w.push_line("");
     if is_md {
-        w.push_line("## Summary");
-        w.push_line("");
-        w.push_line("- Format: NDJSON");
-        w.push_line(&format!("- Lines: {total_lines}"));
-        if bad_lines > 0 {
-            w.push_line(&format!("- Malformed lines skipped: {bad_lines}"));
-        }
-        w.push_line("");
         w.push_line("## Records");
-        w.push_line("");
-    } else {
-        w.push_line("[Summary]");
-        w.push_line("Format: NDJSON");
-        w.push_line(&format!("Lines: {total_lines}"));
-        if bad_lines > 0 {
-            w.push_line(&format!("Malformed lines skipped: {bad_lines}"));
-        }
         w.push_line("");
     }
 
@@ -3977,23 +3905,27 @@ fn project_ndjson(
         && !w.is_full()
     {
         w.push_line("");
-        let note = if is_md {
-            format!("_Showing {} of {} lines._", parsed.len(), total_lines)
-        } else {
-            format!("[Showing {} of {} lines]", parsed.len(), total_lines)
-        };
-        w.push_line(&note);
+        w.push_note(
+            is_md,
+            &format!("Showing {} of {total_lines} lines", parsed.len()),
+        );
     }
 
     let truncated =
         w.is_truncated() || input_too_large || total_lines > MAX_DATA_TABLE_ROWS || bad_lines > 0;
-    let document = ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
+    let mut document = ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
         .with_warning(data_warning(
             DataFormat::Ndjson,
             input_too_large,
             bad_lines > 0,
             w.truncated,
         ));
+    document.mark_incomplete_if(input_too_large, super::CompletenessFlags::UPSTREAM_CLIPPED);
+    document.mark_incomplete_if(bad_lines > 0, super::CompletenessFlags::MALFORMED_RECORD);
+    document.mark_incomplete_if(
+        total_lines > MAX_DATA_TABLE_ROWS,
+        super::CompletenessFlags::ROW_CAP_TRUNCATED,
+    );
     ExtractedDocumentDraft {
         selection,
         ..document.into()
@@ -4396,20 +4328,15 @@ fn project_delimited(
     let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
     let wide = total_cols > MAX_DATA_TABLE_COLS;
 
-    if is_md {
-        w.push_line("## Summary");
-        w.push_line("");
-        w.push_line(&format!("- Format: {}", format.label()));
-        w.push_line(&format!("- Columns: {total_cols}"));
-        w.push_line(&format!("- Rows: {total_rows}"));
-        w.push_line("");
-    } else {
-        w.push_line("[Summary]");
-        w.push_line(&format!("Format: {}", format.label()));
-        w.push_line(&format!("Columns: {total_cols}"));
-        w.push_line(&format!("Rows: {total_rows}"));
-        w.push_line("");
-    }
+    w.push_summary_header(
+        is_md,
+        &[
+            format!("Format: {}", format.label()),
+            format!("Columns: {total_cols}"),
+            format!("Rows: {total_rows}"),
+        ],
+    );
+    w.push_line("");
 
     let budget = options
         .max_bytes
@@ -4550,8 +4477,13 @@ fn project_delimited(
         || total_rows > MAX_DATA_TABLE_ROWS
         || dropped_extra_cols
         || cell_truncated;
-    let document = ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
+    let mut document = ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
         .with_warning(data_warning(format, input_too_large, false, w.truncated));
+    document.mark_incomplete_if(input_too_large, super::CompletenessFlags::UPSTREAM_CLIPPED);
+    document.mark_incomplete_if(
+        total_rows > MAX_DATA_TABLE_ROWS,
+        super::CompletenessFlags::ROW_CAP_TRUNCATED,
+    );
     ExtractedDocumentDraft {
         selection,
         ..document.into()

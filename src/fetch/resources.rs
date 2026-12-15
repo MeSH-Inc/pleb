@@ -485,7 +485,7 @@ fn select_resources(
 
 pub(super) struct EnrichmentOutcome {
     pub(super) missing_explicit: Vec<String>,
-    pub(super) source_incomplete: bool,
+    pub(super) completeness: extract::CompletenessFlags,
 }
 
 pub(super) async fn enrich_document_resources(
@@ -502,7 +502,7 @@ pub(super) async fn enrich_document_resources(
     if selected.is_empty() {
         return Ok(EnrichmentOutcome {
             missing_explicit,
-            source_incomplete: false,
+            completeness: extract::CompletenessFlags::empty(),
         });
     }
     let selected_transcripts = selected
@@ -590,7 +590,7 @@ pub(super) async fn enrich_document_resources(
     };
 
     let mut empty_tracks = std::collections::HashSet::new();
-    let mut source_incomplete = false;
+    let mut completeness = extract::CompletenessFlags::empty();
     let mut delivered_transcripts = 0usize;
     for outcome in fetched {
         let (item, resp) = match outcome {
@@ -619,8 +619,12 @@ pub(super) async fn enrich_document_resources(
                 );
                 continue;
             };
-            let track_incomplete = doc.source_incomplete || doc.truncated;
-            source_incomplete |= track_incomplete;
+            let mut track_flags = doc.completeness;
+            if doc.truncated {
+                track_flags |= extract::CompletenessFlags::UPSTREAM_CLIPPED;
+            }
+            let track_incomplete = !track_flags.is_empty();
+            completeness |= track_flags;
             let text = doc.content.trim();
             if !track_incomplete {
                 delivered_transcripts += 1;
@@ -702,7 +706,9 @@ pub(super) async fn enrich_document_resources(
         }
     }
 
-    source_incomplete |= delivered_transcripts < selected_transcripts;
+    if delivered_transcripts < selected_transcripts {
+        completeness |= extract::CompletenessFlags::TRANSCRIPT_OMITTED;
+    }
 
     if !suppress_staging_markup && !staged_lines.is_empty() {
         content.push_str("\n\n## Staged Resources\n\n");
@@ -710,7 +716,7 @@ pub(super) async fn enrich_document_resources(
     }
     Ok(EnrichmentOutcome {
         missing_explicit,
-        source_incomplete,
+        completeness,
     })
 }
 

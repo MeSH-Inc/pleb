@@ -442,7 +442,9 @@ pub(super) fn markdown_draft_decoded(
         Some("text/markdown"),
         options,
     )?;
-    draft.document.source_incomplete |= lossy;
+    draft
+        .document
+        .mark_incomplete_if(lossy, extract::CompletenessFlags::LOSSY_DECODE);
     Ok(draft)
 }
 
@@ -461,7 +463,9 @@ pub(super) fn raw_forge_markdown_draft_decoded(
         Some("text/markdown"),
         options,
     )?;
-    draft.document.source_incomplete |= lossy;
+    draft
+        .document
+        .mark_incomplete_if(lossy, extract::CompletenessFlags::LOSSY_DECODE);
     Ok(draft)
 }
 
@@ -480,14 +484,18 @@ pub(super) fn raw_forge_draft(
                 extract::decode_text_bytes_with_status(bytes, content_type.or(mime.as_deref()));
             let mut draft: extract::ExtractedDocumentDraft =
                 ExtractedDocument::plain(None, decoded.into_owned(), false).into();
-            draft.document.source_incomplete |= lossy;
+            draft
+                .document
+                .mark_incomplete_if(lossy, extract::CompletenessFlags::LOSSY_DECODE);
             Ok(draft)
         }
         ProjectionRecipe::RawForgeCode { filename, language } => {
             let (decoded, lossy) = extract::decode_text_bytes_with_status(bytes, content_type);
             let mut draft =
                 extract::raw_code_draft(filename, &decoded, language.as_deref(), options);
-            draft.document.source_incomplete |= lossy;
+            draft
+                .document
+                .mark_incomplete_if(lossy, extract::CompletenessFlags::LOSSY_DECODE);
             Ok(draft)
         }
         ProjectionRecipe::RawForgeMarkdown {
@@ -1028,7 +1036,7 @@ Use `<script type="application/ld+json">inline</script>`.
         )
         .unwrap();
         assert_eq!(draft_1252.document.content, "col\nÂ£\n");
-        assert!(!draft_1252.document.source_incomplete);
+        assert!(!draft_1252.document.is_source_incomplete());
 
         // 2. Unsupported charset=windows-1251 with valid UTF-8 non-ASCII bytes must mark source_incomplete.
         let utf8_non_ascii = "col\nпривет\n".as_bytes();
@@ -1044,7 +1052,7 @@ Use `<script type="application/ld+json">inline</script>`.
         )
         .unwrap();
         assert!(
-            draft_1251.document.source_incomplete,
+            draft_1251.document.is_source_incomplete(),
             "unsupported windows-1251 charset on non-ASCII payload must set source_incomplete"
         );
     }

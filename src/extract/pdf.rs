@@ -460,11 +460,7 @@ fn finalize_pdf_worker_response(
     let page_starts = resp.meta.page_starts;
     let content_outcome = resp.meta.outcome.unwrap_or(ContentOutcome::Complete);
     let raw_content = if options.format == OutputFormat::Html {
-        let escaped = resp
-            .content
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
+        let escaped = quick_xml::escape::partial_escape(&resp.content);
         format!("<article><pre>{escaped}</pre></article>")
     } else {
         resp.content
@@ -472,9 +468,14 @@ fn finalize_pdf_worker_response(
 
     let mut raw_doc = ExtractedDocument::plain(resp.meta.title, raw_content, resp.meta.truncated)
         .with_warning(resp.meta.warning_kind.map(|w| w.message().to_string()));
-    if resp.meta.has_incomplete_pages || content_outcome != ContentOutcome::Complete {
-        raw_doc.source_incomplete = true;
-    }
+    raw_doc.mark_incomplete_if(
+        resp.meta.has_incomplete_pages,
+        super::CompletenessFlags::SCANNED_PDF_PAGES,
+    );
+    raw_doc.mark_incomplete_if(
+        content_outcome != ContentOutcome::Complete,
+        super::CompletenessFlags::INCOMPLETE_SHELL,
+    );
     let mut draft = super::ExtractedDocumentDraft::from(raw_doc);
     if !page_starts.is_empty() {
         draft.selection = super::AppliedSelection::PdfPages;
@@ -1068,7 +1069,11 @@ mod tests {
             image_only.content_outcome,
             ContentOutcome::ImageOnlyDocument
         );
-        assert!(image_only.document.source_incomplete);
+        assert!(image_only.document.is_source_incomplete());
+        assert!(image_only
+            .document
+            .completeness
+            .contains(crate::extract::CompletenessFlags::SCANNED_PDF_PAGES));
         let fr = image_only.document.find_result.as_ref().unwrap();
         assert!(!fr.complete && !fr.certified_absent);
         assert!(image_only
@@ -1098,7 +1103,7 @@ mod tests {
             &find_opts,
             false,
         );
-        assert!(mixed_find.document.source_incomplete);
+        assert!(mixed_find.document.is_source_incomplete());
         let mixed_fr = mixed_find.document.find_result.as_ref().unwrap();
         assert!(!mixed_fr.complete && !mixed_fr.certified_absent);
         assert!(mixed_find
@@ -1152,7 +1157,7 @@ mod tests {
             &find_opts,
             false,
         );
-        assert!(!complete.document.source_incomplete);
+        assert!(!complete.document.is_source_incomplete());
         let complete_fr = complete.document.find_result.as_ref().unwrap();
         assert!(complete_fr.complete && complete_fr.certified_absent);
 
@@ -1206,7 +1211,7 @@ mod tests {
         assert!(worker_resp.meta.has_incomplete_pages);
         assert_eq!(worker_resp.meta.outcome, Some(ContentOutcome::Complete));
         let mixed_real = finalize_pdf_worker_response(worker_resp, &find_opts, false);
-        assert!(mixed_real.document.source_incomplete);
+        assert!(mixed_real.document.is_source_incomplete());
         let real_fr = mixed_real.document.find_result.as_ref().unwrap();
         assert!(!real_fr.complete && !real_fr.certified_absent);
     }
