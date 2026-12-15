@@ -888,9 +888,13 @@ pub(crate) fn visit_inline_links(markdown: &str, visit: impl FnMut(&str, &str)) 
 }
 
 pub(super) fn markdown_to_plain_text(md: &str) -> String {
+    markdown_to_plain_text_with_sep(md, " | ")
+}
+
+pub(super) fn markdown_to_plain_text_with_sep(md: &str, table_sep: &str) -> String {
     let defined_refs = collect_defined_ref_labels(md);
     let mut out = String::with_capacity(md.len().min(4096));
-    markdown_to_plain_text_into(md, &defined_refs, true, &mut out);
+    markdown_to_plain_text_into(md, &defined_refs, true, table_sep, &mut out);
 
     // Normalize line endings and collapse 3+ newlines to a single blank line.
     let mut lines: Vec<&str> = Vec::new();
@@ -917,6 +921,7 @@ fn markdown_to_plain_text_into(
     md: &str,
     defined_refs: &HashSet<String>,
     allow_html_reparse: bool,
+    table_sep: &str,
     out: &mut String,
 ) {
     // Escape bare and footnote-style reference definitions (`[status]: PENDING`, `[^1]: note`)
@@ -998,7 +1003,13 @@ fn markdown_to_plain_text_into(
                     if !cleaned.trim().is_empty() {
                         push_block_sep(out);
                         if allow_html_reparse {
-                            markdown_to_plain_text_into(&cleaned, defined_refs, false, out);
+                            markdown_to_plain_text_into(
+                                &cleaned,
+                                defined_refs,
+                                false,
+                                table_sep,
+                                out,
+                            );
                         } else {
                             out.push_str(cleaned.trim());
                         }
@@ -1072,7 +1083,7 @@ fn markdown_to_plain_text_into(
             }
             Event::Start(Tag::TableCell) => {
                 if in_table_row && table_cell_idx > 0 {
-                    out.push_str(" | ");
+                    out.push_str(table_sep);
                 }
                 table_cell_idx += 1;
             }

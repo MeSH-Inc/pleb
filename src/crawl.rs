@@ -2113,53 +2113,54 @@ pub fn fuzz_parse_sitemap(xml: &str) {
 fn parse_sitemap_xml(xml: &str) -> Option<ParsedSitemap> {
     use quick_xml::events::Event;
 
-    let mut reader = extract::xml::new_reader(xml, true);
-    let mut stack: Vec<String> = Vec::new();
-    let mut index: Option<bool> = None;
+    let mut reader = extract::xml::new_ns_reader(xml, true);
+    let (mut depth, mut index, mut root_ns, mut in_entry) = (0usize, None, None, false);
     let mut urls = Vec::new();
     let mut location: Option<String> = None;
 
     loop {
-        match reader.read_event() {
-            Ok(Event::Decl(_) | Event::DocType(_)) if index.is_none() => {}
-            Ok(Event::PI(_) | Event::Comment(_)) => {}
-            Ok(ref ev @ (Event::Start(ref e) | Event::Empty(ref e))) => {
-                if location.is_some() || stack.len() >= 64 {
+        match reader.read_resolved_event() {
+            Ok((_, Event::Decl(_) | Event::DocType(_))) if index.is_none() => {}
+            Ok((_, Event::PI(_) | Event::Comment(_))) => {}
+            Ok((ns, ref ev @ (Event::Start(ref e) | Event::Empty(ref e)))) => {
+                if location.is_some() || depth >= extract::xml::MAX_XML_DEPTH {
                     return None;
                 }
-                let name = e.name().into_inner();
-                if stack.is_empty() {
+                let local = e.local_name().into_inner();
+                let elem_ns = extract::xml::ns_key(ns);
+                if depth == 0 {
                     if index.is_some() {
                         return None;
                     }
-                    index = Some(match name.rsplit(':').next()? {
+                    index = Some(match local {
                         "sitemapindex" => true,
                         "urlset" => false,
                         _ => return None,
                     });
+                    root_ns = elem_ns;
                 } else if matches!(ev, Event::Start(_)) {
-                    if let [root, parent] = stack.as_slice() {
-                        let prefix = root.rfind(':').map_or("", |i| &root[..=i]);
-                        let entry = if index? { "sitemap" } else { "url" };
-                        if parent.strip_prefix(prefix) == Some(entry)
-                            && name.strip_prefix(prefix) == Some("loc")
-                        {
-                            location = Some(String::new());
-                        }
+                    let same_ns = elem_ns == root_ns;
+                    if depth == 1 {
+                        in_entry = same_ns && local == if index? { "sitemap" } else { "url" };
+                    } else if depth == 2 && in_entry && same_ns && local == "loc" {
+                        location = Some(String::new());
                     }
                 }
                 if matches!(ev, Event::Start(_)) {
-                    stack.push(name.to_string());
+                    depth += 1;
                 }
             }
-            Ok(Event::End(_)) => {
-                stack.pop()?;
+            Ok((_, Event::End(_))) => {
+                depth = depth.checked_sub(1)?;
+                if depth == 1 {
+                    in_entry = false;
+                }
                 if let Some(v) = location.take() {
                     urls.push(v.trim().to_owned());
                 }
             }
-            Ok(ref ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_))) => {
-                if stack.is_empty() {
+            Ok((_, ref ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)))) => {
+                if depth == 0 {
                     if !matches!(ev, Event::Text(t) if t.trim().is_empty()) {
                         return None;
                     }
@@ -2167,11 +2168,11 @@ fn parse_sitemap_xml(xml: &str) -> Option<ParsedSitemap> {
                     v.push_str(&extract::xml::event_text(ev).unwrap());
                 }
             }
-            Ok(Event::Eof) => break,
-            Ok(Event::Decl(_) | Event::DocType(_)) | Err(_) => return None,
+            Ok((_, Event::Eof)) => break,
+            Ok((_, Event::Decl(_) | Event::DocType(_))) | Err(_) => return None,
         }
     }
-    if !stack.is_empty() {
+    if depth != 0 {
         return None;
     }
     Some(if index? {
@@ -2607,5 +2608,20 @@ mod tests {
         assert!(parse_sitemap_xml(xml).is_none());
         assert!(parse_sitemap_xml("<urlset><url></urlset>").is_none());
         assert!(parse_sitemap_xml("<html></html>").is_none());
+    }
+
+    #[test]
+    fn parse_sitemap_xml_resolves_equivalent_namespace_aliases() {
+        let xml = r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+            xmlns:s="http://www.sitemaps.org/schemas/sitemap/0.9"
+            xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+            <s:url><s:loc>https://example.org/a</s:loc></s:url>
+            <url><image:image><image:loc>https://example.org/img.png</image:loc></image:image>
+            <loc>https://example.org/b</loc></url>
+        </urlset>"#;
+        let Some(ParsedSitemap::UrlSet(urls)) = parse_sitemap_xml(xml) else {
+            panic!("expected aliased namespace sitemap to parse");
+        };
+        assert_eq!(urls, ["https://example.org/a", "https://example.org/b"]);
     }
 }

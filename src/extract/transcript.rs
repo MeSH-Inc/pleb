@@ -409,115 +409,68 @@ fn push_timed_cue(
     out_lines.push(line);
 }
 
+fn is_inert_xml_tag(name: &str) -> bool {
+    ["style", "script", "noscript", "template"]
+        .iter()
+        .any(|t| name.eq_ignore_ascii_case(t))
+}
+
+fn collect_cue_text(nodes: &[super::xml::XmlNode], out: &mut String) {
+    for node in nodes {
+        match node {
+            super::xml::XmlNode::Text(t) => out.push_str(t),
+            super::xml::XmlNode::Element(el) if is_inert_xml_tag(&el.name) => {}
+            super::xml::XmlNode::Element(el) if el.name.eq_ignore_ascii_case("br") => out.push(' '),
+            super::xml::XmlNode::Element(el) => collect_cue_text(&el.nodes, out),
+        }
+    }
+}
+
+fn walk_timedtext_nodes(
+    nodes: &[super::xml::XmlNode],
+    state: &mut (Vec<String>, Option<u64>, Option<String>, bool),
+) {
+    for node in nodes {
+        match node {
+            super::xml::XmlNode::Text(t) if !t.trim().is_empty() => state.3 = true,
+            super::xml::XmlNode::Text(_) => {}
+            super::xml::XmlNode::Element(el) if is_inert_xml_tag(&el.name) => {}
+            super::xml::XmlNode::Element(el)
+                if el.name.eq_ignore_ascii_case("text") || el.name.eq_ignore_ascii_case("p") =>
+            {
+                let mut buf = String::new();
+                collect_cue_text(&el.nodes, &mut buf);
+                if buf.trim().is_empty() {
+                    continue;
+                }
+                let time = if el.name.eq_ignore_ascii_case("text") {
+                    el.attr("start")
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .filter(|s| s.is_finite() && *s >= 0.0)
+                        .map(|s| s as u64)
+                } else {
+                    el.attr("t")
+                        .and_then(|ms| ms.trim().parse::<u64>().ok())
+                        .map(|ms| ms / 1000)
+                };
+                if time.is_some() {
+                    push_timed_cue(&mut state.0, &mut state.1, &mut state.2, time, &buf);
+                } else {
+                    state.3 = true;
+                }
+            }
+            super::xml::XmlNode::Element(el) => walk_timedtext_nodes(&el.nodes, state),
+        }
+    }
+}
+
 fn extract_timedtext_xml(body: &str) -> Option<(String, bool)> {
-    use quick_xml::events::Event;
-
-    let mut reader = super::xml::new_reader(body, false);
-    let (mut saw_root, mut incomplete) = (false, false);
-    let mut cue: Option<(&'static str, Option<u64>, String)> = None;
-    let (mut out_lines, mut last_anchor, mut last_emitted) = (Vec::new(), None, None);
-
-    let mut flush = |time: Option<u64>, buf: &str, inc: &mut bool| {
-        if buf.trim().is_empty() {
-            return;
-        }
-        if time.is_some() {
-            push_timed_cue(
-                &mut out_lines,
-                &mut last_anchor,
-                &mut last_emitted,
-                time,
-                buf,
-            );
-        } else {
-            *inc = true;
-        }
-    };
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Decl(_) | Event::PI(_) | Event::Comment(_) | Event::DocType(_)) => {}
-            Ok(Event::Start(e)) if !saw_root => {
-                let r = e.name().into_inner();
-                if !r.eq_ignore_ascii_case("transcript") && !r.eq_ignore_ascii_case("timedtext") {
-                    return None;
-                }
-                saw_root = true;
-            }
-            Ok(Event::Empty(_)) if !saw_root => return None,
-            Ok(ref ev @ (Event::Start(ref e) | Event::Empty(ref e))) => {
-                let name = e.name().into_inner();
-                if name.eq_ignore_ascii_case("br") {
-                    if let Some((_, _, buf)) = cue.as_mut() {
-                        buf.push(' ');
-                    }
-                } else if matches!(ev, Event::Start(_))
-                    && (name.eq_ignore_ascii_case("text") || name.eq_ignore_ascii_case("p"))
-                {
-                    if let Some((_, prev_time, prev_buf)) = cue.take() {
-                        incomplete = true;
-                        flush(prev_time, &prev_buf, &mut incomplete);
-                    }
-                    let (tag, time) = if name.eq_ignore_ascii_case("text") {
-                        (
-                            "text",
-                            super::xml::attr_value_ci(e, "start")
-                                .and_then(|s| s.trim().parse::<f64>().ok())
-                                .filter(|s| s.is_finite() && *s >= 0.0)
-                                .map(|s| s as u64),
-                        )
-                    } else {
-                        (
-                            "p",
-                            super::xml::attr_value_ci(e, "t")
-                                .and_then(|ms| ms.trim().parse::<u64>().ok())
-                                .map(|ms| ms / 1000),
-                        )
-                    };
-                    cue = Some((tag, time, String::new()));
-                }
-            }
-            Ok(ref ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_))) => {
-                if !saw_root {
-                    if !matches!(ev, Event::Text(t) if t.trim().is_empty()) {
-                        return None;
-                    }
-                } else if let Some((_, _, buf)) = cue.as_mut() {
-                    buf.push_str(&super::xml::event_text(ev).unwrap());
-                }
-            }
-            Ok(Event::End(e)) => {
-                let end = e.name().into_inner();
-                if cue
-                    .as_ref()
-                    .is_some_and(|&(t, _, _)| end.eq_ignore_ascii_case(t))
-                {
-                    let (_, time, buf) = cue.take().unwrap();
-                    flush(time, &buf, &mut incomplete);
-                } else if (end.eq_ignore_ascii_case("transcript")
-                    || end.eq_ignore_ascii_case("timedtext"))
-                    && cue.is_some()
-                {
-                    let (_, time, buf) = cue.take().unwrap();
-                    incomplete = true;
-                    flush(time, &buf, &mut incomplete);
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(_) => {
-                if !saw_root {
-                    return None;
-                }
-                incomplete = true;
-                break;
-            }
-        }
-    }
-    if let Some((_, time, buf)) = cue.take() {
-        incomplete = true;
-        flush(time, &buf, &mut incomplete);
-    }
-    (!out_lines.is_empty()).then(|| (out_lines.join("\n"), incomplete))
+    let parsed = super::xml::parse_xml_root(body, false, &mut |name, _| {
+        name.eq_ignore_ascii_case("transcript") || name.eq_ignore_ascii_case("timedtext")
+    })?;
+    let mut state = (Vec::new(), None, None, parsed.incomplete || !parsed.closed);
+    walk_timedtext_nodes(&parsed.root.nodes, &mut state);
+    (!state.0.is_empty()).then(|| (state.0.join("\n"), state.3))
 }
 
 fn extract_timedtext_json3(body: &str) -> Option<(String, bool)> {
