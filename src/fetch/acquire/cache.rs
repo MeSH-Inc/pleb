@@ -757,8 +757,6 @@ mod tests {
 
     #[test]
     fn combined_no_store_under_set_cookie_is_refused_by_digest_buffer() {
-        use crate::fetch::representation::combine_evidence;
-
         let mut html_ev = HttpCacheEvidence {
             cache_evidence_complete: true,
             ..Default::default()
@@ -772,7 +770,7 @@ mod tests {
         };
         mirror_ev.capture_header("Cache-Control", "private");
 
-        combine_evidence(&mut mirror_ev, &html_ev);
+        mirror_ev.merge_hop(&html_ev);
         assert_eq!(
             mirror_ev.first_refusal,
             Some(PublicCaptureRefusal::SetCookie)
@@ -794,7 +792,7 @@ mod tests {
             ..Default::default()
         };
         private_mirror.capture_header("Cache-Control", "private");
-        combine_evidence(&mut private_mirror, &cookie_only_html);
+        private_mirror.merge_hop(&cookie_only_html);
         assert_eq!(
             private_mirror.first_refusal,
             Some(PublicCaptureRefusal::SetCookie)

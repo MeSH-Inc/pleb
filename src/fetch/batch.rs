@@ -78,26 +78,31 @@ pub(crate) fn select_feed_boundary(
 }
 
 impl BatchItemSuccess {
-    /// A final wire cut may be needed even after projection, due to JSON escaping.
-    pub fn limit_content(&mut self, limit: usize, markdown: bool) {
-        if self
-            .content
-            .as_deref()
-            .is_none_or(|text| text.len() <= limit)
-        {
-            return;
+    /// Computes the projected mutable fields for `limit_content` without cloning
+    /// invariant arrays (`resources`, `tools`, `ui_gates`, `find_result`).
+    /// Returns `None` when `self.content` is absent or already fits within `limit`.
+    #[doc(hidden)]
+    pub fn project_content_limit(
+        &self,
+        limit: usize,
+        markdown: bool,
+    ) -> Option<(
+        String,
+        Vec<crate::extract::SectionMatch>,
+        usize,
+        Option<usize>,
+    )> {
+        let text = self.content.as_deref()?;
+        if text.len() <= limit {
+            return None;
         }
-        let (retained_source_bytes, next_offset) = if let Some(ends) = &self.feed_ends {
-            let text = self.content.as_deref().unwrap_or("");
+        let (content, retained_source_bytes, next_offset) = if let Some(ends) = &self.feed_ends {
             let (end, next_offset) = select_feed_boundary(text, ends, limit);
-            if let Some(text) = &mut self.content {
-                text.truncate(end);
-            }
-            (end, next_offset)
+            (text[..end].to_string(), end, next_offset)
         } else {
             use crate::extract::{apply_projection_or_slice, ExtractOptions, OutputFormat};
             let cut = apply_projection_or_slice(
-                self.content.as_deref().unwrap_or(""),
+                text,
                 &ExtractOptions {
                     max_bytes: Some(limit),
                     format: if markdown {
@@ -109,7 +114,6 @@ impl BatchItemSuccess {
                 },
             );
             let retained = cut.slice_origin.source_bytes;
-            self.content = Some(cut.content);
             // Ignore a reopened fence and synthetic closing/truncation markers.
             let origin = self.slice_origin;
             let progress = cut
@@ -118,19 +122,38 @@ impl BatchItemSuccess {
                 .saturating_sub(origin.prefix_bytes)
                 .min(origin.source_bytes);
             (
+                cut.content,
                 retained,
                 (progress > 0).then(|| origin.start_offset + progress),
             )
         };
-        for section in &mut self.sections {
+        let mut sections = self.sections.clone();
+        for section in &mut sections {
             section.retain_prefix(retained_source_bytes);
         }
-        self.content_bytes = self.content.as_deref().map_or(0, str::len);
+        let content_bytes = content.len();
+        let next_offset = if self.find_result.is_some() {
+            None
+        } else {
+            next_offset
+        };
+        Some((content, sections, content_bytes, next_offset))
+    }
+
+    /// A final wire cut may be needed even after projection, due to JSON escaping.
+    pub fn limit_content(&mut self, limit: usize, markdown: bool) {
+        let Some((content, sections, content_bytes, next_offset)) =
+            self.project_content_limit(limit, markdown)
+        else {
+            return;
+        };
+        self.content = Some(content);
+        self.sections = sections;
+        self.content_bytes = content_bytes;
         self.truncated = true;
         self.next_offset = next_offset;
         if let Some(ref mut find) = self.find_result {
             find.expanded = false;
-            self.next_offset = None;
         }
     }
 }

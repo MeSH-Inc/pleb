@@ -94,10 +94,6 @@ pub(super) fn require_public_capture_evidence(
     Ok(())
 }
 
-pub(super) fn combine_evidence(current: &mut HttpCacheEvidence, previous: &HttpCacheEvidence) {
-    current.merge_hop(previous);
-}
-
 pub async fn acquire_public_representation_for_evidence(
     ctx: &RuntimeContext,
     request: &PublicFetchRequest,
@@ -705,19 +701,16 @@ Use `<script type="application/ld+json">inline</script>`.
         ] {
             assert!(require_public_capture_evidence(&evidence, None).is_err());
             let mut mirror = public.clone();
-            combine_evidence(&mut mirror, &evidence);
+            mirror.merge_hop(&evidence);
             assert!(require_public_capture_evidence(&mirror, None).is_err());
         }
         let mut mirror = public;
-        combine_evidence(
-            &mut mirror,
-            &HttpCacheEvidence {
-                cache_evidence_complete: true,
-                cache_control: vec!["max-age=42".into()],
-                vary: vec!["Accept".into()],
-                ..Default::default()
-            },
-        );
+        mirror.merge_hop(&HttpCacheEvidence {
+            cache_evidence_complete: true,
+            cache_control: vec!["max-age=42".into()],
+            vary: vec!["Accept".into()],
+            ..Default::default()
+        });
         assert!(require_public_capture_evidence(&mirror, None).is_ok());
         assert_eq!(mirror.cache_control, ["max-age=0, no-cache"]);
     }
@@ -737,14 +730,14 @@ Use `<script type="application/ld+json">inline</script>`.
             had_set_cookie_any_hop: true,
             ..Default::default()
         };
-        combine_evidence(&mut redirect, &initial);
+        redirect.merge_hop(&initial);
         let mut final_response = HttpCacheEvidence {
             cache_evidence_complete: true,
             cache_control: vec!["max-age=60".into()],
             etag: Some("final".into()),
             ..Default::default()
         };
-        combine_evidence(&mut final_response, &redirect);
+        final_response.merge_hop(&redirect);
         assert_eq!(
             classify_hop_evidence_refusal(&final_response),
             Some(PublicCaptureRefusal::NoStore)

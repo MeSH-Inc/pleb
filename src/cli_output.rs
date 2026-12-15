@@ -415,6 +415,62 @@ pub(crate) fn batch_jsonl_stdout() -> std::io::Result<impl Write> {
 
 pub(crate) const BATCH_BYTES: usize = 32 * 1024;
 
+struct ByteCounter(usize);
+
+impl Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> std::io::Result<usize> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn mutable_json_overhead(
+    content: &str,
+    sections: &[pleb::extract::SectionMatch],
+    content_bytes: usize,
+    truncated: bool,
+    next_offset: Option<usize>,
+    find_expanded: Option<bool>,
+) -> std::io::Result<usize> {
+    let sections_len = if sections.is_empty() {
+        0
+    } else {
+        // `,"sections":` is 12 bytes, preceded by always-present `content`.
+        12 + json_len(sections)?
+    };
+    let next_offset_len = next_offset.map_or(0, |n| {
+        // `,"next_offset":` is 15 bytes, always between `truncated` and `timing_ms`.
+        15 + decimal_digits(n)
+    });
+    let truncated_len = if truncated { 4 } else { 5 };
+    let find_expanded_len = find_expanded.map_or(0, |e| if e { 4 } else { 5 });
+    Ok(json_len(content)?
+        + sections_len
+        + decimal_digits(content_bytes)
+        + truncated_len
+        + next_offset_len
+        + find_expanded_len)
+}
+
 // Budget the encoded record, including escaping, optional metadata and LF.
 pub(crate) fn bounded_jsonl(
     index: usize,
@@ -425,23 +481,63 @@ pub(crate) fn bounded_jsonl(
     let mut bytes = serde_json::to_vec(item)?;
     if bytes.len() >= limit {
         if let BatchItemResult::Success(original) = item {
-            let mut row = original.clone();
-            // Measure the real serialized size. Reproject from the original
-            // prefix so every probe has a balanced fence and accurate metadata.
-            let mut low = 0;
-            let mut high = row.content_bytes;
-            if original.content.is_some() {
-                while low < high {
-                    let mid = low + (high - low) / 2;
-                    row.content.clone_from(&original.content);
-                    row.sections.clone_from(&original.sections);
-                    row.limit_content(mid, markdown);
-                    let candidate = serde_json::to_vec(&row)?;
-                    if candidate.len() < limit {
-                        bytes = candidate;
-                        low = mid + 1;
-                    } else {
-                        high = mid;
+            if let Some(orig_content) = original.content.as_deref() {
+                let high = orig_content.len();
+                if high > 0 {
+                    // Measure invariant record bytes once so binary search never clones
+                    // or re-serializes oversized `resources`/`tools`/`ui_gates` arrays.
+                    let orig_mutable = mutable_json_overhead(
+                        orig_content,
+                        &original.sections,
+                        original.content_bytes,
+                        original.truncated,
+                        original.next_offset,
+                        original.find_result.as_ref().map(|f| f.expanded),
+                    )?;
+                    let fixed_len = bytes.len() - orig_mutable;
+                    let projected_find_expanded = original.find_result.as_ref().map(|_| false);
+
+                    let probe_len = |mid: usize| -> std::io::Result<usize> {
+                        if let Some((content, sections, content_bytes, next_offset)) =
+                            original.project_content_limit(mid, markdown)
+                        {
+                            Ok(fixed_len
+                                + mutable_json_overhead(
+                                    &content,
+                                    &sections,
+                                    content_bytes,
+                                    true,
+                                    next_offset,
+                                    projected_find_expanded,
+                                )?)
+                        } else {
+                            Ok(bytes.len())
+                        }
+                    };
+
+                    // Probe `mid = 0` first: if invariant metadata alone exceeds `limit`,
+                    // skip binary search and full-row cloning entirely.
+                    let len0 = probe_len(0)?;
+                    if len0 < limit {
+                        let mut best_mid = 0usize;
+                        let mut best_predicted = len0;
+                        let mut low = 1usize;
+                        let mut hi = high;
+                        while low < hi {
+                            let mid = low + (hi - low) / 2;
+                            let candidate_len = probe_len(mid)?;
+                            if candidate_len < limit {
+                                best_mid = mid;
+                                best_predicted = candidate_len;
+                                low = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        let mut row = original.clone();
+                        row.limit_content(best_mid, markdown);
+                        bytes = serde_json::to_vec(&row)?;
+                        debug_assert_eq!(bytes.len(), best_predicted);
                     }
                 }
             }
@@ -994,5 +1090,169 @@ mod tests {
             tty_line,
             "Find: 0 matches (certified absent across complete cleanspoof document)"
         );
+    }
+
+    fn sample_batch_success(content: String) -> fetch::BatchItemSuccess {
+        fetch::BatchItemSuccess {
+            url: "https://example.org/docs/page".into(),
+            ok: true,
+            final_url: "https://example.org/docs/page".into(),
+            representation_url: None,
+            status_code: 200,
+            content_type: Some("text/html".into()),
+            title: Some("Sample Page".into()),
+            author: None,
+            published_date: None,
+            strategy: "cronet".into(),
+            content_outcome: fetch::ContentOutcome::Complete,
+            acquired_sha256: "a".repeat(64),
+            escalated: false,
+            cached: false,
+            truncated: false,
+            next_offset: None,
+            feed_ends: None,
+            slice_origin: pleb::extract::SliceOrigin {
+                start_offset: 120,
+                prefix_bytes: 0,
+                source_bytes: content.len(),
+            },
+            timing_ms: 42,
+            content_bytes: content.len(),
+            warning: None,
+            focus_outcome: None,
+            find_result: None,
+            content: Some(content),
+            resources: Vec::new(),
+            sections: Vec::new(),
+            tools: Vec::new(),
+            ui_gates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bounded_jsonl_short_circuits_oversized_resources_into_omission_stub() {
+        use pleb::extract::{ResourceDescriptor, ResourceKind, ResourceSalience};
+
+        let mut row = sample_batch_success("Hello world ".repeat(200));
+        row.resources = (0..2400)
+            .map(|i| ResourceDescriptor {
+                identifier: format!("r{i}"),
+                kind: ResourceKind::Image,
+                url: format!("https://cdn.example.org/assets/image-{i:04}.png"),
+                salience: ResourceSalience::High,
+                mime_hint: Some("image/png".into()),
+                section_heading: Some("Gallery".into()),
+                label: Some(format!("Photo {i}")),
+                dimensions: Some((1280, 720)),
+                staged_path: None,
+                byte_count: None,
+                content_type: None,
+            })
+            .collect();
+        let limit = 16 * 1024;
+        let record = bounded_jsonl(7, &BatchItemResult::Success(Box::new(row)), limit, true)
+            .expect("oversized resources must emit omission stub cleanly");
+        assert!(record.len() <= limit);
+        assert!(record.ends_with(b"\n"));
+        let val: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(val["index"], 7);
+        assert_eq!(val["omitted"], true);
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["truncated"], true);
+        assert_eq!(val["url"], "https://example.org/docs/page");
+    }
+
+    #[test]
+    fn bounded_jsonl_byte_exact_fit_with_sections_next_offset_find_result_and_feed_ends() {
+        use pleb::extract::{FeedBoundary, FindResult, SectionMatch};
+
+        // 1. Sections + next_offset mutation (truncated false -> true, next_offset None -> Some).
+        let sec_body = format!(
+            "## Alpha\n\n{}\n\n## Beta\n\n{}",
+            "alpha line \"quoted\" ".repeat(80),
+            "beta line ".repeat(80)
+        );
+        let split = sec_body.find("## Beta").unwrap();
+        let mut with_sections = sample_batch_success(sec_body.clone());
+        with_sections.sections = vec![
+            SectionMatch {
+                selector: "Alpha".into(),
+                matched: true,
+                content_bytes: split,
+                truncated: false,
+                warning: None,
+                delivered_ranges: std::iter::once(0..split).collect(),
+            },
+            SectionMatch {
+                selector: "Beta".into(),
+                matched: true,
+                content_bytes: sec_body.len() - split,
+                truncated: false,
+                warning: None,
+                delivered_ranges: std::iter::once(split..sec_body.len()).collect(),
+            },
+        ];
+        let limit = 1200;
+        let rec = bounded_jsonl(
+            0,
+            &BatchItemResult::Success(Box::new(with_sections)),
+            limit,
+            true,
+        )
+        .unwrap();
+        assert!(rec.len() <= limit);
+        let val: serde_json::Value = serde_json::from_slice(&rec).unwrap();
+        assert_eq!(val["truncated"], true);
+        assert!(val["next_offset"].as_u64().unwrap() > 120);
+        assert_eq!(val["sections"].as_array().unwrap().len(), 2);
+        assert_eq!(val["sections"][1]["truncated"], true);
+
+        // 2. FindResult expanded true -> false and next_offset cleared even when initially Some.
+        let mut with_find = sample_batch_success("match context line\n".repeat(120));
+        with_find.next_offset = Some(999);
+        with_find.find_result = Some(FindResult {
+            digest: Some("b".repeat(64)),
+            checked_scope: "clean".into(),
+            complete: true,
+            certified_absent: false,
+            total_matches: 1,
+            expanded: true,
+            matches: Vec::new(),
+        });
+        let find_rec = bounded_jsonl(
+            1,
+            &BatchItemResult::Success(Box::new(with_find)),
+            1024,
+            true,
+        )
+        .unwrap();
+        assert!(find_rec.len() <= 1024);
+        let find_val: serde_json::Value = serde_json::from_slice(&find_rec).unwrap();
+        assert_eq!(find_val["truncated"], true);
+        assert_eq!(find_val["find_result"]["expanded"], false);
+        assert!(find_val.get("next_offset").is_none());
+
+        // 3. Feed boundaries snap cleanly with byte-exact prediction.
+        let first = "## Entry 1\n\nSummary body";
+        let second = format!("{first}\n\n## Entry 2\n\n{}", "quoted \"item\" ".repeat(80));
+        let mut with_feed = sample_batch_success(second.clone());
+        with_feed.feed_ends = Some(vec![
+            FeedBoundary {
+                end: first.len(),
+                next_offset: Some(first.len()),
+            },
+            FeedBoundary {
+                end: second.len(),
+                next_offset: None,
+            },
+        ]);
+        let feed_rec =
+            bounded_jsonl(2, &BatchItemResult::Success(Box::new(with_feed)), 900, true).unwrap();
+        assert!(feed_rec.len() <= 900);
+        let feed_val: serde_json::Value = serde_json::from_slice(&feed_rec).unwrap();
+        assert_eq!(feed_val["content"], first);
+        assert_eq!(feed_val["content_bytes"], first.len());
+        assert_eq!(feed_val["next_offset"], first.len());
+        assert_eq!(feed_val["truncated"], true);
     }
 }

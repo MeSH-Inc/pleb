@@ -2004,9 +2004,9 @@ fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
         std::fs::set_permissions(&entry_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     };
 
-    // 1. Legacy schema_version 2 record fails safely to Miss.
-    let body = b"<html><body>old v2</body></html>";
-    let v2_hdr = serde_json::json!({
+    // 1. Legacy schema_version 2 and 3 records fail safely to Miss.
+    let body = b"<html><body>old legacy record</body></html>";
+    let mut legacy_hdr = serde_json::json!({
         "schema_version": 2,
         "revision": 1,
         "key_hex": key_hex,
@@ -2015,19 +2015,23 @@ fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
         "status_code": 200,
         "strategy": "reqwest",
         "content_outcome": "complete",
+        "etag": "\"legacy\"",
         "body_len": body.len(),
         "body_sha256": sha256_hex(body),
         "stored_at_unix": 1000,
         "expires_at_unix": 9999999999u64
     });
-    write_framed(&serde_json::to_vec(&v2_hdr).unwrap(), body);
-    assert!(matches!(
-        cache.lookup(&key_hex, 1005),
-        PageCacheLookup::Miss
-    ));
+    for legacy_version in [2u32, 3u32] {
+        legacy_hdr["schema_version"] = serde_json::json!(legacy_version);
+        write_framed(&serde_json::to_vec(&legacy_hdr).unwrap(), body);
+        assert!(
+            matches!(cache.lookup(&key_hex, 1005), PageCacheLookup::Miss),
+            "legacy schema_version {legacy_version} must fail closed to Miss"
+        );
+    }
 
     // 2. Future schema_version 99 record fails safely to Miss.
-    let mut v99_hdr = v2_hdr.clone();
+    let mut v99_hdr = legacy_hdr.clone();
     v99_hdr["schema_version"] = serde_json::json!(99);
     write_framed(&serde_json::to_vec(&v99_hdr).unwrap(), body);
     assert!(matches!(

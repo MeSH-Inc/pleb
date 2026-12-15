@@ -16,7 +16,7 @@ pub const PAGE_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const PAGE_CACHE_MAX_ENTRIES: usize = 256;
 
 const RECORD_MAGIC: &[u8; 8] = b"PLEBPGC1";
-const RECORD_SCHEMA_VERSION: u32 = 3;
+const RECORD_SCHEMA_VERSION: u32 = 4;
 const MAX_RECORD_HEADER_BYTES: usize = 64 * 1024;
 const TRAILER_SHA256_BYTES: usize = 32;
 const PAGE_CACHE_DIR_NAME: &str = "page-cache";
@@ -201,8 +201,11 @@ impl CachedPageEntry {
                 || !(self.had_redirects || self.request_url != self.final_url)
                 || !self.redirect_urls.is_empty())
     }
+    pub(crate) fn is_mirror_representation(&self) -> bool {
+        self.strategy == "markdown_mirror" || self.extract_base_url.is_some()
+    }
     pub(crate) fn supports_conditional_revalidation(&self) -> bool {
-        self.strategy != "markdown_mirror" && self.extract_base_url.is_none()
+        !self.is_mirror_representation()
     }
     pub fn representation_url(&self) -> &str {
         self.extract_base_url
@@ -2101,4 +2104,111 @@ fn mirror_cas_and_public_provenance_survive_revalidation() {
     );
     commit(Some(newer.revision), &disallowed);
     assert!(matches!(cache.lookup(&key, 102), PageCacheLookup::Miss));
+}
+
+#[test]
+fn legacy_v3_record_is_rejected_and_mirror_predicate_unifies_revalidation() {
+    let state = crate::evidence::tests::StateDirectory::new();
+    let cache = PageCache::new(state.path().to_owned());
+    let url = url::Url::parse("https://example.org/docs/guide").unwrap();
+    let v4_key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+    let v3_key = sha256_hex(
+        &serde_json::to_vec(&PageCacheKey {
+            schema_version: 3,
+            request_url: url.as_str().to_owned(),
+            accept: AcceptClass::Html,
+        })
+        .unwrap(),
+    );
+    assert_ne!(v4_key, v3_key, "v4 schema bump must isolate cache keys");
+
+    let body = b"# Legacy mirror stored under v3 without provenance";
+    let dir = cache.cache_dir();
+    ensure_private_dir(&dir).unwrap();
+
+    // Even if a serialized v3 PLEBPGC1 record (fresh or stale with ETag) exists
+    // under either the v3 key or the v4 key filename, lookup must reject it cleanly
+    // as PageCacheLookup::Miss so it can never be served for --source literal or revalidation.
+    for (key, expires_at_unix) in [
+        (&v3_key, 9_999_999_999u64),
+        (&v4_key, 9_999_999_999u64),
+        (&v4_key, 500u64),
+    ] {
+        let header = PageCacheRecordHeader {
+            verified_public_egress: true,
+            markdown_discovery_checked: true,
+            redirect_urls: Vec::new(),
+            had_redirects: false,
+            schema_version: 3,
+            revision: 7,
+            key_hex: (*key).clone(),
+            request_url: url.as_str().to_owned(),
+            final_url: url.as_str().to_owned(),
+            extract_base_url: None,
+            mirror_metadata: None,
+            navigational_links: None,
+            status_code: 200,
+            content_type: Some("text/markdown".into()),
+            strategy: "cronet".into(),
+            etag: Some("\"v3\"".into()),
+            last_modified: None,
+            cache_control: vec!["max-age=600".into()],
+            vary: Vec::new(),
+            expires: None,
+            date: None,
+            age_secs: None,
+            stored_at_unix: 1000,
+            expires_at_unix,
+            body_len: body.len(),
+            body_sha256: sha256_hex(body),
+        };
+        let encoded = encode_record(&header, body).unwrap();
+        let filename = PageCache::entry_filename(key);
+        write_record_atomic_anchored(&dir, &filename, &encoded).unwrap();
+        assert!(matches!(cache.lookup(key, 1005), PageCacheLookup::Miss));
+        assert!(matches!(
+            cache.lookup_for_acquisition(key, 1005).0,
+            PageCacheLookup::Miss
+        ));
+    }
+
+    let make_entry = |strategy: &str, extract_base_url: Option<&str>| CachedPageEntry {
+        verified_public_egress: true,
+        markdown_discovery_checked: true,
+        redirect_urls: Vec::new(),
+        had_redirects: false,
+        revision: 1,
+        request_url: url.as_str().to_owned(),
+        final_url: url.as_str().to_owned(),
+        extract_base_url: extract_base_url.map(str::to_owned),
+        mirror_metadata: None,
+        navigational_links: None,
+        status_code: 200,
+        content_type: Some("text/html".into()),
+        strategy: strategy.to_owned(),
+        etag: Some("\"e1\"".into()),
+        last_modified: None,
+        cache_control: Vec::new(),
+        vary: Vec::new(),
+        expires: None,
+        date: None,
+        age_secs: None,
+        stored_at_unix: 1000,
+        expires_at_unix: 1600,
+        body: b"body".to_vec(),
+    };
+    let html_entry = make_entry("cronet", None);
+    assert!(!html_entry.is_mirror_representation());
+    assert!(html_entry.supports_conditional_revalidation());
+
+    let mirror_by_strategy = make_entry("markdown_mirror", None);
+    assert!(mirror_by_strategy.is_mirror_representation());
+    assert!(!mirror_by_strategy.supports_conditional_revalidation());
+
+    let mirror_by_base = make_entry(
+        "markdown_negotiated",
+        Some("https://example.org/docs/guide.md"),
+    );
+    assert!(mirror_by_base.is_mirror_representation());
+    assert!(!mirror_by_base.supports_conditional_revalidation());
 }

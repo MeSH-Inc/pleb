@@ -249,6 +249,7 @@ pub(super) fn classify_rendered_result(
         status_code,
         html,
         content_type,
+        &DiagnosticHeaders::default(),
         None,
         axtree_text,
         imperative_tools,
@@ -268,6 +269,7 @@ fn classify_rendered_result_with_parsed(
     status_code: u16,
     html: String,
     content_type: Option<String>,
+    diagnostics: &DiagnosticHeaders,
     mut parsed_html: Option<ParsedHtml>,
     axtree_text: Option<String>,
     imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
@@ -281,12 +283,12 @@ fn classify_rendered_result_with_parsed(
         )));
     }
 
-    let empty_headers = DiagnosticHeaders::default();
     match classify_rendered_html(
         status_code,
         Some(requested_url),
         &final_url,
         &html,
+        diagnostics,
         &mut parsed_html,
     ) {
         ResponseClassification::Ok => {
@@ -351,7 +353,7 @@ fn classify_rendered_result_with_parsed(
                     "site blocked the request after {} render",
                     strategy.to_ascii_uppercase()
                 ),
-                &empty_headers,
+                diagnostics,
             ),
         }),
         ResponseClassification::RateLimited {
@@ -369,7 +371,7 @@ fn classify_rendered_result_with_parsed(
                     ),
                     None => format!("rate limited after {} render", strategy.to_ascii_uppercase()),
                 },
-                &empty_headers,
+                diagnostics,
             ),
         }),
         ResponseClassification::Challenge {
@@ -421,12 +423,12 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
         .content_type
         .filter(|c| extract::is_html_content_type(Some(c)))
         .or_else(|| Some("text/html".to_string()));
-    let empty_headers = DiagnosticHeaders::default();
     match classify_rendered_html(
         200,
         expected_origin,
         &res.final_url,
         &res.html,
+        &res.diagnostics,
         &mut parsed_html,
     ) {
         ResponseClassification::Ok => Ok(AcquiredPage {
@@ -479,7 +481,7 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
             url: res.final_url,
             status: 0,
             reason,
-            detail: format_block_detail("attached CDP page blocked", &empty_headers),
+            detail: format_block_detail("attached CDP page blocked", &res.diagnostics),
         }),
         ResponseClassification::RateLimited {
             retry_after_secs, ..
@@ -492,7 +494,7 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
                     Some(secs) => format!("rate limited in attached CDP page (Retry-After: {secs}s)"),
                     None => "rate limited in attached CDP page".to_string(),
                 },
-                &empty_headers,
+                &res.diagnostics,
             ),
         }),
         ResponseClassification::Challenge {
@@ -535,6 +537,7 @@ pub(super) fn classify_cdp_result(
         res.status_code,
         res.html,
         content_type,
+        &res.diagnostics,
         parsed_html,
         res.axtree_text,
         res.imperative_tools,
@@ -596,6 +599,7 @@ pub(in crate::fetch) fn classify_cef_result(
         res.status_code,
         res.html,
         Some("text/html".to_string()),
+        &DiagnosticHeaders::default(),
         parsed_html,
         None,
         Vec::new(),
@@ -769,4 +773,100 @@ pub(in crate::fetch) fn map_cdp_error(
 
 pub(super) fn is_acceptable_cef_render(res: &CefRenderResult) -> bool {
     !res.html.trim().is_empty() && res.status_code != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::RuntimeConfig;
+
+    #[test]
+    fn navigated_cdp_preserves_diagnostic_headers_for_waf_403_and_retry_after_429() {
+        let state = crate::evidence::tests::StateDirectory::new();
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut waf_headers = DiagnosticHeaders::default();
+        waf_headers.capture_header("CF-Ray", "90123abc-SJC");
+        let waf_res = CdpRenderResult {
+            html: "<html><body><h1>403 Forbidden</h1></body></html>".into(),
+            final_url: "https://protected.example.com/article".into(),
+            status_code: 403,
+            content_type: Some("text/html".into()),
+            link_header: None,
+            diagnostics: waf_headers,
+            axtree_text: None,
+            imperative_tools: Vec::new(),
+            capture_meta: Default::default(),
+        };
+        let waf_err = classify_cdp_result(
+            &ctx,
+            "protected.example.com",
+            "https://protected.example.com/article",
+            Instant::now(),
+            waf_res,
+            None,
+            false,
+        )
+        .err()
+        .expect("403 with CF-Ray must classify as EdgeWafBlock");
+        match waf_err {
+            FetchError::Blocked {
+                status: 403,
+                reason: BlockReason::EdgeWafBlock,
+                detail,
+                ..
+            } => {
+                assert!(
+                    detail.contains("cf-ray=90123abc-SJC"),
+                    "expected cf-ray in detail, got: {detail}"
+                );
+            }
+            other => panic!("expected Blocked(403, EdgeWafBlock), got {other:?}"),
+        }
+
+        let mut rl_headers = DiagnosticHeaders::default();
+        rl_headers.capture_header("Retry-After", "60");
+        let rl_res = CdpRenderResult {
+            html: "<html><body><h1>Too Many Requests</h1></body></html>".into(),
+            final_url: "https://api.example.com/feed".into(),
+            status_code: 429,
+            content_type: Some("text/html".into()),
+            link_header: None,
+            diagnostics: rl_headers,
+            axtree_text: None,
+            imperative_tools: Vec::new(),
+            capture_meta: Default::default(),
+        };
+        let rl_err = classify_cdp_result(
+            &ctx,
+            "api.example.com",
+            "https://api.example.com/feed",
+            Instant::now(),
+            rl_res,
+            None,
+            false,
+        )
+        .err()
+        .expect("429 with Retry-After must classify as RateLimited");
+        match rl_err {
+            FetchError::Blocked {
+                status: 429,
+                reason: BlockReason::RateLimited,
+                detail,
+                ..
+            } => {
+                assert!(
+                    detail.contains("Retry-After: 60s") && detail.contains("retry-after=60"),
+                    "expected Retry-After interval in detail, got: {detail}"
+                );
+            }
+            other => panic!("expected Blocked(429, RateLimited), got {other:?}"),
+        }
+    }
 }

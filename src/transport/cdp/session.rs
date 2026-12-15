@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use tokio::time::{Duration, Instant};
+use tokio::time::Instant;
 use url::Url;
 
 use super::ws::{MaybeTlsStream, WsMessage, WsStream};
@@ -11,9 +11,10 @@ use super::{
     cdp_err, format_bounded_axtree_outcome, header_case_insensitive, ingest_webmcp_tools_added,
     is_ip_self_ssrf, is_url_self_ssrf, map_ws_error, normalize_link_header,
     origin_and_path_changed, parse_event_params, remove_webmcp_tools, rpc_failure_err, CdpAuthSeed,
-    CdpRenderOptions, CdpRenderResult, CDP_ERR_METHOD_NOT_FOUND, CDP_ERR_SERVER_ERROR,
-    MAX_EVENT_BYTES, MAX_HTML_BYTES, MAX_UNSOLICITED_EVENTS, PAGE_STATE_FALLBACK_SETTLE,
-    PAGE_STATE_MAX_WAIT, PAGE_STATE_POLL_INTERVAL, SELECTOR_POLL_INTERVAL, TEARDOWN_GRACE,
+    CdpRenderOptions, CdpRenderResult, WaitForSelectorOutcome, CDP_ERR_METHOD_NOT_FOUND,
+    CDP_ERR_SERVER_ERROR, EARLY_GATE_RECHECK_INTERVAL, MAX_EVENT_BYTES, MAX_HTML_BYTES,
+    MAX_UNSOLICITED_EVENTS, PAGE_STATE_FALLBACK_SETTLE, PAGE_STATE_MAX_WAIT,
+    PAGE_STATE_POLL_INTERVAL, SELECTOR_POLL_INTERVAL, TEARDOWN_GRACE,
 };
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::auth::SecretString;
@@ -32,8 +33,6 @@ use crate::transport::{
     ChallengeTransportError, DiagnosticHeaders, ResponseTooLargeError, TransportError,
     TransportErrorKind,
 };
-
-const EARLY_GATE_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(super) struct CdpSession {
     ws: WsStream<MaybeTlsStream>,
@@ -1549,10 +1548,17 @@ impl CdpSession {
             if let Some(err) = self.state.terminal_error.take() {
                 return Err(anyhow::Error::new(err));
             }
-            if self.auth_seed.is_none() {
-                if let Some(challenge) = self.definitive_header_challenge() {
-                    return Err(challenge.into());
+            if let Some(challenge) = self.definitive_header_challenge() {
+                if let Some(script_id) = local_storage_script_id.take() {
+                    let _ = self
+                        .call_best_effort(
+                            "Page.removeScriptToEvaluateOnNewDocument",
+                            serde_json::json!({ "identifier": script_id }),
+                            true,
+                        )
+                        .await;
                 }
+                return Err(challenge.into());
             }
             let _ = self.read_next_message(None, self.deadline).await?;
         }
@@ -1572,7 +1578,7 @@ impl CdpSession {
             return Err(anyhow::Error::new(err));
         }
 
-        if let Some(script_id) = local_storage_script_id {
+        if let Some(script_id) = local_storage_script_id.take() {
             let _: EmptyReply = self
                 .call_auth_protocol_required(
                     "Page.removeScriptToEvaluateOnNewDocument",
@@ -1821,6 +1827,7 @@ impl CdpSession {
             status_code: self.state.status_code,
             content_type: self.state.content_type.clone(),
             link_header: self.state.link_header.clone(),
+            diagnostics: self.state.diagnostics.clone(),
             axtree_text,
             imperative_tools,
             capture_meta,
@@ -2296,11 +2303,6 @@ fn build_cdp_local_storage_verify_script(expected_origin: &str) -> Result<String
     ))
 }
 
-enum WaitForSelectorOutcome {
-    Matched,
-    EarlyGate(String),
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::ws::{accept_server_with_headers, WsMessage};
@@ -2709,6 +2711,249 @@ mod tests {
             "expected Challenge(status=202, BotChallenge), got {err:?}"
         );
         assert_eq!(err.exit_code(), 2);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn authenticated_cdp_fails_fast_on_definitive_challenge_headers_before_load_event() {
+        use super::super::{CdpAuthSeed, CdpRenderOptions, CdpRenderer};
+        use crate::auth::storage_state::{
+            CanonicalOrigin, CdpCookieSeed, CookieDomainPin, SameSite,
+        };
+        use crate::auth::SecretString;
+        use crate::policy::BlockReason;
+        use crate::transport::ChallengeTransportError;
+
+        let scenario = Arc::new(Mutex::new("cf_403"));
+        let removed_scripts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let scenario_bg = Arc::clone(&scenario);
+        let removed_bg = Arc::clone(&removed_scripts);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let scenario = Arc::clone(&scenario_bg);
+                let removed_scripts = Arc::clone(&removed_bg);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
+                        return;
+                    };
+                    while let Ok(Some(msg)) = ws.recv().await {
+                        match msg {
+                            WsMessage::Text(text) => {
+                                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                                else {
+                                    continue;
+                                };
+                                let id = val["id"].as_i64().unwrap_or(0);
+                                let method = val["method"].as_str().unwrap_or("");
+                                let sid = val["sessionId"].as_str();
+                                let reply = |result: serde_json::Value| {
+                                    let mut obj = json!({ "id": id, "result": result });
+                                    if let Some(s) = sid {
+                                        obj["sessionId"] = json!(s);
+                                    }
+                                    WsMessage::Text(obj.to_string())
+                                };
+                                let event = |name: &str, params: serde_json::Value| {
+                                    let mut obj = json!({ "method": name, "params": params });
+                                    if let Some(s) = sid {
+                                        obj["sessionId"] = json!(s);
+                                    }
+                                    WsMessage::Text(obj.to_string())
+                                };
+                                let current = *scenario.lock().unwrap();
+                                let messages = match method {
+                                    "Target.createBrowserContext" => {
+                                        vec![reply(json!({ "browserContextId": "ctx-auth" }))]
+                                    }
+                                    "Target.createTarget" => {
+                                        vec![reply(json!({ "targetId": "t-auth" }))]
+                                    }
+                                    "Target.getTargetInfo" => vec![reply(json!({
+                                        "targetInfo": {
+                                            "targetId": "t-auth",
+                                            "browserContextId": "ctx-auth"
+                                        }
+                                    }))],
+                                    "Target.attachToTarget" => {
+                                        vec![reply(json!({ "sessionId": "s-auth" }))]
+                                    }
+                                    "Page.getFrameTree" => vec![reply(
+                                        json!({ "frameTree": { "frame": { "id": "mf-auth" } } }),
+                                    )],
+                                    "Page.addScriptToEvaluateOnNewDocument" => {
+                                        vec![reply(json!({ "identifier": "ls-script-1" }))]
+                                    }
+                                    "Page.removeScriptToEvaluateOnNewDocument" => {
+                                        if let Some(ident) = val["params"]["identifier"].as_str() {
+                                            removed_scripts.lock().unwrap().push(ident.to_string());
+                                        }
+                                        vec![reply(json!({}))]
+                                    }
+                                    "Page.enable"
+                                    | "Network.enable"
+                                    | "Fetch.enable"
+                                    | "Target.setAutoAttach"
+                                    | "Network.setCookies"
+                                    | "WebMCP.enable"
+                                    | "Target.closeTarget"
+                                    | "Target.disposeBrowserContext" => vec![reply(json!({}))],
+                                    "Page.navigate" => {
+                                        let (status, headers) = match current {
+                                            "aws_202" => (
+                                                202,
+                                                json!({
+                                                    "Content-Type": "text/html",
+                                                    "x-amzn-waf-action": "challenge"
+                                                }),
+                                            ),
+                                            _ => (
+                                                403,
+                                                json!({
+                                                    "Content-Type": "text/html",
+                                                    "cf-mitigated": "challenge"
+                                                }),
+                                            ),
+                                        };
+                                        // Intentionally DO NOT emit Page.loadEventFired so a regression
+                                        // that waits for load_fired burns the entire 10s deadline.
+                                        vec![
+                                            event(
+                                                "Network.responseReceived",
+                                                json!({
+                                                    "requestId": "req-auth",
+                                                    "frameId": "mf-auth",
+                                                    "type": "Document",
+                                                    "response": {
+                                                        "url": "https://portal.example.com/private",
+                                                        "status": status,
+                                                        "mimeType": "text/html",
+                                                        "headers": headers
+                                                    }
+                                                }),
+                                            ),
+                                            reply(
+                                                json!({ "frameId": "mf-auth", "loaderId": "req-auth" }),
+                                            ),
+                                        ]
+                                    }
+                                    _ => vec![reply(json!({}))],
+                                };
+                                for out in messages {
+                                    if ws.send(out).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            WsMessage::Close => {
+                                let _ = ws.send(WsMessage::Close).await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-cdp-auth-chl-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let renderer = CdpRenderer::new(
+            format!("ws://{addr}/devtools/browser"),
+            state_dir.clone(),
+            None,
+        );
+        let target_url = url::Url::parse("https://portal.example.com/private").unwrap();
+        let origin = CanonicalOrigin::from_url(&target_url).unwrap();
+        let pin = CookieDomainPin::parse("portal.example.com").unwrap();
+        let make_cookie = || CdpCookieSeed {
+            name: "sid".to_string(),
+            value: SecretString::new("tok"),
+            domain: "portal.example.com".to_string(),
+            host_only: true,
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+            same_site: SameSite::Lax,
+            expires: None,
+        };
+
+        // 1. Cookie-only authenticated CDP receiving HTTP 403 + cf-mitigated: challenge with no loadEventFired.
+        let t0 = std::time::Instant::now();
+        let err = renderer
+            .render(
+                target_url.as_str(),
+                &CdpRenderOptions {
+                    auth_seed: Some(Arc::new(CdpAuthSeed {
+                        authorized_origin: origin.clone(),
+                        pin: pin.clone(),
+                        cookies: vec![make_cookie()],
+                        local_storage: Vec::new(),
+                    })),
+                    ..Default::default()
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .expect_err("authenticated CDP must fail fast on cf-mitigated challenge");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "must not burn deadline waiting for loadEventFired (elapsed={:?})",
+            t0.elapsed()
+        );
+        let challenge = err
+            .downcast_ref::<ChallengeTransportError>()
+            .expect("expected ChallengeTransportError");
+        assert_eq!(challenge.status, 403);
+        assert_eq!(challenge.block_reason, BlockReason::CloudflareChallenge);
+
+        // 2. LocalStorage-seeded authenticated CDP receiving HTTP 202 + x-amzn-waf-action: challenge
+        //    removes the bootstrap script best-effort and fails fast without loadEventFired.
+        *scenario.lock().unwrap() = "aws_202";
+        let t1 = std::time::Instant::now();
+        let err2 = renderer
+            .render(
+                target_url.as_str(),
+                &CdpRenderOptions {
+                    auth_seed: Some(Arc::new(CdpAuthSeed {
+                        authorized_origin: origin,
+                        pin,
+                        cookies: vec![make_cookie()],
+                        local_storage: vec![("token".to_string(), SecretString::new("ls-secret"))],
+                    })),
+                    ..Default::default()
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .expect_err("authenticated CDP must fail fast on AWS WAF 202 challenge");
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "must not burn deadline waiting for loadEventFired (elapsed={:?})",
+            t1.elapsed()
+        );
+        let challenge2 = err2
+            .downcast_ref::<ChallengeTransportError>()
+            .expect("expected ChallengeTransportError");
+        assert_eq!(challenge2.status, 202);
+        assert_eq!(challenge2.block_reason, BlockReason::BotChallenge);
+        assert_eq!(
+            removed_scripts.lock().unwrap().as_slice(),
+            &["ls-script-1"],
+            "bootstrap localStorage script must be removed best-effort before returning challenge"
+        );
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);

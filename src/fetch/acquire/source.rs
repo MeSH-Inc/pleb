@@ -12,9 +12,7 @@ use super::{
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::context::RuntimeContext;
 use crate::extract;
-use crate::fetch::representation::{
-    combine_evidence, raw_forge_draft, raw_forge_markdown_draft_decoded,
-};
+use crate::fetch::representation::{raw_forge_draft, raw_forge_markdown_draft_decoded};
 use crate::fetch::{
     acquired_digest, sha256_hex, verify_acquired_digest, AcquiredPage, AcquiredRepresentation,
     ContentOutcome, FetchError, FetchOptions, FetchOutput, NavigationLinks, ProjectionRecipe,
@@ -312,7 +310,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
         .await
         {
             Ok(mut r) => {
-                combine_evidence(&mut r.cache_evidence, &resp.cache_evidence);
+                r.cache_evidence.merge_hop(&resp.cache_evidence);
                 r
             }
             Err(err) if is_terminal_acquisition_error(&err, evidence_capture) => {
@@ -688,7 +686,7 @@ pub(super) async fn fetch_validated_mirror(
             }
         };
         if let Some(previous) = previous_mirror_evidence.take() {
-            combine_evidence(&mut hop_resp.cache_evidence, &previous);
+            hop_resp.cache_evidence.merge_hop(&previous);
         }
         if matches!(hop_resp.status, 301 | 302 | 303 | 307 | 308) {
             let Some(loc) = hop_resp.location_header.as_deref() else {

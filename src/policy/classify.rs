@@ -168,6 +168,7 @@ pub(crate) fn classify_rendered_html(
     requested_url: Option<&str>,
     final_url: &str,
     body: &str,
+    headers: &DiagnosticHeaders,
     parsed: &mut Option<dom::ParsedHtml>,
 ) -> ResponseClassification {
     classify_body(
@@ -176,7 +177,7 @@ pub(crate) fn classify_rendered_html(
         requested_url,
         Some(final_url),
         body,
-        &DiagnosticHeaders::default(),
+        headers,
         parsed,
     )
 }

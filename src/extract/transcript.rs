@@ -13,6 +13,12 @@ pub(crate) enum DetectedTranscriptFormat {
     TimedTextJson3,
 }
 
+struct ParsedTranscript {
+    text: String,
+    format: DetectedTranscriptFormat,
+    incomplete: bool,
+}
+
 impl DetectedTranscriptFormat {
     pub(crate) fn staging_mime(self, declared_mime: Option<&str>) -> &'static str {
         match self {
@@ -160,9 +166,11 @@ fn skip_webvtt_header(lines: &[&str]) -> usize {
             return i + 1;
         }
         if is_timing_line(line)
-            || lines
-                .get(i + 1)
-                .is_some_and(|next| is_timing_line(next.trim()))
+            || line.contains("-->")
+            || lines.get(i + 1).is_some_and(|next| {
+                let next_trimmed = next.trim();
+                is_timing_line(next_trimmed) || next_trimmed.contains("-->")
+            })
         {
             break;
         }
@@ -177,7 +185,7 @@ pub fn extract_transcript(body: &str, options: &ExtractOptions) -> Result<Extrac
     }
     let (cleaned, source_incomplete) =
         match parse_transcript(body, options.format == OutputFormat::Markdown) {
-            Some((text, _)) => (text, false),
+            Some(parsed) => (parsed.text, parsed.incomplete),
             None => (String::new(), true),
         };
     Ok(ExtractedDocument {
@@ -206,38 +214,43 @@ pub(crate) fn extract_validated_transcript(
     if super::has_positive_html_prefix(decoded.as_bytes(), None) {
         return None;
     }
-    let (cleaned, format) = parse_transcript(&decoded, options.format == OutputFormat::Markdown)?;
+    let parsed = parse_transcript(&decoded, options.format == OutputFormat::Markdown)?;
     let is_passthrough =
         options.scope == ExtractionScope::Full || options.format == OutputFormat::Html;
     let content = if is_passthrough {
         decoded.into_owned()
     } else {
-        cleaned
+        parsed.text
     };
     let doc = super::ExtractedDocumentDraft::from(ExtractedDocument {
         transcript: !is_passthrough,
-        source_incomplete: lossy_decode,
+        source_incomplete: lossy_decode || (!is_passthrough && parsed.incomplete),
         ..ExtractedDocument::plain(None, content, false)
     })
     .finalize(options, false, false);
-    (!doc.content.trim().is_empty()).then_some((doc, format))
+    (!doc.content.trim().is_empty()).then_some((doc, parsed.format))
 }
 
-fn parse_transcript(body: &str, is_markdown: bool) -> Option<(String, DetectedTranscriptFormat)> {
+fn parse_transcript(body: &str, is_markdown: bool) -> Option<ParsedTranscript> {
     let stripped = body.strip_prefix('\u{FEFF}').unwrap_or(body);
     if let Some(parsed) = parse_vtt_or_srt(stripped, is_markdown) {
         return Some(parsed);
     }
     if let Some(text) = extract_timedtext_xml(stripped) {
-        return Some((text, DetectedTranscriptFormat::TimedTextXml));
+        return Some(ParsedTranscript {
+            text,
+            format: DetectedTranscriptFormat::TimedTextXml,
+            incomplete: false,
+        });
     }
-    extract_timedtext_json3(stripped).map(|text| (text, DetectedTranscriptFormat::TimedTextJson3))
+    extract_timedtext_json3(stripped).map(|text| ParsedTranscript {
+        text,
+        format: DetectedTranscriptFormat::TimedTextJson3,
+        incomplete: false,
+    })
 }
 
-fn parse_vtt_or_srt(
-    stripped: &str,
-    is_markdown: bool,
-) -> Option<(String, DetectedTranscriptFormat)> {
+fn parse_vtt_or_srt(stripped: &str, is_markdown: bool) -> Option<ParsedTranscript> {
     let normalized = normalize_line_endings(stripped);
     let lines: Vec<&str> = normalized.lines().collect();
     let has_vtt_header = lines
@@ -254,6 +267,7 @@ fn parse_vtt_or_srt(
     let mut in_skip_block = false;
     let mut in_cue = false;
     let mut saw_comma_ts = false;
+    let mut incomplete = false;
 
     while i < lines.len() {
         let raw = lines[i];
@@ -289,68 +303,76 @@ fn parse_vtt_or_srt(
             continue;
         }
 
+        if is_malformed_timing_line(trimmed, in_cue) {
+            incomplete = true;
+            in_cue = false;
+            i += 1;
+            continue;
+        }
+
         // Skip cue identifier lines (SRT numeric IDs or WebVTT named cue IDs) directly preceding a timing line.
-        if lines
-            .get(i + 1)
-            .is_some_and(|next| is_timing_line(next.trim()))
-        {
+        if lines.get(i + 1).is_some_and(|next| {
+            let next_trimmed = next.trim();
+            is_timing_line(next_trimmed) || (!in_cue && next_trimmed.contains("-->"))
+        }) {
             in_cue = false;
             i += 1;
             continue;
         }
 
         if !in_cue {
+            incomplete = true;
             i += 1;
             continue;
         }
 
-        let (speaker, without_voice) = extract_voice_tag(trimmed);
-        let stripped_tags = strip_inline_cue_tags(&without_voice);
-        let decoded = super::feed::decode_xml_entities(&stripped_tags);
-        let normalized = collapse_inline_whitespace(&decoded);
-        let text = normalized.trim();
+        for (speaker, segment) in extract_voice_segments(trimmed) {
+            let stripped_tags = strip_inline_cue_tags(&segment);
+            let decoded = super::feed::decode_xml_entities(&stripped_tags);
+            let normalized = collapse_inline_whitespace(&decoded);
+            let text = normalized.trim();
 
-        if text.is_empty() {
-            i += 1;
-            continue;
-        }
-
-        let speaker_changed = match speaker {
-            Some(ref s) if active_speaker.as_deref() != Some(s.as_str()) => {
-                active_speaker = Some(s.clone());
-                true
+            if text.is_empty() {
+                continue;
             }
-            _ => false,
-        };
 
-        let dedup_key = (active_speaker.clone(), text.to_string());
-        if last_emitted.as_ref() == Some(&dedup_key) {
-            i += 1;
-            continue;
-        }
-        last_emitted = Some(dedup_key);
+            let speaker_changed = match speaker {
+                Some(ref s) if active_speaker.as_deref() != Some(s.as_str()) => {
+                    active_speaker = Some(s.clone());
+                    true
+                }
+                _ => false,
+            };
 
-        if speaker_changed {
-            if let Some(ref s) = active_speaker {
-                if is_markdown {
-                    out_lines.push(format!("**[{s}]:** {text}"));
+            let dedup_key = (active_speaker.clone(), text.to_string());
+            if last_emitted.as_ref() == Some(&dedup_key) {
+                continue;
+            }
+            last_emitted = Some(dedup_key);
+
+            if speaker_changed {
+                if let Some(ref s) = active_speaker {
+                    if is_markdown {
+                        out_lines.push(format!("**[{s}]:** {text}"));
+                    } else {
+                        out_lines.push(format!("[{s}]: {text}"));
+                    }
                 } else {
-                    out_lines.push(format!("[{s}]: {text}"));
+                    out_lines.push(text.to_string());
                 }
             } else {
                 out_lines.push(text.to_string());
             }
-        } else {
-            out_lines.push(text.to_string());
-        }
 
-        if let Some(time) = cue {
-            if speaker_changed || last_anchor.is_none_or(|prev| time.saturating_sub(prev) >= 60) {
-                last_anchor = Some(time);
-                out_lines
-                    .last_mut()
-                    .unwrap()
-                    .insert_str(0, &format!("[{:02}:{:02}] ", time / 60, time % 60));
+            if let Some(time) = cue {
+                if speaker_changed || last_anchor.is_none_or(|prev| time.saturating_sub(prev) >= 60)
+                {
+                    last_anchor = Some(time);
+                    out_lines
+                        .last_mut()
+                        .unwrap()
+                        .insert_str(0, &format!("[{:02}:{:02}] ", time / 60, time % 60));
+                }
             }
         }
         i += 1;
@@ -365,7 +387,11 @@ fn parse_vtt_or_srt(
     } else {
         DetectedTranscriptFormat::WebVtt
     };
-    Some((out_lines.join("\n"), format))
+    Some(ParsedTranscript {
+        text: out_lines.join("\n"),
+        format,
+        incomplete,
+    })
 }
 
 fn push_timed_cue(
@@ -492,6 +518,28 @@ fn is_vtt_block_header(trimmed: &str) -> bool {
             .is_some_and(|r| r.starts_with([' ', '\t']))
 }
 
+fn looks_like_timestamp_token(tok: &str) -> bool {
+    tok.contains(':')
+        && tok.bytes().any(|b| b.is_ascii_digit())
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.' | b','))
+}
+
+fn is_malformed_timing_line(trimmed: &str, in_cue: bool) -> bool {
+    let Some((left, right)) = trimmed.split_once("-->") else {
+        return false;
+    };
+    if !in_cue {
+        return true;
+    }
+    looks_like_timestamp_token(left.trim())
+        || right
+            .split_whitespace()
+            .next()
+            .is_some_and(looks_like_timestamp_token)
+}
+
 fn is_timing_line(trimmed: &str) -> bool {
     let Some((left, right)) = trimmed.split_once("-->") else {
         return false;
@@ -503,9 +551,10 @@ fn is_timing_line(trimmed: &str) -> bool {
             .is_some_and(|tok| timestamp_seconds(tok).is_some())
 }
 
-fn extract_voice_tag(line: &str) -> (Option<String>, String) {
-    let mut speaker: Option<String> = None;
-    let mut out = String::with_capacity(line.len());
+fn extract_voice_segments(line: &str) -> Vec<(Option<String>, String)> {
+    let mut segments: Vec<(Option<String>, String)> = Vec::new();
+    let mut cur_speaker: Option<String> = None;
+    let mut cur_text = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let mut i = 0usize;
 
@@ -528,19 +577,26 @@ fn extract_voice_tag(line: &str) -> (Option<String>, String) {
                 };
                 let cleaned = super::feed::decode_xml_entities(name_part.trim());
                 let cleaned = cleaned.trim();
-                if !cleaned.is_empty() && speaker.is_none() {
-                    speaker = Some(cleaned.to_string());
+                if !cleaned.is_empty() {
+                    if !cur_text.is_empty() {
+                        segments.push((cur_speaker.take(), std::mem::take(&mut cur_text)));
+                    }
+                    cur_speaker = Some(cleaned.to_string());
                 }
                 i += rel_end + 1;
                 continue;
             }
         }
         let ch = line[i..].chars().next().unwrap();
-        out.push(ch);
+        cur_text.push(ch);
         i += ch.len_utf8();
     }
 
-    (speaker, out)
+    if !cur_text.is_empty() {
+        segments.push((cur_speaker, cur_text));
+    }
+
+    segments
 }
 
 fn strip_inline_cue_tags(line: &str) -> String {
@@ -697,5 +753,135 @@ REGION\n";
         let unparsed = extract_transcript("WEBVTT\n\nNo timing lines here\n", &opts).unwrap();
         assert!(unparsed.content.is_empty());
         assert!(unparsed.source_incomplete);
+    }
+
+    #[test]
+    fn partial_malformed_cues_mark_incomplete_while_valid_vtt_blocks_stay_complete() {
+        let srt = "1\n00:00:01,000 --> 00:00:03,000\nFirst\n\n\
+                   2\n00:00:04,00 --> 00:00:06,00\nPayload\n";
+        let opts = ExtractOptions::default();
+
+        let direct = extract_transcript(srt, &opts).unwrap();
+        assert_eq!(direct.content, "[00:01] First");
+        assert!(
+            direct.source_incomplete,
+            "malformed second cue must mark extract_transcript incomplete"
+        );
+
+        let (validated, fmt) =
+            extract_validated_transcript(srt.as_bytes(), Some("application/x-subrip"), &opts)
+                .expect("partial SRT with valid cue 1 still extracts cue 1");
+        assert_eq!(fmt, DetectedTranscriptFormat::Srt);
+        assert_eq!(validated.content, "[00:01] First");
+        assert!(
+            validated.source_incomplete,
+            "malformed second cue must mark extract_validated_transcript incomplete"
+        );
+
+        let url = ::url::Url::parse("https://example.org/captions.srt").unwrap();
+        let find_doc = super::super::extract_document(
+            srt,
+            &url,
+            Some("application/x-subrip"),
+            &ExtractOptions {
+                find: Some("Payload".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = find_doc.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 0);
+        assert!(!fr.complete);
+        assert!(!fr.certified_absent);
+
+        // Discarded non-metadata text outside cues must also mark incomplete.
+        let orphan_vtt = "WEBVTT\n\nStray dropped line\n\n00:00:01.000 --> 00:00:02.000\nKept\n";
+        let orphan_doc = extract_transcript(orphan_vtt, &opts).unwrap();
+        assert_eq!(orphan_doc.content, "[00:01] Kept");
+        assert!(orphan_doc.source_incomplete);
+
+        // Literal `-->` inside an active cue payload (e.g. an HTML comment) must stay intact and complete.
+        let arrow_in_cue = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\ncfg = '<!-- needle -->'\n";
+        let arrow_doc = extract_transcript(arrow_in_cue, &opts).unwrap();
+        assert_eq!(arrow_doc.content, "[00:01] cfg = '<!-- needle -->'");
+        assert!(!arrow_doc.source_incomplete);
+
+        // Inverse: valid WebVTT with header metadata, NOTE/STYLE/REGION blocks, and cue IDs stays complete.
+        let valid_vtt = "WEBVTT - Intro\nKind: captions\nLanguage: en\n\n\
+                         NOTE comment\nsecond line\n\n\
+                         STYLE\n::cue { color: white; }\n\n\
+                         REGION\nid:r1\n\n\
+                         cue-1\n00:00:01.000 --> 00:00:02.000\nHello world\n";
+        let valid_direct = extract_transcript(valid_vtt, &opts).unwrap();
+        assert_eq!(valid_direct.content, "[00:01] Hello world");
+        assert!(!valid_direct.source_incomplete);
+        let (valid_checked, _) =
+            extract_validated_transcript(valid_vtt.as_bytes(), Some("text/vtt"), &opts).unwrap();
+        assert!(!valid_checked.source_incomplete);
+        let vtt_url = ::url::Url::parse("https://example.org/captions.vtt").unwrap();
+        let valid_find = super::super::extract_document(
+            valid_vtt,
+            &vtt_url,
+            Some("text/vtt"),
+            &ExtractOptions {
+                find: Some("AbsentPhrase".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let valid_fr = valid_find.find_result.as_ref().unwrap();
+        assert!(valid_fr.complete && valid_fr.certified_absent);
+    }
+
+    #[test]
+    fn webvtt_emits_all_voice_spans_on_a_multi_speaker_line() {
+        let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\n<v Alice>Hello!</v> <v Bob>Hi!</v>\n";
+        let md_doc = extract_transcript(vtt, &ExtractOptions::default()).unwrap();
+        assert_eq!(
+            md_doc.content,
+            "[00:01] **[Alice]:** Hello!\n[00:01] **[Bob]:** Hi!"
+        );
+        assert!(!md_doc.source_incomplete);
+
+        let text_doc = extract_transcript(
+            vtt,
+            &ExtractOptions {
+                format: OutputFormat::Text,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            text_doc.content,
+            "[00:01] [Alice]: Hello!\n[00:01] [Bob]: Hi!"
+        );
+
+        let url = ::url::Url::parse("https://example.org/dialogue.vtt").unwrap();
+        let find_bob = super::super::extract_document(
+            vtt,
+            &url,
+            Some("text/vtt"),
+            &ExtractOptions {
+                find: Some("Bob".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = find_bob.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1);
+        assert!(fr.complete && !fr.certified_absent);
+
+        // Class-annotated speaker names with XML entities and empty voice spans.
+        let complex = "WEBVTT\n\n\
+                       00:00:01.000 --> 00:00:03.000\n\
+                       <v.loud Alice &amp; Co>Hi</v> <v Bob>Bye</v>\n\n\
+                       00:00:04.000 --> 00:00:05.000\n\
+                       <v Foo></v>   <v Bob>Still Bob</v>\n";
+        let complex_doc = extract_transcript(complex, &ExtractOptions::default()).unwrap();
+        assert_eq!(
+            complex_doc.content,
+            "[00:01] **[Alice & Co]:** Hi\n[00:01] **[Bob]:** Bye\nStill Bob"
+        );
+        assert!(!complex_doc.source_incomplete);
     }
 }

@@ -26,7 +26,7 @@ use source::try_fetch_markdown_mirror;
 
 use std::time::{Duration, Instant};
 
-use super::representation::{combine_evidence, require_public_capture_evidence};
+use super::representation::require_public_capture_evidence;
 use super::{
     execute_ctx_http_get, parse_http_url, resolve_target_url, sanitize_diagnostic_origin,
     sha256_hex, verify_acquired_digest, AcquiredPage, ContentOutcome, FetchError,
@@ -146,7 +146,7 @@ pub(super) async fn execute_acquisition_get(
             .await?;
         response.cache_evidence.had_set_cookie_any_hop |= !response.set_cookies.is_empty();
         if let Some(evidence) = previous.take() {
-            combine_evidence(&mut response.cache_evidence, &evidence);
+            response.cache_evidence.merge_hop(&evidence);
         }
         if let Err(refusal) = require_public_capture_evidence(
             &response.cache_evidence,
@@ -554,7 +554,7 @@ async fn acquire_page_inner(
                 || entry.strategy == "markdown_mirror"
                 || entry.strategy == "markdown_negotiated"
                 || entry.strategy == "pdf")
-            && ((entry.strategy != "markdown_mirror" && entry.extract_base_url.is_none())
+            && (!entry.is_mirror_representation()
                 || (source_mode != SourceMode::Literal
                     && (!collect_links || entry.navigational_links.is_some())))
     };
@@ -1036,7 +1036,7 @@ async fn acquire_page_inner(
             let diagnostics = resp.diagnostics.clone();
             let mut cache_evidence = resp.cache_evidence.clone();
             cache_evidence.markdown_discovery_checked = source_mode != SourceMode::Literal;
-            combine_evidence(&mut cache_evidence, &previous_network_evidence);
+            cache_evidence.merge_hop(&previous_network_evidence);
             previous_network_evidence = cache_evidence.clone();
 
             if send_validators && matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -1627,7 +1627,7 @@ async fn acquire_page_inner(
                     // independent representation carries only its own redirect chain.
                     let mut combined = mirror.cache_evidence.clone();
                     combined.markdown_discovery_checked = true;
-                    combine_evidence(&mut combined, &cache_evidence);
+                    combined.merge_hop(&cache_evidence);
                     let cache_html =
                         html_covers_markdown(&cache_evidence, &combined, now_unix_secs());
                     let mut page = record_network_page(

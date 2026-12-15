@@ -39,11 +39,17 @@ pub const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
 
 const TEARDOWN_GRACE: Duration = Duration::from_millis(500);
 const SELECTOR_POLL_INTERVAL: Duration = Duration::from_millis(100);
+pub(super) const EARLY_GATE_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
 const PAGE_STATE_POLL_INTERVAL: Duration = Duration::from_millis(125);
 const PAGE_STATE_MAX_WAIT: Duration = Duration::from_millis(1000);
 const PAGE_STATE_FALLBACK_SETTLE: Duration = Duration::from_millis(250);
 const CDP_ERR_METHOD_NOT_FOUND: i64 = -32601;
 const CDP_ERR_SERVER_ERROR: i64 = -32000;
+
+pub(super) enum WaitForSelectorOutcome {
+    Matched,
+    EarlyGate(String),
+}
 
 /// Secret-redacted authenticated session seed for disposable CDP
 /// `BrowserContext` rendering (Milestone 9 §4.2).
@@ -83,6 +89,7 @@ pub struct CdpRenderResult {
     pub status_code: u16,
     pub content_type: Option<String>,
     pub link_header: Option<String>,
+    pub(crate) diagnostics: super::DiagnosticHeaders,
     pub axtree_text: Option<String>,
     pub imperative_tools: Vec<WebMcpToolDescriptor>,
     pub capture_meta: BrowserCaptureMetadata,

@@ -14,13 +14,13 @@ use super::ws::{MaybeTlsStream, WsMessage, WsStream};
 use super::{
     cdp_err, format_bounded_axtree_outcome, ingest_webmcp_tools_added, is_ip_self_ssrf,
     map_ws_error, origin_tuple, parse_event_params, remove_webmcp_tools, rpc_failure_err,
-    validate_target_url, CdpRenderOptions, CdpRenderResult, CDP_ERR_METHOD_NOT_FOUND,
-    CDP_ERR_SERVER_ERROR, MAX_EVENT_BYTES, MAX_HTML_BYTES, MAX_UNSOLICITED_EVENTS,
-    SELECTOR_POLL_INTERVAL, TEARDOWN_GRACE,
+    validate_target_url, CdpRenderOptions, CdpRenderResult, WaitForSelectorOutcome,
+    CDP_ERR_METHOD_NOT_FOUND, CDP_ERR_SERVER_ERROR, EARLY_GATE_RECHECK_INTERVAL, MAX_EVENT_BYTES,
+    MAX_HTML_BYTES, MAX_UNSOLICITED_EVENTS, SELECTOR_POLL_INTERVAL, TEARDOWN_GRACE,
 };
 use crate::extract::{WebMcpToolDescriptor, WebMcpToolSource};
 use crate::transport::reveal::BrowserCaptureMetadata;
-use crate::transport::{ResponseTooLargeError, TransportErrorKind};
+use crate::transport::{DiagnosticHeaders, ResponseTooLargeError, TransportErrorKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AttachedDocumentBinding {
@@ -596,7 +596,9 @@ impl PassiveAttachSession {
         selector: &str,
         binding: &AttachedDocumentBinding,
         options: &CdpRenderOptions,
-    ) -> Result<()> {
+        max_bytes: usize,
+    ) -> Result<WaitForSelectorOutcome> {
+        let mut last_gate_check = Some(Instant::now());
         loop {
             self.check_not_invalidated()?;
             let doc_reply = self
@@ -608,7 +610,10 @@ impl PassiveAttachSession {
             self.check_not_invalidated()?;
             let root_id = match doc_reply {
                 RpcCallOutcome::Ok(doc) => doc.root.node_id,
-                RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => 0,
+                RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {
+                    last_gate_check = None;
+                    0
+                }
                 RpcCallOutcome::RpcErr(err) => {
                     return Err(rpc_failure_err(
                         "DOM.getDocument",
@@ -636,11 +641,42 @@ impl PassiveAttachSession {
                         }
                         if res.node_id > 0 {
                             self.verify_binding(binding, options).await?;
-                            return Ok(());
+                            return Ok(WaitForSelectorOutcome::Matched);
+                        }
+                        // Selector is not present yet: periodically re-inspect the DOM so an
+                        // in-place verification interstitial fails fast instead of burning the
+                        // deadline, while preserving status-200 login hydration (do NOT abort on
+                        // status-200 `Blocked`).
+                        let now = Instant::now();
+                        if last_gate_check.is_none_or(|checked_at| {
+                            now.saturating_duration_since(checked_at) >= EARLY_GATE_RECHECK_INTERVAL
+                        }) {
+                            let html = self.read_outer_html(max_bytes).await?;
+                            self.verify_binding(binding, options).await?;
+                            last_gate_check = Some(Instant::now());
+                            let mut parsed = None;
+                            let cls = crate::policy::classify_response_with_context(
+                                200,
+                                true,
+                                self.expected_origin.as_ref().map(Url::as_str),
+                                Some(&binding.url),
+                                &html,
+                                &mut parsed,
+                            );
+                            if matches!(cls, crate::policy::ResponseClassification::Challenge { .. })
+                                || crate::policy::classify::detect_interstitial_challenge_with_parsed(
+                                    &html,
+                                    &mut parsed,
+                                )
+                                .is_some()
+                            {
+                                return Ok(WaitForSelectorOutcome::EarlyGate(html));
+                            }
                         }
                     }
                     RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {
                         // Syntax was pre-validated by selector::is_valid_css_selector; retry on stale node.
+                        last_gate_check = None;
                     }
                     RpcCallOutcome::RpcErr(err) => {
                         return Err(rpc_failure_err(
@@ -663,6 +699,31 @@ impl PassiveAttachSession {
             }
             self.pump_until(Instant::now() + SELECTOR_POLL_INTERVAL)
                 .await?;
+        }
+    }
+
+    fn build_render_result(
+        &self,
+        binding: AttachedDocumentBinding,
+        html: String,
+        axtree_text: Option<String>,
+    ) -> CdpRenderResult {
+        let imperative_tools = self
+            .cdp_tools
+            .iter()
+            .filter(|t| t.source == WebMcpToolSource::Imperative)
+            .cloned()
+            .collect();
+        CdpRenderResult {
+            html,
+            final_url: binding.url,
+            status_code: 0,
+            content_type: binding.mime_type.or_else(|| Some("text/html".to_string())),
+            link_header: None,
+            diagnostics: DiagnosticHeaders::default(),
+            axtree_text,
+            imperative_tools,
+            capture_meta: BrowserCaptureMetadata::default(),
         }
     }
 
@@ -731,28 +792,22 @@ impl PassiveAttachSession {
                 )
                 .is_some();
             if early_block {
-                let imperative_tools = self
-                    .cdp_tools
-                    .iter()
-                    .filter(|t| t.source == WebMcpToolSource::Imperative)
-                    .cloned()
-                    .collect();
-                return Ok(CdpRenderResult {
-                    html: outer_html,
-                    final_url: binding.url,
-                    status_code: 0,
-                    content_type: binding.mime_type.or_else(|| Some("text/html".to_string())),
-                    link_header: None,
-                    axtree_text: None,
-                    imperative_tools,
-                    capture_meta: BrowserCaptureMetadata::default(),
-                });
+                return Ok(self.build_render_result(binding, outer_html, None));
             }
         }
 
         if let Some(selector) = options.wait_for_selector.as_deref() {
-            self.wait_for_selector(selector, &binding, options).await?;
-            outer_html = self.read_outer_html(max_bytes).await?;
+            match self
+                .wait_for_selector(selector, &binding, options, max_bytes)
+                .await?
+            {
+                WaitForSelectorOutcome::Matched => {
+                    outer_html = self.read_outer_html(max_bytes).await?;
+                }
+                WaitForSelectorOutcome::EarlyGate(early_html) => {
+                    return Ok(self.build_render_result(binding, early_html, None));
+                }
+            }
         }
 
         let axtree_text = if options.capture_axtree {
@@ -763,22 +818,7 @@ impl PassiveAttachSession {
 
         self.verify_binding(&binding, options).await?;
 
-        let imperative_tools = self
-            .cdp_tools
-            .iter()
-            .filter(|t| t.source == WebMcpToolSource::Imperative)
-            .cloned()
-            .collect();
-        Ok(CdpRenderResult {
-            html: outer_html,
-            final_url: binding.url,
-            status_code: 0,
-            content_type: binding.mime_type.or_else(|| Some("text/html".to_string())),
-            link_header: None,
-            axtree_text,
-            imperative_tools,
-            capture_meta: BrowserCaptureMetadata::default(),
-        })
+        Ok(self.build_render_result(binding, outer_html, axtree_text))
     }
 
     pub(super) async fn teardown(&mut self) {
@@ -787,5 +827,206 @@ impl PassiveAttachSession {
         }
         let teardown_deadline = Instant::now() + TEARDOWN_GRACE;
         let _ = tokio::time::timeout_at(teardown_deadline, self.ws.close()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ws::{accept_server_with_headers, WsMessage};
+    use super::super::{CdpRenderOptions, CdpRenderer};
+    use crate::context::{RuntimeConfig, RuntimeContext};
+    use crate::fetch::{fetch_target, FetchError, FetchOptions, FetchTarget};
+    use crate::policy::RenderMode;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[tokio::test]
+    async fn passive_attach_wait_for_selector_rechecks_in_place_interstitial_but_allows_login_hydration(
+    ) {
+        let mode = Arc::new(Mutex::new("interstitial"));
+        let mode_bg = Arc::clone(&mode);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = Arc::clone(&mode_bg);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
+                        return;
+                    };
+                    let mut queries = 0u64;
+                    while let Ok(Some(msg)) = ws.recv().await {
+                        match msg {
+                            WsMessage::Text(text) => {
+                                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                                else {
+                                    continue;
+                                };
+                                let id = val["id"].as_i64().unwrap_or(0);
+                                let method = val["method"].as_str().unwrap_or("");
+                                let reply = |result: serde_json::Value| {
+                                    WsMessage::Text(
+                                        json!({ "id": id, "result": result }).to_string(),
+                                    )
+                                };
+                                let current = *mode.lock().unwrap();
+                                let out = match method {
+                                    "Page.enable" | "DOM.enable" | "WebMCP.enable" => {
+                                        reply(json!({}))
+                                    }
+                                    "Page.getFrameTree" => reply(json!({
+                                        "frameTree": {
+                                            "frame": {
+                                                "id": "main-attach",
+                                                "loaderId": "ldr-attach",
+                                                "url": "https://portal.example.com/article",
+                                                "securityOrigin": "https://portal.example.com",
+                                                "mimeType": "text/html"
+                                            }
+                                        }
+                                    })),
+                                    "DOM.getDocument" => reply(json!({ "root": { "nodeId": 1 } })),
+                                    "DOM.getOuterHTML" => {
+                                        let html = match current {
+                                            "interstitial" if queries >= 1 => {
+                                                "<html><head><title>Verify you are human</title></head><body><main><p>Verify you are human. Complete the challenge below.</p></main></body></html>"
+                                            }
+                                            "login_hydration" if queries >= 7 => {
+                                                "<html><head><title>Article</title></head><body><main><article id=\"article\"><h1>Hydrated</h1><p>Full body after transient status-200 login form.</p></article></main></body></html>"
+                                            }
+                                            "login_hydration" if queries >= 1 => {
+                                                "<html><head><title>Sign in</title></head><body><main><h1>Sign in</h1><form action=\"/login\"><label>Email<input type=\"email\"></label><label>Password<input type=\"password\"></label><button type=\"submit\">Log in</button></form></main></body></html>"
+                                            }
+                                            _ => {
+                                                "<html><body><div id=\"root\"></div><script>/* loading */</script></body></html>"
+                                            }
+                                        };
+                                        reply(json!({ "outerHTML": html }))
+                                    }
+                                    "DOM.querySelector" => {
+                                        queries += 1;
+                                        if current == "login_hydration" && queries >= 7 {
+                                            reply(json!({ "nodeId": 42 }))
+                                        } else {
+                                            reply(json!({ "nodeId": 0 }))
+                                        }
+                                    }
+                                    _ => WsMessage::Text(
+                                        json!({
+                                            "id": id,
+                                            "error": { "code": -32601, "message": "Method not found" }
+                                        })
+                                        .to_string(),
+                                    ),
+                                };
+                                if ws.send(out).await.is_err() {
+                                    return;
+                                }
+                            }
+                            WsMessage::Close => {
+                                let _ = ws.send(WsMessage::Close).await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-attach-recheck-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let cdp_page_url = format!("ws://{addr}/devtools/page/tab-1");
+
+        // 1. Direct render_attached returns EarlyGate result with unobserved status_code == 0 well before timeout.
+        let renderer = CdpRenderer::new(cdp_page_url.clone(), state_dir.clone(), None);
+        let t0 = std::time::Instant::now();
+        let early = renderer
+            .render_attached(
+                Some("https://portal.example.com/"),
+                &CdpRenderOptions {
+                    wait_for_selector: Some("#article".to_string()),
+                    ..Default::default()
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("in-place interstitial must return EarlyGate render result");
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "recheck must abort well before 10s deadline (elapsed={:?})",
+            t0.elapsed()
+        );
+        assert_eq!(early.status_code, 0);
+        assert!(early.html.contains("Verify you are human"));
+
+        // 2. End-to-end passive attach surfaces FetchError::Challenge with status 0 (exit code 2).
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            cdp_url: Some(cdp_page_url),
+            timeout: Duration::from_secs(10),
+            cdp_timeout: Duration::from_secs(10),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let t1 = std::time::Instant::now();
+        let err = fetch_target(
+            &ctx,
+            FetchTarget::AttachCdp {
+                expected_origin: Some("https://portal.example.com/".to_string()),
+            },
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("in-place verification interstitial must classify as Challenge");
+        assert!(t1.elapsed() < Duration::from_secs(3));
+        assert!(
+            matches!(err, FetchError::Challenge { status: 0, .. }),
+            "expected Challenge(status=0), got {err:?}"
+        );
+        assert_eq!(err.exit_code(), 2);
+
+        // 3. Inverse: transient status-200 login form during wait_for_selector must NOT abort early.
+        *mode.lock().unwrap() = "login_hydration";
+        let hydrated = fetch_target(
+            &ctx,
+            FetchTarget::AttachCdp {
+                expected_origin: Some("https://portal.example.com/".to_string()),
+            },
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("transient status-200 login form must wait for selector hydration");
+        assert_eq!(hydrated.status_code, 0);
+        assert!(hydrated
+            .content
+            .contains("Full body after transient status-200 login form."));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }
