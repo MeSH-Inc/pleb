@@ -33,10 +33,10 @@ Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_render
    Or download `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` from GitHub Releases (Linux archives colocate `bin/libcronet.so` beside `bin/pleb` with `RUNPATH=$ORIGIN` and a `GLIBC_2.34` floor).
 2. **Quick source install from `crates.io` (pure-Rust `http1`/`rustls` default, works anywhere without a repo checkout):**
    ```bash
-   cargo install pleb --version '=1.0.0-rc.5' --locked
+   cargo install pleb --version '=1.0.0-rc.6' --locked
    pleb skill install
    ```
-3. **Test rc.6 from this checkout with Chromium 154 Cronet**
+3. **Build rc.6 from this checkout with Chromium 154 Cronet**
    ```bash
    ./scripts/download-cronet-macos.sh   # or ./scripts/download-cronet-linux.sh
    cargo install --path . --features cronet --locked

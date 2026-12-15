@@ -108,13 +108,13 @@ Methodology notes:
   ```
 - **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz`, `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz`, or `pleb-v<VERSION>-aarch64-unknown-linux-gnu.tar.gz` (plus `.sha256` / `SHA256SUMS` and SPDX 2.3 SBOM) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum (see [SECURITY.md](SECURITY.md)), and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
 
-For a published build from `crates.io`, this pin installs rc.5 with `http1` and `rustls`.
+To install rc.6 from `crates.io` with `http1` and `rustls`, run the following command.
 
 ```bash
-cargo install pleb --version '=1.0.0-rc.5' --locked
+cargo install pleb --version '=1.0.0-rc.6' --locked
 ```
 
-To test rc.6 with the same transport before publication, run `cargo install --path . --locked` from this checkout. Confirm `pleb --version` reports `1.0.0-rc.6`. Once rc.6 is published, its equivalent registry command is `cargo install pleb --version '=1.0.0-rc.6' --locked`.
+For the same transport from this checkout, run `cargo install --path . --locked`. Confirm `pleb --version` reports `1.0.0-rc.6`.
 
 From a repository checkout with Cronet on macOS Apple Silicon (recommended for Chrome TLS/HTTP2/QUIC):
 

@@ -6,7 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
-### 1.0.0-rc.6
+## [1.0.0-rc.6] - 2026-12-15
+
+The sixth release candidate improves article recovery and lets MCP clients cancel queued or active work. [Qualification results](docs/50-rc6-candidate.md) cover all three supported binary targets.
+
+### Changed
 
 - If a CEF renderer exits before its ready message, pleb collects the last 64 KiB of diagnostics within the existing 250 ms exit grace. A child holding the pipe open cannot extend that wait.
 - Article extraction keeps wrapped introductions, linked result rows and member names with dates beside longer descriptions. [The extraction report](docs/48-article-recovery.md) covers the four repaired examples and cases that now include extra text.
