@@ -658,7 +658,7 @@ pub(super) fn focused_projection_with_source(
     let mut lost_preamble = false;
     if omitted_preamble {
         for_each_term_span(&preamble, |_, _, term| {
-            lost_preamble |= index.map.contains_key(term)
+            lost_preamble |= index.lookup(term).is_some()
         });
     }
     let preamble = if exact_intro || omitted_preamble {
@@ -799,7 +799,7 @@ pub(super) fn focused_projection_with_source(
                     .iter()
                     .any(|term_id| !covered_terms.contains(term_id));
                 let fewer_terms = section_terms[idx].len() < top_term_count;
-                let weak_partial = fewer_terms && scores[idx] < top_score * 0.30;
+                let weak_partial = fewer_terms && scores[idx] < top_score * 0.25;
                 let weak_tail = selected_hits >= 4 && scores[idx] < top_score * 0.25;
                 if !adds_new_term && (weak_partial || weak_tail) {
                     noise_skipped[idx] = true;
@@ -1619,7 +1619,7 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
 fn first_hit(content: &str, index: &QueryTermIndex<'_>) -> Option<(usize, usize)> {
     let mut hit = None;
     for_each_term_span(content, |start, end, term| {
-        if hit.is_none() && index.map.contains_key(term) {
+        if hit.is_none() && index.lookup(term).is_some() {
             hit = Some((start, end));
         }
     });
@@ -4372,19 +4372,139 @@ fn split_subblocks(body: &str, timestamps: TimestampMode, is_markdown: bool) -> 
 
 const MAX_UNSEGMENTED_TERM_CHARS: usize = 4;
 
+const ENGLISH_STOPWORDS: &[&str] = &[
+    "a", "am", "an", "and", "are", "as", "at", "be", "because", "been", "being", "but", "by",
+    "can", "could", "did", "do", "does", "for", "from", "get", "give", "had", "has", "have", "he",
+    "her", "hers", "him", "his", "how", "i", "if", "in", "into", "is", "it", "its", "let", "may",
+    "me", "might", "more", "most", "must", "my", "no", "nor", "not", "of", "on", "or", "our",
+    "out", "own", "shall", "she", "should", "so", "some", "such", "than", "that", "the", "their",
+    "them", "then", "there", "these", "they", "this", "those", "to", "too", "us", "very", "was",
+    "we", "were", "what", "when", "where", "which", "who", "whom", "why", "will", "with", "would",
+    "you", "your",
+];
+
+fn is_english_stopword(term: &str) -> bool {
+    ENGLISH_STOPWORDS.binary_search(&term).is_ok()
+}
+
+fn filter_query_stopwords(query: &str, terms: Vec<String>) -> Vec<String> {
+    if terms.len() <= 1 || !terms.iter().any(|t| !is_english_stopword(t)) {
+        return terms;
+    }
+    if !query.contains('"') {
+        return terms
+            .into_iter()
+            .filter(|t| !is_english_stopword(t))
+            .collect();
+    }
+    let mut quoted_terms = HashSet::new();
+    for (idx, part) in query.split('"').enumerate() {
+        if idx % 2 == 1 {
+            for t in tokenize_query_terms(part) {
+                quoted_terms.insert(t);
+            }
+        }
+    }
+    let filtered: Vec<String> = terms
+        .iter()
+        .filter(|t| !is_english_stopword(t) || quoted_terms.contains(t.as_str()))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        terms
+    } else {
+        filtered
+    }
+}
+
+// Light English inflectional stemmer for pure-ASCII lowercase words (len >= 4).
+// Never touches identifiers containing digits, underscores, hyphens, or dots.
+enum Stemmed<'a> {
+    Slice(&'a str),
+    Ies(&'a str),
+}
+
+impl<'a> Stemmed<'a> {
+    fn into_cow(self) -> Cow<'a, str> {
+        match self {
+            Self::Slice(s) => Cow::Borrowed(s),
+            Self::Ies(prefix) => {
+                let mut owned = String::with_capacity(prefix.len() + 1);
+                owned.push_str(prefix);
+                owned.push('y');
+                Cow::Owned(owned)
+            }
+        }
+    }
+}
+
+fn light_stem(term: &str) -> Stemmed<'_> {
+    let bytes = term.as_bytes();
+    if bytes.len() < 4 || !bytes.iter().all(u8::is_ascii_lowercase) {
+        return Stemmed::Slice(term);
+    }
+    if bytes.len() > 5 && term.ends_with("cked") {
+        return Stemmed::Slice(&term[..bytes.len() - 3]);
+    }
+    if bytes.len() > 6 && term.ends_with("cking") {
+        return Stemmed::Slice(&term[..bytes.len() - 4]);
+    }
+    if bytes.len() > 4 && term.ends_with("ies") {
+        return Stemmed::Ies(&term[..bytes.len() - 3]);
+    }
+    fn undouble(base: &str) -> &str {
+        let b = base.as_bytes();
+        if b.len() >= 3
+            && b[b.len() - 1] == b[b.len() - 2]
+            && !matches!(
+                b[b.len() - 1],
+                b'a' | b'e' | b'i' | b'o' | b'u' | b'l' | b's' | b'z'
+            )
+        {
+            &base[..b.len() - 1]
+        } else {
+            base
+        }
+    }
+    if bytes.len() > 5 && term.ends_with("ing") {
+        return Stemmed::Slice(undouble(&term[..bytes.len() - 3]));
+    }
+    if bytes.len() > 4 && term.ends_with("ed") {
+        return Stemmed::Slice(undouble(&term[..bytes.len() - 2]));
+    }
+    if bytes.len() > 4 && term.ends_with("es") {
+        let stem = &term[..bytes.len() - 2];
+        if stem.ends_with("ss")
+            || stem.ends_with("ch")
+            || stem.ends_with("sh")
+            || matches!(stem.as_bytes().last(), Some(b'x' | b'z' | b'o'))
+        {
+            return Stemmed::Slice(stem);
+        }
+    }
+    if bytes.len() > 3
+        && bytes[bytes.len() - 1] == b's'
+        && !matches!(bytes[bytes.len() - 2], b's' | b'u' | b'i')
+    {
+        return Stemmed::Slice(&term[..bytes.len() - 1]);
+    }
+    Stemmed::Slice(term)
+}
+
 // In mixed queries score identifiers only through bounded literal matches.
 // BM25 also indexes components of longer identifiers in the source.
 pub(super) fn scoring_terms(query: &str) -> Vec<String> {
-    if let Some(p) = priority_phrase(query)
+    let raw = if let Some(p) = priority_phrase(query)
         .filter(|p| p.contains(' ') && p.split_whitespace().any(atomic_identifier))
     {
-        return p
-            .split_whitespace()
+        p.split_whitespace()
             .filter(|word| !atomic_identifier(word))
             .flat_map(tokenize_query_terms)
-            .collect();
-    }
-    tokenize_query_terms(query)
+            .collect()
+    } else {
+        tokenize_query_terms(query)
+    };
+    filter_query_stopwords(query, raw)
 }
 
 pub(crate) fn tokenize_query_terms(text: &str) -> Vec<String> {
@@ -4628,7 +4748,7 @@ pub(crate) fn bm25_term_score(
 }
 
 struct QueryTermIndex<'a> {
-    map: HashMap<&'a str, usize>,
+    map: HashMap<Cow<'a, str>, usize>,
     weights: Vec<usize>,
 }
 
@@ -4637,11 +4757,12 @@ impl<'a> QueryTermIndex<'a> {
         let mut map = HashMap::with_capacity(query_terms.len());
         let mut weights = Vec::with_capacity(query_terms.len());
         for term in query_terms {
-            if let Some(&idx) = map.get(term.as_str()) {
+            let key = light_stem(term.as_str()).into_cow();
+            if let Some(&idx) = map.get(key.as_ref()) {
                 weights[idx] += 1;
             } else {
                 let idx = weights.len();
-                map.insert(term.as_str(), idx);
+                map.insert(key, idx);
                 // The tokenizer also emits the parts. Prefer the literal header or flag.
                 weights.push(if term.contains(['-', '_', '.']) {
                     12
@@ -4651,6 +4772,26 @@ impl<'a> QueryTermIndex<'a> {
             }
         }
         Self { map, weights }
+    }
+
+    fn lookup(&self, term: &str) -> Option<usize> {
+        match light_stem(term) {
+            Stemmed::Slice(s) => self.map.get(s).copied(),
+            Stemmed::Ies(prefix) => {
+                if prefix.len() < 63 {
+                    let mut buf = [0u8; 64];
+                    buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+                    buf[prefix.len()] = b'y';
+                    let key = std::str::from_utf8(&buf[..prefix.len() + 1]).ok()?;
+                    self.map.get(key).copied()
+                } else {
+                    let mut owned = String::with_capacity(prefix.len() + 1);
+                    owned.push_str(prefix);
+                    owned.push('y');
+                    self.map.get(owned.as_str()).copied()
+                }
+            }
+        }
     }
 }
 
@@ -4675,7 +4816,7 @@ fn bm25_scores_with_terms<'a>(
         for (text, in_heading) in [(heading, true), (body, false)] {
             for_each_term_span(text, |_, _, term| {
                 len += 1;
-                if let Some(&id) = index.map.get(term) {
+                if let Some(id) = index.lookup(term) {
                     let (freq, boost) = counts.entry(id).or_insert_with(|| {
                         df[id] += 1;
                         (0, false)
@@ -5852,6 +5993,53 @@ fn bm25_tail_pruning_drops_redundant_tails_but_keeps_new_term_coverage() {
         !focused.contains("## Weak Noise"),
         "redundant weak single-term tail should be collapsed:\n{focused}"
     );
+}
+
+#[test]
+fn focus_stopwords_and_light_stemming_lift_natural_questions_without_corrupting_literals() {
+    // 1. Stopwords in natural-language questions must not let filler sections beat content matches.
+    let doc = "# API Reference\n\n\
+        ## Filler Section\n\n\
+        Let the caller pass a value and give how it runs when invoked.\n\n\
+        ## Recovery\n\n\
+        ### Errors\n\n\
+        If another worker panicked while holding the lock, an error is returned.\n\n\
+        ## Unrelated\n\n\
+        Status updates focus on class layouts and cached entries.";
+    let (focused, _) = focused_projection(
+        doc,
+        "Which method handles a panic and let me inspect the error condition?",
+        260,
+        true,
+    )
+    .unwrap();
+    assert!(
+        focused.contains("### Errors") && focused.contains("panicked"),
+        "inflected panic/error section should outrank stopword-dense filler:\n{focused}"
+    );
+    assert!(
+        !focused.contains("## Filler Section"),
+        "stopword filler must not crowd out the real match:\n{focused}"
+    );
+
+    // 2. Stemmer handles common English inflections while preserving -us/-ss/-is and identifiers.
+    assert_eq!(light_stem("panicked").into_cow(), "panic");
+    assert_eq!(light_stem("panicking").into_cow(), "panic");
+    assert_eq!(light_stem("errors").into_cow(), "error");
+    assert_eq!(light_stem("entries").into_cow(), "entry");
+    assert_eq!(light_stem("dropped").into_cow(), "drop");
+    assert_eq!(light_stem("calling").into_cow(), "call");
+    assert_eq!(light_stem("matches").into_cow(), "match");
+    assert_eq!(light_stem("status").into_cow(), "status");
+    assert_eq!(light_stem("focus").into_cow(), "focus");
+    assert_eq!(light_stem("class").into_cow(), "class");
+    assert_eq!(light_stem("clear_poison").into_cow(), "clear_poison");
+    assert_eq!(light_stem("v2.4").into_cow(), "v2.4");
+
+    // 3. Inverse guards: all-stopword queries keep their terms, and quoted stopwords survive.
+    assert_eq!(scoring_terms("to be or not to be").len(), 6);
+    assert!(scoring_terms(r#"check "to be" status"#).contains(&String::from("to")));
+    assert!(!scoring_terms("check the status").contains(&String::from("the")));
 }
 
 #[test]
