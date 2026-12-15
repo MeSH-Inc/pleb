@@ -1,5 +1,5 @@
 """Synthetic page scores only. No benchmark data or extractor dependencies."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from types import SimpleNamespace
@@ -14,6 +14,17 @@ def row(page, f1=0.8, rec=0.8, strategy="a"):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_restricted_splits_never_list_ids(self):
+        for split in ("open", "holdout", "vault", "all"):
+            argv = ["score.py", "compare", "base", "candidate", "--split", split,
+                    "--milestone-claim", "--worst", "1"]
+            with self.subTest(split=split), patch("sys.argv", argv), \
+                    patch.object(score, "_load_pages") as load, redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as exit_status:
+                    score.main()
+                self.assertEqual(exit_status.exception.code, 2)
+                load.assert_not_called()
+
     def compare(self, base, candidate, strategies=None, size=2):
         args = SimpleNamespace(base="base", candidate="candidate", strategies=strategies,
                                split="dev", worst=1)
@@ -21,7 +32,7 @@ class ComparisonTests(unittest.TestCase):
                  for rows in (base, candidate)]
         out = io.StringIO()
         with patch("builtins.open", side_effect=files), patch.object(score, "in_split", return_value=True), \
-                patch.object(score, "SPLIT_SIZES", {"dev": size}, create=True), redirect_stdout(out):
+                patch.object(score, "SPLIT_SIZES", {"dev": size}), redirect_stdout(out):
             score.cmd_compare(args)
         return out.getvalue()
 

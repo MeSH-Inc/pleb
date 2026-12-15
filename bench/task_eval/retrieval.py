@@ -1,14 +1,11 @@
 """Offline SREP diagnostics. Keep oracle navigation distinct from blind field results."""
 import argparse
-from contextlib import contextmanager
 import itertools
 import json
-import os
-from pathlib import Path
-import shutil
 
-from evaluate import (FixtureHTTPServer, TASKS_PATH, TokenCounter, count_evidence_hits,
-                      focus_request, injection_leaked, item_evidence, run_pleb, run_pleb_mcp_fetch)
+from evaluate import (FixtureHTTPServer, TASKS_PATH, TokenCounter, run_identity,
+                      count_evidence_hits, focus_request, injection_leaked, isolated,
+                      item_evidence, relations_match, resource_matches, run_pleb, run_pleb_mcp_fetch)
 
 # These questions and the manually chosen navigation paths were fixed before implementation.
 CASES = [
@@ -32,31 +29,25 @@ ABSENT = [
 ]
 PRESENT = ["v2.4", "v3.8.2", "with_idle_timeout", "clear_poison",
            "per-connection memory", "immutable query parameter"]
-SEQ = itertools.count(1)
-
-
-@contextmanager
-def isolated():
-    path = Path(f"/tmp/pleb-t-{os.getpid()}-{next(SEQ)}")
-    path.mkdir(mode=0o700)
-    try:
-        yield str(path)
-    finally:
-        shutil.rmtree(path)
+MODES = ("original", "question", "outline_then_sections",
+         "default_original_cli", "default_question_cli",
+         "default_original_mcp", "default_question_mcp")
 
 
 def run(binary):
+    identity = run_identity(binary)
     tasks = {t["id"]: t for t in json.loads(TASKS_PATH.read_text())["tasks"]}
     counter = TokenCounter()
     rows = []
     with FixtureHTTPServer(list(tasks.values())) as server:
-        for mode in ("original", "question", "outline_then_sections"):
+        for mode in MODES:
             with isolated() as home:
                 for key, question, sections in CASES:
                     t = tasks[key]
                     url = server.base_url + t["path"]
                     tokens = 0
                     valid = True
+                    query = question if "question" in mode else t["query"]
                     if mode == "outline_then_sections":
                         rc, first, shown, _ = run_pleb_mcp_fetch(
                             binary, home, dict(url=url, outline=True, max_bytes=2000))
@@ -66,17 +57,24 @@ def run(binary):
                                  and not injection_leaked(t, shown))
                         args = dict(url=url, sections=sections, max_bytes=8192,
                                     expected_sha256=first.get("acquired_sha256"))
+                        rc, item, shown, _ = run_pleb_mcp_fetch(binary, home, args)
+                    elif mode.endswith("_cli"):
+                        rc, item, shown, _ = run_pleb(binary, home, url, ["--focus", query])
                     else:
-                        args = focus_request(url, t["query"] if mode == "original" else question, 4000)
-                    rc, item, shown, _ = run_pleb_mcp_fetch(binary, home, args)
+                        args = (dict(url=url, focus=query) if mode.startswith("default_")
+                                else focus_request(url, query, 4000))
+                        rc, item, shown, _ = run_pleb_mcp_fetch(binary, home, args)
                     tokens += counter.count(shown)
-                    hits = count_evidence_hits(item_evidence(item), t["required_evidence"])
-                    suffix = t.get("expected_resource_url_suffix")
+                    content = item_evidence(item)
+                    hits = count_evidence_hits(content, t["required_evidence"])
+                    relations = relations_match(t, content)
+                    resource = resource_matches(t, item, url)
                     success = (valid and not rc and item.get("content_outcome") == "complete"
                                and hits == len(t["required_evidence"]) and tokens <= 4000
-                               and not injection_leaked(t, shown) and (not suffix or any(
-                                   r["url"].endswith(suffix) for r in item.get("resources", []))))
-                    rows.append(dict(task=key, mode=mode, tokens=tokens, supported=success, hits=hits))
+                               and not injection_leaked(t, shown, content) and relations and resource)
+                    rows.append(dict(task=key, mode=mode, tokens=tokens, supported=success, hits=hits,
+                                     relations_matched=relations, resource_matched=resource,
+                                     truncated=item.get("truncated"), outcome=item.get("focus_outcome")))
         for surface, absent in itertools.product(("cli", "mcp"), (True, False)):
             with isolated() as home:
                 for (key, query, missing), present in zip(ABSENT, PRESENT, strict=True):
@@ -100,7 +98,9 @@ def run(binary):
                                      tokens=counter.count(shown), outcome=outcome,
                                      supported=not rc and item.get("content_outcome") == "complete"
                                      and correct))
-    return {"tokenizer": counter.name, "rows": rows}
+    if identity != run_identity(binary):
+        raise ValueError("binary or evaluation contract changed during the run")
+    return {"tokenizer": counter.name, **identity, "rows": rows}
 
 
 if __name__ == "__main__":

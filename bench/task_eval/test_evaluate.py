@@ -3,11 +3,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
 from evaluate import (
+    isolated,
     evaluate_batch_tasks,
     evaluate_live_track,
     mcp_batch_items,
@@ -74,6 +74,12 @@ class EvaluationTests(unittest.TestCase):
         ])
         self.assertIs(row["supported"], False)
         self.assertEqual(row["unexpected_incomplete"], 1)
+
+    def test_duplicate_and_unrequested_results_invalidate_a_complete_batch(self):
+        items = [self.item(path, "first evidence") for path in self.task["paths"]]
+        self.assertTrue(self.score(items)["supported"])
+        for extra in (items[0], self.item("/fourth", "extra")):
+            self.assertFalse(self.score(items + [extra])["supported"])
 
     def test_batch_scorer_enforces_required_evidence_by_path(self):
         self.task["required_evidence_by_path"] = {"/second": ["second evidence"]}
@@ -189,7 +195,7 @@ class EvaluationTests(unittest.TestCase):
             subprocess.CompletedProcess([], 2, stdout="", stderr=failure),
             subprocess.CompletedProcess([], 1, stdout=success, stderr=failure),
         ]):
-            with tempfile.TemporaryDirectory(prefix="pleb-test-", dir="/tmp") as state_dir:
+            with isolated() as state_dir:
                 self.assertEqual(run_pleb("pleb", state_dir, self.base_url, [])[2], success)
                 exit_code, item, visible, _ = run_pleb("pleb", state_dir, self.base_url, [])
                 self.assertEqual((exit_code, item["kind"], visible), (2, "challenge", failure))
@@ -198,7 +204,7 @@ class EvaluationTests(unittest.TestCase):
                 )
 
     def test_mcp_runner_negotiates_protocol_and_measures_tool_result(self):
-        with tempfile.TemporaryDirectory(prefix="pleb-test-", dir="/tmp") as state_dir:
+        with isolated() as state_dir:
             server = Path(state_dir) / "mcp_fixture"
             server.write_text(f"#!{sys.executable}\n" + """
 import json

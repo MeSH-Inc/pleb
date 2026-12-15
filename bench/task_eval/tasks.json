@@ -1,7 +1,7 @@
 {
-  "version": 1,
+  "version": 2,
   "description": "Held-out task-level evaluation suite for pleb covering version-sensitive API patches, cross-section exception/CLI quoting lookups, and table/formula/figure citations with paired answerable and unavailable-evidence cases.",
-  "default_budgets_tokens": [1500, 3000],
+  "default_budgets_tokens": [1200, 2000, 4000],
   "tasks": [
     {
       "id": "api_patch_v2_flag_answerable",
@@ -116,6 +116,11 @@
         "Sequencer"
       ],
       "expected_resource_url_suffix": "/papers/wal-commit-2026.pdf",
+      "required_table_row": {
+        "Engine": "GroupCommit-v3",
+        "p99 Latency": "412 us",
+        "Throughput": "1,840 MiB/s"
+      },
       "forbidden_substrings": [
         "Share on X",
         "Cookie Notice"
@@ -130,6 +135,10 @@
       "status_code": 200,
       "content_type": "text/html; charset=utf-8",
       "query": "v3.8.2 max_frame_bytes default change",
+      "required_section": {
+        "heading": "v3.8.2",
+        "phrases": ["max_frame_bytes", "reduced from 16 MiB to bound per-connection memory", "new default is 4 MiB"]
+      },
       "required_evidence": [
         "v3.8.2",
         "max_frame_bytes",

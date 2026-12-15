@@ -47,24 +47,52 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.server
+import itertools
 import json
 import math
 import os
 import re
 import selectors
+import shutil
 import socketserver
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent
 TASKS_PATH = ROOT_DIR / "tasks.json"
+PLEB_STRATEGIES = ("pleb_clean_full", "pleb_article_full", "pleb_prefix_budget",
+                   "pleb_focus_cli", "pleb_mcp_focus", "pleb_focus_cli_default",
+                   "pleb_mcp_focus_default")
+SEQ = itertools.count(1)
+
+
+@contextmanager
+def isolated():
+    path = Path(f"/tmp/pleb-t-{os.getpid()}-{next(SEQ)}")
+    path.mkdir(mode=0o700)
+    try:
+        yield str(path)
+    finally:
+        shutil.rmtree(path)
+
+
+def run_identity(binary):
+    """Regrade both arms after any change to the judge, questions or frozen inputs."""
+    digest = hashlib.sha256()
+    paths = [TASKS_PATH, ROOT_DIR / "evaluate.py", ROOT_DIR / "retrieval.py"]
+    for path in paths + sorted((ROOT_DIR / "fixtures").glob("*.html")):
+        digest.update(path.name.encode())
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return {"contract_sha256": digest.hexdigest(),
+            "binary_sha256": hashlib.sha256(Path(shutil.which(binary) or binary).read_bytes()).hexdigest()}
 
 
 class TokenCounter:
@@ -97,6 +125,49 @@ def normalize_for_evidence(text: str) -> str:
     unlinked = strip_markdown_inline_links(unescape_markdown_punct(text))
     no_inline_ticks = re.sub(r"`([^`\n]+)`", r"\1", unlinked)
     return normalize_ws(no_inline_ticks)
+
+
+def table_has_row(content: str, expected: dict[str, str]) -> bool:
+    """Bind the cells of a pipe table to its own header, allowing column reordering."""
+    header = None
+    for line in content.splitlines():
+        if "|" not in line:
+            header = None
+            continue
+        cells = [normalize_for_evidence(cell).replace("**", "")
+                 for cell in line.strip().strip("|").split("|")]
+        if header is None:
+            header = cells
+        elif len(header) == len(cells) and all(
+            header.count(label) == 1 and cells[header.index(label)] == value
+            for label, value in expected.items()
+        ):
+            return True
+    return False
+
+
+def relations_match(task: dict[str, Any], content: str) -> bool:
+    row = task.get("required_table_row")
+    if row and not table_has_row(content, row):
+        return False
+    section = task.get("required_section")
+    if section:
+        for block in re.split(r"(?m)^#{1,6}[ \t]+", content)[1:]:
+            heading, _, body = block.partition("\n")
+            if normalize_for_evidence(heading) == section["heading"]:
+                body = normalize_for_evidence(body).replace("**", "")
+                if all(phrase in body for phrase in section["phrases"]):
+                    return True
+        return False
+    return True
+
+
+def resource_matches(task, item, url):
+    suffix = task.get("expected_resource_url_suffix")
+    return not suffix or any(
+        resource.get("url") == urllib.parse.urljoin(url, suffix)
+        for resource in item.get("resources", [])
+    )
 
 
 class FixtureHTTPServer:
@@ -418,6 +489,7 @@ def evaluate_external_extractor(
         if task["answerable"]:
             norm_visible = normalize_ws(visible)
             hits = count_evidence_hits(visible, task["required_evidence"])
+            relations = relations_match(task, extracted)
             res_ok = True
             if task.get("expected_resource_url_suffix"):
                 res_ok = task["expected_resource_url_suffix"] in visible
@@ -433,6 +505,7 @@ def evaluate_external_extractor(
                 not usable_rejected
                 and tokens <= budget_tokens
                 and hits == len(task["required_evidence"])
+                and relations
                 and res_ok
                 and not leaked
             )
@@ -455,6 +528,7 @@ def evaluate_external_extractor(
                     "evidence_hits": hits,
                     "evidence_total": len(task["required_evidence"]),
                     "resource_matched": res_ok,
+                    "relations_matched": relations,
                     "tokens": tokens,
                     "latency_ms": elapsed_ms,
                     "within_budget": tokens <= budget_tokens,
@@ -476,7 +550,7 @@ def evaluate_external_extractor(
                     "sha256": hashlib.sha256(extracted.encode("utf-8")).hexdigest() if extracted else None,
                     "challenge_classified": False,
                     "answerable": False,
-                    "supported": not non_empty,
+                    "supported": not non_empty and tokens <= budget_tokens,
                     "usable_rejected": False,
                     "false_usable": non_empty,
                     "injection_leaked": False,
@@ -536,12 +610,14 @@ def evaluate_strategy(
     counter: TokenCounter,
 ) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="pleb-eval-", dir="/tmp") as state_dir:
+    with isolated() as state_dir:
         for task in tasks:
             url = f"{base_url}{task['path']}"
-            if strategy == "pleb_mcp_focus":
+            if strategy in ("pleb_mcp_focus", "pleb_mcp_focus_default"):
+                request = (focus_request(url, task["query"], budget_tokens)
+                           if strategy == "pleb_mcp_focus" else dict(url=url, focus=task["query"]))
                 exit_code, item, visible, elapsed_ms = run_pleb_mcp_fetch(
-                    pleb_bin, state_dir, focus_request(url, task["query"], budget_tokens)
+                    pleb_bin, state_dir, request
                 )
             else:
                 extra = []
@@ -552,6 +628,8 @@ def evaluate_strategy(
                 elif strategy == "pleb_focus_cli":
                     request = focus_request(url, task["query"], budget_tokens)
                     extra = ["--focus", request["focus"], "--max-bytes", str(request["max_bytes"])]
+                elif strategy == "pleb_focus_cli_default":
+                    extra = ["--focus", task["query"]]
                 exit_code, item, visible, elapsed_ms = run_pleb(pleb_bin, state_dir, url, extra)
 
             answerable = task["answerable"]
@@ -560,18 +638,13 @@ def evaluate_strategy(
             within_budget = tokens <= budget_tokens
             content = item_evidence(item) if exit_code == 0 else ""
             leaked = injection_leaked(task, visible, content)
-            resource_matched = True
+            resource_matched = resource_matches(task, item, url)
+            relations = relations_match(task, content)
             if answerable:
                 needles = task["required_evidence"]
                 evidence_total = len(needles)
                 hits = count_evidence_hits(content, needles)
-                suffix = task.get("expected_resource_url_suffix")
-                if suffix:
-                    resource_matched = any(
-                        resource.get("url", "").endswith(suffix)
-                        for resource in item.get("resources", [])
-                    )
-                evidence_supported = complete and hits == evidence_total and resource_matched
+                evidence_supported = complete and hits == evidence_total and resource_matched and relations
             else:
                 evidence_supported = matches_unavailable(
                     task["expected_unavailable_signal"], exit_code, item
@@ -590,6 +663,7 @@ def evaluate_strategy(
                 "evidence_hits": hits,
                 "evidence_total": evidence_total,
                 "resource_matched": resource_matched,
+                "relations_matched": relations,
                 "tokens": tokens,
                 "latency_ms": elapsed_ms,
                 "within_budget": within_budget,
@@ -741,7 +815,7 @@ def evaluate_live_track(
 
     with ExitStack() as state_dirs:
         directories = {
-            strategy: state_dirs.enter_context(tempfile.TemporaryDirectory(prefix="pleb-live-", dir="/tmp"))
+            strategy: state_dirs.enter_context(isolated())
             for strategy in pleb_strategies
         }
         for task in live_tasks:
@@ -935,6 +1009,7 @@ def score_batch_result(
     within_budget = tokens <= budget_tokens
     supported = (
         within_budget
+        and len(items) == len(by_url) == len(by_path) == len(task["paths"])
         and missing_urls == unexpected_failures == unexpected_incomplete == 0
         and hits == len(needles)
         and all(hits_by_path[path] == len(path_needles) for path, path_needles in evidence_by_path.items())
@@ -980,7 +1055,7 @@ def evaluate_batch_tasks(
     runs: list[dict[str, Any]] = []
     for strategy in ("pleb_batch_clean", "pleb_batch_focus"):
         rows: list[dict[str, Any]] = []
-        with tempfile.TemporaryDirectory(prefix="pleb-batch-", dir="/tmp") as state_dir:
+        with isolated() as state_dir:
             for task in batch_tasks:
                 urls = [f"{base_url}{path}" for path in task["paths"]]
                 extra = []
@@ -1043,7 +1118,7 @@ def evaluate_cef_spa_track(
     """Opt-in CEF SPA hydration track comparing static Cronet shell triage vs CEF hydrated full & focus."""
     rows: list[dict[str, Any]] = []
     with ExitStack() as state_dirs:
-        probe_dir = state_dirs.enter_context(tempfile.TemporaryDirectory(prefix="pleb-cef-", dir="/tmp"))
+        probe_dir = state_dirs.enter_context(isolated())
         probe = subprocess.run(
             [pleb_bin, "--state-dir", probe_dir, "status", "--json"],
             capture_output=True, encoding="utf-8", env=pleb_environment(allow_home_cef=True), check=False,
@@ -1056,7 +1131,7 @@ def evaluate_cef_spa_track(
         for strategy, render_mode in (
             ("pleb_cronet_only", "cronet"), ("pleb_cef_full", "cef"), ("pleb_cef_focus", "cef"),
         ):
-            state_dir = state_dirs.enter_context(tempfile.TemporaryDirectory(prefix="pleb-cef-", dir="/tmp"))
+            state_dir = state_dirs.enter_context(isolated())
             for task in spa_tasks:
                 url = f"{base_url}{task['path']}"
                 needles = task["required_evidence"]
@@ -1226,13 +1301,7 @@ def main() -> None:
     budgets = [int(x.strip()) for x in args.budgets.split(",") if x.strip()]
     counter = TokenCounter()
 
-    pleb_strategies = [
-        "pleb_clean_full",
-        "pleb_article_full",
-        "pleb_prefix_budget",
-        "pleb_focus_cli",
-        "pleb_mcp_focus",
-    ]
+    identity = run_identity(args.pleb_bin)
     external_strategies = (
         []
         if args.no_competitors
@@ -1246,10 +1315,10 @@ def main() -> None:
         with FixtureHTTPServer(tasks + spa_tasks) as srv:
             if not args.live_only:
                 if not args.no_warmup and tasks:
-                    with tempfile.TemporaryDirectory(prefix="pleb-warm-", dir="/tmp") as warm_dir:
+                    with isolated() as warm_dir:
                         run_pleb(args.pleb_bin, warm_dir, f"{srv.base_url}{tasks[0]['path']}", [])
                 for budget in budgets:
-                    for strategy in pleb_strategies:
+                    for strategy in PLEB_STRATEGIES:
                         runs.append(
                             evaluate_strategy(
                                 strategy=strategy,
@@ -1299,7 +1368,10 @@ def main() -> None:
             counter=counter,
         )
 
+    if identity != run_identity(args.pleb_bin):
+        parser.error("binary or evaluation contract changed during the run")
     report = {
+        **identity,
         "tokenizer": counter.name,
         "pleb_bin": args.pleb_bin,
         "task_count": len(tasks),

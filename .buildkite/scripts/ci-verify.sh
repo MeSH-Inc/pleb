@@ -92,6 +92,10 @@ uname -a
 rustc --version
 cargo --version
 
+echo "--- :test_tube: Offline evaluation contract tests"
+python3 -B -m unittest discover -s bench/task_eval
+python3 -B -m unittest discover -s bench/webmainbench
+
 echo "--- :mag: Download and verify pinned Cronet archive"
 case "$(uname -s)" in
     Darwin) bash scripts/download-cronet-macos.sh ;;

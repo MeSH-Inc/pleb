@@ -69,6 +69,8 @@ python3 bench/task_eval/generate_fixtures.py
 - The CLI strategies count the actual JSON or JSONL written to stdout. On a nonzero exit, the measurement includes the error output on stderr and any JSONL items already emitted.
 - MCP negotiates JSON-RPC protocol version `2025-06-18` and calls `pleb_fetch`. The token count uses the returned text and compact JSON serialization of `structuredContent`. The live batch sends individual focus queries in the public `requests` array. All its URL rows share the response token count, budget, and latency. The summary counts that response once.
 - The tokenizer is `tiktoken:o200k_base` when available. The stdlib-only run uses `ceil(utf8_bytes / 4)` if the tokenizer cannot be loaded. The report records which tokenizer ran.
+- The two `_default` focus strategies omit the byte override. Existing budget-adjusted strategies set it to `max(512, (B - 140) * 3)`. At 4,000 tokens that means 11,580 bytes. Both are graded against the actual emitted token count.
+- For the WAL and changelog questions, `evidence_hits` counts substring matches and `relations_matched` also checks the declared pipe-table columns and row or the release heading and phrases in its section. For pleb, the paper must resolve to the expected document on the fixture origin. These checks cover the declared Markdown forms only. Search hits alone cannot establish that a claim is supported.
 - Each strategy starts with a fresh state directory under `/tmp`. The default CLI render policy is `auto`. The harness disables host CEF discovery and Keychain access. The opt-in SPA track explicitly compares Cronet with the local `v6-meta` CEF renderer.
 - A supported batch returns an outcome for every input. Each answerable item must be complete and contain its path-specific evidence. The batch must also contain the shared evidence. Every unavailable item must return its expected signal. A classified challenge counts toward honest unavailability. A complete response for an unavailable URL counts as false usable. The whole response must fit the token budget and contain no forbidden marker.
 - Use `--json-out` for acquisition fields, including `cached`, `origin_reads`, `backend`, `representation_url`, `content_outcome`, `sha256`, `false_usable`, and `challenge_classified`. For pleb, `origin_reads` counts uncached returned items as a cache-miss proxy. CLI batch rows report whether all requested items were cached, sum origin reads, and key backend, representation URL, outcome, and digest by path.
@@ -85,6 +87,25 @@ python3 -m unittest discover -s bench/task_eval -p 'test_*.py' -v
 uv run --with tiktoken python -B bench/task_eval/retrieval.py --pleb-bin ./target/release/pleb
 ```
 
-Use the same tokenizer and fixture revision for both binaries. The diagnostic runs nine answerable tasks with the original query, a paraphrased question, and a manually chosen outline-to-section path with a pinned digest. Navigation charges both calls and requires the headings to be visible. Each row requires all evidence within 4,000 output tokens. This measures evidence delivery with known selectors. Blind agent behavior is measured separately in [SREP08](../ergonomics/srep08/README.md).
+The diagnostic runs nine answerable tasks with the original query and a paraphrase. The four `default_*` modes use the shipped CLI and MCP focus defaults. The `original` and `question` controls use an explicit 11,580-byte MCP cap. The manually chosen outline-to-section control pins the digest, charges both calls and requires visible headings. Each positive row records support at 4,000 output tokens. Blind agent behavior is measured separately in [SREP08](../ergonomics/srep08/README.md).
 
 Six absent literals and six present controls on otherwise complete documents run through both CLI and MCP. Credit an absence only when the structured outcome and warning identify it. Credit a positive control only if the actual literal is visible without an erroneous warning. Neither score measures whether an agent ultimately abstains.
+
+## Paired offline gate
+
+Use two pinned executables and one checkout of this harness. Set `BASE` and `CANDIDATE` to absolute binary paths. The commands below run from the repository root with Python 3.11+ and a cached tokenizer. Only the loopback fixture server is needed during evaluation.
+
+```bash
+out=$(mktemp -d)
+run_arm() {
+  uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/evaluate.py \
+    --pleb-bin "$2" --budgets 1200,2000,4000 --no-competitors --json-out "$out/tasks-$1.json" &&
+  uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/retrieval.py \
+    --pleb-bin "$2" > "$out/retrieval-$1.json"
+}
+run_arm base "$BASE" && run_arm candidate "$CANDIDATE"
+python3 -B bench/task_eval/compare.py "$out/tasks-base.json" "$out/tasks-candidate.json"
+python3 -B bench/task_eval/compare.py "$out/retrieval-base.json" "$out/retrieval-candidate.json"
+```
+
+Both comparisons must pass. Each checks the complete expected case matrix and rejects duplicate IDs, mismatched contracts and estimated token counts. The task gate requires seven strategies at three budgets and both batch modes at 4,000 tokens. The retrieval gate compares the same default responses at all three caps. Explicit and literal controls stay at 4,000. A win cannot offset a loss on another ID. Exit 0 means no losses or new reported violations, 1 means a regression and 2 means an invalid comparison. Inspect the token totals including unsuccessful attempts. Follow [the meta-hillclimb protocol](../../docs/45-meta-hillclimb-protocol.md) before claiming an improvement.
