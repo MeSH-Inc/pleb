@@ -639,6 +639,44 @@ fn extract_voice_segments(
     segments
 }
 
+fn is_caption_tag_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("b")
+        || name.eq_ignore_ascii_case("i")
+        || name.eq_ignore_ascii_case("u")
+        || name.eq_ignore_ascii_case("c")
+        || name.eq_ignore_ascii_case("v")
+        || name.eq_ignore_ascii_case("lang")
+        || name.eq_ignore_ascii_case("ruby")
+        || name.eq_ignore_ascii_case("rt")
+        || name.eq_ignore_ascii_case("font")
+}
+
+fn is_caption_inline_tag(inner: &str) -> bool {
+    if timestamp_seconds(inner.trim()).is_some() {
+        return true;
+    }
+    if let Some(rest) = inner.strip_prefix('/') {
+        let name = rest.trim_end_matches(|c: char| c.is_ascii_whitespace());
+        return is_caption_tag_name(name);
+    }
+    let name_end = inner
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    if name_end == 0 {
+        return false;
+    }
+    let (name, rest) = inner.split_at(name_end);
+    let next = rest.as_bytes().first().copied();
+    if name.eq_ignore_ascii_case("font") {
+        next.is_none_or(|b| b.is_ascii_whitespace())
+    } else if is_caption_tag_name(name) {
+        next.is_none_or(|b| b == b'.' || b.is_ascii_whitespace())
+    } else {
+        false
+    }
+}
+
 fn strip_inline_cue_tags(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
@@ -650,6 +688,12 @@ fn strip_inline_cue_tags(line: &str) -> String {
             if next == b'/' || next.is_ascii_alphabetic() || next.is_ascii_digit() {
                 if let Some(rel_end) = line[i + 1..].find(['<', '>']) {
                     if bytes[i + 1 + rel_end] == b'>' {
+                        let inner = &line[i + 1..i + 1 + rel_end];
+                        if is_caption_inline_tag(inner) {
+                            i += rel_end + 2;
+                            continue;
+                        }
+                        out.push_str(&line[i..i + rel_end + 2]);
                         i += rel_end + 2;
                         continue;
                     }
@@ -1138,12 +1182,77 @@ REGION\n";
         assert!(!srt_doc.source_incomplete);
         assert!(octet_transcript("/captions.srt", srt_space_sep.as_bytes()));
 
-        // Inverse for octet_transcript: in SRT, a space-only line ends the cue so a trailing
-        // non-timing line after an empty cue is not mistaken for cue payload.
-        let srt_empty_then_garbage = "1\n00:00:01,000 --> 00:00:02,000\n<i></i>\n \nnot a cue\n";
+        // Exercise the `timed && vtt` space-only separator branch directly:
+        // in SRT, a space-only line ends the cue so a trailing non-timing line is rejected,
+        // whereas in WebVTT a space-only line remains inside the active cue.
+        let srt_space_then_garbage = "1\n00:00:01,000 --> 00:00:02,000\n \nnot a cue\n";
         assert!(!octet_transcript(
             "/garbage.srt",
-            srt_empty_then_garbage.as_bytes()
+            srt_space_then_garbage.as_bytes()
         ));
+        let vtt_space_in_cue = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n \nstill cue\n";
+        assert!(octet_transcript("/valid.vtt", vtt_space_in_cue.as_bytes()));
+    }
+
+    #[test]
+    fn strip_inline_cue_tags_preserves_code_and_emails_while_stripping_caption_tags() {
+        let opts = ExtractOptions::default();
+
+        // Code comparison with angle brackets must be preserved verbatim and remain searchable.
+        let code_srt = "1\n00:00:01,000 --> 00:00:03,000\nif (count<10 && size>0) retry();\n";
+        let (code_doc, fmt) =
+            extract_validated_transcript(code_srt.as_bytes(), Some("application/x-subrip"), &opts)
+                .unwrap();
+        assert_eq!(fmt, DetectedTranscriptFormat::Srt);
+        assert_eq!(code_doc.content, "[00:01] if (count<10 && size>0) retry();");
+        assert!(!code_doc.source_incomplete);
+
+        let srt_url = ::url::Url::parse("https://example.org/code.srt").unwrap();
+        let find_size = super::super::extract_document(
+            code_srt,
+            &srt_url,
+            Some("application/x-subrip"),
+            &ExtractOptions {
+                find: Some("size".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = find_size.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1);
+        assert!(fr.complete);
+        assert!(!fr.certified_absent);
+
+        // Angle-bracketed email addresses and type parameters must be preserved verbatim.
+        let email_srt = "1\n00:00:01,000 --> 00:00:03,000\nContact <support@example.org> now.\n";
+        let (email_doc, _) =
+            extract_validated_transcript(email_srt.as_bytes(), Some("application/x-subrip"), &opts)
+                .unwrap();
+        assert_eq!(
+            email_doc.content,
+            "[00:01] Contact <support@example.org> now."
+        );
+        assert_eq!(
+            strip_inline_cue_tags("Contact <c@example.org> and Option<u64> / </i extra>"),
+            "Contact <c@example.org> and Option<u64> / </i extra>"
+        );
+
+        // Inverse: valid WebVTT / SRT inline formatting tags and timestamps are still stripped.
+        assert_eq!(strip_inline_cue_tags("<i>italic</i>"), "italic");
+        assert_eq!(strip_inline_cue_tags("<c.yellow>hi</c>"), "hi");
+        assert_eq!(strip_inline_cue_tags("<00:00:00.539><c> guys</c>"), " guys");
+        assert_eq!(
+            strip_inline_cue_tags("<font color=\"#fff\">ok</font>"),
+            "ok"
+        );
+        assert_eq!(strip_inline_cue_tags("<lang en>hi</lang>"), "hi");
+        assert_eq!(
+            strip_inline_cue_tags("<ruby>漢<rt>かん</rt></ruby>"),
+            "漢かん"
+        );
+        assert_eq!(
+            strip_inline_cue_tags("<b>bold</b> <u>under</u> <i.italic>cls</I >"),
+            "bold under cls"
+        );
     }
 }

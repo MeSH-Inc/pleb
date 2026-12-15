@@ -117,7 +117,9 @@ pub struct HttpCacheEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_chain_ttl_secs: Option<u64>,
+    pub max_chain_expires_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_at_unix: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub had_set_cookie_any_hop: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -159,8 +161,8 @@ impl HttpCacheEvidence {
     }
 
     /// Merge an earlier hop's policy evidence into `self` (the later/current response).
-    /// Freshness headers stay with `self`, while earlier hop explicit freshness bounds fold
-    /// monotonically into `max_chain_ttl_secs`, alongside chain-wide disqualifiers,
+    /// Freshness headers stay with `self`, while earlier hop explicit freshness deadlines fold
+    /// monotonically into `max_chain_expires_at_unix`, alongside chain-wide disqualifiers,
     /// completeness, cookie usage, `no-store`, public-egress attestation, and redirect history
     /// with earlier refusals taking precedence.
     pub(crate) fn merge_hop(&mut self, previous: &Self) {
@@ -172,14 +174,14 @@ impl HttpCacheEvidence {
             self.redirect_urls
                 .splice(..0, previous.redirect_urls.iter().cloned());
         }
-        let prev_bound = min_opt(
-            previous.max_chain_ttl_secs,
-            crate::policy::page_cache::explicit_hop_ttl_secs(
-                previous,
-                crate::policy::page_cache::now_unix_secs(),
-            ),
+        let prev_now = previous
+            .received_at_unix
+            .unwrap_or_else(crate::policy::page_cache::now_unix_secs);
+        let prev_deadline = min_opt(
+            previous.max_chain_expires_at_unix,
+            crate::policy::page_cache::explicit_hop_deadline_unix(previous, prev_now),
         );
-        self.max_chain_ttl_secs = min_opt(self.max_chain_ttl_secs, prev_bound);
+        self.max_chain_expires_at_unix = min_opt(self.max_chain_expires_at_unix, prev_deadline);
         self.cache_evidence_complete &= previous.cache_evidence_complete;
         self.had_set_cookie_any_hop |= previous.had_set_cookie_any_hop;
         self.any_no_store = self.has_no_store_any_hop() || previous.has_no_store_any_hop();
@@ -198,6 +200,8 @@ impl HttpCacheEvidence {
     }
 
     pub fn capture_header(&mut self, name: &str, value: &str) {
+        self.received_at_unix
+            .get_or_insert_with(crate::policy::page_cache::now_unix_secs);
         if name.eq_ignore_ascii_case("set-cookie") {
             self.had_set_cookie_any_hop = true;
         } else if name.eq_ignore_ascii_case("etag") {
@@ -2135,6 +2139,7 @@ mod tests {
     #[test]
     fn merge_hop_propagates_all_chain_invariants_monotonically() {
         let mut hop1 = HttpCacheEvidence::hop_accumulator(true);
+        hop1.received_at_unix = Some(1000);
         hop1.capture_header("Set-Cookie", "sid=1");
         hop1.capture_header("Cache-Control", "no-store");
         hop1.cache_evidence_complete = false;
@@ -2142,6 +2147,7 @@ mod tests {
         hop1.redirect_urls.push("https://example.org/step1".into());
 
         let mut hop2 = HttpCacheEvidence::hop_accumulator(true);
+        hop2.received_at_unix = Some(1005);
         hop2.capture_header("Cache-Control", "public, max-age=300");
         hop2.capture_header("ETag", "\"v2\"");
         hop2.redirect_urls.push("https://example.org/step2".into());
@@ -2169,35 +2175,53 @@ mod tests {
         assert!(!hop3.verified_public_egress);
         assert!(!hop3.cache_evidence_complete);
         assert!(hop3.any_no_store);
-        assert_eq!(hop3.max_chain_ttl_secs, Some(0));
+        assert_eq!(hop3.max_chain_expires_at_unix, Some(1000));
 
-        // Explicit freshness bounds on redirect hops fold monotonically into max_chain_ttl_secs,
-        // while bare redirect hops without explicit freshness headers leave it unbounded (None).
+        // Explicit freshness bounds on redirect hops fold monotonically into
+        // max_chain_expires_at_unix anchored at each hop's receipt time, while bare
+        // redirect hops without explicit freshness headers leave it unbounded (None).
         let bare = HttpCacheEvidence::hop_accumulator(true);
         let mut after_bare = HttpCacheEvidence::hop_accumulator(true);
         after_bare.capture_header("Cache-Control", "public, max-age=600");
         after_bare.merge_hop(&bare);
-        assert_eq!(after_bare.max_chain_ttl_secs, None);
+        assert_eq!(after_bare.max_chain_expires_at_unix, None);
 
         let mut short_hop = HttpCacheEvidence::hop_accumulator(true);
+        short_hop.received_at_unix = Some(1000);
         short_hop.capture_header("Cache-Control", "max-age=30");
         short_hop.capture_header("Age", "10");
         let mut mid_hop = HttpCacheEvidence::hop_accumulator(true);
+        mid_hop.received_at_unix = Some(1004);
         mid_hop.capture_header("Cache-Control", "max-age=120");
         mid_hop.merge_hop(&short_hop);
-        assert_eq!(mid_hop.max_chain_ttl_secs, Some(20));
+        assert_eq!(mid_hop.max_chain_expires_at_unix, Some(1020));
 
         let mut final_hop = HttpCacheEvidence::hop_accumulator(true);
+        final_hop.received_at_unix = Some(1010);
         final_hop.capture_header("Cache-Control", "public, max-age=600");
         final_hop.merge_hop(&mid_hop);
-        assert_eq!(final_hop.max_chain_ttl_secs, Some(20));
+        assert_eq!(final_hop.max_chain_expires_at_unix, Some(1020));
+
+        // Elapsed fetch time between redirect receipt and destination arrival preserves the
+        // redirect's absolute expiry deadline rather than extending it from final receipt time.
+        let mut delayed_redirect = HttpCacheEvidence::hop_accumulator(true);
+        delayed_redirect.received_at_unix = Some(100);
+        delayed_redirect.capture_header("Cache-Control", "max-age=5, must-revalidate");
+        delayed_redirect.capture_header("Age", "3");
+        let mut slow_destination = HttpCacheEvidence::hop_accumulator(true);
+        slow_destination.received_at_unix = Some(104);
+        slow_destination.capture_header("Cache-Control", "public, max-age=600");
+        slow_destination.merge_hop(&delayed_redirect);
+        assert_eq!(slow_destination.max_chain_expires_at_unix, Some(102));
 
         let mut no_cache_hop = HttpCacheEvidence::hop_accumulator(true);
+        no_cache_hop.received_at_unix = Some(2000);
         no_cache_hop.capture_header("Cache-Control", "no-cache");
         let mut after_no_cache = HttpCacheEvidence::hop_accumulator(true);
+        after_no_cache.received_at_unix = Some(2001);
         after_no_cache.capture_header("Cache-Control", "public, max-age=600");
         after_no_cache.merge_hop(&no_cache_hop);
-        assert_eq!(after_no_cache.max_chain_ttl_secs, Some(0));
+        assert_eq!(after_no_cache.max_chain_expires_at_unix, Some(2000));
     }
 
     #[cfg(not(feature = "cronet"))]

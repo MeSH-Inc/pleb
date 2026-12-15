@@ -782,10 +782,11 @@ async fn acquire_page_inner(
                     stale_entry = Some(entry);
                 }
             }
-            // Stale `markdown_mirror` aliases (and incompatible stale records) must not
-            // enter ordinary conditional HTML revalidation, which could store mirror bytes
-            // under the HTML key with a non-mirror strategy. Rediscover from the original
-            // HTML URL while retaining the observed revision for CAS replacement/eviction.
+            // Stale `markdown_mirror` aliases, stale redirected entries, and incompatible
+            // stale records must not enter ordinary conditional HTML revalidation (which
+            // could store mirror bytes under the HTML key with a non-mirror strategy or
+            // perpetuate a stale redirect target). Rediscover from the original request URL
+            // while retaining the observed revision for CAS replacement/eviction.
             crate::policy::PageCacheLookup::Stale(entry) if !static_probe => {
                 stale_evict_revision = Some(entry.revision);
             }
@@ -852,7 +853,6 @@ async fn acquire_page_inner(
     ) = {
         const MAX_META_REFRESH_HOPS: usize = 3;
         let mut hop = 0usize;
-        let mut conditional_redirects = 0usize;
         loop {
             let remaining_now = http_deadline.saturating_duration_since(Instant::now());
             if remaining_now.is_zero() {
@@ -1041,56 +1041,48 @@ async fn acquire_page_inner(
 
             if send_validators && matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = location_header.as_deref() {
-                    if conditional_redirects < 10 {
-                        let cur_parsed = url::Url::parse(&current_url).ok();
-                        let target = cur_parsed
-                            .as_ref()
-                            .and_then(|base| base.join(loc).ok())
-                            .or_else(|| url::Url::parse(loc).ok());
-                        let Some(target) = target else {
-                            return Err(FetchError::Transport(anyhow::Error::new(
-                                crate::transport::TransportError::new(
-                                    TransportErrorKind::RedirectBlocked,
-                                    format!("blocked unsafe redirect to {loc}"),
-                                ),
-                            )));
-                        };
-                        if !crate::policy::is_safe_redirect_url(parsed, &target)
-                            || (public_only && ensure_public_only_url(&target).is_err())
-                        {
-                            return Err(FetchError::Transport(anyhow::Error::new(
-                                crate::transport::TransportError::new(
-                                    TransportErrorKind::RedirectBlocked,
-                                    format!("blocked unsafe redirect to {target}"),
-                                ),
-                            )));
-                        }
-                        if !evidence_capture && respect_robots {
-                            let robots_client =
-                                ctx.robots_client().map_err(FetchError::Transport)?;
-                            if !ctx
-                                .robots
-                                .is_allowed_with_policy(
-                                    &robots_client,
-                                    target.as_str(),
-                                    public_only,
-                                )
-                                .await
-                            {
-                                return Err(FetchError::RobotsDisallowed {
-                                    host: target.host_str().unwrap_or(host).to_string(),
-                                    url: target.to_string(),
-                                });
-                            }
-                        }
-                        previous_network_evidence
-                            .redirect_urls
-                            .push(target.to_string());
-                        conditional_redirects += 1;
-                        retried_unconditional = true;
-                        current_url = target.into();
-                        continue;
+                    let cur_parsed = url::Url::parse(&current_url).ok();
+                    let target = cur_parsed
+                        .as_ref()
+                        .and_then(|base| base.join(loc).ok())
+                        .or_else(|| url::Url::parse(loc).ok());
+                    let Some(target) = target else {
+                        return Err(FetchError::Transport(anyhow::Error::new(
+                            crate::transport::TransportError::new(
+                                TransportErrorKind::RedirectBlocked,
+                                format!("blocked unsafe redirect to {loc}"),
+                            ),
+                        )));
+                    };
+                    if !crate::policy::is_safe_redirect_url(parsed, &target)
+                        || (public_only && ensure_public_only_url(&target).is_err())
+                    {
+                        return Err(FetchError::Transport(anyhow::Error::new(
+                            crate::transport::TransportError::new(
+                                TransportErrorKind::RedirectBlocked,
+                                format!("blocked unsafe redirect to {target}"),
+                            ),
+                        )));
                     }
+                    if !evidence_capture && respect_robots {
+                        let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+                        if !ctx
+                            .robots
+                            .is_allowed_with_policy(&robots_client, target.as_str(), public_only)
+                            .await
+                        {
+                            return Err(FetchError::RobotsDisallowed {
+                                host: target.host_str().unwrap_or(host).to_string(),
+                                url: target.to_string(),
+                            });
+                        }
+                    }
+                    previous_network_evidence
+                        .redirect_urls
+                        .push(target.to_string());
+                    retried_unconditional = true;
+                    current_url = target.into();
+                    continue;
                 }
             }
 

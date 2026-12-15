@@ -1,8 +1,7 @@
 use std::time::Instant;
 
 use super::cache::{
-    can_admit_final_urls, check_cached_robots, evict_stale, page_cache_phase_a_eligible,
-    revalidate_cached_page,
+    can_admit_final_urls, check_cached_robots, page_cache_phase_a_eligible, revalidate_cached_page,
 };
 use super::escalation::map_transport_error;
 use super::{
@@ -204,9 +203,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
         .map(|e| e.representation_url())
         .unwrap_or(raw_str);
     let evict_raw_stale = || {
-        if stale_entry.is_some() {
-            evict_stale(ctx, cache_gen, cache_key.as_deref(), stale_entry.as_ref());
-        } else if let (Some(gen), Some(key), Some(rev)) =
+        if let (Some(gen), Some(key), Some(rev)) =
             (cache_gen, cache_key.as_deref(), stale_evict_revision)
         {
             let _ = ctx.page_cache.evict_if_matches(gen, key, rev);

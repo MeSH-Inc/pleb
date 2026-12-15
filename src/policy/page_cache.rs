@@ -295,6 +295,7 @@ impl std::fmt::Display for PublicCaptureRefusal {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CacheDirectiveEval {
     cacheable: bool,
@@ -372,6 +373,17 @@ impl CacheControlDirectives {
             }
         }
     }
+    fn refusal(&self) -> Option<PublicCaptureRefusal> {
+        if self.saw_no_store {
+            Some(PublicCaptureRefusal::NoStore)
+        } else if self.saw_private {
+            Some(PublicCaptureRefusal::Private)
+        } else if self.saw_invalid {
+            Some(PublicCaptureRefusal::InvalidCacheControl)
+        } else {
+            None
+        }
+    }
 }
 
 fn cache_directive_value(value: &str) -> Option<std::borrow::Cow<'_, str>> {
@@ -427,18 +439,10 @@ pub(crate) fn cache_control_forbids_digest_buffer(headers: &[String]) -> bool {
     directives.saw_no_store || directives.saw_invalid
 }
 
+#[cfg(test)]
 fn evaluate_cache_control(headers: &[String]) -> CacheDirectiveEval {
     let directives = parse_cache_control_directives(headers);
-
-    let refusal = if directives.saw_no_store {
-        Some(PublicCaptureRefusal::NoStore)
-    } else if directives.saw_private {
-        Some(PublicCaptureRefusal::Private)
-    } else if directives.saw_invalid {
-        Some(PublicCaptureRefusal::InvalidCacheControl)
-    } else {
-        None
-    };
+    let refusal = directives.refusal();
     CacheDirectiveEval {
         cacheable: refusal.is_none(),
         must_revalidate_immediately: refusal.is_none() && directives.must_revalidate_immediately,
@@ -546,7 +550,7 @@ pub fn classify_single_hop_refusal(evidence: &HttpCacheEvidence) -> Option<Publi
     } else if !is_vary_supported(&evidence.vary, evidence.anonymous_cache_request) {
         Some(PublicCaptureRefusal::UnsupportedVary)
     } else {
-        evaluate_cache_control(&evidence.cache_control).refusal
+        parse_cache_control_directives(&evidence.cache_control).refusal()
     }
 }
 
@@ -567,22 +571,20 @@ pub fn is_hop_evidence_disqualifying(evidence: &HttpCacheEvidence) -> bool {
     classify_hop_evidence_refusal(evidence).is_some()
 }
 
-/// Returns the explicit freshness bound declared on a single HTTP hop, if any.
-/// Returns `None` when the hop declares no explicit freshness header (e.g. a bare `302`).
-pub(crate) fn explicit_hop_ttl_secs(evidence: &HttpCacheEvidence, now_unix: u64) -> Option<u64> {
-    let directives = parse_cache_control_directives(&evidence.cache_control);
-    if directives.saw_no_store || directives.saw_private || directives.saw_invalid {
-        return Some(0);
-    }
-    let age = evidence.age_secs.unwrap_or(0);
-    if directives.must_revalidate_immediately || directives.max_age_secs == Some(0) {
-        return Some(0);
-    }
-    if let Some(max_age) = directives.max_age_secs {
-        return Some(max_age.saturating_sub(age));
-    }
-    if let Some(exp_raw) = evidence.expires.as_deref() {
-        let raw_ttl = match parse_http_date_unix(exp_raw) {
+fn explicit_freshness_secs(
+    directives: &CacheControlDirectives,
+    evidence: &HttpCacheEvidence,
+    now_unix: u64,
+    treat_bare_must_revalidate_as_zero: bool,
+) -> Option<u64> {
+    let raw_ttl = if directives.refusal().is_some() || directives.must_revalidate_immediately {
+        0
+    } else if let Some(max_age) = directives.max_age_secs {
+        max_age
+    } else if let Some(exp_raw) = evidence.expires.as_deref() {
+        // RFC 9111 §5.3: invalid/non-date Expires values (e.g. "0", "-1") are already expired.
+        // Fall back to local receipt clock when Date is absent.
+        match parse_http_date_unix(exp_raw) {
             Some(exp) => {
                 let reference = evidence
                     .date
@@ -592,13 +594,24 @@ pub(crate) fn explicit_hop_ttl_secs(evidence: &HttpCacheEvidence, now_unix: u64)
                 exp.saturating_sub(reference)
             }
             None => 0,
-        };
-        return Some(raw_ttl.saturating_sub(age));
-    }
-    if directives.saw_must_revalidate {
-        return Some(0);
-    }
-    None
+        }
+    } else if treat_bare_must_revalidate_as_zero && directives.saw_must_revalidate {
+        0
+    } else {
+        return None;
+    };
+    Some(raw_ttl.saturating_sub(evidence.age_secs.unwrap_or(0)))
+}
+
+/// Returns the absolute freshness deadline declared on a single HTTP hop at receipt time,
+/// if any. Returns `None` when the hop declares no explicit freshness header (e.g. a bare `302`).
+pub(crate) fn explicit_hop_deadline_unix(
+    evidence: &HttpCacheEvidence,
+    now_unix: u64,
+) -> Option<u64> {
+    let directives = parse_cache_control_directives(&evidence.cache_control);
+    explicit_freshness_secs(&directives, evidence, now_unix, true)
+        .map(|ttl| now_unix.saturating_add(ttl))
 }
 
 /// Evaluate Phase B post-acquisition cache admission and compute `expires_at_unix`.
@@ -622,44 +635,25 @@ pub fn evaluate_admission_expiry(
         return None;
     }
 
-    let cc = evaluate_cache_control(&evidence.cache_control);
-    if !cc.cacheable {
+    let directives = parse_cache_control_directives(&evidence.cache_control);
+    if directives.refusal().is_some() {
         return None;
     }
 
-    let raw_ttl = if cc.must_revalidate_immediately {
-        0
-    } else if let Some(max_age) = cc.max_age_secs {
-        max_age
-    } else if let Some(exp_raw) = evidence.expires.as_deref() {
-        // RFC 9111 §5.3: invalid/non-date Expires values (e.g. "0", "-1") are already expired.
-        // Fall back to local receipt clock when Date is absent.
-        match parse_http_date_unix(exp_raw) {
-            Some(exp) => {
-                let reference = evidence
-                    .date
-                    .as_deref()
-                    .and_then(parse_http_date_unix)
-                    .unwrap_or(now_unix);
-                exp.saturating_sub(reference)
-            }
-            None => 0,
-        }
-    } else {
-        PAGE_CACHE_DEFAULT_TTL_SECS
-    };
-
-    let adjusted_ttl = raw_ttl
-        .saturating_sub(evidence.age_secs.unwrap_or(0))
-        .min(evidence.max_chain_ttl_secs.unwrap_or(u64::MAX))
+    let adjusted_ttl = explicit_freshness_secs(&directives, evidence, now_unix, false)
+        .unwrap_or_else(|| {
+            PAGE_CACHE_DEFAULT_TTL_SECS.saturating_sub(evidence.age_secs.unwrap_or(0))
+        })
         .min(PAGE_CACHE_MAX_TTL_SECS);
+    let final_expires = now_unix.saturating_add(adjusted_ttl);
+    let expires_at_unix = final_expires.min(evidence.max_chain_expires_at_unix.unwrap_or(u64::MAX));
 
     let has_validator = effective_etag.is_some() || effective_last_modified.is_some();
-    if adjusted_ttl == 0 && (!has_validator || !evidence.redirect_urls.is_empty()) {
+    if expires_at_unix <= now_unix && (!has_validator || !evidence.redirect_urls.is_empty()) {
         return None;
     }
 
-    Some(now_unix.saturating_add(adjusted_ttl))
+    Some(expires_at_unix)
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -1195,7 +1189,8 @@ fn merge_304_evidence(
             .or_else(|| stale.expires.clone()),
         date: evidence_304.date.clone().or_else(|| stale.date.clone()),
         age_secs: merged_age_secs,
-        max_chain_ttl_secs: evidence_304.max_chain_ttl_secs,
+        max_chain_expires_at_unix: evidence_304.max_chain_expires_at_unix,
+        received_at_unix: evidence_304.received_at_unix,
         had_set_cookie_any_hop: false,
         disqualified_any_hop: false,
         first_refusal: None,
@@ -2286,22 +2281,22 @@ fn legacy_v3_and_v4_records_are_rejected_and_revalidation_predicates_enforce_red
     assert!(redirected_by_url.is_redirected_representation());
     assert!(!redirected_by_url.supports_conditional_revalidation());
 
-    // Redirected responses with ttl == 0 must not be admitted even with validators,
-    // both via redirect_urls and via request_url != final_url.
-    let zero_ttl_ev = HttpCacheEvidence {
+    // Redirected responses whose absolute chain deadline has expired (or is zero) must not
+    // be admitted even with validators, both via redirect_urls and via request_url != final_url.
+    let expired_chain_ev = HttpCacheEvidence {
         cache_evidence_complete: true,
         etag: Some("\"v1\"".into()),
         cache_control: vec!["max-age=600".into()],
-        max_chain_ttl_secs: Some(0),
+        max_chain_expires_at_unix: Some(1000),
         ..Default::default()
     };
-    let mut zero_ttl_with_redirects = zero_ttl_ev.clone();
-    zero_ttl_with_redirects
+    let mut expired_chain_with_redirects = expired_chain_ev.clone();
+    expired_chain_with_redirects
         .redirect_urls
         .push("https://example.org/docs/guide-v1".into());
     assert_eq!(
         evaluate_admission_expiry(
-            &zero_ttl_with_redirects,
+            &expired_chain_with_redirects,
             200,
             ContentOutcome::Complete,
             10,
@@ -2310,6 +2305,49 @@ fn legacy_v3_and_v4_records_are_rejected_and_revalidation_predicates_enforce_red
             1000
         ),
         None
+    );
+    // Exhausted during slow destination fetch (deadline 1002 < arrival now_unix 1004).
+    let exhausted_redirect = HttpCacheEvidence {
+        max_chain_expires_at_unix: Some(1002),
+        ..expired_chain_with_redirects.clone()
+    };
+    assert_eq!(
+        evaluate_admission_expiry(
+            &exhausted_redirect,
+            200,
+            ContentOutcome::Complete,
+            10,
+            Some("\"v1\""),
+            None,
+            1004
+        ),
+        None
+    );
+    // Still fresh redirected chain caps expiry at the redirect's absolute deadline.
+    assert_eq!(
+        evaluate_admission_expiry(
+            &exhausted_redirect,
+            200,
+            ContentOutcome::Complete,
+            10,
+            Some("\"v1\""),
+            None,
+            1001
+        ),
+        Some(1002)
+    );
+    // Non-redirected entry with validator caps cleanly at max_chain_expires_at_unix.
+    assert_eq!(
+        evaluate_admission_expiry(
+            &expired_chain_ev,
+            200,
+            ContentOutcome::Complete,
+            10,
+            Some("\"v1\""),
+            None,
+            1000
+        ),
+        Some(1000)
     );
     let stored = cache
         .store(
@@ -2327,52 +2365,59 @@ fn legacy_v3_and_v4_records_are_rejected_and_revalidation_predicates_enforce_red
                 content_outcome: ContentOutcome::Complete,
                 body: b"<html>v1</html>",
             },
-            &zero_ttl_ev,
+            &expired_chain_ev,
             1000,
         )
         .unwrap();
     assert!(
         !stored,
-        "redirected response with adjusted_ttl == 0 must not be admitted even with ETag"
+        "redirected response with expired absolute chain deadline must not be admitted even with ETag"
     );
 
-    // explicit_hop_ttl_secs handles no-cache, must-revalidate, max-age, Expires, and bare hops.
+    // explicit_hop_deadline_unix handles no-cache, must-revalidate, max-age, Expires, and bare hops.
     let bare = HttpCacheEvidence {
         cache_evidence_complete: true,
         ..Default::default()
     };
-    assert_eq!(explicit_hop_ttl_secs(&bare, 1000), None);
+    assert_eq!(explicit_hop_deadline_unix(&bare, 1000), None);
     for zero_cc in ["no-cache", "must-revalidate", "max-age=0"] {
         let ev = HttpCacheEvidence {
             cache_control: vec![zero_cc.into()],
             ..bare.clone()
         };
-        assert_eq!(explicit_hop_ttl_secs(&ev, 1000), Some(0), "{zero_cc}");
+        assert_eq!(
+            explicit_hop_deadline_unix(&ev, 1000),
+            Some(1000),
+            "{zero_cc}"
+        );
     }
     let max_age_must_revalidate = HttpCacheEvidence {
         cache_control: vec!["max-age=60, must-revalidate".into()],
         ..bare.clone()
     };
     assert_eq!(
-        explicit_hop_ttl_secs(&max_age_must_revalidate, 1000),
-        Some(60)
+        explicit_hop_deadline_unix(&max_age_must_revalidate, 1000),
+        Some(1060)
     );
     let aged = HttpCacheEvidence {
         cache_control: vec!["max-age=100".into()],
         age_secs: Some(35),
         ..bare.clone()
     };
-    assert_eq!(explicit_hop_ttl_secs(&aged, 1000), Some(65));
+    assert_eq!(explicit_hop_deadline_unix(&aged, 1000), Some(1065));
     let invalid_expires = HttpCacheEvidence {
         expires: Some("0".into()),
         ..bare.clone()
     };
-    assert_eq!(explicit_hop_ttl_secs(&invalid_expires, 1000), Some(0));
+    assert_eq!(
+        explicit_hop_deadline_unix(&invalid_expires, 1000),
+        Some(1000)
+    );
     let dated_expires = HttpCacheEvidence {
         date: Some("Sun, 06 Nov 1994 08:49:00 GMT".into()),
         expires: Some("Sun, 06 Nov 1994 08:50:00 GMT".into()),
         age_secs: Some(15),
         ..bare
     };
-    assert_eq!(explicit_hop_ttl_secs(&dated_expires, 1000), Some(45));
+    assert_eq!(explicit_hop_deadline_unix(&dated_expires, 1000), Some(1045));
 }

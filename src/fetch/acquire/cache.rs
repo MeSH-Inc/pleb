@@ -207,19 +207,6 @@ pub(super) fn can_admit_final_urls(
     true
 }
 
-pub(super) fn evict_stale(
-    ctx: &RuntimeContext,
-    generation: Option<u64>,
-    key: Option<&str>,
-    stale: Option<&CachedPageEntry>,
-) {
-    if let (Some(generation), Some(key), Some(stale)) = (generation, key, stale) {
-        let _ = ctx
-            .page_cache
-            .evict_if_matches(generation, key, stale.revision);
-    }
-}
-
 pub(super) fn revalidate_cached_page(
     ctx: &RuntimeContext,
     generation: u64,

@@ -1592,10 +1592,9 @@ impl CdpSession {
             if let Some(ref auth) = auth_seed {
                 self.verify_local_storage_seeded(auth).await?;
             }
-        }
-
-        if let Some(challenge) = self.definitive_header_challenge() {
-            return Err(challenge.into());
+            if let Some(challenge) = self.definitive_header_challenge() {
+                return Err(challenge.into());
+            }
         }
 
         let max_bytes = if options.max_response_bytes > 0 {

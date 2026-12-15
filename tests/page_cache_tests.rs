@@ -2184,20 +2184,28 @@ async fn redirect_hop_freshness_bounds_and_stale_redirect_origin_revalidation() 
     let latest_points_to_v2 = Arc::new(AtomicBool::new(false));
     let latest_short_points_to_v2 = Arc::new(AtomicBool::new(false));
     let latest_zero_points_to_v2 = Arc::new(AtomicBool::new(false));
+    let latest_delayed_points_to_v2 = Arc::new(AtomicBool::new(false));
     let latest_hits = Arc::new(AtomicUsize::new(0));
     let latest_short_hits = Arc::new(AtomicUsize::new(0));
+    let latest_delayed_hits = Arc::new(AtomicUsize::new(0));
     let v1_hits = Arc::new(AtomicUsize::new(0));
+    let v1_slow_hits = Arc::new(AtomicUsize::new(0));
     let v1_conditional_hits = Arc::new(AtomicUsize::new(0));
     let v2_hits = Arc::new(AtomicUsize::new(0));
+    let v2_fast_hits = Arc::new(AtomicUsize::new(0));
 
     let lp2_s = Arc::clone(&latest_points_to_v2);
     let lsp2_s = Arc::clone(&latest_short_points_to_v2);
     let lzp2_s = Arc::clone(&latest_zero_points_to_v2);
+    let ldp2_s = Arc::clone(&latest_delayed_points_to_v2);
     let lh_s = Arc::clone(&latest_hits);
     let lsh_s = Arc::clone(&latest_short_hits);
+    let ldh_s = Arc::clone(&latest_delayed_hits);
     let v1h_s = Arc::clone(&v1_hits);
+    let v1sh_s = Arc::clone(&v1_slow_hits);
     let v1ch_s = Arc::clone(&v1_conditional_hits);
     let v2h_s = Arc::clone(&v2_hits);
+    let v2fh_s = Arc::clone(&v2_fast_hits);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2209,11 +2217,15 @@ async fn redirect_hop_freshness_bounds_and_stale_redirect_origin_revalidation() 
             let lp2 = Arc::clone(&lp2_s);
             let lsp2 = Arc::clone(&lsp2_s);
             let lzp2 = Arc::clone(&lzp2_s);
+            let ldp2 = Arc::clone(&ldp2_s);
             let lh = Arc::clone(&lh_s);
             let lsh = Arc::clone(&lsh_s);
+            let ldh = Arc::clone(&ldh_s);
             let v1h = Arc::clone(&v1h_s);
+            let v1sh = Arc::clone(&v1sh_s);
             let v1ch = Arc::clone(&v1ch_s);
             let v2h = Arc::clone(&v2h_s);
+            let v2fh = Arc::clone(&v2fh_s);
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -2260,6 +2272,36 @@ async fn redirect_hop_freshness_bounds_and_stale_redirect_origin_revalidation() 
                         };
                         format!(
                             "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nCache-Control: max-age=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    }
+                    "/latest-delayed" => {
+                        ldh.fetch_add(1, Ordering::SeqCst);
+                        let loc = if ldp2.load(Ordering::SeqCst) {
+                            "/v2-fast"
+                        } else {
+                            "/v1-slow"
+                        };
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nCache-Control: max-age=2, must-revalidate\r\nAge: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    }
+                    "/v1-slow" => {
+                        v1sh.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                        let body = "<html><head><title>Release V1 Slow</title></head><body><main><h1>Release V1 Slow</h1><p>Slow version one body.</p></main></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=600\r\nETag: \"v1-slow\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/v2-fast" => {
+                        v2fh.fetch_add(1, Ordering::SeqCst);
+                        let body = "<html><head><title>Release V2 Fast</title></head><body><main><h1>Release V2 Fast</h1><p>Fast version two body.</p></main></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=600\r\nETag: \"v2-fast\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
                         )
                     }
                     "/v1-no-cache" | "/v1-zero" | "/v1-short" => {
@@ -2410,6 +2452,46 @@ async fn redirect_hop_freshness_bounds_and_stale_redirect_origin_revalidation() 
     );
     assert_eq!(v1_conditional_hits.load(Ordering::SeqCst), 0);
     assert_eq!(v2_hits.load(Ordering::SeqCst), 3);
+
+    // Case 3: `/latest-delayed` returns 302 `Cache-Control: max-age=2, must-revalidate` + `Age: 1`
+    // (1s remaining lifetime) pointing to `/v1-slow`, which sleeps 1200ms before returning 200 OK.
+    // The elapsed destination fetch time exhausts the redirect's absolute deadline, so `/v1-slow`
+    // MUST NOT be admitted and an immediate follow-up after switching to `/v2-fast` returns `/v2-fast`.
+    let latest_delayed_url = format!("http://{addr}/latest-delayed");
+    let d1 = fetch_document(&ctx, &latest_delayed_url, &opts)
+        .await
+        .unwrap();
+    assert!(!d1.cached);
+    assert!(d1.final_url.ends_with("/v1-slow"));
+    assert!(d1.content.contains("Slow version one body."));
+
+    let delayed_key = PageCacheKey::build(
+        &url::Url::parse(&latest_delayed_url).unwrap(),
+        AcceptClass::Html,
+    )
+    .key_hex();
+    assert!(
+        matches!(
+            ctx.page_cache.lookup(&delayed_key, now_unix_secs()),
+            PageCacheLookup::Miss
+        ),
+        "slow destination exhausting redirect's absolute deadline must prevent admitting /v1-slow"
+    );
+
+    latest_delayed_points_to_v2.store(true, Ordering::SeqCst);
+    let d2 = fetch_document(&ctx, &latest_delayed_url, &opts)
+        .await
+        .unwrap();
+    assert!(!d2.cached);
+    assert!(
+        d2.final_url.ends_with("/v2-fast"),
+        "expected /v2-fast immediately after /latest-delayed switched, got {}",
+        d2.final_url
+    );
+    assert!(d2.content.contains("Fast version two body."));
+    assert_eq!(latest_delayed_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(v1_slow_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(v2_fast_hits.load(Ordering::SeqCst), 1);
 
     server.abort();
 }
