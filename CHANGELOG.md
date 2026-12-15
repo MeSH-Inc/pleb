@@ -6,6 +6,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### 1.0.0-rc.6
+
+- If a CEF renderer exits before its ready message, pleb collects the last 64 KiB of diagnostics within the existing 250 ms exit grace. A child holding the pipe open cannot extend that wait.
 - Article extraction keeps wrapped introductions, linked result rows and member names with dates beside longer descriptions. [The extraction report](docs/48-article-recovery.md) covers the four repaired examples and cases that now include extra text.
 - MCP answers pings during waiting tool calls and accepts `notifications/cancelled` for active and queued tools. [Client guidance](README-FULL.md) covers reply ordering, queue limits and work that can still complete.
 - CLI help shows environment variable names without printing local paths or endpoint values.
@@ -408,7 +411,8 @@ Initial `pleb` release, forked from `wickproject/wick`, relicensed MIT, and rebu
 
 - **Telemetry, hosted services, & anti-bot evasion**: Deleted upstream usage telemetry, hosted Cloudflare worker, Pro tier, CAPTCHA auto-clicker, and browser stealth patches; renamed package and binary to `pleb`.
 
-[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.4...HEAD
+[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.5...HEAD
+[1.0.0-rc.5]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.4...v1.0.0-rc.5
 [1.0.0-rc.4]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.3...v1.0.0-rc.4
 [1.0.0-rc.3]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.2...v1.0.0-rc.3
 [1.0.0-rc.2]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.1...v1.0.0-rc.2
