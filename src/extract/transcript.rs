@@ -68,19 +68,7 @@ fn normalize_line_endings(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains('\r') {
         return std::borrow::Cow::Borrowed(s);
     }
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            out.push('\n');
-        } else {
-            out.push(ch);
-        }
-    }
-    std::borrow::Cow::Owned(out)
+    std::borrow::Cow::Owned(s.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 pub(super) fn octet_transcript(path: &str, body: &[u8]) -> bool {
@@ -338,7 +326,7 @@ fn parse_vtt_or_srt(stripped: &str, is_markdown: bool) -> Option<ParsedTranscrip
 
         for (speaker, segment) in extract_voice_segments(trimmed, &mut pending_voice) {
             let stripped_tags = strip_inline_cue_tags(&segment);
-            let decoded = super::feed::decode_xml_entities(&stripped_tags);
+            let decoded = super::xml::decode_xml_entities(&stripped_tags);
             let normalized = collapse_inline_whitespace(&decoded);
             let text = normalized.trim();
 
@@ -360,19 +348,13 @@ fn parse_vtt_or_srt(stripped: &str, is_markdown: bool) -> Option<ParsedTranscrip
             }
             last_emitted = Some(dedup_key);
 
-            if speaker_changed {
-                if let Some(ref s) = active_speaker {
-                    if is_markdown {
-                        out_lines.push(format!("**[{s}]:** {text}"));
-                    } else {
-                        out_lines.push(format!("[{s}]: {text}"));
-                    }
-                } else {
-                    out_lines.push(text.to_string());
-                }
-            } else {
-                out_lines.push(text.to_string());
-            }
+            out_lines.push(
+                match active_speaker.as_deref().filter(|_| speaker_changed) {
+                    Some(s) if is_markdown => format!("**[{s}]:** {text}"),
+                    Some(s) => format!("[{s}]: {text}"),
+                    None => text.to_string(),
+                },
+            );
 
             if let Some(time) = cue {
                 if speaker_changed || last_anchor.is_none_or(|prev| time.saturating_sub(prev) >= 60)
@@ -428,51 +410,112 @@ fn push_timed_cue(
 }
 
 fn extract_timedtext_xml(body: &str) -> Option<(String, bool)> {
-    let mut rest = body.strip_prefix('\u{FEFF}').unwrap_or(body).trim_start();
-    while let Some(after_pi) = rest.strip_prefix("<?") {
-        let (_, following) = after_pi.split_once("?>")?;
-        rest = following.trim_start();
-    }
-    let tag = rest.strip_prefix('<')?;
-    let root = tag
-        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
-        .next()
-        .unwrap_or_default();
-    if !root.eq_ignore_ascii_case("transcript") && !root.eq_ignore_ascii_case("timedtext") {
-        return None;
-    }
-    let frag = super::html_tree::Html::parse_fragment(rest);
-    let mut out_lines = Vec::new();
-    let mut last_anchor = None;
-    let mut last_emitted = None;
-    let mut incomplete = false;
-    for (node, el) in frag.elements() {
-        let time = if el.name() == "text" {
-            el.attr("start")
-                .and_then(|s| s.trim().parse::<f64>().ok())
-                .filter(|s| s.is_finite() && *s >= 0.0)
-                .map(|s| s as u64)
-        } else if el.name() == "p" {
-            el.attr("t")
-                .and_then(|ms| ms.trim().parse::<u64>().ok())
-                .map(|ms| ms / 1000)
-        } else {
-            continue;
-        };
-        let Some(text) = super::dom::collapsed_node_text(node) else {
-            continue;
-        };
+    use quick_xml::events::Event;
+
+    let mut reader = super::xml::new_reader(body, false);
+    let (mut saw_root, mut incomplete) = (false, false);
+    let mut cue: Option<(&'static str, Option<u64>, String)> = None;
+    let (mut out_lines, mut last_anchor, mut last_emitted) = (Vec::new(), None, None);
+
+    let mut flush = |time: Option<u64>, buf: &str, inc: &mut bool| {
+        if buf.trim().is_empty() {
+            return;
+        }
         if time.is_some() {
             push_timed_cue(
                 &mut out_lines,
                 &mut last_anchor,
                 &mut last_emitted,
                 time,
-                &text,
+                buf,
             );
-        } else if !text.trim().is_empty() {
-            incomplete = true;
+        } else {
+            *inc = true;
         }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Decl(_) | Event::PI(_) | Event::Comment(_) | Event::DocType(_)) => {}
+            Ok(Event::Start(e)) if !saw_root => {
+                let r = e.name().into_inner();
+                if !r.eq_ignore_ascii_case("transcript") && !r.eq_ignore_ascii_case("timedtext") {
+                    return None;
+                }
+                saw_root = true;
+            }
+            Ok(Event::Empty(_)) if !saw_root => return None,
+            Ok(ref ev @ (Event::Start(ref e) | Event::Empty(ref e))) => {
+                let name = e.name().into_inner();
+                if name.eq_ignore_ascii_case("br") {
+                    if let Some((_, _, buf)) = cue.as_mut() {
+                        buf.push(' ');
+                    }
+                } else if matches!(ev, Event::Start(_))
+                    && (name.eq_ignore_ascii_case("text") || name.eq_ignore_ascii_case("p"))
+                {
+                    if let Some((_, prev_time, prev_buf)) = cue.take() {
+                        incomplete = true;
+                        flush(prev_time, &prev_buf, &mut incomplete);
+                    }
+                    let (tag, time) = if name.eq_ignore_ascii_case("text") {
+                        (
+                            "text",
+                            super::xml::attr_value_ci(e, "start")
+                                .and_then(|s| s.trim().parse::<f64>().ok())
+                                .filter(|s| s.is_finite() && *s >= 0.0)
+                                .map(|s| s as u64),
+                        )
+                    } else {
+                        (
+                            "p",
+                            super::xml::attr_value_ci(e, "t")
+                                .and_then(|ms| ms.trim().parse::<u64>().ok())
+                                .map(|ms| ms / 1000),
+                        )
+                    };
+                    cue = Some((tag, time, String::new()));
+                }
+            }
+            Ok(ref ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_))) => {
+                if !saw_root {
+                    if !matches!(ev, Event::Text(t) if t.trim().is_empty()) {
+                        return None;
+                    }
+                } else if let Some((_, _, buf)) = cue.as_mut() {
+                    buf.push_str(&super::xml::event_text(ev).unwrap());
+                }
+            }
+            Ok(Event::End(e)) => {
+                let end = e.name().into_inner();
+                if cue
+                    .as_ref()
+                    .is_some_and(|&(t, _, _)| end.eq_ignore_ascii_case(t))
+                {
+                    let (_, time, buf) = cue.take().unwrap();
+                    flush(time, &buf, &mut incomplete);
+                } else if (end.eq_ignore_ascii_case("transcript")
+                    || end.eq_ignore_ascii_case("timedtext"))
+                    && cue.is_some()
+                {
+                    let (_, time, buf) = cue.take().unwrap();
+                    incomplete = true;
+                    flush(time, &buf, &mut incomplete);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => {
+                if !saw_root {
+                    return None;
+                }
+                incomplete = true;
+                break;
+            }
+        }
+    }
+    if let Some((_, time, buf)) = cue.take() {
+        incomplete = true;
+        flush(time, &buf, &mut incomplete);
     }
     (!out_lines.is_empty()).then(|| (out_lines.join("\n"), incomplete))
 }
@@ -601,7 +644,7 @@ fn extract_voice_segments(
                 } else {
                     tag_body
                 };
-                let cleaned = super::feed::decode_xml_entities(name_part.trim());
+                let cleaned = super::xml::decode_xml_entities(name_part.trim());
                 let cleaned = cleaned.trim();
                 if !cleaned.is_empty() {
                     if !cur_text.is_empty() {
@@ -640,15 +683,9 @@ fn extract_voice_segments(
 }
 
 fn is_caption_tag_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("b")
-        || name.eq_ignore_ascii_case("i")
-        || name.eq_ignore_ascii_case("u")
-        || name.eq_ignore_ascii_case("c")
-        || name.eq_ignore_ascii_case("v")
-        || name.eq_ignore_ascii_case("lang")
-        || name.eq_ignore_ascii_case("ruby")
-        || name.eq_ignore_ascii_case("rt")
-        || name.eq_ignore_ascii_case("font")
+    ["b", "i", "u", "c", "v", "lang", "ruby", "rt", "font"]
+        .iter()
+        .any(|t| name.eq_ignore_ascii_case(t))
 }
 
 fn is_caption_inline_tag(inner: &str) -> bool {

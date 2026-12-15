@@ -2109,77 +2109,67 @@ pub fn fuzz_parse_sitemap(xml: &str) {
     let _ = parse_sitemap_xml(xml);
 }
 
-// Validate the sitemap envelope and nesting without building a second XML tree.
+// Validate the sitemap envelope and nesting without building a DOM tree.
 fn parse_sitemap_xml(xml: &str) -> Option<ParsedSitemap> {
-    let mut rest = xml.trim_start_matches('\u{feff}').trim_end();
-    let mut stack: Vec<&str> = Vec::new();
-    let mut index = None;
+    use quick_xml::events::Event;
+
+    let mut reader = extract::xml::new_reader(xml, true);
+    let mut stack: Vec<String> = Vec::new();
+    let mut index: Option<bool> = None;
     let mut urls = Vec::new();
     let mut location: Option<String> = None;
-    while !rest.is_empty() {
-        let (text, tag) = rest.split_once('<')?;
-        if stack.is_empty() && !text.trim().is_empty() {
-            return None;
-        }
-        if let Some(value) = &mut location {
-            value.push_str(&extract::feed::decode_xml_entities(text));
-        }
-        if let Some(data) = tag.strip_prefix("![CDATA[") {
-            stack.last()?;
-            let (literal, tail) = data.split_once("]]>")?;
-            if let Some(value) = &mut location {
-                value.push_str(literal);
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Decl(_) | Event::DocType(_)) if index.is_none() => {}
+            Ok(Event::PI(_) | Event::Comment(_)) => {}
+            Ok(ref ev @ (Event::Start(ref e) | Event::Empty(ref e))) => {
+                if location.is_some() || stack.len() >= 64 {
+                    return None;
+                }
+                let name = e.name().into_inner();
+                if stack.is_empty() {
+                    if index.is_some() {
+                        return None;
+                    }
+                    index = Some(match name.rsplit(':').next()? {
+                        "sitemapindex" => true,
+                        "urlset" => false,
+                        _ => return None,
+                    });
+                } else if matches!(ev, Event::Start(_)) {
+                    if let [root, parent] = stack.as_slice() {
+                        let prefix = root.rfind(':').map_or("", |i| &root[..=i]);
+                        let entry = if index? { "sitemap" } else { "url" };
+                        if parent.strip_prefix(prefix) == Some(entry)
+                            && name.strip_prefix(prefix) == Some("loc")
+                        {
+                            location = Some(String::new());
+                        }
+                    }
+                }
+                if matches!(ev, Event::Start(_)) {
+                    stack.push(name.to_string());
+                }
             }
-            rest = tail;
-            continue;
-        }
-        if tag.starts_with("!--") {
-            rest = tag.split_once("-->")?.1;
-            continue;
-        }
-        if tag.starts_with('?') {
-            rest = tag.split_once("?>")?.1;
-            continue;
-        }
-        let end = extract::feed::find_tag_end(&rest[text.len()..])?;
-        rest = &tag[end..];
-        let tag = tag[..end - 1].trim_end();
-        if let Some(close) = tag.strip_prefix('/') {
-            if stack.pop()? != close.trim() {
-                return None;
+            Ok(Event::End(_)) => {
+                stack.pop()?;
+                if let Some(v) = location.take() {
+                    urls.push(v.trim().to_owned());
+                }
             }
-            if let Some(value) = location.take() {
-                urls.push(value.trim().to_owned());
+            Ok(ref ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_))) => {
+                if stack.is_empty() {
+                    if !matches!(ev, Event::Text(t) if t.trim().is_empty()) {
+                        return None;
+                    }
+                } else if let Some(v) = &mut location {
+                    v.push_str(&extract::xml::event_text(ev).unwrap());
+                }
             }
-            continue;
+            Ok(Event::Eof) => break,
+            Ok(Event::Decl(_) | Event::DocType(_)) | Err(_) => return None,
         }
-        if location.is_some() || stack.len() >= 64 {
-            return None;
-        }
-        let name = tag.trim_end_matches('/').split_whitespace().next()?;
-        if stack.is_empty() {
-            if index.is_some() {
-                return None;
-            }
-            index = Some(match name.rsplit(':').next()? {
-                "sitemapindex" => true,
-                "urlset" => false,
-                _ => return None,
-            });
-        }
-        if tag.ends_with('/') {
-            continue;
-        }
-        if let [root, parent] = stack.as_slice() {
-            let prefix = root.rfind(':').map_or("", |i| &root[..=i]);
-            let entry = if index? { "sitemap" } else { "url" };
-            if parent.strip_prefix(prefix) == Some(entry)
-                && name.strip_prefix(prefix) == Some("loc")
-            {
-                location = Some(String::new());
-            }
-        }
-        stack.push(name);
     }
     if !stack.is_empty() {
         return None;

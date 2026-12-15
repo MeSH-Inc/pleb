@@ -2088,29 +2088,6 @@ pub(super) fn is_md_emphasis_punct(c: char) -> bool {
         )
 }
 
-pub(super) fn strip_list_marker(rest: &str) -> Option<&str> {
-    let bytes = rest.as_bytes();
-    let after = match bytes.first().copied()? {
-        b'-' | b'*' | b'+' => 1,
-        b'0'..=b'9' => {
-            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-            if digits > 9 || !matches!(bytes.get(digits), Some(b'.' | b')')) {
-                return None;
-            }
-            digits + 1
-        }
-        _ => return None,
-    };
-    let tail = &rest[after..];
-    if tail.is_empty() {
-        Some("")
-    } else if tail.starts_with([' ', '\t']) {
-        Some(tail.trim_start_matches([' ', '\t']))
-    } else {
-        None
-    }
-}
-
 fn markdown_inline_visible(
     line: &str,
     strip_emphasis: bool,

@@ -18,6 +18,7 @@ pub mod transcript;
 pub mod ui_gates;
 pub mod url;
 pub mod webmcp;
+pub(crate) mod xml;
 pub mod youtube;
 
 pub use axtree::format_axtree_from_cdp_json;
