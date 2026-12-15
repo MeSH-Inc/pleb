@@ -6,6 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+- Article extraction keeps wrapped introductions, linked result rows and member names with dates beside longer descriptions. [The extraction report](docs/48-article-recovery.md) covers the four repaired examples and cases that now include extra text.
 - MCP answers pings during waiting tool calls and accepts `notifications/cancelled` for active and queued tools. [Client guidance](README-FULL.md) covers reply ordering, queue limits and work that can still complete.
 - CLI help shows environment variable names without printing local paths or endpoint values.
 - The full MCP greeting explains ranked passages, literal checks and certified absence in fewer tokens. [Paired offline results](docs/47-rc6-integration.md) include startup costs, recovery and citation replay.

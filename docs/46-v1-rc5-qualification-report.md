@@ -62,9 +62,17 @@ All 3 archives passed every stage of `scripts/test-release.sh` (SHA-256, layout,
 
 ## 4. Live 16-Task Unseen Public Holdout
 
-Executed in isolated temporary state directories (`PLEB_NO_HOME_CEF=1`, `PLEB_NO_KEYCHAIN=1`): **16 / 16 PASS (100.0%)**, covering `H01`–`H15` from `docs/33` (RFC 9309 `--focus`, SQLite WAL `--section`, W3C `dummy.pdf`, Petstore OpenAPI `--outline`, Rust Blog Atom feed, GitHub API JSON, raw Markdown `STABILITY.md`, `evidence init/capture/verify`, SQLite `map --limit 5`, `example.com` `crawl --max-pages 1`, 3-URL JSONL batch, HTTP 404 exit `3`, split exit codes `6` & `7`, MCP `2025-11-25` `--public-only` full `11,312 B` & `--profile core` `2,359 B`, zero-key DuckDuckGo search) plus `H16` (`--find` present `1` match + absent `certified_absent: true`).
+Executed in isolated temporary state directories (`PLEB_NO_HOME_CEF=1`, `PLEB_NO_KEYCHAIN=1`): **16 / 16 PASS (100.0%)**, covering `H01`–`H15` from `docs/33` (RFC 9309 `--focus`, SQLite WAL `--section`, W3C `dummy.pdf`, Petstore OpenAPI `--outline`, Rust Blog Atom feed, GitHub API JSON, raw Markdown `STABILITY.md`, `evidence init/capture/verify`, SQLite `map --limit 5`, `example.com` `crawl --max-pages 1`, 3-URL JSONL batch, HTTP 404 exit `3`, split exit codes `6` & `8`, MCP `2025-11-25` `--public-only` full `11,312 B` & `--profile core` `2,359 B`, zero-key DuckDuckGo search) plus `H16` (`--find` present `1` match + absent `certified_absent: true`).
 
 ---
+
+**Correction after replay.** H13 previously recorded exit 7 for the
+digest mismatch. The released binary returned 8 with `digest_mismatch`
+on the [original H13 input](33-v1-qualification-report.md). Both
+the invalid scheme and the digest case were repeated in the
+[combined rc.6 qualification](49-rc6-qualification.md). Its wire
+measurements charge one compact reply line including LF. The live
+search result count can vary between runs.
 
 ## 5. Original handoff for `v1.0.0` GA
 
