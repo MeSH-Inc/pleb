@@ -575,6 +575,21 @@ Structure-commit dev gate against A20 (`8acf997`, `rc5-hilla2-dev` and `fine-dev
 
 Condition 6 verdicts (every page losing >0.10 F1 or >0.10 recall on either row opened, plus `21646b42` which shifted 0.558 → 0.488 on climb while `3c1ec233` left the tail): all 7 opened pages (`ba9db3d3`, `86879f6e`, `fd837d1b`, `313d5a67`, `cb6ed664`, `97cf07fd`, `21646b42`) had **0 annotated words removed** (`gt_words_lost == 0`; ROUGE-5 formatting shift only from unwrapping single-column pipe cells into separate paragraphs). Published-row ratio: 1 loser (`ba9db3d3`) vs 2 gainers (≤ ceil(2/2) = 1). Holdout and open 545 subset deferred to Barrier 2.
 
+### A22. Link-dominated `sidebar`/`widget`/`related`/`aside` chrome above flat non-link caps (2026-12-15)
+
+Pattern (observed on 16 dev pages across 16 domains, led by `4bd8dbb1` +0.881, `7947b15e` +0.294, `2614f814` +0.213, `5eef63a8` +0.188, `341d3794` +0.161): long archive sidebars, widget lists, and `<aside>` link panels with dozens of dated entries accumulate >180–240 B of dates/counts/separators despite being ≥ 65% link text, bypassing the flat `non_link < 180` (`removable_aside`) and `non_link < 240` (`is_link_chrome`) caps in `collect_link_density_prune_ids` (`src/extract/dom.rs`). Fix: allow `removable_aside` and `is_link_chrome` to prune containers with `link_count >= 5 && link_text_bytes * 100 >= prose_bytes * 65` (preserving all landmark/H1/table-header/code guards and explanatory prose sidebars). Fixtures `frontier_link_chrome_sidebar_archive_pruned.html` and inverse guard `frontier_explanatory_sidebar_prose_preserved.html` (both `ratchet`). Net +2 lines.
+
+Dev gate against A21 (`8d70e68`, `rc5-hillb2-dev`), 1,497 dev pages (all 16 moving pages strictly positive; **0 negative pages across all 3 rows**):
+
+| Metric | After A21 | After A22 | Delta |
+| :--- | ---: | ---: | :--- |
+| Climb row F1 (`pleb-article-md-renorm`) | 0.7301 | 0.7309 | **+0.0008** `[+0.000001, +0.002165]`; 2 gainers, 0 losers |
+| Climb row Precision / Recall / Tail | 0.6981 / 0.8373 / 120 | 0.6989 / 0.8373 / 120 | +0.0008 / +0.0000 / 120 → 120 |
+| Published row F1 (`pleb-article-md`) | 0.6834 | 0.6842 | **+0.0008** `[+0.000001, +0.002147]`; 2 gainers, 0 losers |
+| Default-scope row F1 (`pleb-clean-md`) | 0.6395 | 0.6408 | **+0.0013** `[+0.000440, +0.002631]`; 7 gainers, 0 losers |
+
+Condition 6 verdicts: 0 losers, 0 recall regressions, 0 new tail pages. Holdout and open 545 subset deferred to Barrier 2.
+
 
 
 ## Part B — The Field on 2026-12-13

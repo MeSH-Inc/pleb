@@ -3794,7 +3794,8 @@ fn collect_link_density_prune_ids(
                     && !m.has_h1
                     && !m.has_table_header
                     && m.code_bytes == 0
-                    && m.prose_bytes.saturating_sub(m.link_text_bytes) < 180
+                    && (m.prose_bytes.saturating_sub(m.link_text_bytes) < 180
+                        || (m.link_count >= 5 && m.link_text_bytes * 100 >= m.prose_bytes * 65))
             })
     };
     // A directory index may be the only content of an otherwise empty
@@ -3870,10 +3871,11 @@ fn collect_link_density_prune_ids(
                     && !m.has_h1
                     && m.code_bytes == 0
                     && !m.has_table_header
-                    && m.prose_bytes.saturating_sub(m.link_text_bytes) < 240
-                    && ((m.link_count >= 2 && m.link_text_bytes * 100 >= m.prose_bytes * 40)
-                        || (el.attr("class").is_some_and(|c| c.contains("newsletter"))
-                            && (m.link_count > 0 || m.prose_bytes < 100)))
+                    && ((m.prose_bytes.saturating_sub(m.link_text_bytes) < 240
+                        && ((m.link_count >= 2 && m.link_text_bytes * 100 >= m.prose_bytes * 40)
+                            || (el.attr("class").is_some_and(|c| c.contains("newsletter"))
+                                && (m.link_count > 0 || m.prose_bytes < 100))))
+                        || (m.link_count >= 5 && m.link_text_bytes * 100 >= m.prose_bytes * 65))
             })
         {
             out.push(node.id());
