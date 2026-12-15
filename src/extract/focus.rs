@@ -4151,7 +4151,10 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
             }
             Event::Start(Tag::Heading { level, .. }) if container_depth == 0 => {
                 let abs_start = fm_end + range.start;
-                let start = markdown[..abs_start].rfind('\n').map_or(0, |n| n + 1);
+                let start = cmark::line_start_at(markdown, abs_start);
+                if out.last().is_some_and(|prev| start < prev.end) {
+                    continue;
+                }
                 while c_idx < comments.len() && comments[c_idx].end <= start {
                     c_idx += 1;
                 }
@@ -4185,7 +4188,7 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
                 let visible = cmark::strip_ranges(raw_no_nl, &local_comments);
                 let lvl = cmark::heading_level_u8(level);
                 let trimmed_block = visible.trim_start_matches(' ');
-                let is_atx = !visible.contains('\n')
+                let is_atx = !visible.contains(['\n', '\r'])
                     && visible.len() - trimmed_block.len() <= 3
                     && trimmed_block.starts_with('#');
                 let (label, source, setext) = if is_atx {
@@ -4203,7 +4206,7 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
                     }
                 } else {
                     let text_part = visible
-                        .rsplit_once('\n')
+                        .rsplit_once(['\n', '\r'])
                         .map_or(visible.as_ref(), |(head, _)| head)
                         .trim();
                     if text_part
@@ -4218,7 +4221,7 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
                     } else {
                         Cow::Borrowed(
                             raw_no_nl
-                                .rsplit_once('\n')
+                                .rsplit_once(['\n', '\r'])
                                 .map_or(raw_no_nl, |(head, _)| head)
                                 .trim(),
                         )

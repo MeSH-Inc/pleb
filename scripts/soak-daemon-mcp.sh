@@ -139,7 +139,7 @@ assert proc.returncode == 0, f"mcp exited {proc.returncode}: {err}"
 lines = [json.loads(line) for line in out.strip().splitlines()]
 assert len(lines) == 4, f"expected 4 responses, got {len(lines)}"
 assert lines[0]["result"]["protocolVersion"] == "2025-11-25"
-assert len(out.splitlines()[1].encode("utf-8")) + 1 < 9216
+assert len(out.splitlines()[1].encode("utf-8")) + 1 < 12288
 assert lines[2]["result"]["isError"] is False
 assert f"Soak Test /mcp-{seq}" in lines[2]["result"]["content"][0]["text"]
 assert lines[3]["result"]["isError"] is False

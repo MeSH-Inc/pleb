@@ -29,5 +29,5 @@ Frameworks/
 /dist/
 /fuzz/corpus/
 /fuzz/artifacts/
-/fuzz/target/
+/fuzz/target
 /fuzz/Cargo.lock

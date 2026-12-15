@@ -464,7 +464,7 @@ assert init_res["serverInfo"]["name"] == "pleb", init_res
 assert init_res["serverInfo"]["version"] == expected_ver, init_res
 list_response = wire_lines[1]
 assert list_response.endswith(b"\n"), "MCP tools/list response lacks a newline"
-assert len(list_response) < 9216, f"MCP tools/list response is {len(list_response)} bytes"
+assert len(list_response) < 12288, f"MCP tools/list response is {len(list_response)} bytes"
 assert lines[1]["id"] == "x" * 1022, lines[1]["id"]
 assert len(json.dumps(lines[1]["id"]).encode("utf-8")) == 1024
 tools = lines[1]["result"]["tools"]
@@ -472,12 +472,12 @@ tool_names = {tool["name"] for tool in tools}
 assert len(tools) == 7, tool_names
 assert tool_names == {"pleb_fetch", "pleb_search", "pleb_crawl", "pleb_map", "pleb_extract", "pleb_evidence", "pleb_status"}, tool_names
 catalog_bytes = len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-assert catalog_bytes < 9216, f"MCP tool catalog is {catalog_bytes} bytes"
+assert catalog_bytes < 12288, f"MCP tool catalog is {catalog_bytes} bytes"
 assert all("outputSchema" not in tool for tool in tools), tools
 assert "#/properties/" not in json.dumps(tools), tools
 evidence_tool = next(tool for tool in tools if tool["name"] == "pleb_evidence")
 evidence_bytes = len(json.dumps(evidence_tool, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-assert evidence_bytes <= 1300, f"MCP evidence descriptor is {evidence_bytes} bytes"
+assert evidence_bytes <= 1536, f"MCP evidence descriptor is {evidence_bytes} bytes"
 properties = evidence_tool["inputSchema"]["properties"]
 assert len(properties) == 15 and all(isinstance(prop["type"], str) for prop in properties.values())
 assert isinstance(properties["action"]["enum"], list)

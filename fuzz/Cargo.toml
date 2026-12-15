@@ -55,3 +55,10 @@ path = "fuzz_targets/fuzz_pdf_worker.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_markdown_and_data"
+path = "fuzz_targets/fuzz_markdown_and_data.rs"
+test = false
+doc = false
+bench = false

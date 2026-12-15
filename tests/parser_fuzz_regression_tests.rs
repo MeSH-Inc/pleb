@@ -224,6 +224,9 @@ fn fuzz_regression_feeds_sitemaps_robots_and_citations_never_panic() {
         "#sec:1",
         "#p:1-0",
         "### Heading\n\nBody paragraph\n\n```md\n# Fake heading\n```\n\n## Second\nMore text",
+        "<<\r=\r=\r=",
+        "```rust\rfn a() {}\r```\r# H2\rbody",
+        "[skip](#main)\r[a]: https://example.com\r[a]\r",
     ];
     for seed in &citation_seeds {
         let _ = CitationHandle::parse(seed);

@@ -228,6 +228,26 @@ impl CodeBlockSpan {
     }
 }
 
+pub(super) fn line_start_at(s: &str, pos: usize) -> usize {
+    s[..pos].rfind(['\n', '\r']).map_or(0, |n| n + 1)
+}
+
+pub(super) fn line_end_after(s: &str, pos: usize, limit: usize) -> usize {
+    let slice = &s[pos..limit];
+    let Some(rel) = slice.find(['\n', '\r']) else {
+        return limit;
+    };
+    let end = pos + rel + 1;
+    if s.as_bytes().get(pos + rel) == Some(&b'\r')
+        && end < limit
+        && s.as_bytes().get(end) == Some(&b'\n')
+    {
+        end + 1
+    } else {
+        end
+    }
+}
+
 pub(super) fn code_block_ranges(md: &str) -> Vec<CodeBlockSpan> {
     let fm_end = frontmatter_end(md);
     let mut out = Vec::new();
@@ -250,12 +270,10 @@ pub(super) fn code_block_ranges(md: &str) -> Vec<CodeBlockSpan> {
                 let Some((abs, kind, last_text_end)) = active.take() else {
                     continue;
                 };
-                let open_line_start = md[..abs.start].rfind('\n').map_or(0, |n| n + 1);
+                let open_line_start = line_start_at(md, abs.start);
                 let (open_line_end, close_line_start, is_fenced, fence_char, fence_len, lang) =
                     if let CodeBlockKind::Fenced(lang) = kind {
-                        let ole = md[abs.start..abs.end]
-                            .find('\n')
-                            .map_or(abs.end, |n| abs.start + n + 1);
+                        let ole = line_end_after(md, abs.start, abs.end);
                         let open = md[abs.start..ole].trim_start_matches([' ', '\t', '>']);
                         let ch = if open.starts_with('~') { '~' } else { '`' };
                         let flen = open.bytes().take_while(|&b| b == ch as u8).count().max(3);
@@ -264,7 +282,7 @@ pub(super) fn code_block_ranges(md: &str) -> Vec<CodeBlockSpan> {
                         let cls = (trimmed_end > ole)
                             .then(|| {
                                 let last = md[ole..trimmed_end]
-                                    .rfind('\n')
+                                    .rfind(['\n', '\r'])
                                     .map_or(ole, |n| ole + n + 1);
                                 let rem =
                                     md[last..trimmed_end].trim_start_matches([' ', '\t', '>']);
@@ -380,7 +398,7 @@ pub(super) fn html_comment_ranges(md: &str, starts_inside_comment: bool) -> Vec<
         match ev {
             Event::Start(Tag::CodeBlock(_)) => {
                 in_code = true;
-                let s = md[..fm_end + r.start].rfind('\n').map_or(0, |n| n + 1);
+                let s = line_start_at(md, fm_end + r.start);
                 protected.push(s..(fm_end + r.end));
             }
             Event::End(TagEnd::CodeBlock) => in_code = false,

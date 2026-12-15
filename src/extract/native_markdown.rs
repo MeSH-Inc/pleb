@@ -736,10 +736,8 @@ fn rewrite_markdown_links(
                     && frame.link_type == LinkType::Inline)
                     .then(|| {
                         let c = close?;
-                        let ls = md[..frame.range.start].rfind('\n').map_or(0, |n| n + 1);
-                        let le = md[frame.range.end..]
-                            .find('\n')
-                            .map_or(md.len(), |n| frame.range.end + n + 1);
+                        let ls = cmark::line_start_at(md, frame.range.start);
+                        let le = cmark::line_end_after(md, frame.range.end, md.len());
                         (md[ls..frame.range.start]
                             .bytes()
                             .all(|b| matches!(b, b' ' | b'\t'))
@@ -838,7 +836,7 @@ fn rewrite_markdown_links(
                     && (include_links && include_images
                         || remaining.is_none() && (include_links || include_images)) => {}
             _ => {
-                let line_start = md[..span.start].rfind('\n').map_or(0, |n| n + 1);
+                let line_start = cmark::line_start_at(md, span.start);
                 let del_start = if md[line_start..span.start]
                     .bytes()
                     .all(|b| matches!(b, b' ' | b'\t'))
