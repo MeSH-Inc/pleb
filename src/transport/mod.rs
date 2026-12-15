@@ -129,6 +129,10 @@ pub struct HttpCacheEvidence {
 impl HttpCacheEvidence {
     pub(crate) fn has_no_store_any_hop(&self) -> bool {
         self.any_no_store
+            || matches!(
+                self.first_refusal,
+                Some(PublicCaptureRefusal::NoStore | PublicCaptureRefusal::InvalidCacheControl)
+            )
             || crate::policy::page_cache::cache_control_forbids_digest_buffer(&self.cache_control)
     }
 
@@ -160,14 +164,16 @@ impl HttpCacheEvidence {
                     sanitize_bounded_cache_header(value, MAX_CACHE_CONTROL_HEADER_BYTES)
                 {
                     self.cache_control.push(clean);
+                    if crate::policy::page_cache::cache_control_forbids_digest_buffer(
+                        &self.cache_control,
+                    ) {
+                        self.any_no_store = true;
+                    }
                 } else if !value.trim().is_empty() {
                     self.cache_evidence_complete = false;
                 }
             } else {
                 self.cache_evidence_complete = false;
-            }
-            if crate::policy::page_cache::cache_control_forbids_digest_buffer(&self.cache_control) {
-                self.any_no_store = true;
             }
         } else if name.eq_ignore_ascii_case("vary") {
             if self.vary.len() < MAX_CACHE_HEADER_ENTRIES {
@@ -215,6 +221,10 @@ impl HttpCacheEvidence {
             }
         }
     }
+}
+
+pub(crate) const fn status_defers_public_capture_refusal(status: u16) -> bool {
+    matches!(status, 403 | 429 | 503)
 }
 
 pub(crate) fn is_cache_policy_header_name(name: &str) -> bool {
@@ -1396,7 +1406,7 @@ async fn execute_http1_get(
     } else {
         None
     };
-    if let Some(refusal) = refusal.filter(|_| !matches!(status, 403 | 503)) {
+    if let Some(refusal) = refusal.filter(|_| !status_defers_public_capture_refusal(status)) {
         return Err(PublicCaptureDisallowedError::new(refusal, content_type.as_deref()).into());
     }
     let effective_limit =
@@ -1750,6 +1760,7 @@ async fn execute_http1_hops(
         )))
     })?;
     let mut current_url = origin_url.clone();
+    let mut cache_evidence_complete = true;
     let mut had_set_cookie_any_hop = false;
     let mut any_no_store = false;
     let mut redirect_urls = Vec::new();
@@ -1805,10 +1816,12 @@ async fn execute_http1_hops(
                 );
             }
         }
+        cache_evidence_complete &= resp.cache_evidence.cache_evidence_complete;
         had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
         any_no_store |= resp.cache_evidence.has_no_store_any_hop();
         first_refusal =
             first_refusal.or_else(|| classify_hop_evidence_refusal(&resp.cache_evidence));
+        resp.cache_evidence.cache_evidence_complete = cache_evidence_complete;
         resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
         resp.cache_evidence.any_no_store = any_no_store;
         resp.cache_evidence.first_refusal = first_refusal;
@@ -1890,6 +1903,7 @@ async fn execute_public_only_get(
 ) -> Result<HttpResponse> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut current_url = url.to_string();
+    let mut cache_evidence_complete = true;
     let mut had_set_cookie_any_hop = false;
     let mut any_no_store = false;
     let mut redirect_urls = Vec::new();
@@ -1991,10 +2005,12 @@ async fn execute_public_only_get(
         )
         .await?;
         resp.cache_evidence.verified_public_egress = true;
+        cache_evidence_complete &= resp.cache_evidence.cache_evidence_complete;
         had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
         any_no_store |= resp.cache_evidence.has_no_store_any_hop();
         first_refusal =
             first_refusal.or_else(|| classify_hop_evidence_refusal(&resp.cache_evidence));
+        resp.cache_evidence.cache_evidence_complete = cache_evidence_complete;
         resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
         resp.cache_evidence.any_no_store = any_no_store;
         resp.cache_evidence.first_refusal = first_refusal;
@@ -2807,5 +2823,50 @@ mod tests {
 
         proxy_srv.abort();
         direct_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn intermediate_oversized_cache_control_propagates_incompleteness_across_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let oversized_cc = format!("public, max-age=60, ext={}, no-store", "a".repeat(600));
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let cc = oversized_cc.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let reply = match path {
+                        "/start" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: /final\r\nSet-Cookie: sid=1\r\nCache-Control: {cc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        _ => "HTTP/1.1 200 OK\r\nCache-Control: private, max-age=60\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string(),
+                    };
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = TransportClient::new_http1(None, Duration::from_secs(5)).unwrap();
+        let resp = client.get(&format!("http://{addr}/start")).await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(
+            !resp.cache_evidence.cache_evidence_complete,
+            "intermediate oversized Cache-Control header must keep cache_evidence_complete=false across redirect: {:?}",
+            resp.cache_evidence
+        );
+
+        server.abort();
     }
 }

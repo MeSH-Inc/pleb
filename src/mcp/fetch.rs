@@ -849,7 +849,7 @@ pub(super) async fn call_extract(
             ));
         }
         let ct = explicit_ct.unwrap_or_else(|| {
-            fetch::infer_offline_content_type(None, parsed_url.path()).to_string()
+            fetch::infer_offline_content_type_for_bytes(None, parsed_url.path(), bytes).to_string()
         });
         (ExtractInput::Utf8(text), ct)
     } else {
@@ -1051,7 +1051,7 @@ fn resolve_artifact_type_and_limit(
         return (ct, crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
     }
 
-    let inferred = fetch::infer_offline_content_type(ext, url_path);
+    let inferred = fetch::infer_offline_content_type_for_bytes(ext, url_path, prefix);
     let is_octet_or_none = matches!(
         explicit_mime.as_deref(),
         None | Some("application/octet-stream")

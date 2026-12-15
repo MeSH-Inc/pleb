@@ -1565,57 +1565,41 @@ impl CdpSession {
             }
         }
 
-        if let Some(selector) = options.wait_for_selector.as_deref() {
-            self.wait_for_selector(selector).await?;
-        }
-
-        self.settle_page().await?;
-
         let max_bytes = if options.max_response_bytes > 0 {
             options.max_response_bytes
         } else {
             MAX_HTML_BYTES
         };
+
+        if let Some(selector) = options.wait_for_selector.as_deref() {
+            if let WaitForSelectorOutcome::EarlyGate(early_html) =
+                self.wait_for_selector(selector, max_bytes).await?
+            {
+                return Ok(self.finish_render_result(
+                    early_html,
+                    None,
+                    BrowserCaptureMetadata::default(),
+                ));
+            }
+        }
+
+        self.settle_page().await?;
+
         let mut outer_html = self.read_bounded_outer_html(max_bytes).await?;
 
         let mut capture_meta = BrowserCaptureMetadata::default();
         let needs_reveal_or_scroll =
             options.reveal != RevealPolicy::None || options.scroll_steps > 0;
+        let mut pre_parsed = None;
+        let mut gate_detected = None;
         if needs_reveal_or_scroll {
             let pre_state_final_url = self.state.final_url.clone();
             let pre_url = pre_state_final_url
                 .as_deref()
                 .unwrap_or_else(|| self.initial_target_url.as_str())
                 .to_string();
-            let pre_status = if self.state.status_code == 0 {
-                200
-            } else {
-                self.state.status_code
-            };
-            let pre_is_html = self
-                .state
-                .content_type
-                .as_deref()
-                .is_none_or(|c| is_html_content_type(Some(c)));
-            let skip_for_gate = {
-                let mut pre_parsed = None;
-                let empty_headers = DiagnosticHeaders::default();
-                let pre_class = classify_response_with_headers(
-                    pre_status,
-                    pre_is_html,
-                    Some(self.initial_target_url.as_str()),
-                    Some(&pre_url),
-                    &outer_html,
-                    &empty_headers,
-                    &mut pre_parsed,
-                );
-                matches!(
-                    pre_class,
-                    ResponseClassification::Challenge { .. }
-                        | ResponseClassification::Blocked { .. }
-                ) || detect_interstitial_challenge_with_parsed(&outer_html, &mut pre_parsed)
-                    .is_some()
-            };
+            let skip_for_gate = self.has_challenge_or_block_gate(&outer_html, &mut pre_parsed);
+            gate_detected = Some(skip_for_gate);
             if !skip_for_gate {
                 let remaining_ms = self
                     .deadline
@@ -1667,6 +1651,8 @@ impl CdpSession {
                                         capture_meta.reveal_warning = outcome.warning;
                                         outer_html =
                                             self.read_bounded_outer_html(max_bytes).await?;
+                                        pre_parsed = None;
+                                        gate_detected = None;
                                     }
                                 }
                                 Err(err) => {
@@ -1694,12 +1680,60 @@ impl CdpSession {
         }
         capture_meta.datasets = std::mem::take(&mut self.state.captured_datasets);
 
-        let axtree_text = if options.capture_axtree {
+        let axtree_text = if options.capture_axtree
+            && !gate_detected
+                .unwrap_or_else(|| self.has_challenge_or_block_gate(&outer_html, &mut pre_parsed))
+        {
             Some(self.read_axtree(max_bytes).await?)
         } else {
             None
         };
 
+        Ok(self.finish_render_result(outer_html, axtree_text, capture_meta))
+    }
+
+    fn has_challenge_or_block_gate(
+        &self,
+        html: &str,
+        parsed: &mut Option<crate::extract::ParsedHtml>,
+    ) -> bool {
+        let pre_url = self
+            .state
+            .final_url
+            .as_deref()
+            .unwrap_or_else(|| self.initial_target_url.as_str());
+        let pre_status = if self.state.status_code == 0 {
+            200
+        } else {
+            self.state.status_code
+        };
+        let pre_is_html = self
+            .state
+            .content_type
+            .as_deref()
+            .is_none_or(|c| is_html_content_type(Some(c)));
+        let empty_headers = DiagnosticHeaders::default();
+        let pre_class = classify_response_with_headers(
+            pre_status,
+            pre_is_html,
+            Some(self.initial_target_url.as_str()),
+            Some(pre_url),
+            html,
+            &empty_headers,
+            parsed,
+        );
+        matches!(
+            pre_class,
+            ResponseClassification::Challenge { .. } | ResponseClassification::Blocked { .. }
+        ) || detect_interstitial_challenge_with_parsed(html, parsed).is_some()
+    }
+
+    fn finish_render_result(
+        &self,
+        html: String,
+        axtree_text: Option<String>,
+        capture_meta: BrowserCaptureMetadata,
+    ) -> CdpRenderResult {
         let final_url = self
             .state
             .final_url
@@ -1713,8 +1747,8 @@ impl CdpSession {
             .cloned()
             .collect();
 
-        Ok(CdpRenderResult {
-            html: outer_html,
+        CdpRenderResult {
+            html,
             final_url,
             status_code: self.state.status_code,
             content_type: self.state.content_type.clone(),
@@ -1722,7 +1756,7 @@ impl CdpSession {
             axtree_text,
             imperative_tools,
             capture_meta,
-        })
+        }
     }
 
     async fn call_best_effort<P: Serialize>(
@@ -1751,7 +1785,12 @@ impl CdpSession {
         }
     }
 
-    async fn wait_for_selector(&mut self, selector: &str) -> Result<()> {
+    async fn wait_for_selector(
+        &mut self,
+        selector: &str,
+        max_bytes: usize,
+    ) -> Result<WaitForSelectorOutcome> {
+        let mut early_checked = false;
         loop {
             let doc_reply = self
                 .call_typed::<_, GetDocumentReply>(
@@ -1773,6 +1812,39 @@ impl CdpSession {
             };
 
             if root_id > 0 {
+                if !early_checked {
+                    match self
+                        .call_typed::<_, OuterHtmlReply>(
+                            "DOM.getOuterHTML",
+                            serde_json::json!({ "nodeId": root_id }),
+                            true,
+                        )
+                        .await?
+                    {
+                        RpcCallOutcome::Ok(reply) => {
+                            early_checked = true;
+                            if reply.outer_html.len() > max_bytes {
+                                return Err(anyhow::Error::new(ResponseTooLargeError {
+                                    limit_bytes: max_bytes,
+                                }));
+                            }
+                            let mut pre_parsed = None;
+                            if self.has_challenge_or_block_gate(&reply.outer_html, &mut pre_parsed)
+                            {
+                                return Ok(WaitForSelectorOutcome::EarlyGate(reply.outer_html));
+                            }
+                        }
+                        RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {}
+                        RpcCallOutcome::RpcErr(err) => {
+                            return Err(rpc_failure_err(
+                                "DOM.getOuterHTML",
+                                &err,
+                                TransportErrorKind::LoadError,
+                            ));
+                        }
+                    }
+                }
+
                 let query_reply = self
                     .call_typed::<_, QuerySelectorReply>(
                         "DOM.querySelector",
@@ -1789,7 +1861,7 @@ impl CdpSession {
                             ));
                         }
                         if res.node_id > 0 {
-                            return Ok(());
+                            return Ok(WaitForSelectorOutcome::Matched);
                         }
                     }
                     RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {
@@ -2123,4 +2195,222 @@ fn build_cdp_local_storage_verify_script(expected_origin: &str) -> Result<String
             }} catch (_) {{ return false; }}\
         }})()"
     ))
+}
+
+enum WaitForSelectorOutcome {
+    Matched,
+    EarlyGate(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ws::{accept_server_with_headers, WsMessage};
+    use crate::context::{RuntimeConfig, RuntimeContext};
+    use crate::fetch::{fetch_document, FetchError, FetchOptions};
+    use crate::policy::RenderMode;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[tokio::test]
+    async fn navigating_cdp_wait_for_selector_fails_fast_on_200_verification_interstitial() {
+        let mode = Arc::new(Mutex::new("challenge"));
+        let query_calls = Arc::new(AtomicU64::new(0));
+        let mode_bg = Arc::clone(&mode);
+        let query_bg = Arc::clone(&query_calls);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = Arc::clone(&mode_bg);
+                let query_calls = Arc::clone(&query_bg);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
+                        return;
+                    };
+                    let mut hydrated = false;
+                    while let Ok(Some(msg)) = ws.recv().await {
+                        match msg {
+                            WsMessage::Text(text) => {
+                                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                                else {
+                                    continue;
+                                };
+                                let id = val["id"].as_i64().unwrap_or(0);
+                                let method = val["method"].as_str().unwrap_or("");
+                                let sid = val["sessionId"].as_str();
+                                let reply = |result: serde_json::Value| {
+                                    let mut obj = json!({ "id": id, "result": result });
+                                    if let Some(s) = sid {
+                                        obj["sessionId"] = json!(s);
+                                    }
+                                    WsMessage::Text(obj.to_string())
+                                };
+                                let event = |name: &str, params: serde_json::Value| {
+                                    let mut obj = json!({ "method": name, "params": params });
+                                    if let Some(s) = sid {
+                                        obj["sessionId"] = json!(s);
+                                    }
+                                    WsMessage::Text(obj.to_string())
+                                };
+                                let messages = match method {
+                                    "Target.createTarget" => {
+                                        vec![reply(json!({ "targetId": "t-early" }))]
+                                    }
+                                    "Target.attachToTarget" => {
+                                        vec![reply(json!({ "sessionId": "s-early" }))]
+                                    }
+                                    "Target.closeTarget" | "Page.enable" | "Network.enable"
+                                    | "Fetch.enable" | "WebMCP.enable" => vec![reply(json!({}))],
+                                    "Page.getFrameTree" => vec![reply(
+                                        json!({ "frameTree": { "frame": { "id": "mf" } } }),
+                                    )],
+                                    "Page.navigate" => vec![
+                                        event(
+                                            "Network.responseReceived",
+                                            json!({
+                                                "requestId": "req-1",
+                                                "frameId": "mf",
+                                                "type": "Document",
+                                                "response": {
+                                                    "url": "https://verify.example.com/article",
+                                                    "status": 200,
+                                                    "mimeType": "text/html",
+                                                    "headers": { "Content-Type": "text/html; charset=utf-8" }
+                                                }
+                                            }),
+                                        ),
+                                        reply(json!({ "frameId": "mf", "loaderId": "req-1" })),
+                                        event("Page.loadEventFired", json!({})),
+                                    ],
+                                    "Kitesurf.getPageState" => vec![reply(json!({ "seq": 1 }))],
+                                    "DOM.getDocument" => {
+                                        vec![reply(json!({ "root": { "nodeId": 7 } }))]
+                                    }
+                                    "DOM.getOuterHTML" => {
+                                        let current = *mode.lock().unwrap();
+                                        let html = if current == "challenge" {
+                                            "<html><head><title>Verify you are human</title></head><body><main><p>Verify you are human. Complete the challenge below.</p></main></body></html>"
+                                        } else if hydrated {
+                                            "<html><head><title>Hydrated Article</title></head><body><main><article id=\"article\"><h1>Hydrated Article</h1><p>Full article body rendered after SPA hydration.</p></article></main></body></html>"
+                                        } else {
+                                            "<html><body><div id=\"root\"></div><script>/* hydrating */</script></body></html>"
+                                        };
+                                        vec![reply(json!({ "outerHTML": html }))]
+                                    }
+                                    "DOM.querySelector" => {
+                                        let calls = query_calls.fetch_add(1, Ordering::SeqCst);
+                                        let current = *mode.lock().unwrap();
+                                        if current == "spa" && calls >= 1 {
+                                            hydrated = true;
+                                            vec![reply(json!({ "nodeId": 42 }))]
+                                        } else {
+                                            vec![reply(json!({ "nodeId": 0 }))]
+                                        }
+                                    }
+                                    _ => {
+                                        let mut obj = json!({
+                                            "id": id,
+                                            "error": { "code": -32601, "message": "Method not found" }
+                                        });
+                                        if let Some(s) = sid {
+                                            obj["sessionId"] = json!(s);
+                                        }
+                                        vec![WsMessage::Text(obj.to_string())]
+                                    }
+                                };
+                                for out in messages {
+                                    if ws.send(out).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            WsMessage::Close => {
+                                let _ = ws.send(WsMessage::Close).await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-cdp-early-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            cdp_url: Some(format!("ws://{addr}/devtools/browser")),
+            timeout: Duration::from_secs(10),
+            cdp_timeout: Duration::from_secs(10),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. 200 verification interstitial with --wait-for-selector '#article' fails fast with Challenge (exit 2).
+        let started = std::time::Instant::now();
+        let err = fetch_document(
+            &ctx,
+            "https://verify.example.com/article",
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("200 verification interstitial must fail fast with Challenge");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "challenge must not burn selector timeout (elapsed={:?})",
+            started.elapsed()
+        );
+        assert_eq!(
+            query_calls.load(Ordering::SeqCst),
+            0,
+            "challenge gate must short-circuit before polling DOM.querySelector"
+        );
+        assert!(
+            matches!(err, FetchError::Challenge { status: 200, .. }),
+            "expected Challenge(status=200), got {err:?}"
+        );
+        assert_eq!(err.exit_code(), 2);
+
+        // 2. Inverse: SPA loading shell still waits for '#article' and refreshes outerHTML after match.
+        *mode.lock().unwrap() = "spa";
+        let ok = fetch_document(
+            &ctx,
+            "https://verify.example.com/article",
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("SPA loading shell must wait for selector and succeed");
+        assert!(ok
+            .content
+            .contains("Full article body rendered after SPA hydration."));
+        assert!(query_calls.load(Ordering::SeqCst) >= 2);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
 }

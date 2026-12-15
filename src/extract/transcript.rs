@@ -5,11 +5,41 @@ use super::{
     OutputFormat,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetectedTranscriptFormat {
+    WebVtt,
+    Srt,
+    TimedTextXml,
+    TimedTextJson3,
+}
+
+impl DetectedTranscriptFormat {
+    pub(crate) fn staging_mime(self, declared_mime: Option<&str>) -> &'static str {
+        match self {
+            Self::WebVtt => "text/vtt",
+            Self::Srt => "application/x-subrip",
+            Self::TimedTextXml => {
+                if matches!(declared_mime, Some("text/xml")) {
+                    "text/xml"
+                } else {
+                    "application/xml"
+                }
+            }
+            Self::TimedTextJson3 => "application/json",
+        }
+    }
+}
+
 fn is_webvtt_header_line(line: &str) -> bool {
     let stripped = line.strip_prefix('\u{FEFF}').unwrap_or(line);
     stripped
         .strip_prefix("WEBVTT")
         .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\r', '\n']))
+}
+
+pub(crate) fn has_webvtt_header_bytes(bytes: &[u8]) -> bool {
+    let prefix = super::decode_text_bytes_cow(&bytes[..bytes.len().min(32)], None);
+    is_webvtt_header_line(&prefix)
 }
 
 pub fn is_transcript_document(mime: Option<&str>, body: &str) -> bool {
@@ -26,45 +56,6 @@ pub fn is_transcript_document(mime: Option<&str>, body: &str) -> bool {
     }
 
     is_webvtt_header_line(body)
-}
-
-pub(crate) fn is_valid_transcript_payload(body: &str) -> bool {
-    if super::has_positive_html_prefix(body.as_bytes(), None) {
-        return false;
-    }
-    has_vtt_or_srt_cue(body)
-        || extract_timedtext_xml(body).is_some()
-        || extract_timedtext_json3(body).is_some()
-}
-
-fn has_vtt_or_srt_cue(body: &str) -> bool {
-    let stripped = body.strip_prefix('\u{FEFF}').unwrap_or(body);
-    let lines: Vec<&str> = stripped.lines().collect();
-    let mut i = skip_webvtt_header(&lines);
-    let mut in_skip_block = false;
-    let mut in_cue = false;
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
-        if trimmed.is_empty() {
-            in_skip_block = false;
-            in_cue = false;
-        } else if in_skip_block {
-        } else if is_vtt_block_header(trimmed) {
-            in_skip_block = true;
-            in_cue = false;
-        } else if is_timing_line(trimmed) {
-            in_cue = true;
-        } else if lines
-            .get(i + 1)
-            .is_some_and(|next| is_timing_line(next.trim()))
-        {
-            in_cue = false;
-        } else if in_cue && !strip_inline_cue_tags(trimmed).trim().is_empty() {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 pub(super) fn octet_transcript(path: &str, body: &[u8]) -> bool {
@@ -94,7 +85,7 @@ pub(super) fn octet_transcript(path: &str, body: &[u8]) -> bool {
         if line.is_empty() {
             skip = false;
             timed = false;
-        } else if skip || is_vtt_block_header(line) {
+        } else if skip || (!timed && is_vtt_block_header(line)) {
             skip = true;
         } else if let Some((start, end)) = line.split_once("-->") {
             let valid = |s: &str| {
@@ -164,16 +155,79 @@ pub fn extract_transcript(body: &str, options: &ExtractOptions) -> Result<Extrac
     if options.scope == ExtractionScope::Full || options.format == OutputFormat::Html {
         return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     }
-    let cleaned = clean_transcript_text(body, options.format == OutputFormat::Markdown);
+    let cleaned = parse_transcript(body, None, options.format == OutputFormat::Markdown)
+        .map(|(text, _)| text)
+        .unwrap_or_default();
     Ok(ExtractedDocument {
         transcript: true,
         ..ExtractedDocument::plain(None, cleaned, false)
     })
 }
 
-fn clean_transcript_text(body: &str, is_markdown: bool) -> String {
+pub(crate) fn extract_validated_transcript(
+    body_bytes: &[u8],
+    content_type: Option<&str>,
+    options: &ExtractOptions,
+) -> Option<(ExtractedDocument, DetectedTranscriptFormat)> {
+    let mime = super::extract_mime(content_type);
+    if matches!(mime.as_deref(), Some("text/html" | "application/xhtml+xml")) {
+        return None;
+    }
+    let binary_ct = (mime.as_deref() != Some("application/octet-stream"))
+        .then_some(content_type)
+        .flatten();
+    if super::detect_binary_content_full(binary_ct, body_bytes).is_some() {
+        return None;
+    }
+    let (decoded, lossy_decode) = super::decode_text_bytes_with_status(body_bytes, content_type);
+    if super::has_positive_html_prefix(decoded.as_bytes(), None) {
+        return None;
+    }
+    let (cleaned, format) = parse_transcript(
+        &decoded,
+        mime.as_deref(),
+        options.format == OutputFormat::Markdown,
+    )?;
+    let is_passthrough =
+        options.scope == ExtractionScope::Full || options.format == OutputFormat::Html;
+    let content = if is_passthrough {
+        decoded.into_owned()
+    } else {
+        cleaned
+    };
+    let doc = super::ExtractedDocumentDraft::from(ExtractedDocument {
+        transcript: !is_passthrough,
+        source_incomplete: lossy_decode,
+        ..ExtractedDocument::plain(None, content, false)
+    })
+    .finalize(options, false, false);
+    (!doc.content.trim().is_empty()).then_some((doc, format))
+}
+
+fn parse_transcript(
+    body: &str,
+    declared_mime: Option<&str>,
+    is_markdown: bool,
+) -> Option<(String, DetectedTranscriptFormat)> {
     let stripped = body.strip_prefix('\u{FEFF}').unwrap_or(body);
+    if let Some(parsed) = parse_vtt_or_srt(stripped, declared_mime, is_markdown) {
+        return Some(parsed);
+    }
+    if let Some(text) = extract_timedtext_xml(stripped) {
+        return Some((text, DetectedTranscriptFormat::TimedTextXml));
+    }
+    extract_timedtext_json3(stripped).map(|text| (text, DetectedTranscriptFormat::TimedTextJson3))
+}
+
+fn parse_vtt_or_srt(
+    stripped: &str,
+    declared_mime: Option<&str>,
+    is_markdown: bool,
+) -> Option<(String, DetectedTranscriptFormat)> {
     let lines: Vec<&str> = stripped.lines().collect();
+    let has_vtt_header = lines
+        .first()
+        .is_some_and(|first| is_webvtt_header_line(first.trim()));
 
     let mut out_lines: Vec<String> = Vec::new();
     let mut cue = None;
@@ -184,6 +238,8 @@ fn clean_transcript_text(body: &str, is_markdown: bool) -> String {
     let mut i = skip_webvtt_header(&lines);
     let mut in_skip_block = false;
     let mut in_cue = false;
+    let mut saw_comma_ts = false;
+    let mut saw_dot_ts = false;
 
     while i < lines.len() {
         let raw = lines[i];
@@ -201,17 +257,20 @@ fn clean_transcript_text(body: &str, is_markdown: bool) -> String {
             continue;
         }
 
-        if is_vtt_block_header(trimmed) {
+        if !in_cue && is_vtt_block_header(trimmed) {
             in_skip_block = true;
-            in_cue = false;
             i += 1;
             continue;
         }
 
         if is_timing_line(trimmed) {
-            cue = trimmed
+            let start = trimmed
                 .split_once("-->")
-                .and_then(|(start, _)| timestamp_seconds(start.trim()));
+                .map(|(start, _)| start.trim())
+                .unwrap_or_default();
+            saw_comma_ts |= start.contains(',');
+            saw_dot_ts |= start.contains('.');
+            cue = timestamp_seconds(start);
             in_cue = true;
             i += 1;
             continue;
@@ -284,13 +343,24 @@ fn clean_transcript_text(body: &str, is_markdown: bool) -> String {
         i += 1;
     }
 
-    if !out_lines.is_empty() {
-        return out_lines.join("\n");
+    if out_lines.is_empty() {
+        return None;
     }
 
-    extract_timedtext_xml(stripped)
-        .or_else(|| extract_timedtext_json3(stripped))
-        .unwrap_or_default()
+    let format = if has_vtt_header {
+        DetectedTranscriptFormat::WebVtt
+    } else if saw_comma_ts
+        || (!saw_dot_ts
+            && matches!(
+                declared_mime,
+                Some("application/x-subrip" | "application/srt" | "text/srt")
+            ))
+    {
+        DetectedTranscriptFormat::Srt
+    } else {
+        DetectedTranscriptFormat::WebVtt
+    };
+    Some((out_lines.join("\n"), format))
 }
 
 fn push_timed_cue(
@@ -500,6 +570,7 @@ mod tests {
 
     #[test]
     fn rejects_html_and_plain_non_captions_while_accepting_vtt_srt_xml_and_json3() {
+        let opts = ExtractOptions::default();
         for invalid in [
             "",
             "   \n",
@@ -510,14 +581,21 @@ mod tests {
             "<error>denied</error>",
         ] {
             assert!(
-                !is_valid_transcript_payload(invalid),
+                extract_validated_transcript(invalid.as_bytes(), Some("text/plain"), &opts)
+                    .is_none(),
                 "must reject non-caption payload: {invalid:?}"
             );
             assert!(
-                clean_transcript_text(invalid, true).is_empty(),
+                parse_transcript(invalid, None, true).is_none(),
                 "must not emit arbitrary text as cues: {invalid:?}"
             );
         }
+        assert!(extract_validated_transcript(
+            b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi",
+            Some("text/html"),
+            &opts
+        )
+        .is_none());
         assert!(!is_transcript_document(
             Some("text/vtt"),
             "<html><body>Sign in</body></html>"
@@ -527,33 +605,69 @@ mod tests {
             "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi"
         ));
 
-        for (valid, expected) in [
+        for (valid, expected, expected_fmt, expected_mime) in [
             (
                 "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nPlain VTT line",
                 "[00:01] Plain VTT line",
+                DetectedTranscriptFormat::WebVtt,
+                "text/vtt",
             ),
             (
                 "1\n00:00:02,000 --> 00:00:04,000\nSubRip line",
                 "[00:02] SubRip line",
+                DetectedTranscriptFormat::Srt,
+                "application/x-subrip",
             ),
             (
                 r#"<?xml version="1.0"?><transcript><text start="3.5" dur="1.0">Timedtext &amp; XML</text></transcript>"#,
                 "[00:03] Timedtext & XML",
+                DetectedTranscriptFormat::TimedTextXml,
+                "application/xml",
             ),
             (
                 r#"<timedtext format="3"><body><p t="4200" d="1000">Srv3 caption</p></body></timedtext>"#,
                 "[00:04] Srv3 caption",
+                DetectedTranscriptFormat::TimedTextXml,
+                "application/xml",
             ),
             (
                 r#"{"events":[{"tStartMs":5100,"segs":[{"utf8":"JSON3 "},{"utf8":"caption"}]}]}"#,
                 "[00:05] JSON3 caption",
+                DetectedTranscriptFormat::TimedTextJson3,
+                "application/json",
             ),
         ] {
-            assert!(
-                is_valid_transcript_payload(valid),
-                "must accept valid caption payload: {valid:?}"
-            );
-            assert_eq!(clean_transcript_text(valid, true), expected);
+            let (doc, fmt) =
+                extract_validated_transcript(valid.as_bytes(), Some("text/plain"), &opts)
+                    .unwrap_or_else(|| panic!("must accept valid caption payload: {valid:?}"));
+            assert_eq!(doc.content, expected);
+            assert_eq!(fmt, expected_fmt);
+            assert_eq!(fmt.staging_mime(Some("text/plain")), expected_mime);
         }
+        assert_eq!(
+            DetectedTranscriptFormat::TimedTextXml.staging_mime(Some("text/xml")),
+            "text/xml"
+        );
+    }
+
+    #[test]
+    fn note_style_region_inside_active_cue_are_preserved_while_blocks_outside_are_skipped() {
+        let vtt = "WEBVTT\n\n\
+NOTE outside comment\nstill outside\n\n\
+STYLE\n::cue { color: white; }\n\n\
+REGION\nid:top\n\n\
+00:01.000 --> 00:03.000\n\
+NOTE the maximum speed\n\
+STYLE\n\
+REGION\n";
+        let (doc, fmt) = extract_validated_transcript(
+            vtt.as_bytes(),
+            Some("text/vtt"),
+            &ExtractOptions::default(),
+        )
+        .expect("valid VTT with NOTE/STYLE/REGION inside active cue");
+        assert_eq!(fmt, DetectedTranscriptFormat::WebVtt);
+        assert_eq!(doc.content, "[00:01] NOTE the maximum speed\nSTYLE\nREGION");
+        assert!(octet_transcript("/talk.vtt", vtt.as_bytes()));
     }
 }

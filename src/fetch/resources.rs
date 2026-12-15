@@ -608,75 +608,52 @@ pub(super) async fn enrich_document_resources(
                 ctx.is_authenticated(),
                 &resp.body,
             );
-            let mime = extract::extract_mime(resp.content_type.as_deref());
-            let is_html = matches!(mime.as_deref(), Some("text/html" | "application/xhtml+xml"))
-                || extract::has_positive_html_prefix(&resp.body, resp.content_type.as_deref());
-            let is_challenge = super::acquire::reject_download_probe_challenge(&resp).is_err();
-            let binary_ct = (mime.as_deref() != Some("application/octet-stream"))
-                .then_some(resp.content_type.as_deref())
-                .flatten();
-            let is_binary = extract::detect_binary_content_full(binary_ct, &resp.body).is_some();
-            if is_html || is_challenge || is_binary {
-                crate::log::debug!(
-                    "Skipping invalid transcript subresource {} (html={}, challenge={}, binary={})",
-                    sanitize_diagnostic_origin(res_final_url.as_str()),
-                    is_html,
-                    is_challenge,
-                    is_binary,
-                );
-                continue;
-            }
-            let decoded = extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref());
-            if extract::has_positive_html_prefix(decoded.as_bytes(), None)
-                || !extract::transcript::is_valid_transcript_payload(&decoded)
+            if crate::policy::classify::classify_definitive_challenge_headers(
+                resp.status,
+                &resp.diagnostics,
+            )
+            .is_some()
             {
                 crate::log::debug!(
-                    "Skipping non-caption transcript subresource {}",
+                    "Skipping challenged transcript subresource {}",
                     sanitize_diagnostic_origin(res_final_url.as_str()),
                 );
                 continue;
             }
-            let coerced_ct: Option<String>;
-            let ct = match mime.as_deref() {
-                Some("text/vtt" | "application/x-subrip" | "application/srt" | "text/srt") => {
-                    resp.content_type.as_deref()
-                }
-                _ => {
-                    coerced_ct = resp
-                        .content_type
-                        .as_deref()
-                        .and_then(|raw| raw.split_once(';'))
-                        .map(|(_, params)| format!("text/vtt;{params}"));
-                    Some(coerced_ct.as_deref().unwrap_or("text/vtt"))
-                }
+            let Some((doc, format)) = extract::transcript::extract_validated_transcript(
+                &resp.body,
+                resp.content_type.as_deref(),
+                &transcript_opts,
+            ) else {
+                crate::log::debug!(
+                    "Skipping invalid transcript subresource {}",
+                    sanitize_diagnostic_origin(res_final_url.as_str()),
+                );
+                continue;
             };
-            if let Ok(doc) =
-                extract::extract_document_bytes(&resp.body, &res_final_url, ct, &transcript_opts)
-            {
-                let track_incomplete = doc.source_incomplete || doc.truncated;
-                source_incomplete |= track_incomplete;
-                let text = doc.content.trim();
-                if !text.is_empty() {
-                    if !track_incomplete {
-                        delivered_transcripts += 1;
-                    }
-                    if suppress_staging_markup {
-                        content.push_str("\n\n");
-                        content.push_str(text);
-                    } else {
-                        let label = resources[item.index]
-                            .label
-                            .as_deref()
-                            .unwrap_or(&resources[item.index].identifier);
-                        content.push_str(&format!("\n\n## Media Transcript: {label}\n\n{text}"));
-                    }
-                }
+            let track_incomplete = doc.source_incomplete || doc.truncated;
+            source_incomplete |= track_incomplete;
+            let text = doc.content.trim();
+            if !track_incomplete {
+                delivered_transcripts += 1;
+            }
+            if suppress_staging_markup {
+                content.push_str("\n\n");
+                content.push_str(text);
+            } else {
+                let label = resources[item.index]
+                    .label
+                    .as_deref()
+                    .unwrap_or(&resources[item.index].identifier);
+                content.push_str(&format!("\n\n## Media Transcript: {label}\n\n{text}"));
             }
             if item.explicit {
+                let declared_mime = extract::extract_mime(resp.content_type.as_deref());
+                let staging_ct = format.staging_mime(declared_mime.as_deref());
                 match stage_for_ctx(
                     ctx,
                     &res_final_url,
-                    ct,
+                    Some(staging_ct),
                     &resp.body,
                     Some(ResourceKind::Transcript),
                 ) {

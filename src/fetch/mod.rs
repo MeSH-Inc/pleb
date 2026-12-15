@@ -311,16 +311,19 @@ fn mime_for_known_extension(ext: &str) -> Option<&'static str> {
         "xml" => Some("application/xml"),
         "rss" => Some("application/rss+xml"),
         "atom" => Some("application/atom+xml"),
+        "vtt" => Some("text/vtt"),
+        "srt" => Some("application/x-subrip"),
+        "html" | "htm" => Some("text/html; charset=utf-8"),
+        "xhtml" => Some("application/xhtml+xml"),
         "md" | "markdown" => Some("text/markdown; charset=utf-8"),
         "txt" => Some("text/plain; charset=utf-8"),
         _ => None,
     }
 }
 
-/// Infer an offline extraction MIME type from a lowercase file extension or URL path.
-pub fn infer_offline_content_type(ext: Option<&str>, url_path: &str) -> &'static str {
+fn infer_known_offline_content_type(ext: Option<&str>, url_path: &str) -> Option<&'static str> {
     if let Some(mime) = ext.and_then(mime_for_known_extension) {
-        return mime;
+        return Some(mime);
     }
     let path_ext = url_path
         .trim_end_matches('/')
@@ -328,8 +331,26 @@ pub fn infer_offline_content_type(ext: Option<&str>, url_path: &str) -> &'static
         .next()
         .and_then(|seg| seg.rsplit_once('.'))
         .map(|(_, e)| e.to_ascii_lowercase());
-    if let Some(mime) = path_ext.as_deref().and_then(mime_for_known_extension) {
+    path_ext.as_deref().and_then(mime_for_known_extension)
+}
+
+/// Infer an offline extraction MIME type from a lowercase file extension or URL path.
+pub fn infer_offline_content_type(ext: Option<&str>, url_path: &str) -> &'static str {
+    infer_known_offline_content_type(ext, url_path).unwrap_or("text/html; charset=utf-8")
+}
+
+/// Infer an offline extraction MIME type from extension, URL path, or untyped leading
+/// payload signature before falling back to `text/html; charset=utf-8`.
+pub fn infer_offline_content_type_for_bytes(
+    ext: Option<&str>,
+    url_path: &str,
+    bytes: &[u8],
+) -> &'static str {
+    if let Some(mime) = infer_known_offline_content_type(ext, url_path) {
         return mime;
+    }
+    if extract::transcript::has_webvtt_header_bytes(bytes) {
+        return "text/vtt";
     }
     "text/html; charset=utf-8"
 }
@@ -4577,5 +4598,389 @@ mod tests {
             article.into_bytes(),
         ))
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn offline_vtt_srt_and_untyped_webvtt_inference_preserves_explicit_html_rejection() {
+        let vtt = b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Alice>First caption\n";
+        let srt = b"1\n00:00:01,000 --> 00:00:02,000\nSubRip caption\n";
+
+        // 1. Extension & URL path mapping for .vtt and .srt.
+        assert_eq!(infer_offline_content_type(Some("vtt"), "/"), "text/vtt");
+        assert_eq!(
+            infer_offline_content_type(None, "/talks/keynote.vtt"),
+            "text/vtt"
+        );
+        assert_eq!(
+            infer_offline_content_type(Some("srt"), "/"),
+            "application/x-subrip"
+        );
+        assert_eq!(
+            infer_offline_content_type(None, "/talks/keynote.srt"),
+            "application/x-subrip"
+        );
+
+        // 2. Untyped WEBVTT signature is inferred as text/vtt before text/html fallback,
+        //    while positive HTML prefixes and .html/.csv extensions are never hijacked.
+        assert_eq!(
+            infer_offline_content_type_for_bytes(None, "/", vtt),
+            "text/vtt"
+        );
+        assert_eq!(
+            infer_offline_content_type_for_bytes(None, "/", b"\xEF\xBB\xBFWEBVTT\r\n"),
+            "text/vtt"
+        );
+        assert_eq!(
+            infer_offline_content_type_for_bytes(
+                None,
+                "/",
+                b"<!doctype html><html><body>WEBVTT</body></html>"
+            ),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            infer_offline_content_type_for_bytes(Some("html"), "/", vtt),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            infer_offline_content_type_for_bytes(None, "/page.html", vtt),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            infer_offline_content_type_for_bytes(Some("csv"), "/", b"WEBVTT\na\nb\n"),
+            "text/csv"
+        );
+
+        // 3. Offline extraction via .vtt URL and untyped stdin both preserve <v Alice> for --find.
+        let find_alice = ExtractOptions {
+            find: Some("Alice".into()),
+            ..Default::default()
+        };
+        for (url_str, ct) in [
+            (
+                "https://example.org/talk.vtt",
+                infer_offline_content_type_for_bytes(None, "/talk.vtt", vtt),
+            ),
+            (
+                "https://example.org/captions",
+                infer_offline_content_type_for_bytes(None, "/captions", vtt),
+            ),
+        ] {
+            let parsed = url::Url::parse(url_str).unwrap();
+            let res = extract_offline_bytes(
+                vtt,
+                &parsed,
+                ct.to_string(),
+                &find_alice,
+                false,
+                false,
+                None,
+            )
+            .await
+            .ok()
+            .expect("offline VTT extraction must succeed");
+            assert_eq!(res.content_type, "text/vtt");
+            let find = res.document.find_result.as_ref().unwrap();
+            assert_eq!(find.total_matches, 1, "url={url_str} find={find:?}");
+            assert!(!find.certified_absent);
+            assert!(find.complete);
+        }
+
+        // 4. Offline .srt extraction cleans timestamps.
+        let srt_url = url::Url::parse("https://example.org/talk.srt").unwrap();
+        let srt_ct = infer_offline_content_type_for_bytes(None, srt_url.path(), srt);
+        let srt_res = extract_offline_bytes(
+            srt,
+            &srt_url,
+            srt_ct.to_string(),
+            &ExtractOptions::default(),
+            false,
+            false,
+            None,
+        )
+        .await
+        .ok()
+        .expect("offline SRT extraction must succeed");
+        assert_eq!(srt_res.document.content, "[00:01] SubRip caption");
+
+        // 5. Explicitly declared text/html and positive HTML prefix on .vtt are NOT parsed as VTT.
+        let explicit_html = extract_offline_bytes(
+            vtt,
+            &url::Url::parse("https://example.org/talk.vtt").unwrap(),
+            "text/html".to_string(),
+            &find_alice,
+            false,
+            false,
+            None,
+        )
+        .await
+        .ok()
+        .expect("explicit text/html stays HTML");
+        assert_eq!(
+            explicit_html
+                .document
+                .find_result
+                .as_ref()
+                .unwrap()
+                .total_matches,
+            0,
+            "explicit text/html must not parse <v Alice> as a WebVTT speaker"
+        );
+        let disguised_html = extract_offline_bytes(
+            b"<html><body><h1>Sign in</h1></body></html>",
+            &url::Url::parse("https://example.org/talk.vtt").unwrap(),
+            "text/vtt".to_string(),
+            &ExtractOptions::default(),
+            false,
+            false,
+            None,
+        )
+        .await
+        .ok()
+        .expect("positive HTML prefix overrides .vtt");
+        assert!(disguised_html.content_type.starts_with("text/html"));
+        assert!(disguised_html.document.content.contains("Sign in"));
+    }
+
+    #[tokio::test]
+    async fn transcript_subresource_stages_real_json3_and_xml_mimes_and_rejects_non_captions() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-transcript-stage-mime",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        ensure_private_dir(&state_dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body) = match path {
+                        "/page" => (
+                            "text/html; charset=utf-8",
+                            r#"<html><body><main><h1>Talk</h1>
+                                <video>
+                                    <track kind="captions" src="/captions.vtt" label="JSON3">
+                                    <track kind="captions" src="/timedtext.vtt" label="XML">
+                                    <track kind="captions" src="/bad.vtt" label="Bad">
+                                </video>
+                                <p>Summary.</p></main></body></html>"#,
+                        ),
+                        "/captions.vtt" => (
+                            "text/plain; charset=utf-8",
+                            r#"{"events":[{"tStartMs":1200,"segs":[{"utf8":"JSON3 staged caption"}]}]}"#,
+                        ),
+                        "/timedtext.vtt" => (
+                            "text/xml; charset=utf-8",
+                            r#"<?xml version="1.0"?><transcript><text start="2.0" dur="1.0">XML staged caption</text></transcript>"#,
+                        ),
+                        "/bad.vtt" => ("text/plain; charset=utf-8", "Not a caption payload"),
+                        _ => ("text/plain", "not found"),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let out = fetch_document(
+            &ctx,
+            &format!("http://{addr}/page"),
+            &FetchOptions {
+                resources: ResourcePolicy::Transcripts,
+                stage_resources: vec![
+                    format!("http://{addr}/captions.vtt"),
+                    format!("http://{addr}/timedtext.vtt"),
+                    format!("http://{addr}/bad.vtt"),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(out.content.contains("[00:01] JSON3 staged caption"));
+        assert!(out.content.contains("[00:02] XML staged caption"));
+        assert!(!out.content.contains("Not a caption payload"));
+
+        let json3_res = out
+            .resources
+            .iter()
+            .find(|r| r.url.ends_with("/captions.vtt"))
+            .expect("json3 resource");
+        assert_eq!(
+            json3_res.content_type.as_deref(),
+            Some("application/json"),
+            "JSON3 caption must record real MIME: {json3_res:?}"
+        );
+        assert!(
+            json3_res
+                .staged_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with(".json")),
+            "JSON3 caption must stage with .json extension: {json3_res:?}"
+        );
+
+        let xml_res = out
+            .resources
+            .iter()
+            .find(|r| r.url.ends_with("/timedtext.vtt"))
+            .expect("xml resource");
+        assert_eq!(xml_res.content_type.as_deref(), Some("text/xml"));
+        assert!(
+            xml_res
+                .staged_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with(".xml")),
+            "XML caption must stage with .xml extension: {xml_res:?}"
+        );
+
+        let bad_res = out
+            .resources
+            .iter()
+            .find(|r| r.url.ends_with("/bad.vtt"))
+            .expect("bad resource");
+        assert!(
+            bad_res.staged_path.is_none(),
+            "non-caption 200 payload must not be staged: {bad_res:?}"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn public_evidence_capture_429_no_store_challenge_precedes_refusal() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-evidence-429-precedence",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        ensure_private_dir(&state_dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let reply = match path {
+                        "/robots.txt" => {
+                            let body = "User-agent: *\nAllow: /\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/challenge-429" => {
+                            let body = "<html><head><title>Verify you are human</title></head><body><p>Verify you are human. Complete the challenge below.</p></body></html>";
+                            format!(
+                                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/plain-429" => {
+                            let body = "<html><body><h1>429 Too Many Requests</h1><p>Please slow down.</p></body></html>";
+                            format!(
+                                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            allow_local_mcp_batch_for_tests: true,
+            allow_local_page_cache_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let challenge_req = PublicFetchRequest::new(
+            &ctx,
+            &format!("http://{addr}/challenge-429"),
+            FetchOptions {
+                public_only: false,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let ch_err = acquire_public_representation_for_evidence(&ctx, &challenge_req)
+            .await
+            .expect_err("429 + no-store + verification HTML must classify as Challenge");
+        assert!(
+            matches!(ch_err, FetchError::Challenge { status: 429, .. }),
+            "expected Challenge(status=429), got {ch_err:?}"
+        );
+        assert_eq!(ch_err.exit_code(), 2);
+
+        let plain_req = PublicFetchRequest::new(
+            &ctx,
+            &format!("http://{addr}/plain-429"),
+            FetchOptions {
+                public_only: false,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let plain_err = acquire_public_representation_for_evidence(&ctx, &plain_req)
+            .await
+            .expect_err("plain 429 + no-store must retain public capture refusal");
+        assert!(
+            matches!(plain_err, FetchError::InvalidInput(ref msg) if msg.contains("no_store")),
+            "expected public capture no_store refusal, got {plain_err:?}"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

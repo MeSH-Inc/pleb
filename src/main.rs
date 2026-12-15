@@ -1187,8 +1187,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 .flatten()
                 .map(|s| s.to_ascii_lowercase());
             let initial_content_type = plan.content_type.clone().unwrap_or_else(|| {
-                fetch::infer_offline_content_type(input_ext.as_deref(), parsed_url.path())
-                    .to_string()
+                fetch::infer_offline_content_type_for_bytes(
+                    input_ext.as_deref(),
+                    parsed_url.path(),
+                    &raw_bytes,
+                )
+                .to_string()
             });
 
             let start = std::time::Instant::now();

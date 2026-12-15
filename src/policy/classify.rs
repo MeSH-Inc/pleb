@@ -1,6 +1,8 @@
 use crate::extract::dom;
 use crate::transport::DiagnosticHeaders;
 
+const LARGE_HTML_CLASSIFY_THRESHOLD: usize = 2_000_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockReason {
@@ -268,7 +270,7 @@ fn classify_body(
     }
 
     if is_html {
-        if body.len() > 2_000_000 {
+        if body.len() > LARGE_HTML_CLASSIFY_THRESHOLD {
             let m = parsed
                 .get_or_insert_with(|| dom::ParsedHtml::parse(body))
                 .text_metrics();
@@ -718,8 +720,6 @@ pub(crate) fn detect_interstitial_challenge_typed(body: &str) -> Option<(BlockRe
     detect_interstitial_challenge_with_parsed(body, &mut None)
 }
 
-const DOWNLOAD_PROBE_DOM_PARSE_MAX_BYTES: usize = 2_000_000;
-
 fn is_google_sorry_url(raw: &str) -> bool {
     url::Url::parse(raw).ok().is_some_and(|u| {
         u.path() == "/sorry/index"
@@ -732,13 +732,12 @@ fn may_have_hidden_js_challenge_form_bytes(bytes: &[u8]) -> bool {
     if !crate::contains_ascii_ci(bytes, b"<form") || !crate::contains_ascii_ci(bytes, b"<script") {
         return false;
     }
+    // `b"solution"` subsumes `pow_solution` and `challenge_solution` in substring scans.
     const MARKERS: &[&[u8]] = &[
         b"js_challenge",
         b"jsc_token",
         b"jschl_vc",
         b"jschl_answer",
-        b"pow_solution",
-        b"challenge_solution",
         b"challenge_token",
         b"solution",
     ];
@@ -756,13 +755,8 @@ pub(crate) fn detect_download_2xx_challenge(
     let is_utf16 = body.starts_with(&[0xFF, 0xFE])
         || body.starts_with(&[0xFE, 0xFF])
         || content_type.is_some_and(|ct| crate::contains_ascii_ci(ct.as_bytes(), b"utf-16"));
-    let decoded_utf16;
-    let scan_bytes: &[u8] = if is_utf16 {
-        decoded_utf16 = crate::extract::decode_text_bytes(body, content_type);
-        decoded_utf16.as_bytes()
-    } else {
-        body
-    };
+    let decoded_utf16 = is_utf16.then(|| crate::extract::decode_text_bytes(body, content_type));
+    let scan_bytes: &[u8] = decoded_utf16.as_deref().map_or(body, str::as_bytes);
     if status == 200
         && is_google_sorry_url(final_url)
         && (crate::contains_ascii_ci(scan_bytes, b"unusual traffic")
@@ -776,7 +770,7 @@ pub(crate) fn detect_download_2xx_challenge(
         ));
     }
 
-    let within_dom_bound = scan_bytes.len() <= DOWNLOAD_PROBE_DOM_PARSE_MAX_BYTES;
+    let within_dom_bound = scan_bytes.len() <= LARGE_HTML_CLASSIFY_THRESHOLD;
     let marker_hit =
         detect_interstitial_challenge_with_matcher(scan_bytes.len(), within_dom_bound, |needle| {
             crate::contains_ascii_ci(scan_bytes, needle.as_bytes())
@@ -792,22 +786,22 @@ pub(crate) fn detect_download_2xx_challenge(
     if marker_hit.is_none() && !has_challenge_form && !has_203_signal {
         return None;
     }
+    if marker_hit.is_some() && (scan_bytes.len() < 600 || !within_dom_bound) {
+        return marker_hit;
+    }
+
+    let decoded = match decoded_utf16.as_deref() {
+        Some(text) => std::borrow::Cow::Borrowed(text),
+        None => crate::extract::decode_text_bytes_cow(body, content_type),
+    };
+    let doc = dom::ParsedHtml::parse(&decoded);
+    let m = doc.text_metrics();
     if let Some(found) = marker_hit {
-        if scan_bytes.len() < 600 || !within_dom_bound {
-            return Some(found);
-        }
-        let decoded = crate::extract::decode_text_bytes_cow(body, content_type);
-        let doc = dom::ParsedHtml::parse(&decoded);
-        let m = doc.text_metrics();
         if m.prose_bytes >= 600 && m.unhidden_visible_text_len >= 200 {
             return None;
         }
         return Some(found);
     }
-
-    let decoded = crate::extract::decode_text_bytes_cow(body, content_type);
-    let doc = dom::ParsedHtml::parse(&decoded);
-    let m = doc.text_metrics();
     if has_challenge_form && m.prose_bytes < 600 && doc.has_hidden_js_challenge_form() {
         return Some((
             BlockReason::BotChallenge,
@@ -827,7 +821,7 @@ pub(crate) fn detect_interstitial_challenge_with_parsed(
     body: &str,
     parsed: &mut Option<dom::ParsedHtml>,
 ) -> Option<(BlockReason, String)> {
-    if body.len() > 2_000_000 {
+    if body.len() > LARGE_HTML_CLASSIFY_THRESHOLD {
         if let Some(found) = detect_interstitial_challenge_ci(body, false) {
             return Some(found);
         }
@@ -966,7 +960,7 @@ fn detect_interstitial_challenge_with_matcher(
 
 pub fn detect_js_shell(body: &str) -> Option<String> {
     let mut parsed = None;
-    let lower = (body.len() <= 2_000_000).then(|| body.to_ascii_lowercase());
+    let lower = (body.len() <= LARGE_HTML_CLASSIFY_THRESHOLD).then(|| body.to_ascii_lowercase());
     detect_js_shell_with_parsed(body, lower.as_deref(), &mut parsed, false)
 }
 
@@ -1467,5 +1461,55 @@ mod tests {
                 reason: BlockReason::LoginWall,
             }
         );
+    }
+
+    #[test]
+    fn download_2xx_challenge_handles_utf16_single_decode_and_solution_forms() {
+        let to_utf16le = |s: &str| {
+            let mut out = vec![0xFFu8, 0xFEu8];
+            for unit in s.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        };
+        let pad = " ".repeat(700);
+        let u16_challenge = to_utf16le(&format!(
+            "<html><head><title>Verify you are human</title></head><body><p>Verify you are human. Complete the challenge below.</p><!--{pad}--></body></html>"
+        ));
+        assert!(detect_download_2xx_challenge(
+            200,
+            "https://example.org/file",
+            &u16_challenge,
+            Some("text/html; charset=utf-16"),
+        )
+        .is_some());
+
+        let prose = "Modern anti-bot engineering compares cryptographic attestation against interactive challenges. ".repeat(12);
+        let u16_article = to_utf16le(&format!(
+            "<html><body><main><h1>Verify you are human</h1><p>Complete the challenge below.</p><p>{prose}</p></main></body></html>"
+        ));
+        assert!(detect_download_2xx_challenge(
+            200,
+            "https://example.org/article",
+            &u16_article,
+            Some("text/html; charset=utf-16"),
+        )
+        .is_none());
+
+        for name in ["pow_solution", "challenge_solution", "solution"] {
+            let form = format!(
+                r#"<html><body><form hidden><input type="hidden" name="nonce" value="1"><input type="hidden" name="{name}" value=""></form><script>solve()</script></body></html>"#
+            );
+            assert!(
+                detect_download_2xx_challenge(
+                    200,
+                    "https://example.org/dl",
+                    form.as_bytes(),
+                    Some("text/html"),
+                )
+                .is_some(),
+                "must detect hidden JS challenge form for input name={name}"
+            );
+        }
     }
 }

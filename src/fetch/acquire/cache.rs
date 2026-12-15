@@ -6,8 +6,8 @@ use crate::fetch::{
     acquired_digest, parse_http_url, sha256_hex, AcquiredPage, ContentOutcome, FetchError,
 };
 use crate::policy::page_cache::{
-    cache_control_forbids_digest_buffer, cache_urls_safe, now_unix_secs, AcceptClass,
-    CachedPageEntry, PublicCaptureRefusal, Refresh304Outcome,
+    cache_urls_safe, now_unix_secs, AcceptClass, CachedPageEntry, PublicCaptureRefusal,
+    Refresh304Outcome,
 };
 use crate::policy::{RenderMode, SourceMode};
 use crate::transport::HttpCacheEvidence;
@@ -535,17 +535,14 @@ fn digest_buffer_page_evidence(page: &AcquiredPage) -> Option<&HttpCacheEvidence
     }
     let ev = page.cache_evidence.as_ref()?;
     if !ev.cache_evidence_complete
-        || ev.any_no_store
+        || ev.has_no_store_any_hop()
         || matches!(
             ev.first_refusal,
             Some(
-                PublicCaptureRefusal::NoStore
-                    | PublicCaptureRefusal::AuthenticatedRequest
-                    | PublicCaptureRefusal::InvalidCacheControl
+                PublicCaptureRefusal::AuthenticatedRequest
                     | PublicCaptureRefusal::IncompleteHeaders
             )
         )
-        || cache_control_forbids_digest_buffer(&ev.cache_control)
     {
         return None;
     }

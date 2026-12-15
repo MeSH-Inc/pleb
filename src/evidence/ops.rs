@@ -397,10 +397,6 @@ pub async fn import_local_snapshot(
             .map(str::to_ascii_lowercase),
         ImportSource::Stdin => None,
     };
-    let content_type = options
-        .content_type
-        .as_deref()
-        .unwrap_or_else(|| fetch::infer_offline_content_type(extension.as_deref(), url_path));
     let mut format_url = base_url.clone().unwrap_or_else(|| {
         url::Url::parse(extract::url::OFFLINE_NO_BASE_URL).expect("static offline URL")
     });
@@ -410,18 +406,22 @@ pub async fn import_local_snapshot(
         }
     }
 
-    let (raw_bytes, recipe) = match &options.source {
+    let (raw_bytes, recipe, content_type) = match &options.source {
         ImportSource::Path(path) => read_import(
             open_import(path)?,
             &format_url,
             base_url.as_ref(),
-            content_type,
+            options.content_type.as_deref(),
+            extension.as_deref(),
+            url_path,
         )?,
         ImportSource::Stdin => read_import(
             io::stdin().lock(),
             &format_url,
             base_url.as_ref(),
-            content_type,
+            options.content_type.as_deref(),
+            extension.as_deref(),
+            url_path,
         )?,
     };
     let mut projected = fetch::project_representation_offline(
@@ -518,18 +518,23 @@ fn open_import(path: &Path) -> Result<File, EvidenceError> {
     Ok(file)
 }
 
-fn read_import(
+fn read_import<'a>(
     mut reader: impl Read,
     format_url: &url::Url,
     base_url: Option<&url::Url>,
-    content_type: &str,
-) -> Result<(Vec<u8>, ProjectionRecipe), EvidenceError> {
+    explicit_content_type: Option<&'a str>,
+    extension: Option<&str>,
+    url_path: &str,
+) -> Result<(Vec<u8>, ProjectionRecipe, &'a str), EvidenceError> {
     const PREFIX_BYTES: u64 = 8 * 1024;
     let mut bytes = Vec::new();
     (&mut reader).take(PREFIX_BYTES).read_to_end(&mut bytes)?;
     if bytes.is_empty() {
         return Err(EvidenceError::InvalidInput("empty import input".into()));
     }
+    let content_type = explicit_content_type.unwrap_or_else(|| {
+        fetch::infer_offline_content_type_for_bytes(extension, url_path, &bytes)
+    });
     let recipe = fetch::document_recipe(
         &bytes,
         format_url,
@@ -563,7 +568,7 @@ fn read_import(
             .into());
         }
     }
-    Ok((bytes, recipe))
+    Ok((bytes, recipe, content_type))
 }
 
 fn initial_manifest(

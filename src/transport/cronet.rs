@@ -412,6 +412,7 @@ impl Engine {
             read_failed: AtomicBool::new(false),
             had_set_cookie_any_hop: AtomicBool::new(false),
             any_no_store: AtomicBool::new(false),
+            cache_evidence_incomplete: AtomicBool::new(false),
             blocked_redirect: Mutex::new(None),
             intercepted_redirect: Mutex::new(None),
             initial_url: url::Url::parse(url).ok(),
@@ -623,6 +624,7 @@ struct RequestState {
     read_failed: AtomicBool,
     had_set_cookie_any_hop: AtomicBool,
     any_no_store: AtomicBool,
+    cache_evidence_incomplete: AtomicBool,
     blocked_redirect: Mutex<Option<String>>,
     intercepted_redirect: Mutex<Option<InterceptedRedirect>>,
     initial_url: Option<url::Url>,
@@ -802,6 +804,11 @@ unsafe extern "C" fn on_redirect_received(
         if hop_headers.cache_evidence.has_no_store_any_hop() {
             state.any_no_store.store(true, Ordering::SeqCst);
         }
+        if !hop_headers.cache_evidence.cache_evidence_complete {
+            state
+                .cache_evidence_incomplete
+                .store(true, Ordering::SeqCst);
+        }
         let raw_loc = cstr_to_string(new_location).unwrap_or_default();
 
         if state.disable_redirects {
@@ -820,6 +827,9 @@ unsafe extern "C" fn on_redirect_received(
             }
             if state.any_no_store.load(Ordering::SeqCst) {
                 headers.cache_evidence.any_no_store = true;
+            }
+            if state.cache_evidence_incomplete.load(Ordering::SeqCst) {
+                headers.cache_evidence.cache_evidence_complete = false;
             }
             if let Some(refusal) = lock_unpoisoned(&state.first_refusal)
                 .as_ref()
@@ -908,7 +918,7 @@ unsafe extern "C" fn on_response_started(
             state,
             &mut parsed_headers.cache_evidence,
             parsed_headers.content_type.as_deref(),
-        ) && !matches!(code, 403 | 503)
+        ) && !super::status_defers_public_capture_refusal(status)
         {
             cancel_state_request(state);
             return;
@@ -1045,6 +1055,9 @@ unsafe extern "C" fn on_succeeded(
     }
     if boxed.any_no_store.load(Ordering::SeqCst) {
         headers.cache_evidence.any_no_store = true;
+    }
+    if boxed.cache_evidence_incomplete.load(Ordering::SeqCst) {
+        headers.cache_evidence.cache_evidence_complete = false;
     }
     if let Some(refusal) = lock_unpoisoned(&boxed.first_refusal)
         .as_ref()
@@ -1558,5 +1571,109 @@ mod tests {
             );
             drop(eng);
         }
+    }
+
+    #[tokio::test]
+    async fn cronet_public_capture_defers_429_no_store_and_propagates_incomplete_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let oversized_cc = format!("public, max-age=60, ext={}, no-store", "a".repeat(600));
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let cc = oversized_cc.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let reply = match path {
+                        "/challenge-429" => {
+                            let body = "<html><body>Verify you are human. Complete the challenge below.</body></html>";
+                            format!(
+                                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/no-store-200" => {
+                            let body = "secret";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/redir-incomplete" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: /final\r\nSet-Cookie: sid=1\r\nCache-Control: {cc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/final" => {
+                            "HTTP/1.1 200 OK\r\nCache-Control: private, max-age=60\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let eng = Engine::new_ephemeral("pleb-test").unwrap();
+
+        // 1. 429 + Cache-Control: no-store defers refusal so bounded body returns for challenge checks.
+        let resp_429 = eng
+            .get_with_redirects_and_pdf_limit(
+                &format!("http://{addr}/challenge-429"),
+                &[],
+                Duration::from_secs(5),
+                65536,
+                None,
+                true,
+                true,
+            )
+            .await
+            .expect("429 + no-store must defer public capture refusal for body inspection");
+        assert_eq!(resp_429.status_code, 429);
+        assert!(String::from_utf8_lossy(&resp_429.body).contains("Verify you are human"));
+        assert_eq!(
+            resp_429.cache_evidence.first_refusal,
+            Some(PublicCaptureRefusal::NoStore)
+        );
+
+        // 2. 200 + Cache-Control: no-store still cancels early with PublicCaptureDisallowedError.
+        let err_200 = eng
+            .get_with_redirects_and_pdf_limit(
+                &format!("http://{addr}/no-store-200"),
+                &[],
+                Duration::from_secs(5),
+                65536,
+                None,
+                true,
+                true,
+            )
+            .await
+            .err()
+            .expect("200 + no-store must cancel immediately");
+        assert!(err_200.is::<PublicCaptureDisallowedError>());
+
+        // 3. Intermediate redirect hop with oversized Cache-Control preserves cache_evidence_complete=false.
+        let resp_redir = eng
+            .get_with_redirects(
+                &format!("http://{addr}/redir-incomplete"),
+                &[],
+                Duration::from_secs(5),
+                65536,
+                false,
+            )
+            .await
+            .expect("redirect must succeed");
+        assert_eq!(resp_redir.status_code, 200);
+        assert!(!resp_redir.cache_evidence.cache_evidence_complete);
+
+        drop(eng);
+        server.abort();
     }
 }
