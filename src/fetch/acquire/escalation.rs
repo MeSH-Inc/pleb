@@ -134,6 +134,11 @@ pub(super) async fn try_cdp_escalation(
     {
         Ok(page) => RendererEscalation::Completed(Box::new(Ok(page))),
         Err(err @ FetchError::CdpUnavailable(_)) => RendererEscalation::Unavailable(err),
+        Err(
+            err @ (FetchError::Blocked { .. }
+            | FetchError::Challenge { .. }
+            | FetchError::HttpError { .. }),
+        ) => RendererEscalation::Completed(Box::new(Err(err))),
         Err(err) => {
             if matches!(err, FetchError::Timeout { .. }) {
                 ctx.site_cache
@@ -868,5 +873,214 @@ mod tests {
             }
             other => panic!("expected Blocked(429, RateLimited), got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn cdp_escalation_preserves_classified_429_rate_limit_over_initial_403() {
+        use crate::fetch::{fetch_document, FetchOptions};
+        use crate::policy::RenderMode;
+        use crate::transport::cdp::ws::{accept_server_with_headers, WsMessage};
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Local HTTP origin returning 403 Forbidden (triggering `--render auto --prefer-cdp` escalation).
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_server = tokio::spawn(async move {
+            let body = "<html><body><h1>403 Forbidden</h1><p>Access denied</p></body></html>";
+            while let Ok((mut stream, _)) = http_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if stream.read(&mut buf).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 2. Mock CDP browser observing HTTP 429 + Retry-After: 60.
+        let cdp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdp_addr = cdp_listener.local_addr().unwrap();
+        let target_url = format!("http://{http_addr}/protected");
+        let target_url_bg = target_url.clone();
+        let cdp_server = tokio::spawn(async move {
+            while let Ok((stream, _)) = cdp_listener.accept().await {
+                let target_url = target_url_bg.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
+                        return;
+                    };
+                    while let Ok(Some(msg)) = ws.recv().await {
+                        match msg {
+                            WsMessage::Text(text) => {
+                                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                                else {
+                                    continue;
+                                };
+                                let id = val["id"].as_i64().unwrap_or(0);
+                                let method = val["method"].as_str().unwrap_or("");
+                                let sid = val["sessionId"].as_str();
+                                let reply = |result: serde_json::Value| {
+                                    let mut obj = json!({ "id": id, "result": result });
+                                    if let Some(s) = sid {
+                                        obj["sessionId"] = json!(s);
+                                    }
+                                    WsMessage::Text(obj.to_string())
+                                };
+                                let event = |name: &str, params: serde_json::Value| {
+                                    let mut obj = json!({ "method": name, "params": params });
+                                    if let Some(s) = sid {
+                                        obj["sessionId"] = json!(s);
+                                    }
+                                    WsMessage::Text(obj.to_string())
+                                };
+                                let messages = match method {
+                                    "Target.createTarget" => {
+                                        vec![reply(json!({ "targetId": "t-429" }))]
+                                    }
+                                    "Target.attachToTarget" => {
+                                        vec![reply(json!({ "sessionId": "s-429" }))]
+                                    }
+                                    "Target.closeTarget" | "Page.enable" | "Network.enable"
+                                    | "Fetch.enable" | "WebMCP.enable" => vec![reply(json!({}))],
+                                    "Page.getFrameTree" => vec![reply(
+                                        json!({ "frameTree": { "frame": { "id": "mf-429" } } }),
+                                    )],
+                                    "Page.navigate" => vec![
+                                        event(
+                                            "Network.responseReceived",
+                                            json!({
+                                                "requestId": "req-429",
+                                                "frameId": "mf-429",
+                                                "type": "Document",
+                                                "response": {
+                                                    "url": target_url,
+                                                    "status": 429,
+                                                    "mimeType": "text/html",
+                                                    "headers": {
+                                                        "Content-Type": "text/html; charset=utf-8",
+                                                        "Retry-After": "60"
+                                                    }
+                                                }
+                                            }),
+                                        ),
+                                        reply(
+                                            json!({ "frameId": "mf-429", "loaderId": "req-429" }),
+                                        ),
+                                        event("Page.loadEventFired", json!({})),
+                                    ],
+                                    "Kitesurf.getPageState" => vec![reply(json!({ "seq": 1 }))],
+                                    "DOM.getDocument" => {
+                                        vec![reply(json!({ "root": { "nodeId": 1 } }))]
+                                    }
+                                    "DOM.getOuterHTML" => vec![reply(json!({
+                                        "outerHTML": "<html><body><h1>Too Many Requests</h1></body></html>"
+                                    }))],
+                                    _ => vec![reply(json!({}))],
+                                };
+                                for out in messages {
+                                    if ws.send(out).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            WsMessage::Close => {
+                                let _ = ws.send(WsMessage::Close).await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let state = crate::evidence::tests::StateDirectory::new();
+        let cdp_url = format!("ws://{cdp_addr}/devtools/browser");
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            cdp_url: Some(cdp_url.clone()),
+            prefer_cdp: true,
+            timeout: Duration::from_secs(10),
+            cdp_timeout: Duration::from_secs(10),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Direct check: `try_cdp_escalation` returns `Completed(Err(Blocked(429, RateLimited)))`, NOT `RenderFailed`.
+        let cdp = CdpRenderer::new(cdp_url, state.path().to_path_buf(), None);
+        let outcome = try_cdp_escalation(
+            &ctx,
+            &cdp,
+            "127.0.0.1",
+            Instant::now(),
+            &target_url,
+            None,
+            false,
+        )
+        .await;
+        match outcome {
+            RendererEscalation::Completed(res) => match *res {
+                Err(FetchError::Blocked {
+                    status: 429,
+                    reason: BlockReason::RateLimited,
+                    detail,
+                    ..
+                }) => {
+                    assert!(
+                        detail.contains("Retry-After: 60s") && detail.contains("retry-after=60"),
+                        "expected Retry-After interval preserved, got: {detail}"
+                    );
+                }
+                Ok(_) => panic!("expected Completed(Err(Blocked 429 RateLimited)), got Ok(page)"),
+                Err(other) => {
+                    panic!("expected Completed(Err(Blocked 429 RateLimited)), got Err({other:?})")
+                }
+            },
+            RendererEscalation::RenderFailed(err) => {
+                panic!("classified 429 must return Completed, not RenderFailed({err:?})")
+            }
+            RendererEscalation::Unavailable(err) => {
+                panic!("unexpected Unavailable({err:?})")
+            }
+        }
+
+        // End-to-end check: initial HTTP 403 + `--render auto --prefer-cdp` preserves CDP 429 + Retry-After.
+        let err = fetch_document(
+            &ctx,
+            &target_url,
+            &FetchOptions {
+                render: RenderMode::Auto,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("CDP 429 after HTTP 403 escalation must surface as 429 RateLimited");
+        match err {
+            FetchError::Blocked {
+                status: 429,
+                reason: BlockReason::RateLimited,
+                detail,
+                ..
+            } => {
+                assert!(
+                    detail.contains("Retry-After: 60s") && detail.contains("retry-after=60"),
+                    "expected Retry-After interval in end-to-end error, got: {detail}"
+                );
+            }
+            other => panic!("expected Blocked(429, RateLimited), got {other:?}"),
+        }
+
+        cdp_server.abort();
+        http_server.abort();
     }
 }

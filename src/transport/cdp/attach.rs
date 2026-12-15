@@ -654,22 +654,7 @@ impl PassiveAttachSession {
                             let html = self.read_outer_html(max_bytes).await?;
                             self.verify_binding(binding, options).await?;
                             last_gate_check = Some(Instant::now());
-                            let mut parsed = None;
-                            let cls = crate::policy::classify_response_with_context(
-                                200,
-                                true,
-                                self.expected_origin.as_ref().map(Url::as_str),
-                                Some(&binding.url),
-                                &html,
-                                &mut parsed,
-                            );
-                            if matches!(cls, crate::policy::ResponseClassification::Challenge { .. })
-                                || crate::policy::classify::detect_interstitial_challenge_with_parsed(
-                                    &html,
-                                    &mut parsed,
-                                )
-                                .is_some()
-                            {
+                            if self.is_early_gate(&binding.url, &html, false) {
                                 return Ok(WaitForSelectorOutcome::EarlyGate(html));
                             }
                         }
@@ -700,6 +685,24 @@ impl PassiveAttachSession {
             self.pump_until(Instant::now() + SELECTOR_POLL_INTERVAL)
                 .await?;
         }
+    }
+
+    fn is_early_gate(&self, binding_url: &str, html: &str, include_status_200_block: bool) -> bool {
+        let mut parsed = None;
+        let cls = crate::policy::classify_response_with_context(
+            200,
+            true,
+            self.expected_origin.as_ref().map(Url::as_str),
+            Some(binding_url),
+            html,
+            &mut parsed,
+        );
+        let is_gate = matches!(cls, crate::policy::ResponseClassification::Challenge { .. })
+            || (include_status_200_block
+                && matches!(cls, crate::policy::ResponseClassification::Blocked { .. }));
+        is_gate
+            || crate::policy::classify::detect_interstitial_challenge_with_parsed(html, &mut parsed)
+                .is_some()
     }
 
     fn build_render_result(
@@ -769,31 +772,17 @@ impl PassiveAttachSession {
         let mut outer_html = self.read_outer_html(max_bytes).await?;
         self.verify_binding(&binding, options).await?;
 
-        if options.wait_for_selector.is_some() || options.capture_axtree {
-            // Fail fast on active challenges or walls before waiting on `--wait-for-selector`
-            // or capturing the accessibility tree.
-            let mut pre_parsed = None;
-            let pre_cls = crate::policy::classify_response_with_context(
-                200,
-                true,
-                self.expected_origin.as_ref().map(Url::as_str),
-                Some(&binding.url),
+        if (options.wait_for_selector.is_some() || options.capture_axtree)
+            && self.is_early_gate(
+                &binding.url,
                 &outer_html,
-                &mut pre_parsed,
-            );
-            let early_block = matches!(
-                pre_cls,
-                crate::policy::ResponseClassification::Challenge { .. }
-                    | crate::policy::ResponseClassification::Blocked { .. }
+                options.wait_for_selector.is_none(),
             )
-                || crate::policy::classify::detect_interstitial_challenge_with_parsed(
-                    &outer_html,
-                    &mut pre_parsed,
-                )
-                .is_some();
-            if early_block {
-                return Ok(self.build_render_result(binding, outer_html, None));
-            }
+        {
+            // Fail fast on active challenges/interstitials before waiting on
+            // `--wait-for-selector` (preserving transient status-200 login hydration),
+            // and fail fast on challenges/walls before capturing the accessibility tree.
+            return Ok(self.build_render_result(binding, outer_html, None));
         }
 
         if let Some(selector) = options.wait_for_selector.as_deref() {
@@ -810,7 +799,10 @@ impl PassiveAttachSession {
             }
         }
 
-        let axtree_text = if options.capture_axtree {
+        let axtree_text = if options.capture_axtree
+            && !(options.wait_for_selector.is_some()
+                && self.is_early_gate(&binding.url, &outer_html, true))
+        {
             Some(self.read_axtree(&binding.frame_id, max_bytes).await?)
         } else {
             None
@@ -849,7 +841,9 @@ mod tests {
     async fn passive_attach_wait_for_selector_rechecks_in_place_interstitial_but_allows_login_hydration(
     ) {
         let mode = Arc::new(Mutex::new("interstitial"));
+        let axtree_calls = Arc::new(AtomicU64::new(0));
         let mode_bg = Arc::clone(&mode);
+        let axtree_bg = Arc::clone(&axtree_calls);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -859,6 +853,7 @@ mod tests {
                     break;
                 };
                 let mode = Arc::clone(&mode_bg);
+                let axtree_calls = Arc::clone(&axtree_bg);
                 tokio::spawn(async move {
                     let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
                         return;
@@ -900,10 +895,15 @@ mod tests {
                                             "interstitial" if queries >= 1 => {
                                                 "<html><head><title>Verify you are human</title></head><body><main><p>Verify you are human. Complete the challenge below.</p></main></body></html>"
                                             }
-                                            "login_hydration" if queries >= 7 => {
+                                            "login_hydration" | "initial_login_hydration"
+                                                if queries >= 7 =>
+                                            {
                                                 "<html><head><title>Article</title></head><body><main><article id=\"article\"><h1>Hydrated</h1><p>Full body after transient status-200 login form.</p></article></main></body></html>"
                                             }
                                             "login_hydration" if queries >= 1 => {
+                                                "<html><head><title>Sign in</title></head><body><main><h1>Sign in</h1><form action=\"/login\"><label>Email<input type=\"email\"></label><label>Password<input type=\"password\"></label><button type=\"submit\">Log in</button></form></main></body></html>"
+                                            }
+                                            "initial_login_hydration" => {
                                                 "<html><head><title>Sign in</title></head><body><main><h1>Sign in</h1><form action=\"/login\"><label>Email<input type=\"email\"></label><label>Password<input type=\"password\"></label><button type=\"submit\">Log in</button></form></main></body></html>"
                                             }
                                             _ => {
@@ -914,11 +914,19 @@ mod tests {
                                     }
                                     "DOM.querySelector" => {
                                         queries += 1;
-                                        if current == "login_hydration" && queries >= 7 {
+                                        if matches!(
+                                            current,
+                                            "login_hydration" | "initial_login_hydration"
+                                        ) && queries >= 7
+                                        {
                                             reply(json!({ "nodeId": 42 }))
                                         } else {
                                             reply(json!({ "nodeId": 0 }))
                                         }
+                                    }
+                                    "Accessibility.getFullAXTree" => {
+                                        axtree_calls.fetch_add(1, Ordering::SeqCst);
+                                        reply(json!({ "nodes": [] }))
                                     }
                                     _ => WsMessage::Text(
                                         json!({
@@ -1025,6 +1033,54 @@ mod tests {
         assert!(hydrated
             .content
             .contains("Full body after transient status-200 login form."));
+
+        // 4. Status-200 login form present on the VERY FIRST snapshot also waits and hydrates to #article.
+        *mode.lock().unwrap() = "initial_login_hydration";
+        let initial_hydrated = fetch_target(
+            &ctx,
+            FetchTarget::AttachCdp {
+                expected_origin: Some("https://portal.example.com/".to_string()),
+            },
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("initial status-200 login form must wait for selector hydration");
+        assert_eq!(initial_hydrated.status_code, 0);
+        assert!(initial_hydrated
+            .content
+            .contains("Full body after transient status-200 login form."));
+
+        // 5. Inverse: without --wait-for-selector, capture_axtree still aborts before getFullAXTree on a login wall.
+        axtree_calls.store(0, Ordering::SeqCst);
+        let blocked_axtree = fetch_target(
+            &ctx,
+            FetchTarget::AttachCdp {
+                expected_origin: Some("https://portal.example.com/".to_string()),
+            },
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                extract: crate::extract::ExtractOptions {
+                    format: crate::extract::OutputFormat::Axtree,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("login wall without wait_for_selector must abort before AXTree capture");
+        assert!(
+            matches!(blocked_axtree, FetchError::Blocked { status: 0, .. }),
+            "expected Blocked(status=0), got {blocked_axtree:?}"
+        );
+        assert_eq!(
+            axtree_calls.load(Ordering::SeqCst),
+            0,
+            "Accessibility.getFullAXTree must not be called on an initial login wall"
+        );
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);

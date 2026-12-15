@@ -191,7 +191,7 @@ impl SiteCacheEntry {
             || self.cef_required_for.as_deref() != Some(html_key)
             || matches!(lookup,
                 Some(PageCacheLookup::Fresh(entry) | PageCacheLookup::Stale(entry))
-                    if entry.strategy == "markdown_mirror" || !entry.markdown_discovery_checked
+                    if entry.is_mirror_representation() || !entry.markdown_discovery_checked
             );
         self.strategy != "cef"
             || !(accept_markdown || (source == SourceMode::Auto && needs_discovery))

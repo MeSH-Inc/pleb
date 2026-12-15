@@ -1164,6 +1164,7 @@ async fn acquire_page_inner(
             if status == 406 && effective_accept_markdown && !retried_406 {
                 effective_accept_markdown = false;
                 retried_406 = true;
+                retried_unconditional = true;
                 continue;
             }
             if status == 429 && !retried_429 {

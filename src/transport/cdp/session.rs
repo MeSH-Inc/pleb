@@ -1550,13 +1550,15 @@ impl CdpSession {
             }
             if let Some(challenge) = self.definitive_header_challenge() {
                 if let Some(script_id) = local_storage_script_id.take() {
-                    let _ = self
-                        .call_best_effort(
+                    let _ = tokio::time::timeout(
+                        TEARDOWN_GRACE,
+                        self.call_best_effort(
                             "Page.removeScriptToEvaluateOnNewDocument",
                             serde_json::json!({ "identifier": script_id }),
                             true,
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
                 }
                 return Err(challenge.into());
             }
@@ -1796,6 +1798,8 @@ impl CdpSession {
             pre_class,
             ResponseClassification::Challenge { .. }
                 | ResponseClassification::Blocked { status: 400.., .. }
+                | ResponseClassification::RateLimited { .. }
+                | ResponseClassification::HttpError { .. }
         ) || interstitial
     }
 
@@ -2392,21 +2396,33 @@ mod tests {
                                         json!({ "frameTree": { "frame": { "id": "mf" } } }),
                                     )],
                                     "Page.navigate" => {
-                                        let (status, headers) = if current == "waf_202" {
-                                            (
+                                        let (status, headers) = match current {
+                                            "waf_202" => (
                                                 202,
                                                 json!({
                                                     "Content-Type": "text/html; charset=utf-8",
                                                     "x-amzn-waf-action": "challenge"
                                                 }),
-                                            )
-                                        } else {
-                                            (
+                                            ),
+                                            "rate_limit_429" => (
+                                                429,
+                                                json!({
+                                                    "Content-Type": "text/html; charset=utf-8",
+                                                    "Retry-After": "60"
+                                                }),
+                                            ),
+                                            "not_found_404" => (
+                                                404,
+                                                json!({
+                                                    "Content-Type": "text/html; charset=utf-8"
+                                                }),
+                                            ),
+                                            _ => (
                                                 200,
                                                 json!({
                                                     "Content-Type": "text/html; charset=utf-8"
                                                 }),
-                                            )
+                                            ),
                                         };
                                         vec![
                                             event(
@@ -2436,6 +2452,8 @@ mod tests {
                                         let html = match current {
                                             "challenge" => "<html><head><title>Verify you are human</title></head><body><main><p>Verify you are human. Complete the challenge below.</p></main></body></html>",
                                             "waf_202" => "",
+                                            "rate_limit_429" => "<html><head><title>Too Many Requests</title></head><body><main><h1>429 Too Many Requests</h1><p>Please retry later.</p></main></body></html>",
+                                            "not_found_404" => "<html><head><title>Not Found</title></head><body><main><h1>404 Not Found</h1><p>No such article.</p></main></body></html>",
                                             "immediate_match" => "<html><head><title>Ready</title></head><body><main><article id=\"article\"><h1>Ready</h1><p>Already present on initial load.</p></article></main></body></html>",
                                             "login_then_dashboard" if hydrated => "<html><head><title>Dashboard</title></head><body><main><div class=\"dashboard\"><h1>Dashboard</h1><p>Full hydrated dashboard metrics and reports.</p></div></main></body></html>",
                                             "login_then_dashboard" => "<html><head><title>Sign in</title></head><body><main><h1>Sign in</h1><form action=\"/login\"><label>Email<input type=\"email\" name=\"email\"></label><label>Password<input type=\"password\" name=\"password\"></label><button type=\"submit\">Log in</button></form></main></body></html>",
@@ -2712,6 +2730,68 @@ mod tests {
         );
         assert_eq!(err.exit_code(), 2);
 
+        // 7. HTTP 429 + Retry-After: 60 with --wait-for-selector '#article' fails fast with RateLimited (not timeout).
+        *mode.lock().unwrap() = "rate_limit_429";
+        query_calls.store(0, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let err = fetch_document(
+            &ctx,
+            "https://verify.example.com/article",
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("HTTP 429 during selector wait must fail fast with RateLimited");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "HTTP 429 must not burn selector timeout (elapsed={:?})",
+            started.elapsed()
+        );
+        assert_eq!(query_calls.load(Ordering::SeqCst), 1);
+        match err {
+            FetchError::Blocked {
+                status: 429,
+                reason: crate::policy::BlockReason::RateLimited,
+                ref detail,
+                ..
+            } => {
+                assert!(
+                    detail.contains("Retry-After: 60s") && detail.contains("retry-after=60"),
+                    "expected Retry-After interval in detail, got: {detail}"
+                );
+            }
+            other => panic!("expected Blocked(429, RateLimited), got {other:?}"),
+        }
+
+        // 8. HTTP 404 with --wait-for-selector '#article' fails fast with HttpError(404) (not timeout).
+        *mode.lock().unwrap() = "not_found_404";
+        query_calls.store(0, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let err = fetch_document(
+            &ctx,
+            "https://verify.example.com/article",
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("HTTP 404 during selector wait must fail fast with HttpError");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "HTTP 404 must not burn selector timeout (elapsed={:?})",
+            started.elapsed()
+        );
+        assert_eq!(query_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(err, FetchError::HttpError { status: 404, .. }),
+            "expected HttpError(404), got {err:?}"
+        );
+
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);
     }
@@ -2795,7 +2875,12 @@ mod tests {
                                         if let Some(ident) = val["params"]["identifier"].as_str() {
                                             removed_scripts.lock().unwrap().push(ident.to_string());
                                         }
-                                        vec![reply(json!({}))]
+                                        if current == "aws_202_hang_remove" {
+                                            // Simulate unresponsive browser on script removal RPC.
+                                            vec![]
+                                        } else {
+                                            vec![reply(json!({}))]
+                                        }
                                     }
                                     "Page.enable"
                                     | "Network.enable"
@@ -2807,7 +2892,7 @@ mod tests {
                                     | "Target.disposeBrowserContext" => vec![reply(json!({}))],
                                     "Page.navigate" => {
                                         let (status, headers) = match current {
-                                            "aws_202" => (
+                                            "aws_202" | "aws_202_hang_remove" => (
                                                 202,
                                                 json!({
                                                     "Content-Type": "text/html",
@@ -2928,8 +3013,8 @@ mod tests {
                 target_url.as_str(),
                 &CdpRenderOptions {
                     auth_seed: Some(Arc::new(CdpAuthSeed {
-                        authorized_origin: origin,
-                        pin,
+                        authorized_origin: origin.clone(),
+                        pin: pin.clone(),
                         cookies: vec![make_cookie()],
                         local_storage: vec![("token".to_string(), SecretString::new("ls-secret"))],
                     })),
@@ -2954,6 +3039,36 @@ mod tests {
             &["ls-script-1"],
             "bootstrap localStorage script must be removed best-effort before returning challenge"
         );
+
+        // 3. Unresponsive Page.removeScriptToEvaluateOnNewDocument is bounded by TEARDOWN_GRACE.
+        *scenario.lock().unwrap() = "aws_202_hang_remove";
+        let t2 = std::time::Instant::now();
+        let err3 = renderer
+            .render(
+                target_url.as_str(),
+                &CdpRenderOptions {
+                    auth_seed: Some(Arc::new(CdpAuthSeed {
+                        authorized_origin: origin,
+                        pin,
+                        cookies: vec![make_cookie()],
+                        local_storage: vec![("token".to_string(), SecretString::new("ls-secret"))],
+                    })),
+                    ..Default::default()
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .expect_err("stalled script removal must still fail fast with ChallengeTransportError");
+        assert!(
+            t2.elapsed() < Duration::from_secs(3),
+            "stalled script removal must be bounded by TEARDOWN_GRACE (elapsed={:?})",
+            t2.elapsed()
+        );
+        let challenge3 = err3
+            .downcast_ref::<ChallengeTransportError>()
+            .expect("expected ChallengeTransportError");
+        assert_eq!(challenge3.status, 202);
+        assert_eq!(challenge3.block_reason, BlockReason::BotChallenge);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);

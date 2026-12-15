@@ -2047,3 +2047,131 @@ fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
         PageCacheLookup::Miss
     ));
 }
+
+#[tokio::test]
+async fn negotiate_406_fallback_clears_stale_markdown_conditional_validators() {
+    let md_hits = Arc::new(AtomicUsize::new(0));
+    let html_hits = Arc::new(AtomicUsize::new(0));
+    let saw_validators_on_md_reval = Arc::new(AtomicBool::new(false));
+    let saw_validators_on_html_fallback = Arc::new(AtomicBool::new(false));
+
+    let md_hits_c = Arc::clone(&md_hits);
+    let html_hits_c = Arc::clone(&html_hits);
+    let saw_md_val_c = Arc::clone(&saw_validators_on_md_reval);
+    let saw_html_val_c = Arc::clone(&saw_validators_on_html_fallback);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let md_hits = Arc::clone(&md_hits_c);
+            let html_hits = Arc::clone(&html_hits_c);
+            let saw_md_val = Arc::clone(&saw_md_val_c);
+            let saw_html_val = Arc::clone(&saw_html_val_c);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path != "/article" {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let lower = req.to_ascii_lowercase();
+                let wants_md = lower
+                    .lines()
+                    .any(|line| line.starts_with("accept:") && line.contains("text/markdown"));
+                let has_ims = lower
+                    .lines()
+                    .any(|line| line.starts_with("if-modified-since:"));
+                let has_inm = lower.lines().any(|line| line.starts_with("if-none-match:"));
+
+                let resp = if wants_md {
+                    let hit = md_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    if hit == 1 {
+                        let md = "# Stale Negotiated Markdown\n\nCached markdown variant.";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nVary: Accept\r\nCache-Control: max-age=0\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nETag: \"md-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            md.len(),
+                            md
+                        )
+                    } else {
+                        if has_ims || has_inm {
+                            saw_md_val.store(true, Ordering::SeqCst);
+                        }
+                        "HTTP/1.1 406 Not Acceptable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                } else {
+                    html_hits.fetch_add(1, Ordering::SeqCst);
+                    if has_ims || has_inm {
+                        saw_html_val.store(true, Ordering::SeqCst);
+                        // Simulate origin honoring erroneous conditional validators with 304.
+                        "HTTP/1.1 304 Not Modified\r\nVary: Accept\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        let html = "<!doctype html><html><head><title>Fresh HTML</title></head><body><main><h1>Fresh HTML Fallback</h1><p>Returned after 406 without stale validators.</p></main></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nVary: Accept\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        )
+                    }
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = format!("http://{addr}/article");
+    let dir = HermeticStateDir::new();
+    let ctx = cache_ctx(&dir);
+    let opts = FetchOptions {
+        render: RenderMode::Cronet,
+        source: pleb::policy::SourceMode::Negotiate,
+        ..Default::default()
+    };
+
+    // 1. First fetch caches the negotiated Markdown entry with max-age=0 + validators.
+    let first = fetch_document(&ctx, &url, &opts).await.unwrap();
+    assert!(!first.cached);
+    assert!(first.content.contains("Stale Negotiated Markdown"));
+    assert_eq!(md_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Second fetch sends validators with Markdown Accept -> 406 -> retries HTML unconditionally.
+    let second = fetch_document(&ctx, &url, &opts).await.unwrap();
+    assert!(
+        !second.cached,
+        "HTML fallback after 406 must not replay stale Markdown"
+    );
+    assert!(
+        second.content.contains("Fresh HTML Fallback"),
+        "expected fresh HTML fallback body, got: {}",
+        second.content
+    );
+    assert!(!second.content.contains("Stale Negotiated Markdown"));
+    assert!(
+        saw_validators_on_md_reval.load(Ordering::SeqCst),
+        "initial stale Markdown revalidation should send conditional validators"
+    );
+    assert!(
+        !saw_validators_on_html_fallback.load(Ordering::SeqCst),
+        "406 HTML fallback must clear If-Modified-Since and If-None-Match"
+    );
+    assert_eq!(md_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(html_hits.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}
