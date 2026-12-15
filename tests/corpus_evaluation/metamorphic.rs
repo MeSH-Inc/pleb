@@ -85,20 +85,6 @@ fn structure(md: &str) -> Vec<(Event<'_>, &str)> {
         .collect()
 }
 
-// Return (any change, change outside the recorded loss). The wrapped review
-// loses one real H1 even though its synthesized page title survives.
-fn compare_structure(base: &str, output: &str, allow_review_h1: bool) -> (bool, bool) {
-    let mut expected = structure(base);
-    let actual = structure(output);
-    if expected == actual {
-        return (false, false);
-    }
-    if allow_review_h1 {
-        expected.retain(|(_, source)| source.trim() != "# Timber Bridges of the Upper Valley");
-    }
-    (true, expected != actual)
-}
-
 #[test]
 fn structure_controls() {
     let md = "# Report\n\n## Data\n\n- [Table][a]\n  - ![Plot](/img)\n\n~~~py\n  run()\n~~~\n\n[a]: /data\n";
@@ -113,29 +99,7 @@ fn structure_controls() {
     }
     assert_eq!(structure(md), structure(&format!("Intro.\n\n{md}")));
     let review = format!("# Timber Bridges of the Upper Valley\n\n{md}");
-    assert_eq!(compare_structure(&review, md, true), (true, false));
-    assert_eq!(compare_structure(&review, md, false), (true, true));
-    assert_eq!(
-        compare_structure(&review, &md.replace("/img", "/other"), true),
-        (true, true)
-    );
-}
-
-// Zero-based positions in the frozen fixture contracts. These are still
-// scored as losses. Remove the corresponding allowance at promotion.
-fn known_missing(id: &str, scope: ExtractionScope, change: &str) -> &'static [usize] {
-    if scope != ExtractionScope::Article {
-        return &[];
-    }
-    match (id, change) {
-        (LEDGER, "paragraphs") => &[0, 1, 2, 3],
-        (REVIEW, "paragraphs") => &[0, 1, 3],
-        (RESULTS, "original" | "paragraphs" | "nav_before" | "nav_after" | "footer") => {
-            &[1, 2, 3, 4, 5, 6]
-        }
-        (MEMBERS, "original" | "paragraphs" | "nav_before" | "nav_after" | "footer") => &[2, 3, 4],
-        _ => &[],
-    }
+    assert_ne!(structure(&review), structure(md));
 }
 
 #[derive(Default, serde::Serialize)]
@@ -216,16 +180,8 @@ async fn wave2_silent_losses() {
                 assert_eq!(doc.ui_gates, repeated.document.ui_gates, "{key}");
                 let (missing, _) = ordered_facts(doc, opts.format, &v.expected_substrings);
                 let base = original.get_or_insert_with(|| doc.content.clone());
-                let allowed = known_missing(id, scope, change);
-                let (structural, unexpected_structure) = if opts.format == OutputFormat::Markdown {
-                    compare_structure(
-                        base,
-                        &doc.content,
-                        id == REVIEW && allowed.contains(&0) && missing.contains(&0),
-                    )
-                } else {
-                    (false, false)
-                };
+                let structural = opts.format == OutputFormat::Markdown
+                    && structure(base) != structure(&doc.content);
                 let text = normalize_ws(&doc.content).to_ascii_lowercase();
                 let combined = combined_outputs(doc, opts.format, scope);
                 let leaked = combined.contains("wave2")
@@ -270,12 +226,7 @@ async fn wave2_silent_losses() {
                     let loss =
                         format!("{key} missing={missing:?} structural={structural} leak={leaked}");
                     eprintln!("[WAVE2-LOSS] {loss}");
-                    if leaked
-                        || unexpected_structure
-                        || missing.iter().any(|i| !allowed.contains(i))
-                    {
-                        unexpected.push(loss);
-                    }
+                    unexpected.push(loss);
                 }
             }
         }
@@ -288,7 +239,7 @@ async fn wave2_silent_losses() {
     let fingerprint = sha256_hex(inputs.as_bytes());
     eprintln!("[WAVE2-INPUTS] {fingerprint}");
     assert_eq!(
-        fingerprint, "78f3729e5b7275e95a951d7ace33507b51ee634b7a74a7c154f96a38395535de",
+        fingerprint, "560e4f14ce1ffb061a5a04e83afaf1f23f9514292904fd98f5d3f104c0057263",
         "changed fixtures or contracts require a paired rebaseline (docs/45 §2)"
     );
     eprintln!("[WAVE2] {}", serde_json::to_string(&scores).unwrap());
