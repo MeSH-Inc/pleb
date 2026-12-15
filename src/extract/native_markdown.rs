@@ -595,12 +595,48 @@ pub(super) struct LinkRefDef<'a> {
     pub(super) bare_destination: bool,
 }
 
+const MAX_LINK_REF_LABEL_CHARS: usize = 999;
+
+fn exceeds_ref_label_limit(label: &str) -> bool {
+    label.len() > MAX_LINK_REF_LABEL_CHARS
+        && (label.len() > MAX_LINK_REF_LABEL_CHARS * 4
+            || label.chars().count() > MAX_LINK_REF_LABEL_CHARS)
+}
+
 pub(super) fn parse_link_ref_definition(line: &str) -> Option<LinkRefDef<'_>> {
     let indent = line.bytes().take_while(|&b| b == b' ').count();
-    if indent > 3 || line.as_bytes().get(indent) != Some(&b'[') || !line[indent..].contains("]:") {
+    let bytes = line.as_bytes();
+    if indent > 3 || bytes.get(indent) != Some(&b'[') {
         return None;
     }
-    let close = find_matching_bracket(line, indent)?;
+    let mut i = indent + 1;
+    let mut chars = 0usize;
+    let mut close = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => {
+                chars += 2;
+                if chars > MAX_LINK_REF_LABEL_CHARS {
+                    return None;
+                }
+                i += 2;
+            }
+            b'[' => return None,
+            b']' => {
+                close = Some(i);
+                break;
+            }
+            _ => {
+                let ch = line[i..].chars().next().unwrap();
+                chars += 1;
+                if chars > MAX_LINK_REF_LABEL_CHARS {
+                    return None;
+                }
+                i += ch.len_utf8();
+            }
+        }
+    }
+    let close = close?;
     let label = &line[indent + 1..close];
     let rest = line
         .get(close + 1..)?
@@ -694,34 +730,49 @@ struct LinkRewrite<'a> {
 
 pub(super) fn reference_label<'a>(
     s: &'a str,
-    display: &'a str,
-    after_display: usize,
+    open: usize,
+    close: usize,
     end: usize,
     index: &InlineMarkdownIndex,
-) -> (&'a str, usize) {
+) -> Option<(&'a str, usize)> {
+    let after_display = close + 1;
     if after_display < end && s.as_bytes()[after_display] == b'[' {
-        if let Some(close) = index.matching_bracket(after_display).filter(|&c| c < end) {
-            let label = &s[after_display + 1..close];
-            return (if label.is_empty() { display } else { label }, close + 1);
+        if let Some((ref_close, ref_has_inner)) = index
+            .matching_bracket_info(after_display)
+            .filter(|&(c, _)| c < end)
+        {
+            let label = &s[after_display + 1..ref_close];
+            if label.is_empty() {
+                let display = &s[open + 1..close];
+                let (_, display_has_inner) = index.matching_bracket_info(open)?;
+                return (!display_has_inner
+                    && !exceeds_ref_label_limit(display)
+                    && !display.trim().is_empty())
+                .then_some((display, ref_close + 1));
+            }
+            if !ref_has_inner && !exceeds_ref_label_limit(label) && !label.trim().is_empty() {
+                return Some((label, ref_close + 1));
+            }
         }
     }
-    (display, after_display)
+    let display = &s[open + 1..close];
+    let (_, display_has_inner) = index.matching_bracket_info(open)?;
+    (!display_has_inner && !exceeds_ref_label_limit(display) && !display.trim().is_empty())
+        .then_some((display, after_display))
 }
 
-pub(super) fn inline_comment_start(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if !s.contains("<!--") {
-        return None;
-    }
-    let backticks = LineBacktickIndex::build(bytes, 0, bytes.len());
-    let mut index = 0;
+pub(super) fn inline_comment_start_from(
+    bytes: &[u8],
+    start: usize,
+    backticks: Option<&LineBacktickIndex>,
+) -> Option<usize> {
+    let mut index = start;
     while index < bytes.len() {
         match bytes[index] {
             b'\\' if bytes.get(index + 1).is_some_and(u8::is_ascii_punctuation) => index += 2,
             b'`' => {
                 let run = count_byte_run(bytes, index, b'`');
                 index = backticks
-                    .as_ref()
                     .and_then(|bt| bt.find_close(index + run, run, bytes.len()))
                     .unwrap_or(index + run);
             }
@@ -730,6 +781,15 @@ pub(super) fn inline_comment_start(s: &str) -> Option<usize> {
         }
     }
     None
+}
+
+pub(super) fn inline_comment_start(s: &str) -> Option<usize> {
+    if !s.contains("<!--") {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let backticks = LineBacktickIndex::build(bytes, 0, bytes.len());
+    inline_comment_start_from(bytes, 0, backticks.as_ref())
 }
 
 const MAX_INLINE_NESTING: usize = 32;
@@ -807,7 +867,8 @@ fn build_bare_dest_map(bytes: &[u8], start: usize, end: usize) -> HashMap<usize,
 pub(super) struct InlineMarkdownIndex {
     end: usize,
     backticks: Option<LineBacktickIndex>,
-    brackets: HashMap<usize, usize>,
+    // Maps open bracket offset -> (close bracket offset, contains unescaped inner bracket).
+    brackets: HashMap<usize, (usize, bool)>,
     bracket_pairs: Vec<(usize, usize)>,
     bare_dest: Option<HashMap<usize, BareDestEnd>>,
 }
@@ -820,7 +881,7 @@ impl InlineMarkdownIndex {
         let mut brackets = HashMap::new();
         let mut bracket_pairs = Vec::new();
         if seg.contains('[') && seg.contains(']') {
-            let mut stack: Vec<usize> = Vec::new();
+            let mut stack: Vec<(usize, bool)> = Vec::new();
             let mut i = start;
             while i < end {
                 match bytes[i] {
@@ -833,12 +894,15 @@ impl InlineMarkdownIndex {
                             .unwrap_or(i + run);
                     }
                     b'[' => {
-                        stack.push(i);
+                        if let Some(parent) = stack.last_mut() {
+                            parent.1 = true;
+                        }
+                        stack.push((i, false));
                         i += 1;
                     }
                     b']' => {
-                        if let Some(open) = stack.pop() {
-                            brackets.insert(open, i);
+                        if let Some((open, has_inner_bracket)) = stack.pop() {
+                            brackets.insert(open, (i, has_inner_bracket));
                             bracket_pairs.push((open, i));
                         }
                         i += 1;
@@ -871,6 +935,10 @@ impl InlineMarkdownIndex {
     }
 
     pub(super) fn matching_bracket(&self, open_idx: usize) -> Option<usize> {
+        self.brackets.get(&open_idx).map(|&(close, _)| close)
+    }
+
+    pub(super) fn matching_bracket_info(&self, open_idx: usize) -> Option<(usize, bool)> {
         self.brackets.get(&open_idx).copied()
     }
 
@@ -883,7 +951,7 @@ impl InlineMarkdownIndex {
         full: &'a str,
         open_paren: usize,
         cache: &mut ParenScanCache,
-    ) -> Result<ParenDestination<'a>, usize> {
+    ) -> Option<ParenDestination<'a>> {
         parse_paren_destination_cached(
             &full[..self.end],
             open_paren,
@@ -976,7 +1044,6 @@ fn rewrite_inline_segment_slice(
                 if bracket_end + 1 < end && bytes[bracket_end + 1] == b'(' {
                     if let Some(parsed) = index
                         .parse_paren_destination(full, bracket_end + 1, paren_cache)
-                        .ok()
                         .filter(|p| p.close_paren < end)
                     {
                         if is_image {
@@ -1032,52 +1099,56 @@ fn rewrite_inline_segment_slice(
                     }
                 }
                 if !rewrite.definitions.is_empty() {
-                    let (label, ref_end) =
-                        reference_label(s, raw_label, bracket_end + 1, end, index);
-                    let label = normalize_ref_label(label);
-                    if let Some(definition) = rewrite.definitions.get(&label) {
-                        let available = definition.is_some();
-                        uses.entry(label.clone()).or_insert(false);
-                        if is_image {
-                            if rewrite.include_images && available {
-                                out.push_str(&s[i..ref_end]);
-                                uses.insert(label, true);
-                            }
-                        } else {
-                            let mut display = String::new();
-                            rewrite_inline_segment_slice(
-                                full,
-                                bracket_start + 1,
-                                bracket_end,
-                                index,
-                                paren_cache,
-                                depth + 1,
-                                rewrite,
-                                uses,
-                                &mut display,
-                            );
-                            if rewrite.include_links
-                                && available
-                                && (!display.trim().is_empty() || raw_label.trim().is_empty())
-                            {
-                                out.push('[');
-                                out.push_str(&display);
-                                out.push(']');
-                                let suffix = &s[bracket_end + 1..ref_end];
-                                if display == raw_label || (!suffix.is_empty() && suffix != "[]") {
-                                    out.push_str(suffix);
-                                } else {
-                                    out.push('[');
-                                    out.push_str(raw_label);
-                                    out.push(']');
+                    if let Some((label, ref_end)) =
+                        reference_label(s, bracket_start, bracket_end, end, index)
+                    {
+                        let label = normalize_ref_label(label);
+                        if let Some(definition) = rewrite.definitions.get(&label) {
+                            let available = definition.is_some();
+                            uses.entry(label.clone()).or_insert(false);
+                            if is_image {
+                                if rewrite.include_images && available {
+                                    out.push_str(&s[i..ref_end]);
+                                    uses.insert(label, true);
                                 }
-                                uses.insert(label, true);
                             } else {
-                                out.push_str(&display);
+                                let mut display = String::new();
+                                rewrite_inline_segment_slice(
+                                    full,
+                                    bracket_start + 1,
+                                    bracket_end,
+                                    index,
+                                    paren_cache,
+                                    depth + 1,
+                                    rewrite,
+                                    uses,
+                                    &mut display,
+                                );
+                                if rewrite.include_links
+                                    && available
+                                    && (!display.trim().is_empty() || raw_label.trim().is_empty())
+                                {
+                                    out.push('[');
+                                    out.push_str(&display);
+                                    out.push(']');
+                                    let suffix = &s[bracket_end + 1..ref_end];
+                                    if display == raw_label
+                                        || (!suffix.is_empty() && suffix != "[]")
+                                    {
+                                        out.push_str(suffix);
+                                    } else {
+                                        out.push('[');
+                                        out.push_str(raw_label);
+                                        out.push(']');
+                                    }
+                                    uses.insert(label, true);
+                                } else {
+                                    out.push_str(&display);
+                                }
                             }
+                            i = ref_end;
+                            continue;
                         }
-                        i = ref_end;
-                        continue;
                     }
                 }
             }
@@ -1091,21 +1162,6 @@ fn rewrite_inline_segment_slice(
 
 pub(super) fn count_byte_run(bytes: &[u8], start: usize, target: u8) -> usize {
     bytes[start..].iter().take_while(|&&b| b == target).count()
-}
-
-fn find_closing_backticks(bytes: &[u8], mut i: usize, expected_run: usize) -> Option<usize> {
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let run = count_byte_run(bytes, i, b'`');
-            if run == expected_run {
-                return Some(i + run);
-            }
-            i += run;
-        } else {
-            i += 1;
-        }
-    }
-    None
 }
 
 fn find_matching_bracket(s: &str, open_idx: usize) -> Option<usize> {
@@ -1178,7 +1234,7 @@ fn parse_paren_destination_cached<'a>(
     open_paren: usize,
     bare_dest: Option<&HashMap<usize, BareDestEnd>>,
     mut cache: Option<&mut ParenScanCache>,
-) -> Result<ParenDestination<'a>, usize> {
+) -> Option<ParenDestination<'a>> {
     let bytes = s.as_bytes();
     let mut i = open_paren + 1;
 
@@ -1186,7 +1242,7 @@ fn parse_paren_destination_cached<'a>(
         i += 1;
     }
     if i >= bytes.len() {
-        return Err(i);
+        return None;
     }
 
     let (dest, after_dest) = if bytes[i] == b'<' {
@@ -1200,8 +1256,7 @@ fn parse_paren_destination_cached<'a>(
                         dest: &s[start..hit.end],
                         title_suffix: &s[hit.end + 1..title_end],
                         close_paren,
-                    })
-                    .ok_or(hit.end);
+                    });
             }
         }
         let mut j = start;
@@ -1217,8 +1272,7 @@ fn parse_paren_destination_cached<'a>(
                             dest: &s[start..hit.end],
                             title_suffix: &s[hit.end + 1..title_end],
                             close_paren,
-                        })
-                        .ok_or(hit.end);
+                        });
                 }
             }
             if bytes[j] == b'\\' && j + 1 < bytes.len() {
@@ -1238,18 +1292,18 @@ fn parse_paren_destination_cached<'a>(
                     resolved: None,
                 });
             }
-            return Err(j);
+            return None;
         }
         let res = parse_paren_title_and_close(s, j + 1, cache.as_deref_mut());
         if let Some(c) = cache {
             c.gt = Some(CachedAngleDest {
                 start,
                 end: j,
-                resolved: res.ok().map(|(suffix, cp)| (j + 1 + suffix.len(), cp)),
+                resolved: res.map(|(suffix, cp)| (j + 1 + suffix.len(), cp)),
             });
         }
         let (title_suffix, close_paren) = res?;
-        return Ok(ParenDestination {
+        return Some(ParenDestination {
             dest: &s[start..j],
             title_suffix,
             close_paren,
@@ -1258,32 +1312,31 @@ fn parse_paren_destination_cached<'a>(
         if let Some(map) = bare_dest {
             match map.get(&open_paren).copied() {
                 Some(BareDestEnd::CloseParen(close_paren)) if close_paren < bytes.len() => {
-                    return Ok(ParenDestination {
+                    return Some(ParenDestination {
                         dest: &s[i..close_paren],
                         title_suffix: "",
                         close_paren,
                     });
                 }
                 Some(BareDestEnd::Whitespace(ws)) if ws < bytes.len() => (&s[i..ws], ws),
-                _ => return Err(i),
+                _ => return None,
             }
         } else {
-            let (dest, after_dest) = scan_bare_destination(s, i)?;
-            (dest, after_dest)
+            scan_bare_destination(s, i)?
         }
     } else {
         scan_bare_destination(s, i)?
     };
 
     let (title_suffix, close_paren) = parse_paren_title_and_close(s, after_dest, cache)?;
-    Ok(ParenDestination {
+    Some(ParenDestination {
         dest,
         title_suffix,
         close_paren,
     })
 }
 
-fn scan_bare_destination(s: &str, start: usize) -> Result<(&str, usize), usize> {
+fn scan_bare_destination(s: &str, start: usize) -> Option<(&str, usize)> {
     let bytes = s.as_bytes();
     let mut j = start;
     let mut paren_depth = 0usize;
@@ -1305,30 +1358,27 @@ fn scan_bare_destination(s: &str, start: usize) -> Result<(&str, usize), usize> 
             _ => j += 1,
         }
     }
-    if paren_depth != 0 {
-        return Err(j);
-    }
-    Ok((&s[start..j], j))
+    (paren_depth == 0).then_some((&s[start..j], j))
 }
 
 fn parse_paren_title_and_close<'a>(
     s: &'a str,
     suffix_start: usize,
     cache: Option<&mut ParenScanCache>,
-) -> Result<(&'a str, usize), usize> {
+) -> Option<(&'a str, usize)> {
     let bytes = s.as_bytes();
     let mut j = suffix_start;
     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
         j += 1;
     }
     if j >= bytes.len() {
-        return Err(j);
+        return None;
     }
     if bytes[j] == b')' {
-        return Ok(("", j));
+        return Some(("", j));
     }
     if j == suffix_start {
-        return Err(j);
+        return None;
     }
 
     // Optional link title: "...", '...', or (...)
@@ -1336,13 +1386,13 @@ fn parse_paren_title_and_close<'a>(
         b'"' => (0, b'"'),
         b'\'' => (1, b'\''),
         b'(' => (2, b')'),
-        _ => return Err(j),
+        _ => return None,
     };
     let t_start = j + 1;
     let cached_title = cache.as_deref().and_then(|c| c.titles[slot]);
     if let Some((cs, ce, res)) = cached_title {
         if cs <= t_start && t_start < ce {
-            return res.map(|cp| (&s[suffix_start..ce + 1], cp)).ok_or(ce);
+            return res.map(|cp| (&s[suffix_start..ce + 1], cp));
         }
     }
     j = t_start;
@@ -1352,7 +1402,7 @@ fn parse_paren_title_and_close<'a>(
                 if let Some(c) = cache {
                     c.titles[slot] = Some((t_start, ce, res));
                 }
-                return res.map(|cp| (&s[suffix_start..ce + 1], cp)).ok_or(ce);
+                return res.map(|cp| (&s[suffix_start..ce + 1], cp));
             }
         }
         if bytes[j] == b'\\' && j + 1 < bytes.len() {
@@ -1368,7 +1418,7 @@ fn parse_paren_title_and_close<'a>(
         if let Some(c) = cache {
             c.titles[slot] = Some((t_start, bytes.len(), None));
         }
-        return Err(bytes.len());
+        return None;
     }
     let quote_pos = j;
     let title_end = quote_pos + 1;
@@ -1380,7 +1430,7 @@ fn parse_paren_title_and_close<'a>(
     if let Some(c) = cache {
         c.titles[slot] = Some((t_start, quote_pos, res));
     }
-    res.map(|cp| (&s[suffix_start..title_end], cp)).ok_or(j)
+    res.map(|cp| (&s[suffix_start..title_end], cp))
 }
 
 /// Visit inline link labels and destinations outside code spans and fenced blocks.
@@ -1411,7 +1461,7 @@ pub(crate) fn visit_inline_links(markdown: &str, mut visit: impl FnMut(&str, &st
                 b']' => {
                     if let Some(start) = brackets.pop() {
                         if bytes.get(i + 1) == Some(&b'(') {
-                            if let Ok(link) =
+                            if let Some(link) =
                                 index.parse_paren_destination(line, i + 1, &mut paren_cache)
                             {
                                 if start == 0 || bytes[start - 1] != b'!' {
@@ -1476,10 +1526,12 @@ fn markdown_to_plain_text(md: &str) -> String {
 
 fn strip_markdown_html_mdx_tags(md: &str) -> String {
     let bytes = md.as_bytes();
+    let backticks = LineBacktickIndex::build(bytes, 0, bytes.len());
     let mut out = String::with_capacity(md.len());
     let mut fence = FenceTracker::default();
     let mut i = 0usize;
     let mut at_line_start = true;
+    let mut no_close_comment = false;
     let mut no_close_script = false;
     let mut no_close_style = false;
 
@@ -1503,7 +1555,10 @@ fn strip_markdown_html_mdx_tags(md: &str) -> String {
         }
         if bytes[i] == b'`' {
             let run = count_byte_run(bytes, i, b'`');
-            if let Some(close_end) = find_closing_backticks(bytes, i + run, run) {
+            if let Some(close_end) = backticks
+                .as_ref()
+                .and_then(|bt| bt.find_close(i + run, run, bytes.len()))
+            {
                 if !md[i..close_end].contains("\n\n") {
                     out.push_str(&md[i..close_end]);
                     i = close_end;
@@ -1515,11 +1570,12 @@ fn strip_markdown_html_mdx_tags(md: &str) -> String {
             continue;
         }
         if bytes[i] == b'<' {
-            if md[i..].starts_with("<!--") {
+            if !no_close_comment && md[i..].starts_with("<!--") {
                 if let Some(end) = md[i + 4..].find("-->") {
                     i += 4 + end + 3;
                     continue;
                 }
+                no_close_comment = true;
             }
             let prev_is_ident = i > 0
                 && matches!(bytes[i - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b':');
@@ -1796,11 +1852,9 @@ fn strip_inline_markdown_slice(
         if is_image || is_link {
             let bracket_start = if is_image { i + 1 } else { i };
             if let Some(bracket_end) = index.matching_bracket(bracket_start).filter(|&e| e < end) {
-                let label = &s[bracket_start + 1..bracket_end];
                 if bracket_end + 1 < end && bytes[bracket_end + 1] == b'(' {
                     if let Some(parsed) = index
                         .parse_paren_destination(full, bracket_end + 1, paren_cache)
-                        .ok()
                         .filter(|p| p.close_paren < end)
                     {
                         strip_inline_markdown_slice(
@@ -1817,21 +1871,23 @@ fn strip_inline_markdown_slice(
                         continue;
                     }
                 } else if !defined_refs.is_empty() {
-                    let (reference, ref_end) =
-                        reference_label(s, label, bracket_end + 1, end, index);
-                    if defined_refs.contains(&normalize_ref_label(reference)) {
-                        strip_inline_markdown_slice(
-                            full,
-                            bracket_start + 1,
-                            bracket_end,
-                            index,
-                            paren_cache,
-                            depth + 1,
-                            defined_refs,
-                            out,
-                        );
-                        i = ref_end;
-                        continue;
+                    if let Some((reference, ref_end)) =
+                        reference_label(s, bracket_start, bracket_end, end, index)
+                    {
+                        if defined_refs.contains(&normalize_ref_label(reference)) {
+                            strip_inline_markdown_slice(
+                                full,
+                                bracket_start + 1,
+                                bracket_end,
+                                index,
+                                paren_cache,
+                                depth + 1,
+                                defined_refs,
+                                out,
+                            );
+                            i = ref_end;
+                            continue;
+                        }
                     }
                 }
             }
@@ -1934,4 +1990,38 @@ fn inline_index_rewrite_strip_visit_stay_linear_and_preserve_cached_angle_titles
             assert_eq!(visited[0].1, "https://example.org/page");
         }
     }
+}
+
+#[test]
+fn round4_link_ref_label_limits_and_nested_brackets_stay_linear() {
+    let base = Url::parse("https://example.org/docs/").unwrap();
+
+    // CommonMark §4.7: reject >999-char labels and unescaped inner brackets; accept 999 chars & escaped brackets.
+    assert!(parse_link_ref_definition(&format!("[{}]: /ok", "a".repeat(999))).is_some());
+    assert!(parse_link_ref_definition(&format!("[{}]: /too-long", "a".repeat(1_000))).is_none());
+    assert!(parse_link_ref_definition("[outer [inner]]: /bad").is_none());
+    assert!(parse_link_ref_definition(r"[escaped \[ok\]]: /good").is_some());
+
+    // Deeply nested brackets stay linear during rewrite & plain-text stripping.
+    let nested = format!(
+        "{}inner{}\n\n[d]: /ref",
+        "[".repeat(4_000),
+        "]".repeat(4_000)
+    );
+    let rewritten = rewrite_markdown_links(&nested, &base, &base, true, true, false);
+    assert!(rewritten.contains("inner"));
+    assert!(markdown_to_plain_text(&rewritten).contains("inner"));
+
+    // Nested display text inside a full reference link `[![alt](img)][d]` is preserved.
+    let badge = "[![alt](/pic.png)][d]\n\n[d]: /target";
+    let rewritten_badge = rewrite_markdown_links(badge, &base, &base, true, true, false);
+    assert!(
+        rewritten_badge.contains("[![alt](https://example.org/pic.png)][d]"),
+        "{rewritten_badge}"
+    );
+    assert!(
+        rewritten_badge.contains("[d]: https://example.org/target"),
+        "{rewritten_badge}"
+    );
+    assert_eq!(markdown_to_plain_text(&rewritten_badge), "alt");
 }

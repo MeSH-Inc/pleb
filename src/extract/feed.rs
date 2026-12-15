@@ -365,6 +365,7 @@ struct FeedItem {
     published: Option<String>,
     summary: Option<FeedBody>,
     content: Option<FeedBody>,
+    prefer_content_primary: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -450,7 +451,7 @@ fn select_and_render_item_body(
     markdown: bool,
     mut render: impl FnMut(&FeedBody) -> String,
 ) -> (String, bool) {
-    let (primary, secondary) = if prefer_full_body {
+    let (primary, secondary) = if prefer_full_body || item.prefer_content_primary {
         (item.content.as_ref(), item.summary.as_ref())
     } else {
         (item.summary.as_ref(), item.content.as_ref())
@@ -469,9 +470,11 @@ fn select_and_render_item_body(
     let covered = if other_rendered.is_empty() || other_rendered == primary_rendered {
         true
     } else if markdown {
-        let primary_visible = super::focus::markdown_visible_text_cow(&primary_rendered);
-        let other_visible = super::focus::markdown_visible_text_cow(&other_rendered);
-        !other_visible.trim().is_empty() && primary_visible.contains(other_visible.as_ref())
+        primary_rendered.contains(other_rendered.as_str()) && {
+            let primary_visible = super::focus::markdown_visible_text_cow(&primary_rendered);
+            let other_visible = super::focus::markdown_visible_text_cow(&other_rendered);
+            !other_visible.trim().is_empty() && primary_visible.contains(other_visible.as_ref())
+        }
     } else {
         primary_rendered.contains(other_rendered.as_str())
     };
@@ -708,6 +711,7 @@ fn parse_json_feed(body: &str, limit: usize, require_version: bool) -> Option<Pa
             published,
             summary,
             content,
+            prefer_content_primary: false,
         });
     }
 
@@ -855,6 +859,7 @@ fn parse_xml_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
                 published,
                 summary,
                 content,
+                prefer_content_primary: false,
             });
         }
 
@@ -915,20 +920,20 @@ fn parse_rss_channel(
             .or_else(|| item.child_descendant_text("updated"))
             .map(|s| collapse_inline(&s))
             .filter(|s| !s.is_empty());
+        let summary = item
+            .child("description")
+            .and_then(|el| extract_xml_body(el, false));
         let content = item
             .child("content:encoded")
-            .and_then(|el| extract_xml_body(el, false))
-            .or_else(|| {
-                item.child("description")
-                    .and_then(|el| extract_xml_body(el, false))
-            });
+            .and_then(|el| extract_xml_body(el, false));
 
         items.push(FeedItem {
             title: item_title,
             link,
             published,
-            summary: None,
+            summary,
             content,
+            prefer_content_primary: true,
         });
     }
 
@@ -1349,6 +1354,10 @@ fn parse_xml_root(input: &str, validate_only: bool) -> Option<XmlParseResult> {
         }
     }
 
+    if root.is_some() && has_trailing_xml_content(&s[pos..]) {
+        incomplete = true;
+    }
+
     if root.is_none() && !stack.is_empty() {
         incomplete = true;
         while let Some(finished) = stack.pop() {
@@ -1365,6 +1374,28 @@ fn parse_xml_root(input: &str, validate_only: bool) -> Option<XmlParseResult> {
         closed_explicitly,
         incomplete,
     })
+}
+
+fn has_trailing_xml_content(mut rest: &str) -> bool {
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return false;
+        }
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return true;
+            };
+            rest = &after[end + 3..];
+        } else if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                return true;
+            };
+            rest = &after[end + 2..];
+        } else {
+            return true;
+        }
+    }
 }
 
 pub(crate) fn find_tag_end(rest: &str) -> Option<usize> {
@@ -2120,6 +2151,157 @@ mod tests {
         )
         .unwrap();
         assert!(recovered.source_incomplete);
+    }
+
+    #[test]
+    fn round4_url_preserving_dedupe_rss_description_and_trailing_xml_roots() {
+        let url = Url::parse("https://example.org/feed.xml").unwrap();
+
+        // 1. Feed deduplication retains secondary body when visible text matches but link URL differs.
+        let diff_url_atom = r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Links</title>
+  <entry>
+    <title>Item</title>
+    <summary type="html">&lt;a href="https://example.org/summary"&gt;Read&lt;/a&gt;</summary>
+    <content type="html">&lt;a href="https://example.org/body"&gt;Read&lt;/a&gt;</content>
+  </entry>
+</feed>"#;
+        let find_summary_url = crate::extract::extract_document(
+            diff_url_atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                find: Some("https://example.org/summary".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            find_summary_url.find_result.as_ref().unwrap().total_matches,
+            1
+        );
+
+        let ordinary_diff = extract_feed(
+            diff_url_atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(ordinary_diff.source_incomplete);
+
+        // True duplicate stays deduplicated cleanly.
+        let dup_atom = r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Dup</title>
+  <entry>
+    <title>Item</title>
+    <summary>Hello world</summary>
+    <content>Hello world
+
+More details.</content>
+  </entry>
+</feed>"#;
+        let dup_find = crate::extract::extract_document(
+            dup_atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                find: Some("Hello world".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dup_find.find_result.as_ref().unwrap().total_matches, 1);
+
+        // 2. RSS `<description>` is preserved alongside `<content:encoded>` for `--find`,
+        //    while ordinary RSS display still leads with `<content:encoded>` and marks omission.
+        let rss_both = r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Blog</title>
+    <item>
+      <title>Launch</title>
+      <description>Teaser with <b>embargo</b></description>
+      <content:encoded>Release notes</content:encoded>
+    </item>
+  </channel>
+</rss>"#;
+        let rss_ordinary = extract_feed(
+            rss_both,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(rss_ordinary.content.contains("Release notes"));
+        assert!(!rss_ordinary.content.contains("embargo"));
+        assert!(rss_ordinary.source_incomplete);
+
+        let rss_find = crate::extract::extract_document(
+            rss_both,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions {
+                find: Some("embargo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = rss_find.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1);
+        assert!(fr.complete && !fr.certified_absent);
+
+        // When `<content:encoded>` covers `<description>`, ordinary RSS is complete & deduplicated.
+        let rss_covered = r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Blog</title>
+    <item>
+      <title>Launch</title>
+      <description>Intro line</description>
+      <content:encoded>&lt;p&gt;Intro line&lt;/p&gt;&lt;p&gt;More.&lt;/p&gt;</content:encoded>
+    </item>
+  </channel>
+</rss>"#;
+        let rss_cov_ordinary = extract_feed(
+            rss_covered,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(!rss_cov_ordinary.source_incomplete);
+
+        // 3. Concatenated XML roots / trailing junk are rejected by `is_parseable_feed`
+        //    and flagged `source_incomplete`, while trailing comments/PIs remain valid.
+        let concat_atom = "<feed><title>A</title></feed><feed><title>B</title></feed>";
+        assert!(!is_parseable_feed(
+            concat_atom,
+            Some("application/atom+xml")
+        ));
+        let recovered_concat = extract_feed(
+            concat_atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(recovered_concat.source_incomplete);
+
+        assert!(!is_parseable_feed(
+            "<rss><channel><title>A</title></channel></rss>trailing",
+            Some("application/rss+xml")
+        ));
+        assert!(!is_parseable_feed(
+            "<feed><title>A</title></feed><!-- unclosed",
+            Some("application/atom+xml")
+        ));
+        assert!(is_parseable_feed(
+            "<feed><title>A</title></feed>\n<!-- trailing comment --><?pi ok?>\n",
+            Some("application/atom+xml")
+        ));
     }
 }
 

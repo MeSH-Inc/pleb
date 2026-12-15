@@ -8,8 +8,9 @@ use super::markdown::{
 use super::{
     floor_char_boundary,
     native_markdown::{
-        collect_defined_ref_labels, count_byte_run, inline_comment_start, normalize_ref_label,
-        parse_leading_frontmatter, parse_link_ref_definition, reference_label, InlineMarkdownIndex,
+        collect_defined_ref_labels, count_byte_run, inline_comment_start,
+        inline_comment_start_from, normalize_ref_label, parse_leading_frontmatter,
+        parse_link_ref_definition, reference_label, InlineMarkdownIndex, LineBacktickIndex,
         ParenScanCache,
     },
     webmcp::sanitize_collapsed_text,
@@ -2078,7 +2079,10 @@ fn push_search_piece(
 }
 
 fn is_raw_target_query(q: &str) -> bool {
-    q.contains("://") || q.starts_with('/') || q.starts_with('#') || q.contains("](")
+    q.contains("://")
+        || ((q.starts_with('/') || q.starts_with('#'))
+            && !q.bytes().all(|b| b == b'/' || b == b'#'))
+        || q.contains("](")
 }
 
 fn collect_doc_ref_labels(text: &str) -> Option<HashSet<String>> {
@@ -2110,7 +2114,7 @@ fn build_line_link_bounds(
     let mut links: HashMap<usize, (usize, usize)> = HashMap::new();
     for &(open, close) in pairs {
         if close + 1 < seg_end && bytes[close + 1] == b'(' {
-            if let Ok(parsed) = index.parse_paren_destination(full, close + 1, &mut paren_cache) {
+            if let Some(parsed) = index.parse_paren_destination(full, close + 1, &mut paren_cache) {
                 if parsed.close_paren < seg_end {
                     links.insert(open, (close, parsed.close_paren + 1));
                     continue;
@@ -2118,10 +2122,10 @@ fn build_line_link_bounds(
             }
         }
         if let Some(refs) = defined_refs.filter(|r| !r.is_empty()) {
-            let display = &full[open + 1..close];
-            let (label, ref_end) = reference_label(full, display, close + 1, seg_end, index);
-            if refs.contains(&normalize_ref_label(label)) {
-                links.insert(open, (close, ref_end));
+            if let Some((label, ref_end)) = reference_label(full, open, close, seg_end, index) {
+                if refs.contains(&normalize_ref_label(label)) {
+                    links.insert(open, (close, ref_end));
+                }
             }
         }
     }
@@ -2140,7 +2144,7 @@ enum InlineSearchToken {
     },
 }
 
-fn is_md_emphasis_punct(c: char) -> bool {
+pub(super) fn is_md_emphasis_punct(c: char) -> bool {
     c.is_ascii_punctuation()
         || matches!(
             c,
@@ -2404,20 +2408,94 @@ fn markdown_inline_visible(line: &str, strip_emphasis: bool) -> String {
     markdown_inline_visible_with_refs(line, strip_emphasis, None)
 }
 
+#[derive(Default)]
+struct MarkdownCodeTracker {
+    fence: FenceTracker,
+    in_fence: bool,
+    in_paragraph: bool,
+}
+
+impl MarkdownCodeTracker {
+    fn step(&mut self, line: &str) -> bool {
+        if self.in_fence {
+            let fl = self.fence.step(block_line_start(line).unwrap_or_default());
+            self.in_fence = matches!(fl, FenceLine::Opening | FenceLine::Inside);
+            self.in_paragraph = false;
+            return true;
+        }
+        if line.trim().is_empty() {
+            self.in_paragraph = false;
+            return false;
+        }
+        let Some(block) = block_line_start(line) else {
+            return !self.in_paragraph;
+        };
+        let fl = self.fence.step(block);
+        if fl != FenceLine::Outside {
+            self.in_fence = matches!(fl, FenceLine::Opening | FenceLine::Inside);
+            self.in_paragraph = false;
+            return true;
+        }
+        self.in_paragraph = !(split_atx_heading(block).is_some()
+            || is_empty_atx_heading(block)
+            || is_thematic_break(block, false)
+            || setext_level(block).is_some()
+            || parse_link_ref_definition(line).is_some());
+        false
+    }
+
+    fn is_code_line(&self, line: &str) -> bool {
+        if self.in_fence {
+            return true;
+        }
+        if line.trim().is_empty() {
+            return false;
+        }
+        match block_line_start(line) {
+            None => !self.in_paragraph,
+            Some(block) => {
+                let first = block.as_bytes().first().copied();
+                matches!(first, Some(b'`' | b'~'))
+                    && count_byte_run(block.as_bytes(), 0, first.unwrap()) >= 3
+            }
+        }
+    }
+}
+
+fn code_tracker_at(text: &str, line_start: usize) -> MarkdownCodeTracker {
+    let mut code = MarkdownCodeTracker::default();
+    for raw_line in text[..line_start].split_inclusive('\n') {
+        code.step(raw_line.trim_end_matches(['\r', '\n']));
+    }
+    code
+}
+
 fn build_markdown_searchable_into(
     text: &str,
     defined_refs: Option<&HashSet<String>>,
+    pieces: Option<&mut Vec<SearchPiece>>,
+) -> String {
+    build_markdown_searchable_into_with_state(text, defined_refs, pieces, false)
+}
+
+fn build_markdown_searchable_into_with_state(
+    text: &str,
+    defined_refs: Option<&HashSet<String>>,
     mut pieces: Option<&mut Vec<SearchPiece>>,
+    start_in_paragraph: bool,
 ) -> String {
     let mut visible = String::with_capacity(text.len());
-    let mut fence = FenceTracker::default();
+    let mut code = MarkdownCodeTracker {
+        in_paragraph: start_in_paragraph,
+        ..Default::default()
+    };
     let mut offset = 0usize;
     let refs = defined_refs.filter(|r| !r.is_empty());
     for raw_line in text.split_inclusive('\n') {
         let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
         let nl_start = offset + line_no_nl.len();
         let nl_len = raw_line.len() - line_no_nl.len();
-        if fence.step(line_no_nl) != FenceLine::Outside {
+        if code.step(line_no_nl) {
             push_search_piece(
                 &mut visible,
                 pieces.as_deref_mut(),
@@ -2744,14 +2822,14 @@ struct CachedVisibleLine {
     visible: Option<(String, Vec<SearchPiece>)>,
 }
 
-/// Monotonic line-bounds lookup for sorted non-overlapping byte spans, advancing fenced-code
-/// state incrementally and caching the active line's visible Markdown projection across hits.
+/// Monotonic line-bounds lookup for sorted non-overlapping byte spans, advancing fenced and
+/// indented code state incrementally and caching the active line's visible Markdown projection.
 struct LineBoundsScanner<'a> {
     text: &'a str,
     last_line_start: usize,
     last_line_end: usize,
-    fence: FenceTracker,
-    fence_pos: usize,
+    code: MarkdownCodeTracker,
+    code_pos: usize,
     visible_cache: Option<CachedVisibleLine>,
 }
 
@@ -2761,8 +2839,8 @@ impl<'a> LineBoundsScanner<'a> {
             text,
             last_line_start: 0,
             last_line_end: 0,
-            fence: FenceTracker::default(),
-            fence_pos: 0,
+            code: MarkdownCodeTracker::default(),
+            code_pos: 0,
             visible_cache: None,
         }
     }
@@ -2797,17 +2875,23 @@ impl<'a> LineBoundsScanner<'a> {
         (line_start, line_end.max(hit_end).min(self.text.len()))
     }
 
-    fn is_in_fence_at(&mut self, line_start: usize) -> bool {
-        if line_start < self.fence_pos {
-            return open_fence_at(self.text, line_start).is_some();
+    fn code_info_at(&mut self, line_start: usize, line_end: usize) -> (bool, bool) {
+        let first_line = self.text[line_start..line_end]
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('\r');
+        if line_start < self.code_pos {
+            let code = code_tracker_at(self.text, line_start);
+            return (code.is_code_line(first_line), code.in_paragraph);
         }
-        if line_start > self.fence_pos {
-            for raw_line in self.text[self.fence_pos..line_start].split_inclusive('\n') {
-                self.fence.step(raw_line.trim_end_matches(['\r', '\n']));
+        if line_start > self.code_pos {
+            for raw_line in self.text[self.code_pos..line_start].split_inclusive('\n') {
+                self.code.step(raw_line.trim_end_matches(['\r', '\n']));
             }
-            self.fence_pos = line_start;
+            self.code_pos = line_start;
         }
-        self.fence.closing_fence().is_some()
+        (self.code.is_code_line(first_line), self.code.in_paragraph)
     }
 
     fn visible_line_and_span(
@@ -2817,6 +2901,7 @@ impl<'a> LineBoundsScanner<'a> {
         rel_s: usize,
         rel_e: usize,
         defined_refs: Option<&HashSet<String>>,
+        start_in_paragraph: bool,
     ) -> Option<(&str, (usize, usize))> {
         let hit = self
             .visible_cache
@@ -2825,7 +2910,13 @@ impl<'a> LineBoundsScanner<'a> {
         if !hit {
             let raw_line = &self.text[line_start..line_end];
             let visible = if raw_line.contains(['\\', '[', '*', '_', '`']) {
-                let (vis, pieces) = build_markdown_searchable_with_refs(raw_line, defined_refs);
+                let mut pieces = Vec::new();
+                let vis = build_markdown_searchable_into_with_state(
+                    raw_line,
+                    defined_refs,
+                    Some(&mut pieces),
+                    start_in_paragraph,
+                );
                 (vis.len() < raw_line.len() && !pieces.is_empty()).then_some((vis, pieces))
             } else {
                 None
@@ -2875,11 +2966,18 @@ fn visible_line_and_span_once(
     rel_s: usize,
     rel_e: usize,
     defined_refs: Option<&HashSet<String>>,
+    start_in_paragraph: bool,
 ) -> Option<(String, (usize, usize))> {
     if !raw_line.contains(['\\', '[', '*', '_', '`']) {
         return None;
     }
-    let (visible, pieces) = build_markdown_searchable_with_refs(raw_line, defined_refs);
+    let mut pieces = Vec::new();
+    let visible = build_markdown_searchable_into_with_state(
+        raw_line,
+        defined_refs,
+        Some(&mut pieces),
+        start_in_paragraph,
+    );
     if visible.len() >= raw_line.len() || pieces.is_empty() {
         return None;
     }
@@ -2897,15 +2995,22 @@ fn visible_markdown_hit_line_and_span(
     let line_end = text[hit_end..]
         .find('\n')
         .map_or(text.len(), |nl| hit_end + nl);
-    if open_fence_at(text, line_start).is_some() {
+    let code = code_tracker_at(text, line_start);
+    let raw_line = &text[line_start..line_end];
+    let first_line = raw_line
+        .split('\n')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r');
+    if code.is_code_line(first_line) {
         return None;
     }
-    let raw_line = &text[line_start..line_end];
     let (vis_line, vis_span) = visible_line_and_span_once(
         raw_line,
         hit_start - line_start,
         hit_end - line_start,
         defined_refs,
+        code.in_paragraph,
     )?;
     Some((line_start, line_end, vis_line, vis_span))
 }
@@ -3013,21 +3118,26 @@ fn make_find_snippet(
     let rel_end = hit_end
         .saturating_sub(line_start)
         .min(line_end - line_start);
-    if is_markdown
-        && !raw_target_query
-        && rel_end.saturating_sub(rel_start) >= max_bytes
-        && !scanner.is_in_fence_at(line_start)
-    {
-        if let Some((vis_line, (vis_s, vis_e))) =
-            scanner.visible_line_and_span(line_start, line_end, rel_start, rel_end, defined_refs)
-        {
-            let (snippet, vis_covered) = window_snippet_in_line(vis_line, vis_s, vis_e, max_bytes);
-            let covered_end = if vis_covered >= vis_line.len() {
-                line_end
-            } else {
-                hit_end
-            };
-            return (snippet, covered_end);
+    if is_markdown && !raw_target_query && rel_end.saturating_sub(rel_start) >= max_bytes {
+        let (in_code, start_in_paragraph) = scanner.code_info_at(line_start, line_end);
+        if !in_code {
+            if let Some((vis_line, (vis_s, vis_e))) = scanner.visible_line_and_span(
+                line_start,
+                line_end,
+                rel_start,
+                rel_end,
+                defined_refs,
+                start_in_paragraph,
+            ) {
+                let (snippet, vis_covered) =
+                    window_snippet_in_line(vis_line, vis_s, vis_e, max_bytes);
+                let covered_end = if vis_covered >= vis_line.len() {
+                    line_end
+                } else {
+                    hit_end
+                };
+                return (snippet, covered_end);
+            }
         }
     }
     let raw_line = &scanner.text[line_start..line_end];
@@ -3806,6 +3916,7 @@ pub(crate) fn priority_phrase(query: &str) -> Option<String> {
     let q = query.trim().trim_matches('"');
     (q.len() <= 512
         && (q.contains(['-', '_', '.', ' '])
+            || is_raw_target_query(q)
             || atomic_identifier(q)
             || (q.chars().any(is_unsegmented_script) && q.chars().nth(1).is_some())))
     .then(|| q.to_owned())
@@ -3966,7 +4077,8 @@ fn excerpt_hit(
             phrase
                 .filter(|p| p.contains(' '))?
                 .split_whitespace()
-                .filter(|t| atomic_identifier(t))
+                .map(|t| t.trim_matches('"'))
+                .filter(|t| atomic_identifier(t) || is_raw_target_query(t))
                 .find_map(|t| {
                     phrase_span_for_mode_with_refs(text, Some(t), is_markdown, defined_refs)
                 })
@@ -4472,28 +4584,37 @@ impl<'a> CommentLine<'a> {
     }
 
     pub(super) fn fragments(&self) -> impl Iterator<Item = (bool, &'a str)> {
-        let mut rest = self.line;
+        let line = self.line;
+        let bytes = line.as_bytes();
+        let has_opener = line.contains("<!--");
+        let backticks = has_opener
+            .then(|| LineBacktickIndex::build(bytes, 0, bytes.len()))
+            .flatten();
+        let mut pos = 0usize;
         let mut hidden = self.starts_inside;
         let mut continuation = self.starts_inside;
         std::iter::from_fn(move || {
             if hidden {
                 // For a newly opened comment, omit the opener when looking for its close.
-                let body = if continuation { rest } else { &rest[4..] };
+                let search_from = if continuation { pos } else { pos + 4 };
                 continuation = false;
-                let end = body
+                let end = line[search_from..]
                     .find("-->")
-                    .map(|close| rest.len() - body.len() + close + 3);
-                let fragment;
-                (fragment, rest) = rest.split_at(end.unwrap_or(rest.len()));
+                    .map_or(line.len(), |close| search_from + close + 3);
+                let fragment = &line[pos..end];
+                pos = end;
                 hidden = false;
                 return Some((true, fragment));
             }
-            if rest.is_empty() {
+            if pos >= line.len() {
                 return None;
             }
-            let end = inline_comment_start(rest);
-            let fragment;
-            (fragment, rest) = rest.split_at(end.unwrap_or(rest.len()));
+            let end = has_opener
+                .then(|| inline_comment_start_from(bytes, pos, backticks.as_ref()))
+                .flatten();
+            let next_pos = end.unwrap_or(line.len());
+            let fragment = &line[pos..next_pos];
+            pos = next_pos;
             hidden = end.is_some();
             Some((false, fragment))
         })
@@ -4805,7 +4926,11 @@ fn split_subblock_ranges(body: &str, timestamps: TimestampMode) -> Vec<(usize, u
     let flush = |cur: &mut Option<(usize, usize)>, ranges: &mut Vec<(usize, usize)>| {
         if let Some((s, e)) = cur.take() {
             let slice = &body[s..e];
-            let trimmed_start = slice.trim_start();
+            let trimmed_start = if block_line_start(slice).is_none() {
+                slice.trim_start_matches(['\r', '\n'])
+            } else {
+                slice.trim_start()
+            };
             let lead = slice.len() - trimmed_start.len();
             let trimmed = trimmed_start.trim_end();
             if !trimmed.is_empty() {
@@ -7435,5 +7560,177 @@ fn focus_round3_tight_budget_preserves_phrase_spanning_hidden_url() {
             doc.warning
         );
         assert!(doc.warning.is_none(), "{:?}", doc.warning);
+    }
+}
+
+#[test]
+fn round4_linear_comments_nested_brackets_indented_code_and_raw_target_priority() {
+    use super::{extract_document, ExtractOptions, FocusOutcome};
+    use std::time::{Duration, Instant};
+
+    let url = ::url::Url::parse("https://example.org/doc.md").unwrap();
+
+    // 1. O(N) inline comment scanning with trailing or interleaved backticks.
+    let many_comments = format!("Title\n\n{} tail `code`", "a<!--x-->".repeat(20_000));
+    let t0 = Instant::now();
+    let stripped = section_text(&many_comments, false);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "many_comments took {:?}",
+        t0.elapsed()
+    );
+    assert!(stripped.ends_with(" tail `code`"));
+
+    let interleaved = format!("Title\n\n{}", "word<!-- ref -->`code` ".repeat(2_000));
+    let t1 = Instant::now();
+    let stripped_inter = section_text(&interleaved, false);
+    assert!(
+        t1.elapsed() < Duration::from_secs(2),
+        "interleaved took {:?}",
+        t1.elapsed()
+    );
+    assert!(!stripped_inter.contains("<!--"));
+    assert!(stripped_inter.contains("word`code`"));
+
+    // 2. O(N) nested brackets with defined ref, plus preserved nested display text `[![alt](img)][d]`.
+    let nested = format!(
+        "{}inner{}\n\n[d]: /ref",
+        "[".repeat(8_000),
+        "]".repeat(8_000)
+    );
+    let t2 = Instant::now();
+    let nested_find = apply_find(
+        &nested,
+        "inner",
+        super::ExtractionScope::Clean,
+        true,
+        None,
+        false,
+    );
+    assert!(
+        t2.elapsed() < Duration::from_secs(2),
+        "nested brackets took {:?}",
+        t2.elapsed()
+    );
+    assert_eq!(nested_find.result.total_matches, 1);
+
+    let badge = "See [![alt](/pic.png)][d] now.\n\n[d]: https://example.org/secret";
+    assert_eq!(
+        apply_find(
+            badge,
+            "alt",
+            super::ExtractionScope::Clean,
+            true,
+            None,
+            false
+        )
+        .result
+        .total_matches,
+        1
+    );
+    let badge_hidden = apply_find(
+        badge,
+        "secret",
+        super::ExtractionScope::Clean,
+        true,
+        None,
+        false,
+    );
+    assert_eq!(badge_hidden.result.total_matches, 0);
+    assert!(badge_hidden.result.certified_absent);
+
+    // 3. Indented Markdown code blocks preserve literal search content; paragraph continuations do not.
+    let indented_inline = "A guide\n\n    callbacks[i](payload)";
+    let hit_inline = apply_find(
+        indented_inline,
+        "payload",
+        super::ExtractionScope::Clean,
+        true,
+        None,
+        false,
+    );
+    assert_eq!(hit_inline.result.total_matches, 1);
+
+    let indented_ref = "A guide\n\n    [queue][pending]\n\n[pending]: /ok";
+    let hit_ref = apply_find(
+        indented_ref,
+        "pending",
+        super::ExtractionScope::Clean,
+        true,
+        None,
+        false,
+    );
+    assert_eq!(hit_ref.result.total_matches, 1);
+
+    let tab_code = "A guide\n\n\tcallbacks[i](tabpayload)";
+    assert_eq!(
+        apply_find(
+            tab_code,
+            "tabpayload",
+            super::ExtractionScope::Clean,
+            true,
+            None,
+            false
+        )
+        .result
+        .total_matches,
+        1
+    );
+
+    // Inverse false-positive: 4-space continuation line inside a paragraph is NOT indented code.
+    let continuation = "Read the docs\n    [click here](https://example.org/hidden_target)";
+    let cont_miss = apply_find(
+        continuation,
+        "hidden_target",
+        super::ExtractionScope::Clean,
+        true,
+        None,
+        false,
+    );
+    assert_eq!(cont_miss.result.total_matches, 0);
+    assert!(cont_miss.result.certified_absent);
+
+    // 4. Raw-target `priority_phrase` parity under tight focus budgets.
+    let endpoints = format!(
+        "## Endpoints\n\nv1 routes. {}[inventory](/v1/items)",
+        "words ".repeat(32)
+    );
+    let (direct_focused, _) = focus_document(&endpoints, "\"/v1/items\"", 64, true);
+    assert!(
+        direct_focused.len() <= 64 && direct_focused.contains("[inventory](/v1/items)"),
+        "direct_focused={direct_focused:?}"
+    );
+    for query in ["\"/v1/items\"", "endpoints \"/v1/items\""] {
+        let focused = extract_document(
+            &endpoints,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                focus: Some(query.into()),
+                max_bytes: Some(64),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            focused.content.len() <= 64,
+            "{query}: len={} content={:?}",
+            focused.content.len(),
+            focused.content
+        );
+        assert!(
+            focused
+                .content
+                .contains("[inventory](https://example.org/v1/items)"),
+            "{query}: content={:?}",
+            focused.content
+        );
+        assert_eq!(
+            focused.focus_outcome,
+            Some(FocusOutcome::Ranked),
+            "{query}: {:?}",
+            focused.warning
+        );
+        assert!(focused.warning.is_none(), "{query}: {:?}", focused.warning);
     }
 }
