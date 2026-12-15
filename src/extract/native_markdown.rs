@@ -81,10 +81,11 @@ pub(crate) fn extract_native_markdown_with_bases(
                 };
                 match &frontmatter_title {
                     Some(t) if !has_matching_h1(t) => {
+                        let escaped = super::escape_md_link_brackets(t);
                         if trimmed.is_empty() {
-                            format!("# {t}")
+                            format!("# {escaped}")
                         } else {
-                            format!("# {t}\n\n{trimmed}")
+                            format!("# {escaped}\n\n{trimmed}")
                         }
                     }
                     _ => trimmed.to_string(),
@@ -199,23 +200,9 @@ fn strip_json_ld(md: &str) -> Cow<'_, str> {
     for line in md.split_inclusive('\n') {
         let inside = blocks.in_raw_html();
         let block = line.trim_end_matches(['\r', '\n']);
-        // A fence may start on the list marker line, with the example
-        // continued under it at less than four spaces of indentation.
-        let block = block
-            .trim_start()
-            .split_once([' ', '\t'])
-            .filter(|(marker, body)| {
-                let ordered = marker
-                    .strip_suffix(['.', ')'])
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-                (!inside || candidate.is_some())
-                    && (matches!(*marker, "-" | "*" | "+") || ordered)
-                    && (body.trim_start().starts_with("~~~")
-                        || body.trim_start().starts_with("```"))
-            })
-            .map_or(block, |(_, body)| body.trim_start());
-        let boundary = block.trim_start_matches([' ', '>', '\t']);
-        if candidate.is_some() && (boundary.starts_with("```") || boundary.starts_with("~~~")) {
+        if candidate.is_some()
+            && MarkdownCodeTracker::default().step_kind(block) == CodeLineKind::FenceOpening
+        {
             candidate = None;
             blocks = MarkdownBlocks::default();
         }
@@ -2274,5 +2261,77 @@ fn round6_blockquote_code_text_list_relative_refs_and_image_destinations() {
     assert_eq!(
         with_images,
         vec!["https://example.org/thumb.jpg", "https://example.org/post"]
+    );
+}
+
+#[test]
+fn round7_promoted_yaml_title_escapes_link_brackets() {
+    let base = Url::parse("https://example.org/docs/guide.md").unwrap();
+    let md = "---\ntitle: \"Using callbacks[i](payload)\"\n---\n\nBody instructions.";
+
+    // Clean scope escapes brackets in synthesized `# ...` while keeping `doc.title` verbatim.
+    let doc = super::extract_document(md, &base, Some("text/markdown"), &ExtractOptions::default())
+        .unwrap();
+    assert_eq!(doc.title.as_deref(), Some("Using callbacks[i](payload)"));
+    assert!(
+        doc.content.starts_with(r"# Using callbacks\[i\](payload)"),
+        "{:?}",
+        doc.content
+    );
+
+    // `--find payload` finds 1 match (not swallowed as a Markdown link destination).
+    let found = super::extract_document(
+        md,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions {
+            find: Some("payload".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fr = found.find_result.as_ref().unwrap();
+    assert_eq!(fr.total_matches, 1, "{found:?}");
+    assert!(!fr.certified_absent, "{fr:?}");
+
+    // `--no-links` keeps `payload` intact in the promoted title.
+    let no_links = super::extract_document(
+        md,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions {
+            include_links: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        no_links.title.as_deref(),
+        Some("Using callbacks[i](payload)")
+    );
+    assert!(
+        no_links
+            .content
+            .starts_with(r"# Using callbacks\[i\](payload)"),
+        "{:?}",
+        no_links.content
+    );
+
+    // Full scope preserves raw frontmatter verbatim.
+    let full = super::extract_document(
+        md,
+        &base,
+        Some("text/markdown"),
+        &ExtractOptions {
+            scope: ExtractionScope::Full,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        full.content
+            .starts_with("---\ntitle: \"Using callbacks[i](payload)\"\n---"),
+        "{:?}",
+        full.content
     );
 }

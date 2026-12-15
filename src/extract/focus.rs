@@ -1473,6 +1473,7 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
     if fence.step(opening) != FenceLine::Opening {
         return None;
     }
+    let prefix = fence.closing_prefix().unwrap_or_default();
     let closing = lines.next_back()?;
     let capacity = budget.checked_sub(closing.len())?;
     let exact = query.trim().to_lowercase();
@@ -1530,6 +1531,8 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
     }
 
     let index = QueryTermIndex::new(terms);
+    let short_gap = format!("{prefix}// ...\n");
+    let truncated_marker = format!("{prefix}[... truncated]\n");
     let mut out = format!("{opening}\n");
     let mut previous: VecDeque<&str> = VecDeque::with_capacity(48);
     let mut through = 0;
@@ -1538,7 +1541,7 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
     'windows: for (i, line) in lines.enumerate() {
         let number = i + 1;
         let capacity = if number < line_count {
-            capacity.saturating_sub("[... truncated]\n".len())
+            capacity.saturating_sub(truncated_marker.len())
         } else {
             capacity
         };
@@ -1566,7 +1569,11 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
                     } else {
                         ""
                     };
-                    format!("// ... lines {}..{} ...{note}\n", delivered + 1, start - 1)
+                    format!(
+                        "{prefix}// ... lines {}..{} ...{note}\n",
+                        delivered + 1,
+                        start - 1
+                    )
                 } else {
                     String::new()
                 };
@@ -1579,8 +1586,8 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
                 }
                 if previous.pop_front().is_none() {
                     // Never imply continuity across omitted lines.
-                    if !gap.is_empty() && out.len() + "// ...\n".len() + line.len() < capacity {
-                        out.push_str("// ...\n");
+                    if !gap.is_empty() && out.len() + short_gap.len() + line.len() < capacity {
+                        out.push_str(&short_gap);
                         break;
                     }
                     through = 0;
@@ -1606,7 +1613,7 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
         return None;
     }
     if delivered < line_count {
-        out.push_str("[... truncated]\n");
+        out.push_str(&truncated_marker);
     }
     out.push_str(closing);
     Some(out)
@@ -2802,21 +2809,23 @@ impl MarkdownCodeTracker {
 
         if let Some(fence) = self.open_fence {
             let base = self.base_indent();
-            if !rest.is_empty()
-                && indent <= base + 3
-                && is_closing_fence_line(rest, fence.fence_char, fence.fence_len)
-            {
+            if !rest.is_empty() && indent < base {
                 self.open_fence = None;
+                self.pop_lists_above(indent);
+            } else {
+                if !rest.is_empty()
+                    && indent <= base + 3
+                    && is_closing_fence_line(rest, fence.fence_char, fence.fence_len)
+                {
+                    self.open_fence = None;
+                    self.in_paragraph = false;
+                    self.saw_blank = false;
+                    return CodeLineStep::code(CodeLineKind::FenceClosing);
+                }
                 self.in_paragraph = false;
                 self.saw_blank = false;
-                if indent < base {
-                    self.pop_lists_above(indent);
-                }
-                return CodeLineStep::code(CodeLineKind::FenceClosing);
+                return CodeLineStep::code(CodeLineKind::FenceBody);
             }
-            self.in_paragraph = false;
-            self.saw_blank = false;
-            return CodeLineStep::code(CodeLineKind::FenceBody);
         }
 
         if rest.is_empty() || line.trim().is_empty() {
@@ -3766,16 +3775,17 @@ fn bounded_single_match_region(
         .filter(|f| hit_start >= f.open_line_end);
     let fence_overhead = open_fence_info.as_ref().map(|f| {
         let open_line = &full_text[f.open_line_start..f.open_line_end];
+        let max_open_len = open_line.len() + f.closing_prefix.len();
         let close_line = format!("\n{}", f.closing_line());
-        (open_line, close_line)
+        (max_open_len, close_line)
     });
-    let (open_fence, close_fence) = match &fence_overhead {
-        Some((open, close)) if open.len() + close.len() + hit_len <= rem_budget => {
-            (*open, close.as_str())
+    let (use_open_fence, open_reserve, close_fence) = match &fence_overhead {
+        Some((max_open_len, close)) if max_open_len + close.len() + hit_len <= rem_budget => {
+            (true, *max_open_len, close.as_str())
         }
-        _ => ("", ""),
+        _ => (false, 0, ""),
     };
-    let body_budget = rem_budget.saturating_sub(open_fence.len() + close_fence.len());
+    let body_budget = rem_budget.saturating_sub(open_reserve + close_fence.len());
     let trailing_marker = "\n\n[... truncated]";
     let core_budget = if body_budget > trailing_marker.len() + hit_len + 16 {
         body_budget - trailing_marker.len()
@@ -3789,18 +3799,22 @@ fn bounded_single_match_region(
             start += nl + 1;
         }
     }
-    if let Some(ref f) = open_fence_info {
-        if !open_fence.is_empty() && start < f.open_line_end {
-            start = f.open_line_end;
+    if use_open_fence {
+        if let Some(ref f) = open_fence_info {
+            if start < f.open_line_end {
+                start = f.open_line_end;
+            }
         }
     }
     let mut end = full_text.floor_char_boundary(start.saturating_add(core_budget));
     if end < hit_end {
         end = hit_end;
         start = full_text.ceil_char_boundary(end.saturating_sub(core_budget));
-        if let Some(ref f) = open_fence_info {
-            if !open_fence.is_empty() && start < f.open_line_end {
-                start = f.open_line_end;
+        if use_open_fence {
+            if let Some(ref f) = open_fence_info {
+                if start < f.open_line_end {
+                    start = f.open_line_end;
+                }
             }
         }
     }
@@ -3813,9 +3827,17 @@ fn bounded_single_match_region(
         }
     }
     let end = end.max(start);
+    let open_fence = if use_open_fence {
+        open_fence_info
+            .as_ref()
+            .map(|f| super::markdown::reopen_fence_prefix(full_text, f, start))
+            .unwrap_or_default()
+    } else {
+        Cow::Borrowed("")
+    };
     let mut out = String::with_capacity(budget.min(full_text.len() + 32));
     out.push_str(&header_prefix);
-    out.push_str(open_fence);
+    out.push_str(&open_fence);
     let body_offset = out.len();
     out.push_str(&full_text[start..end]);
 
@@ -8939,5 +8961,226 @@ fn round6_blockquote_code_unified_fences_and_literal_focus() {
         vtt_focus.content.contains("cue_needle"),
         "{}",
         vtt_focus.content
+    );
+}
+
+#[test]
+fn round7_container_fences_and_list_underindent_termination() {
+    use super::{extract_document, ExtractOptions};
+    use crate::extract::markdown::open_fence_at;
+
+    let url = ::url::Url::parse("https://example.org/doc.md").unwrap();
+
+    // 1. Quoted fence `--focus payload --max-bytes 160` preserves `> ` on every synthetic marker,
+    //    keeps fences balanced, and keeps `callbacks[i](payload)` code-protected.
+    let mut quoted_focus_md = String::from("# Guide\n\n> ~~~js\n");
+    for i in 0..24 {
+        quoted_focus_md.push_str(&format!("> const before_{i} = {i};\n"));
+    }
+    quoted_focus_md.push_str("> callbacks[i](payload);\n");
+    for i in 0..24 {
+        quoted_focus_md.push_str(&format!("> const after_{i} = {i};\n"));
+    }
+    quoted_focus_md.push_str("> ~~~");
+
+    let focused = extract_document(
+        &quoted_focus_md,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            focus: Some("payload".into()),
+            max_bytes: Some(160),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        focused.content.len() <= 160,
+        "len={} content={:?}",
+        focused.content.len(),
+        focused.content
+    );
+    assert!(
+        open_fence_at(&focused.content, focused.content.len()).is_none(),
+        "unbalanced fence: {:?}",
+        focused.content
+    );
+    for line in focused.content.lines() {
+        if line.contains("// ...") || line.contains("[... truncated]") {
+            assert!(
+                line.starts_with("> "),
+                "synthetic marker missing quote prefix: {line:?} in {:?}",
+                focused.content
+            );
+        }
+    }
+    assert!(
+        markdown_visible_text_cow(&focused.content).contains("callbacks[i](payload)"),
+        "code protection lost: {:?}",
+        focused.content
+    );
+
+    // 2. Quoted fence `--find payload --max-bytes 400` on a long code line emits a balanced
+    //    quoted fence with `> ` on the resumed line and preserves code protection.
+    let quoted_long_md = format!(
+        "# Guide\n\n> ```js\n> const pad = \"{}\"; callbacks[i](payload); const tail = \"{}\";\n> ```",
+        "a".repeat(500),
+        "b".repeat(500),
+    );
+    let found = extract_document(
+        &quoted_long_md,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            find: Some("payload".into()),
+            max_bytes: Some(400),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fr = found.find_result.as_ref().unwrap();
+    assert_eq!(fr.total_matches, 1, "{found:?}");
+    assert!(found.content.len() <= 400, "{}", found.content.len());
+    assert!(
+        open_fence_at(&found.content, found.content.len()).is_none(),
+        "unbalanced fence: {:?}",
+        found.content
+    );
+    assert!(
+        found.content.contains("> ```js\n> "),
+        "missing resumed quote prefix: {:?}",
+        found.content
+    );
+    assert!(
+        markdown_visible_text_cow(&found.content).contains("callbacks[i](payload)"),
+        "code protection lost: {:?}",
+        found.content
+    );
+
+    // 3. Ordered and unordered list-item fences paginated mid-line via `--offset` preserve
+    //    list indentation on the resumed line and balance closing fences cleanly.
+    for (list_md, expected_prefix) in [
+        (
+            format!(
+                "- ```js\n  const pad = \"{}\"; callbacks[i](payload);\n  ```\n\nDone.",
+                "x".repeat(80)
+            ),
+            "- ```js\n  ",
+        ),
+        (
+            format!(
+                "1. ```js\n   const pad = \"{}\"; callbacks[i](payload);\n   ```\n\nDone.",
+                "x".repeat(80)
+            ),
+            "1. ```js\n   ",
+        ),
+    ] {
+        let mid = list_md.find("callbacks[i](payload)").unwrap();
+        let page = extract_document(
+            &list_md,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                offset: mid,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            page.content.starts_with(expected_prefix),
+            "expected prefix {expected_prefix:?}, got {:?}",
+            page.content
+        );
+        assert!(
+            open_fence_at(&page.content, page.content.len()).is_none(),
+            "unbalanced list fence: {:?}",
+            page.content
+        );
+        assert!(
+            markdown_visible_text_cow(&page.content).contains("callbacks[i](payload)"),
+            "code protection lost: {:?}",
+            page.content
+        );
+
+        let paged = extract_document(
+            &list_md,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                offset: mid,
+                max_bytes: Some(55),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(paged.content.len() <= 55, "{:?}", paged.content);
+        assert!(
+            open_fence_at(&paged.content, paged.content.len()).is_none(),
+            "unbalanced truncated list fence: {:?}",
+            paged.content
+        );
+    }
+
+    // 4. List-scoped fence terminates on non-blank underindent (Astra P1-1) so subsequent
+    //    headings and top-level fences are recognized properly, while blank lines remain inside
+    //    valid list-owned fences.
+    let underindent_md = "- ~~~js\n  a\n\n## Next\n\n~~~\nhandlers[i](payload)\n~~~";
+    let ui_find = extract_document(
+        underindent_md,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            find: Some("payload".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ui_fr = ui_find.find_result.as_ref().unwrap();
+    assert_eq!(ui_fr.total_matches, 1, "{ui_find:?}");
+    assert!(!ui_fr.certified_absent, "{ui_fr:?}");
+
+    let ui_nolinks = extract_document(
+        underindent_md,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            include_links: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        ui_nolinks.content.contains("handlers[i](payload)"),
+        "{:?}",
+        ui_nolinks.content
+    );
+    assert!(open_fence_at(&ui_nolinks.content, ui_nolinks.content.len()).is_none());
+
+    let valid_blank_in_list_fence = "- ~~~js\n  a\n\n  handlers[i](payload)\n  ~~~";
+    let blank_find = extract_document(
+        valid_blank_in_list_fence,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            find: Some("payload".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(blank_find.find_result.as_ref().unwrap().total_matches, 1);
+    let blank_nolinks = extract_document(
+        valid_blank_in_list_fence,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            include_links: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        blank_nolinks.content.contains("handlers[i](payload)"),
+        "{:?}",
+        blank_nolinks.content
     );
 }

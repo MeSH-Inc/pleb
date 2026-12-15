@@ -2138,18 +2138,7 @@ fn project_document(
                 if start < fence.open_line_end {
                     start = fence.open_line_end;
                 }
-                let open_line = &working_str[fence.open_line_start..fence.open_line_end];
-                if fence.closing_prefix.contains('>')
-                    && start > 0
-                    && working_str.as_bytes()[start - 1] != b'\n'
-                {
-                    fence_prefix = Some(std::borrow::Cow::Owned(format!(
-                        "{open_line}{}",
-                        fence.closing_prefix
-                    )));
-                } else {
-                    fence_prefix = Some(std::borrow::Cow::Borrowed(open_line));
-                }
+                fence_prefix = Some(markdown::reopen_fence_prefix(working_str, &fence, start));
             }
         }
     }

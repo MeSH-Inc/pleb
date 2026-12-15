@@ -362,18 +362,33 @@ struct CompactTableRow {
     all_empty: bool,
 }
 
+/// Build the reopening fence prefix when slicing into an active fenced code block at `start`.
+/// When `start` lands mid-line inside a container-nested fence (blockquote or list item),
+/// append `fence.closing_prefix` so the resumed line remains inside the enclosing container.
+pub(crate) fn reopen_fence_prefix<'a>(
+    text: &'a str,
+    fence: &ActiveOpenFence,
+    start: usize,
+) -> Cow<'a, str> {
+    let open_line = &text[fence.open_line_start..fence.open_line_end];
+    if !fence.closing_prefix.is_empty() && start > 0 && text.as_bytes()[start - 1] != b'\n' {
+        Cow::Owned(format!("{open_line}{}", fence.closing_prefix))
+    } else {
+        Cow::Borrowed(open_line)
+    }
+}
+
 /// Keep inner ATX headings below a level-two feed entry or PDF page.
 pub(crate) fn demote_nested_headings(md: &str) -> String {
     let mut out = String::with_capacity(md.len() + 32);
-    let mut fence = FenceTracker::default();
+    let mut code = MarkdownCodeTracker::default();
     let mut first = true;
     for line in md.lines() {
         if !first {
             out.push('\n');
         }
         first = false;
-        let is_outside = matches!(fence.step(line), FenceLine::Outside);
-        if is_outside {
+        if code.step_kind(line) == CodeLineKind::Text {
             let trimmed_start = line.trim_start();
             if let Some((level, _, title)) = split_atx_heading(trimmed_start) {
                 let demoted = usize::from((level + 2).min(6));
@@ -400,7 +415,7 @@ pub(super) fn compact_html_markdown(md: &str, full: bool) -> String {
 fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
     let mut out_lines: Vec<Cow<'_, str>> = Vec::new();
     let mut pending_table: Vec<CompactTableRow> = Vec::new();
-    let mut fence = FenceTracker::default();
+    let mut code = MarkdownCodeTracker::default();
     let mut blank_run = 0usize;
     let mut last_was_hr = false;
     let mut last_heading: Option<&str> = None;
@@ -502,8 +517,8 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
     };
 
     for raw_line in md.lines() {
-        let step = fence.step(raw_line);
-        if !matches!(step, FenceLine::Outside) {
+        let kind = code.step_kind(raw_line);
+        if kind.is_code() {
             flush_table(
                 &mut pending_table,
                 &mut out_lines,
@@ -514,7 +529,7 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
             last_was_hr = false;
             blank_run = 0;
             last_heading = None;
-            let kept = if matches!(step, FenceLine::Opening) {
+            let kept = if kind == CodeLineKind::FenceOpening {
                 raw_line.trim_end()
             } else {
                 raw_line
@@ -643,7 +658,6 @@ pub(super) fn is_thematic_break(line: &str, allow_setext_dash: bool) -> bool {
     };
     matches!(m, b'*' | b'-' | b'_')
         && !(m == b'-' && allow_setext_dash)
-        && t.as_bytes().last() == Some(&m)
         && t.bytes().all(|b| b == m || b.is_ascii_whitespace())
         && t.bytes().filter(|&b| b == m).count() >= 3
 }
@@ -852,5 +866,55 @@ impl FenceTracker {
 
     pub(crate) fn closing_fence(&self) -> Option<String> {
         self.0.active_open_fence().map(|f| f.closing_line())
+    }
+
+    pub(crate) fn closing_prefix(&self) -> Option<String> {
+        self.0.active_open_fence().map(|f| f.closing_prefix)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::{extract_document, ExtractOptions};
+    use url::Url;
+
+    #[test]
+    fn round7_compact_and_demote_preserve_indented_code_blocks() {
+        let url = Url::parse("https://example.org/code.md").unwrap();
+
+        // 1. Indented pipe-delimited code block survives `compact_markdown` with indentation
+        //    intact so `--find payload` still treats it as indented code (Astra P1-2).
+        let indented_pipe =
+            "Output:\n\n    | status   | result |\n    | ok       | callbacks[i](payload) |";
+        assert_eq!(compact_markdown(indented_pipe), indented_pipe);
+
+        let doc = extract_document(
+            indented_pipe,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                find: Some("payload".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fr = doc.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1, "{doc:?}");
+        assert!(!fr.certified_absent, "{fr:?}");
+        assert!(
+            doc.content
+                .contains("    | ok       | callbacks[i](payload) |"),
+            "{:?}",
+            doc.content
+        );
+
+        // 2. `demote_nested_headings` preserves `# comment` lines inside indented code blocks
+        //    while still demoting genuine ATX headings (Opus P2-9).
+        let with_indented_comment = "# Intro\n\n    # comment\n    x = 1\n\n## Details";
+        assert_eq!(
+            demote_nested_headings(with_indented_comment),
+            "### Intro\n\n    # comment\n    x = 1\n\n#### Details"
+        );
     }
 }

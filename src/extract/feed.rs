@@ -487,30 +487,45 @@ fn strip_list_marker_prefix(line: &str) -> &str {
     trimmed
 }
 
+fn strip_ascii_ci_suffix<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() >= suffix.len() {
+        let cut = s.len() - suffix.len();
+        if s.is_char_boundary(cut) && s[cut..].eq_ignore_ascii_case(suffix) {
+            return Some(&s[..cut]);
+        }
+    }
+    None
+}
+
 fn normalized_coverage_tokens(
     rendered: &str,
     markdown: bool,
     strip_teaser_tail: bool,
 ) -> Vec<String> {
+    const TEASER_SUFFIXES: &[&str] = &[
+        "[…]",
+        "[...]",
+        "[&#8230;]",
+        "[&#x2026;]",
+        "[&hellip;]",
+        "…",
+        "...",
+        "&#8230;",
+        "&#x2026;",
+        "&hellip;",
+    ];
     let visible = if markdown {
         super::focus::markdown_visible_text_cow(rendered)
     } else {
         std::borrow::Cow::Borrowed(rendered)
     };
-    let decoded: std::borrow::Cow<'_, str> = if visible.contains('&') {
-        std::borrow::Cow::Owned(decode_xml_entities(visible.as_ref()))
-    } else {
-        visible
-    };
-    let mut text = decoded.as_ref();
+    let mut text = visible.as_ref();
     if strip_teaser_tail {
         loop {
             let trimmed = text.trim_end();
-            let stripped = trimmed
-                .strip_suffix("[…]")
-                .or_else(|| trimmed.strip_suffix("[...]"))
-                .or_else(|| trimmed.strip_suffix('…'))
-                .or_else(|| trimmed.strip_suffix("..."));
+            let stripped = TEASER_SUFFIXES
+                .iter()
+                .find_map(|suffix| strip_ascii_ci_suffix(trimmed, suffix));
             match stripped {
                 Some(rest) if rest.len() < text.len() => text = rest,
                 _ => break,
@@ -520,27 +535,7 @@ fn normalized_coverage_tokens(
     let mut tokens = Vec::new();
     for line in text.lines() {
         let content = strip_list_marker_prefix(line);
-        let mut start = None;
-        for (idx, ch) in content.char_indices() {
-            if ch.is_alphanumeric() {
-                start.get_or_insert(idx);
-            } else if let Some(s) = start.take() {
-                let word = &content[s..idx];
-                tokens.push(if word.is_ascii() {
-                    word.to_ascii_lowercase()
-                } else {
-                    word.to_lowercase()
-                });
-            }
-        }
-        if let Some(s) = start {
-            let word = &content[s..];
-            tokens.push(if word.is_ascii() {
-                word.to_ascii_lowercase()
-            } else {
-                word.to_lowercase()
-            });
-        }
+        tokens.extend(content.split_whitespace().map(str::to_ascii_lowercase));
     }
     tokens
 }
@@ -2928,6 +2923,157 @@ More details.</content>
         )
         .unwrap();
         assert_eq!(linked_find.find_result.as_ref().unwrap().total_matches, 1);
+    }
+
+    #[test]
+    fn round7_coverage_tokens_preserve_punctuation_ascii_case_and_teaser_entities() {
+        let url = Url::parse("https://blog.example.org/feed.xml").unwrap();
+
+        // 1. Punctuation (`C++` vs `C`) is preserved so `summary` is not falsely dropped.
+        let json_cpp = serde_json::json!({
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Code",
+            "items": [{
+                "id": "1",
+                "title": "Guide",
+                "content_html": "<p>Learn C programming</p>",
+                "summary": "Learn C++ programming"
+            }]
+        })
+        .to_string();
+        let cpp_ord = extract_feed(
+            &json_cpp,
+            &url,
+            Some("application/feed+json"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(cpp_ord.source_incomplete, "{cpp_ord:?}");
+        let cpp_find = crate::extract::extract_document(
+            &json_cpp,
+            &url,
+            Some("application/feed+json"),
+            &ExtractOptions {
+                find: Some("C++".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cpp_fr = cpp_find.find_result.as_ref().unwrap();
+        assert_eq!(cpp_fr.total_matches, 1, "{cpp_find:?}");
+        assert!(!cpp_fr.certified_absent, "{cpp_fr:?}");
+
+        // 2. ASCII apostrophe (`can't`) vs curly apostrophe (`&#8217;` -> `’`) is preserved.
+        let rss_apostrophe = r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Blog</title>
+    <item>
+      <title>Sync</title>
+      <description>We can't ship offline sync yet.</description>
+      <content:encoded>&lt;p&gt;We can&#8217;t ship offline sync yet.&lt;/p&gt;</content:encoded>
+    </item>
+  </channel>
+</rss>"#;
+        let apo_ord = extract_feed(
+            rss_apostrophe,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(apo_ord.source_incomplete, "{apo_ord:?}");
+        let apo_find = crate::extract::extract_document(
+            rss_apostrophe,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions {
+                find: Some("can't".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let apo_fr = apo_find.find_result.as_ref().unwrap();
+        assert_eq!(apo_fr.total_matches, 1, "{apo_find:?}");
+        assert!(!apo_fr.certified_absent, "{apo_fr:?}");
+
+        // 3. Range dash (`2020-2024` vs `2020–2024`) and non-ASCII case (`Ärger` vs `ärger`)
+        //    are never collapsed during coverage deduplication.
+        for (summary, content_html, query, expected_matches) in [
+            (
+                "Roadmap 2020-2024",
+                "<p>Roadmap 2020–2024</p>",
+                "2020-2024",
+                1,
+            ),
+            ("Ärger im System", "<p>ärger im System</p>", "Ärger", 2),
+        ] {
+            let body = serde_json::json!({
+                "version": "https://jsonfeed.org/version/1.1",
+                "title": "Notes",
+                "items": [{
+                    "id": "1",
+                    "title": "Note",
+                    "summary": summary,
+                    "content_html": content_html
+                }]
+            })
+            .to_string();
+            let ord = extract_feed(
+                &body,
+                &url,
+                Some("application/feed+json"),
+                &ExtractOptions::default(),
+            )
+            .unwrap();
+            assert!(ord.source_incomplete, "query={query} {ord:?}");
+            let found = crate::extract::extract_document(
+                &body,
+                &url,
+                Some("application/feed+json"),
+                &ExtractOptions {
+                    find: Some(query.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let fr = found.find_result.as_ref().unwrap();
+            assert_eq!(
+                fr.total_matches, expected_matches,
+                "query={query} {found:?}"
+            );
+            assert!(!fr.certified_absent, "query={query} {fr:?}");
+            assert!(found.content.contains(summary), "query={query} {found:?}");
+        }
+
+        // 4. Case-insensitive hex/named ellipsis teaser suffixes still deduplicate cleanly.
+        for teaser in [
+            "<![CDATA[We shipped offline sync for mobile clients [&#x2026;]]]>",
+            "<![CDATA[We shipped offline sync for mobile clients [&#X2026;]]]>",
+            "<![CDATA[We shipped offline sync for mobile clients &HELLIP;]]>",
+        ] {
+            let rss = format!(
+                r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>WP Blog</title>
+    <item>
+      <title>Sync</title>
+      <description>{teaser}</description>
+      <content:encoded>&lt;p&gt;We shipped &lt;strong&gt;offline sync&lt;/strong&gt; for mobile clients across iOS and Android.&lt;/p&gt;</content:encoded>
+    </item>
+  </channel>
+</rss>"#
+            );
+            let ord = extract_feed(
+                &rss,
+                &url,
+                Some("application/rss+xml"),
+                &ExtractOptions::default(),
+            )
+            .unwrap();
+            assert!(!ord.source_incomplete, "teaser={teaser:?} {ord:?}");
+        }
     }
 }
 
