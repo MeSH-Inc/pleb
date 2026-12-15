@@ -10,37 +10,53 @@ const MAX_FEED_ITEMS: usize = 50;
 const MAX_FEED_EXCERPT_BYTES: usize = 360;
 const MAX_XML_DEPTH: usize = 64;
 
-pub fn is_feed_document(mime: Option<&str>, body: &str) -> bool {
-    match mime {
-        Some(
-            "application/rss+xml"
-            | "application/atom+xml"
-            | "application/rdf+xml"
-            | "application/feed+json",
-        ) => true,
-        Some("application/xml" | "text/xml") => detect_xml_feed_root(body).is_some(),
-        Some("application/json") => parse_json_feed(body, 0, true).is_some(),
-        _ => false,
-    }
-}
-
 /// Returns `true` only when `body` actually parses as a supported XML (RSS/Atom/RDF,
 /// with an explicitly closed root element) or JSON Feed for the given `Content-Type`
 /// header (or when `content_type` is absent).
 pub(crate) fn is_parseable_feed(body: &str, content_type: Option<&str>) -> bool {
     let mime = super::extract_mime(content_type);
     match mime.as_deref() {
-        Some("application/feed+json") => parse_json_feed(body, 1, false).is_some(),
-        Some("application/json") => parse_json_feed(body, 1, true).is_some(),
+        Some("application/feed+json") => parse_json_feed(body, 0, false).is_some(),
+        Some("application/json") => parse_json_feed(body, 0, true).is_some(),
         Some(
             "application/rss+xml"
             | "application/atom+xml"
             | "application/rdf+xml"
             | "application/xml"
             | "text/xml",
-        ) => parse_xml_feed(body, 1, true).is_some(),
-        None => parse_xml_feed(body, 1, true).is_some() || parse_json_feed(body, 1, true).is_some(),
+        ) => is_parseable_xml_feed(body),
+        None => is_parseable_xml_feed(body) || parse_json_feed(body, 0, true).is_some(),
         _ => false,
+    }
+}
+
+fn extract_feed_inner(
+    body: &str,
+    page_url: &Url,
+    mime: Option<&str>,
+    options: &ExtractOptions,
+    fallback_plain: bool,
+) -> Option<ExtractedDocument> {
+    let passthrough =
+        options.scope == ExtractionScope::Full || options.format == OutputFormat::Html;
+    if passthrough && fallback_plain {
+        return Some(ExtractedDocument::plain(None, body.to_string(), false));
+    }
+    let limit = if passthrough {
+        0
+    } else {
+        options.max_entries.unwrap_or(MAX_FEED_ITEMS)
+    };
+    let parsed = match mime {
+        Some("application/feed+json") => parse_json_feed(body, limit, false),
+        Some("application/json") => parse_json_feed(body, limit, true),
+        _ => parse_xml_feed(body, limit),
+    };
+    match parsed {
+        Some(_) if passthrough => Some(ExtractedDocument::plain(None, body.to_string(), false)),
+        Some(feed) => Some(render_parsed_feed(feed, page_url, options)),
+        None if fallback_plain => Some(ExtractedDocument::plain(None, body.to_string(), false)),
+        None => None,
     }
 }
 
@@ -52,35 +68,24 @@ pub(super) fn try_extract_feed(
     mime: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<Option<ExtractedDocument>> {
-    match mime {
+    let fallback_plain = match mime {
         Some(
             "application/rss+xml"
             | "application/atom+xml"
             | "application/rdf+xml"
             | "application/feed+json",
-        ) => Ok(Some(extract_feed(body, page_url, mime, options)?)),
-        Some("application/xml" | "text/xml") if detect_xml_feed_root(body).is_some() => {
-            Ok(Some(extract_feed(body, page_url, mime, options)?))
-        }
-        Some("application/json") => {
-            let passthrough =
-                options.scope == ExtractionScope::Full || options.format == OutputFormat::Html;
-            let limit = if passthrough {
-                0
-            } else {
-                options.max_entries.unwrap_or(MAX_FEED_ITEMS)
-            };
-            let Some(feed) = parse_json_feed(body, limit, true) else {
-                return Ok(None);
-            };
-            Ok(Some(if passthrough {
-                ExtractedDocument::plain(None, body.to_string(), false)
-            } else {
-                render_parsed_feed(feed, page_url, options)
-            }))
-        }
-        _ => Ok(None),
-    }
+        ) => true,
+        Some("application/xml" | "text/xml") if detect_xml_feed_root(body).is_some() => true,
+        Some("application/json") => false,
+        _ => return Ok(None),
+    };
+    Ok(extract_feed_inner(
+        body,
+        page_url,
+        mime,
+        options,
+        fallback_plain,
+    ))
 }
 
 pub fn extract_feed(
@@ -89,21 +94,8 @@ pub fn extract_feed(
     mime: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
-    if options.scope == ExtractionScope::Full || options.format == OutputFormat::Html {
-        return Ok(ExtractedDocument::plain(None, body.to_string(), false));
-    }
-
-    let limit = options.max_entries.unwrap_or(MAX_FEED_ITEMS);
-    let parsed = match mime {
-        Some("application/feed+json") => parse_json_feed(body, limit, false),
-        Some("application/json") => parse_json_feed(body, limit, true),
-        _ => parse_xml_feed(body, limit, false),
-    };
-
-    Ok(match parsed {
-        Some(feed) => render_parsed_feed(feed, page_url, options),
-        None => ExtractedDocument::plain(None, body.to_string(), false),
-    })
+    Ok(extract_feed_inner(body, page_url, mime, options, true)
+        .expect("fallback_plain always yields a document"))
 }
 
 fn render_parsed_feed(
@@ -194,7 +186,7 @@ fn render_parsed_feed(
     // warrants a warning, even if the user also supplied an entry cap.
     let warning = warning.filter(|_| clipped || options.max_entries.is_none());
     let mut doc = ExtractedDocument::plain(feed.title, rendered, truncated).with_warning(warning);
-    doc.source_incomplete |= any_omitted;
+    doc.source_incomplete |= feed.incomplete || any_omitted;
     if !options.outline {
         doc.feed_ends = Some(ends);
         doc.next_offset = resume;
@@ -255,6 +247,7 @@ pub(super) fn project(
         budget = options.max_bytes.unwrap_or(focus::DEFAULT_FOCUS_MAX_BYTES);
         let terms: std::collections::HashSet<_> = focus::scoring_terms(query).into_iter().collect();
         let phrase = focus::priority_phrase(query);
+        let is_markdown = options.format == OutputFormat::Markdown;
         let mut best = 0;
         for (mask, (_, part)) in masks.iter_mut().zip(&parts) {
             *mask = 0;
@@ -267,12 +260,12 @@ pub(super) fn project(
                 p.contains(' ')
                     && p.split_whitespace().any(|word| {
                         focus::atomic_identifier(word)
-                            && focus::phrase_span(part, Some(word)).is_some()
+                            && focus::phrase_span_for_mode(part, Some(word), is_markdown).is_some()
                     })
             }) {
                 *mask = 1;
             }
-            if focus::phrase_span(part, phrase.as_deref()).is_some() {
+            if focus::phrase_span_for_mode(part, phrase.as_deref(), is_markdown).is_some() {
                 *mask = 2;
             } else if phrase.as_deref().is_some_and(focus::atomic_identifier) {
                 *mask = 0;
@@ -363,6 +356,7 @@ struct ParsedFeed {
     description: Option<String>,
     items: Vec<FeedItem>,
     total_entries: usize,
+    incomplete: bool,
 }
 
 struct FeedItem {
@@ -373,6 +367,7 @@ struct FeedItem {
     content: Option<FeedBody>,
 }
 
+#[derive(PartialEq, Eq)]
 enum FeedBody {
     Html(String),
     Plain(String),
@@ -452,17 +447,27 @@ fn select_and_render_item_body(
         (item.summary.as_ref(), item.content.as_ref())
     };
     let primary_rendered = primary.map(&mut render).unwrap_or_default();
-    if !primary_rendered.is_empty() {
-        let omitted_full = !prefer_full_body
-            && secondary.is_some_and(|full| {
-                let full_rendered = render(full);
-                !full_rendered.is_empty()
-                    && full_rendered != primary_rendered
-                    && !primary_rendered.contains(full_rendered.as_str())
-            });
-        return (primary_rendered, omitted_full);
+    if primary_rendered.is_empty() {
+        return (secondary.map(render).unwrap_or_default(), false);
     }
-    (secondary.map(render).unwrap_or_default(), false)
+    let Some(other) = secondary else {
+        return (primary_rendered, false);
+    };
+    if primary == Some(other) {
+        return (primary_rendered, false);
+    }
+    let other_rendered = render(other);
+    if other_rendered.is_empty()
+        || other_rendered == primary_rendered
+        || primary_rendered.contains(other_rendered.as_str())
+    {
+        return (primary_rendered, false);
+    }
+    if prefer_full_body {
+        (format!("{other_rendered}\n\n{primary_rendered}"), false)
+    } else {
+        (primary_rendered, true)
+    }
 }
 
 fn render_feed_markdown(
@@ -696,7 +701,42 @@ fn parse_json_feed(body: &str, limit: usize, require_version: bool) -> Option<Pa
         title,
         description,
         items,
+        incomplete: false,
     })
+}
+
+fn find_xml_decl_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 2usize;
+    let mut in_subset = false;
+    let mut quote: Option<u8> = None;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if in_subset && bytes[i..].starts_with(b"<!--") {
+            let end = s[i + 4..].find("-->")?;
+            i += 4 + end + 3;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'[' if !in_subset => in_subset = true,
+            b']' if in_subset && depth == 0 => in_subset = false,
+            b'<' if in_subset => depth += 1,
+            b'>' if in_subset && depth > 0 => depth -= 1,
+            b'>' if !in_subset => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn detect_xml_feed_root(body: &str) -> Option<&'static str> {
@@ -714,7 +754,7 @@ fn detect_xml_feed_root(body: &str) -> Option<&'static str> {
             .get(..9)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
         {
-            let end = s.find('>')?;
+            let end = find_xml_decl_end(s)?;
             s = &s[end + 1..];
         } else {
             break;
@@ -734,49 +774,58 @@ fn detect_xml_feed_root(body: &str) -> Option<&'static str> {
     }
 }
 
-fn parse_xml_feed(body: &str, limit: usize, require_explicit_close: bool) -> Option<ParsedFeed> {
+fn is_parseable_xml_feed(body: &str) -> bool {
+    let Some(expected) = detect_xml_feed_root(body) else {
+        return false;
+    };
+    let Some(parsed) = parse_xml_root(body, true) else {
+        return false;
+    };
+    parsed.closed_explicitly
+        && parsed.root.name.eq_ignore_ascii_case(expected)
+        && (expected != "rss" || parsed.root.child("channel").is_some())
+}
+
+fn parse_xml_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
     detect_xml_feed_root(body)?;
-    let (root, closed_explicitly) = parse_xml_root(body)?;
-    if require_explicit_close && !closed_explicitly {
-        return None;
-    }
+    let XmlParseResult {
+        root, incomplete, ..
+    } = parse_xml_root(body, false)?;
     let root_name = root.name.to_ascii_lowercase();
 
     if root_name == "rss" {
         let channel = root.child("channel")?;
-        return Some(parse_rss_channel(channel, channel, limit));
+        return Some(parse_rss_channel(channel, channel, limit, incomplete));
     }
 
     if root_name == "rdf:rdf" {
         let channel = root.child("channel").unwrap_or(&root);
-        return Some(parse_rss_channel(channel, &root, limit));
+        return Some(parse_rss_channel(channel, &root, limit, incomplete));
     }
 
     if root_name == "feed" {
         let title = root
             .child_text("title")
-            .map(collapse_inline)
+            .map(|s| collapse_inline(&s))
             .filter(|s| !s.is_empty());
         let description = root
             .child_text("subtitle")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let mut items = Vec::new();
         for entry in root.children_named("entry").take(limit) {
             let item_title = entry
                 .child_text("title")
-                .map(collapse_inline)
+                .map(|s| collapse_inline(&s))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Untitled".to_string());
             let link = extract_atom_link(entry);
             let published = entry
                 .child_text("published")
                 .or_else(|| entry.child_text("updated"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let summary = entry.child("summary").and_then(extract_atom_body);
             let content = entry.child("content").and_then(extract_atom_body);
 
@@ -794,6 +843,7 @@ fn parse_xml_feed(body: &str, limit: usize, require_explicit_close: bool) -> Opt
             title,
             description,
             items,
+            incomplete,
         });
     }
 
@@ -804,36 +854,36 @@ fn parse_rss_channel(
     channel: &XmlElement,
     item_container: &XmlElement,
     limit: usize,
+    incomplete: bool,
 ) -> ParsedFeed {
     let title = channel
         .child_text("title")
-        .map(collapse_inline)
+        .map(|s| collapse_inline(&s))
         .filter(|s| !s.is_empty());
     let description = channel
         .child_text("description")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let mut items = Vec::new();
     for item in item_container.children_named("item").take(limit) {
         let item_title = item
             .child_text("title")
-            .map(collapse_inline)
+            .map(|s| collapse_inline(&s))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Untitled".to_string());
         let link = item
             .child_text("link")
-            .map(str::trim)
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
             .or_else(|| {
                 item.child("guid").and_then(|g| {
                     let is_perm = g
                         .attr("isPermaLink")
                         .map(|v| !v.eq_ignore_ascii_case("false"))
                         .unwrap_or(true);
-                    let txt = g.text.trim();
+                    let raw = g.text();
+                    let txt = raw.trim();
                     (is_perm && (txt.starts_with("http://") || txt.starts_with("https://")))
                         .then(|| txt.to_string())
                 })
@@ -843,16 +893,15 @@ fn parse_rss_channel(
             .or_else(|| item.child_text("dc:date"))
             .or_else(|| item.child_text("published"))
             .or_else(|| item.child_text("updated"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let content = item
             .child_text("content:encoded")
             .filter(|s| !s.trim().is_empty())
             .or_else(|| item.child_text("description"))
-            .map(str::trim)
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .map(|s| FeedBody::Html(s.to_owned()));
+            .map(FeedBody::Html);
 
         items.push(FeedItem {
             title: item_title,
@@ -868,17 +917,86 @@ fn parse_rss_channel(
         title,
         description,
         items,
+        incomplete,
+    }
+}
+
+fn push_html_escaped(out: &mut String, s: &str, attr: bool) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attr => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn serialize_xhtml_nodes(nodes: &[XmlNode], out: &mut String) {
+    for node in nodes {
+        match node {
+            XmlNode::Text(text) => push_html_escaped(out, text, false),
+            XmlNode::Element(el) => {
+                let tag = el
+                    .name
+                    .rsplit_once(':')
+                    .map_or(el.name.as_str(), |(_, local)| local);
+                out.push('<');
+                out.push_str(tag);
+                for (k, v) in &el.attrs {
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    push_html_escaped(out, v, true);
+                    out.push('"');
+                }
+                let is_void = matches!(
+                    tag.to_ascii_lowercase().as_str(),
+                    "area"
+                        | "base"
+                        | "br"
+                        | "col"
+                        | "embed"
+                        | "hr"
+                        | "img"
+                        | "input"
+                        | "link"
+                        | "meta"
+                        | "param"
+                        | "source"
+                        | "track"
+                        | "wbr"
+                );
+                out.push('>');
+                if !(el.nodes.is_empty() && is_void) {
+                    serialize_xhtml_nodes(&el.nodes, out);
+                    out.push_str("</");
+                    out.push_str(tag);
+                    out.push('>');
+                }
+            }
+        }
     }
 }
 
 fn extract_atom_body(el: &XmlElement) -> Option<FeedBody> {
-    let raw = el.text.trim();
+    let kind = el.attr("type").map(str::trim);
+    let is_plain = kind.is_some_and(|t| t.eq_ignore_ascii_case("text"));
+    if el.has_child_elements()
+        && (kind.is_some_and(|t| t.eq_ignore_ascii_case("xhtml"))
+            || (!is_plain && el.text().trim().is_empty()))
+    {
+        let mut html = String::new();
+        serialize_xhtml_nodes(&el.nodes, &mut html);
+        let trimmed = html.trim();
+        return (!trimmed.is_empty()).then(|| FeedBody::Html(trimmed.to_string()));
+    }
+    let text = el.text();
+    let raw = text.trim();
     if raw.is_empty() {
         return None;
     }
-    let is_plain = el
-        .attr("type")
-        .is_some_and(|t| t.eq_ignore_ascii_case("text"));
     Some(if is_plain {
         FeedBody::Plain(raw.to_string())
     } else {
@@ -903,28 +1021,69 @@ fn extract_atom_link(entry: &XmlElement) -> Option<String> {
     fallback
 }
 
+enum XmlNode {
+    Text(String),
+    Element(XmlElement),
+}
+
 struct XmlElement {
     name: String,
     attrs: Vec<(String, String)>,
-    text: String,
-    children: Vec<XmlElement>,
+    nodes: Vec<XmlNode>,
 }
 
 impl XmlElement {
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(XmlNode::Text(existing)) = self.nodes.last_mut() {
+            existing.push_str(text);
+        } else {
+            self.nodes.push(XmlNode::Text(text.to_string()));
+        }
+    }
+
     fn child(&self, name: &str) -> Option<&XmlElement> {
-        self.children
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(name))
+        self.nodes.iter().find_map(|n| match n {
+            XmlNode::Element(c) if c.name.eq_ignore_ascii_case(name) => Some(c),
+            _ => None,
+        })
     }
 
     fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a XmlElement> {
-        self.children
-            .iter()
-            .filter(move |c| c.name.eq_ignore_ascii_case(name))
+        self.nodes.iter().filter_map(move |n| match n {
+            XmlNode::Element(c) if c.name.eq_ignore_ascii_case(name) => Some(c),
+            _ => None,
+        })
     }
 
-    fn child_text(&self, name: &str) -> Option<&str> {
-        self.child(name).map(|c| c.text.as_str())
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        let mut iter = self.nodes.iter().filter_map(|n| match n {
+            XmlNode::Text(t) => Some(t.as_str()),
+            XmlNode::Element(_) => None,
+        });
+        let Some(first) = iter.next() else {
+            return std::borrow::Cow::Borrowed("");
+        };
+        let Some(second) = iter.next() else {
+            return std::borrow::Cow::Borrowed(first);
+        };
+        let mut out = String::with_capacity(first.len() + second.len());
+        out.push_str(first);
+        out.push_str(second);
+        for part in iter {
+            out.push_str(part);
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
+    fn child_text(&self, name: &str) -> Option<std::borrow::Cow<'_, str>> {
+        self.child(name).map(XmlElement::text)
+    }
+
+    fn has_child_elements(&self) -> bool {
+        self.nodes.iter().any(|n| matches!(n, XmlNode::Element(_)))
     }
 
     fn attr(&self, name: &str) -> Option<&str> {
@@ -935,13 +1094,33 @@ impl XmlElement {
     }
 }
 
-fn parse_xml_root(input: &str) -> Option<(XmlElement, bool)> {
+struct XmlParseResult {
+    root: XmlElement,
+    closed_explicitly: bool,
+    incomplete: bool,
+}
+
+fn push_child_node(stack: &mut [XmlElement], child: XmlElement, validate_only: bool) {
+    let depth = stack.len();
+    if let Some(parent) = stack.last_mut() {
+        if !validate_only
+            || (depth == 1
+                && child.name.eq_ignore_ascii_case("channel")
+                && parent.child("channel").is_none())
+        {
+            parent.nodes.push(XmlNode::Element(child));
+        }
+    }
+}
+
+fn parse_xml_root(input: &str, validate_only: bool) -> Option<XmlParseResult> {
     let mut pos = 0usize;
     let s = input.trim_start_matches('\u{FEFF}');
     let bytes = s.as_bytes();
     let mut stack: Vec<XmlElement> = Vec::new();
     let mut root: Option<XmlElement> = None;
     let mut closed_explicitly = false;
+    let mut incomplete = false;
 
     while pos < bytes.len() {
         if bytes[pos] == b'<' {
@@ -951,17 +1130,21 @@ fn parse_xml_root(input: &str) -> Option<(XmlElement, bool)> {
                     pos += end + 3;
                     continue;
                 }
+                incomplete = true;
                 break;
             }
             if rest.starts_with("<![CDATA[") {
                 let content_start = pos + 9;
                 if let Some(end) = s[content_start..].find("]]>") {
-                    if let Some(top) = stack.last_mut() {
-                        top.text.push_str(&s[content_start..content_start + end]);
+                    if !validate_only {
+                        if let Some(top) = stack.last_mut() {
+                            top.push_text(&s[content_start..content_start + end]);
+                        }
                     }
                     pos = content_start + end + 3;
                     continue;
                 }
+                incomplete = true;
                 break;
             }
             if rest.starts_with("<?") {
@@ -969,17 +1152,20 @@ fn parse_xml_root(input: &str) -> Option<(XmlElement, bool)> {
                     pos += end + 2;
                     continue;
                 }
+                incomplete = true;
                 break;
             }
             if rest.starts_with("<!") {
-                if let Some(end) = rest.find('>') {
+                if let Some(end) = find_xml_decl_end(rest) {
                     pos += end + 1;
                     continue;
                 }
+                incomplete = true;
                 break;
             }
             if rest.starts_with("</") {
                 let Some(end) = rest.find('>') else {
+                    incomplete = true;
                     break;
                 };
                 let close_name = rest[2..end].trim();
@@ -989,24 +1175,30 @@ fn parse_xml_root(input: &str) -> Option<(XmlElement, bool)> {
                     .iter()
                     .rposition(|el| el.name.eq_ignore_ascii_case(close_name))
                 {
+                    if idx + 1 < stack.len() {
+                        incomplete = true;
+                    }
                     while stack.len() > idx {
                         let finished = stack.pop().unwrap();
-                        if let Some(parent) = stack.last_mut() {
-                            parent.children.push(finished);
-                        } else {
+                        if stack.is_empty() {
                             root = Some(finished);
+                        } else {
+                            push_child_node(&mut stack, finished, validate_only);
                         }
                     }
                     if root.is_some() {
                         closed_explicitly = true;
                         break;
                     }
+                } else {
+                    incomplete = true;
                 }
                 continue;
             }
 
             // Opening or self-closing tag.
             let Some(tag_end_rel) = find_tag_end(rest) else {
+                incomplete = true;
                 break;
             };
             let tag_inner = &rest[1..tag_end_rel];
@@ -1016,49 +1208,70 @@ fn parse_xml_root(input: &str) -> Option<(XmlElement, bool)> {
                 Some(stripped) => (stripped.trim_end(), true),
                 None => (tag_inner, false),
             };
-            let Some((name, attrs)) = parse_tag_name_and_attrs(tag_body) else {
-                continue;
+            let (name, attrs) = if validate_only {
+                let trimmed = tag_body.trim();
+                if trimmed.is_empty() {
+                    incomplete = true;
+                    continue;
+                }
+                let name_end = trimmed
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .unwrap_or(trimmed.len());
+                (trimmed[..name_end].to_string(), Vec::new())
+            } else {
+                let Some(parsed) = parse_tag_name_and_attrs(tag_body) else {
+                    incomplete = true;
+                    continue;
+                };
+                parsed
             };
             let el = XmlElement {
                 name,
                 attrs,
-                text: String::new(),
-                children: Vec::new(),
+                nodes: Vec::new(),
             };
             if self_closing {
-                if let Some(parent) = stack.last_mut() {
-                    parent.children.push(el);
-                } else {
+                if stack.is_empty() {
                     root = Some(el);
                     break;
                 }
+                push_child_node(&mut stack, el, validate_only);
             } else if stack.len() < MAX_XML_DEPTH {
                 stack.push(el);
+            } else {
+                incomplete = true;
             }
         } else {
             let next_lt = s[pos..]
                 .find('<')
                 .map(|rel| pos + rel)
                 .unwrap_or(bytes.len());
-            if let Some(top) = stack.last_mut() {
-                let decoded = decode_xml_entities(&s[pos..next_lt]);
-                top.text.push_str(&decoded);
+            if !validate_only {
+                if let Some(top) = stack.last_mut() {
+                    let decoded = decode_xml_entities(&s[pos..next_lt]);
+                    top.push_text(&decoded);
+                }
             }
             pos = next_lt;
         }
     }
 
-    if root.is_none() {
+    if root.is_none() && !stack.is_empty() {
+        incomplete = true;
         while let Some(finished) = stack.pop() {
-            if let Some(parent) = stack.last_mut() {
-                parent.children.push(finished);
-            } else {
+            if stack.is_empty() {
                 root = Some(finished);
+            } else {
+                push_child_node(&mut stack, finished, validate_only);
             }
         }
     }
 
-    root.map(|el| (el, closed_explicitly))
+    root.map(|root| XmlParseResult {
+        root,
+        closed_explicitly,
+        incomplete,
+    })
 }
 
 pub(crate) fn find_tag_end(rest: &str) -> Option<usize> {
@@ -1287,7 +1500,7 @@ mod tests {
         // Byte 9 falls inside '語' (bytes 7..10); previously panicked on &s[..9].
         let xml = "<日本語>hi</日本語>";
         assert_eq!(detect_xml_feed_root(xml), None);
-        assert!(!is_feed_document(Some("application/xml"), xml));
+        assert!(!is_parseable_feed(xml, Some("application/xml")));
 
         let xml2 = "<ééééé/>";
         assert_eq!(detect_xml_feed_root(xml2), None);
@@ -1538,7 +1751,117 @@ mod tests {
             let fr_abs = absent.find_result.as_ref().unwrap();
             assert_eq!(fr_abs.total_matches, 0, "{mime}");
             assert!(fr_abs.complete && fr_abs.certified_absent, "{mime}");
+
+            // `--find` also retains distinct summary text alongside full content so it never
+            // falsely certifies text absent that ordinary extraction shows.
+            let found_summary = crate::extract::extract_document(
+                body,
+                &url,
+                Some(mime),
+                &ExtractOptions {
+                    find: Some("Short summary about locks.".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let fr_sum = found_summary.find_result.as_ref().unwrap();
+            assert_eq!(fr_sum.total_matches, 1, "{mime}");
+            assert!(fr_sum.complete && !fr_sum.certified_absent, "{mime}");
         }
+    }
+
+    #[test]
+    fn xml_dtd_subset_incomplete_recovery_and_atom_xhtml_support() {
+        let url = Url::parse("https://example.org/feed.xml").unwrap();
+
+        // 1. Inline DOCTYPE internal DTD subset is skipped cleanly by both root detection and parsing.
+        let dtd_rss = r#"<?xml version="1.0"?>
+<!DOCTYPE rss [<!ENTITY nbsp "&#160;"> <!ENTITY gt ">">]>
+<rss version="2.0"><channel><title>DTD Feed</title><item><title>Alpha</title><description>Body text.</description></item></channel></rss>"#;
+        assert_eq!(detect_xml_feed_root(dtd_rss), Some("rss"));
+        assert!(is_parseable_feed(dtd_rss, Some("application/xml")));
+        let dtd_doc = extract_feed(
+            dtd_rss,
+            &url,
+            Some("application/xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(!dtd_doc.source_incomplete);
+        assert!(dtd_doc.content.contains("Alpha") && dtd_doc.content.contains("Body text."));
+
+        // 2. Truncated/unclosed CDATA or unclosed tags mark `source_incomplete` so `--find`
+        //    never certifies absence on recovered XML feeds.
+        for broken in [
+            "<rss><channel><item><title>A</title><description><![CDATA[unfinished",
+            "<rss><channel><item><title>A</title><description>ok</item></channel></rss>",
+            "<rss><channel><item><title>A</title></item></channel>",
+        ] {
+            let doc = crate::extract::extract_document(
+                broken,
+                &url,
+                Some("application/rss+xml"),
+                &ExtractOptions {
+                    find: Some("missing_token".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(doc.source_incomplete, "broken={broken}");
+            let fr = doc.find_result.as_ref().unwrap();
+            assert_eq!(fr.total_matches, 0);
+            assert!(!fr.certified_absent, "broken={broken}");
+        }
+
+        // 3. Atom `<content type="xhtml">` and `<summary type="xhtml">` preserve nested tags,
+        //    attributes, and mixed-content document order.
+        let xhtml_atom = r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>XHTML Feed</title>
+  <entry>
+    <title>Post</title>
+    <summary type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Summary <em>lead</em>.</p></div></summary>
+    <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Before <strong>needle</strong> and <a href="https://example.org/doc">link</a> after.</p></div></content>
+  </entry>
+</feed>"#;
+        let xhtml_ordinary = extract_feed(
+            xhtml_atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            xhtml_ordinary.content.contains("Summary *lead*.")
+                || xhtml_ordinary.content.contains("Summary _lead_."),
+            "{}",
+            xhtml_ordinary.content
+        );
+        let xhtml_find = crate::extract::extract_document(
+            xhtml_atom,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                find: Some("Before needle and link after.".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(xhtml_find.find_result.as_ref().unwrap().total_matches, 1);
+        assert!(
+            xhtml_find
+                .content
+                .contains("[link](https://example.org/doc)"),
+            "{}",
+            xhtml_find.content
+        );
+
+        // 4. Streaming `is_parseable_feed` validates large XML feeds without DOM allocation.
+        let large_rss = format!(
+            "<rss version=\"2.0\"><channel><title>Big</title>{}</channel></rss>",
+            "<item><title>Entry</title><description>Text</description></item>".repeat(2_000)
+        );
+        assert!(is_parseable_feed(&large_rss, Some("application/rss+xml")));
     }
 }
 

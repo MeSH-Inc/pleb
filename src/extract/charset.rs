@@ -313,11 +313,10 @@ fn sniff_meta_charset(body: &[u8]) -> Option<String> {
             && (i + 5 == head.len() || head[i + 5].is_ascii_whitespace() || head[i + 5] == b'/')
         {
             let tag_start = i + 5;
-            let Some(tag_end_rel) = head[tag_start..].iter().position(|&b| b == b'>') else {
+            let Some((charset, tag_end_rel)) = parse_meta_tag_charset(&head[tag_start..]) else {
                 break;
             };
-            let tag_bytes = &head[tag_start..tag_start + tag_end_rel];
-            if let Some(charset) = parse_meta_tag_charset(tag_bytes) {
+            if let Some(charset) = charset {
                 return Some(charset);
             }
             i = tag_start + tag_end_rel + 1;
@@ -331,11 +330,12 @@ fn sniff_meta_charset(body: &[u8]) -> Option<String> {
 }
 
 fn next_ascii_attr<'a>(bytes: &'a [u8], i: &mut usize, delim: u8) -> Option<(&'a [u8], &'a [u8])> {
+    let stop_at_gt = delim == b'/';
     while *i < bytes.len() {
         while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == delim) {
             *i += 1;
         }
-        if *i >= bytes.len() {
+        if *i >= bytes.len() || (stop_at_gt && bytes[*i] == b'>') {
             return None;
         }
         let name_start = *i;
@@ -343,6 +343,7 @@ fn next_ascii_attr<'a>(bytes: &'a [u8], i: &mut usize, delim: u8) -> Option<(&'a
             && !bytes[*i].is_ascii_whitespace()
             && bytes[*i] != b'='
             && bytes[*i] != delim
+            && !(stop_at_gt && bytes[*i] == b'>')
         {
             *i += 1;
         }
@@ -361,7 +362,7 @@ fn next_ascii_attr<'a>(bytes: &'a [u8], i: &mut usize, delim: u8) -> Option<(&'a
         while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
             *i += 1;
         }
-        if *i >= bytes.len() {
+        if *i >= bytes.len() || (stop_at_gt && bytes[*i] == b'>') {
             return None;
         }
         let val = if bytes[*i] == b'"' || bytes[*i] == b'\'' {
@@ -378,7 +379,10 @@ fn next_ascii_attr<'a>(bytes: &'a [u8], i: &mut usize, delim: u8) -> Option<(&'a
             slice
         } else {
             let start = *i;
-            while *i < bytes.len() && !bytes[*i].is_ascii_whitespace() {
+            while *i < bytes.len()
+                && !bytes[*i].is_ascii_whitespace()
+                && !(stop_at_gt && bytes[*i] == b'>')
+            {
                 *i += 1;
             }
             &bytes[start..*i]
@@ -388,16 +392,21 @@ fn next_ascii_attr<'a>(bytes: &'a [u8], i: &mut usize, delim: u8) -> Option<(&'a
     None
 }
 
-fn parse_meta_tag_charset(tag: &[u8]) -> Option<String> {
+fn parse_meta_tag_charset(rest: &[u8]) -> Option<(Option<String>, usize)> {
     let mut i = 0;
+    let mut direct_charset: Option<String> = None;
     let mut is_content_type = false;
     let mut content_value: Option<&str> = None;
 
-    while let Some((name, val_bytes)) = next_ascii_attr(tag, &mut i, b'/') {
+    while let Some((name, val_bytes)) = next_ascii_attr(rest, &mut i, b'/') {
         if name.eq_ignore_ascii_case(b"charset") {
-            let val = std::str::from_utf8(val_bytes).ok()?.trim();
-            if !val.is_empty() {
-                return Some(val.to_ascii_lowercase());
+            if direct_charset.is_none() {
+                if let Ok(val) = std::str::from_utf8(val_bytes) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        direct_charset = Some(trimmed.to_ascii_lowercase());
+                    }
+                }
             }
         } else if name.eq_ignore_ascii_case(b"http-equiv") {
             if std::str::from_utf8(val_bytes)
@@ -412,13 +421,16 @@ fn parse_meta_tag_charset(tag: &[u8]) -> Option<String> {
         }
     }
 
-    if is_content_type {
-        if let Some(content) = content_value {
-            return extract_charset_from_content_type(Some(content));
-        }
+    if rest.get(i) != Some(&b'>') {
+        return None;
     }
-
-    None
+    let charset = direct_charset.or_else(|| {
+        is_content_type
+            .then_some(content_value)
+            .flatten()
+            .and_then(|content| extract_charset_from_content_type(Some(content)))
+    });
+    Some((charset, i))
 }
 
 /// Sniff `<?xml ... encoding="..."?>` within the first `XML_SNIFF_LIMIT` bytes.
@@ -682,5 +694,18 @@ mod tests {
         let (bad_utf8, bad_utf8_lossy) =
             decode_text_bytes_with_status(b"Caf\xE9", Some("text/plain"));
         assert!(bad_utf8_lossy && bad_utf8.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn meta_charset_sniffing_ignores_gt_inside_quoted_attributes() {
+        for raw in [
+            b"<meta data-note='>' charset=windows-1252><p>caf\xe9</p>".as_slice(),
+            b"<meta data-note=\"a>b\" charset=\"windows-1252\"><p>caf\xe9</p>".as_slice(),
+            b"<meta data-note=don't charset=windows-1252><p>caf\xe9</p>".as_slice(),
+        ] {
+            let (decoded, lossy) = decode_text_bytes_with_status(raw, Some("text/html"));
+            assert!(!lossy, "{decoded:?}");
+            assert!(decoded.ends_with("<p>café</p>"), "{decoded:?}");
+        }
     }
 }

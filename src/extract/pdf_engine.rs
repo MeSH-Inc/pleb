@@ -562,7 +562,9 @@ fn extract_dest_page_id(obj: Option<Object<'_>>) -> Option<ObjectIdentifier> {
 
 // Restrict compatibility expansion to Latin presentation forms. Applying
 // NFKC to the entire run would also flatten mathematical superscripts.
-pub(super) fn expand_ligatures(text: String) -> String {
+pub(super) fn expand_ligatures_cow<'a>(
+    text: std::borrow::Cow<'a, str>,
+) -> std::borrow::Cow<'a, str> {
     if !text.contains(|c| ('ﬀ'..='ﬆ').contains(&c)) {
         return text;
     }
@@ -574,7 +576,11 @@ pub(super) fn expand_ligatures(text: String) -> String {
             _ => out.push(c),
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
+}
+
+fn expand_ligatures(text: String) -> String {
+    expand_ligatures_cow(std::borrow::Cow::Owned(text)).into_owned()
 }
 
 /// Decode a PDF text string (UTF-16BE with BOM, UTF-8 with BOM, or PDFDocEncoding).

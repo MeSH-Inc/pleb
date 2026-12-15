@@ -1007,13 +1007,38 @@ fn find_matching_bracket(s: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
-struct ParenDestination<'a> {
-    dest: &'a str,
-    title_suffix: &'a str,
-    close_paren: usize,
+pub(super) struct ParenDestination<'a> {
+    pub(super) dest: &'a str,
+    pub(super) title_suffix: &'a str,
+    pub(super) close_paren: usize,
 }
 
-fn parse_paren_destination(s: &str, open_paren: usize) -> Result<ParenDestination<'_>, usize> {
+#[derive(Default)]
+pub(super) struct ParenScanCache {
+    // `(scan_start, first_delim_or_end, resolved_close_paren)` for `<...>` and `"..."`/`'...'`/`(...)`.
+    gt: Option<(usize, usize, Option<usize>)>,
+    titles: [Option<(usize, usize, Option<usize>)>; 3],
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BareDestEnd {
+    CloseParen(usize),
+    Whitespace(usize),
+}
+
+pub(super) fn parse_paren_destination(
+    s: &str,
+    open_paren: usize,
+) -> Result<ParenDestination<'_>, usize> {
+    parse_paren_destination_cached(s, open_paren, None, None)
+}
+
+pub(super) fn parse_paren_destination_cached<'a>(
+    s: &'a str,
+    open_paren: usize,
+    bare_dest: Option<&HashMap<usize, BareDestEnd>>,
+    mut cache: Option<&mut ParenScanCache>,
+) -> Result<ParenDestination<'a>, usize> {
     let bytes = s.as_bytes();
     let mut i = open_paren + 1;
 
@@ -1026,53 +1051,108 @@ fn parse_paren_destination(s: &str, open_paren: usize) -> Result<ParenDestinatio
 
     let (dest, after_dest) = if bytes[i] == b'<' {
         let start = i + 1;
+        if let Some((cs, ce, res)) = cache.as_deref().and_then(|c| c.gt) {
+            if cs <= start && start < ce {
+                return res
+                    .map(|close_paren| ParenDestination {
+                        dest: &s[start..ce],
+                        title_suffix: "",
+                        close_paren,
+                    })
+                    .ok_or(ce);
+            }
+        }
         let mut j = start;
         while j < bytes.len() {
             if bytes[j] == b'\\' && j + 1 < bytes.len() {
                 j += 2;
                 continue;
             }
-            if bytes[j] == b'>' {
+            if bytes[j] == b'>' || bytes[j] == b'\n' {
                 break;
-            }
-            if bytes[j] == b'\n' {
-                return Err(j);
             }
             j += 1;
         }
         if j >= bytes.len() || bytes[j] != b'>' {
+            if let Some(c) = cache {
+                c.gt = Some((start, j, None));
+            }
             return Err(j);
         }
-        (&s[start..j], j + 1)
-    } else {
-        let start = i;
-        let mut j = start;
-        let mut paren_depth = 0usize;
-        while j < bytes.len() {
-            match bytes[j] {
-                b'\\' if j + 1 < bytes.len() => {
-                    j += 2;
-                }
-                b'(' => {
-                    paren_depth += 1;
-                    j += 1;
-                }
-                b')' => {
-                    if paren_depth == 0 {
-                        break;
-                    }
-                    paren_depth -= 1;
-                    j += 1;
-                }
-                c if c.is_ascii_whitespace() => break,
-                _ => j += 1,
-            }
+        let res = parse_paren_title_and_close(s, j + 1, cache.as_deref_mut());
+        if let Some(c) = cache {
+            c.gt = Some((start, j, res.ok().map(|(_, cp)| cp)));
         }
-        (&s[start..j], j)
+        let (title_suffix, close_paren) = res?;
+        return Ok(ParenDestination {
+            dest: &s[start..j],
+            title_suffix,
+            close_paren,
+        });
+    } else if i == open_paren + 1 {
+        if let Some(map) = bare_dest {
+            match map.get(&open_paren).copied() {
+                Some(BareDestEnd::CloseParen(close_paren)) => {
+                    return Ok(ParenDestination {
+                        dest: &s[i..close_paren],
+                        title_suffix: "",
+                        close_paren,
+                    });
+                }
+                Some(BareDestEnd::Whitespace(ws)) => (&s[i..ws], ws),
+                None => return Err(i),
+            }
+        } else {
+            let (dest, after_dest) = scan_bare_destination(s, i)?;
+            (dest, after_dest)
+        }
+    } else {
+        scan_bare_destination(s, i)?
     };
 
-    let mut j = after_dest;
-    let suffix_start = j;
+    let (title_suffix, close_paren) = parse_paren_title_and_close(s, after_dest, cache)?;
+    Ok(ParenDestination {
+        dest,
+        title_suffix,
+        close_paren,
+    })
+}
+
+fn scan_bare_destination(s: &str, start: usize) -> Result<(&str, usize), usize> {
+    let bytes = s.as_bytes();
+    let mut j = start;
+    let mut paren_depth = 0usize;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' if j + 1 < bytes.len() => j += 2,
+            b'(' => {
+                paren_depth += 1;
+                j += 1;
+            }
+            b')' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+                j += 1;
+            }
+            c if c.is_ascii_whitespace() => break,
+            _ => j += 1,
+        }
+    }
+    if paren_depth != 0 {
+        return Err(j);
+    }
+    Ok((&s[start..j], j))
+}
+
+fn parse_paren_title_and_close<'a>(
+    s: &'a str,
+    suffix_start: usize,
+    cache: Option<&mut ParenScanCache>,
+) -> Result<(&'a str, usize), usize> {
+    let bytes = s.as_bytes();
+    let mut j = suffix_start;
     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
         j += 1;
     }
@@ -1080,45 +1160,53 @@ fn parse_paren_destination(s: &str, open_paren: usize) -> Result<ParenDestinatio
         return Err(j);
     }
     if bytes[j] == b')' {
-        return Ok(ParenDestination {
-            dest,
-            title_suffix: "",
-            close_paren: j,
-        });
+        return Ok(("", j));
+    }
+    if j == suffix_start {
+        return Err(j);
     }
 
     // Optional link title: "...", '...', or (...)
-    let close_quote = match bytes[j] {
-        b'"' => b'"',
-        b'\'' => b'\'',
-        b'(' => b')',
+    let (slot, close_quote) = match bytes[j] {
+        b'"' => (0, b'"'),
+        b'\'' => (1, b'\''),
+        b'(' => (2, b')'),
         _ => return Err(j),
     };
-    j += 1;
+    let t_start = j + 1;
+    if let Some((cs, ce, res)) = cache.as_deref().and_then(|c| c.titles[slot]) {
+        if cs <= t_start && t_start < ce {
+            return res.map(|cp| (&s[suffix_start..ce + 1], cp)).ok_or(ce);
+        }
+    }
+    j = t_start;
     while j < bytes.len() {
         if bytes[j] == b'\\' && j + 1 < bytes.len() {
             j += 2;
             continue;
         }
         if bytes[j] == close_quote {
-            j += 1;
             break;
         }
         j += 1;
     }
-    let title_end = j;
+    if j >= bytes.len() {
+        if let Some(c) = cache {
+            c.titles[slot] = Some((t_start, bytes.len(), None));
+        }
+        return Err(bytes.len());
+    }
+    let quote_pos = j;
+    let title_end = quote_pos + 1;
+    j = title_end;
     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
         j += 1;
     }
-    if j < bytes.len() && bytes[j] == b')' {
-        Ok(ParenDestination {
-            dest,
-            title_suffix: &s[suffix_start..title_end],
-            close_paren: j,
-        })
-    } else {
-        Err(j)
+    let res = (j < bytes.len() && bytes[j] == b')').then_some(j);
+    if let Some(c) = cache {
+        c.titles[slot] = Some((t_start, quote_pos, res));
     }
+    res.map(|cp| (&s[suffix_start..title_end], cp)).ok_or(j)
 }
 
 /// Visit inline link labels and destinations outside code spans and fenced blocks.

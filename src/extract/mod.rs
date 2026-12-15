@@ -409,7 +409,7 @@ pub fn format_find_cue(find: &FindResult) -> String {
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct WholeDocFocusSnapshot {
-    prior_warning: Option<String>,
+    emitted_warning: String,
     missing_from_excerpt: Vec<String>,
     scope: ExtractionScope,
     authenticated: bool,
@@ -496,15 +496,18 @@ impl ExtractedDocument {
             return;
         }
         if let Some(snapshot) = self.whole_doc_focus_absent.take() {
-            let warning = focus::format_missing_literal_warning(
+            let regenerated = focus::format_missing_literal_warning(
                 &snapshot.missing_from_excerpt,
                 &focus::WholeDocLiteralCheck::Unknown,
                 snapshot.scope,
                 snapshot.authenticated,
             );
-            self.warning = Some(match snapshot.prior_warning {
-                Some(prev) => format!("{prev}; {warning}"),
-                None => warning,
+            self.warning = Some(match self.warning.take() {
+                Some(current) if current.contains(&snapshot.emitted_warning) => {
+                    current.replacen(&snapshot.emitted_warning, &regenerated, 1)
+                }
+                Some(current) => format!("{current}; {regenerated}"),
+                None => regenerated,
             });
         }
     }
@@ -3301,11 +3304,18 @@ fn completeness_honesty_for_lossy_charset_and_focus_provenance() {
         .as_deref()
         .unwrap()
         .contains("absent from entire extracted document"));
-    // Downgraded when upstream acquisition is incomplete.
+    // Downgraded when upstream acquisition is incomplete, preserving both prior and
+    // post-extraction warnings merged into `doc.warning`.
+    complete_focus.warning = Some(format!(
+        "prior warning; {}; post-extraction warning",
+        complete_focus.warning.take().unwrap()
+    ));
     complete_focus.finalize_focus_provenance(false);
     let downgraded = complete_focus.warning.as_deref().unwrap();
     assert!(
-        downgraded.contains("focus literal missing from excerpt")
+        downgraded.starts_with("prior warning; ")
+            && downgraded.ends_with("; post-extraction warning")
+            && downgraded.contains("focus literal missing from excerpt")
             && !downgraded.contains("absent from entire extracted document")
             && !downgraded.contains("checked full extracted text"),
         "{downgraded:?}"

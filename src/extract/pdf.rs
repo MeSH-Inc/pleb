@@ -799,12 +799,10 @@ fn write_worker_response(resp: &PdfWorkerResponse) -> Result<()> {
 }
 
 fn sanitize_outline_title(raw: &str) -> std::borrow::Cow<'_, str> {
-    let cleaned = super::sanitize_single_line_text(raw, super::BareControlMode::Space);
-    let expanded = if cleaned.contains(|c| ('ﬀ'..='ﬆ').contains(&c)) {
-        std::borrow::Cow::Owned(super::pdf_engine::expand_ligatures(cleaned.into_owned()))
-    } else {
-        cleaned
-    };
+    let expanded = super::pdf_engine::expand_ligatures_cow(super::sanitize_single_line_text(
+        raw,
+        super::BareControlMode::Space,
+    ));
     match expanded.char_indices().nth(120) {
         Some((byte_idx, _)) => {
             let mut out = expanded[..byte_idx].trim_end().to_owned();
