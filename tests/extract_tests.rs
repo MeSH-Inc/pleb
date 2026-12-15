@@ -5420,9 +5420,11 @@ fn markdown_titles_and_headings_keep_visible_text_around_inline_comments() {
 fn markdown_reference_lookahead_preserves_definitions_and_rewrites_independent_links() {
     let markdown = concat!(
         "- First item\n\n",
-        "    [Indented][deep]\n\n",
+        "      [Indented][deep]\n\n",
+        "    [Continuation][cont]\n\n",
         "[ordinary][text](/there) [![Sample][img]][unknown] [STRASSE]\n\n",
         "[deep]: destination\n",
+        "[cont]: cont.md\n",
         "[unused]: destination\n",
         "[img]: ./sample.png\n",
         "[Straße]: ./guide.md\n",
@@ -5444,6 +5446,7 @@ fn markdown_reference_lookahead_preserves_definitions_and_rewrites_independent_l
     };
     let all = extract(true, true);
     assert!(all.contains("[deep]: destination"), "{all}");
+    assert!(all.contains("[cont]: https://example.com/cont.md"), "{all}");
     assert!(all.contains("[unused]: destination"), "{all}");
     assert!(
         all.contains("[ordinary][text](https://example.com/there)"),

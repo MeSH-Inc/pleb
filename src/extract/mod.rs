@@ -1022,7 +1022,9 @@ pub(crate) fn extract_document_parsed_draft(
 /// prose emitted into Markdown so source expressions like `callbacks[i](payload)` are not parsed
 /// as Markdown links, while leaving ordinary bracketed text (`[3 items]`, `arr[0]`) unescaped.
 pub(super) fn escape_md_link_brackets(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.contains("](") && !s.contains("][") {
+    if !s.contains(']')
+        || (!s.contains("](") && !s.contains("][") && !s.chars().any(is_concealed_unicode))
+    {
         return std::borrow::Cow::Borrowed(s);
     }
     let bytes = s.as_bytes();
@@ -1032,7 +1034,8 @@ pub(super) fn escape_md_link_brackets(s: &str) -> std::borrow::Cow<'_, str> {
         match b {
             b'[' => stack.push(i),
             b']' => {
-                if matches!(bytes.get(i + 1), Some(b'(' | b'[')) {
+                let next = s[i + 1..].chars().find(|&c| !is_concealed_unicode(c));
+                if matches!(next, Some('(' | '[')) {
                     escape_positions.append(&mut stack);
                     escape_positions.push(i);
                 } else {

@@ -273,47 +273,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
-fn escape_md_links_in_cell(s: &str) -> Cow<'_, str> {
-    if !s.contains(']')
-        || (!s.contains("](") && !s.contains("][") && !s.chars().any(super::is_concealed_unicode))
-    {
-        return Cow::Borrowed(s);
-    }
-    let bytes = s.as_bytes();
-    let mut stack = Vec::new();
-    let mut escape_positions = Vec::new();
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'[' => stack.push(i),
-            b']' => {
-                let next = s[i + 1..]
-                    .chars()
-                    .find(|&c| !super::is_concealed_unicode(c));
-                if matches!(next, Some('(' | '[')) {
-                    escape_positions.append(&mut stack);
-                    escape_positions.push(i);
-                } else {
-                    stack.pop();
-                }
-            }
-            _ => {}
-        }
-    }
-    if escape_positions.is_empty() {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + escape_positions.len());
-    let mut last = 0usize;
-    for pos in escape_positions {
-        out.push_str(&s[last..pos]);
-        out.push('\\');
-        out.push(bytes[pos] as char);
-        last = pos + 1;
-    }
-    out.push_str(&s[last..]);
-    Cow::Owned(out)
-}
-
 fn escape_md_emphasis_in_cell(s: &str) -> Cow<'_, str> {
     if !s.contains(['*', '_']) {
         return Cow::Borrowed(s);
@@ -446,7 +405,7 @@ fn escape_cell_inner(raw: &str, max_chars: usize, is_md: bool) -> (String, bool)
         return (cleaned, truncated);
     }
     let escaped_html = escape_html_tags_in_md_cell(&cleaned);
-    let escaped_links = escape_md_links_in_cell(escaped_html.as_ref());
+    let escaped_links = super::escape_md_link_brackets(escaped_html.as_ref());
     let escaped_emph = escape_md_emphasis_in_cell(escaped_links.as_ref());
     let mut result = match escaped_emph {
         Cow::Owned(s) => s,
