@@ -106,6 +106,7 @@ pub(super) fn combine_evidence(current: &mut HttpCacheEvidence, previous: &HttpC
         .splice(..0, previous.redirect_urls.iter().cloned());
     current.cache_evidence_complete &= previous.cache_evidence_complete;
     current.had_set_cookie_any_hop |= previous.had_set_cookie_any_hop;
+    current.any_no_store = current.has_no_store_any_hop() || previous.has_no_store_any_hop();
     current.transport_used_cookies |= previous.transport_used_cookies;
 }
 

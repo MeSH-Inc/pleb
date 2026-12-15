@@ -19,9 +19,10 @@ use crate::auth::storage_state::CanonicalOrigin;
 use crate::auth::SecretString;
 use crate::extract::RevealPolicy;
 use crate::extract::{is_html_content_type, WebMcpToolDescriptor, WebMcpToolSource};
+use crate::policy::classify::detect_interstitial_challenge_with_parsed;
 use crate::policy::{
-    classify_response_with_headers, detect_interstitial_challenge, is_local_or_private_host,
-    is_safe_redirect_url, ResponseClassification,
+    classify_response_with_headers, is_local_or_private_host, is_safe_redirect_url,
+    ResponseClassification,
 };
 use crate::transport::reveal::{
     build_cdp_reveal_eval_js, is_indexable_json_mime, BrowserCaptureMetadata, CapturedDataset,
@@ -1596,23 +1597,25 @@ impl CdpSession {
                 .content_type
                 .as_deref()
                 .is_none_or(|c| is_html_content_type(Some(c)));
-            let mut pre_parsed = None;
-            let empty_headers = DiagnosticHeaders::default();
-            let pre_class = classify_response_with_headers(
-                pre_status,
-                pre_is_html,
-                Some(self.initial_target_url.as_str()),
-                Some(&pre_url),
-                &outer_html,
-                &empty_headers,
-                &mut pre_parsed,
-            );
-            let skip_for_gate = detect_interstitial_challenge(&outer_html).is_some()
-                || matches!(
+            let skip_for_gate = {
+                let mut pre_parsed = None;
+                let empty_headers = DiagnosticHeaders::default();
+                let pre_class = classify_response_with_headers(
+                    pre_status,
+                    pre_is_html,
+                    Some(self.initial_target_url.as_str()),
+                    Some(&pre_url),
+                    &outer_html,
+                    &empty_headers,
+                    &mut pre_parsed,
+                );
+                matches!(
                     pre_class,
                     ResponseClassification::Challenge { .. }
                         | ResponseClassification::Blocked { .. }
-                );
+                ) || detect_interstitial_challenge_with_parsed(&outer_html, &mut pre_parsed)
+                    .is_some()
+            };
             if !skip_for_gate {
                 let remaining_ms = self
                     .deadline

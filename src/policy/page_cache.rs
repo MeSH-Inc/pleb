@@ -546,6 +546,9 @@ pub fn classify_hop_evidence_refusal(evidence: &HttpCacheEvidence) -> Option<Pub
         .first_refusal
         .or_else(|| classify_single_hop_refusal(evidence))
         .or(evidence
+            .any_no_store
+            .then_some(PublicCaptureRefusal::NoStore))
+        .or(evidence
             .disqualified_any_hop
             .then_some(PublicCaptureRefusal::IncompleteHeaders))
 }

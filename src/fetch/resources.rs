@@ -296,8 +296,8 @@ async fn fetch_single_subresource(
     }
 }
 
-fn transcript_warning(status: u16, body: &[u8], anonymous_timedtext: bool) -> Option<String> {
-    if status != 200 || !std::str::from_utf8(body).ok()?.trim().is_empty() {
+fn transcript_warning(body: &[u8], anonymous_timedtext: bool) -> Option<String> {
+    if !std::str::from_utf8(body).ok()?.trim().is_empty() {
         return None;
     }
     if anonymous_timedtext && body.is_empty() {
@@ -311,14 +311,12 @@ fn merge_track_warning(
     seen: &mut HashSet<(bool, usize)>,
     url: &url::Url,
     authenticated: bool,
-    status: u16,
     body: &[u8],
 ) {
     let timedtext = !authenticated && extract::youtube::is_timedtext(url);
     super::merge_warning(
         warning,
-        transcript_warning(status, body, timedtext)
-            .filter(|_| seen.insert((timedtext, body.len()))),
+        transcript_warning(body, timedtext).filter(|_| seen.insert((timedtext, body.len()))),
     );
 }
 
@@ -331,18 +329,18 @@ fn duplicate_tracks_and_other_origins_keep_distinct_diagnostics() {
     let mut seen = HashSet::new();
     let mut warning = None;
     for _ in 0..2 {
-        merge_track_warning(&mut warning, &mut seen, &youtube, false, 200, b"");
+        merge_track_warning(&mut warning, &mut seen, &youtube, false, b"");
     }
-    assert_eq!(warning, transcript_warning(200, b"", true));
+    assert_eq!(warning, transcript_warning(b"", true));
     for (url, authenticated) in [(&other, false), (&youtube, true)] {
         let mut generic = None;
         let mut seen = HashSet::new();
-        merge_track_warning(&mut generic, &mut seen, url, authenticated, 403, b"");
+        merge_track_warning(&mut generic, &mut seen, url, authenticated, b"WEBVTT");
         assert!(generic.is_none());
-        merge_track_warning(&mut generic, &mut seen, url, authenticated, 200, b"");
-        assert_eq!(generic, transcript_warning(200, b"", false));
+        merge_track_warning(&mut generic, &mut seen, url, authenticated, b"");
+        assert_eq!(generic, transcript_warning(b"", false));
     }
-    merge_track_warning(&mut warning, &mut seen, &other, false, 200, b"");
+    merge_track_warning(&mut warning, &mut seen, &other, false, b"");
     assert!(warning
         .unwrap()
         .contains("transcript track returned empty body"));
@@ -350,22 +348,20 @@ fn duplicate_tracks_and_other_origins_keep_distinct_diagnostics() {
 
 #[test]
 fn empty_track_is_diagnosed() {
-    let warning = transcript_warning(200, b"", true).unwrap();
+    let warning = transcript_warning(b"", true).unwrap();
     assert!(
         warning.contains("timedtext returned 0 bytes")
             && warning.contains("--render cef cannot bypass")
     );
-    assert!(transcript_warning(403, b"", true).is_none());
     for (host, expected) in [("www.youtube.com", true), ("notyoutube.com", false)] {
         let url = url::Url::parse(&format!("https://{host}/api/timedtext?v=test")).unwrap();
         assert_eq!(extract::youtube::is_timedtext(&url), expected);
     }
-    assert!(transcript_warning(200, b"", false)
+    assert!(transcript_warning(b"", false)
         .unwrap()
         .contains("HTTP 200, 0 bytes"));
-    assert!(transcript_warning(200, b" \n", false).is_some());
-    assert!(transcript_warning(200, b"WEBVTT", false).is_none());
-    assert!(transcript_warning(404, b"", false).is_none());
+    assert!(transcript_warning(b" \n", false).is_some());
+    assert!(transcript_warning(b"WEBVTT", false).is_none());
 }
 
 fn select_resources(
@@ -610,18 +606,49 @@ pub(super) async fn enrich_document_resources(
                 &mut empty_tracks,
                 &res_final_url,
                 ctx.is_authenticated(),
-                resp.status,
                 &resp.body,
             );
-            let ct = match resp.content_type.as_deref() {
-                Some(raw)
-                    if crate::contains_ascii_ci(raw.as_bytes(), b"vtt")
-                        || crate::contains_ascii_ci(raw.as_bytes(), b"subrip")
-                        || crate::contains_ascii_ci(raw.as_bytes(), b"srt") =>
-                {
-                    Some(raw)
+            let mime = extract::extract_mime(resp.content_type.as_deref());
+            let is_html = matches!(mime.as_deref(), Some("text/html" | "application/xhtml+xml"))
+                || extract::has_positive_html_prefix(&resp.body, resp.content_type.as_deref());
+            let is_challenge = super::acquire::reject_download_probe_challenge(&resp).is_err();
+            let binary_ct = (mime.as_deref() != Some("application/octet-stream"))
+                .then_some(resp.content_type.as_deref())
+                .flatten();
+            let is_binary = extract::detect_binary_content_full(binary_ct, &resp.body).is_some();
+            if is_html || is_challenge || is_binary {
+                crate::log::debug!(
+                    "Skipping invalid transcript subresource {} (html={}, challenge={}, binary={})",
+                    sanitize_diagnostic_origin(res_final_url.as_str()),
+                    is_html,
+                    is_challenge,
+                    is_binary,
+                );
+                continue;
+            }
+            let decoded = extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref());
+            if extract::has_positive_html_prefix(decoded.as_bytes(), None)
+                || !extract::transcript::is_valid_transcript_payload(&decoded)
+            {
+                crate::log::debug!(
+                    "Skipping non-caption transcript subresource {}",
+                    sanitize_diagnostic_origin(res_final_url.as_str()),
+                );
+                continue;
+            }
+            let coerced_ct: Option<String>;
+            let ct = match mime.as_deref() {
+                Some("text/vtt" | "application/x-subrip" | "application/srt" | "text/srt") => {
+                    resp.content_type.as_deref()
                 }
-                _ => Some("text/vtt"),
+                _ => {
+                    coerced_ct = resp
+                        .content_type
+                        .as_deref()
+                        .and_then(|raw| raw.split_once(';'))
+                        .map(|(_, params)| format!("text/vtt;{params}"));
+                    Some(coerced_ct.as_deref().unwrap_or("text/vtt"))
+                }
             };
             if let Ok(doc) =
                 extract::extract_document_bytes(&resp.body, &res_final_url, ct, &transcript_opts)

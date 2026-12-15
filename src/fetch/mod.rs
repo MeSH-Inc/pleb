@@ -359,6 +359,19 @@ fn offline_html_outcome(decoded: &str, parsed: &mut Option<ParsedHtml>) -> Conte
     }
 }
 
+fn extract_offline_html_text_draft(
+    decoded: &str,
+    page_url: &url::Url,
+    content_type: Option<&str>,
+    options: &ExtractOptions,
+) -> anyhow::Result<(extract::ExtractedDocumentDraft, ContentOutcome)> {
+    let mut parsed = None;
+    let content_outcome = offline_html_outcome(decoded, &mut parsed);
+    let draft =
+        extract::extract_document_parsed_draft(decoded, parsed, page_url, content_type, options)?;
+    Ok((draft, content_outcome))
+}
+
 pub(super) fn extract_offline_html_draft(
     raw_bytes: &[u8],
     page_url: &url::Url,
@@ -366,10 +379,8 @@ pub(super) fn extract_offline_html_draft(
     options: &ExtractOptions,
 ) -> anyhow::Result<(extract::ExtractedDocumentDraft, ContentOutcome)> {
     let (decoded, lossy) = extract::decode_text_bytes_with_status(raw_bytes, content_type);
-    let mut parsed = None;
-    let content_outcome = offline_html_outcome(&decoded, &mut parsed);
-    let mut draft =
-        extract::extract_document_parsed_draft(&decoded, parsed, page_url, content_type, options)?;
+    let (mut draft, content_outcome) =
+        extract_offline_html_text_draft(&decoded, page_url, content_type, options)?;
     draft.document.source_incomplete |= lossy;
     Ok((draft, content_outcome))
 }
@@ -473,26 +484,24 @@ async fn extract_offline_inner(
                 raw_bytes.len()
             )));
         }
+        let utf8_decoded = utf8_text.map(|text| text.strip_prefix('\u{FEFF}').unwrap_or(text));
         let (draft, content_outcome) = if extract::is_html_content_type(Some(&content_type)) {
-            if let Some(text) = utf8_text {
-                let decoded = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-                let mut parsed = None;
-                let content_outcome = offline_html_outcome(decoded, &mut parsed);
-                let draft = extract::extract_document_parsed_draft(
+            match utf8_decoded {
+                Some(decoded) => extract_offline_html_text_draft(
                     decoded,
-                    parsed,
                     parsed_url,
                     Some(&content_type),
                     extract_opts,
-                )
-                .map_err(OfflineExtractError::Extract)?;
-                (draft, content_outcome)
-            } else {
-                extract_offline_html_draft(raw_bytes, parsed_url, Some(&content_type), extract_opts)
-                    .map_err(OfflineExtractError::Extract)?
+                ),
+                None => extract_offline_html_draft(
+                    raw_bytes,
+                    parsed_url,
+                    Some(&content_type),
+                    extract_opts,
+                ),
             }
-        } else if let Some(text) = utf8_text {
-            let decoded = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+            .map_err(OfflineExtractError::Extract)?
+        } else if let Some(decoded) = utf8_decoded {
             (
                 extract::extract_document_parsed_draft(
                     decoded,
@@ -2088,7 +2097,7 @@ pub async fn fetch_raw(
         .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
         let timing_ms = start.elapsed().as_millis() as u64;
 
-        acquire::reject_probe_challenge(&resp)?;
+        acquire::reject_download_probe_challenge(&resp)?;
 
         if respect_robots && resp.final_url != parsed.as_str() {
             let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
@@ -2182,7 +2191,7 @@ pub async fn fetch_staged_asset(
         .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
         let timing_ms = start.elapsed().as_millis() as u64;
 
-        acquire::reject_probe_challenge(&resp)?;
+        acquire::reject_download_probe_challenge(&resp)?;
 
         if respect_robots && resp.final_url != parsed.as_str() {
             let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
@@ -4217,5 +4226,356 @@ mod tests {
         assert!(!find.certified_absent);
 
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn transcript_rejects_html_and_non_caption_200_while_preserving_plain_webvtt() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(9020);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body) = match path {
+                        "/page-html" => (
+                            "text/html; charset=utf-8",
+                            "<html><body><main><h1>Talk</h1><video><track kind=\"captions\" src=\"/empty.vtt\"></video><p>Summary.</p></main></body></html>",
+                        ),
+                        "/empty.vtt" => (
+                            "text/html; charset=utf-8",
+                            "<html><body>Sign in to view captions</body></html>",
+                        ),
+                        "/page-plain-bad" => (
+                            "text/html; charset=utf-8",
+                            "<html><body><main><h1>Talk</h1><video><track kind=\"captions\" src=\"/plain-bad.vtt\"></video><p>Summary.</p></main></body></html>",
+                        ),
+                        "/plain-bad.vtt" => ("text/plain; charset=utf-8", "Sign in to view captions"),
+                        "/page-plain-vtt" => (
+                            "text/html; charset=utf-8",
+                            "<html><body><main><h1>Talk</h1><video><track kind=\"captions\" src=\"/plain.vtt\"></video><p>Summary.</p></main></body></html>",
+                        ),
+                        "/plain.vtt" => (
+                            "text/plain; charset=utf-8",
+                            "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nGenuine plain VTT caption.\n",
+                        ),
+                        _ => ("text/plain", "not found"),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        for bad_path in ["/page-html", "/page-plain-bad"] {
+            let out = fetch_document(
+                &ctx,
+                &format!("http://{addr}{bad_path}"),
+                &FetchOptions {
+                    resources: ResourcePolicy::Transcripts,
+                    extract: ExtractOptions {
+                        find: Some("absent_phrase".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let find = out.find_result.as_ref().unwrap();
+            assert!(
+                !find.complete && !find.certified_absent,
+                "{bad_path} must stay incomplete and uncertified: {find:?}"
+            );
+            assert!(!out.content.contains("Sign in to view captions"));
+        }
+
+        let plain_ok = fetch_document(
+            &ctx,
+            &format!("http://{addr}/page-plain-vtt"),
+            &FetchOptions {
+                resources: ResourcePolicy::Transcripts,
+                extract: ExtractOptions {
+                    find: Some("absent_phrase".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let find_ok = plain_ok.find_result.as_ref().unwrap();
+        assert!(find_ok.complete && find_ok.certified_absent);
+
+        let plain_hit = fetch_document(
+            &ctx,
+            &format!("http://{addr}/page-plain-vtt"),
+            &FetchOptions {
+                resources: ResourcePolicy::Transcripts,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(plain_hit.content.contains("Genuine plain VTT caption."));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn http_429_html_challenge_fails_immediately_while_ordinary_429_retries() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(9040);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+
+        let challenge_hits = Arc::new(AtomicUsize::new(0));
+        let plain_hits = Arc::new(AtomicUsize::new(0));
+        let html_rate_hits = Arc::new(AtomicUsize::new(0));
+        let ch_count = Arc::clone(&challenge_hits);
+        let pl_count = Arc::clone(&plain_hits);
+        let hr_count = Arc::clone(&html_rate_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let ch_count = Arc::clone(&ch_count);
+                let pl_count = Arc::clone(&pl_count);
+                let hr_count = Arc::clone(&hr_count);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, extra_hdr, ct, body) = match path {
+                        "/challenge-429" => {
+                            ch_count.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "429 Too Many Requests",
+                                "Retry-After: 0\r\n",
+                                "text/html; charset=utf-8",
+                                "<html><body><p>Verify you are human. Complete the challenge below.</p></body></html>",
+                            )
+                        }
+                        "/rate-429" => {
+                            if pl_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                                (
+                                    "429 Too Many Requests",
+                                    "Retry-After: 0\r\n",
+                                    "application/json",
+                                    r#"{"error":"rate_limited"}"#,
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    "",
+                                    "text/html; charset=utf-8",
+                                    "<html><body><main><h1>Recovered</h1><p>Retried cleanly.</p></main></body></html>",
+                                )
+                            }
+                        }
+                        "/html-rate-429" => {
+                            if hr_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                                (
+                                    "429 Too Many Requests",
+                                    "Retry-After: 0\r\n",
+                                    "text/html; charset=utf-8",
+                                    "<html><body><h1>Too Many Requests</h1><p>Please slow down.</p></body></html>",
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    "",
+                                    "text/html; charset=utf-8",
+                                    "<html><body><main><h1>Recovered HTML</h1><p>Retried cleanly.</p></main></body></html>",
+                                )
+                            }
+                        }
+                        _ => ("404 Not Found", "", "text/plain", "not found"),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {status}\r\n{extra_hdr}Content-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let err = fetch_document(
+            &ctx,
+            &format!("http://{addr}/challenge-429"),
+            &FetchOptions {
+                render: RenderMode::Cronet,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("HTML verification 429 must fail immediately as Challenge");
+        assert!(
+            matches!(err, FetchError::Challenge { status: 429, .. }),
+            "expected Challenge(429), got {err:?}"
+        );
+        assert_eq!(
+            challenge_hits.load(Ordering::SeqCst),
+            1,
+            "429 challenge must NOT be retried"
+        );
+
+        let ok_plain = fetch_document(
+            &ctx,
+            &format!("http://{addr}/rate-429"),
+            &FetchOptions {
+                render: RenderMode::Cronet,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("ordinary JSON 429 with Retry-After: 0 must retry and succeed");
+        assert!(ok_plain.content.contains("Retried cleanly."));
+        assert_eq!(plain_hits.load(Ordering::SeqCst), 2);
+
+        let ok_html = fetch_document(
+            &ctx,
+            &format!("http://{addr}/html-rate-429"),
+            &FetchOptions {
+                render: RenderMode::Cronet,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("ordinary HTML 429 without challenge must retry and succeed");
+        assert!(ok_html.content.contains("Recovered HTML"));
+        assert_eq!(html_rate_hits.load(Ordering::SeqCst), 2);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn download_probe_handles_untyped_zip_large_html_and_200_challenges() {
+        let make_resp = |status: u16, content_type: Option<&str>, body: Vec<u8>| {
+            crate::transport::HttpResponse {
+                status,
+                final_url: "https://example.org/asset".to_string(),
+                content_type: content_type.map(str::to_string),
+                link_header: None,
+                location_header: None,
+                set_cookies: Vec::new(),
+                diagnostics: Default::default(),
+                cache_evidence: Default::default(),
+                body,
+            }
+        };
+
+        // 1. Untyped ZIP 200 skips HTML/DOM inspection cleanly.
+        let mut zip_bytes = b"PK\x03\x04\x14\x00\x00\x00\x08\x00".to_vec();
+        zip_bytes.extend_from_slice(&vec![0xAA; 64 * 1024]);
+        assert!(acquire::reject_download_probe_challenge(&make_resp(200, None, zip_bytes)).is_ok());
+
+        // 2. Body-only 200 HTML challenge still fails with FetchError::Challenge.
+        let challenge_html =
+            b"<html><body><p>Verify you are human. Complete the challenge below.</p></body></html>"
+                .to_vec();
+        let err = acquire::reject_download_probe_challenge(&make_resp(
+            200,
+            Some("text/html; charset=utf-8"),
+            challenge_html,
+        ))
+        .expect_err("200 HTML challenge must fail");
+        assert!(matches!(err, FetchError::Challenge { status: 200, .. }));
+
+        // 3. Large (>2 MiB) legitimate HTML passes cleanly without DOM parsing.
+        let mut huge_html = String::with_capacity(2_200_000);
+        huge_html.push_str("<!doctype html><html><body><main>");
+        while huge_html.len() < 2_100_000 {
+            huge_html.push_str("<p>Legitimate technical documentation paragraph content.</p>");
+        }
+        huge_html.push_str("</main></body></html>");
+        assert!(acquire::reject_download_probe_challenge(&make_resp(
+            200,
+            Some("text/html; charset=utf-8"),
+            huge_html.into_bytes(),
+        ))
+        .is_ok());
+
+        // 4. Legitimate article mentioning CAPTCHA/challenge phrases stays Ok (no false positive).
+        let prose = "Modern anti-bot engineering compares cryptographic attestation against interactive challenges. ".repeat(12);
+        let article = format!(
+            "<!doctype html><html><body><main><article><h1>Verify you are human</h1>\
+             <p>When a site asks you to complete the challenge below, inspect headers.</p>\
+             <p>{prose}</p></article></main></body></html>"
+        );
+        assert!(acquire::reject_download_probe_challenge(&make_resp(
+            200,
+            Some("text/html; charset=utf-8"),
+            article.into_bytes(),
+        ))
+        .is_ok());
     }
 }

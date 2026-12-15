@@ -111,6 +111,8 @@ pub struct HttpCacheEvidence {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub had_set_cookie_any_hop: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_no_store: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disqualified_any_hop: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_refusal: Option<PublicCaptureRefusal>,
@@ -125,7 +127,18 @@ pub struct HttpCacheEvidence {
 }
 
 impl HttpCacheEvidence {
+    pub(crate) fn has_no_store_any_hop(&self) -> bool {
+        self.any_no_store
+            || crate::policy::page_cache::cache_control_forbids_digest_buffer(&self.cache_control)
+    }
+
     pub fn record_refusal(&mut self, refusal: PublicCaptureRefusal) {
+        if matches!(
+            refusal,
+            PublicCaptureRefusal::NoStore | PublicCaptureRefusal::InvalidCacheControl
+        ) {
+            self.any_no_store = true;
+        }
         self.first_refusal.get_or_insert(refusal);
         self.disqualified_any_hop = true;
     }
@@ -152,6 +165,9 @@ impl HttpCacheEvidence {
                 }
             } else {
                 self.cache_evidence_complete = false;
+            }
+            if crate::policy::page_cache::cache_control_forbids_digest_buffer(&self.cache_control) {
+                self.any_no_store = true;
             }
         } else if name.eq_ignore_ascii_case("vary") {
             if self.vary.len() < MAX_CACHE_HEADER_ENTRIES {
@@ -1735,6 +1751,7 @@ async fn execute_http1_hops(
     })?;
     let mut current_url = origin_url.clone();
     let mut had_set_cookie_any_hop = false;
+    let mut any_no_store = false;
     let mut redirect_urls = Vec::new();
     let mut first_refusal = None;
 
@@ -1789,9 +1806,11 @@ async fn execute_http1_hops(
             }
         }
         had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
+        any_no_store |= resp.cache_evidence.has_no_store_any_hop();
         first_refusal =
             first_refusal.or_else(|| classify_hop_evidence_refusal(&resp.cache_evidence));
         resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
+        resp.cache_evidence.any_no_store = any_no_store;
         resp.cache_evidence.first_refusal = first_refusal;
         resp.cache_evidence.disqualified_any_hop = first_refusal.is_some();
 
@@ -1872,6 +1891,7 @@ async fn execute_public_only_get(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut current_url = url.to_string();
     let mut had_set_cookie_any_hop = false;
+    let mut any_no_store = false;
     let mut redirect_urls = Vec::new();
     let mut first_refusal = None;
 
@@ -1972,9 +1992,11 @@ async fn execute_public_only_get(
         .await?;
         resp.cache_evidence.verified_public_egress = true;
         had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
+        any_no_store |= resp.cache_evidence.has_no_store_any_hop();
         first_refusal =
             first_refusal.or_else(|| classify_hop_evidence_refusal(&resp.cache_evidence));
         resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
+        resp.cache_evidence.any_no_store = any_no_store;
         resp.cache_evidence.first_refusal = first_refusal;
         resp.cache_evidence.disqualified_any_hop = first_refusal.is_some();
 

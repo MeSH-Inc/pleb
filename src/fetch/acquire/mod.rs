@@ -13,8 +13,9 @@ pub(super) use source::{acquire_raw_source, try_fetch_feed_rewrite, try_fetch_ra
 
 use cache::{
     cache_navigation, cached_entry_to_acquired_page, can_admit_final_urls, check_cached_robots,
-    evict_stale, html_covers_markdown, maybe_store_daemon_digest, page_cache_phase_a_eligible,
-    page_cache_url_allowed, revalidate_cached_page, try_daemon_digest_lookup,
+    effective_accept_class, evict_stale, html_covers_markdown, maybe_store_daemon_digest,
+    page_cache_phase_a_eligible, page_cache_url_allowed, revalidate_cached_page,
+    try_daemon_digest_lookup,
 };
 use escalation::{
     acquire_via_cdp, format_block_detail, is_non_fallback_render_error, render_cef_checked,
@@ -296,6 +297,55 @@ pub(super) fn reject_probe_challenge(
     probe_classification(response, None).map(|_| ())
 }
 
+pub(super) fn reject_download_probe_challenge(
+    response: &crate::transport::HttpResponse,
+) -> Result<(), FetchError> {
+    if let Some(challenge) = crate::policy::classify::classify_definitive_challenge_headers(
+        response.status,
+        &response.diagnostics,
+    ) {
+        return Err(FetchError::Challenge {
+            url: response.final_url.clone(),
+            status: response.status,
+            block_reason: challenge.block_reason(),
+            reason: challenge.to_string(),
+        });
+    }
+    if response.status >= 400 {
+        return probe_classification(response, None).map(|_| ());
+    }
+    if !(200..300).contains(&response.status) {
+        return Ok(());
+    }
+    let html_prefix =
+        extract::has_positive_html_prefix(&response.body, response.content_type.as_deref());
+    if !html_prefix
+        && (extract::detect_binary_content_with_magic_sniff(
+            response.content_type.as_deref(),
+            &response.body,
+            true,
+        )
+        .is_some()
+            || !response.is_html())
+    {
+        return Ok(());
+    }
+    if let Some((block_reason, reason)) = crate::policy::classify::detect_download_2xx_challenge(
+        response.status,
+        &response.final_url,
+        &response.body,
+        response.content_type.as_deref(),
+    ) {
+        return Err(FetchError::Challenge {
+            url: response.final_url.clone(),
+            status: response.status,
+            block_reason,
+            reason,
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn probe_is_binary_or_html(
     response: &crate::transport::HttpResponse,
     reject_html: bool,
@@ -406,12 +456,14 @@ pub(super) async fn acquire_page(
             .and_then(|host| ctx.rules.get(host))
             .and_then(|r| r.wait_for_selector.as_deref())
     });
+    let accept_class = effective_accept_class(ctx, parsed, source_mode);
     let mut page = acquire_page_inner(
         ctx,
         override_client,
         parsed,
         render_mode,
         source_mode,
+        accept_class,
         wait_for_selector,
         respect_robots,
         capture_axtree,
@@ -428,6 +480,7 @@ pub(super) async fn acquire_page(
     maybe_store_daemon_digest(
         ctx,
         parsed,
+        accept_class,
         effective_selector,
         reveal,
         scroll_steps,
@@ -450,6 +503,7 @@ async fn acquire_page_inner(
     parsed: &url::Url,
     render_mode: RenderMode,
     source_mode: SourceMode,
+    accept_class: AcceptClass,
     wait_for_selector: Option<&str>,
     respect_robots: bool,
     capture_axtree: bool,
@@ -479,8 +533,7 @@ async fn acquire_page_inner(
 
     let rule = ctx.rules.get(host);
     let site_key = SiteCache::key(parsed);
-    let mut effective_accept_markdown = source_mode == SourceMode::Negotiate
-        || (source_mode == SourceMode::Auto && rule.is_some_and(|r| r.accept_markdown));
+    let mut effective_accept_markdown = matches!(accept_class, AcceptClass::MarkdownNegotiate);
     let cache_eligible = !evidence_capture
         && page_cache_phase_a_eligible(ctx, parsed, render_mode, no_cache, capture_axtree)?;
     let html_key = PageCacheKey::build(parsed, AcceptClass::Html).key_hex();
@@ -599,6 +652,7 @@ async fn acquire_page_inner(
             host,
             render_mode,
             source_mode,
+            accept_class,
             effective_selector,
             reveal,
             scroll_steps,

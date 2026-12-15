@@ -322,7 +322,7 @@ On Unix systems, `pleb` automatically starts a background transport daemon bound
 
 - Reuses Cronet engines and warm CEF renderer processes across invocations.
 - Partitions persistent storage (`data/` and `cef-cache/`) by proxy configuration (`direct` or `proxy-<hash>`).
-- Serves `Ping`, `Shutdown`, `HttpGet`, and `CefRender` framed operations with up to `256 MiB` response framing, pre-dispatch protocol/build-ID checks, and immediate cancellation of in-flight CEF renders if the client disconnects.
+- Serves `Ping`, `Shutdown`, `HttpGet`, `CefRender`, `DigestLookup`, and `DigestStore` framed operations with up to `256 MiB` response framing, pre-dispatch protocol/build-ID checks, and immediate cancellation of in-flight CEF renders if the client disconnects.
 - Restarts automatically if the client binary's compile-time `PLEB_BUILD_ID` differs from the running daemon.
 - Exits automatically after `--daemon-idle-timeout` seconds of inactivity (default `300`).
 

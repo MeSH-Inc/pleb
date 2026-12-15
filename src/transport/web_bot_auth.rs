@@ -371,7 +371,9 @@ pub async fn execute_signed_get(
             chain_evidence.record_refusal(refusal);
         }
         chain_evidence.had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
+        chain_evidence.any_no_store |= resp.cache_evidence.has_no_store_any_hop();
         resp.cache_evidence.had_set_cookie_any_hop = chain_evidence.had_set_cookie_any_hop;
+        resp.cache_evidence.any_no_store = chain_evidence.any_no_store;
         resp.cache_evidence.first_refusal = chain_evidence.first_refusal;
         resp.cache_evidence.disqualified_any_hop = chain_evidence.disqualified_any_hop;
 

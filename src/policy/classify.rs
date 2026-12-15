@@ -232,16 +232,7 @@ fn classify_body(
         return ResponseClassification::Blocked { status, reason };
     }
 
-    if matches!(status, 200 | 429)
-        && final_url
-            .or(requested_url)
-            .and_then(|u| url::Url::parse(u).ok())
-            .is_some_and(|u| {
-                u.path() == "/sorry/index"
-                    && u.host_str()
-                        .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"))
-            })
-    {
+    if matches!(status, 200 | 429) && final_url.or(requested_url).is_some_and(is_google_sorry_url) {
         let lower = body.to_ascii_lowercase();
         if lower.contains("unusual traffic")
             || (lower.contains("<form")
@@ -255,6 +246,17 @@ fn classify_body(
         }
     }
     if status == 429 {
+        if is_html {
+            if let Some((block_reason, reason)) =
+                detect_interstitial_challenge_with_parsed(body, parsed)
+            {
+                return ResponseClassification::Challenge {
+                    status,
+                    block_reason,
+                    reason,
+                };
+            }
+        }
         return ResponseClassification::RateLimited {
             status,
             retry_after_secs: parse_retry_after_secs(headers.retry_after.as_deref()),
@@ -716,6 +718,111 @@ pub(crate) fn detect_interstitial_challenge_typed(body: &str) -> Option<(BlockRe
     detect_interstitial_challenge_with_parsed(body, &mut None)
 }
 
+const DOWNLOAD_PROBE_DOM_PARSE_MAX_BYTES: usize = 2_000_000;
+
+fn is_google_sorry_url(raw: &str) -> bool {
+    url::Url::parse(raw).ok().is_some_and(|u| {
+        u.path() == "/sorry/index"
+            && u.host_str()
+                .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"))
+    })
+}
+
+fn may_have_hidden_js_challenge_form_bytes(bytes: &[u8]) -> bool {
+    if !crate::contains_ascii_ci(bytes, b"<form") || !crate::contains_ascii_ci(bytes, b"<script") {
+        return false;
+    }
+    const MARKERS: &[&[u8]] = &[
+        b"js_challenge",
+        b"jsc_token",
+        b"jschl_vc",
+        b"jschl_answer",
+        b"pow_solution",
+        b"challenge_solution",
+        b"challenge_token",
+        b"solution",
+    ];
+    MARKERS
+        .iter()
+        .any(|marker| crate::contains_ascii_ci(bytes, marker))
+}
+
+pub(crate) fn detect_download_2xx_challenge(
+    status: u16,
+    final_url: &str,
+    body: &[u8],
+    content_type: Option<&str>,
+) -> Option<(BlockReason, String)> {
+    let is_utf16 = body.starts_with(&[0xFF, 0xFE])
+        || body.starts_with(&[0xFE, 0xFF])
+        || content_type.is_some_and(|ct| crate::contains_ascii_ci(ct.as_bytes(), b"utf-16"));
+    let decoded_utf16;
+    let scan_bytes: &[u8] = if is_utf16 {
+        decoded_utf16 = crate::extract::decode_text_bytes(body, content_type);
+        decoded_utf16.as_bytes()
+    } else {
+        body
+    };
+    if status == 200
+        && is_google_sorry_url(final_url)
+        && (crate::contains_ascii_ci(scan_bytes, b"unusual traffic")
+            || (crate::contains_ascii_ci(scan_bytes, b"<form")
+                && (crate::contains_ascii_ci(scan_bytes, b"g-recaptcha")
+                    || crate::contains_ascii_ci(scan_bytes, b"captcha-form"))))
+    {
+        return Some((
+            BlockReason::BotChallenge,
+            "Unusual traffic verification interstitial".into(),
+        ));
+    }
+
+    let within_dom_bound = scan_bytes.len() <= DOWNLOAD_PROBE_DOM_PARSE_MAX_BYTES;
+    let marker_hit =
+        detect_interstitial_challenge_with_matcher(scan_bytes.len(), within_dom_bound, |needle| {
+            crate::contains_ascii_ci(scan_bytes, needle.as_bytes())
+        });
+    let has_challenge_form =
+        within_dom_bound && may_have_hidden_js_challenge_form_bytes(scan_bytes);
+    let has_203_signal = status == 203
+        && within_dom_bound
+        && ["challenge", "captcha", "cookie", "verify"]
+            .iter()
+            .any(|sig| crate::contains_ascii_ci(scan_bytes, sig.as_bytes()));
+
+    if marker_hit.is_none() && !has_challenge_form && !has_203_signal {
+        return None;
+    }
+    if let Some(found) = marker_hit {
+        if scan_bytes.len() < 600 || !within_dom_bound {
+            return Some(found);
+        }
+        let decoded = crate::extract::decode_text_bytes_cow(body, content_type);
+        let doc = dom::ParsedHtml::parse(&decoded);
+        let m = doc.text_metrics();
+        if m.prose_bytes >= 600 && m.unhidden_visible_text_len >= 200 {
+            return None;
+        }
+        return Some(found);
+    }
+
+    let decoded = crate::extract::decode_text_bytes_cow(body, content_type);
+    let doc = dom::ParsedHtml::parse(&decoded);
+    let m = doc.text_metrics();
+    if has_challenge_form && m.prose_bytes < 600 && doc.has_hidden_js_challenge_form() {
+        return Some((
+            BlockReason::BotChallenge,
+            "JavaScript challenge form interstitial".to_string(),
+        ));
+    }
+    if has_203_signal && m.unhidden_visible_text_len < 100 && m.script_count >= 1 {
+        return Some((
+            BlockReason::BotChallenge,
+            "HTTP 203 proof-of-work or browser challenge interstitial".to_string(),
+        ));
+    }
+    None
+}
+
 pub(crate) fn detect_interstitial_challenge_with_parsed(
     body: &str,
     parsed: &mut Option<dom::ParsedHtml>,
@@ -724,18 +831,20 @@ pub(crate) fn detect_interstitial_challenge_with_parsed(
         if let Some(found) = detect_interstitial_challenge_ci(body, false) {
             return Some(found);
         }
-        let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
-        if doc.text_metrics().prose_bytes < 600 {
-            if let Some(found) = detect_interstitial_challenge_ci(body, true) {
-                return Some(found);
-            }
-            if crate::contains_ascii_ci(body.as_bytes(), b"<form")
-                && doc.has_hidden_js_challenge_form()
-            {
-                return Some((
-                    BlockReason::BotChallenge,
-                    "JavaScript challenge form interstitial".to_string(),
-                ));
+        let candidate = detect_interstitial_challenge_ci(body, true);
+        let has_form = may_have_hidden_js_challenge_form_bytes(body.as_bytes());
+        if candidate.is_some() || has_form {
+            let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
+            if doc.text_metrics().prose_bytes < 600 {
+                if let Some(found) = candidate {
+                    return Some(found);
+                }
+                if has_form && doc.has_hidden_js_challenge_form() {
+                    return Some((
+                        BlockReason::BotChallenge,
+                        "JavaScript challenge form interstitial".to_string(),
+                    ));
+                }
             }
         }
         return None;
@@ -745,13 +854,17 @@ pub(crate) fn detect_interstitial_challenge_with_parsed(
     if let Some(found) = detect_interstitial_challenge_lower(&lower, body.len(), false) {
         return Some(found);
     }
-    if body.len() >= 50_000 || lower.contains("<form") {
+    let candidate = (body.len() >= 50_000)
+        .then(|| detect_interstitial_challenge_lower(&lower, body.len(), true))
+        .flatten();
+    let has_form = lower.contains("<form");
+    if candidate.is_some() || has_form {
         let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
         if doc.text_metrics().prose_bytes < 600 {
-            if let Some(found) = detect_interstitial_challenge_lower(&lower, body.len(), true) {
+            if let Some(found) = candidate {
                 return Some(found);
             }
-            if lower.contains("<form") && doc.has_hidden_js_challenge_form() {
+            if has_form && doc.has_hidden_js_challenge_form() {
                 return Some((
                     BlockReason::BotChallenge,
                     "JavaScript challenge form interstitial".to_string(),
@@ -796,23 +909,31 @@ fn detect_interstitial_challenge_with_matcher(
             "Cloudflare challenge interstitial".to_string(),
         ));
     }
-    if has("captcha-delivery.com") && (prose_verified_small || body_len < 50_000) {
+    if (prose_verified_small || body_len < 50_000) && has("captcha-delivery.com") {
         return Some((
             BlockReason::BotChallenge,
             "DataDome interstitial".to_string(),
         ));
     }
+    if !prose_verified_small && body_len >= 100_000 {
+        return None;
+    }
+    let mut challenge_ctx = None;
+    let mut has_challenge_ctx = || {
+        *challenge_ctx.get_or_insert_with(|| {
+            has("challenge")
+                || has("captcha")
+                || has("bot")
+                || has("real person")
+                || has("security check")
+        })
+    };
     let has_human_gate = has("prove your humanity")
         || has("verify you are human")
         || has("confirm you are human")
         || has("are you a robot")
         || has("complete the challenge below");
-    let has_challenge_ctx = has("challenge")
-        || has("captcha")
-        || has("bot")
-        || has("real person")
-        || has("security check");
-    if has_human_gate && has_challenge_ctx && (prose_verified_small || body_len < 100_000) {
+    if has_human_gate && has_challenge_ctx() {
         return Some((
             BlockReason::BotChallenge,
             "Bot verification challenge interstitial".to_string(),
@@ -820,22 +941,21 @@ fn detect_interstitial_challenge_with_matcher(
     }
     let has_browser_verify = has("verifying your browser") || has("verify your browser");
     let has_check_below = has("complete the check below") || has("complete the verification");
-    if ((has_browser_verify && (has_challenge_ctx || has_check_below || has("verification")))
-        || (has_check_below && (has_challenge_ctx || has("verification") || has("browser"))))
-        && (prose_verified_small || body_len < 100_000)
+    if (has_browser_verify && (has_check_below || has("verification") || has_challenge_ctx()))
+        || (has_check_below && (has("verification") || has("browser") || has_challenge_ctx()))
     {
         return Some((
             BlockReason::BotChallenge,
             "Browser verification challenge interstitial".to_string(),
         ));
     }
-    let has_pow_script = (has("challengeid") || has("challenge_id"))
+    if (has("challengeid") || has("challenge_id"))
         && (has("const bits")
             || has("let bits")
             || has("var bits")
             || has("proof-of-work")
-            || has("cookies must be enabled"));
-    if has_pow_script && (prose_verified_small || body_len < 100_000) {
+            || has("cookies must be enabled"))
+    {
         return Some((
             BlockReason::BotChallenge,
             "Proof-of-work browser challenge interstitial".to_string(),

@@ -411,6 +411,7 @@ impl Engine {
             overflowed: AtomicBool::new(false),
             read_failed: AtomicBool::new(false),
             had_set_cookie_any_hop: AtomicBool::new(false),
+            any_no_store: AtomicBool::new(false),
             blocked_redirect: Mutex::new(None),
             intercepted_redirect: Mutex::new(None),
             initial_url: url::Url::parse(url).ok(),
@@ -621,6 +622,7 @@ struct RequestState {
     overflowed: AtomicBool,
     read_failed: AtomicBool,
     had_set_cookie_any_hop: AtomicBool,
+    any_no_store: AtomicBool,
     blocked_redirect: Mutex<Option<String>>,
     intercepted_redirect: Mutex<Option<InterceptedRedirect>>,
     initial_url: Option<url::Url>,
@@ -797,6 +799,9 @@ unsafe extern "C" fn on_redirect_received(
         if hop_headers.cache_evidence.had_set_cookie_any_hop {
             state.had_set_cookie_any_hop.store(true, Ordering::SeqCst);
         }
+        if hop_headers.cache_evidence.has_no_store_any_hop() {
+            state.any_no_store.store(true, Ordering::SeqCst);
+        }
         let raw_loc = cstr_to_string(new_location).unwrap_or_default();
 
         if state.disable_redirects {
@@ -812,6 +817,9 @@ unsafe extern "C" fn on_redirect_received(
                 .or(headers.location_header);
             if state.had_set_cookie_any_hop.load(Ordering::SeqCst) {
                 headers.cache_evidence.had_set_cookie_any_hop = true;
+            }
+            if state.any_no_store.load(Ordering::SeqCst) {
+                headers.cache_evidence.any_no_store = true;
             }
             if let Some(refusal) = lock_unpoisoned(&state.first_refusal)
                 .as_ref()
@@ -1034,6 +1042,9 @@ unsafe extern "C" fn on_succeeded(
         std::mem::take(&mut *lock_unpoisoned(&boxed.redirect_urls));
     if boxed.had_set_cookie_any_hop.load(Ordering::SeqCst) {
         headers.cache_evidence.had_set_cookie_any_hop = true;
+    }
+    if boxed.any_no_store.load(Ordering::SeqCst) {
+        headers.cache_evidence.any_no_store = true;
     }
     if let Some(refusal) = lock_unpoisoned(&boxed.first_refusal)
         .as_ref()

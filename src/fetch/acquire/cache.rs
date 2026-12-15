@@ -6,8 +6,8 @@ use crate::fetch::{
     acquired_digest, parse_http_url, sha256_hex, AcquiredPage, ContentOutcome, FetchError,
 };
 use crate::policy::page_cache::{
-    cache_control_forbids_digest_buffer, cache_urls_safe, now_unix_secs, CachedPageEntry,
-    PublicCaptureRefusal, Refresh304Outcome,
+    cache_control_forbids_digest_buffer, cache_urls_safe, now_unix_secs, AcceptClass,
+    CachedPageEntry, PublicCaptureRefusal, Refresh304Outcome,
 };
 use crate::policy::{RenderMode, SourceMode};
 use crate::transport::HttpCacheEvidence;
@@ -245,6 +245,21 @@ pub(super) fn revalidate_cached_page(
     }
 }
 
+pub(super) fn effective_accept_class(
+    ctx: &RuntimeContext,
+    parsed: &url::Url,
+    source_mode: SourceMode,
+) -> AcceptClass {
+    let rule = parsed.host_str().and_then(|host| ctx.rules.get(host));
+    let accept_markdown = source_mode == SourceMode::Negotiate
+        || (source_mode == SourceMode::Auto && rule.is_some_and(|r| r.accept_markdown));
+    if accept_markdown {
+        AcceptClass::MarkdownNegotiate
+    } else {
+        AcceptClass::Html
+    }
+}
+
 #[cfg(unix)]
 fn digest_buffer_request_url(parsed: &url::Url) -> String {
     let mut normalized = parsed.clone();
@@ -254,12 +269,18 @@ fn digest_buffer_request_url(parsed: &url::Url) -> String {
 
 #[cfg(unix)]
 fn digest_buffer_class_key(
+    accept: AcceptClass,
     reveal: crate::extract::RevealPolicy,
     scroll_steps: usize,
     wait_for_selector: Option<&str>,
 ) -> String {
+    let accept = match accept {
+        AcceptClass::Html => "html",
+        AcceptClass::MarkdownNegotiate => "markdown_negotiate",
+        AcceptClass::Raw => "raw",
+    };
     format!(
-        "reveal={reveal:?}|scroll={scroll_steps}|wait={}",
+        "accept={accept}|reveal={reveal:?}|scroll={scroll_steps}|wait={}",
         wait_for_selector.unwrap_or("")
     )
 }
@@ -358,6 +379,7 @@ pub(super) async fn try_daemon_digest_lookup(
     host: &str,
     render_mode: RenderMode,
     source_mode: SourceMode,
+    accept_class: AcceptClass,
     wait_for_selector: Option<&str>,
     reveal: crate::extract::RevealPolicy,
     scroll_steps: usize,
@@ -392,7 +414,7 @@ pub(super) async fn try_daemon_digest_lookup(
     }
     let proxy_key = crate::daemon::protocol::storage_key(ctx.config.proxy.explicit_url());
     let req_url = digest_buffer_request_url(parsed);
-    let class_key = digest_buffer_class_key(reveal, scroll_steps, wait_for_selector);
+    let class_key = digest_buffer_class_key(accept_class, reveal, scroll_steps, wait_for_selector);
     let rpc_limit = max_bytes.max(pdf_max_body_bytes.unwrap_or(0));
     let Some((body, meta)) = crate::daemon::client::daemon_digest_lookup(
         &ctx.config.state_dir,
@@ -482,6 +504,7 @@ pub(super) async fn try_daemon_digest_lookup(
     _host: &str,
     _render_mode: RenderMode,
     _source_mode: SourceMode,
+    _accept_class: AcceptClass,
     _wait_for_selector: Option<&str>,
     _reveal: crate::extract::RevealPolicy,
     _scroll_steps: usize,
@@ -512,6 +535,7 @@ fn digest_buffer_page_evidence(page: &AcquiredPage) -> Option<&HttpCacheEvidence
     }
     let ev = page.cache_evidence.as_ref()?;
     if !ev.cache_evidence_complete
+        || ev.any_no_store
         || matches!(
             ev.first_refusal,
             Some(
@@ -533,6 +557,7 @@ fn digest_buffer_page_evidence(page: &AcquiredPage) -> Option<&HttpCacheEvidence
 pub(super) async fn maybe_store_daemon_digest(
     ctx: &RuntimeContext,
     parsed: &url::Url,
+    accept_class: AcceptClass,
     wait_for_selector: Option<&str>,
     reveal: crate::extract::RevealPolicy,
     scroll_steps: usize,
@@ -606,7 +631,7 @@ pub(super) async fn maybe_store_daemon_digest(
         capture_meta: page.capture_meta.clone(),
     };
     let proxy_key = crate::daemon::protocol::storage_key(ctx.config.proxy.explicit_url());
-    let class_key = digest_buffer_class_key(reveal, scroll_steps, wait_for_selector);
+    let class_key = digest_buffer_class_key(accept_class, reveal, scroll_steps, wait_for_selector);
     crate::daemon::client::daemon_digest_store(
         &ctx.config.state_dir,
         &proxy_key,
@@ -624,6 +649,7 @@ pub(super) async fn maybe_store_daemon_digest(
 pub(super) async fn maybe_store_daemon_digest(
     _ctx: &RuntimeContext,
     _parsed: &url::Url,
+    _accept_class: AcceptClass,
     _wait_for_selector: Option<&str>,
     _reveal: crate::extract::RevealPolicy,
     _scroll_steps: usize,
@@ -730,5 +756,178 @@ mod tests {
                 "CEF digest entry must not be compatible with {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn combined_no_store_under_set_cookie_is_refused_by_digest_buffer() {
+        use crate::fetch::representation::combine_evidence;
+
+        let mut html_ev = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            ..Default::default()
+        };
+        html_ev.capture_header("Set-Cookie", "sid=1");
+        html_ev.capture_header("Cache-Control", "no-store");
+
+        let mut mirror_ev = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            ..Default::default()
+        };
+        mirror_ev.capture_header("Cache-Control", "private");
+
+        combine_evidence(&mut mirror_ev, &html_ev);
+        assert_eq!(
+            mirror_ev.first_refusal,
+            Some(PublicCaptureRefusal::SetCookie)
+        );
+        assert!(mirror_ev.any_no_store);
+        assert!(
+            digest_buffer_page_evidence(&sample_page("markdown_mirror", Some(mirror_ev))).is_none(),
+            "no-store concealed under Set-Cookie on HTML hop must refuse digest buffering"
+        );
+
+        // Inverse: Set-Cookie alone without no-store combined with private mirror remains admissible.
+        let mut cookie_only_html = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            ..Default::default()
+        };
+        cookie_only_html.capture_header("Set-Cookie", "sid=1");
+        let mut private_mirror = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            ..Default::default()
+        };
+        private_mirror.capture_header("Cache-Control", "private");
+        combine_evidence(&mut private_mirror, &cookie_only_html);
+        assert_eq!(
+            private_mirror.first_refusal,
+            Some(PublicCaptureRefusal::SetCookie)
+        );
+        assert!(!private_mirror.any_no_store);
+        assert!(
+            digest_buffer_page_evidence(&sample_page("markdown_mirror", Some(private_mirror)))
+                .is_some(),
+            "Set-Cookie + private without no-store should remain eligible for digest buffer"
+        );
+    }
+
+    #[test]
+    fn digest_buffer_class_key_distinguishes_accept_classes() {
+        let html_key = digest_buffer_class_key(
+            AcceptClass::Html,
+            crate::extract::RevealPolicy::None,
+            0,
+            None,
+        );
+        let md_key = digest_buffer_class_key(
+            AcceptClass::MarkdownNegotiate,
+            crate::extract::RevealPolicy::None,
+            0,
+            None,
+        );
+        assert_ne!(html_key, md_key);
+    }
+
+    #[tokio::test]
+    async fn live_markdown_mirror_refuses_digest_buffer_when_html_had_no_store_and_set_cookie() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use crate::fetch::acquire::{acquire_page, AcquisitionMode};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(9100);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (extra_hdr, ct, body) = match path {
+                        "/doc" => (
+                            "Cache-Control: no-store\r\nSet-Cookie: sid=1\r\nLink: </doc.md>; rel=\"alternate\"; type=\"text/markdown\"\r\n",
+                            "text/html; charset=utf-8",
+                            "<html><body><main><h1>Doc</h1><p>Private doc.</p></main></body></html>",
+                        ),
+                        "/doc.md" => (
+                            "Cache-Control: private\r\n",
+                            "text/markdown; charset=utf-8",
+                            "# Doc\n\nPrivate markdown mirror.\n",
+                        ),
+                        _ => ("", "text/plain", "not found"),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\n{extra_hdr}Content-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            allow_local_page_cache_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let parsed = url::Url::parse(&format!("http://{addr}/doc")).unwrap();
+        let page = acquire_page(
+            &ctx,
+            None,
+            &parsed,
+            RenderMode::Cronet,
+            SourceMode::Auto,
+            None,
+            false,
+            false,
+            crate::extract::RevealPolicy::None,
+            0,
+            false,
+            false,
+            None,
+            false,
+            None,
+            AcquisitionMode::Standard,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(page.strategy, "markdown_mirror");
+        let ev = page
+            .cache_evidence
+            .as_ref()
+            .expect("network acquisition carries cache_evidence");
+        assert_eq!(ev.first_refusal, Some(PublicCaptureRefusal::SetCookie));
+        assert!(ev.any_no_store);
+        assert!(
+            digest_buffer_page_evidence(&page).is_none(),
+            "combined HTML no-store + Set-Cookie + private /doc.md must be refused"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

@@ -708,39 +708,46 @@ impl PassiveAttachSession {
         let mut outer_html = self.read_outer_html(max_bytes).await?;
         self.verify_binding(&binding, options).await?;
 
-        // Fail fast on active challenges or walls before waiting on `--wait-for-selector`.
-        let mut parsed_pre = None;
-        let pre_cls = crate::policy::classify_response_with_context(
-            200,
-            true,
-            self.expected_origin.as_ref().map(Url::as_str),
-            Some(&binding.url),
-            &outer_html,
-            &mut parsed_pre,
-        );
-        let early_block = crate::policy::detect_interstitial_challenge(&outer_html).is_some()
-            || matches!(
+        if options.wait_for_selector.is_some() || options.capture_axtree {
+            // Fail fast on active challenges or walls before waiting on `--wait-for-selector`
+            // or capturing the accessibility tree.
+            let mut pre_parsed = None;
+            let pre_cls = crate::policy::classify_response_with_context(
+                200,
+                true,
+                self.expected_origin.as_ref().map(Url::as_str),
+                Some(&binding.url),
+                &outer_html,
+                &mut pre_parsed,
+            );
+            let early_block = matches!(
                 pre_cls,
                 crate::policy::ResponseClassification::Challenge { .. }
                     | crate::policy::ResponseClassification::Blocked { .. }
-            );
-        if early_block {
-            let imperative_tools = self
-                .cdp_tools
-                .iter()
-                .filter(|t| t.source == WebMcpToolSource::Imperative)
-                .cloned()
-                .collect();
-            return Ok(CdpRenderResult {
-                html: outer_html,
-                final_url: binding.url,
-                status_code: 0,
-                content_type: binding.mime_type.or_else(|| Some("text/html".to_string())),
-                link_header: None,
-                axtree_text: None,
-                imperative_tools,
-                capture_meta: BrowserCaptureMetadata::default(),
-            });
+            )
+                || crate::policy::classify::detect_interstitial_challenge_with_parsed(
+                    &outer_html,
+                    &mut pre_parsed,
+                )
+                .is_some();
+            if early_block {
+                let imperative_tools = self
+                    .cdp_tools
+                    .iter()
+                    .filter(|t| t.source == WebMcpToolSource::Imperative)
+                    .cloned()
+                    .collect();
+                return Ok(CdpRenderResult {
+                    html: outer_html,
+                    final_url: binding.url,
+                    status_code: 0,
+                    content_type: binding.mime_type.or_else(|| Some("text/html".to_string())),
+                    link_header: None,
+                    axtree_text: None,
+                    imperative_tools,
+                    capture_meta: BrowserCaptureMetadata::default(),
+                });
+            }
         }
 
         if let Some(selector) = options.wait_for_selector.as_deref() {
