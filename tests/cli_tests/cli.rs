@@ -2473,7 +2473,7 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
     assert_eq!(bad_crawl_err["kind"], "http_error");
     assert_eq!(bad_crawl_err["exit_code"], 3);
 
-    // 4. `PLEB_NO_KEYCHAIN=true` disables macOS Keychain consistently with `PLEB_NO_KEYCHAIN=1`.
+    // 4. Reject explicit Keychain storage for the platform-specific reason.
     let mut kc_child = Command::new(pleb_bin)
         .env("PLEB_NO_KEYCHAIN", "true")
         .env("PLEB_NO_HOME_CEF", "1")
@@ -2494,7 +2494,14 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
         .unwrap();
     let kc_out = kc_child.wait_with_output().await.unwrap();
     assert_eq!(kc_out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&kc_out.stderr).contains("PLEB_NO_KEYCHAIN=1"));
+    assert!(kc_out.stdout.is_empty());
+    let expected = if cfg!(target_os = "macos") {
+        "keychain credential storage is disabled by PLEB_NO_KEYCHAIN=1"
+    } else {
+        "keychain credential storage is only supported on macOS"
+    };
+    let stderr = String::from_utf8_lossy(&kc_out.stderr);
+    assert!(stderr.contains(expected), "{stderr}");
 
     // 5. `--focus` rejects incompatible formats/flags loudly and works cleanly on markdown fetches.
     for bad_args in [
