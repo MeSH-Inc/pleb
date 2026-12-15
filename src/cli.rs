@@ -199,6 +199,7 @@ pub struct GlobalArguments {
         global = true,
         help_heading = "Global Options",
         env = "PLEB_HOME",
+        hide_env_values = true,
         help = "State dir (~/.pleb)",
         long_help = "Directory for local cache and session state; defaults to `~/.pleb`"
     )]
@@ -246,7 +247,7 @@ pub struct SigningArguments {
     /// Disable RFC 9421 Web Bot Auth request signing.
     #[arg(
         long,
-        env = "PLEB_NO_WEB_BOT_AUTH",
+        env = "PLEB_NO_WEB_BOT_AUTH", hide_env_values = true,
         value_parser = parse_flag_argument,
         hide_short_help = true,
         long_help = "Disable RFC 9421 Web Bot Auth request signing"
@@ -264,6 +265,7 @@ pub struct NetworkArguments {
     #[arg(
         long,
         env = "PLEB_PROXY",
+        hide_env_values = true,
         help = "Proxy URL or `env`",
         long_help = "SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`"
     )]
@@ -304,6 +306,7 @@ pub struct NetworkArguments {
     #[arg(
         long,
         env = "PLEB_CDP_URL",
+        hide_env_values = true,
         help = "CDP WebSocket URL",
         long_help = "WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`"
     )]
@@ -313,6 +316,7 @@ pub struct NetworkArguments {
     #[arg(
         long,
         env = "PLEB_CDP_TIMEOUT",
+        hide_env_values = true,
         default_value_t,
         hide_short_help = true,
         long_help = "CDP render timeout in seconds"
@@ -322,7 +326,7 @@ pub struct NetworkArguments {
     /// Prefer CDP over local CEF during `--render auto` escalation.
     #[arg(
         long,
-        env = "PLEB_PREFER_CDP",
+        env = "PLEB_PREFER_CDP", hide_env_values = true,
         value_parser = parse_flag_argument,
         hide_short_help = true,
         long_help = "Prefer CDP over local CEF during `--render auto` escalation"
@@ -332,7 +336,7 @@ pub struct NetworkArguments {
     /// Run transport in-process instead of through the background daemon.
     #[arg(
         long,
-        env = "PLEB_NO_DAEMON",
+        env = "PLEB_NO_DAEMON", hide_env_values = true,
         value_parser = parse_flag_argument,
         hide_short_help = true,
         long_help = "Run transport in-process instead of through the background daemon"
@@ -343,6 +347,7 @@ pub struct NetworkArguments {
     #[arg(
         long,
         env = "PLEB_DAEMON_IDLE_SECONDS",
+        hide_env_values = true,
         default_value_t,
         hide_short_help = true,
         long_help = "Idle timeout in seconds of the auto-started background daemon"
@@ -483,10 +488,16 @@ pub enum Command {
         #[command(flatten)]
         network: NetworkArguments,
         /// Enforce DNS-pinned public-only egress on single-URL pleb_fetch (disallows local/LAN targets, proxies, and loopback CDP attach)
-        #[arg(long, env = "PLEB_MCP_PUBLIC_ONLY", value_parser = parse_flag_argument)]
+        #[arg(long, env = "PLEB_MCP_PUBLIC_ONLY", hide_env_values = true, value_parser = parse_flag_argument)]
         public_only: bool,
         /// MCP tool catalog profile (`full` = all 7 tools; `core` = compact 3-tool fetch/search/status surface)
-        #[arg(long, value_enum, env = "PLEB_MCP_PROFILE", default_value_t)]
+        #[arg(
+            long,
+            value_enum,
+            env = "PLEB_MCP_PROFILE",
+            hide_env_values = true,
+            default_value_t
+        )]
         profile: McpProfile,
     },
     /// Register `pleb mcp` and bundled skill with Claude Code and Codex

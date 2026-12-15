@@ -2245,6 +2245,25 @@ fn output_schemas_are_additive_open_while_inputs_stay_strict() {
 }
 
 #[test]
+fn help_names_environment_variables_without_echoing_local_settings() {
+    let state = TempStateDir::new();
+    let output = pleb(state.path())
+        .args(["mcp", "--help"])
+        .env("PLEB_PROXY", "http://127.0.0.1:39872")
+        .env("PLEB_CDP_URL", "ws://127.0.0.1:39873")
+        .env("PLEB_MCP_PROFILE", "core")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for name in ["PLEB_HOME", "PLEB_PROXY", "PLEB_CDP_URL", "PLEB_MCP_PROFILE"] {
+        assert!(help.contains(&format!("[env: {name}]")), "{name}");
+    }
+    assert!(!help.contains(state.path().to_str().unwrap()));
+    assert!(!help.contains("127.0.0.1:3987"));
+}
+
+#[test]
 fn contract_golden_snapshots_are_current() {
     use clap::CommandFactory;
 

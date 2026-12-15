@@ -32,7 +32,7 @@ Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -61,7 +61,7 @@ Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -98,7 +98,7 @@ Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -282,7 +282,7 @@ Network Options:
       --proxy <PROXY>
           SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
           
-          [env: PLEB_PROXY=]
+          [env: PLEB_PROXY]
 
       --timeout <TIMEOUT>
           Network request timeout in seconds
@@ -300,40 +300,40 @@ Network Options:
       --no-web-bot-auth
           Disable RFC 9421 Web Bot Auth request signing
           
-          [env: PLEB_NO_WEB_BOT_AUTH=]
+          [env: PLEB_NO_WEB_BOT_AUTH]
 
       --cdp-url <CDP_URL>
           WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
           
-          [env: PLEB_CDP_URL=]
+          [env: PLEB_CDP_URL]
 
       --cdp-timeout <CDP_TIMEOUT>
           CDP render timeout in seconds
           
-          [env: PLEB_CDP_TIMEOUT=]
+          [env: PLEB_CDP_TIMEOUT]
           [default: 60]
 
       --prefer-cdp
           Prefer CDP over local CEF during `--render auto` escalation
           
-          [env: PLEB_PREFER_CDP=]
+          [env: PLEB_PREFER_CDP]
 
       --no-daemon
           Run transport in-process instead of through the background daemon
           
-          [env: PLEB_NO_DAEMON=]
+          [env: PLEB_NO_DAEMON]
 
       --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
           Idle timeout in seconds of the auto-started background daemon
           
-          [env: PLEB_DAEMON_IDLE_SECONDS=]
+          [env: PLEB_DAEMON_IDLE_SECONDS]
           [default: 300]
 
 Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -455,7 +455,7 @@ Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -523,7 +523,7 @@ Network Options:
       --proxy <PROXY>
           SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
           
-          [env: PLEB_PROXY=]
+          [env: PLEB_PROXY]
 
       --timeout <TIMEOUT>
           Network request timeout in seconds
@@ -541,40 +541,40 @@ Network Options:
       --no-web-bot-auth
           Disable RFC 9421 Web Bot Auth request signing
           
-          [env: PLEB_NO_WEB_BOT_AUTH=]
+          [env: PLEB_NO_WEB_BOT_AUTH]
 
       --cdp-url <CDP_URL>
           WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
           
-          [env: PLEB_CDP_URL=]
+          [env: PLEB_CDP_URL]
 
       --cdp-timeout <CDP_TIMEOUT>
           CDP render timeout in seconds
           
-          [env: PLEB_CDP_TIMEOUT=]
+          [env: PLEB_CDP_TIMEOUT]
           [default: 60]
 
       --prefer-cdp
           Prefer CDP over local CEF during `--render auto` escalation
           
-          [env: PLEB_PREFER_CDP=]
+          [env: PLEB_PREFER_CDP]
 
       --no-daemon
           Run transport in-process instead of through the background daemon
           
-          [env: PLEB_NO_DAEMON=]
+          [env: PLEB_NO_DAEMON]
 
       --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
           Idle timeout in seconds of the auto-started background daemon
           
-          [env: PLEB_DAEMON_IDLE_SECONDS=]
+          [env: PLEB_DAEMON_IDLE_SECONDS]
           [default: 300]
 
 Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -608,7 +608,7 @@ Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -691,7 +691,7 @@ Network Options:
       --proxy <PROXY>
           SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
           
-          [env: PLEB_PROXY=]
+          [env: PLEB_PROXY]
 
       --timeout <TIMEOUT>
           Network request timeout in seconds
@@ -709,40 +709,40 @@ Network Options:
       --no-web-bot-auth
           Disable RFC 9421 Web Bot Auth request signing
           
-          [env: PLEB_NO_WEB_BOT_AUTH=]
+          [env: PLEB_NO_WEB_BOT_AUTH]
 
       --cdp-url <CDP_URL>
           WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
           
-          [env: PLEB_CDP_URL=]
+          [env: PLEB_CDP_URL]
 
       --cdp-timeout <CDP_TIMEOUT>
           CDP render timeout in seconds
           
-          [env: PLEB_CDP_TIMEOUT=]
+          [env: PLEB_CDP_TIMEOUT]
           [default: 60]
 
       --prefer-cdp
           Prefer CDP over local CEF during `--render auto` escalation
           
-          [env: PLEB_PREFER_CDP=]
+          [env: PLEB_PREFER_CDP]
 
       --no-daemon
           Run transport in-process instead of through the background daemon
           
-          [env: PLEB_NO_DAEMON=]
+          [env: PLEB_NO_DAEMON]
 
       --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
           Idle timeout in seconds of the auto-started background daemon
           
-          [env: PLEB_DAEMON_IDLE_SECONDS=]
+          [env: PLEB_DAEMON_IDLE_SECONDS]
           [default: 300]
 
 Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -795,7 +795,7 @@ Network Options:
       --proxy <PROXY>
           SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
           
-          [env: PLEB_PROXY=]
+          [env: PLEB_PROXY]
 
       --timeout <TIMEOUT>
           Network request timeout in seconds
@@ -813,40 +813,40 @@ Network Options:
       --no-web-bot-auth
           Disable RFC 9421 Web Bot Auth request signing
           
-          [env: PLEB_NO_WEB_BOT_AUTH=]
+          [env: PLEB_NO_WEB_BOT_AUTH]
 
       --cdp-url <CDP_URL>
           WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
           
-          [env: PLEB_CDP_URL=]
+          [env: PLEB_CDP_URL]
 
       --cdp-timeout <CDP_TIMEOUT>
           CDP render timeout in seconds
           
-          [env: PLEB_CDP_TIMEOUT=]
+          [env: PLEB_CDP_TIMEOUT]
           [default: 60]
 
       --prefer-cdp
           Prefer CDP over local CEF during `--render auto` escalation
           
-          [env: PLEB_PREFER_CDP=]
+          [env: PLEB_PREFER_CDP]
 
       --no-daemon
           Run transport in-process instead of through the background daemon
           
-          [env: PLEB_NO_DAEMON=]
+          [env: PLEB_NO_DAEMON]
 
       --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
           Idle timeout in seconds of the auto-started background daemon
           
-          [env: PLEB_DAEMON_IDLE_SECONDS=]
+          [env: PLEB_DAEMON_IDLE_SECONDS]
           [default: 300]
 
 Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -876,7 +876,7 @@ Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -904,7 +904,7 @@ Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -928,7 +928,7 @@ Network Options:
       --proxy <PROXY>
           SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
           
-          [env: PLEB_PROXY=]
+          [env: PLEB_PROXY]
 
       --timeout <TIMEOUT>
           Network request timeout in seconds
@@ -946,40 +946,40 @@ Network Options:
       --no-web-bot-auth
           Disable RFC 9421 Web Bot Auth request signing
           
-          [env: PLEB_NO_WEB_BOT_AUTH=]
+          [env: PLEB_NO_WEB_BOT_AUTH]
 
       --cdp-url <CDP_URL>
           WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
           
-          [env: PLEB_CDP_URL=]
+          [env: PLEB_CDP_URL]
 
       --cdp-timeout <CDP_TIMEOUT>
           CDP render timeout in seconds
           
-          [env: PLEB_CDP_TIMEOUT=]
+          [env: PLEB_CDP_TIMEOUT]
           [default: 60]
 
       --prefer-cdp
           Prefer CDP over local CEF during `--render auto` escalation
           
-          [env: PLEB_PREFER_CDP=]
+          [env: PLEB_PREFER_CDP]
 
       --no-daemon
           Run transport in-process instead of through the background daemon
           
-          [env: PLEB_NO_DAEMON=]
+          [env: PLEB_NO_DAEMON]
 
       --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
           Idle timeout in seconds of the auto-started background daemon
           
-          [env: PLEB_DAEMON_IDLE_SECONDS=]
+          [env: PLEB_DAEMON_IDLE_SECONDS]
           [default: 300]
 
 Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -1008,7 +1008,7 @@ Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -1032,7 +1032,7 @@ Network Options:
       --proxy <PROXY>
           SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
           
-          [env: PLEB_PROXY=]
+          [env: PLEB_PROXY]
 
       --timeout <TIMEOUT>
           Network request timeout in seconds
@@ -1050,39 +1050,39 @@ Network Options:
       --no-web-bot-auth
           Disable RFC 9421 Web Bot Auth request signing
           
-          [env: PLEB_NO_WEB_BOT_AUTH=]
+          [env: PLEB_NO_WEB_BOT_AUTH]
 
       --cdp-url <CDP_URL>
           WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
           
-          [env: PLEB_CDP_URL=]
+          [env: PLEB_CDP_URL]
 
       --cdp-timeout <CDP_TIMEOUT>
           CDP render timeout in seconds
           
-          [env: PLEB_CDP_TIMEOUT=]
+          [env: PLEB_CDP_TIMEOUT]
           [default: 60]
 
       --prefer-cdp
           Prefer CDP over local CEF during `--render auto` escalation
           
-          [env: PLEB_PREFER_CDP=]
+          [env: PLEB_PREFER_CDP]
 
       --no-daemon
           Run transport in-process instead of through the background daemon
           
-          [env: PLEB_NO_DAEMON=]
+          [env: PLEB_NO_DAEMON]
 
       --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
           Idle timeout in seconds of the auto-started background daemon
           
-          [env: PLEB_DAEMON_IDLE_SECONDS=]
+          [env: PLEB_DAEMON_IDLE_SECONDS]
           [default: 300]
 
       --public-only
           Enforce DNS-pinned public-only egress on single-URL pleb_fetch (disallows local/LAN targets, proxies, and loopback CDP attach)
           
-          [env: PLEB_MCP_PUBLIC_ONLY=]
+          [env: PLEB_MCP_PUBLIC_ONLY]
 
       --profile <PROFILE>
           MCP tool catalog profile (`full` = all 7 tools; `core` = compact 3-tool fetch/search/status surface)
@@ -1091,14 +1091,14 @@ Network Options:
           - full: All seven tools with full schemas (under 12,288 B max-ID `tools/list`)
           - core: Compact 3-tool surface (`pleb_fetch` core args, `pleb_search`, `pleb_status`; under 4,096 B)
           
-          [env: PLEB_MCP_PROFILE=]
+          [env: PLEB_MCP_PROFILE]
           [default: full]
 
 Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -1152,7 +1152,7 @@ Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
@@ -1180,7 +1180,7 @@ Global Options:
       --state-dir <STATE_DIR>
           Directory for local cache and session state; defaults to `~/.pleb`
           
-          [env: PLEB_HOME=]
+          [env: PLEB_HOME]
 
   -v, --verbose
           Enable verbose diagnostic logging to stderr
