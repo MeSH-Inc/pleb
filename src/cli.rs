@@ -565,17 +565,6 @@ impl StorageStateArguments {
         self.storage_state.is_some() || self.cookie_header.is_some()
     }
 
-    /// Returns true if authenticated credentials will be read from `stdin`.
-    pub fn reads_stdin(&self) -> bool {
-        self.storage_state
-            .as_deref()
-            .is_some_and(|path| path.as_os_str() == "-")
-            || self
-                .cookie_header
-                .as_deref()
-                .is_some_and(|path| path.as_os_str() == "-")
-    }
-
     /// Validate and resolve the unified credential source and pinned cookie domain.
     pub fn jar_source(
         &self,
@@ -932,7 +921,6 @@ fn storage_state_exact_stdin_sentinel_rejects_trailing_slash() {
         cookie_header: Some(PathBuf::from("-/")),
         cookie_domain: Some("example.com".to_string()),
     };
-    assert!(!bad_cookie_header.reads_stdin());
     assert_eq!(
         bad_cookie_header.jar_source(),
         Err("--cookie-header only accepts '-' to read from stdin")
@@ -943,13 +931,11 @@ fn storage_state_exact_stdin_sentinel_rejects_trailing_slash() {
         cookie_header: Some(PathBuf::from("-")),
         cookie_domain: Some("example.com".to_string()),
     };
-    assert!(ok_cookie_header.reads_stdin());
+    let (src, domain) = ok_cookie_header.jar_source().unwrap().unwrap();
+    assert!(src.reads_stdin());
     assert_eq!(
-        ok_cookie_header.jar_source(),
-        Ok(Some((
-            JarSource::CookieHeaderStdin,
-            "example.com".to_string()
-        )))
+        (src, domain),
+        (JarSource::CookieHeaderStdin, "example.com".to_string())
     );
 
     let trailing_slash_storage = StorageStateArguments {
@@ -957,13 +943,14 @@ fn storage_state_exact_stdin_sentinel_rejects_trailing_slash() {
         cookie_header: None,
         cookie_domain: Some("example.com".to_string()),
     };
-    assert!(!trailing_slash_storage.reads_stdin());
+    let (src, domain) = trailing_slash_storage.jar_source().unwrap().unwrap();
+    assert!(!src.reads_stdin());
     assert_eq!(
-        trailing_slash_storage.jar_source(),
-        Ok(Some((
+        (src, domain),
+        (
             JarSource::Path(PathBuf::from("-/")),
             "example.com".to_string()
-        )))
+        )
     );
 
     let stdin_storage = StorageStateArguments {
@@ -971,9 +958,7 @@ fn storage_state_exact_stdin_sentinel_rejects_trailing_slash() {
         cookie_header: None,
         cookie_domain: Some("example.com".to_string()),
     };
-    assert!(stdin_storage.reads_stdin());
-    assert_eq!(
-        stdin_storage.jar_source(),
-        Ok(Some((JarSource::Stdin, "example.com".to_string())))
-    );
+    let (src, domain) = stdin_storage.jar_source().unwrap().unwrap();
+    assert!(src.reads_stdin());
+    assert_eq!((src, domain), (JarSource::Stdin, "example.com".to_string()));
 }

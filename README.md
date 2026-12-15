@@ -76,7 +76,7 @@ For a known term, start with `--focus 'connect_pool v2.4' --max-bytes 4000`. For
 
 Plain single-URL `pleb fetch` defaults to 32 KiB (32,768 bytes) on stdout, including one URL on stdin and `--no-navigate`. Continue from `Next-Offset` with `--offset <N>`, set `--max-bytes <N>`, or use `--scope full`. This default excludes `--json`, `--jsonl`, `--raw`, `-o`, `--focus`, `--find`, `--section`, `--outline`, and `--metadata-only`. It does not apply to `pleb extract` or MCP.
 
-Multi-URL plain and `--jsonl` batches default to 32 KiB total on stdout, including headers and JSON escaping. Explicit `--scope full` disables this default. Explicit `--max-bytes` limits each URL separately. Fetch a truncated URL on its own to read more. Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries.
+Multi-URL plain batches default to 32 KiB total on stdout (including headers), and `--jsonl` batches default to a 32 KiB content budget (including JSON escaping) while still emitting one compact omitted record per remaining input after the budget is exhausted. Explicit `--scope full` disables this default. Explicit `--max-bytes` limits each URL separately. Fetch a truncated URL on its own to read more. Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries.
 
 Capture and import preview up to 50 units. List stored handles offline with `pleb evidence outline audit/ev_0123456789abcdef --offset 50 --limit 50`. Add `--json` for structured output.
 

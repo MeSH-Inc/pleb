@@ -104,22 +104,14 @@ pub fn resolve_raw_source_candidate(url: &Url) -> Option<RawSourceCandidate> {
         return None;
     }
     let host = url.host_str()?;
-    if !matches!(
-        host,
-        "github.com"
-            | "www.github.com"
-            | "gitlab.com"
-            | "www.gitlab.com"
-            | "gist.github.com"
-            | "codeberg.org"
-            | "www.codeberg.org"
-    ) {
-        return None;
-    }
-    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let collect_segments = || {
+        url.path_segments()
+            .map(|s| s.filter(|seg| !seg.is_empty()).collect::<Vec<_>>())
+    };
 
     match host {
         "github.com" | "www.github.com" => {
+            let segments = collect_segments()?;
             if segments.len() < 5 || segments[2] != "blob" {
                 return None;
             }
@@ -134,6 +126,7 @@ pub fn resolve_raw_source_candidate(url: &Url) -> Option<RawSourceCandidate> {
             )
         }
         "gitlab.com" | "www.gitlab.com" => {
+            let segments = collect_segments()?;
             let dash_pos = segments.windows(2).position(|w| w == ["-", "blob"])?;
             if dash_pos < 2 || segments.len() < dash_pos + 4 {
                 return None;
@@ -148,6 +141,7 @@ pub fn resolve_raw_source_candidate(url: &Url) -> Option<RawSourceCandidate> {
             )
         }
         "gist.github.com" => {
+            let segments = collect_segments()?;
             if segments.len() != 2 {
                 return None;
             }
@@ -165,6 +159,7 @@ pub fn resolve_raw_source_candidate(url: &Url) -> Option<RawSourceCandidate> {
             })
         }
         "codeberg.org" | "www.codeberg.org" => {
+            let segments = collect_segments()?;
             if url.path().ends_with('/')
                 || segments.len() < 6
                 || segments[2] != "src"

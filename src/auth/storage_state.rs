@@ -636,19 +636,39 @@ pub(crate) fn read_storage_state_reader<R: Read>(
 }
 
 fn read_bounded_secret_reader<R: Read>(
-    reader: R,
+    mut reader: R,
     limit: usize,
     initial_capacity: usize,
 ) -> Result<ZeroizingBytes, StorageStateError> {
     let cap = initial_capacity.min(limit.saturating_add(1));
     let mut buf = ZeroizingBytes::new(Vec::with_capacity(cap));
-    let mut limited = reader.take(limit as u64 + 1);
-    limited
-        .read_to_end(&mut buf.0)
-        .map_err(|err| StorageStateError::ReadFailed(err.kind().to_string()))?;
-    if buf.as_slice().len() > limit {
-        return Err(StorageStateError::InputTooLarge { limit });
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.0.len().saturating_add(n) > limit {
+                    zeroize_bytes(&mut chunk);
+                    return Err(StorageStateError::InputTooLarge { limit });
+                }
+                if buf.0.len() + n > buf.0.capacity() {
+                    let new_cap = (buf.0.len() + n)
+                        .max(buf.0.capacity().saturating_mul(2))
+                        .min(limit);
+                    let mut grown = ZeroizingBytes::new(Vec::with_capacity(new_cap));
+                    grown.0.extend_from_slice(&buf.0);
+                    buf = grown;
+                }
+                buf.0.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                zeroize_bytes(&mut chunk);
+                return Err(StorageStateError::ReadFailed(err.kind().to_string()));
+            }
+        }
     }
+    zeroize_bytes(&mut chunk);
     Ok(buf)
 }
 
@@ -1088,6 +1108,7 @@ impl PinnedCookieJar {
     }
 
     /// Returns all non-expired pinned cookies (primarily for unit inspection).
+    #[cfg(test)]
     pub fn cdp_cookies(&self, now_unix: f64) -> Vec<CdpCookieSeed> {
         self.cookies
             .iter()

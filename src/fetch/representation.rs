@@ -314,13 +314,9 @@ pub async fn project_representation_offline(
         || options.reveal != canonical.reveal
         || options.include_images != canonical.include_images
         || options.include_links != canonical.include_links
-        || options.max_bytes.is_some()
+        || options.has_projection_or_slice()
         || options.max_entries.is_some()
-        || options.focus.is_some()
-        || !options.sections.is_empty()
         || !options.resource_kinds.is_empty()
-        || options.outline
-        || options.offset != 0
     {
         return Err(FetchError::InvalidInput(
             "projection requires canonical extraction options".into(),
@@ -436,12 +432,22 @@ pub(super) fn markdown_draft(
     options: &ExtractOptions,
 ) -> Result<extract::ExtractedDocumentDraft, FetchError> {
     let (decoded, lossy) = extract::decode_text_bytes_with_status(bytes, content_type);
+    markdown_draft_decoded(&decoded, lossy, page_url, link_base, options)
+}
+
+pub(super) fn markdown_draft_decoded(
+    decoded: &str,
+    lossy: bool,
+    page_url: &url::Url,
+    link_base: &url::Url,
+    options: &ExtractOptions,
+) -> Result<extract::ExtractedDocumentDraft, FetchError> {
     let body = if options.scope == extract::ExtractionScope::Full
         || options.format == extract::OutputFormat::Html
     {
-        decoded.as_ref()
+        decoded
     } else {
-        extract::native_markdown::strip_schema_footer(&decoded)
+        extract::native_markdown::strip_schema_footer(decoded)
     };
     let mut draft = extract::extract_document_core(
         body,
@@ -462,20 +468,14 @@ pub(super) fn raw_forge_draft(
     options: &ExtractOptions,
 ) -> Result<extract::ExtractedDocumentDraft, FetchError> {
     match recipe {
-        ProjectionRecipe::StructuredData { .. }
-            if options.scope == extract::ExtractionScope::Full && options.sections.is_empty() =>
-        {
+        ProjectionRecipe::StructuredData {
+            content_type: mime, ..
+        } if options.scope == extract::ExtractionScope::Full && options.sections.is_empty() => {
             // Preserve source whitespace and JSON key order, without Markdown fences.
-            let (text, lossy) = match std::str::from_utf8(bytes) {
-                Ok(text) => (text.to_owned(), false),
-                Err(_) => {
-                    let (decoded, lossy) =
-                        extract::decode_text_bytes_with_status(bytes, content_type);
-                    (decoded.into_owned(), lossy)
-                }
-            };
+            let (decoded, lossy) =
+                extract::decode_text_bytes_with_status(bytes, content_type.or(mime.as_deref()));
             let mut draft: extract::ExtractedDocumentDraft =
-                ExtractedDocument::plain(None, text, false).into();
+                ExtractedDocument::plain(None, decoded.into_owned(), false).into();
             draft.document.source_incomplete |= lossy;
             Ok(draft)
         }
@@ -1013,5 +1013,63 @@ Use `<script type="application/ld+json">inline</script>`.
         .await
         .unwrap();
         assert_eq!(shell.content_outcome, ContentOutcome::IncompleteShell);
+    }
+
+    #[test]
+    fn raw_forge_full_scope_honors_authoritative_charset_and_lossy_status() {
+        let full_opts = ExtractOptions {
+            scope: extract::ExtractionScope::Full,
+            ..Default::default()
+        };
+
+        // 1. Declared windows-1252 with bytes [0xC2, 0xA3] (valid UTF-8 for "£") must decode as "Â£".
+        let csv_bytes = b"col\n\xC2\xA3\n";
+        let recipe_1252 = ProjectionRecipe::StructuredData {
+            content_type: Some("text/csv; charset=windows-1252".into()),
+            base_url: Some("https://raw.githubusercontent.com/org/repo/main/a.csv".into()),
+        };
+        let draft_1252 = raw_forge_draft(
+            csv_bytes,
+            &recipe_1252,
+            Some("text/csv; charset=windows-1252"),
+            &full_opts,
+        )
+        .unwrap();
+        assert_eq!(draft_1252.document.content, "col\nÂ£\n");
+        assert!(!draft_1252.document.source_incomplete);
+
+        // 2. Unsupported charset=windows-1251 with valid UTF-8 non-ASCII bytes must mark source_incomplete.
+        let utf8_non_ascii = "col\nпривет\n".as_bytes();
+        let recipe_1251 = ProjectionRecipe::StructuredData {
+            content_type: Some("text/csv; charset=windows-1251".into()),
+            base_url: Some("https://raw.githubusercontent.com/org/repo/main/b.csv".into()),
+        };
+        let draft_1251 = raw_forge_draft(
+            utf8_non_ascii,
+            &recipe_1251,
+            Some("text/csv; charset=windows-1251"),
+            &full_opts,
+        )
+        .unwrap();
+        assert!(
+            draft_1251.document.source_incomplete,
+            "unsupported windows-1251 charset on non-ASCII payload must set source_incomplete"
+        );
+    }
+
+    #[tokio::test]
+    async fn project_representation_offline_rejects_find_option() {
+        let mut opts = CanonicalExtractOptions::canonical().to_extract_options();
+        opts.find = Some("needle".into());
+        let err = project_representation_offline(
+            None,
+            b"<html><body><p>needle</p></body></html>",
+            &ProjectionRecipe::Html { base_url: None },
+            Some("text/html; charset=utf-8"),
+            &opts,
+        )
+        .await
+        .expect_err("project_representation_offline must reject non-canonical find option");
+        assert!(matches!(err, FetchError::InvalidInput(_)), "got {err:?}");
     }
 }

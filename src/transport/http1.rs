@@ -613,7 +613,19 @@ impl Http1Client {
         Http1RequestBuilder {
             client: self.clone(),
             method: Method::Get,
-            url: url.to_owned(),
+            url: Url::parse(url).map_err(|e| format!("invalid request URL: {e}")),
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+            timeout: self.default_timeout,
+            pinned_addrs: None,
+        }
+    }
+
+    pub(crate) fn get_url(&self, url: Url) -> Http1RequestBuilder {
+        Http1RequestBuilder {
+            client: self.clone(),
+            method: Method::Get,
+            url: Ok(url),
             headers: HeaderMap::new(),
             body: Vec::new(),
             timeout: self.default_timeout,
@@ -625,7 +637,7 @@ impl Http1Client {
         Http1RequestBuilder {
             client: self.clone(),
             method: Method::Post,
-            url: url.to_owned(),
+            url: Url::parse(url).map_err(|e| format!("invalid request URL: {e}")),
             headers: HeaderMap::new(),
             body: Vec::new(),
             timeout: self.default_timeout,
@@ -712,7 +724,7 @@ impl Http1ClientBuilder {
 pub struct Http1RequestBuilder {
     client: Http1Client,
     method: Method,
-    url: String,
+    url: Result<Url, String>,
     headers: HeaderMap,
     body: Vec<u8>,
     timeout: Option<Duration>,
@@ -757,8 +769,7 @@ impl Http1RequestBuilder {
             .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(30));
 
         let mut method = self.method;
-        let mut current_url = Url::parse(&self.url)
-            .map_err(|e| Http1Error::Builder(format!("invalid request URL: {e}")))?;
+        let mut current_url = self.url.map_err(Http1Error::Builder)?;
         let origin_key = http_origin_owned(&current_url);
         let mut headers = self.headers;
         let mut body = self.body;
@@ -1185,12 +1196,10 @@ async fn dial_target(
             )))
         }
         ProxyScheme::Https => {
-            if target_https {
-                return Err(Http1Error::Connect(
-                    "TLS-in-TLS CONNECT tunneling through an https:// proxy is unsupported"
-                        .to_string(),
-                ));
-            }
+            debug_assert!(
+                !target_https,
+                "send_single_hop rejects HTTPS targets through https:// proxies"
+            );
             let tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
             let proxy_tls = wrap_tls(tcp, &proxy.host, &client.tls_config, deadline).await?;
             Ok(HttpStream::Tls(Box::new(proxy_tls)))

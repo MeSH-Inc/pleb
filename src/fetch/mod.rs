@@ -4,6 +4,7 @@ mod public;
 mod representation;
 pub(crate) mod resources;
 
+pub(crate) use batch::select_feed_boundary;
 pub use batch::{
     batch_exit_code, batch_stdin_requests, fetch_batch, fetch_batch_requests, fetch_batch_stream,
     fetch_batch_stream_with_pending, parse_batch_stdin, BatchFetchOptions, BatchItemFailure,
@@ -347,10 +348,7 @@ pub enum OfflineExtractError {
     Extract(anyhow::Error),
 }
 
-pub(super) fn offline_html_outcome(
-    decoded: &str,
-    parsed: &mut Option<ParsedHtml>,
-) -> ContentOutcome {
+fn offline_html_outcome(decoded: &str, parsed: &mut Option<ParsedHtml>) -> ContentOutcome {
     if matches!(
         crate::policy::classify_response_with_parsed(200, true, decoded, parsed),
         crate::policy::ResponseClassification::JavaScriptShell { .. }
@@ -1431,13 +1429,18 @@ async fn fetch_navigated_with_links(
                 ));
             }
             RenderMode::Auto => {
-                let cef_available = ctx.cef.is_available();
+                let cef_available = ctx.cef_usable();
                 let cdp_available = ctx.cdp_renderer().is_some();
                 if (ctx.config.prefer_cdp && cdp_available) || (!cef_available && cdp_available) {
                     RenderMode::Cdp
                 } else if cef_available {
                     RenderMode::Cef
                 } else {
+                    if ctx.cef.is_available() {
+                        if let Err(reason) = ctx.config.proxy.cef_proxy_arg() {
+                            return Err(FetchError::CefUnavailable(reason));
+                        }
+                    }
                     return Err(FetchError::CefUnavailable(format!(
                         "--reveal/--scroll requested but no browser renderer (CEF or CDP) is available; install CEF ({}) or pass --cdp-url",
                         crate::transport::cef::rebuild_command_hint()
@@ -1569,7 +1572,7 @@ async fn fetch_navigated_with_links(
             Err(error)
                 if static_reveal_can_escalate(&error)
                     && !options.public_only
-                    && (ctx.cef.is_available() || ctx.cdp_renderer().is_some()) =>
+                    && (ctx.cef_usable() || ctx.cdp_renderer().is_some()) =>
             {
                 None
             }
@@ -1578,13 +1581,12 @@ async fn fetch_navigated_with_links(
         if let Some(page) = candidate {
             page
         } else {
-            let render = if (ctx.config.prefer_cdp || !ctx.cef.is_available())
-                && ctx.cdp_renderer().is_some()
-            {
-                RenderMode::Cdp
-            } else {
-                RenderMode::Cef
-            };
+            let render =
+                if (ctx.config.prefer_cdp || !ctx.cef_usable()) && ctx.cdp_renderer().is_some() {
+                    RenderMode::Cdp
+                } else {
+                    RenderMode::Cef
+                };
             let mut page = acquire(render, options.extract.reveal).await?;
             page.escalated = true;
             page
@@ -1765,9 +1767,15 @@ async fn extract_and_finalize_page_with_links(
         &representation.raw_bytes,
         representation.content_type.as_deref(),
     ) {
-        representation::markdown_draft(
-            &representation.raw_bytes,
-            representation.content_type.as_deref(),
+        let (body_text, lossy) = decoded_body_cache.unwrap_or_else(|| {
+            crate::extract::decode_text_bytes_with_status(
+                &representation.raw_bytes,
+                representation.content_type.as_deref(),
+            )
+        });
+        representation::markdown_draft_decoded(
+            &body_text,
+            lossy,
             extract_url,
             extract_url,
             &initial_extract_opts,
@@ -1864,7 +1872,7 @@ async fn extract_and_finalize_page_with_links(
         merge_warning(&mut warning, page.capture_meta.reveal_warning.take());
     }
     if needs_enrichment {
-        let missing_resources = enrich_document_resources(
+        let enriched = enrich_document_resources(
             ctx,
             final_url_parsed,
             authorized_origin,
@@ -1874,9 +1882,10 @@ async fn extract_and_finalize_page_with_links(
             options,
         )
         .await?;
+        extracted.source_incomplete |= enriched.source_incomplete;
         merge_warning(
             &mut warning,
-            missing_resources_warning(&missing_resources, ctx.is_authenticated()),
+            missing_resources_warning(&enriched.missing_explicit, ctx.is_authenticated()),
         );
     }
 
@@ -2937,7 +2946,7 @@ mod tests {
             ..Default::default()
         };
 
-        enrich_document_resources(
+        let enriched = enrich_document_resources(
             &ctx,
             &page_url,
             None,
@@ -2948,6 +2957,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(!enriched.source_incomplete);
 
         let staged_png = resources[0].staged_path.as_deref().unwrap();
         assert!(std::path::Path::new(staged_png).exists());
@@ -3093,6 +3103,32 @@ mod tests {
             "unexpected absence text: {}",
             shell.document.content
         );
+
+        // > 2,000,000 B script-padded JS shell must still report IncompleteShell and never certify absence.
+        let padded_shell = format!(
+            "<!doctype html><html><body><div id=\"root\"></div><script>{}</script></body></html>",
+            " ".repeat(2_000_001)
+        );
+        let huge_shell = extract_offline_bytes(
+            padded_shell.as_bytes(),
+            &url,
+            "text/html; charset=utf-8".to_string(),
+            &find_opts,
+            false,
+            false,
+            None,
+        )
+        .await
+        .ok()
+        .expect("offline extract should succeed for >2MB JS shell HTML");
+        assert_eq!(huge_shell.content_outcome, ContentOutcome::IncompleteShell);
+        let huge_find = huge_shell
+            .document
+            .find_result
+            .as_ref()
+            .expect("find_result expected");
+        assert!(!huge_find.complete);
+        assert!(!huge_find.certified_absent);
 
         let complete_html = b"<!doctype html><html><body><main><h1>Docs</h1><p>Complete server-rendered documentation body.</p></main></body></html>";
         let complete = extract_offline_bytes(
@@ -3448,6 +3484,362 @@ mod tests {
             .expect("diagram asset should still be staged on disk");
         assert!(std::path::Path::new(staged_path).exists());
         assert!(!fetched.content.contains(staged_path));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credentialed_proxy_disables_auto_cef_escalation_and_rejects_explicit_cef() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use crate::transport::ProxyPolicy;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(8800);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+
+        let fake_renderer = state_dir.join("pleb-renderer");
+        std::fs::write(
+            &fake_renderer,
+            format!(
+                "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL={}\n# PLEB_RENDERER_SANDBOX={}\nexit 99\n",
+                crate::transport::cef::EXPECTED_PROTOCOL,
+                crate::transport::cef::EXPECTED_SANDBOX_CAPABILITY,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_renderer, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let resp = if first.contains("/shell") {
+                        let body = "<!doctype html><html><body><div id=\"root\"></div><script src=\"/app.js\"></script></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            proxy: ProxyPolicy::Explicit(format!("http://u:p@{proxy_addr}")),
+            cef_renderer_executable: Some(fake_renderer),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert!(ctx.cef.is_available());
+        assert!(!ctx.cef_usable());
+
+        // Auto mode degrades JS shell to IncompleteShell instead of trying CEF and failing with CefUnavailable.
+        let shell = fetch_document(&ctx, "http://example.test/shell", &FetchOptions::default())
+            .await
+            .expect("auto mode with credentialed proxy should degrade JS shell to IncompleteShell");
+        assert_eq!(shell.content_outcome, ContentOutcome::IncompleteShell);
+
+        // Auto mode maps plain 403 to Blocked(OriginForbidden), never CefUnavailable.
+        let err_403 = fetch_document(
+            &ctx,
+            "http://example.test/forbidden",
+            &FetchOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_403,
+                FetchError::Blocked {
+                    status: 403,
+                    reason: BlockReason::OriginForbidden,
+                    ..
+                }
+            ),
+            "expected Blocked(OriginForbidden), got {err_403:?}"
+        );
+
+        // Static-first --reveal with plain 403 also preserves Blocked(OriginForbidden).
+        let err_reveal_403 = fetch_document(
+            &ctx,
+            "http://example.test/forbidden",
+            &FetchOptions {
+                extract: ExtractOptions {
+                    reveal: crate::extract::RevealPolicy::Tabs,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_reveal_403,
+                FetchError::Blocked {
+                    status: 403,
+                    reason: BlockReason::OriginForbidden,
+                    ..
+                }
+            ),
+            "expected static-first reveal 403 to preserve Blocked(OriginForbidden), got {err_reveal_403:?}"
+        );
+
+        // Explicit --render cef reports CefUnavailable upfront.
+        let err_explicit_cef = fetch_document(
+            &ctx,
+            "http://example.test/shell",
+            &FetchOptions {
+                render: RenderMode::Cef,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_explicit_cef, FetchError::CefUnavailable(ref msg) if msg.contains("credential-bearing")),
+            "expected CefUnavailable for explicit --render cef, got {err_explicit_cef:?}"
+        );
+
+        proxy_server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn transcript_enrichment_propagates_incompleteness_and_suppresses_find_headings() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(8850);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body): (&str, Vec<u8>) = match path {
+                        "/clean" => (
+                            "text/html; charset=utf-8",
+                            b"<!doctype html><html><head><title>Talk</title></head><body><main><h1>Keynote</h1><p>Opening remarks.</p><video><track kind=\"captions\" label=\"English\" src=\"/clean.vtt\"></video></main></body></html>".to_vec(),
+                        ),
+                        "/clean.vtt" => (
+                            "text/vtt; charset=utf-8",
+                            b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nDistributed consensus details.\n".to_vec(),
+                        ),
+                        "/lossy" => (
+                            "text/html; charset=utf-8",
+                            b"<!doctype html><html><head><title>Talk</title></head><body><main><h1>Keynote</h1><p>Opening remarks.</p><video><track kind=\"captions\" label=\"English\" src=\"/lossy.vtt\"></video></main></body></html>".to_vec(),
+                        ),
+                        "/lossy.vtt" => (
+                            "text/vtt; charset=utf-8",
+                            b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nCorrupt \xFF\xFE caption.\n".to_vec(),
+                        ),
+                        _ => ("text/plain", b"not found".to_vec()),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Clean transcript under --find "Media Transcript" must NOT trigger a synthetic heading hit.
+        let no_synthetic = fetch_document(
+            &ctx,
+            &format!("http://{addr}/clean"),
+            &FetchOptions {
+                resources: ResourcePolicy::Transcripts,
+                extract: ExtractOptions {
+                    find: Some("Media Transcript".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let find_none = no_synthetic.find_result.as_ref().unwrap();
+        assert_eq!(find_none.total_matches, 0);
+        assert!(find_none.certified_absent);
+
+        // 2. Real transcript text is still searchable under --find.
+        let real_hit = fetch_document(
+            &ctx,
+            &format!("http://{addr}/clean"),
+            &FetchOptions {
+                resources: ResourcePolicy::Transcripts,
+                extract: ExtractOptions {
+                    find: Some("Distributed consensus".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(real_hit.find_result.as_ref().unwrap().total_matches, 1);
+
+        // 3. Lossy transcript propagates source_incomplete so --find refuses to certify absence.
+        let lossy = fetch_document(
+            &ctx,
+            &format!("http://{addr}/lossy"),
+            &FetchOptions {
+                resources: ResourcePolicy::Transcripts,
+                extract: ExtractOptions {
+                    find: Some("missing_phrase".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let find_lossy = lossy.find_result.as_ref().unwrap();
+        assert!(!find_lossy.complete);
+        assert!(!find_lossy.certified_absent);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn redirected_robots_disallowed_body_challenge_reports_challenge_not_robots() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(8900);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/robots.txt" => {
+                            let body = "User-agent: *\nDisallow: /blocked/\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/start" => "HTTP/1.1 302 Found\r\nLocation: /blocked/gate\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/blocked/gate" => {
+                            // Body-classifiable 403 challenge (no CF-Mitigated header).
+                            let body = "<!doctype html><html><head><title>Just a moment...</title></head><body><p>Verify you are human</p></body></html>";
+                            format!(
+                                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let err = fetch_document(
+            &ctx,
+            &format!("http://{addr}/start"),
+            &FetchOptions {
+                respect_robots: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, FetchError::Challenge { status: 403, .. }),
+            "expected Challenge for body-classifiable 403 on redirected robots-disallowed path, got {err:?}"
+        );
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);

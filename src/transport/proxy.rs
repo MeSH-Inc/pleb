@@ -362,6 +362,36 @@ impl ProxyPolicy {
             }
         }
     }
+
+    /// Validate and normalize the single `--proxy-server` argument for CEF.
+    ///
+    /// Enforces both `cef_proxy_url()` (`NO_PROXY` / split env refusal) and CEF
+    /// argv safety (supported scheme, no credentials, no query or fragment).
+    pub fn cef_proxy_arg(&self) -> Result<Option<String>, String> {
+        self.cef_proxy_url()?
+            .map(validate_cef_proxy_url)
+            .transpose()
+    }
+}
+
+/// Validate and normalize a proxy URL before passing `--proxy-server=` to `pleb-renderer`.
+///
+/// Refuses credential-bearing, query/fragment-bearing, or unsupported proxy URLs so
+/// secrets are never exposed on process argv (`ps` / `/proc/<pid>/cmdline`).
+pub(crate) fn validate_cef_proxy_url(raw: &str) -> Result<String, String> {
+    let parsed = ParsedProxyUrl::parse(raw)?;
+    if parsed.has_credentials() {
+        return Err(
+            "CEF renderer refuses credential-bearing proxy URLs to avoid exposing secrets in process argv; use an unauthenticated local proxy forwarder or --render cronet"
+                .to_string(),
+        );
+    }
+    if parsed.has_query_or_fragment() {
+        return Err(
+            "CEF renderer refuses proxy URLs containing query or fragment components".to_string(),
+        );
+    }
+    Ok(parsed.display_url())
 }
 
 fn proxy_urls_equivalent(a: &str, b: &str) -> bool {
@@ -812,6 +842,31 @@ mod tests {
             assert!(
                 mismatch.cef_proxy_url().is_err(),
                 "expected mismatch error for http={http:?} https={https:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cef_proxy_arg_rejects_credentials_query_fragment_and_normalizes_valid() {
+        assert_eq!(ProxyPolicy::Direct.cef_proxy_arg(), Ok(None));
+        assert_eq!(
+            ProxyPolicy::Explicit("http://127.0.0.1:8080/".into()).cef_proxy_arg(),
+            Ok(Some("http://127.0.0.1:8080".to_string()))
+        );
+        for bad in [
+            ProxyPolicy::Explicit("http://u:p@127.0.0.1:3128".into()),
+            ProxyPolicy::Explicit("http://127.0.0.1:3128/?token=secret".into()),
+            ProxyPolicy::Explicit("http://127.0.0.1:3128/#frag".into()),
+            ProxyPolicy::Explicit("ftp://127.0.0.1:3128".into()),
+            ProxyPolicy::from_env_vars(
+                Some("http://u:p@127.0.0.1:3128"),
+                Some("http://u:p@127.0.0.1:3128"),
+                None,
+            ),
+        ] {
+            assert!(
+                bad.cef_proxy_arg().is_err(),
+                "expected cef_proxy_arg error for {bad:?}"
             );
         }
     }

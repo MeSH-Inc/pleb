@@ -242,9 +242,10 @@ pub(super) fn classification_error(
     }
 }
 
-pub(super) fn reject_probe_challenge(
+pub(super) fn probe_classification(
     response: &crate::transport::HttpResponse,
-) -> Result<(), FetchError> {
+    requested_url: Option<&str>,
+) -> Result<Option<ResponseClassification>, FetchError> {
     if let Some(challenge) = crate::policy::classify::classify_definitive_challenge_headers(
         response.status,
         &response.diagnostics,
@@ -258,29 +259,39 @@ pub(super) fn reject_probe_challenge(
     }
     let html = response.is_html()
         || extract::has_positive_html_prefix(&response.body, response.content_type.as_deref());
-    if html || matches!(response.status, 403 | 429 | 503) {
-        if let ResponseClassification::Challenge {
+    if !(html || matches!(response.status, 403 | 429 | 503)) {
+        return Ok(None);
+    }
+    let body = extract::decode_text_bytes_cow(&response.body, response.content_type.as_deref());
+    let classification = classify_response_with_headers(
+        response.status,
+        html,
+        requested_url,
+        Some(&response.final_url),
+        &body,
+        &response.diagnostics,
+        &mut None,
+    );
+    if let ResponseClassification::Challenge {
+        status,
+        block_reason,
+        reason,
+    } = classification
+    {
+        return Err(FetchError::Challenge {
+            url: response.final_url.clone(),
             status,
             block_reason,
             reason,
-        } = classify_response_with_headers(
-            response.status,
-            html,
-            None,
-            Some(&response.final_url),
-            &response.text(),
-            &response.diagnostics,
-            &mut None,
-        ) {
-            return Err(FetchError::Challenge {
-                url: response.final_url.clone(),
-                status,
-                block_reason,
-                reason,
-            });
-        }
+        });
     }
-    Ok(())
+    Ok(Some(classification))
+}
+
+pub(super) fn reject_probe_challenge(
+    response: &crate::transport::HttpResponse,
+) -> Result<(), FetchError> {
+    probe_classification(response, None).map(|_| ())
 }
 
 pub(super) fn probe_is_binary_or_html(
@@ -510,7 +521,7 @@ async fn acquire_page_inner(
                 &html_key,
             )
     });
-    let cef_proxy = ctx.config.proxy.cef_proxy_url();
+    let cef_proxy = ctx.config.proxy.cef_proxy_arg();
     let cef_available =
         !evidence_capture && !public_only && ctx.cef.is_available() && cef_proxy.is_ok();
     let cdp_renderer = if evidence_capture || public_only {
@@ -755,10 +766,10 @@ async fn acquire_page_inner(
         diagnostics,
         cache_evidence,
         is_html,
-        is_structured_data,
         raw_body,
         fresh_digest,
         mut parsed_html,
+        classification,
     ) = {
         const MAX_META_REFRESH_HOPS: usize = 3;
         let mut hop = 0usize;
@@ -1051,6 +1062,7 @@ async fn acquire_page_inner(
                     .is_allowed_with_policy(&robots_client, &final_url, public_only)
                     .await
                 {
+                    reject_probe_challenge(&resp)?;
                     return Err(FetchError::RobotsDisallowed {
                         host: url::Url::parse(&final_url)
                             .ok()
@@ -1094,7 +1106,7 @@ async fn acquire_page_inner(
             }
 
             let fresh_digest = evidence_capture.then(|| sha256_hex(&resp.body));
-            if status < 400 {
+            if status < 400 && status != 206 {
                 let final_path = url::Url::parse(&final_url)
                     .map(|url| url.path().to_owned())
                     .unwrap_or_else(|_| parsed.path().to_owned());
@@ -1204,80 +1216,78 @@ async fn acquire_page_inner(
                 .is_some();
             let raw_body = resp.body;
             let mut parsed_html = None;
-            if status == 200 && is_html && hop < MAX_META_REFRESH_HOPS {
-                let body = extract::decode_text_bytes_cow(&raw_body, content_type.as_deref());
-                if extract::dom::may_contain_meta_refresh(&body) {
-                    if let ResponseClassification::Challenge {
+            let body = if is_structured_data {
+                let prefix_len = raw_body.len().min(64 * 1024);
+                extract::decode_text_bytes_cow(&raw_body[..prefix_len], content_type.as_deref())
+            } else {
+                extract::decode_text_bytes_cow(&raw_body, content_type.as_deref())
+            };
+            let mut cached_classification = None;
+            if status == 200
+                && is_html
+                && hop < MAX_META_REFRESH_HOPS
+                && extract::dom::may_contain_meta_refresh(&body)
+            {
+                let cls = classify_response_with_headers(
+                    status,
+                    true,
+                    Some(url_str),
+                    Some(&final_url),
+                    &body,
+                    &diagnostics,
+                    &mut parsed_html,
+                );
+                if let ResponseClassification::Challenge {
+                    status,
+                    block_reason,
+                    reason,
+                } = cls
+                {
+                    return Err(FetchError::Challenge {
+                        url: final_url,
                         status,
                         block_reason,
                         reason,
-                    } = classify_response_with_headers(
-                        status,
-                        true,
-                        Some(url_str),
-                        Some(&final_url),
-                        &body,
-                        &diagnostics,
-                        &mut parsed_html,
-                    ) {
-                        return Err(FetchError::Challenge {
-                            url: final_url,
-                            status,
-                            block_reason,
-                            reason,
-                        });
+                    });
+                }
+                cached_classification = Some(cls);
+                let page_url = url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
+                let refresh_target = match parsed_html
+                    .get_or_insert_with(|| ParsedHtml::parse(&body))
+                    .inspect_meta_refresh(&page_url)
+                {
+                    Some(Ok(url)) => Some(url),
+                    Some(Err(())) => {
+                        return Err(FetchError::InvalidUrl(
+                            "meta-refresh redirect URL must not contain userinfo credentials"
+                                .to_string(),
+                        ));
                     }
-                    let page_url = url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
-                    let refresh_target = match parsed_html
-                        .get_or_insert_with(|| ParsedHtml::parse(&body))
-                        .inspect_meta_refresh(&page_url)
-                    {
-                        Some(Ok(url)) => Some(url),
-                        Some(Err(())) => {
-                            return Err(FetchError::InvalidUrl(
-                                "meta-refresh redirect URL must not contain userinfo credentials"
-                                    .to_string(),
-                            ));
-                        }
-                        None => None,
-                    };
-                    if let Some(next_url) = refresh_target {
-                        if public_only && ensure_public_only_url(&next_url).is_err() {
+                    None => None,
+                };
+                if let Some(next_url) = refresh_target {
+                    if public_only && ensure_public_only_url(&next_url).is_err() {
+                        return Err(FetchError::Transport(anyhow::Error::new(
+                            crate::transport::TransportError::new(
+                                TransportErrorKind::RedirectBlocked,
+                                "blocked non-public meta-refresh redirect",
+                            ),
+                        )));
+                    }
+                    let blocked_auth_pivot = if let Some(auth_origin) = authorized_origin {
+                        if auth_origin.scheme() == "https" && next_url.scheme() != "https" {
                             return Err(FetchError::Transport(anyhow::Error::new(
                                 crate::transport::TransportError::new(
                                     TransportErrorKind::RedirectBlocked,
-                                    "blocked non-public meta-refresh redirect",
+                                    "blocked https-to-http meta-refresh downgrade",
                                 ),
                             )));
                         }
-                        if let Some(auth_origin) = authorized_origin {
-                            if auth_origin.scheme() == "https" && next_url.scheme() != "https" {
-                                return Err(FetchError::Transport(anyhow::Error::new(
-                                    crate::transport::TransportError::new(
-                                        TransportErrorKind::RedirectBlocked,
-                                        "blocked https-to-http meta-refresh downgrade",
-                                    ),
-                                )));
-                            }
-                            if CanonicalOrigin::from_url(&next_url).ok().as_ref()
-                                != Some(auth_origin)
-                            {
-                                drop(body);
-                                break (
-                                    status,
-                                    final_url,
-                                    content_type,
-                                    link_header,
-                                    diagnostics,
-                                    cache_evidence,
-                                    is_html,
-                                    is_structured_data,
-                                    raw_body,
-                                    fresh_digest,
-                                    parsed_html,
-                                );
-                            }
-                        }
+                        CanonicalOrigin::from_url(&next_url).ok().as_ref() != Some(auth_origin)
+                    } else {
+                        false
+                    };
+                    if !blocked_auth_pivot {
                         let next_str = next_url.to_string();
                         if visited_refresh.insert(next_str.clone()) {
                             if !evidence_capture && respect_robots {
@@ -1305,6 +1315,19 @@ async fn acquire_page_inner(
                 }
             }
 
+            let classification = cached_classification.unwrap_or_else(|| {
+                classify_response_with_headers(
+                    status,
+                    is_html,
+                    Some(url_str),
+                    Some(&final_url),
+                    &body,
+                    &diagnostics,
+                    &mut parsed_html,
+                )
+            });
+            drop(body);
+
             break (
                 status,
                 final_url,
@@ -1313,28 +1336,15 @@ async fn acquire_page_inner(
                 diagnostics,
                 cache_evidence,
                 is_html,
-                is_structured_data,
                 raw_body,
                 fresh_digest,
                 parsed_html,
+                classification,
             );
         }
     };
-    let body = if is_structured_data {
-        let prefix_len = raw_body.len().min(64 * 1024);
-        extract::decode_text_bytes_cow(&raw_body[..prefix_len], content_type.as_deref())
-    } else {
-        extract::decode_text_bytes_cow(&raw_body, content_type.as_deref())
-    };
-    let classification = classify_response_with_headers(
-        status,
-        is_html,
-        Some(url_str),
-        Some(&final_url),
-        &body,
-        &diagnostics,
-        &mut parsed_html,
-    );
+    let parse_html =
+        |raw: &[u8], ct: Option<&str>| ParsedHtml::parse(&extract::decode_text_bytes_cow(raw, ct));
 
     // Only an organic shell/block with a checked, absent alternate can
     // suppress future discovery. A transport failure has no HTML evidence.
@@ -1351,7 +1361,7 @@ async fn acquire_page_inner(
             .and_then(|h| parse_markdown_link_header(h, &base))
             .or_else(|| {
                 parsed_html
-                    .get_or_insert_with(|| ParsedHtml::parse(&body))
+                    .get_or_insert_with(|| parse_html(&raw_body, content_type.as_deref()))
                     .markdown_advertisement(&base, true)
             });
         advertised.is_none().then_some(html_key.as_str())
@@ -1487,7 +1497,7 @@ async fn acquire_page_inner(
                     .and_then(|h| parse_markdown_link_header(h, &base))
                     .or_else(|| {
                         parsed_html
-                            .get_or_insert_with(|| ParsedHtml::parse(&body))
+                            .get_or_insert_with(|| parse_html(&raw_body, content_type.as_deref()))
                             .markdown_advertisement(
                                 &base,
                                 !already_negotiated && source_mode == SourceMode::Auto,
@@ -1513,7 +1523,8 @@ async fn acquire_page_inner(
                 {
                     let nav_base = url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
                     let mut nav_bytes = 0;
-                    let html = parsed_html.get_or_insert_with(|| ParsedHtml::parse(&body));
+                    let html = parsed_html
+                        .get_or_insert_with(|| parse_html(&raw_body, content_type.as_deref()));
                     let meta = html.document_metadata();
                     let metadata = crate::policy::page_cache::MirrorMetadata {
                         title: html.title().filter(|t| t.len() <= 4096),

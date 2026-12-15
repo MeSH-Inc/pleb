@@ -480,6 +480,11 @@ fn select_resources(
     (selected, missing_explicit)
 }
 
+pub(super) struct EnrichmentOutcome {
+    pub(super) missing_explicit: Vec<String>,
+    pub(super) source_incomplete: bool,
+}
+
 pub(super) async fn enrich_document_resources(
     ctx: &RuntimeContext,
     final_url: &url::Url,
@@ -488,11 +493,14 @@ pub(super) async fn enrich_document_resources(
     resources: &mut [ResourceDescriptor],
     warning: &mut Option<String>,
     options: &FetchOptions,
-) -> std::result::Result<Vec<String>, FetchError> {
+) -> std::result::Result<EnrichmentOutcome, FetchError> {
     let (selected, missing_explicit) =
         select_resources(resources, final_url, authorized_origin, options);
     if selected.is_empty() {
-        return Ok(missing_explicit);
+        return Ok(EnrichmentOutcome {
+            missing_explicit,
+            source_incomplete: false,
+        });
     }
 
     let max_sub_bytes = ctx
@@ -575,6 +583,7 @@ pub(super) async fn enrich_document_resources(
     };
 
     let mut empty_tracks = std::collections::HashSet::new();
+    let mut source_incomplete = false;
     for outcome in fetched {
         let (item, resp) = match outcome {
             SubresourceFetchOutcome::Fetched(item, resp) => (item, *resp),
@@ -605,13 +614,19 @@ pub(super) async fn enrich_document_resources(
             if let Ok(doc) =
                 extract::extract_document_bytes(&resp.body, &res_final_url, ct, &transcript_opts)
             {
+                source_incomplete |= doc.source_incomplete || doc.truncated;
                 let text = doc.content.trim();
                 if !text.is_empty() {
-                    let label = resources[item.index]
-                        .label
-                        .as_deref()
-                        .unwrap_or(&resources[item.index].identifier);
-                    content.push_str(&format!("\n\n## Media Transcript: {label}\n\n{text}"));
+                    if suppress_staging_markup {
+                        content.push_str("\n\n");
+                        content.push_str(text);
+                    } else {
+                        let label = resources[item.index]
+                            .label
+                            .as_deref()
+                            .unwrap_or(&resources[item.index].identifier);
+                        content.push_str(&format!("\n\n## Media Transcript: {label}\n\n{text}"));
+                    }
                 }
             }
             if item.explicit {
@@ -673,7 +688,10 @@ pub(super) async fn enrich_document_resources(
         content.push_str("\n\n## Staged Resources\n\n");
         content.push_str(&staged_lines.join("\n"));
     }
-    Ok(missing_explicit)
+    Ok(EnrichmentOutcome {
+        missing_explicit,
+        source_incomplete,
+    })
 }
 
 #[test]

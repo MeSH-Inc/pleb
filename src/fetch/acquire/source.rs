@@ -340,7 +340,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
     }
 
     let fresh_digest = evidence_capture.then(|| sha256_hex(&resp.body));
-    let usable = resp.status < 400 && !resp.is_html() && !binary_or_html;
+    let usable = resp.status == 200 && !resp.is_html() && !binary_or_html;
     let now = now_unix_secs();
     let can_store = cache_eligible
         && usable
@@ -500,7 +500,7 @@ async fn raw_source_output(
         crate::fetch::sanitize_authenticated_extraction_warning(document);
     }
     document.filter_resources(&options.extract.resource_kinds);
-    let missing_resources = crate::fetch::enrich_document_resources(
+    let enriched = crate::fetch::enrich_document_resources(
         ctx,
         &raw_final_url,
         authorized_origin,
@@ -510,6 +510,7 @@ async fn raw_source_output(
         options,
     )
     .await?;
+    document.source_incomplete |= enriched.source_incomplete;
     let mut extracted = draft.finish(
         &options.extract,
         options.resources == crate::policy::ResourcePolicy::Manifest,
@@ -518,7 +519,7 @@ async fn raw_source_output(
     );
     crate::fetch::merge_warning(
         &mut extracted.warning,
-        crate::fetch::missing_resources_warning(&missing_resources, ctx.is_authenticated()),
+        crate::fetch::missing_resources_warning(&enriched.missing_explicit, ctx.is_authenticated()),
     );
     extracted.title = extracted.title.or_else(|| Some(filename.to_owned()));
     Ok(FetchOutput::from_document(
@@ -851,10 +852,6 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
     options: &FetchOptions,
     start: Instant,
 ) -> Result<Option<AcquiredPage>, FetchError> {
-    if options.source != SourceMode::Auto || ctx.is_authenticated() {
-        return Ok(None);
-    }
-
     if options.public_only {
         ensure_public_only_url(&candidate.feed_url)?;
     }
@@ -909,45 +906,14 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         }
     };
 
-    if let Some(challenge) = crate::policy::classify::classify_definitive_challenge_headers(
-        resp.status,
-        &resp.diagnostics,
-    ) {
-        return Err(FetchError::Challenge {
-            url: resp.final_url,
-            status: resp.status,
-            block_reason: challenge.block_reason(),
-            reason: challenge.to_string(),
-        });
-    }
-
-    let is_html = resp.is_html()
-        || extract::has_positive_html_prefix(&resp.body, resp.content_type.as_deref());
-    let mut decoded_body: Option<std::borrow::Cow<'_, str>> = None;
-    if is_html || matches!(resp.status, 403 | 429 | 503) {
-        let body_text = decoded_body.get_or_insert_with(|| {
-            extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref())
-        });
-        let classification = crate::policy::classify_response_with_headers(
-            resp.status,
-            is_html,
-            Some(feed_str),
-            Some(&resp.final_url),
-            body_text,
-            &resp.diagnostics,
-            &mut None,
-        );
-        if matches!(
-            classification,
-            crate::policy::ResponseClassification::Challenge { .. }
-        ) || matches!(resp.status, 403 | 429)
-        {
+    if let Some(classification) = super::probe_classification(&resp, Some(feed_str))? {
+        if matches!(resp.status, 403 | 429) {
             return Err(super::classification_error(
                 resp.final_url,
                 classification,
                 &resp.diagnostics,
             )
-            .expect("challenge/403/429 classification always yields FetchError"));
+            .expect("403/429 classification always yields FetchError"));
         }
     }
 
@@ -969,17 +935,20 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
     }
 
     if resp.status != 200
-        || is_html
+        || resp.is_html()
+        || extract::has_positive_html_prefix(&resp.body, resp.content_type.as_deref())
         || extract::detect_binary_content_full(resp.content_type.as_deref(), &resp.body).is_some()
     {
         return Ok(None);
     }
 
-    let body_text = decoded_body.unwrap_or_else(|| {
-        extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref())
-    });
-    let mime = extract::extract_mime(resp.content_type.as_deref());
-    if mime.is_none() || !extract::feed::is_parseable_feed(&body_text, mime.as_deref()) {
+    let body_text = extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref());
+    if resp
+        .content_type
+        .as_deref()
+        .is_none_or(|ct| ct.trim().is_empty())
+        || !extract::feed::is_parseable_feed(&body_text, resp.content_type.as_deref())
+    {
         return Ok(None);
     }
 
@@ -1020,12 +989,10 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
     use crate::context::{ensure_private_dir, RuntimeConfig};
     use crate::policy::BlockReason;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1059,22 +1026,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn feed_rewrite_handles_success_terminal_blocks_fallbacks_and_guards() {
+    async fn feed_rewrite_handles_success_terminal_blocks_and_fallbacks() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_srv = Arc::clone(&hits);
 
         let server = tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
-                let hits_conn = Arc::clone(&hits_srv);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     if n == 0 {
                         return;
                     }
-                    hits_conn.fetch_add(1, Ordering::SeqCst);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let path = req
                         .lines()
@@ -1116,6 +1079,7 @@ mod tests {
                             )
                         }
                         "/html.rss" => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 30\r\nConnection: close\r\n\r\n<html><body>oops</body></html>".to_string(),
+                        "/partial.txt" => "HTTP/1.1 206 Partial Content\r\nContent-Type: text/plain\r\nContent-Range: bytes 0-6/100\r\nContent-Length: 7\r\nConnection: close\r\n\r\npartial".to_string(),
                         "/missing.rss" => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
                         _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
                     };
@@ -1236,42 +1200,27 @@ mod tests {
             assert!(res.is_none(), "expected Ok(None) for {path}");
         }
 
-        // 6. Guards: Literal, Negotiate, and authenticated runtime make ZERO requests.
-        let before_guards = hits.load(Ordering::SeqCst);
-        for mode_src in [SourceMode::Literal, SourceMode::Negotiate] {
-            let opts = FetchOptions {
-                source: mode_src,
-                ..Default::default()
-            };
-            assert!(
-                try_fetch_feed_rewrite(&ctx, &effective, &ok_cand, &opts, Instant::now())
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-        }
-
-        let pin = CookieDomainPin::parse("localhost").unwrap();
-        let jar = PinnedCookieJar::from_json_bytes(
-            br#"{"cookies":[{"name":"sid","value":"abc","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#,
-            pin,
-        )
-        .unwrap();
-        let auth_ctx = RuntimeContext::new_authenticated(state.config(), jar, None).unwrap();
-        assert!(try_fetch_feed_rewrite(
-            &auth_ctx,
+        // 6. Raw-source acquisition rejects unsolicited HTTP 206 Partial Content.
+        let raw_206 = RawSourceCandidate {
+            raw_url: url::Url::parse(&format!("http://{addr}/partial.txt")).unwrap(),
+            filename: "partial.txt".to_string(),
+            kind: RawSourceKind::Code { language: None },
+        };
+        let raw_res = acquire_raw_source(
+            &ctx,
+            None,
+            effective.as_str(),
             &effective,
-            &ok_cand,
+            &raw_206,
             &auto_opts,
-            Instant::now()
+            None,
+            AcquisitionMode::Standard,
         )
         .await
-        .unwrap()
-        .is_none());
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            before_guards,
-            "guarded invocations must issue zero network requests"
+        .unwrap();
+        assert!(
+            raw_res.is_none(),
+            "raw_source candidate admission must reject unsolicited HTTP 206"
         );
 
         server.abort();

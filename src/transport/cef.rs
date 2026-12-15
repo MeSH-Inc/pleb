@@ -232,23 +232,10 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// Validate and normalize a proxy URL before passing `--proxy-server=` to `pleb-renderer`.
-///
-/// Refuses credential-bearing, query/fragment-bearing, or unsupported proxy URLs so
-/// secrets are never exposed on process argv (`ps` / `/proc/<pid>/cmdline`).
+#[cfg(test)]
 pub(crate) fn validate_cef_proxy_arg(raw: &str) -> Result<String> {
-    let parsed = crate::transport::proxy::ParsedProxyUrl::parse(raw).map_err(CefProtocolError)?;
-    if parsed.has_credentials() {
-        return Err(anyhow::Error::new(CefProtocolError(
-            "CEF renderer refuses credential-bearing proxy URLs to avoid exposing secrets in process argv; use an unauthenticated local proxy forwarder or --render cronet".to_string(),
-        )));
-    }
-    if parsed.has_query_or_fragment() {
-        return Err(anyhow::Error::new(CefProtocolError(
-            "CEF renderer refuses proxy URLs containing query or fragment components".to_string(),
-        )));
-    }
-    Ok(parsed.display_url())
+    crate::transport::proxy::validate_cef_proxy_url(raw)
+        .map_err(|msg| anyhow::Error::new(CefProtocolError(msg)))
 }
 
 /// Manages a persistent `pleb-renderer` CEF child process.
@@ -379,12 +366,7 @@ impl CefRenderer {
         if self.disabled {
             bail!("CEF rendering is disabled in authenticated mode");
         }
-        let sanitized_proxy = self
-            .proxy
-            .cef_proxy_url()
-            .map_err(CefProtocolError)?
-            .map(validate_cef_proxy_arg)
-            .transpose()?;
+        let sanitized_proxy = self.proxy.cef_proxy_arg().map_err(CefProtocolError)?;
         #[cfg(unix)]
         if self.use_daemon && self.renderer_executable.is_none() {
             return crate::daemon::daemon_cef_render_with_executable(

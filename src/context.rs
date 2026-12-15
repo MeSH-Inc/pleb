@@ -505,7 +505,7 @@ impl RuntimeContext {
         if let Some(ref client) = *guard {
             return Ok(Arc::clone(client));
         }
-        let client = Arc::new(TransportClient::new_anonymous_cookieless_with_policy(
+        let client = Arc::new(TransportClient::new_ephemeral_http1_with_policy(
             self.config.proxy.clone(),
             self.config.timeout,
         )?);
@@ -582,6 +582,12 @@ impl RuntimeContext {
 
     pub fn configured_cdp_url(&self) -> Option<String> {
         self.config.resolve_cdp_url()
+    }
+
+    /// Returns true when CEF is installed/ready and the configured proxy policy
+    /// is accepted by CEF's single `--proxy-server` argv validation.
+    pub fn cef_usable(&self) -> bool {
+        self.cef.is_available() && self.config.proxy.cef_proxy_arg().is_ok()
     }
 
     pub fn cdp_renderer(&self) -> Option<Arc<CdpRenderer>> {

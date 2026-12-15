@@ -296,6 +296,37 @@ fn trim_document_headers(metadata: &mut Value) {
     set_omission(metadata, "omitted_headers", omitted);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FindTrim {
+    Full,
+    DropMatchSections,
+    DropMatches,
+}
+
+fn trim_find_result_value(metadata: &mut Value, trim: FindTrim) -> bool {
+    let Some(find) = metadata
+        .get_mut("find_result")
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    match trim {
+        FindTrim::Full => false,
+        FindTrim::DropMatchSections => {
+            let mut changed = false;
+            if let Some(matches) = find.get_mut("matches").and_then(Value::as_array_mut) {
+                for entry in matches {
+                    if let Some(obj) = entry.as_object_mut() {
+                        changed |= obj.remove("section").is_some();
+                    }
+                }
+            }
+            changed
+        }
+        FindTrim::DropMatches => find.remove("matches").is_some(),
+    }
+}
+
 pub(super) fn bound_document_metadata(mut metadata: Value) -> Result<Value, RpcError> {
     let mut remaining = usize::MAX;
     retain_discovery(&mut metadata, &mut remaining);
@@ -317,6 +348,12 @@ pub(super) fn bound_document_metadata(mut metadata: Value) -> Result<Value, RpcE
     }
     metadata = empty;
     trim_document_headers(&mut metadata);
+    if !fits(&metadata) {
+        trim_find_result_value(&mut metadata, FindTrim::DropMatchSections);
+    }
+    if !fits(&metadata) {
+        trim_find_result_value(&mut metadata, FindTrim::DropMatches);
+    }
     if fits(&metadata) {
         Ok(metadata)
     } else {
@@ -396,6 +433,33 @@ pub(super) fn cut_body(
         source_end,
         shortened,
         next_offset,
+    }
+}
+
+fn cut_feed_body(
+    raw: &str,
+    ends: &[crate::extract::FeedBoundary],
+    byte_cap: usize,
+    item_max_bytes: Option<usize>,
+    origin: crate::extract::SliceOrigin,
+    next_offset: Option<usize>,
+) -> BodyCut {
+    let byte_cap = byte_cap.min(item_max_bytes.unwrap_or(usize::MAX));
+    if raw.len() <= byte_cap {
+        return BodyCut {
+            text: raw.to_owned(),
+            source_end: raw.len(),
+            shortened: false,
+            next_offset: visible_offset(next_offset, origin, false),
+        };
+    }
+    let (source_end, boundary_next_offset) = fetch::select_feed_boundary(ends, byte_cap);
+    let source_end = source_end.min(raw.len());
+    BodyCut {
+        text: raw[..source_end].to_owned(),
+        source_end,
+        shortened: true,
+        next_offset: visible_offset(boundary_next_offset, origin, false),
     }
 }
 
@@ -512,7 +576,8 @@ pub(super) fn fit_mcp_batch_output(
                 set_optional(&mut metadata, "author", item.author.as_ref());
                 set_optional(&mut metadata, "published_date", item.published_date.as_ref());
                 set_optional(&mut metadata, "warning", item.warning.as_ref());
-set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
+                set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
+                set_optional(&mut metadata, "find_result", item.find_result.as_ref());
                 metadata
             }
             BatchItemResult::Failure(item) => {
@@ -524,12 +589,35 @@ set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
     } else {
         Vec::new()
     };
+    let find_cues: Vec<_> = items
+        .iter()
+        .map(|(item, _)| match item {
+            BatchItemResult::Success(item) => item.find_result.as_ref().map(|find| {
+                let uncut = crate::extract::format_find_cue(find);
+                let cut = if find.expanded {
+                    crate::extract::format_find_cue(&crate::extract::FindResult {
+                        digest: None,
+                        checked_scope: find.checked_scope.clone(),
+                        complete: find.complete,
+                        certified_absent: find.certified_absent,
+                        total_matches: find.total_matches,
+                        expanded: false,
+                        matches: Vec::new(),
+                    })
+                } else {
+                    uncut.clone()
+                };
+                (uncut, cut)
+            }),
+            BatchItemResult::Failure(_) => None,
+        })
+        .collect();
     let discoveries = metadata.iter().map(discovery_count).sum::<usize>();
     let succeeded = items
         .iter()
         .filter(|(item, _)| matches!(item, BatchItemResult::Success(_)))
         .count();
-    let assemble = |cap: usize, mut discoveries: usize, headers: bool| {
+    let assemble = |cap: usize, mut discoveries: usize, headers: bool, find_trim: FindTrim| {
         use std::fmt::Write as _;
         let mut text = format!("Batch Results: {total} URL(s)");
         let mut retained = Vec::with_capacity(metadata.len());
@@ -540,30 +628,37 @@ set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
             match item {
                 BatchItemResult::Success(item) => {
                     let cut = body.map(|raw| {
-                        cut_body(
-                            raw,
-                            cap,
-                            *item_max_bytes,
-                            item.slice_origin,
-                            item.next_offset,
-                            markdown,
-                            "\n\n[... truncated for batch wire limit]",
-                        )
+                        if let Some(ends) = item.feed_ends.as_deref() {
+                            cut_feed_body(
+                                raw,
+                                ends,
+                                cap,
+                                *item_max_bytes,
+                                item.slice_origin,
+                                item.next_offset,
+                            )
+                        } else {
+                            cut_body(
+                                raw,
+                                cap,
+                                *item_max_bytes,
+                                item.slice_origin,
+                                item.next_offset,
+                                markdown,
+                                "\n\n[... truncated for batch wire limit]",
+                            )
+                        }
                     });
                     let bytes = cut
                         .as_ref()
                         .map_or(item.content_bytes, |cut| cut.text.len());
-                    let next_offset = cut.as_ref().and_then(|cut| cut.next_offset);
+                    let next_offset = cut
+                        .as_ref()
+                        .and_then(|cut| cut.next_offset)
+                        .filter(|_| item.find_result.is_none());
                     let shortened = cut.as_ref().is_some_and(|cut| cut.shortened);
                     let item_truncated = item.truncated || shortened;
                     truncated |= item_truncated;
-                    let find_result = item.find_result.as_ref().map(|find| {
-                        let mut find = find.clone();
-                        if shortened {
-                            find.expanded = false;
-                        }
-                        find
-                    });
                     let _ = write!(
                         text,
                         "\n\n---\n## [{ordinal}/{total}] {}",
@@ -582,8 +677,9 @@ set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
                         if item.final_url != item.url {
                             let _ = write!(text, "\nFinal-URL: {}", wire_url(&item.final_url));
                         }
-                        if let Some(ref find) = find_result {
-                            let _ = write!(text, "\n{}", crate::extract::format_find_cue(find));
+                        if let Some((uncut, cut)) = &find_cues[index] {
+                            let cue = if shortened { cut } else { uncut };
+                            let _ = write!(text, "\n{cue}");
                         }
                         if let Some(warning) = &item.warning {
                             let _ = write!(text, "\nWarning: {}", clamp_meta_field(warning, 240));
@@ -595,7 +691,14 @@ set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
                         machine["content_bytes"] = json!(bytes);
                         machine["truncated"] = json!(item_truncated);
                         set_optional(machine, "next_offset", next_offset);
-                        set_optional(machine, "find_result", find_result.as_ref());
+                        if shortened {
+                            if let Some(find) = machine
+                                .get_mut("find_result")
+                                .and_then(Value::as_object_mut)
+                            {
+                                find.insert("expanded".into(), json!(false));
+                            }
+                        }
                         if !item.sections.is_empty() {
                             let mut sections = item.sections.clone();
                             if let Some(cut) = cut.as_ref().filter(|cut| cut.shortened) {
@@ -609,10 +712,12 @@ set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
                         if !headers {
                             trim_document_headers(machine);
                         }
+                        let trimmed_find = trim_find_result_value(machine, find_trim);
                         truncated |= DISCOVERY_FIELDS
                             .iter()
                             .any(|(_, key)| machine.get(key).is_some())
-                            || machine.get("omitted_headers").is_some();
+                            || machine.get("omitted_headers").is_some()
+                            || trimmed_find;
                         let _ = write!(
                             text,
                             "\nResources: {} | Tools: {} | UI-Gates: {}",
@@ -656,7 +761,7 @@ set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
         }))
     };
     if minimum_only {
-        return budget.require_fit(assemble(0, 0, false));
+        return budget.require_fit(assemble(0, 0, false, FindTrim::DropMatches));
     }
     let maximum = bodies
         .iter()
@@ -664,16 +769,30 @@ set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
         .map(|raw| raw.len())
         .max()
         .unwrap_or(0);
-    if let Some(full) = budget.fitting(assemble(maximum, discoveries, true)) {
+    if let Some(full) = budget.fitting(assemble(maximum, discoveries, true, FindTrim::Full)) {
         return Ok(full);
     }
-    if budget.fits(&assemble(0, discoveries, true)) {
-        return Ok(budget.fit_prefix(maximum, |cap| assemble(cap, discoveries, true)));
+    if budget.fits(&assemble(0, discoveries, true, FindTrim::Full)) {
+        return Ok(budget.fit_prefix(maximum, |cap| {
+            assemble(cap, discoveries, true, FindTrim::Full)
+        }));
     }
-    if budget.fits(&assemble(0, 0, true)) {
-        return Ok(budget.fit_prefix(discoveries, |count| assemble(0, count, true)));
+    if budget.fits(&assemble(0, 0, true, FindTrim::Full)) {
+        return Ok(budget.fit_prefix(discoveries, |count| {
+            assemble(0, count, true, FindTrim::Full)
+        }));
     }
-    budget.require_fit(assemble(0, 0, false))
+    for find_trim in [
+        FindTrim::Full,
+        FindTrim::DropMatchSections,
+        FindTrim::DropMatches,
+    ] {
+        let candidate = assemble(0, 0, false, find_trim);
+        if find_trim == FindTrim::DropMatches || budget.fits(&candidate) {
+            return budget.require_fit(candidate);
+        }
+    }
+    unreachable!()
 }
 
 pub(super) async fn call_extract(
@@ -1241,5 +1360,244 @@ mod tests {
             false
         );
         assert_eq!(cut["structuredContent"]["items"][0]["truncated"], true);
+    }
+
+    #[test]
+    fn mcp_batch_feed_clipping_aligns_on_feed_ends_and_preserves_projection_suppression() {
+        use crate::extract::{extract_document, ExtractOptions};
+
+        let items_xml: String = (1..=800)
+            .map(|i| {
+                format!(
+                    "<item><title>Entry {i:03}</title><link>https://feeds.example.org/post/{i}</link><description>{}</description></item>",
+                    format!("Unique sentence for entry {i:03}. ").repeat(12)
+                )
+            })
+            .collect();
+        let rss = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Engineering Feed</title>{items_xml}</channel></rss>"#
+        );
+        let url = url::Url::parse("https://feeds.example.org/rss.xml").unwrap();
+        let doc = extract_document(
+            &rss,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions {
+                max_entries: Some(800),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ends = doc
+            .feed_ends
+            .clone()
+            .expect("RSS feed should populate feed_ends");
+        assert!(
+            doc.content.len() > super::super::MAX_MCP_BATCH_RESPONSE_BYTES,
+            "test RSS ({} B) must exceed batch wire budget",
+            doc.content.len()
+        );
+
+        let make_item = |projected: bool| {
+            BatchItemResult::Success(Box::new(BatchItemSuccess {
+                url: url.to_string(),
+                ok: true,
+                final_url: url.to_string(),
+                representation_url: None,
+                status_code: 200,
+                content_type: Some("application/rss+xml".into()),
+                title: doc.title.clone(),
+                author: None,
+                published_date: None,
+                strategy: "network".into(),
+                content_outcome: ContentOutcome::Complete,
+                acquired_sha256: "b".repeat(64),
+                escalated: false,
+                cached: false,
+                truncated: doc.truncated,
+                next_offset: if projected { None } else { doc.next_offset },
+                feed_ends: Some(ends.clone()),
+                slice_origin: if projected {
+                    Default::default()
+                } else {
+                    doc.slice_origin
+                },
+                timing_ms: 4,
+                content_bytes: doc.content.len(),
+                warning: None,
+                focus_outcome: None,
+                find_result: None,
+                content: Some(doc.content.clone()),
+                resources: Vec::new(),
+                sections: Vec::new(),
+                tools: Vec::new(),
+                ui_gates: Vec::new(),
+            }))
+        };
+
+        let req_id = json!(7);
+        let budget = WireBudget {
+            id: &req_id,
+            structured: true,
+        };
+        let out = format_mcp_batch_output(budget, vec![(make_item(false), None)], true).unwrap();
+        let item = &out["structuredContent"]["items"][0];
+        assert_eq!(item["truncated"], true);
+        let kept_bytes = item["content_bytes"].as_u64().unwrap() as usize;
+        assert!(kept_bytes > 0 && kept_bytes < doc.content.len());
+        let matched_boundary = ends
+            .iter()
+            .find(|b| b.end == kept_bytes)
+            .expect("MCP batch feed cut must align exactly on a feed_ends boundary");
+        assert_eq!(
+            item["next_offset"].as_u64().map(|n| n as usize),
+            matched_boundary.next_offset
+        );
+        let text = out["content"][0]["text"].as_str().unwrap();
+        assert!(text.ends_with(&doc.content[..kept_bytes]));
+        assert!(!text.contains("[... truncated for batch wire limit]"));
+
+        // Projected feed item suppresses next_offset even when aligned on feed_ends.
+        let projected_out =
+            format_mcp_batch_output(budget, vec![(make_item(true), None)], true).unwrap();
+        let proj_item = &projected_out["structuredContent"]["items"][0];
+        assert!(proj_item.get("next_offset").is_none());
+        let proj_kept = proj_item["content_bytes"].as_u64().unwrap() as usize;
+        assert!(ends.iter().any(|b| b.end == proj_kept));
+    }
+
+    #[test]
+    fn oversized_find_result_matches_trim_progressively_in_single_and_batch_mcp() {
+        let big_heading = format!("Heading {}", "H".repeat(70_000));
+        let digest = "c".repeat(64);
+        let find_with_huge_section = FindResult {
+            digest: Some(digest.clone()),
+            checked_scope: "clean".into(),
+            complete: true,
+            certified_absent: false,
+            total_matches: 1,
+            expanded: true,
+            matches: vec![FindMatch {
+                section: Some(big_heading.clone()),
+                snippet: "needle hit in huge section".into(),
+            }],
+        };
+
+        // 1. Single-document metadata fitting drops optional matches[].section first and keeps snippet + mandatory provenance.
+        let single_meta = json!({
+            "url": "https://example.org/huge-heading",
+            "final_url": "https://example.org/huge-heading",
+            "status_code": 200,
+            "content_type": "text/html; charset=utf-8",
+            "title": "Huge Heading Page",
+            "strategy": "network",
+            "content_outcome": "complete",
+            "acquired_sha256": digest,
+            "cached": false,
+            "escalated": false,
+            "truncated": false,
+            "timing_ms": 5,
+            "content_bytes": 120,
+            "resources": [],
+            "tools": [],
+            "ui_gates": [],
+            "find_result": find_with_huge_section,
+        });
+        let bounded = bound_document_metadata(single_meta)
+            .expect("70 KB find_result.matches[].section must trim cleanly instead of failing");
+        let bounded_find = &bounded["find_result"];
+        assert_eq!(bounded_find["digest"], digest);
+        assert_eq!(bounded_find["checked_scope"], "clean");
+        assert_eq!(bounded_find["complete"], true);
+        assert_eq!(bounded_find["certified_absent"], false);
+        assert_eq!(bounded_find["total_matches"], 1);
+        assert_eq!(bounded_find["expanded"], true);
+        assert!(bounded_find["matches"][0].get("section").is_none());
+        assert_eq!(
+            bounded_find["matches"][0]["snippet"],
+            "needle hit in huge section"
+        );
+
+        // 2. When snippets themselves blow 64 KiB, optional `matches` is dropped while mandatory fields remain.
+        let mut huge_snippets = Vec::new();
+        for i in 0..400 {
+            huge_snippets.push(FindMatch {
+                section: None,
+                snippet: format!("match-{i}: {}", "s".repeat(220)),
+            });
+        }
+        let find_with_huge_matches = FindResult {
+            digest: Some(digest.clone()),
+            checked_scope: "clean".into(),
+            complete: true,
+            certified_absent: false,
+            total_matches: 400,
+            expanded: false,
+            matches: huge_snippets,
+        };
+        let single_huge_matches = json!({
+            "url": "https://example.org/many-matches",
+            "final_url": "https://example.org/many-matches",
+            "status_code": 200,
+            "content_type": "text/html; charset=utf-8",
+            "title": "Many Matches",
+            "strategy": "network",
+            "content_outcome": "complete",
+            "acquired_sha256": digest,
+            "cached": false,
+            "escalated": false,
+            "truncated": false,
+            "timing_ms": 5,
+            "content_bytes": 120,
+            "resources": [],
+            "tools": [],
+            "ui_gates": [],
+            "find_result": find_with_huge_matches,
+        });
+        let bounded_no_matches = bound_document_metadata(single_huge_matches).expect(
+            "oversized find_result.matches must drop matches while keeping mandatory fields",
+        );
+        assert!(bounded_no_matches["find_result"].get("matches").is_none());
+        assert_eq!(bounded_no_matches["find_result"]["digest"], digest);
+        assert_eq!(bounded_no_matches["find_result"]["total_matches"], 400);
+
+        // 3. Batch MCP fitting also trims optional matches[].section cleanly when exceeding the 256 KiB batch wire budget.
+        let batch_items: Vec<_> = (0..4)
+            .map(|_| {
+                let BatchItemResult::Success(mut batch_item) =
+                    sample_find_batch_item("needle hit in huge section".into(), true)
+                else {
+                    unreachable!()
+                };
+                batch_item.find_result = Some(FindResult {
+                    digest: Some(digest.clone()),
+                    checked_scope: "clean".into(),
+                    complete: true,
+                    certified_absent: false,
+                    total_matches: 1,
+                    expanded: true,
+                    matches: vec![FindMatch {
+                        section: Some(big_heading.clone()),
+                        snippet: "needle hit in huge section".into(),
+                    }],
+                });
+                (BatchItemResult::Success(batch_item), None)
+            })
+            .collect();
+        let req_id = json!(9);
+        let budget = WireBudget {
+            id: &req_id,
+            structured: true,
+        };
+        let batch_out = format_mcp_batch_output(budget, batch_items, true)
+            .expect("batch MCP with >256 KiB of find_result.matches[].section must trim cleanly");
+        let batch_find = &batch_out["structuredContent"]["items"][0]["find_result"];
+        assert_eq!(batch_find["digest"], digest);
+        assert_eq!(batch_find["total_matches"], 1);
+        assert!(batch_find["matches"][0].get("section").is_none());
+        assert_eq!(
+            batch_find["matches"][0]["snippet"],
+            "needle hit in huge section"
+        );
     }
 }

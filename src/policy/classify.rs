@@ -261,12 +261,42 @@ fn classify_body(
         };
     }
 
-    if status >= 400 {
+    if status >= 400 || status == 206 {
         return ResponseClassification::HttpError { status };
     }
 
     if is_html {
         if body.len() > 2_000_000 {
+            let m = parsed
+                .get_or_insert_with(|| dom::ParsedHtml::parse(body))
+                .text_metrics();
+            if m.prose_bytes >= 600 && m.unhidden_visible_text_len >= 200 {
+                if is_login_wall(&m, parsed.as_ref(), requested_url, final_url) {
+                    return ResponseClassification::Blocked {
+                        status,
+                        reason: BlockReason::LoginWall,
+                    };
+                }
+                return ResponseClassification::Ok;
+            }
+            if let Some(reason) = detect_js_shell_with_parsed(body, None, parsed, rendered) {
+                return ResponseClassification::JavaScriptShell { reason };
+            }
+            if is_login_wall(&m, parsed.as_ref(), requested_url, final_url) {
+                return ResponseClassification::Blocked {
+                    status,
+                    reason: BlockReason::LoginWall,
+                };
+            }
+            if m.prose_bytes < 300
+                && parsed
+                    .as_ref()
+                    .and_then(dom::ParsedHtml::title)
+                    .as_deref()
+                    .is_some_and(is_soft_404_title)
+            {
+                return ResponseClassification::HttpError { status: 404 };
+            }
             return ResponseClassification::Ok;
         }
 
@@ -354,7 +384,7 @@ fn classify_body(
                 reason: BlockReason::CookieWall,
             };
         }
-        if let Some(reason) = detect_js_shell_with_parsed_lower(body, &lower, parsed, rendered) {
+        if let Some(reason) = detect_js_shell_with_parsed(body, Some(&lower), parsed, rendered) {
             return ResponseClassification::JavaScriptShell { reason };
         }
 
@@ -406,7 +436,7 @@ fn is_login_wall(
     requested_url: Option<&str>,
     final_url: Option<&str>,
 ) -> bool {
-    if metrics.prose_bytes >= 2000 {
+    if metrics.prose_bytes >= 2000 || requested_url.is_some_and(is_auth_path) {
         return false;
     }
     if metrics.prose_bytes < 400 && metrics.has_visible_password_input {
@@ -419,7 +449,6 @@ fn is_login_wall(
     }
     metrics.prose_bytes >= 400
         && metrics.has_visible_login_form
-        && requested_url.is_none_or(|r| !is_auth_path(r))
         && (final_url.is_some_and(is_auth_path)
             || parsed
                 .and_then(dom::ParsedHtml::title)
@@ -744,20 +773,16 @@ fn detect_interstitial_challenge_lower(
 
 pub fn detect_js_shell(body: &str) -> Option<String> {
     let mut parsed = None;
-    let lower = body.to_ascii_lowercase();
-    detect_js_shell_with_parsed_lower(body, &lower, &mut parsed, false)
+    let lower = (body.len() <= 2_000_000).then(|| body.to_ascii_lowercase());
+    detect_js_shell_with_parsed(body, lower.as_deref(), &mut parsed, false)
 }
 
-fn detect_js_shell_with_parsed_lower(
+fn detect_js_shell_with_parsed(
     body: &str,
-    lower: &str,
+    lower: Option<&str>,
     parsed: &mut Option<dom::ParsedHtml>,
     rendered: bool,
 ) -> Option<String> {
-    if body.len() > 2_000_000 {
-        return None;
-    }
-
     if crate::extract::youtube::has_embedded_youtube_metadata(body) {
         return None;
     }
@@ -774,12 +799,21 @@ fn detect_js_shell_with_parsed_lower(
         "enable javascript to see google maps",
         "when you have eliminated the javascript",
     ];
-    let signal = SIGNALS
-        .iter()
-        .find(|sig| lower.contains(**sig))
-        .map(|sig| format!("noscript signal ({sig})"));
-    if !rendered && signal.is_some() {
-        return signal;
+    let find_signal = || {
+        SIGNALS
+            .iter()
+            .find(|sig| match lower {
+                Some(lower) => lower.contains(**sig),
+                None => crate::contains_ascii_ci(body.as_bytes(), sig.as_bytes()),
+            })
+            .map(|sig| format!("noscript signal ({sig})"))
+    };
+    let mut signal = None;
+    if lower.is_some() {
+        signal = find_signal();
+        if !rendered && signal.is_some() {
+            return signal;
+        }
     }
     let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
     let metrics = doc.text_metrics();
@@ -788,6 +822,9 @@ fn detect_js_shell_with_parsed_lower(
         .min(metrics.unhidden_visible_text_len);
     let empty_shell = (effective_visible == 0 && metrics.script_count >= 1)
         || (effective_visible < 200 && (metrics.has_empty_spa_root || metrics.script_count >= 3));
+    if lower.is_none() && (!empty_shell || rendered) {
+        signal = find_signal();
+    }
     if signal.is_none() && !empty_shell {
         return None;
     }
@@ -1096,5 +1133,77 @@ mod tests {
                 "real login wall title should match: {real_wall_title:?}"
             );
         }
+    }
+
+    #[test]
+    fn unsolicited_http_206_is_rejected_as_http_error() {
+        for is_html in [true, false] {
+            assert_eq!(
+                classify_response(
+                    206,
+                    is_html,
+                    "<html><body><main><p>Partial</p></main></body></html>"
+                ),
+                ResponseClassification::HttpError { status: 206 }
+            );
+        }
+    }
+
+    #[test]
+    fn over_2mb_script_padded_js_shell_classifies_as_shell_while_large_article_stays_ok() {
+        let padding = " ".repeat(2_000_001);
+        let huge_shell = format!(
+            "<!doctype html><html><body><div id=\"root\"></div><script>{padding}</script></body></html>"
+        );
+        assert!(huge_shell.len() > 2_000_000);
+        let mut parsed = None;
+        let cls = classify_response_with_parsed(200, true, &huge_shell, &mut parsed);
+        assert!(
+            matches!(cls, ResponseClassification::JavaScriptShell { .. }),
+            "expected JavaScriptShell for >2MB script-padded shell, got {cls:?}"
+        );
+        assert!(parsed.is_some());
+
+        let prose =
+            "Server rendered documentation explaining protocol invariants and cache rules. "
+                .repeat(15);
+        let huge_article = format!(
+            "<!doctype html><html><body><main><h1>Docs</h1><p>{prose}</p></main><script>{padding}</script></body></html>"
+        );
+        assert!(huge_article.len() > 2_000_000);
+        assert_eq!(
+            classify_response(200, true, &huge_article),
+            ResponseClassification::Ok
+        );
+    }
+
+    #[test]
+    fn short_direct_login_navigation_stays_ok_while_non_auth_path_blocks() {
+        let short_form = r#"<html><head><title>Sign in</title></head><body><main><p>Enter passcode.</p><form><input type="password" name="pw"><button>Sign in</button></form></main></body></html>"#;
+        assert_eq!(
+            classify_response_with_context(
+                200,
+                true,
+                Some("https://app.example.com/login"),
+                Some("https://app.example.com/login"),
+                short_form,
+                &mut None,
+            ),
+            ResponseClassification::Ok
+        );
+        assert_eq!(
+            classify_response_with_context(
+                200,
+                true,
+                Some("https://app.example.com/dashboard"),
+                Some("https://app.example.com/dashboard"),
+                short_form,
+                &mut None,
+            ),
+            ResponseClassification::Blocked {
+                status: 200,
+                reason: BlockReason::LoginWall,
+            }
+        );
     }
 }

@@ -60,6 +60,18 @@ pub struct BatchItemSuccess {
     pub ui_gates: Vec<crate::extract::UiGateDescriptor>,
 }
 
+/// Selects the last complete feed boundary whose byte end fits within `limit`.
+pub(crate) fn select_feed_boundary(
+    ends: &[crate::extract::FeedBoundary],
+    limit: usize,
+) -> (usize, Option<usize>) {
+    let boundary = ends.iter().rev().find(|b| b.end <= limit);
+    (
+        boundary.map_or(0, |b| b.end),
+        boundary.and_then(|b| b.next_offset),
+    )
+}
+
 impl BatchItemSuccess {
     /// A final wire cut may be needed even after projection, due to JSON escaping.
     pub fn limit_content(&mut self, limit: usize, markdown: bool) {
@@ -71,12 +83,11 @@ impl BatchItemSuccess {
             return;
         }
         let (retained_source_bytes, next_offset) = if let Some(ends) = &self.feed_ends {
-            let boundary = ends.iter().rev().find(|b| b.end <= limit);
-            let end = boundary.map_or(0, |b| b.end);
+            let (end, next_offset) = select_feed_boundary(ends, limit);
             if let Some(text) = &mut self.content {
                 text.truncate(end);
             }
-            (end, boundary.and_then(|b| b.next_offset))
+            (end, next_offset)
         } else {
             use crate::extract::{apply_projection_or_slice, ExtractOptions, OutputFormat};
             let cut = apply_projection_or_slice(

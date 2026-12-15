@@ -390,8 +390,8 @@ pub async fn execute_signed_get(
                         && (hop_had_session_cookies
                             || client.has_session_cookies_for(&current_url)
                             || client.has_session_cookies_for(&next_url));
-                    if any_hop_signed || next_signed || opts.public_only || has_session_cookies {
-                        super::ensure_same_proxy_route(prev_proxied, next_proxied)?;
+                    if any_hop_signed || next_signed || has_session_cookies {
+                        return Err(super::proxy_route_boundary_error());
                     }
                 }
             }
