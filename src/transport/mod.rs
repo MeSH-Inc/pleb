@@ -127,13 +127,44 @@ pub struct HttpCacheEvidence {
 }
 
 impl HttpCacheEvidence {
+    /// Initial neutral accumulator for a multi-hop chain before the first response.
+    pub(crate) fn hop_accumulator(verified_public_egress: bool) -> Self {
+        Self {
+            verified_public_egress,
+            cache_evidence_complete: true,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn has_no_store_any_hop(&self) -> bool {
         self.any_no_store
             || matches!(
                 self.first_refusal,
                 Some(PublicCaptureRefusal::NoStore | PublicCaptureRefusal::InvalidCacheControl)
             )
-            || crate::policy::page_cache::cache_control_forbids_digest_buffer(&self.cache_control)
+            || (!self.cache_control.is_empty()
+                && crate::policy::page_cache::cache_control_forbids_digest_buffer(
+                    &self.cache_control,
+                ))
+    }
+
+    /// Merge an earlier hop's policy evidence into `self` (the later/current response).
+    /// Freshness headers stay with `self`, while chain-wide disqualifiers, completeness,
+    /// cookie usage, `no-store`, public-egress attestation, and redirect history propagate
+    /// monotonically with earlier refusals taking precedence.
+    pub(crate) fn merge_hop(&mut self, previous: &Self) {
+        self.first_refusal =
+            classify_hop_evidence_refusal(previous).or_else(|| classify_hop_evidence_refusal(self));
+        self.disqualified_any_hop = self.first_refusal.is_some();
+        self.verified_public_egress &= previous.verified_public_egress;
+        if !previous.redirect_urls.is_empty() {
+            self.redirect_urls
+                .splice(..0, previous.redirect_urls.iter().cloned());
+        }
+        self.cache_evidence_complete &= previous.cache_evidence_complete;
+        self.had_set_cookie_any_hop |= previous.had_set_cookie_any_hop;
+        self.any_no_store = self.has_no_store_any_hop() || previous.has_no_store_any_hop();
+        self.transport_used_cookies |= previous.transport_used_cookies;
     }
 
     pub fn record_refusal(&mut self, refusal: PublicCaptureRefusal) {
@@ -164,11 +195,6 @@ impl HttpCacheEvidence {
                     sanitize_bounded_cache_header(value, MAX_CACHE_CONTROL_HEADER_BYTES)
                 {
                     self.cache_control.push(clean);
-                    if crate::policy::page_cache::cache_control_forbids_digest_buffer(
-                        &self.cache_control,
-                    ) {
-                        self.any_no_store = true;
-                    }
                 } else if !value.trim().is_empty() {
                     self.cache_evidence_complete = false;
                 }
@@ -1760,11 +1786,7 @@ async fn execute_http1_hops(
         )))
     })?;
     let mut current_url = origin_url.clone();
-    let mut cache_evidence_complete = true;
-    let mut had_set_cookie_any_hop = false;
-    let mut any_no_store = false;
-    let mut redirect_urls = Vec::new();
-    let mut first_refusal = None;
+    let mut chain_evidence = HttpCacheEvidence::hop_accumulator(false);
 
     for hop in 0..=10 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1816,24 +1838,13 @@ async fn execute_http1_hops(
                 );
             }
         }
-        cache_evidence_complete &= resp.cache_evidence.cache_evidence_complete;
-        had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
-        any_no_store |= resp.cache_evidence.has_no_store_any_hop();
-        first_refusal =
-            first_refusal.or_else(|| classify_hop_evidence_refusal(&resp.cache_evidence));
-        resp.cache_evidence.cache_evidence_complete = cache_evidence_complete;
-        resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
-        resp.cache_evidence.any_no_store = any_no_store;
-        resp.cache_evidence.first_refusal = first_refusal;
-        resp.cache_evidence.disqualified_any_hop = first_refusal.is_some();
+        resp.cache_evidence.merge_hop(&chain_evidence);
 
         let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
         if disable_redirects || !is_redirect {
-            resp.cache_evidence.redirect_urls = redirect_urls;
             return Ok(resp);
         }
         let Some(loc) = resp.location_header.as_deref() else {
-            resp.cache_evidence.redirect_urls = redirect_urls;
             return Ok(resp);
         };
         if hop >= 10 {
@@ -1883,7 +1894,8 @@ async fn execute_http1_hops(
         if current_url.origin() != target.origin() {
             headers.remove(http1::header::AUTHORIZATION);
         }
-        redirect_urls.push(target.to_string());
+        chain_evidence = resp.cache_evidence;
+        chain_evidence.redirect_urls.push(target.to_string());
         current_url = target;
     }
     unreachable!("redirect loop exits within 10 hops")
@@ -1903,11 +1915,7 @@ async fn execute_public_only_get(
 ) -> Result<HttpResponse> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut current_url = url.to_string();
-    let mut cache_evidence_complete = true;
-    let mut had_set_cookie_any_hop = false;
-    let mut any_no_store = false;
-    let mut redirect_urls = Vec::new();
-    let mut first_refusal = None;
+    let mut chain_evidence = HttpCacheEvidence::hop_accumulator(true);
 
     for hop in 0..=10 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2005,24 +2013,13 @@ async fn execute_public_only_get(
         )
         .await?;
         resp.cache_evidence.verified_public_egress = true;
-        cache_evidence_complete &= resp.cache_evidence.cache_evidence_complete;
-        had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
-        any_no_store |= resp.cache_evidence.has_no_store_any_hop();
-        first_refusal =
-            first_refusal.or_else(|| classify_hop_evidence_refusal(&resp.cache_evidence));
-        resp.cache_evidence.cache_evidence_complete = cache_evidence_complete;
-        resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
-        resp.cache_evidence.any_no_store = any_no_store;
-        resp.cache_evidence.first_refusal = first_refusal;
-        resp.cache_evidence.disqualified_any_hop = first_refusal.is_some();
+        resp.cache_evidence.merge_hop(&chain_evidence);
 
         let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
         if disable_redirects || !is_redirect {
-            resp.cache_evidence.redirect_urls = redirect_urls;
             return Ok(resp);
         }
         let Some(loc) = resp.location_header.as_deref() else {
-            resp.cache_evidence.redirect_urls = redirect_urls;
             return Ok(resp);
         };
         if hop >= 10 {
@@ -2045,7 +2042,8 @@ async fn execute_public_only_get(
         }
         headers.remove(http1::header::IF_NONE_MATCH);
         headers.remove(http1::header::IF_MODIFIED_SINCE);
-        redirect_urls.push(target.to_string());
+        chain_evidence = resp.cache_evidence;
+        chain_evidence.redirect_urls.push(target.to_string());
         current_url = target.into();
     }
     unreachable!("public-only redirect loop exits within 10 hops")
@@ -2113,6 +2111,45 @@ mod tests {
             classify_single_hop_refusal(&evidence),
             Some(PublicCaptureRefusal::InvalidCacheControl)
         );
+    }
+
+    #[test]
+    fn merge_hop_propagates_all_chain_invariants_monotonically() {
+        let mut hop1 = HttpCacheEvidence::hop_accumulator(true);
+        hop1.capture_header("Set-Cookie", "sid=1");
+        hop1.capture_header("Cache-Control", "no-store");
+        hop1.cache_evidence_complete = false;
+        hop1.transport_used_cookies = true;
+        hop1.redirect_urls.push("https://example.org/step1".into());
+
+        let mut hop2 = HttpCacheEvidence::hop_accumulator(true);
+        hop2.capture_header("Cache-Control", "public, max-age=300");
+        hop2.capture_header("ETag", "\"v2\"");
+        hop2.redirect_urls.push("https://example.org/step2".into());
+
+        hop2.merge_hop(&hop1);
+        assert_eq!(
+            hop2.first_refusal,
+            Some(PublicCaptureRefusal::TransportUsedCookies)
+        );
+        assert!(hop2.disqualified_any_hop);
+        assert!(!hop2.cache_evidence_complete);
+        assert!(hop2.had_set_cookie_any_hop);
+        assert!(hop2.any_no_store);
+        assert!(hop2.transport_used_cookies);
+        assert!(hop2.verified_public_egress);
+        assert_eq!(
+            hop2.redirect_urls,
+            vec!["https://example.org/step1", "https://example.org/step2"]
+        );
+        assert_eq!(hop2.etag.as_deref(), Some("\"v2\""));
+        assert_eq!(hop2.cache_control, vec!["public, max-age=300"]);
+
+        let mut hop3 = HttpCacheEvidence::hop_accumulator(false);
+        hop3.merge_hop(&hop2);
+        assert!(!hop3.verified_public_egress);
+        assert!(!hop3.cache_evidence_complete);
+        assert!(hop3.any_no_store);
     }
 
     #[cfg(not(feature = "cronet"))]

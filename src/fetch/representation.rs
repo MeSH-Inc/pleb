@@ -95,19 +95,7 @@ pub(super) fn require_public_capture_evidence(
 }
 
 pub(super) fn combine_evidence(current: &mut HttpCacheEvidence, previous: &HttpCacheEvidence) {
-    // Evaluate each response before merging flags. Freshness headers stay with
-    // the final response, and an earlier refusal takes precedence.
-    current.first_refusal =
-        classify_hop_evidence_refusal(previous).or_else(|| classify_hop_evidence_refusal(current));
-    current.disqualified_any_hop = current.first_refusal.is_some();
-    current.verified_public_egress &= previous.verified_public_egress;
-    current
-        .redirect_urls
-        .splice(..0, previous.redirect_urls.iter().cloned());
-    current.cache_evidence_complete &= previous.cache_evidence_complete;
-    current.had_set_cookie_any_hop |= previous.had_set_cookie_any_hop;
-    current.any_no_store = current.has_no_store_any_hop() || previous.has_no_store_any_hop();
-    current.transport_used_cookies |= previous.transport_used_cookies;
+    current.merge_hop(previous);
 }
 
 pub async fn acquire_public_representation_for_evidence(

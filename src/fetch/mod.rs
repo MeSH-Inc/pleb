@@ -335,7 +335,8 @@ fn infer_known_offline_content_type(ext: Option<&str>, url_path: &str) -> Option
 }
 
 /// Infer an offline extraction MIME type from a lowercase file extension or URL path.
-pub fn infer_offline_content_type(ext: Option<&str>, url_path: &str) -> &'static str {
+#[cfg(test)]
+pub(crate) fn infer_offline_content_type(ext: Option<&str>, url_path: &str) -> &'static str {
     infer_known_offline_content_type(ext, url_path).unwrap_or("text/html; charset=utf-8")
 }
 
@@ -4979,6 +4980,281 @@ mod tests {
             matches!(plain_err, FetchError::InvalidInput(ref msg) if msg.contains("no_store")),
             "expected public capture no_store refusal, got {plain_err:?}"
         );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn stale_markdown_mirror_rediscovers_via_html_and_preserves_source_literal_isolation() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use crate::policy::SourceMode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-stale-mirror-literal",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        ensure_private_dir(&state_dir).unwrap();
+
+        let guide_hits = Arc::new(AtomicUsize::new(0));
+        let md_hits = Arc::new(AtomicUsize::new(0));
+        let md_markdown_accepts = Arc::new(AtomicUsize::new(0));
+        let guide_hits_srv = Arc::clone(&guide_hits);
+        let md_hits_srv = Arc::clone(&md_hits);
+        let md_accept_srv = Arc::clone(&md_markdown_accepts);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let guide_hits = Arc::clone(&guide_hits_srv);
+                let md_hits = Arc::clone(&md_hits_srv);
+                let md_markdown_accepts = Arc::clone(&md_accept_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let accepts_markdown = req.lines().any(|l| {
+                        let lower = l.to_ascii_lowercase();
+                        lower.starts_with("accept:") && lower.contains("text/markdown")
+                    });
+                    let reply = match path {
+                        "/guide" => {
+                            guide_hits.fetch_add(1, Ordering::SeqCst);
+                            let body = "<html><head><title>HTML Guide</title><link rel=\"alternate\" type=\"text/markdown\" href=\"/guide.md\"></head><body><main><h1>HTML Guide</h1><p>Original HTML guide content.</p></main></body></html>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/guide.md" => {
+                            if accepts_markdown {
+                                md_markdown_accepts.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let hit = md_hits.fetch_add(1, Ordering::SeqCst);
+                            if hit == 0 {
+                                let body = "# Markdown Guide v1\n\nMirror body version one.\n";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nCache-Control: public, max-age=0\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            } else {
+                                let body = "# Markdown Guide v2\n\nMirror body version two.\n";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nCache-Control: public, max-age=300\r\nETag: \"v2\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            allow_local_page_cache_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let guide_url = format!("http://{addr}/guide");
+
+        // 1. Initial auto fetch: /guide advertises /guide.md (max-age=0, ETag "v1").
+        let first = fetch_document(&ctx, &guide_url, &FetchOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(first.strategy, "markdown_mirror");
+        assert!(first.content.contains("Mirror body version one."));
+
+        // 2. Repeat auto fetch: stale markdown_mirror must rediscover through /guide
+        //    rather than conditionally revalidating /guide.md under the HTML cache key.
+        let second = fetch_document(&ctx, &guide_url, &FetchOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(second.strategy, "markdown_mirror");
+        assert_eq!(
+            second.representation_url.as_deref(),
+            Some(format!("http://{addr}/guide.md").as_str())
+        );
+        assert!(second.content.contains("Mirror body version two."));
+        assert_eq!(
+            guide_hits.load(Ordering::SeqCst),
+            2,
+            "stale markdown_mirror must re-fetch /guide HTML to rediscover the mirror"
+        );
+        assert_eq!(
+            md_markdown_accepts.load(Ordering::SeqCst),
+            2,
+            "/guide.md must only be fetched via mirror rediscovery (Accept: text/markdown), never via HTML key revalidation"
+        );
+
+        // 3. `--source literal` fetch of /guide MUST return the HTML page, NOT the cached Markdown mirror.
+        let literal = fetch_document(
+            &ctx,
+            &guide_url,
+            &FetchOptions {
+                source: SourceMode::Literal,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(literal.strategy, "markdown_mirror");
+        assert!(
+            literal.content.contains("Original HTML guide content."),
+            "expected literal HTML content, got: {}",
+            literal.content
+        );
+        assert!(
+            !literal.content.contains("Mirror body version two."),
+            "literal fetch must not serve markdown mirror bytes: {}",
+            literal.content
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn inlined_transcript_escapes_md_link_brackets_for_find_while_preserving_text_and_staging(
+    ) {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use crate::extract::OutputFormat;
+        use crate::policy::ResourcePolicy;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-transcript-md-escape",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        ensure_private_dir(&state_dir).unwrap();
+
+        let raw_vtt =
+            "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nDispatch via callbacks[i](payload) now.\n";
+        let vtt_body = raw_vtt.to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let vtt_body = vtt_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body) = match path {
+                        "/video" => (
+                            "text/html; charset=utf-8",
+                            r#"<html><body><main><h1>Talk</h1><video><track kind="captions" src="/talk.vtt" label="English"></video><p>Intro.</p></main></body></html>"#,
+                        ),
+                        "/talk.vtt" => ("text/vtt; charset=utf-8", vtt_body.as_str()),
+                        _ => ("text/plain", "not found"),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let url = format!("http://{addr}/video");
+
+        // 1. Markdown + --find payload finds the inlined caption token cleanly.
+        let found = fetch_document(
+            &ctx,
+            &url,
+            &FetchOptions {
+                resources: ResourcePolicy::Transcripts,
+                extract: ExtractOptions {
+                    format: OutputFormat::Markdown,
+                    find: Some("payload".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let find = found.find_result.as_ref().expect("find_result");
+        assert_eq!(find.total_matches, 1, "expected 1 match, got {find:?}");
+        assert!(!find.certified_absent);
+
+        // 2. Markdown without --find escapes the link-forming brackets, while staged raw bytes stay untouched.
+        let md = fetch_document(
+            &ctx,
+            &url,
+            &FetchOptions {
+                resources: ResourcePolicy::Transcripts,
+                stage_resources: vec![format!("http://{addr}/talk.vtt")],
+                extract: ExtractOptions {
+                    format: OutputFormat::Markdown,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(md.content.contains(r"callbacks\[i\](payload)"));
+        let staged_path = md
+            .resources
+            .iter()
+            .find_map(|r| r.staged_path.as_deref())
+            .expect("staged transcript path");
+        assert_eq!(std::fs::read_to_string(staged_path).unwrap(), raw_vtt);
+
+        // 3. Plain-text output keeps literal unescaped brackets.
+        let plain = fetch_document(
+            &ctx,
+            &url,
+            &FetchOptions {
+                resources: ResourcePolicy::Transcripts,
+                extract: ExtractOptions {
+                    format: OutputFormat::Text,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(plain.content.contains("callbacks[i](payload)"));
+        assert!(!plain.content.contains(r"callbacks\[i\]"));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);

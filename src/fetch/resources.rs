@@ -608,18 +608,6 @@ pub(super) async fn enrich_document_resources(
                 ctx.is_authenticated(),
                 &resp.body,
             );
-            if crate::policy::classify::classify_definitive_challenge_headers(
-                resp.status,
-                &resp.diagnostics,
-            )
-            .is_some()
-            {
-                crate::log::debug!(
-                    "Skipping challenged transcript subresource {}",
-                    sanitize_diagnostic_origin(res_final_url.as_str()),
-                );
-                continue;
-            }
             let Some((doc, format)) = extract::transcript::extract_validated_transcript(
                 &resp.body,
                 resp.content_type.as_deref(),
@@ -637,15 +625,25 @@ pub(super) async fn enrich_document_resources(
             if !track_incomplete {
                 delivered_transcripts += 1;
             }
+            let rendered = if options.extract.format == OutputFormat::Markdown {
+                extract::escape_md_link_brackets(text)
+            } else {
+                std::borrow::Cow::Borrowed(text)
+            };
             if suppress_staging_markup {
                 content.push_str("\n\n");
-                content.push_str(text);
+                content.push_str(&rendered);
             } else {
-                let label = resources[item.index]
+                let raw_label = resources[item.index]
                     .label
                     .as_deref()
                     .unwrap_or(&resources[item.index].identifier);
-                content.push_str(&format!("\n\n## Media Transcript: {label}\n\n{text}"));
+                let label = if options.extract.format == OutputFormat::Markdown {
+                    extract::escape_md_link_brackets(raw_label)
+                } else {
+                    std::borrow::Cow::Borrowed(raw_label)
+                };
+                content.push_str(&format!("\n\n## Media Transcript: {label}\n\n{rendered}"));
             }
             if item.explicit {
                 let declared_mime = extract::extract_mime(resp.content_type.as_deref());

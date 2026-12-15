@@ -13,7 +13,7 @@ pub(super) use source::{acquire_raw_source, try_fetch_feed_rewrite, try_fetch_ra
 
 use cache::{
     cache_navigation, cached_entry_to_acquired_page, can_admit_final_urls, check_cached_robots,
-    effective_accept_class, evict_stale, html_covers_markdown, maybe_store_daemon_digest,
+    effective_accept_class, html_covers_markdown, maybe_store_daemon_digest,
     page_cache_phase_a_eligible, page_cache_url_allowed, revalidate_cached_page,
     try_daemon_digest_lookup,
 };
@@ -554,7 +554,7 @@ async fn acquire_page_inner(
                 || entry.strategy == "markdown_mirror"
                 || entry.strategy == "markdown_negotiated"
                 || entry.strategy == "pdf")
-            && (entry.strategy != "markdown_mirror"
+            && ((entry.strategy != "markdown_mirror" && entry.extract_base_url.is_none())
                 || (source_mode != SourceMode::Literal
                     && (!collect_links || entry.navigational_links.is_some())))
     };
@@ -749,6 +749,7 @@ async fn acquire_page_inner(
 
     let mut cache_gen = None;
     let mut observed_revision = None;
+    let mut stale_evict_revision = None;
     let mut stale_entry = None;
     if let Some((lookup, gen, revision)) = lookup {
         observed_revision = revision;
@@ -772,15 +773,35 @@ async fn acquire_page_inner(
                 }
                 return Ok(cached_entry_to_acquired_page(entry, None));
             }
-            crate::policy::PageCacheLookup::Stale(entry) if compatible(&entry) => {
+            crate::policy::PageCacheLookup::Stale(entry)
+                if compatible(&entry) && entry.supports_conditional_revalidation() =>
+            {
                 check_cached_robots(ctx, &entry, host, respect_robots, public_only).await?;
                 if probe_pin.is_none_or(|pin| sha256_hex(&entry.body).eq_ignore_ascii_case(pin)) {
+                    stale_evict_revision = Some(entry.revision);
                     stale_entry = Some(entry);
                 }
+            }
+            // Stale `markdown_mirror` aliases (and incompatible stale records) must not
+            // enter ordinary conditional HTML revalidation, which could store mirror bytes
+            // under the HTML key with a non-mirror strategy. Rediscover from the original
+            // HTML URL while retaining the observed revision for CAS replacement/eviction.
+            crate::policy::PageCacheLookup::Stale(entry) if !static_probe => {
+                stale_evict_revision = Some(entry.revision);
+            }
+            crate::policy::PageCacheLookup::Miss if !static_probe => {
+                stale_evict_revision = revision;
             }
             _ => {}
         }
     }
+    let evict_stale_revision = || {
+        if let (Some(gen), Some(key), Some(rev)) =
+            (cache_gen, cache_key.as_deref(), stale_evict_revision)
+        {
+            let _ = ctx.page_cache.evict_if_matches(gen, key, rev);
+        }
+    };
 
     let mut retried_406 = false;
     let mut retried_429 = false;
@@ -812,7 +833,7 @@ async fn acquire_page_inner(
     };
     let mut current_url = stale_entry
         .as_ref()
-        .map(|e| e.representation_url().to_string())
+        .map(|e| e.final_url.clone())
         .unwrap_or_else(|| url_str.to_string());
     let mut visited_refresh = std::collections::HashSet::from([current_url.clone()]);
     let http_deadline = Instant::now() + ctx.config.timeout;
@@ -862,7 +883,7 @@ async fn acquire_page_inner(
                 && !retried_unconditional
                 && stale_entry
                     .as_ref()
-                    .is_some_and(|e| e.representation_url() == current_url);
+                    .is_some_and(|e| e.final_url == current_url);
             let mut req_opts = RequestHeaderOptions {
                 accept_markdown: effective_accept_markdown,
                 stateless_anonymous: cache_eligible,
@@ -1195,7 +1216,7 @@ async fn acquire_page_inner(
                             now_unix_secs(),
                         );
                     if !can_store {
-                        evict_stale(ctx, cache_gen, cache_key.as_deref(), stale_entry.as_ref());
+                        evict_stale_revision();
                     }
                     let acquired_sha256 = verify_acquired_digest(
                         fresh_digest.unwrap_or_else(|| sha256_hex(&resp.body)),
@@ -1455,7 +1476,7 @@ async fn acquire_page_inner(
                 now,
             );
         if !can_store {
-            evict_stale(ctx, cache_gen, cache_key.as_deref(), stale_entry.as_ref());
+            evict_stale_revision();
         }
         let acquired_sha256 = verify_acquired_digest(
             fresh_digest.unwrap_or_else(|| sha256_hex(&body)),

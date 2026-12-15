@@ -201,6 +201,9 @@ impl CachedPageEntry {
                 || !(self.had_redirects || self.request_url != self.final_url)
                 || !self.redirect_urls.is_empty())
     }
+    pub(crate) fn supports_conditional_revalidation(&self) -> bool {
+        self.strategy != "markdown_mirror" && self.extract_base_url.is_none()
+    }
     pub fn representation_url(&self) -> &str {
         self.extract_base_url
             .as_deref()
@@ -950,7 +953,7 @@ impl PageCache {
         now_unix: u64,
         allow_refresh: bool,
     ) -> Result<Refresh304Outcome> {
-        if !is_valid_key_hex(key_hex) {
+        if !is_valid_key_hex(key_hex) || !stale.supports_conditional_revalidation() {
             return Ok(Refresh304Outcome::Unusable);
         }
         let has_new_freshness = !evidence_304.cache_control.is_empty()

@@ -401,6 +401,13 @@ impl Engine {
         }
 
         let in_flight_guard = InFlightGuard::new(&self.in_flight);
+        let mut chain_evidence = super::HttpCacheEvidence::hop_accumulator(false);
+        if let Some(refusal) = lock_unpoisoned(&first_refusal).as_ref().map(|e| e.refusal) {
+            if refusal == PublicCaptureRefusal::TransportUsedCookies {
+                chain_evidence.transport_used_cookies = true;
+            }
+            chain_evidence.record_refusal(refusal);
+        }
         let state = Box::new(RequestState {
             body: Mutex::new(Vec::new()),
             limits,
@@ -410,14 +417,11 @@ impl Engine {
             first_refusal,
             overflowed: AtomicBool::new(false),
             read_failed: AtomicBool::new(false),
-            had_set_cookie_any_hop: AtomicBool::new(false),
-            any_no_store: AtomicBool::new(false),
-            cache_evidence_incomplete: AtomicBool::new(false),
+            chain_evidence: Mutex::new(chain_evidence),
             blocked_redirect: Mutex::new(None),
             intercepted_redirect: Mutex::new(None),
             initial_url: url::Url::parse(url).ok(),
             status_code: AtomicI32::new(0),
-            redirect_urls: Mutex::new(Vec::new()),
             final_url: Mutex::new(url.to_string()),
             headers: Mutex::new(ParsedCronetHeaders::default()),
             sender: Mutex::new(Some(tx)),
@@ -622,14 +626,11 @@ struct RequestState {
     first_refusal: Arc<Mutex<Option<PublicCaptureDisallowedError>>>,
     overflowed: AtomicBool,
     read_failed: AtomicBool,
-    had_set_cookie_any_hop: AtomicBool,
-    any_no_store: AtomicBool,
-    cache_evidence_incomplete: AtomicBool,
+    chain_evidence: Mutex<super::HttpCacheEvidence>,
     blocked_redirect: Mutex<Option<String>>,
     intercepted_redirect: Mutex<Option<InterceptedRedirect>>,
     initial_url: Option<url::Url>,
     status_code: AtomicI32,
-    redirect_urls: Mutex<Vec<String>>,
     final_url: Mutex<String>,
     headers: Mutex<ParsedCronetHeaders>,
     sender: Mutex<Option<oneshot::Sender<Result<CronetResponse>>>>,
@@ -772,10 +773,10 @@ fn record_hop_refusal(
     evidence: &mut super::HttpCacheEvidence,
     mime: Option<&str>,
 ) -> bool {
+    evidence.anonymous_cache_request = !state.require_public_capture_headers;
     let mut first_refusal = lock_unpoisoned(&state.first_refusal);
     if first_refusal.is_none() {
         // The request header and URL checks seed first_refusal before dispatch.
-        evidence.anonymous_cache_request = !state.require_public_capture_headers;
         *first_refusal = classify_hop_evidence_refusal(evidence)
             .map(|r| PublicCaptureDisallowedError::new(r, mime));
     }
@@ -798,16 +799,10 @@ unsafe extern "C" fn on_redirect_received(
             cancel_state_request(state);
             return;
         }
-        if hop_headers.cache_evidence.had_set_cookie_any_hop {
-            state.had_set_cookie_any_hop.store(true, Ordering::SeqCst);
-        }
-        if hop_headers.cache_evidence.has_no_store_any_hop() {
-            state.any_no_store.store(true, Ordering::SeqCst);
-        }
-        if !hop_headers.cache_evidence.cache_evidence_complete {
-            state
-                .cache_evidence_incomplete
-                .store(true, Ordering::SeqCst);
+        {
+            let mut chain = lock_unpoisoned(&state.chain_evidence);
+            hop_headers.cache_evidence.merge_hop(&chain);
+            *chain = hop_headers.cache_evidence.clone();
         }
         let raw_loc = cstr_to_string(new_location).unwrap_or_default();
 
@@ -822,21 +817,6 @@ unsafe extern "C" fn on_redirect_received(
             headers.location_header = (!raw_loc.is_empty())
                 .then_some(raw_loc)
                 .or(headers.location_header);
-            if state.had_set_cookie_any_hop.load(Ordering::SeqCst) {
-                headers.cache_evidence.had_set_cookie_any_hop = true;
-            }
-            if state.any_no_store.load(Ordering::SeqCst) {
-                headers.cache_evidence.any_no_store = true;
-            }
-            if state.cache_evidence_incomplete.load(Ordering::SeqCst) {
-                headers.cache_evidence.cache_evidence_complete = false;
-            }
-            if let Some(refusal) = lock_unpoisoned(&state.first_refusal)
-                .as_ref()
-                .map(|e| e.refusal)
-            {
-                headers.cache_evidence.record_refusal(refusal);
-            }
             *lock_unpoisoned(&state.intercepted_redirect) = Some(InterceptedRedirect {
                 status_code,
                 final_url,
@@ -866,7 +846,9 @@ unsafe extern "C" fn on_redirect_received(
             return;
         }
         if let Some(target) = resolved {
-            lock_unpoisoned(&state.redirect_urls).push(target.to_string());
+            lock_unpoisoned(&state.chain_evidence)
+                .redirect_urls
+                .push(target.to_string());
             *lock_unpoisoned(&state.final_url) = target.into();
         }
         let follow_res = ffi::Cronet_UrlRequest_FollowRedirect(request);
@@ -1048,23 +1030,8 @@ unsafe extern "C" fn on_succeeded(
     let body = std::mem::take(&mut *lock_unpoisoned(&boxed.body));
     let final_url = std::mem::take(&mut *lock_unpoisoned(&boxed.final_url));
     let mut headers = std::mem::take(&mut *lock_unpoisoned(&boxed.headers));
-    headers.cache_evidence.redirect_urls =
-        std::mem::take(&mut *lock_unpoisoned(&boxed.redirect_urls));
-    if boxed.had_set_cookie_any_hop.load(Ordering::SeqCst) {
-        headers.cache_evidence.had_set_cookie_any_hop = true;
-    }
-    if boxed.any_no_store.load(Ordering::SeqCst) {
-        headers.cache_evidence.any_no_store = true;
-    }
-    if boxed.cache_evidence_incomplete.load(Ordering::SeqCst) {
-        headers.cache_evidence.cache_evidence_complete = false;
-    }
-    if let Some(refusal) = lock_unpoisoned(&boxed.first_refusal)
-        .as_ref()
-        .map(|e| e.refusal)
-    {
-        headers.cache_evidence.record_refusal(refusal);
-    }
+    let chain = std::mem::take(&mut *lock_unpoisoned(&boxed.chain_evidence));
+    headers.cache_evidence.merge_hop(&chain);
     complete(&boxed, Ok(headers.into_response(code, final_url, body)));
 }
 

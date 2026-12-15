@@ -713,6 +713,14 @@ fn map_backend_error(
     max_response_bytes: usize,
     on_protocol_mismatch: fn(String) -> FetchError,
 ) -> FetchError {
+    if let Some(challenge) = err.downcast_ref::<crate::transport::ChallengeTransportError>() {
+        return FetchError::Challenge {
+            url: challenge.url.clone(),
+            status: challenge.status,
+            block_reason: challenge.block_reason,
+            reason: challenge.reason.clone(),
+        };
+    }
     if let Some(too_large) = err.downcast_ref::<ResponseTooLargeError>() {
         return FetchError::ResponseTooLarge {
             url: url.to_string(),
@@ -738,14 +746,6 @@ pub(in crate::fetch) fn map_transport_error(
     err: anyhow::Error,
     max_response_bytes: usize,
 ) -> FetchError {
-    if let Some(challenge) = err.downcast_ref::<crate::transport::ChallengeTransportError>() {
-        return FetchError::Challenge {
-            url: challenge.url.clone(),
-            status: challenge.status,
-            block_reason: challenge.block_reason,
-            reason: challenge.reason.clone(),
-        };
-    }
     if err.is::<PublicCaptureDisallowedError>() {
         return FetchError::Transport(err);
     }

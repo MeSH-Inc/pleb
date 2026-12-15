@@ -1,4 +1,4 @@
-use crate::policy::page_cache::{classify_hop_evidence_refusal, PublicCaptureRefusal};
+use crate::policy::page_cache::PublicCaptureRefusal;
 use anyhow::Result;
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -318,7 +318,7 @@ pub async fn execute_signed_get(
     })?;
     let mut current_url = origin_url.clone();
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut chain_evidence = HttpCacheEvidence::default();
+    let mut chain_evidence = HttpCacheEvidence::hop_accumulator(opts.public_only);
     let mut any_hop_signed = false;
 
     let dynamic_proxy = client.has_dynamic_proxy_routing();
@@ -367,15 +367,7 @@ pub async fn execute_signed_get(
         let mut resp = client
             .get_with_request_options(current_url.as_str(), remaining, max_body_bytes, &hop_opts)
             .await?;
-        if let Some(refusal) = classify_hop_evidence_refusal(&resp.cache_evidence) {
-            chain_evidence.record_refusal(refusal);
-        }
-        chain_evidence.had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
-        chain_evidence.any_no_store |= resp.cache_evidence.has_no_store_any_hop();
-        resp.cache_evidence.had_set_cookie_any_hop = chain_evidence.had_set_cookie_any_hop;
-        resp.cache_evidence.any_no_store = chain_evidence.any_no_store;
-        resp.cache_evidence.first_refusal = chain_evidence.first_refusal;
-        resp.cache_evidence.disqualified_any_hop = chain_evidence.disqualified_any_hop;
+        resp.cache_evidence.merge_hop(&chain_evidence);
 
         if opts.disable_redirects {
             return Ok(resp);
@@ -397,6 +389,8 @@ pub async fn execute_signed_get(
                     }
                 }
             }
+            chain_evidence = resp.cache_evidence;
+            chain_evidence.redirect_urls.push(next_url.to_string());
             current_url = next_url;
             continue;
         }

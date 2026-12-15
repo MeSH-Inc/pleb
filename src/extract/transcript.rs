@@ -58,6 +58,25 @@ pub fn is_transcript_document(mime: Option<&str>, body: &str) -> bool {
     is_webvtt_header_line(body)
 }
 
+fn normalize_line_endings(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\r') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 pub(super) fn octet_transcript(path: &str, body: &[u8]) -> bool {
     if !path
         .rsplit_once('.')
@@ -71,7 +90,8 @@ pub(super) fn octet_transcript(path: &str, body: &[u8]) -> bool {
     if text.chars().any(|c| c.is_control() && !c.is_whitespace()) {
         return false;
     }
-    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    let normalized = normalize_line_endings(text.trim_start_matches('\u{feff}'));
+    let mut lines = normalized.lines();
     let Some(first) = lines.next() else {
         return false;
     };
@@ -155,11 +175,14 @@ pub fn extract_transcript(body: &str, options: &ExtractOptions) -> Result<Extrac
     if options.scope == ExtractionScope::Full || options.format == OutputFormat::Html {
         return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     }
-    let cleaned = parse_transcript(body, None, options.format == OutputFormat::Markdown)
-        .map(|(text, _)| text)
-        .unwrap_or_default();
+    let (cleaned, source_incomplete) =
+        match parse_transcript(body, options.format == OutputFormat::Markdown) {
+            Some((text, _)) => (text, false),
+            None => (String::new(), true),
+        };
     Ok(ExtractedDocument {
         transcript: true,
+        source_incomplete,
         ..ExtractedDocument::plain(None, cleaned, false)
     })
 }
@@ -183,11 +206,7 @@ pub(crate) fn extract_validated_transcript(
     if super::has_positive_html_prefix(decoded.as_bytes(), None) {
         return None;
     }
-    let (cleaned, format) = parse_transcript(
-        &decoded,
-        mime.as_deref(),
-        options.format == OutputFormat::Markdown,
-    )?;
+    let (cleaned, format) = parse_transcript(&decoded, options.format == OutputFormat::Markdown)?;
     let is_passthrough =
         options.scope == ExtractionScope::Full || options.format == OutputFormat::Html;
     let content = if is_passthrough {
@@ -204,13 +223,9 @@ pub(crate) fn extract_validated_transcript(
     (!doc.content.trim().is_empty()).then_some((doc, format))
 }
 
-fn parse_transcript(
-    body: &str,
-    declared_mime: Option<&str>,
-    is_markdown: bool,
-) -> Option<(String, DetectedTranscriptFormat)> {
+fn parse_transcript(body: &str, is_markdown: bool) -> Option<(String, DetectedTranscriptFormat)> {
     let stripped = body.strip_prefix('\u{FEFF}').unwrap_or(body);
-    if let Some(parsed) = parse_vtt_or_srt(stripped, declared_mime, is_markdown) {
+    if let Some(parsed) = parse_vtt_or_srt(stripped, is_markdown) {
         return Some(parsed);
     }
     if let Some(text) = extract_timedtext_xml(stripped) {
@@ -221,10 +236,10 @@ fn parse_transcript(
 
 fn parse_vtt_or_srt(
     stripped: &str,
-    declared_mime: Option<&str>,
     is_markdown: bool,
 ) -> Option<(String, DetectedTranscriptFormat)> {
-    let lines: Vec<&str> = stripped.lines().collect();
+    let normalized = normalize_line_endings(stripped);
+    let lines: Vec<&str> = normalized.lines().collect();
     let has_vtt_header = lines
         .first()
         .is_some_and(|first| is_webvtt_header_line(first.trim()));
@@ -239,7 +254,6 @@ fn parse_vtt_or_srt(
     let mut in_skip_block = false;
     let mut in_cue = false;
     let mut saw_comma_ts = false;
-    let mut saw_dot_ts = false;
 
     while i < lines.len() {
         let raw = lines[i];
@@ -269,7 +283,6 @@ fn parse_vtt_or_srt(
                 .map(|(start, _)| start.trim())
                 .unwrap_or_default();
             saw_comma_ts |= start.contains(',');
-            saw_dot_ts |= start.contains('.');
             cue = timestamp_seconds(start);
             in_cue = true;
             i += 1;
@@ -347,15 +360,7 @@ fn parse_vtt_or_srt(
         return None;
     }
 
-    let format = if has_vtt_header {
-        DetectedTranscriptFormat::WebVtt
-    } else if saw_comma_ts
-        || (!saw_dot_ts
-            && matches!(
-                declared_mime,
-                Some("application/x-subrip" | "application/srt" | "text/srt")
-            ))
-    {
+    let format = if !has_vtt_header && saw_comma_ts {
         DetectedTranscriptFormat::Srt
     } else {
         DetectedTranscriptFormat::WebVtt
@@ -586,7 +591,7 @@ mod tests {
                 "must reject non-caption payload: {invalid:?}"
             );
             assert!(
-                parse_transcript(invalid, None, true).is_none(),
+                parse_transcript(invalid, true).is_none(),
                 "must not emit arbitrary text as cues: {invalid:?}"
             );
         }
@@ -669,5 +674,28 @@ REGION\n";
         assert_eq!(fmt, DetectedTranscriptFormat::WebVtt);
         assert_eq!(doc.content, "[00:01] NOTE the maximum speed\nSTYLE\nREGION");
         assert!(octet_transcript("/talk.vtt", vtt.as_bytes()));
+    }
+
+    #[test]
+    fn normalizes_cr_only_line_endings_and_marks_unparsed_transcript_incomplete() {
+        let opts = ExtractOptions::default();
+        let cr_vtt = "WEBVTT\r\r00:00:01.000 --> 00:00:03.000\r<v Alice>CR-only line\r";
+        let doc = extract_transcript(cr_vtt, &opts).unwrap();
+        assert_eq!(doc.content, "[00:01] **[Alice]:** CR-only line");
+        assert!(!doc.source_incomplete);
+        assert!(octet_transcript("/talk.vtt", cr_vtt.as_bytes()));
+
+        let cr_srt = "1\r00:00:02,000 --> 00:00:04,000\rCR-only SRT\r";
+        let (srt_doc, fmt) =
+            extract_validated_transcript(cr_srt.as_bytes(), Some("text/plain"), &opts)
+                .expect("CR-only SRT must parse");
+        assert_eq!(fmt, DetectedTranscriptFormat::Srt);
+        assert_eq!(srt_doc.content, "[00:02] CR-only SRT");
+        assert!(!srt_doc.source_incomplete);
+        assert!(octet_transcript("/talk.srt", cr_srt.as_bytes()));
+
+        let unparsed = extract_transcript("WEBVTT\n\nNo timing lines here\n", &opts).unwrap();
+        assert!(unparsed.content.is_empty());
+        assert!(unparsed.source_incomplete);
     }
 }

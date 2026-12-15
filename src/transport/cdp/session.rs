@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use tokio::time::Instant;
+use tokio::time::{Duration, Instant};
 use url::Url;
 
 use super::ws::{MaybeTlsStream, WsMessage, WsStream};
@@ -29,8 +29,11 @@ use crate::transport::reveal::{
     RevealedPanelSnapshot, MAX_RAW_CAPTURED_DATASETS,
 };
 use crate::transport::{
-    DiagnosticHeaders, ResponseTooLargeError, TransportError, TransportErrorKind,
+    ChallengeTransportError, DiagnosticHeaders, ResponseTooLargeError, TransportError,
+    TransportErrorKind,
 };
+
+const EARLY_GATE_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(super) struct CdpSession {
     ws: WsStream<MaybeTlsStream>,
@@ -62,6 +65,8 @@ struct SessionEventState {
     status_code: u16,
     content_type: Option<String>,
     link_header: Option<String>,
+    diagnostics: DiagnosticHeaders,
+    document_generation: u64,
     load_fired: bool,
     terminal_error: Option<TransportError>,
     cdp_tools: Vec<WebMcpToolDescriptor>,
@@ -1146,9 +1151,18 @@ impl CdpSession {
                 }
 
                 self.state.status_code = params.response.status;
+                self.state.document_generation = self.state.document_generation.wrapping_add(1);
                 if self.state.final_url.is_none() && params.response.url != "about:blank" {
                     self.state.final_url = Some(params.response.url);
                 }
+
+                let mut diagnostics = DiagnosticHeaders::default();
+                for (name, value) in &params.response.headers {
+                    for part in value.split('\n') {
+                        diagnostics.capture_header(name, part);
+                    }
+                }
+                self.state.diagnostics = diagnostics;
 
                 let ct = header_case_insensitive(&params.response.headers, "content-type")
                     .filter(|s| !s.is_empty())
@@ -1185,6 +1199,7 @@ impl CdpSession {
                         self.set_terminal_error(err);
                         return Ok(());
                     }
+                    self.state.document_generation = self.state.document_generation.wrapping_add(1);
                     self.state.final_url = Some(reconstructed);
                 }
             }
@@ -1534,6 +1549,11 @@ impl CdpSession {
             if let Some(err) = self.state.terminal_error.take() {
                 return Err(anyhow::Error::new(err));
             }
+            if self.auth_seed.is_none() {
+                if let Some(challenge) = self.definitive_header_challenge() {
+                    return Err(challenge.into());
+                }
+            }
             let _ = self.read_next_message(None, self.deadline).await?;
         }
 
@@ -1565,6 +1585,10 @@ impl CdpSession {
             }
         }
 
+        if let Some(challenge) = self.definitive_header_challenge() {
+            return Err(challenge.into());
+        }
+
         let max_bytes = if options.max_response_bytes > 0 {
             options.max_response_bytes
         } else {
@@ -1575,11 +1599,11 @@ impl CdpSession {
             if let WaitForSelectorOutcome::EarlyGate(early_html) =
                 self.wait_for_selector(selector, max_bytes).await?
             {
-                return Ok(self.finish_render_result(
+                return self.finish_render_result(
                     early_html,
                     None,
                     BrowserCaptureMetadata::default(),
-                ));
+                );
             }
         }
 
@@ -1689,14 +1713,33 @@ impl CdpSession {
             None
         };
 
-        Ok(self.finish_render_result(outer_html, axtree_text, capture_meta))
+        self.finish_render_result(outer_html, axtree_text, capture_meta)
     }
 
-    fn has_challenge_or_block_gate(
+    fn definitive_header_challenge(&self) -> Option<ChallengeTransportError> {
+        let status = self.state.status_code;
+        let challenge = crate::policy::classify::classify_definitive_challenge_headers(
+            status,
+            &self.state.diagnostics,
+        )?;
+        let final_url = self
+            .state
+            .final_url
+            .clone()
+            .unwrap_or_else(|| self.initial_target_url.to_string());
+        Some(ChallengeTransportError {
+            url: final_url,
+            status,
+            block_reason: challenge.block_reason(),
+            reason: challenge.to_string(),
+        })
+    }
+
+    fn classify_document_gate(
         &self,
         html: &str,
         parsed: &mut Option<crate::extract::ParsedHtml>,
-    ) -> bool {
+    ) -> (ResponseClassification, bool) {
         let pre_url = self
             .state
             .final_url
@@ -1712,20 +1755,42 @@ impl CdpSession {
             .content_type
             .as_deref()
             .is_none_or(|c| is_html_content_type(Some(c)));
-        let empty_headers = DiagnosticHeaders::default();
         let pre_class = classify_response_with_headers(
             pre_status,
             pre_is_html,
             Some(self.initial_target_url.as_str()),
             Some(pre_url),
             html,
-            &empty_headers,
+            &self.state.diagnostics,
             parsed,
         );
+        let interstitial = detect_interstitial_challenge_with_parsed(html, parsed).is_some();
+        (pre_class, interstitial)
+    }
+
+    fn has_challenge_or_block_gate(
+        &self,
+        html: &str,
+        parsed: &mut Option<crate::extract::ParsedHtml>,
+    ) -> bool {
+        let (pre_class, interstitial) = self.classify_document_gate(html, parsed);
         matches!(
             pre_class,
             ResponseClassification::Challenge { .. } | ResponseClassification::Blocked { .. }
-        ) || detect_interstitial_challenge_with_parsed(html, parsed).is_some()
+        ) || interstitial
+    }
+
+    fn has_selector_wait_abort_gate(
+        &self,
+        html: &str,
+        parsed: &mut Option<crate::extract::ParsedHtml>,
+    ) -> bool {
+        let (pre_class, interstitial) = self.classify_document_gate(html, parsed);
+        matches!(
+            pre_class,
+            ResponseClassification::Challenge { .. }
+                | ResponseClassification::Blocked { status: 400.., .. }
+        ) || interstitial
     }
 
     fn finish_render_result(
@@ -1733,7 +1798,10 @@ impl CdpSession {
         html: String,
         axtree_text: Option<String>,
         capture_meta: BrowserCaptureMetadata,
-    ) -> CdpRenderResult {
+    ) -> Result<CdpRenderResult> {
+        if let Some(challenge) = self.definitive_header_challenge() {
+            return Err(challenge.into());
+        }
         let final_url = self
             .state
             .final_url
@@ -1747,7 +1815,7 @@ impl CdpSession {
             .cloned()
             .collect();
 
-        CdpRenderResult {
+        Ok(CdpRenderResult {
             html,
             final_url,
             status_code: self.state.status_code,
@@ -1756,7 +1824,7 @@ impl CdpSession {
             axtree_text,
             imperative_tools,
             capture_meta,
-        }
+        })
     }
 
     async fn call_best_effort<P: Serialize>(
@@ -1790,8 +1858,12 @@ impl CdpSession {
         selector: &str,
         max_bytes: usize,
     ) -> Result<WaitForSelectorOutcome> {
-        let mut early_checked = false;
+        let mut last_gate_check: Option<(Instant, u64)> = None;
         loop {
+            if let Some(challenge) = self.definitive_header_challenge() {
+                return Err(challenge.into());
+            }
+
             let doc_reply = self
                 .call_typed::<_, GetDocumentReply>(
                     "DOM.getDocument",
@@ -1801,7 +1873,10 @@ impl CdpSession {
                 .await?;
             let root_id = match doc_reply {
                 RpcCallOutcome::Ok(doc) => doc.root.node_id,
-                RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => 0,
+                RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {
+                    last_gate_check = None;
+                    0
+                }
                 RpcCallOutcome::RpcErr(err) => {
                     return Err(rpc_failure_err(
                         "DOM.getDocument",
@@ -1812,39 +1887,6 @@ impl CdpSession {
             };
 
             if root_id > 0 {
-                if !early_checked {
-                    match self
-                        .call_typed::<_, OuterHtmlReply>(
-                            "DOM.getOuterHTML",
-                            serde_json::json!({ "nodeId": root_id }),
-                            true,
-                        )
-                        .await?
-                    {
-                        RpcCallOutcome::Ok(reply) => {
-                            early_checked = true;
-                            if reply.outer_html.len() > max_bytes {
-                                return Err(anyhow::Error::new(ResponseTooLargeError {
-                                    limit_bytes: max_bytes,
-                                }));
-                            }
-                            let mut pre_parsed = None;
-                            if self.has_challenge_or_block_gate(&reply.outer_html, &mut pre_parsed)
-                            {
-                                return Ok(WaitForSelectorOutcome::EarlyGate(reply.outer_html));
-                            }
-                        }
-                        RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {}
-                        RpcCallOutcome::RpcErr(err) => {
-                            return Err(rpc_failure_err(
-                                "DOM.getOuterHTML",
-                                &err,
-                                TransportErrorKind::LoadError,
-                            ));
-                        }
-                    }
-                }
-
                 let query_reply = self
                     .call_typed::<_, QuerySelectorReply>(
                         "DOM.querySelector",
@@ -1862,6 +1904,61 @@ impl CdpSession {
                         }
                         if res.node_id > 0 {
                             return Ok(WaitForSelectorOutcome::Matched);
+                        }
+                        // Selector is not present yet: inspect the document on the first miss,
+                        // after any main-document navigation/replacement, or at a bounded throttle
+                        // so delayed verification interstitials fail fast without burning the deadline.
+                        let now = Instant::now();
+                        let doc_gen = self.state.document_generation;
+                        let should_check = match last_gate_check {
+                            None => true,
+                            Some((checked_at, checked_gen)) => {
+                                checked_gen != doc_gen
+                                    || now.saturating_duration_since(checked_at)
+                                        >= EARLY_GATE_RECHECK_INTERVAL
+                            }
+                        };
+                        if should_check {
+                            match self
+                                .call_typed::<_, OuterHtmlReply>(
+                                    "DOM.getOuterHTML",
+                                    serde_json::json!({ "nodeId": root_id }),
+                                    true,
+                                )
+                                .await?
+                            {
+                                RpcCallOutcome::Ok(reply) => {
+                                    last_gate_check =
+                                        Some((Instant::now(), self.state.document_generation));
+                                    if reply.outer_html.len() > max_bytes {
+                                        return Err(anyhow::Error::new(ResponseTooLargeError {
+                                            limit_bytes: max_bytes,
+                                        }));
+                                    }
+                                    if let Some(challenge) = self.definitive_header_challenge() {
+                                        return Err(challenge.into());
+                                    }
+                                    let mut pre_parsed = None;
+                                    if self.has_selector_wait_abort_gate(
+                                        &reply.outer_html,
+                                        &mut pre_parsed,
+                                    ) {
+                                        return Ok(WaitForSelectorOutcome::EarlyGate(
+                                            reply.outer_html,
+                                        ));
+                                    }
+                                }
+                                RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {
+                                    last_gate_check = None;
+                                }
+                                RpcCallOutcome::RpcErr(err) => {
+                                    return Err(rpc_failure_err(
+                                        "DOM.getOuterHTML",
+                                        &err,
+                                        TransportErrorKind::LoadError,
+                                    ));
+                                }
+                            }
                         }
                     }
                     RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {
@@ -1891,7 +1988,9 @@ impl CdpSession {
                                 ));
                             }
                         }
-                        // Stale node id during document replacement; retry DOM.getDocument next tick.
+                        // Stale node id during document replacement; invalidate early gate cache
+                        // and retry DOM.getDocument next tick.
+                        last_gate_check = None;
                     }
                     RpcCallOutcome::RpcErr(err) => {
                         return Err(rpc_failure_err(
@@ -2220,8 +2319,10 @@ mod tests {
     async fn navigating_cdp_wait_for_selector_fails_fast_on_200_verification_interstitial() {
         let mode = Arc::new(Mutex::new("challenge"));
         let query_calls = Arc::new(AtomicU64::new(0));
+        let outer_html_calls = Arc::new(AtomicU64::new(0));
         let mode_bg = Arc::clone(&mode);
         let query_bg = Arc::clone(&query_calls);
+        let outer_bg = Arc::clone(&outer_html_calls);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2232,11 +2333,15 @@ mod tests {
                 };
                 let mode = Arc::clone(&mode_bg);
                 let query_calls = Arc::clone(&query_bg);
+                let outer_html_calls = Arc::clone(&outer_bg);
                 tokio::spawn(async move {
                     let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
                         return;
                     };
                     let mut hydrated = false;
+                    let mut replaced_with_challenge = false;
+                    let mut conn_queries = 0u64;
+                    let mut conn_doc_id = 7i64;
                     while let Ok(Some(msg)) = ws.recv().await {
                         match msg {
                             WsMessage::Text(text) => {
@@ -2254,6 +2359,16 @@ mod tests {
                                     }
                                     WsMessage::Text(obj.to_string())
                                 };
+                                let rpc_err = |code: i64, message: &str| {
+                                    let mut obj = json!({
+                                        "id": id,
+                                        "error": { "code": code, "message": message }
+                                    });
+                                    if let Some(s) = sid {
+                                        obj["sessionId"] = json!(s);
+                                    }
+                                    WsMessage::Text(obj.to_string())
+                                };
                                 let event = |name: &str, params: serde_json::Value| {
                                     let mut obj = json!({ "method": name, "params": params });
                                     if let Some(s) = sid {
@@ -2261,6 +2376,7 @@ mod tests {
                                     }
                                     WsMessage::Text(obj.to_string())
                                 };
+                                let current = *mode.lock().unwrap();
                                 let messages = match method {
                                     "Target.createTarget" => {
                                         vec![reply(json!({ "targetId": "t-early" }))]
@@ -2273,59 +2389,112 @@ mod tests {
                                     "Page.getFrameTree" => vec![reply(
                                         json!({ "frameTree": { "frame": { "id": "mf" } } }),
                                     )],
-                                    "Page.navigate" => vec![
-                                        event(
-                                            "Network.responseReceived",
-                                            json!({
-                                                "requestId": "req-1",
-                                                "frameId": "mf",
-                                                "type": "Document",
-                                                "response": {
-                                                    "url": "https://verify.example.com/article",
-                                                    "status": 200,
-                                                    "mimeType": "text/html",
-                                                    "headers": { "Content-Type": "text/html; charset=utf-8" }
-                                                }
-                                            }),
-                                        ),
-                                        reply(json!({ "frameId": "mf", "loaderId": "req-1" })),
-                                        event("Page.loadEventFired", json!({})),
-                                    ],
+                                    "Page.navigate" => {
+                                        let (status, headers) = if current == "waf_202" {
+                                            (
+                                                202,
+                                                json!({
+                                                    "Content-Type": "text/html; charset=utf-8",
+                                                    "x-amzn-waf-action": "challenge"
+                                                }),
+                                            )
+                                        } else {
+                                            (
+                                                200,
+                                                json!({
+                                                    "Content-Type": "text/html; charset=utf-8"
+                                                }),
+                                            )
+                                        };
+                                        vec![
+                                            event(
+                                                "Network.responseReceived",
+                                                json!({
+                                                    "requestId": "req-1",
+                                                    "frameId": "mf",
+                                                    "type": "Document",
+                                                    "response": {
+                                                        "url": "https://verify.example.com/article",
+                                                        "status": status,
+                                                        "mimeType": "text/html",
+                                                        "headers": headers
+                                                    }
+                                                }),
+                                            ),
+                                            reply(json!({ "frameId": "mf", "loaderId": "req-1" })),
+                                            event("Page.loadEventFired", json!({})),
+                                        ]
+                                    }
                                     "Kitesurf.getPageState" => vec![reply(json!({ "seq": 1 }))],
                                     "DOM.getDocument" => {
-                                        vec![reply(json!({ "root": { "nodeId": 7 } }))]
+                                        vec![reply(json!({ "root": { "nodeId": conn_doc_id } }))]
                                     }
                                     "DOM.getOuterHTML" => {
-                                        let current = *mode.lock().unwrap();
-                                        let html = if current == "challenge" {
-                                            "<html><head><title>Verify you are human</title></head><body><main><p>Verify you are human. Complete the challenge below.</p></main></body></html>"
-                                        } else if hydrated {
-                                            "<html><head><title>Hydrated Article</title></head><body><main><article id=\"article\"><h1>Hydrated Article</h1><p>Full article body rendered after SPA hydration.</p></article></main></body></html>"
-                                        } else {
-                                            "<html><body><div id=\"root\"></div><script>/* hydrating */</script></body></html>"
+                                        outer_html_calls.fetch_add(1, Ordering::SeqCst);
+                                        let html = match current {
+                                            "challenge" => "<html><head><title>Verify you are human</title></head><body><main><p>Verify you are human. Complete the challenge below.</p></main></body></html>",
+                                            "waf_202" => "",
+                                            "immediate_match" => "<html><head><title>Ready</title></head><body><main><article id=\"article\"><h1>Ready</h1><p>Already present on initial load.</p></article></main></body></html>",
+                                            "login_then_dashboard" if hydrated => "<html><head><title>Dashboard</title></head><body><main><div class=\"dashboard\"><h1>Dashboard</h1><p>Full hydrated dashboard metrics and reports.</p></div></main></body></html>",
+                                            "login_then_dashboard" => "<html><head><title>Sign in</title></head><body><main><h1>Sign in</h1><form action=\"/login\"><label>Email<input type=\"email\" name=\"email\"></label><label>Password<input type=\"password\" name=\"password\"></label><button type=\"submit\">Log in</button></form></main></body></html>",
+                                            "spa_then_interstitial" | "spa_stale_then_interstitial" if replaced_with_challenge => "<html><head><title>Verify you are human</title></head><body><main><p>Verify you are human. Complete the challenge below.</p></main></body></html>",
+                                            "spa" if hydrated => "<html><head><title>Hydrated Article</title></head><body><main><article id=\"article\"><h1>Hydrated Article</h1><p>Full article body rendered after SPA hydration.</p></article></main></body></html>",
+                                            _ => "<html><body><div id=\"root\"></div><script>/* hydrating */</script></body></html>",
                                         };
                                         vec![reply(json!({ "outerHTML": html }))]
                                     }
                                     "DOM.querySelector" => {
-                                        let calls = query_calls.fetch_add(1, Ordering::SeqCst);
-                                        let current = *mode.lock().unwrap();
-                                        if current == "spa" && calls >= 1 {
-                                            hydrated = true;
-                                            vec![reply(json!({ "nodeId": 42 }))]
-                                        } else {
-                                            vec![reply(json!({ "nodeId": 0 }))]
+                                        let selector =
+                                            val["params"]["selector"].as_str().unwrap_or("");
+                                        query_calls.fetch_add(1, Ordering::SeqCst);
+                                        match current {
+                                            "immediate_match" => {
+                                                vec![reply(json!({ "nodeId": 42 }))]
+                                            }
+                                            "spa" | "login_then_dashboard" => {
+                                                let n = conn_queries;
+                                                conn_queries += 1;
+                                                if n >= 1 {
+                                                    hydrated = true;
+                                                    vec![reply(json!({ "nodeId": 42 }))]
+                                                } else {
+                                                    vec![reply(json!({ "nodeId": 0 }))]
+                                                }
+                                            }
+                                            "spa_then_interstitial" => {
+                                                let n = conn_queries;
+                                                conn_queries += 1;
+                                                if n >= 1 {
+                                                    replaced_with_challenge = true;
+                                                }
+                                                vec![reply(json!({ "nodeId": 0 }))]
+                                            }
+                                            "spa_stale_then_interstitial" => {
+                                                if selector == "*" {
+                                                    // Confirm root node is stale (document replaced).
+                                                    vec![rpc_err(
+                                                        -32000,
+                                                        "Could not find node with given id",
+                                                    )]
+                                                } else {
+                                                    let n = conn_queries;
+                                                    conn_queries += 1;
+                                                    if n == 1 {
+                                                        conn_doc_id = 8;
+                                                        replaced_with_challenge = true;
+                                                        vec![rpc_err(
+                                                            -32000,
+                                                            "Could not find node with given id",
+                                                        )]
+                                                    } else {
+                                                        vec![reply(json!({ "nodeId": 0 }))]
+                                                    }
+                                                }
+                                            }
+                                            _ => vec![reply(json!({ "nodeId": 0 }))],
                                         }
                                     }
-                                    _ => {
-                                        let mut obj = json!({
-                                            "id": id,
-                                            "error": { "code": -32601, "message": "Method not found" }
-                                        });
-                                        if let Some(s) = sid {
-                                            obj["sessionId"] = json!(s);
-                                        }
-                                        vec![WsMessage::Text(obj.to_string())]
-                                    }
+                                    _ => vec![rpc_err(-32601, "Method not found")],
                                 };
                                 for out in messages {
                                     if ws.send(out).await.is_err() {
@@ -2383,8 +2552,8 @@ mod tests {
         );
         assert_eq!(
             query_calls.load(Ordering::SeqCst),
-            0,
-            "challenge gate must short-circuit before polling DOM.querySelector"
+            1,
+            "querySelector runs once before the early challenge gate short-circuits"
         );
         assert!(
             matches!(err, FetchError::Challenge { status: 200, .. }),
@@ -2392,8 +2561,34 @@ mod tests {
         );
         assert_eq!(err.exit_code(), 2);
 
-        // 2. Inverse: SPA loading shell still waits for '#article' and refreshes outerHTML after match.
+        // 2. When selector is already present, wait_for_selector matches on tick 1 with zero extra DOM.getOuterHTML.
+        *mode.lock().unwrap() = "immediate_match";
+        query_calls.store(0, Ordering::SeqCst);
+        outer_html_calls.store(0, Ordering::SeqCst);
+        let immediate = fetch_document(
+            &ctx,
+            "https://verify.example.com/article",
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("immediate selector match should succeed");
+        assert!(immediate
+            .content
+            .contains("Already present on initial load."));
+        assert_eq!(query_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            outer_html_calls.load(Ordering::SeqCst),
+            1,
+            "only final post-settle DOM.getOuterHTML should run when selector already matches"
+        );
+
+        // 3. Inverse: SPA loading shell still waits for '#article' and refreshes outerHTML after match.
         *mode.lock().unwrap() = "spa";
+        query_calls.store(0, Ordering::SeqCst);
         let ok = fetch_document(
             &ctx,
             "https://verify.example.com/article",
@@ -2409,6 +2604,111 @@ mod tests {
             .content
             .contains("Full article body rendered after SPA hydration."));
         assert!(query_calls.load(Ordering::SeqCst) >= 2);
+
+        // 4. Initial status-200 login form hydrating to `.dashboard` succeeds under `--wait-for-selector '.dashboard'`.
+        *mode.lock().unwrap() = "login_then_dashboard";
+        query_calls.store(0, Ordering::SeqCst);
+        let dashboard = fetch_document(
+            &ctx,
+            "https://verify.example.com/article",
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some(".dashboard".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("status-200 login form hydrating to .dashboard must not abort early");
+        assert!(dashboard
+            .content
+            .contains("Full hydrated dashboard metrics and reports."));
+        assert!(query_calls.load(Ordering::SeqCst) >= 2);
+
+        // 5a. Initial SPA shell replaced in-place by verification interstitial returns Challenge via bounded recheck.
+        *mode.lock().unwrap() = "spa_then_interstitial";
+        let started = std::time::Instant::now();
+        let err = fetch_document(
+            &ctx,
+            "https://verify.example.com/article",
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("in-place verification interstitial replacing SPA shell must return Challenge");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "throttled recheck must catch delayed interstitial well before 10s deadline (elapsed={:?})",
+            started.elapsed()
+        );
+        assert!(
+            matches!(err, FetchError::Challenge { status: 200, .. }),
+            "expected Challenge(status=200), got {err:?}"
+        );
+        assert_eq!(err.exit_code(), 2);
+
+        // 5b. Initial SPA shell replaced across stale-document error immediately invalidates gate check and returns Challenge.
+        *mode.lock().unwrap() = "spa_stale_then_interstitial";
+        let started = std::time::Instant::now();
+        let err = fetch_document(
+            &ctx,
+            "https://verify.example.com/article",
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("document-replaced interstitial must invalidate gate and return Challenge");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stale-document invalidation must catch interstitial immediately (elapsed={:?})",
+            started.elapsed()
+        );
+        assert!(
+            matches!(err, FetchError::Challenge { status: 200, .. }),
+            "expected Challenge(status=200), got {err:?}"
+        );
+        assert_eq!(err.exit_code(), 2);
+
+        // 6. HTTP 202 + x-amzn-waf-action: challenge with empty body returns Challenge (exit 2) immediately before selector polling.
+        *mode.lock().unwrap() = "waf_202";
+        query_calls.store(0, Ordering::SeqCst);
+        outer_html_calls.store(0, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let err = fetch_document(
+            &ctx,
+            "https://verify.example.com/article",
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                wait_for_selector: Some("#article".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("HTTP 202 + x-amzn-waf-action: challenge must return Challenge immediately");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "header challenge must not wait for selector timeout (elapsed={:?})",
+            started.elapsed()
+        );
+        assert_eq!(query_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(outer_html_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(
+                err,
+                FetchError::Challenge {
+                    status: 202,
+                    block_reason: crate::policy::BlockReason::BotChallenge,
+                    ..
+                }
+            ),
+            "expected Challenge(status=202, BotChallenge), got {err:?}"
+        );
+        assert_eq!(err.exit_code(), 2);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);
