@@ -368,6 +368,32 @@ Wave gain on the climb metric against `1a3d497`:
 - **Collateral on holdout.** 54 holdout pages lose more than 0.10 F1 against 98 gaining, and 4 lose more than 0.30 recall. That ratio is the one waived for A16 on dev; it is not a barrier condition, and the pages cannot be opened.
 - **Subtraction pass:** `e91df64`, authored by the `src/extract/dom.rs` owner and audited by the verifier, as `docs/02` has it. `src/extract/dom.rs` only, 6 lines added and 20 removed. Two items are equivalences (a `text_len < 150` check implied by `score >= 150`, and a root-selection call written twice). The third removes the 65% cumulative floor from `narrow_article_root`, a constant no fixture and no dev page depended on; that is a behaviour change by deletion. The verifier rebuilt the commit from a clean worktree: dev climb metric 0.7242 → 0.7243 [−0.0001, +0.0002], published +0.0001, default scope unchanged, tail guard 137 → 137, no page moving 0.10, calibration baselines exact, Scrapinghub 0.912, `ratchet=140/140`, `frontier=0/2`. Holdout was not scored for it; barrier 2 covers it. The dev reference for the next wave is this commit's dev run (climb 0.7243, published 0.6753, tail 137).
 
+#### Barrier 2 (2026-12-15)
+
+Wave: A17/A18 formula-escaping & image-alt TeX (`8de243a` `v1.0.0-rc.4` baseline), A20 landmark-free root guard (`8acf997`), A21 1-active-column / 1-row-`<pre>` layout table unwrap (`8d70e68`), A22 link-dominated sidebar/aside cap lift (`9f1476c`), A23 non-ASCII link-char length gate (`764845f`), plus BM25 stopword/inflection ranking (`54cf1f1`) and extract subtraction pass (`36bfb5d`, −55 prod LOC, ΔF1 +0.0000 on dev). Binary built from a clean detached worktree of `36bfb5d`; `rouge` and `fine` run on `--split open`; reference is Barrier 1 (`4b624a7`). All three calibration baselines reproduce their recorded values on dev, holdout and open to four decimals (`trafilatura 0.6571/0.6354/0.6406`, `readability 0.6489/0.6568/0.6549`, `magichtml 0.7047/0.7208/0.7169`). Zero holdout or vault pages were opened.
+
+| Commit | Climb dev / holdout / open | Published dev / holdout / open | Recall (climb) dev / holdout / open | Tail guard dev / holdout / open | Default scope dev / holdout / open |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `36bfb5d` | 0.7315 / 0.7326 / 0.7323 | 0.6848 / 0.6840 / 0.6842 | 0.8372 / 0.8368 / 0.8369 | 120 / 383 / 503 | 0.6431 / 0.6458 / 0.6451 |
+
+| Commit | code\_edit | table\_edit | table\_TEDS | text\_edit | formula\_edit | overall | Scrapinghub F1 | Discounts used / overturned | Holdout looks | Vault looks |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: | ---: |
+| `36bfb5d`, open subset | 0.7978 | 0.4005 | 0.6000 | 0.7963 | 0.2701 | 0.5729 | 0.912 | 0 / 0 | 4 | 0 |
+
+Wave gain on the climb metric against Barrier 1 (`4b624a7`):
+
+| Split | Pages | ΔF1 | 95% interval | ΔPrecision | ΔRecall | Pages gaining > 0.10 | Pages losing > 0.10 | Pages losing > 0.10 recall |
+| :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| Dev | 1,497 | +0.0073 | [+0.0036, +0.0111] | +0.0046 | +0.0072 | 24 | 8 | 8 |
+| Holdout | 4,723 | +0.0043 | [+0.0023, +0.0064] | −0.0001 | +0.0082 | 90 | 39 | 24 |
+| Open | 6,220 | +0.0050 | [+0.0032, +0.0068] | +0.0010 | +0.0079 | 114 | 47 | 32 |
+
+Published (`pleb-article-md`) and default (`pleb-clean-md`) holdout gains against `4b624a7`: published **+0.0070** `[+0.0050, +0.0090]` (`0.6770 → 0.6840`, 102 gainers / 32 losers, tail 626 → 563); default **+0.0067** `[+0.0058, +0.0076]` (`0.6391 → 0.6458`, 82 gainers / 6 losers, tail 432 → 425).
+
+- **Overfit test: passes.** Holdout climb gain (+0.0043) exceeds 50% of dev gain (`0.5 × 0.0073 = +0.00365`, 58.9% transfer) and the 95% holdout CI lower bound is strictly positive (`+0.0023 > 0`). Zero waivers and zero discounts across A20–A23.
+- **Guard test: passes.** Holdout tail guard drops sharply **442 → 383** (−59 pages; open tail **579 → 503**, −76 pages). Every one of the six open-subset structure metrics rises over Barrier 1 (`code_edit` 0.7918 → 0.7978, `table_edit` 0.3853 → 0.4005, `table_TEDS` 0.5725 → 0.6000, `text_edit` 0.7870 → 0.7963, `formula_edit` 0.2277 → 0.2701, `overall` 0.5529 → 0.5729). Scrapinghub F1 holds at **0.912** (`0.9115`, `P=0.8514, R=0.9807`, unchanged vs `rc.4` and Barrier 1).
+- **Subtraction pass:** `36bfb5d` (−55 prod LOC across `src/extract/{data,dom,feed,focus,html_markdown,resources,ui_gates,url}.rs`), gated on dev at ΔF1 `+0.0000` `[+0.0000, +0.0000]` across all 1,497 pages and all 3 rows, with `ratchet=163/163` and SREP `question` mode lifted `7/9 → 8/9` (`original` 9/9, `outline_then_sections` 9/9, `absent`/`present` 24/24).
+
 #### Re-score after the A12 change
 
 The A12 article-root change landed while this section was being written, tuned on Scrapinghub and before `docs/36` existed. It was re-scored here from a clean build of `1a3d497` as the first use of the `compare` gate. The holdout pages had not been seen by anyone, so this is a blind test of that change.
