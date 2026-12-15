@@ -3272,3 +3272,66 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     wait_for_close_frame(&log_df).await;
     assert!(matches!(err_df, FetchError::CdpUnavailable(_)));
 }
+
+#[tokio::test]
+async fn mcp_cancellation_closes_the_owned_cdp_target_even_on_immediate_eof() {
+    let state = TempStateDir::new();
+    let navigating = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::clone(&navigating);
+    let fallback = basic_handler(String::new());
+    let (base, _, log) = spawn_mock_cdp_server(Arc::new(move |id, method, sid, params, log| {
+        if method == "Page.navigate" {
+            started.notify_one();
+            return vec![];
+        }
+        fallback(id, method, sid, params, log)
+    }))
+    .await;
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        cdp_url: Some(format!("{base}/devtools/browser")),
+        no_web_bot_auth: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let (mut input, requests) = tokio::io::duplex(2048);
+    let (replies, mut output) = tokio::io::duplex(2048);
+    let server = tokio::spawn(pleb::mcp::serve_io(
+        Arc::new(ctx),
+        tokio::io::BufReader::new(requests),
+        replies,
+    ));
+    let fetch = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"pleb_fetch","arguments":{"render":"cdp","url":"https://example.com/"}
+    }});
+    input
+        .write_all(format!("{fetch}\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), navigating.notified())
+        .await
+        .expect("CDP navigation");
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+    input
+        .write_all(format!("{cancel}\n").as_bytes())
+        .await
+        .unwrap();
+    input.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut rest = String::new();
+    output.read_to_string(&mut rest).await.unwrap();
+    assert!(rest.is_empty(), "{rest}");
+    let log = log.lock().unwrap();
+    let closed: Vec<_> = log
+        .rpcs
+        .iter()
+        .filter(|rpc| rpc.method == "Target.closeTarget")
+        .collect();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].params["targetId"], "tgt-1");
+}

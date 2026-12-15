@@ -44,7 +44,7 @@ pub(super) struct CdpSession {
     allow_local_targets: bool,
     is_page_endpoint: bool,
     next_id: i64,
-    owns_target: bool,
+    pending_target: Option<i64>,
     created_browser_context_id: Option<String>,
     created_target_id: Option<String>,
     session_id: Option<String>,
@@ -471,7 +471,7 @@ impl CdpSession {
             allow_local_targets,
             is_page_endpoint,
             next_id: 1,
-            owns_target: false,
+            pending_target: None,
             created_browser_context_id: None,
             created_target_id: None,
             session_id: None,
@@ -1304,7 +1304,6 @@ impl CdpSession {
                 )
                 .await?;
             self.created_target_id = Some(created.target_id.clone());
-            self.owns_target = true;
 
             // Verify target context ownership BEFORE sending any secrets.
             let target_info: TargetInfoReply = self
@@ -1349,11 +1348,15 @@ impl CdpSession {
                     self.created_browser_context_id = Some(ctx.browser_context_id);
                 }
             }
-            let created: CreateTargetReply = self
+            // A browser without disposable contexts can create a target
+            // just as the caller cancels. Keep the reply ID for teardown.
+            self.pending_target = Some(self.next_id);
+            let created: Result<CreateTargetReply> = self
                 .call_required("Target.createTarget", create_params, false)
-                .await?;
+                .await;
+            self.pending_target = None;
+            let created = created?;
             self.created_target_id = Some(created.target_id.clone());
-            self.owns_target = true;
 
             let attached: AttachTargetReply = self
                 .call_required(
@@ -2046,7 +2049,7 @@ impl CdpSession {
 
     async fn settle_page(&mut self) -> Result<()> {
         let params = match &self.created_target_id {
-            Some(tid) if self.owns_target => serde_json::json!({ "targetId": tid }),
+            Some(tid) => serde_json::json!({ "targetId": tid }),
             _ => serde_json::json!({}),
         };
 
@@ -2200,6 +2203,19 @@ impl CdpSession {
         Ok(())
     }
 
+    async fn take_owned_target(&mut self, deadline: Instant) -> Option<String> {
+        if let Some(target) = self.created_target_id.take() {
+            return Some(target);
+        }
+        let id = self.pending_target.take()?;
+        let raw = self.read_until_reply(id, deadline).await.ok()?;
+        let reply: RpcEnvelope<CreateTargetReply> = serde_json::from_str(&raw).ok()?;
+        if reply.error.is_some() {
+            return None;
+        }
+        Some(reply.result?.target_id)
+    }
+
     pub(super) async fn teardown(&mut self) -> Result<()> {
         if self.ws_broken {
             return Ok(());
@@ -2241,22 +2257,20 @@ impl CdpSession {
                     disposal_error = Some(err);
                 }
             }
-        } else if self.owns_target {
-            if let Some(tid) = self.created_target_id.take() {
-                let id = self.alloc_id();
-                if self
-                    .send_raw(
-                        id,
-                        "Target.closeTarget",
-                        serde_json::json!({ "targetId": tid }),
-                        None,
-                        teardown_deadline,
-                    )
-                    .await
-                    .is_ok()
-                {
-                    let _ = self.read_until_reply(id, teardown_deadline).await;
-                }
+        } else if let Some(tid) = self.take_owned_target(teardown_deadline).await {
+            let id = self.alloc_id();
+            if self
+                .send_raw(
+                    id,
+                    "Target.closeTarget",
+                    serde_json::json!({ "targetId": tid }),
+                    None,
+                    teardown_deadline,
+                )
+                .await
+                .is_ok()
+            {
+                let _ = self.read_until_reply(id, teardown_deadline).await;
             }
         }
         let _ = tokio::time::timeout_at(teardown_deadline, self.ws.close()).await;

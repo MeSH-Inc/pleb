@@ -101,6 +101,8 @@ pub struct CdpRenderer {
     state_dir: PathBuf,
     proxy: Option<String>,
     env_only_access_creds: bool,
+    // Each browser owner holds one receiver until its teardown finishes.
+    owners: tokio::sync::watch::Sender<()>,
 }
 
 impl fmt::Debug for CdpRenderer {
@@ -121,6 +123,7 @@ impl CdpRenderer {
             state_dir,
             proxy,
             env_only_access_creds: false,
+            owners: tokio::sync::watch::channel(()).0,
         }
     }
 
@@ -199,15 +202,30 @@ impl CdpRenderer {
             options.auth_seed.clone(),
         );
 
-        let outcome = session.execute(&effective_opts).await;
-        let teardown_res = session.teardown().await;
-        match outcome {
-            Ok(result) => {
-                teardown_res?;
-                Ok(result)
+        // Dropping a render must stop acquisition without dropping the session
+        // in the middle of closing an owned target or disposing its context.
+        let owner = self.owners.subscribe();
+        let (mut tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                _ = tx.closed() => None,
+                result = session.execute(&effective_opts) => Some(result),
+            };
+            let teardown = session.teardown().await;
+            if let Some(result) = outcome {
+                let _ = tx.send(result.and_then(|page| teardown.map(|()| page)));
             }
-            Err(err) => Err(err),
-        }
+            drop(owner);
+        });
+        rx.await
+            .map_err(|_| cdp_err(TransportErrorKind::Network, "CDP session stopped"))?
+    }
+
+    pub(crate) async fn drain(&self) {
+        // A shared renderer may still serve another client. Never wait for
+        // that client's full navigation deadline when this session ends.
+        let _ = tokio::time::timeout(TEARDOWN_GRACE * 2, self.owners.closed()).await;
     }
 
     /// Snapshot an already-loaded loopback `/devtools/page/<id>` tab passively without navigating,

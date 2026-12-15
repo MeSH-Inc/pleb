@@ -933,6 +933,16 @@ Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown
 
 The complete `tools/list` JSON-RPC response line stays under 12,288 bytes, including the terminating newline and a request ID of up to 1,024 serialized bytes. The full catalog includes `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`; pass `pleb mcp --profile core` (or `PLEB_MCP_PROFILE=core`) for a compact three-tool surface (`pleb_fetch`, `pleb_search`, `pleb_status`) under 4,096 bytes. All tools carry MCP annotations. `pleb_evidence` can modify or delete snapshots when granted write access.
 
+Use a distinct ID for each outstanding request and match replies by ID. A `ping` can overtake a waiting tool. To cancel tool request 2, send this notification on the same connection and keep reading stdout.
+
+```json
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}
+```
+
+Numeric `2` and string `"2"` differ. A cancelled call has no reply if cancellation wins. An already ready result or a dispatched evidence deletion can still return. Cancellation cannot undo provider charges, committed writes or work that has already begun on a blocking thread. Initialization is unaffected.
+
+Tools run serially. While one waits, pleb queues up to 32 ordinary requests totaling at most 8 MiB of input (4 MiB per line). Overflow returns JSON-RPC error `-32000` on the rejected ID without starting it. Closing stdin drains accepted work. A client that stops reading replies can stall the session once the output buffer fills.
+
 MCP sessions that negotiate version `2025-11-25` or `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. Document bodies remain in `content[0].text`. Pass `pleb mcp --public-only` (or `PLEB_MCP_PUBLIC_ONLY=1`) to enforce public-host validation on single-URL `pleb_fetch` calls and reject passive `no_navigate` CDP attach as well as explicit `--proxy`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
 
 MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.

@@ -1,4 +1,4 @@
-"""Diagnostic only. One persistent stdio session, held origin and repeated drains."""
+"""One persistent stdio session, held origin and repeated cancellation checks."""
 import argparse
 import json
 from pathlib import Path
@@ -51,22 +51,26 @@ def measure(binary, count, rounds=5, reads=100):
                 except TimeoutError:
                     pass
                 early = [m["id"] for m in replies]
-                snapshot("held", len({job, ping} - set(early)))
+                snapshot("held", int(ping not in early))
                 release.set()
-                # A second ping marks the end of this cycle. A cancelled request
-                # need not send any response, so do not wait on its ID alone.
-                barrier = c.send("ping")
+                # Pings may overtake ordinary work. An ordered request proves the
+                # tool slot is reusable, even when the cancelled ID has no reply.
+                barrier = c.send("tools/list")
                 while not any(m.get("id") == barrier for m in replies):
                     replies.append(c.receive("drain"))
                 ids = [m.get("id") for m in replies]
                 if len(ids) != len(set(ids)) or not set(ids) <= {job, ping, barrier}:
                     raise RuntimeError("mismatched or duplicate response")
+                if not replies[-1].get("result", {}).get("tools"):
+                    raise RuntimeError("failed ordered request")
+                if not any(m["id"] == ping and m.get("result") == {} for m in replies):
+                    raise RuntimeError("missing ping result")
                 task = next((m for m in replies if m.get("id") == job), {})
                 outcomes.append(dict(ping_while_held=ping in early,
                                      delivered_after_cancel="Slow task completed." in json.dumps(task),
                                      ping_returned=ping in ids, task_returned=job in ids))
                 time.sleep(.05)
-                snapshot("drain", len({job, ping, barrier} - set(ids)))
+                snapshot("drain", len({ping, barrier} - set(ids)))
         finally:
             release.set()
             c.close()
@@ -80,5 +84,18 @@ if __name__ == "__main__":
     from client import token_counter
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pleb-bin", default="pleb")
+    parser.add_argument("--require-cancellation", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(measure(shutil.which(args.pleb_bin), token_counter()), indent=2))
+    result = measure(shutil.which(args.pleb_bin), token_counter())
+    print(json.dumps(result, indent=2))
+    if args.require_cancellation:
+        cases = result["cancellations"]
+        drains = [s for s in result["samples"] if s["phase"] == "drain"]
+        if result["exit_code"] or not cases or len(drains) != len(cases):
+            raise SystemExit("missing cancellation cycles or unclean shutdown")
+        for i, (case, sample) in enumerate(zip(cases, drains), 1):
+            if not case["ping_while_held"] or case["task_returned"]:
+                raise SystemExit(f"cancellation failed in cycle {i}")
+            if (sample["outstanding"] or sample["children"]
+                    or sample["requests"] != sample["completed"] + i):
+                raise SystemExit(f"drain failed in cycle {i}")

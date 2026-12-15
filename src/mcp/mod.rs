@@ -2,6 +2,7 @@ mod evidence;
 mod explore;
 mod fetch;
 mod plan;
+mod session;
 #[cfg(test)]
 mod wire_tests;
 
@@ -15,6 +16,8 @@ pub use plan::{
     ToolCall, ToolCallError,
 };
 
+pub use session::{serve_io, serve_stdio};
+
 use evidence::{
     call_evidence, evidence_tool_error, fit_response_prefix, invalid_evidence_arguments,
 };
@@ -24,13 +27,12 @@ use fetch::{call_extract, call_fetch};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
 use crate::arguments::ValidationContext;
 use crate::context::{McpProfile, RuntimeContext};
 use crate::fetch::{FetchError, PublicRequestError};
-use crate::schema::{mcp_input_property_keys, mcp_tool_definitions_for_profile, SchemaOperation};
+use crate::schema::mcp_tool_definitions_for_profile;
 use crate::search;
 use crate::transport::cef;
 
@@ -51,178 +53,6 @@ const DEFAULT_PROTOCOL: &str = "2025-11-25";
 
 fn emits_structured_content(negotiated: Option<&str>) -> bool {
     matches!(negotiated, Some("2025-11-25" | "2025-06-18"))
-}
-
-enum McpLine {
-    Eof,
-    Line(String),
-    Oversized,
-    InvalidUtf8,
-}
-
-async fn read_mcp_line_recoverable<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<McpLine> {
-    let mut buf = Vec::new();
-    let mut oversized = false;
-    loop {
-        let chunk = reader.fill_buf().await?;
-        if chunk.is_empty() {
-            if oversized {
-                return Ok(McpLine::Oversized);
-            }
-            if buf.is_empty() {
-                return Ok(McpLine::Eof);
-            }
-            break;
-        }
-        if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
-            if !oversized && buf.len() + nl_pos <= max_bytes {
-                buf.extend_from_slice(&chunk[..nl_pos]);
-            } else {
-                oversized = true;
-            }
-            reader.consume(nl_pos + 1);
-            if oversized {
-                return Ok(McpLine::Oversized);
-            }
-            break;
-        }
-        let consumed = chunk.len();
-        if !oversized && buf.len() + consumed <= max_bytes {
-            buf.extend_from_slice(chunk);
-        } else {
-            oversized = true;
-            buf.clear();
-        }
-        reader.consume(consumed);
-    }
-
-    while buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    match String::from_utf8(buf) {
-        Ok(line) => Ok(McpLine::Line(line)),
-        Err(_) => Ok(McpLine::InvalidUtf8),
-    }
-}
-
-pub async fn serve_stdio(ctx: Arc<RuntimeContext>) -> Result<()> {
-    let stdin = BufReader::new(tokio::io::stdin());
-    let stdout = tokio::io::stdout();
-    serve_io(ctx, stdin, stdout).await
-}
-
-pub async fn serve_io<R, W>(ctx: Arc<RuntimeContext>, mut reader: R, mut writer: W) -> Result<()>
-where
-    R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    // Initialize validation tables before handling any request. The descriptor
-    // cache uses the same typed schemas when discovery is requested.
-    mcp_input_property_keys(SchemaOperation::Fetch);
-    public_batch_exclusions();
-    BatchItemArguments::override_names();
-    let mut negotiated_protocol = None;
-    loop {
-        let line = match read_mcp_line_recoverable(&mut reader, MAX_MCP_LINE_BYTES).await? {
-            McpLine::Eof => break,
-            McpLine::Oversized => {
-                write_json_error(
-                    &mut writer,
-                    Value::Null,
-                    -32600,
-                    format!("invalid request: message exceeded {MAX_MCP_LINE_BYTES} byte limit"),
-                )
-                .await?;
-                continue;
-            }
-            McpLine::InvalidUtf8 => {
-                write_json_error(
-                    &mut writer,
-                    Value::Null,
-                    -32700,
-                    "parse error: input line is not valid UTF-8",
-                )
-                .await?;
-                continue;
-            }
-            McpLine::Line(line) => line,
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let req: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(err) => {
-                write_json_error(
-                    &mut writer,
-                    Value::Null,
-                    -32700,
-                    format!("parse error: {err}"),
-                )
-                .await?;
-                continue;
-            }
-        };
-
-        let Some(obj) = req.as_object() else {
-            write_json_error(
-                &mut writer,
-                Value::Null,
-                -32600,
-                "invalid request: expected JSON object",
-            )
-            .await?;
-            continue;
-        };
-
-        const MAX_MCP_ID_BYTES: usize = 1024;
-        let id = obj.get("id").cloned();
-        if let Some(ref req_id) = id {
-            let id_len = serde_json::to_string(req_id).map_or(usize::MAX, |s| s.len());
-            if id_len > MAX_MCP_ID_BYTES {
-                write_json_error(
-                    &mut writer,
-                    Value::Null,
-                    -32600,
-                    format!("invalid request: 'id' exceeds {MAX_MCP_ID_BYTES} byte limit"),
-                )
-                .await?;
-                continue;
-            }
-        }
-        let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            if let Some(req_id) = id {
-                write_json_error(
-                    &mut writer,
-                    req_id,
-                    -32600,
-                    "invalid request: missing string method",
-                )
-                .await?;
-            }
-            continue;
-        };
-
-        if id.is_none() || method.starts_with("notifications/") {
-            continue;
-        }
-        let req_id = id.expect("checked id.is_some()");
-        let params = obj.get("params");
-
-        match dispatch_method(&ctx, &req_id, method, params, &mut negotiated_protocol).await {
-            Ok(result) => write_json_result(&mut writer, req_id, result).await?,
-            Err(rpc_err) => {
-                write_json_error(&mut writer, req_id, rpc_err.code, rpc_err.message).await?;
-            }
-        }
-    }
-
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -325,9 +155,8 @@ async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, payload: &Value)
     Ok(())
 }
 
-async fn dispatch_method(
-    ctx: &Arc<RuntimeContext>,
-    req_id: &Value,
+fn protocol_request(
+    ctx: &RuntimeContext,
     method: &str,
     params: Option<&Value>,
     negotiated_protocol: &mut Option<&'static str>,
@@ -396,57 +225,49 @@ async fn dispatch_method(
                 "instructions": instructions
             }))
         }
-        "ping" => Ok(json!({})),
         "tools/list" => {
             Ok(json!({ "tools": mcp_tool_definitions_for_profile(ctx.config.mcp_profile) }))
-        }
-        "tools/call" => {
-            let params_obj = params
-                .and_then(Value::as_object)
-                .ok_or_else(|| RpcError::invalid_params("tools/call requires an object params"))?;
-            let name = params_obj
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| RpcError::invalid_params("missing tool name"))?;
-            let empty_args = serde_json::Map::new();
-            let args = match params_obj.get("arguments") {
-                None => &empty_args,
-                Some(Value::Object(map)) => map,
-                Some(_) => {
-                    return Err(RpcError::invalid_params(
-                        "tool arguments must be a JSON object",
-                    ))
-                }
-            };
-            call_tool(
-                ctx,
-                WireBudget {
-                    id: req_id,
-                    structured: emits_structured_content(*negotiated_protocol),
-                },
-                name,
-                args,
-            )
-            .await
         }
         other => Err(RpcError::method_not_found(other)),
     }
 }
 
-async fn call_tool(
-    ctx: &Arc<RuntimeContext>,
-    budget: WireBudget<'_>,
-    name: &str,
-    args: &serde_json::Map<String, Value>,
-) -> std::result::Result<Value, RpcError> {
-    let call = plan_tool_call_for_profile(
+fn plan_request(
+    ctx: &RuntimeContext,
+    params: Option<&Value>,
+) -> std::result::Result<ToolCall, RpcError> {
+    let params_obj = params
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::invalid_params("tools/call requires an object params"))?;
+    let name = params_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| RpcError::invalid_params("missing tool name"))?;
+    let empty_args = serde_json::Map::new();
+    let args = match params_obj.get("arguments") {
+        None => &empty_args,
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(RpcError::invalid_params(
+                "tool arguments must be a JSON object",
+            ))
+        }
+    };
+    plan_tool_call_for_profile(
         ctx.config.mcp_profile,
         name,
         args,
         &ValidationContext::new(&ctx.config),
     )
-    .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+    .map_err(|error| RpcError::invalid_params(error.to_string()))
+}
+
+async fn call_tool(
+    ctx: &Arc<RuntimeContext>,
+    budget: WireBudget<'_>,
+    call: ToolCall,
+) -> std::result::Result<Value, RpcError> {
     match call {
         ToolCall::Fetch(plan) => call_fetch(ctx, budget, plan).await,
         ToolCall::Extract { input, plan } => {
