@@ -916,22 +916,11 @@ fn decode_camo_target_url(url: &Url) -> Option<String> {
     let bytes = hex_seg.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.as_chunks::<2>().0 {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        decoded.push((hi << 4) | lo);
+        decoded.push(super::url::hex_byte(pair[0], pair[1])?);
     }
     let target = String::from_utf8(decoded).ok()?;
     let lower = target.to_ascii_lowercase();
     (lower.starts_with("http://") || lower.starts_with("https://")).then_some(target)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn has_image_noise_class(el: &Element) -> bool {

@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use super::dom::{
     classify_element_visibility, doc_has_content_landmark, extract_bounded_visible_text,
-    has_boilerplate_pattern_attr, has_h1_descendant, is_heading_tag, is_inert_tag,
-    is_landmark_element, is_protected_container, parse_html_dimension, select_root_id,
-    ElementVisibility, NodeMetrics, PanelStyle, RescuedPanelKind, RescuedPanelMeta,
+    has_boilerplate_pattern_attr, has_class_token, has_h1_descendant, is_heading_tag, is_inert_tag,
+    is_landmark_element, parse_html_dimension, select_root_id, ElementVisibility, NodeMetrics,
+    PanelStyle, RescuedPanelKind, RescuedPanelMeta,
 };
 use super::{floor_char_boundary, ExtractionScope, OutputFormat, RevealPolicy};
 
@@ -1537,22 +1537,11 @@ fn analyze_tree<'a>(
             } => match node.value() {
                 Node::Text(text) => {
                     let bytes: usize = text.split_whitespace().map(str::len).sum();
-                    let mut m = NodeMetrics::default();
-                    if ctx.in_visible_subtree {
-                        if ctx.in_code {
-                            m.code_bytes = bytes;
-                        } else {
-                            m.prose_bytes = bytes;
-                            if ctx.in_link {
-                                m.link_text_bytes = bytes;
-                                m.link_text_chars = if text.is_ascii() {
-                                    bytes
-                                } else {
-                                    text.split_whitespace().map(|w| w.chars().count()).sum()
-                                };
-                            }
-                        }
-                    }
+                    let m = if ctx.in_visible_subtree {
+                        NodeMetrics::from_text(text, bytes, ctx.in_code, ctx.in_link)
+                    } else {
+                        NodeMetrics::default()
+                    };
                     let vis_bytes = if ctx.in_visible_subtree { bytes } else { 0 };
                     let struct_bytes = if ctx.in_structural_subtree { bytes } else { 0 };
                     let parent = &mut accs[parent_acc_idx];
@@ -1844,13 +1833,7 @@ fn analyze_tree<'a>(
                     };
 
                     let init_metrics = if child_in_visible {
-                        NodeMetrics {
-                            link_count: usize::from(entering_link),
-                            heading_count: usize::from(is_heading_tag(tag)),
-                            form_count: usize::from(tag == "form"),
-                            has_landmark: is_protected_container(el),
-                            ..Default::default()
-                        }
+                        NodeMetrics::from_element(el, entering_link)
                     } else {
                         NodeMetrics::default()
                     };
@@ -2167,14 +2150,6 @@ fn extract_heading_inside(node: NodeRef<'_>, max_bytes: usize) -> Option<String>
         }
     }
     None
-}
-
-fn has_class_token(el: &Element, token: &str) -> bool {
-    el.attr("class").is_some_and(|classes| {
-        classes
-            .split_whitespace()
-            .any(|tok| tok.eq_ignore_ascii_case(token))
-    })
 }
 
 fn has_bootstrap_tablist_class(el: &Element) -> bool {

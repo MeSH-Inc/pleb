@@ -958,6 +958,24 @@ fn write_table(
     }
 }
 
+fn write_record_heading(w: &mut BoundedWriter, idx: usize, hashes: Option<&str>) {
+    if let Some(hashes) = hashes {
+        w.push_line(&format!("{hashes} Record {}", idx + 1));
+        w.push_line("");
+    } else {
+        w.push_line(&format!("[Record {}]", idx + 1));
+    }
+}
+
+fn write_records_overflow_note(w: &mut BoundedWriter, total_rows: usize, is_md: bool) {
+    if total_rows > MAX_DATA_TABLE_ROWS && !w.is_full() {
+        w.push_note(
+            is_md,
+            &format!("Showing {MAX_DATA_TABLE_ROWS} of {total_rows} records"),
+        );
+    }
+}
+
 fn write_vertical_records(
     w: &mut BoundedWriter,
     records: &[Vec<(String, String)>],
@@ -970,12 +988,7 @@ fn write_vertical_records(
         if w.check_full_before_item() {
             break;
         }
-        if let Some(hashes) = hashes.as_deref() {
-            w.push_line(&format!("{hashes} Record {}", idx + 1));
-            w.push_line("");
-        } else {
-            w.push_line(&format!("[Record {}]", idx + 1));
-        }
+        write_record_heading(w, idx, hashes.as_deref());
         for (k, v) in pairs.iter().take(MAX_DATA_TOP_KEYS) {
             if w.check_full_before_item() {
                 break;
@@ -986,12 +999,7 @@ fn write_vertical_records(
         }
         w.push_line("");
     }
-    if total_rows > MAX_DATA_TABLE_ROWS && !w.is_full() {
-        w.push_note(
-            is_md,
-            &format!("Showing {MAX_DATA_TABLE_ROWS} of {total_rows} records"),
-        );
-    }
+    write_records_overflow_note(w, total_rows, is_md);
 }
 
 fn write_json_array(
@@ -1150,6 +1158,43 @@ const ENVELOPE_CONTAINER_KEYS: &[&str] = &[
 ];
 
 fn is_date_key(key: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "created",
+        "date",
+        "datetime",
+        "deleted",
+        "edited",
+        "epoch",
+        "exp",
+        "expires",
+        "expiry",
+        "iat",
+        "issued",
+        "modified",
+        "nbf",
+        "published",
+        "time",
+        "timestamp",
+        "ts",
+        "updated",
+        "utc",
+    ];
+    const EXCLUDED_TAIL: &[&str] = &[
+        "count", "duration", "id", "ids", "index", "limit", "offset", "size", "timeout", "ttl",
+    ];
+    const TOKENS: &[&str] = &[
+        "created",
+        "date",
+        "datetime",
+        "epoch",
+        "expires",
+        "expiry",
+        "modified",
+        "published",
+        "time",
+        "timestamp",
+        "updated",
+    ];
     let leaf = key
         .rsplit("->")
         .next()
@@ -1157,29 +1202,10 @@ fn is_date_key(key: &str) -> bool {
         .rsplit('.')
         .next()
         .unwrap_or(key);
-    let lower_leaf = leaf.to_ascii_lowercase();
-    if matches!(
-        lower_leaf.as_str(),
-        "time"
-            | "timestamp"
-            | "date"
-            | "datetime"
-            | "created"
-            | "updated"
-            | "modified"
-            | "edited"
-            | "published"
-            | "deleted"
-            | "expires"
-            | "expiry"
-            | "issued"
-            | "ts"
-            | "epoch"
-            | "iat"
-            | "exp"
-            | "nbf"
-            | "utc"
-    ) {
+    if EXACT
+        .binary_search(&leaf.to_ascii_lowercase().as_str())
+        .is_ok()
+    {
         return true;
     }
     let mut tokens: Vec<String> = Vec::new();
@@ -1205,38 +1231,16 @@ fn is_date_key(key: &str) -> bool {
     if !cur.is_empty() {
         tokens.push(cur);
     }
-    if matches!(
-        tokens.last().map(String::as_str),
-        Some(
-            "id" | "ids"
-                | "count"
-                | "size"
-                | "index"
-                | "limit"
-                | "offset"
-                | "ttl"
-                | "duration"
-                | "timeout"
-        )
-    ) {
+    if tokens
+        .last()
+        .is_some_and(|t| EXCLUDED_TAIL.binary_search(&t.as_str()).is_ok())
+    {
         return false;
     }
-    if tokens.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "date"
-                | "time"
-                | "datetime"
-                | "timestamp"
-                | "epoch"
-                | "created"
-                | "updated"
-                | "modified"
-                | "published"
-                | "expires"
-                | "expiry"
-        )
-    }) {
+    if tokens
+        .iter()
+        .any(|t| TOKENS.binary_search(&t.as_str()).is_ok())
+    {
         return true;
     }
     tokens.len() >= 2 && matches!(tokens.last().map(String::as_str), Some("at" | "ts"))
@@ -1296,6 +1300,29 @@ fn lower_ascii_bytes<'a, const N: usize>(s: &str, buf: &'a mut [u8; N]) -> Optio
 }
 
 fn is_known_html_bool_attr(name: &str) -> bool {
+    const BOOL_ATTRS: &[&[u8]] = &[
+        b"async",
+        b"checked",
+        b"controls",
+        b"defer",
+        b"disabled",
+        b"download",
+        b"hidden",
+        b"inert",
+        b"ismap",
+        b"itemscope",
+        b"loop",
+        b"multiple",
+        b"muted",
+        b"noshade",
+        b"nowrap",
+        b"open",
+        b"playsinline",
+        b"readonly",
+        b"required",
+        b"reversed",
+        b"selected",
+    ];
     if name.len() >= 5
         && (name.as_bytes()[..5].eq_ignore_ascii_case(b"data-")
             || name.as_bytes()[..5].eq_ignore_ascii_case(b"aria-"))
@@ -1303,33 +1330,7 @@ fn is_known_html_bool_attr(name: &str) -> bool {
         return true;
     }
     let mut buf = [0u8; 11];
-    let Some(lower) = lower_ascii_bytes(name, &mut buf) else {
-        return false;
-    };
-    matches!(
-        lower,
-        b"hidden"
-            | b"reversed"
-            | b"ismap"
-            | b"nowrap"
-            | b"noshade"
-            | b"open"
-            | b"disabled"
-            | b"checked"
-            | b"readonly"
-            | b"required"
-            | b"multiple"
-            | b"selected"
-            | b"download"
-            | b"defer"
-            | b"async"
-            | b"controls"
-            | b"loop"
-            | b"muted"
-            | b"playsinline"
-            | b"itemscope"
-            | b"inert"
-    )
+    lower_ascii_bytes(name, &mut buf).is_some_and(|lower| BOOL_ATTRS.binary_search(&lower).is_ok())
 }
 
 fn parse_html_tag_at(s: &str, lt: usize) -> Option<ParsedHtmlTag<'_>> {
@@ -1504,113 +1505,113 @@ fn is_embedded_html_tag(name: &str) -> bool {
 }
 
 fn is_embedded_html_tag_lower(lower: &[u8]) -> bool {
-    matches!(
-        lower,
-        b"p" | b"br"
-            | b"div"
-            | b"span"
-            | b"a"
-            | b"ul"
-            | b"ol"
-            | b"li"
-            | b"pre"
-            | b"code"
-            | b"strong"
-            | b"em"
-            | b"b"
-            | b"i"
-            | b"blockquote"
-            | b"h1"
-            | b"h2"
-            | b"h3"
-            | b"h4"
-            | b"h5"
-            | b"h6"
-            | b"table"
-            | b"tr"
-            | b"td"
-            | b"th"
-            | b"img"
-            | b"hr"
-            | b"dl"
-            | b"dt"
-            | b"dd"
-    )
+    const TAGS: &[&[u8]] = &[
+        b"a",
+        b"b",
+        b"blockquote",
+        b"br",
+        b"code",
+        b"dd",
+        b"div",
+        b"dl",
+        b"dt",
+        b"em",
+        b"h1",
+        b"h2",
+        b"h3",
+        b"h4",
+        b"h5",
+        b"h6",
+        b"hr",
+        b"i",
+        b"img",
+        b"li",
+        b"ol",
+        b"p",
+        b"pre",
+        b"span",
+        b"strong",
+        b"table",
+        b"td",
+        b"th",
+        b"tr",
+        b"ul",
+    ];
+    TAGS.binary_search(&lower).is_ok()
 }
 
 fn is_gfm_html_tag(name: &str) -> bool {
+    const EXTRA_TAGS: &[&[u8]] = &[
+        b"abbr",
+        b"article",
+        b"aside",
+        b"audio",
+        b"base",
+        b"body",
+        b"button",
+        b"canvas",
+        b"caption",
+        b"center",
+        b"cite",
+        b"col",
+        b"colgroup",
+        b"del",
+        b"details",
+        b"dialog",
+        b"embed",
+        b"fieldset",
+        b"figcaption",
+        b"figure",
+        b"font",
+        b"footer",
+        b"form",
+        b"head",
+        b"header",
+        b"html",
+        b"iframe",
+        b"input",
+        b"ins",
+        b"kbd",
+        b"label",
+        b"legend",
+        b"link",
+        b"main",
+        b"mark",
+        b"marquee",
+        b"math",
+        b"meta",
+        b"nav",
+        b"noscript",
+        b"object",
+        b"option",
+        b"q",
+        b"s",
+        b"samp",
+        b"script",
+        b"section",
+        b"select",
+        b"small",
+        b"source",
+        b"style",
+        b"sub",
+        b"summary",
+        b"sup",
+        b"svg",
+        b"tbody",
+        b"template",
+        b"textarea",
+        b"tfoot",
+        b"thead",
+        b"title",
+        b"u",
+        b"var",
+        b"video",
+    ];
     let mut buf = [0u8; 10];
     let Some(lower) = lower_ascii_bytes(name, &mut buf) else {
         return false;
     };
-    is_embedded_html_tag_lower(lower)
-        || matches!(
-            lower,
-            b"mark"
-                | b"script"
-                | b"style"
-                | b"iframe"
-                | b"svg"
-                | b"math"
-                | b"canvas"
-                | b"object"
-                | b"embed"
-                | b"video"
-                | b"audio"
-                | b"source"
-                | b"details"
-                | b"summary"
-                | b"dialog"
-                | b"template"
-                | b"noscript"
-                | b"form"
-                | b"input"
-                | b"button"
-                | b"select"
-                | b"option"
-                | b"textarea"
-                | b"label"
-                | b"fieldset"
-                | b"legend"
-                | b"thead"
-                | b"tbody"
-                | b"tfoot"
-                | b"caption"
-                | b"colgroup"
-                | b"col"
-                | b"del"
-                | b"ins"
-                | b"sub"
-                | b"sup"
-                | b"small"
-                | b"kbd"
-                | b"samp"
-                | b"var"
-                | b"abbr"
-                | b"cite"
-                | b"q"
-                | b"s"
-                | b"u"
-                | b"font"
-                | b"center"
-                | b"marquee"
-                | b"nav"
-                | b"main"
-                | b"article"
-                | b"section"
-                | b"header"
-                | b"footer"
-                | b"aside"
-                | b"figure"
-                | b"figcaption"
-                | b"link"
-                | b"meta"
-                | b"base"
-                | b"title"
-                | b"head"
-                | b"body"
-                | b"html"
-        )
+    is_embedded_html_tag_lower(lower) || EXTRA_TAGS.binary_search(&lower).is_ok()
 }
 
 enum HtmlToken<'a> {
@@ -2420,7 +2421,7 @@ fn write_distilled_vertical_records<'a>(
         return;
     }
     let is_md = render.is_md;
-    let hashes = "#".repeat(heading_level.clamp(2, 6));
+    let hashes = is_md.then(|| "#".repeat(heading_level.clamp(2, 6)));
     let rendered_cols: Vec<(&DistilledCol<'a>, ColHtmlScan, String)> = cols
         .iter()
         .take(MAX_DATA_TOP_KEYS)
@@ -2433,12 +2434,7 @@ fn write_distilled_vertical_records<'a>(
         if w.check_full_before_item() {
             break;
         }
-        if is_md {
-            w.push_line(&format!("{hashes} Record {}", idx + 1));
-            w.push_line("");
-        } else {
-            w.push_line(&format!("[Record {}]", idx + 1));
-        }
+        write_record_heading(w, idx, hashes.as_deref());
         for (col, html_scan, ek) in &rendered_cols {
             if w.check_full_before_item() {
                 break;
@@ -2486,12 +2482,7 @@ fn write_distilled_vertical_records<'a>(
         }
         w.push_line("");
     }
-    if total_rows > MAX_DATA_TABLE_ROWS && !w.is_full() {
-        w.push_note(
-            is_md,
-            &format!("Showing {MAX_DATA_TABLE_ROWS} of {total_rows} records"),
-        );
-    }
+    write_records_overflow_note(w, total_rows, is_md);
 }
 
 fn write_distilled_json_array(
@@ -3110,14 +3101,7 @@ fn project_json_array(
         let mut stats: Vec<ColumnStats> = cols.iter().map(|_| ColumnStats::default()).collect();
         for row in arr {
             if focused && preferred.len() < MAX_DATA_TABLE_ROWS {
-                if phrase.is_some()
-                    && json_hit(row, &|s| {
-                        phrase
-                            .as_deref()
-                            .and_then(|p| super::focus::literal_span(s, p))
-                    })
-                    .is_some()
-                {
+                if row_matches_phrase(row, phrase.as_deref()) {
                     preferred.push(row);
                 } else if focus.scanning() {
                     let rank = focus.json_rank(row);
@@ -3146,16 +3130,7 @@ fn project_json_array(
     let budget = options
         .max_bytes
         .unwrap_or(super::focus::DEFAULT_FOCUS_MAX_BYTES);
-    let preferred_count = preferred.len();
-    preferred.extend(
-        focus
-            .hits
-            .iter()
-            .copied()
-            .take(MAX_DATA_TABLE_ROWS - preferred_count),
-    );
-    focus.hits = preferred;
-    let has_value_hits = !focus.hits.is_empty();
+    let has_value_hits = focus.merge_preferred(preferred);
     if focused && !has_value_hits {
         for row in arr {
             if focus.key_hit(row).is_some() {
@@ -3441,6 +3416,10 @@ fn json_hit(
 }
 
 // Keep a bounded prefix for small tables and misses while scanning past it for hits.
+fn row_matches_phrase(row: &Value, phrase: Option<&str>) -> bool {
+    phrase.is_some_and(|p| json_hit(row, &|s| super::focus::literal_span(s, p)).is_some())
+}
+
 struct RowFocus<T> {
     atomic: Vec<String>,
     ranks: Vec<(usize, usize)>,
@@ -3624,6 +3603,13 @@ impl<T> RowFocus<T> {
         }
     }
 
+    fn merge_preferred(&mut self, mut preferred: Vec<T>) -> bool {
+        let take = MAX_DATA_TABLE_ROWS.saturating_sub(preferred.len());
+        preferred.extend(self.hits.drain(..).take(take));
+        self.hits = preferred;
+        !self.hits.is_empty()
+    }
+
     fn select(
         &mut self,
         rows: &mut Vec<T>,
@@ -3772,14 +3758,7 @@ fn project_ndjson(
                     } else {
                         v
                     };
-                    if want_phrase
-                        && json_hit(&v, &|s| {
-                            phrase
-                                .as_deref()
-                                .and_then(|p| super::focus::literal_span(s, p))
-                        })
-                        .is_some()
-                    {
+                    if want_phrase && row_matches_phrase(&v, phrase.as_deref()) {
                         key_hits.clear();
                         preferred.push(v.clone());
                     } else if want_rank {
@@ -3829,15 +3808,7 @@ fn project_ndjson(
         w.push_line("");
     }
 
-    let preferred_count = preferred.len();
-    preferred.extend(
-        focus
-            .hits
-            .into_iter()
-            .take(MAX_DATA_TABLE_ROWS - preferred_count),
-    );
-    focus.hits = preferred;
-    let has_value_hits = !focus.hits.is_empty();
+    let has_value_hits = focus.merge_preferred(preferred);
     // Keys are useful only if no decoded value matched anywhere.
     if !has_value_hits {
         focus.hits = key_hits;

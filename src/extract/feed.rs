@@ -257,14 +257,15 @@ pub(super) fn project(
         doc.section_matches = matches;
     } else if let Some(query) = &options.focus {
         budget = options.max_bytes.unwrap_or(focus::DEFAULT_FOCUS_MAX_BYTES);
-        let terms: std::collections::HashSet<_> = focus::scoring_terms(query).into_iter().collect();
+        let query_terms = focus::scoring_terms(query);
+        let index = focus::QueryTermIndex::new(&query_terms);
         let phrase = focus::priority_phrase(query);
         let is_markdown = options.format == OutputFormat::Markdown;
         let mut best = 0;
         for (mask, (_, part)) in masks.iter_mut().zip(&parts) {
             *mask = 0;
             focus::for_each_term_span(part, |_, _, term| {
-                if terms.contains(term) {
+                if index.lookup(term).is_some() {
                     *mask = 1;
                 }
             });

@@ -4747,13 +4747,13 @@ pub(crate) fn bm25_term_score(
     idf * (frequency * (saturation + 1.0)) / (frequency + normalization)
 }
 
-struct QueryTermIndex<'a> {
+pub(super) struct QueryTermIndex<'a> {
     map: HashMap<Cow<'a, str>, usize>,
     weights: Vec<usize>,
 }
 
 impl<'a> QueryTermIndex<'a> {
-    fn new(query_terms: &'a [String]) -> Self {
+    pub(super) fn new(query_terms: &'a [String]) -> Self {
         let mut map = HashMap::with_capacity(query_terms.len());
         let mut weights = Vec::with_capacity(query_terms.len());
         for term in query_terms {
@@ -4774,7 +4774,7 @@ impl<'a> QueryTermIndex<'a> {
         Self { map, weights }
     }
 
-    fn lookup(&self, term: &str) -> Option<usize> {
+    pub(super) fn lookup(&self, term: &str) -> Option<usize> {
         match light_stem(term) {
             Stemmed::Slice(s) => self.map.get(s).copied(),
             Stemmed::Ies(prefix) => {

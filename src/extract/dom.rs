@@ -1387,6 +1387,37 @@ fn matches_login_label(text: &str) -> bool {
 }
 
 impl NodeMetrics {
+    pub(crate) fn from_text(text: &str, bytes: usize, in_code: bool, in_link: bool) -> Self {
+        let mut m = Self::default();
+        if in_code {
+            m.code_bytes = bytes;
+        } else {
+            m.prose_bytes = bytes;
+            if in_link {
+                m.link_text_bytes = bytes;
+                m.link_text_chars = if text.is_ascii() {
+                    bytes
+                } else {
+                    text.split_whitespace().map(|w| w.chars().count()).sum()
+                };
+            }
+        }
+        m
+    }
+
+    pub(crate) fn from_element(el: &Element, entering_link: bool) -> Self {
+        let tag = el.name();
+        Self {
+            link_count: usize::from(entering_link),
+            heading_count: usize::from(is_heading_tag(tag)),
+            form_count: usize::from(tag == "form"),
+            has_landmark: is_protected_container(el),
+            has_h1: tag == "h1",
+            has_table_header: matches!(tag, "th" | "thead"),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn accumulate(&mut self, child: Self) {
         self.prose_bytes += child.prose_bytes;
         self.link_text_bytes += child.link_text_bytes;
@@ -1498,20 +1529,7 @@ fn walk_node_metrics(
                                 }
                             }
                         }
-                        let mut m = NodeMetrics::default();
-                        if in_code {
-                            m.code_bytes = bytes;
-                        } else {
-                            m.prose_bytes = bytes;
-                            if in_link {
-                                m.link_text_bytes = bytes;
-                                m.link_text_chars = if text.is_ascii() {
-                                    bytes
-                                } else {
-                                    text.split_whitespace().map(|w| w.chars().count()).sum()
-                                };
-                            }
-                        }
+                        let m = NodeMetrics::from_text(text, bytes, in_code, in_link);
                         accumulators[parent_acc_idx].accumulate(m);
                     }
                     Node::Element(el) => {
@@ -1596,15 +1614,7 @@ fn walk_node_metrics(
                         let child_in_link = in_link || is_nav_control;
                         let child_in_code = in_code || matches!(tag, "pre" | "code");
 
-                        let acc = NodeMetrics {
-                            link_count: usize::from(entering_link),
-                            heading_count: usize::from(is_heading_tag(tag)),
-                            form_count: usize::from(tag == "form"),
-                            has_landmark: is_protected_container(el),
-                            has_h1: tag == "h1",
-                            has_table_header: matches!(tag, "th" | "thead"),
-                            ..Default::default()
-                        };
+                        let acc = NodeMetrics::from_element(el, entering_link);
                         let acc_idx = accumulators.len();
                         accumulators.push(acc);
                         stack.push(Step::ExitElement {
@@ -2692,29 +2702,29 @@ fn is_pre_interactive_control(el: &Element) -> bool {
 }
 
 fn is_pre_toolbar_block_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "div"
-            | "header"
-            | "footer"
-            | "section"
-            | "aside"
-            | "nav"
-            | "p"
-            | "ul"
-            | "ol"
-            | "li"
-            | "menu"
-            | "form"
-            | "fieldset"
-            | "figure"
-            | "figcaption"
-            | "details"
-            | "summary"
-            | "dl"
-            | "dt"
-            | "dd"
-    )
+    const TAGS: &[&str] = &[
+        "aside",
+        "dd",
+        "details",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "header",
+        "li",
+        "menu",
+        "nav",
+        "ol",
+        "p",
+        "section",
+        "summary",
+        "ul",
+    ];
+    TAGS.binary_search(&tag).is_ok()
 }
 
 /// Collect block children inside `<pre>` that are siblings of a `<code>` subtree
@@ -2825,66 +2835,70 @@ const PRE_TOOLBAR_LANDMARK_ROLES: &[&str] = &[
 ];
 
 fn is_excluded_code_wrapper_parent(el: &Element) -> bool {
-    matches!(
-        el.name(),
-        "html"
-            | "body"
-            | "main"
-            | "article"
-            | "section"
-            | "form"
-            | "table"
-            | "thead"
-            | "tbody"
-            | "tfoot"
-            | "tr"
-            | "td"
-            | "th"
-            | "ul"
-            | "ol"
-            | "dl"
-            | "nav"
-            | "header"
-            | "footer"
-            | "aside"
-            | "blockquote"
-            | "dialog"
-    ) || has_role_token(el, PRE_TOOLBAR_LANDMARK_ROLES)
+    const TAGS: &[&str] = &[
+        "article",
+        "aside",
+        "blockquote",
+        "body",
+        "dialog",
+        "dl",
+        "footer",
+        "form",
+        "header",
+        "html",
+        "main",
+        "nav",
+        "ol",
+        "section",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+        "ul",
+    ];
+    TAGS.binary_search(&el.name()).is_ok() || has_role_token(el, PRE_TOOLBAR_LANDMARK_ROLES)
 }
 
 fn is_codemirror_line_or_gutter(el: &Element) -> bool {
-    has_class_token(el, "cm-line")
-        || has_class_token(el, "line")
-        || has_class_token(el, "cm-gutters")
-        || has_class_token(el, "cm-gutter")
-        || has_class_token(el, "cm-foldGutter")
-        || has_class_token(el, "cm-activeLineGutter")
+    const CLASSES: &[&str] = &[
+        "cm-line",
+        "line",
+        "cm-gutters",
+        "cm-gutter",
+        "cm-foldGutter",
+        "cm-activeLineGutter",
+    ];
+    CLASSES.iter().any(|c| has_class_token(el, c))
 }
 
 fn is_disallowed_external_toolbar_element(el: &Element) -> bool {
-    matches!(
-        el.name(),
-        "pre"
-            | "code"
-            | "figcaption"
-            | "label"
-            | "caption"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "main"
-            | "article"
-            | "section"
-            | "nav"
-            | "header"
-            | "footer"
-            | "aside"
-            | "table"
-            | "form"
-    ) || is_codemirror_line_or_gutter(el)
+    const TAGS: &[&str] = &[
+        "article",
+        "aside",
+        "caption",
+        "code",
+        "figcaption",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "label",
+        "main",
+        "nav",
+        "pre",
+        "section",
+        "table",
+    ];
+    TAGS.binary_search(&el.name()).is_ok()
+        || is_codemirror_line_or_gutter(el)
         || has_role_token(el, PRE_TOOLBAR_LANDMARK_ROLES)
         || has_role_token(el, &["tablist", "tab", "tabpanel"])
 }
@@ -3054,61 +3068,95 @@ fn is_javascript_href(raw: &str) -> bool {
 }
 
 fn is_shared_micro_action_token(token: &str) -> bool {
-    matches!(
-        token,
-        "vote"
-            | "upvote"
-            | "downvote"
-            | "unvote"
-            | "reply"
-            | "flag"
-            | "report"
-            | "hide"
-            | "unhide"
-            | "fave"
-            | "favorite"
-            | "unfavorite"
-            | "bookmark"
-            | "unbookmark"
-            | "save"
-            | "unsave"
-            | "like"
-            | "unlike"
-            | "share"
-            | "follow"
-            | "unfollow"
-            | "subscribe"
-            | "unsubscribe"
-            | "mute"
-            | "unmute"
-            | "block"
-            | "unblock"
-            | "edit"
-            | "delete"
-            | "remove"
-            | "quote"
-            | "collapse"
-            | "expand"
-            | "toggle"
-            | "react"
-            | "star"
-            | "unstar"
-            | "pin"
-            | "unpin"
-            | "watch"
-            | "unwatch"
-            | "dismiss"
-            | "helpful"
-            | "thank"
-            | "copy"
-            | "permalink"
-    )
+    const TOKENS: &[&str] = &[
+        "block",
+        "bookmark",
+        "collapse",
+        "copy",
+        "delete",
+        "dismiss",
+        "downvote",
+        "edit",
+        "expand",
+        "fave",
+        "favorite",
+        "flag",
+        "follow",
+        "helpful",
+        "hide",
+        "like",
+        "mute",
+        "permalink",
+        "pin",
+        "quote",
+        "react",
+        "remove",
+        "reply",
+        "report",
+        "save",
+        "share",
+        "star",
+        "subscribe",
+        "thank",
+        "toggle",
+        "unblock",
+        "unbookmark",
+        "unfavorite",
+        "unfollow",
+        "unhide",
+        "unlike",
+        "unmute",
+        "unpin",
+        "unsave",
+        "unstar",
+        "unsubscribe",
+        "unvote",
+        "unwatch",
+        "upvote",
+        "vote",
+        "watch",
+    ];
+    TOKENS.binary_search(&token).is_ok()
 }
 
 fn is_action_only_query<'a>(
     pairs: impl Iterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
     base_pairs: &HashSet<(Cow<'a, str>, Cow<'a, str>)>,
 ) -> bool {
+    const META_KEYS: &[&str] = &[
+        "_wpnonce",
+        "auth",
+        "cid",
+        "comment",
+        "comment_id",
+        "commentid",
+        "csrf",
+        "csrf_token",
+        "dir",
+        "goto",
+        "how",
+        "id",
+        "item",
+        "item_id",
+        "itemid",
+        "next",
+        "node",
+        "nonce",
+        "pid",
+        "post",
+        "post_id",
+        "postid",
+        "reason",
+        "redirect",
+        "ref",
+        "return",
+        "sig",
+        "t",
+        "target",
+        "tid",
+        "token",
+        "uid",
+    ];
     let mut has_action = false;
     for (k, v) in pairs {
         if !base_pairs.is_empty()
@@ -3136,40 +3184,7 @@ fn is_action_only_query<'a>(
             } else {
                 return false;
             }
-        } else if !matches!(
-            key.as_str(),
-            "id" | "cid"
-                | "pid"
-                | "tid"
-                | "uid"
-                | "comment"
-                | "comment_id"
-                | "commentid"
-                | "post"
-                | "post_id"
-                | "postid"
-                | "item"
-                | "item_id"
-                | "itemid"
-                | "target"
-                | "node"
-                | "ref"
-                | "token"
-                | "csrf"
-                | "csrf_token"
-                | "nonce"
-                | "_wpnonce"
-                | "auth"
-                | "sig"
-                | "how"
-                | "dir"
-                | "reason"
-                | "goto"
-                | "return"
-                | "next"
-                | "redirect"
-                | "t"
-        ) {
+        } else if META_KEYS.binary_search(&key.as_str()).is_err() {
             return false;
         }
     }
@@ -3983,12 +3998,6 @@ pub(super) enum CfEmailDecoded {
     ShareQuery,
 }
 
-fn parse_ascii_hex_byte([hi_byte, lo_byte]: [u8; 2]) -> Option<u8> {
-    let hi = (hi_byte as char).to_digit(16)? as u8;
-    let lo = (lo_byte as char).to_digit(16)? as u8;
-    Some((hi << 4) | lo)
-}
-
 fn decode_cf_email_hex(raw_hex: &str) -> Option<String> {
     let hex = raw_hex.trim();
     let raw = hex.as_bytes();
@@ -3997,10 +4006,10 @@ fn decode_cf_email_hex(raw_hex: &str) -> Option<String> {
     }
     let (pairs, _) = raw.as_chunks::<2>();
     let (&first, rest) = pairs.split_first()?;
-    let key = parse_ascii_hex_byte(first)?;
+    let key = super::url::hex_byte(first[0], first[1])?;
     let mut bytes = Vec::with_capacity(rest.len());
     for &pair in rest {
-        bytes.push(parse_ascii_hex_byte(pair)? ^ key);
+        bytes.push(super::url::hex_byte(pair[0], pair[1])? ^ key);
     }
     let decoded = String::from_utf8(bytes).ok()?;
     let trimmed = decoded.trim();
@@ -6376,36 +6385,37 @@ fn collect_plain_text(
                     continue;
                 }
 
-                let is_block = matches!(
-                    tag,
-                    "p" | "div"
-                        | "section"
-                        | "article"
-                        | "main"
-                        | "header"
-                        | "footer"
-                        | "aside"
-                        | "nav"
-                        | "blockquote"
-                        | "pre"
-                        | "h1"
-                        | "h2"
-                        | "h3"
-                        | "h4"
-                        | "h5"
-                        | "h6"
-                        | "li"
-                        | "ul"
-                        | "ol"
-                        | "tr"
-                        | "dt"
-                        | "dd"
-                        | "figcaption"
-                        | "figure"
-                        | "details"
-                        | "summary"
-                        | "hr"
-                );
+                const PLAIN_BLOCKS: &[&str] = &[
+                    "article",
+                    "aside",
+                    "blockquote",
+                    "dd",
+                    "details",
+                    "div",
+                    "dt",
+                    "figcaption",
+                    "figure",
+                    "footer",
+                    "h1",
+                    "h2",
+                    "h3",
+                    "h4",
+                    "h5",
+                    "h6",
+                    "header",
+                    "hr",
+                    "li",
+                    "main",
+                    "nav",
+                    "ol",
+                    "p",
+                    "pre",
+                    "section",
+                    "summary",
+                    "tr",
+                    "ul",
+                ];
+                let is_block = PLAIN_BLOCKS.binary_search(&tag).is_ok();
                 let is_cell = matches!(tag, "td" | "th");
 
                 if is_block && !out.is_empty() && !out.ends_with('\n') {
@@ -6469,10 +6479,8 @@ fn collect_plain_text(
     }
 }
 
-fn trim_trailing_spaces(s: &mut String) {
-    while s.ends_with(' ') {
-        s.pop();
-    }
+pub(super) fn trim_trailing_spaces(s: &mut String) {
+    s.truncate(s.trim_end_matches(' ').len());
 }
 
 pub(crate) fn collapse_inline_whitespace(input: &str) -> String {

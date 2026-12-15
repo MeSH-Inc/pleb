@@ -381,6 +381,10 @@ pub(crate) fn percent_decode(input: &str) -> Result<Cow<'_, str>, FromUtf8Error>
     String::from_utf8(out).map(Cow::Owned)
 }
 
+pub(super) fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?)
+}
+
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
