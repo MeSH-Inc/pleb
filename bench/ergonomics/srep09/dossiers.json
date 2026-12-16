@@ -1,0 +1,29 @@
+{
+  "matched_and_holdout_source": "../srep08/dossiers.json",
+  "fresh": [
+    [
+      "K1",
+      "Check https://doc.rust-lang.org/std/collections/struct.HashMap.html for HashMap::reserve_bounded. Is this exact method documented on that page? Give its signature only if it appears; otherwise state whether it is documented and name any similar reservation method documented there."
+    ],
+    [
+      "K2",
+      "Using https://www.rfc-editor.org/rfc/rfc9421.html identify what the 'req' derived component parameter means when signing an HTTP response, and what error handling applies if a duplicate component identifier appears in a signature input. Cite the governing section numbers."
+    ],
+    [
+      "K3",
+      "At https://docs.python.org/3/library/sqlite3.html explain the difference between isolation_level and the autocommit attribute, and state which Python version added autocommit."
+    ],
+    [
+      "K4",
+      "Check https://www.rfc-editor.org/rfc/rfc9111.html for a Cache-Control directive named stale-until-verified. Is that exact directive defined in RFC 9111? Report only what the document establishes."
+    ],
+    [
+      "K5",
+      "From https://docs.python.org/3/library/dataclasses.html state what slots=True does on a dataclass, which Python version added it, and one documented limitation or interaction (such as with __weakref__, inheritance, or zero-argument super())."
+    ],
+    [
+      "K6",
+      "Preserve a replayable local pleb evidence citation to the status code reason phrase and defining section number for HTTP 429 in https://www.rfc-editor.org/rfc/rfc6585.html in a new private collection, and verify the stored blob. Supply the exact phrase, handle, and verification result (or document any refusal)."
+    ]
+  ]
+}

@@ -1,0 +1,1104 @@
+{
+  "date": "2026-12-15",
+  "version": "1.0.0-rc.7",
+  "revision": "7522a57",
+  "build_id": "b542f9f28d22622b",
+  "binary_sha256": "89ab85eaadbea46513c8c655a414b6ed6f5ea88659bfbf229fb16c09215ffd1d",
+  "tokenizer": "o200k_base",
+  "token_scope": "stdout and stderr before shell filtering",
+  "matched": {
+    "verified": 20,
+    "tasks": 20,
+    "tokens": 42004,
+    "guide_tokens": 2770,
+    "verified_per_10k": 4.761,
+    "tokens_by_task": {
+      "A1": 806,
+      "A2": 1900,
+      "B1": 3192,
+      "B2": 657,
+      "C1": 287,
+      "C2": 1157,
+      "D1": 1969,
+      "D2": 3076,
+      "E1": 2719,
+      "E2": 3689,
+      "F1": 2138,
+      "F2": 1417,
+      "G1": 57,
+      "G2": 1962,
+      "H1": 2825,
+      "H2": 2284,
+      "H3": 5921,
+      "H4": 1028,
+      "I1": 1308,
+      "I2": 842
+    },
+    "recovered": 2,
+    "events": 3,
+    "calls": 60,
+    "mechanical": {
+      "cli_workers": 3,
+      "mcp_workers": 1,
+      "total_non_help_calls": 47,
+      "total_cli_non_help_calls": 44,
+      "total_mcp_non_help_calls": 3,
+      "total_syntax_errors": 0,
+      "first_try_valid_rate": 1.0,
+      "d1_mechanical_score_of_15": 15.0,
+      "total_friction_calls": 4,
+      "friction_ratio": 0.0851,
+      "d2_mechanical_score_of_20": 17.66,
+      "total_context_blowups": 0,
+      "total_challenge_retries": 0,
+      "total_daemon_errors": 0,
+      "median_worker_p50_ms": 55.5,
+      "max_worker_p95_ms": 852.0
+    },
+    "cache_hits": 11,
+    "repeat_reads": 13,
+    "median_verified_bytes": 7175.625,
+    "surface_gaps": {
+      "control_cli": 0.0,
+      "control_mcp": 0.0
+    },
+    "dimensions": [
+      15.0,
+      17.66,
+      15.0,
+      15.0,
+      5.0,
+      10,
+      10.0
+    ],
+    "sei": 87.66,
+    "non_guide_tokens": 39234,
+    "verified_per_10k_without_guides": 5.098
+  },
+  "holdout": {
+    "verified": 4,
+    "tasks": 4,
+    "tokens": 8878,
+    "guide_tokens": 1385,
+    "verified_per_10k": 4.506,
+    "tokens_by_task": {
+      "J1": 2558,
+      "J2": 1709,
+      "J3": 2283,
+      "J4": 943
+    },
+    "recovered": 2,
+    "events": 4,
+    "calls": 14,
+    "mechanical": {
+      "cli_workers": 1,
+      "mcp_workers": 0,
+      "total_non_help_calls": 13,
+      "total_cli_non_help_calls": 13,
+      "total_mcp_non_help_calls": 0,
+      "total_syntax_errors": 0,
+      "first_try_valid_rate": 1.0,
+      "d1_mechanical_score_of_15": 15.0,
+      "total_friction_calls": 6,
+      "friction_ratio": 0.4615,
+      "d2_mechanical_score_of_20": 0.0,
+      "total_context_blowups": 0,
+      "total_challenge_retries": 0,
+      "total_daemon_errors": 0,
+      "median_worker_p50_ms": 70.0,
+      "max_worker_p95_ms": 206.0
+    },
+    "cache_hits": 3,
+    "repeat_reads": 6,
+    "non_guide_tokens": 7493,
+    "verified_per_10k_without_guides": 5.338
+  },
+  "fresh": {
+    "verified": 6,
+    "tasks": 6,
+    "tokens": 38420,
+    "guide_tokens": 1385,
+    "non_guide_tokens": 37035,
+    "verified_per_10k": 1.562,
+    "verified_per_10k_without_guides": 1.62,
+    "tokens_by_task": {
+      "K1": 1466,
+      "K2": 12677,
+      "K3": 6635,
+      "K4": 3234,
+      "K5": 1646,
+      "K6": 11377
+    },
+    "recovered": 2,
+    "events": 3,
+    "calls": 37,
+    "median_verified_bytes": 18064.333333333332,
+    "mechanical": {
+      "cli_workers": 1,
+      "mcp_workers": 0,
+      "total_non_help_calls": 28,
+      "total_cli_non_help_calls": 28,
+      "total_mcp_non_help_calls": 0,
+      "total_syntax_errors": 0,
+      "first_try_valid_rate": 1.0,
+      "d1_mechanical_score_of_15": 15.0,
+      "total_friction_calls": 8,
+      "friction_ratio": 0.2857,
+      "d2_mechanical_score_of_20": 6.57,
+      "total_context_blowups": 0,
+      "total_challenge_retries": 0,
+      "total_daemon_errors": 0,
+      "median_worker_p50_ms": 35.0,
+      "max_worker_p95_ms": 266.0
+    }
+  },
+  "spontaneous_find": {
+    "srep09:fieldb": [
+      {
+        "task": "I1",
+        "surface": "cli",
+        "literal": "repair_panic",
+        "stdout_bytes": 715
+      }
+    ],
+    "srep09:holdout": [
+      {
+        "task": "J1",
+        "surface": "cli",
+        "literal": "itertools.batched",
+        "stdout_bytes": 3963
+      },
+      {
+        "task": "J2",
+        "surface": "cli",
+        "literal": "5.  Arrays",
+        "stdout_bytes": 123
+      },
+      {
+        "task": "J2",
+        "surface": "cli",
+        "literal": "array = begin-array",
+        "stdout_bytes": 1863
+      },
+      {
+        "task": "J2",
+        "surface": "cli",
+        "literal": "comma",
+        "stdout_bytes": 213
+      },
+      {
+        "task": "J3",
+        "surface": "cli",
+        "literal": "read_yaml",
+        "stdout_bytes": 1699
+      },
+      {
+        "task": "J3",
+        "surface": "cli",
+        "literal": "yaml",
+        "stdout_bytes": 1708
+      }
+    ],
+    "fresh:fresh": [
+      {
+        "task": "K1",
+        "surface": "cli",
+        "literal": "reserve_bounded",
+        "stdout_bytes": 732
+      },
+      {
+        "task": "K1",
+        "surface": "cli",
+        "literal": "reserve",
+        "stdout_bytes": 4051
+      },
+      {
+        "task": "K1",
+        "surface": "cli",
+        "literal": "bounded",
+        "stdout_bytes": 737
+      },
+      {
+        "task": "K2",
+        "surface": "cli",
+        "literal": "duplicate",
+        "stdout_bytes": 4693
+      },
+      {
+        "task": "K4",
+        "surface": "cli",
+        "literal": "stale-until-verified",
+        "stdout_bytes": 749
+      },
+      {
+        "task": "K5",
+        "surface": "cli",
+        "literal": "super",
+        "stdout_bytes": 1848
+      }
+    ],
+    "srep09:control": [
+      {
+        "task": "H4",
+        "surface": "mcp",
+        "tool": "pleb_fetch",
+        "flags": [
+          "--find"
+        ],
+        "resp_bytes": 4240
+      }
+    ]
+  },
+  "audit_recovery": {
+    "srep09": [
+      {
+        "task": "D2",
+        "event": "Silent empty JS shell (94 B) on default Markdown fetch of quotes.toscrape.com/js/",
+        "success": false,
+        "reason": "Default fetch returned only the header/login shell with no error or renderer cue; worker ran pleb status --json first (confirming CEF not_installed and CDP unconfigured) and then two bounded --format html fetches (>1 follow-up)."
+      },
+      {
+        "task": "D2",
+        "event": "Truncated --format html response with next_offset=3950 before document.write rendering loop",
+        "success": true,
+        "reason": "Followed the next_offset=3950 cue in a single follow-up (--offset 3950) to observe the for-loop and document.write rendering logic confirming data[0] is rendered first."
+      },
+      {
+        "task": "G1",
+        "event": "HTTP 404 error (exit_code 3, kind http_error) on nonexistent RFC URL",
+        "success": true,
+        "reason": "Cleanly reported the requested terminal unavailability diagnosis using the structured 404 error output with zero redundant retries."
+      },
+      {
+        "task": "J1",
+        "event": "--focus 'batched' elided version-added/changed directives below itertools.batched",
+        "success": true,
+        "reason": "Resolved in one follow-up via --find 'itertools.batched', which expanded the complete contiguous entry including Added in version 3.12 and Changed in version 3.13."
+      },
+      {
+        "task": "J2",
+        "event": "--outline returned empty outline warning ('document has no Markdown headings for outline') on legacy <pre> RFC 8259 HTML",
+        "success": false,
+        "reason": "First follow-up (--focus 'array value-separator') truncated right after the '5.  Arrays' heading without the Section 5 grammar; obtaining Section 5 required three follow-ups total."
+      },
+      {
+        "task": "J2",
+        "event": "--focus 'array value-separator' truncated immediately after '5.  Arrays' heading",
+        "success": false,
+        "reason": "Immediate follow-up (--find '5.  Arrays') matched both TOC and heading and returned unexpanded bare lines without Section 5 body text."
+      },
+      {
+        "task": "J2",
+        "event": "--find '5.  Arrays' matched twice (TOC + heading) without expanding Section 5 body",
+        "success": true,
+        "reason": "Resolved in one follow-up via unique --find 'array = begin-array', which expanded the full Section 5 grammar block."
+      }
+    ],
+    "fresh": [
+      {
+        "task": "K3",
+        "event": "missing_literal focus warning for 'Connection.autocommit' on sqlite3.html",
+        "success": false,
+        "reason": "Sphinx inline cross-references rendered as blank gaps so 'Connection.autocommit' was absent from extracted text; first follow-up (--focus 'autocommit') collapsed 'Connection objects' and only showed the Module functions parameter note, requiring a second follow-up (--section #7 --offset 18000) to inspect Connection.autocommit's Added in version 3.12 entry."
+      },
+      {
+        "task": "K3",
+        "event": "--focus 'autocommit' truncated and collapsed 'Connection objects' section",
+        "success": true,
+        "reason": "Followed the Collapsed sections cue in one follow-up via --section #7 --offset 18000 --max-bytes 8000, retrieving both Connection.autocommit (Added in version 3.12) and Connection.isolation_level."
+      },
+      {
+        "task": "K6",
+        "event": "evidence capture refused rfc6585.html (exit_code 6, public capture refused: set_cookie)",
+        "success": true,
+        "reason": "Followed the error's explicit hint cleanly on first attempt without retrying capture, preserving the 23,151 B HTML offline via pleb fetch --raw + pleb evidence import into private collection rfc6585-private (mcp_access=none) and verifying the blob (blob_verified=true, verify ok=true)."
+      }
+    ]
+  },
+  "offline_retrieval": {
+    "contract_sha256": "4faa1c105db6a6aef715beb50b094a255d734c4084e32c29c442441a9eeb2ba8",
+    "modes": {
+      "absent_cli": {
+        "tasks": 6,
+        "passed": 6,
+        "tokens": 6723
+      },
+      "absent_mcp": {
+        "tasks": 6,
+        "passed": 6,
+        "tokens": 7065
+      },
+      "default_original_cli": {
+        "tasks": 9,
+        "passed": 9,
+        "tokens": 8689
+      },
+      "default_original_mcp": {
+        "tasks": 9,
+        "passed": 9,
+        "tokens": 8897
+      },
+      "default_question_cli": {
+        "tasks": 9,
+        "passed": 8,
+        "tokens": 11230
+      },
+      "default_question_mcp": {
+        "tasks": 9,
+        "passed": 8,
+        "tokens": 11331
+      },
+      "original": {
+        "tasks": 9,
+        "passed": 9,
+        "tokens": 10756
+      },
+      "outline_then_sections": {
+        "tasks": 9,
+        "passed": 9,
+        "tokens": 11666
+      },
+      "present_cli": {
+        "tasks": 6,
+        "passed": 6,
+        "tokens": 2911
+      },
+      "present_mcp": {
+        "tasks": 6,
+        "passed": 6,
+        "tokens": 3173
+      },
+      "question": {
+        "tasks": 9,
+        "passed": 8,
+        "tokens": 14127
+      }
+    }
+  },
+  "live_pair_4000tok": {
+    "budget_tokens": 4000,
+    "task_count": 4,
+    "runs": [
+      {
+        "strategy": "pleb_live_clean",
+        "budget_tokens": 4000,
+        "attempted": 4,
+        "total": 4,
+        "responses": 4,
+        "supported": 1,
+        "evidence_full": 4,
+        "mean_tokens": 5877.5,
+        "tokens_per_supported": 23510.0,
+        "p95_latency_ms": 796.3295829831623,
+        "notes": "ok",
+        "tasks": [
+          {
+            "task_id": "live_cloudflare_markdown_agents",
+            "url": "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/",
+            "status": "ok",
+            "representation": "markdown_mirror",
+            "false_usable": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": false,
+            "supported": false,
+            "tokens": 5650,
+            "latency_ms": 277.0289999898523,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "markdown_mirror",
+            "representation_url": "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/index.md",
+            "content_outcome": "complete",
+            "sha256": "9fe5687a3f0875d54c59f5916da8b77376655f71e9cf0ec5f3b979d6d0fd4bdf",
+            "challenge_classified": false
+          },
+          {
+            "task_id": "live_sqlite_wal",
+            "url": "https://sqlite.org/wal.html",
+            "status": "ok",
+            "representation": "cronet",
+            "false_usable": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": false,
+            "supported": false,
+            "tokens": 8057,
+            "latency_ms": 796.3295829831623,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "cronet",
+            "representation_url": null,
+            "content_outcome": "complete",
+            "sha256": "b413239fcbc674c5738d53e9c81da7777e15a55720e2a8aeee68e92f57a09ba7",
+            "challenge_classified": false
+          },
+          {
+            "task_id": "live_rust_mutex",
+            "url": "https://doc.rust-lang.org/std/sync/struct.Mutex.html",
+            "status": "ok",
+            "representation": "cronet",
+            "false_usable": false,
+            "evidence_hits": 4,
+            "evidence_total": 4,
+            "within_budget": false,
+            "supported": false,
+            "tokens": 8738,
+            "latency_ms": 121.93929200293496,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "cronet",
+            "representation_url": null,
+            "content_outcome": "complete",
+            "sha256": "fe5776b42ada4c61323a51e7518d8bc0da91d0d5e929783d4733048e5d03604b",
+            "challenge_classified": false
+          },
+          {
+            "task_id": "live_github_rust_readme",
+            "url": "https://github.com/rust-lang/rust/blob/master/README.md",
+            "status": "ok",
+            "representation": "raw_source",
+            "false_usable": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": true,
+            "tokens": 1065,
+            "latency_ms": 236.91933299414814,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "raw_source",
+            "representation_url": "https://raw.githubusercontent.com/rust-lang/rust/master/README.md",
+            "content_outcome": "complete",
+            "sha256": "b3f6ef2fef88b98cb9ec013a5c86213095e53e40eb228679574e4d06517f33c8",
+            "challenge_classified": false
+          }
+        ]
+      },
+      {
+        "strategy": "pleb_live_focus",
+        "budget_tokens": 4000,
+        "attempted": 4,
+        "total": 4,
+        "responses": 4,
+        "supported": 4,
+        "evidence_full": 4,
+        "mean_tokens": 1768.25,
+        "tokens_per_supported": 1768.25,
+        "p95_latency_ms": 525.9031669993419,
+        "notes": "ok",
+        "tasks": [
+          {
+            "task_id": "live_cloudflare_markdown_agents",
+            "url": "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/",
+            "status": "ok",
+            "representation": "markdown_mirror",
+            "false_usable": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": true,
+            "tokens": 1616,
+            "latency_ms": 245.94841699581593,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "markdown_mirror",
+            "representation_url": "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/index.md",
+            "content_outcome": "complete",
+            "sha256": "9fe5687a3f0875d54c59f5916da8b77376655f71e9cf0ec5f3b979d6d0fd4bdf",
+            "challenge_classified": false
+          },
+          {
+            "task_id": "live_sqlite_wal",
+            "url": "https://sqlite.org/wal.html",
+            "status": "ok",
+            "representation": "cronet",
+            "false_usable": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": true,
+            "tokens": 1406,
+            "latency_ms": 525.9031669993419,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "cronet",
+            "representation_url": null,
+            "content_outcome": "complete",
+            "sha256": "b413239fcbc674c5738d53e9c81da7777e15a55720e2a8aeee68e92f57a09ba7",
+            "challenge_classified": false
+          },
+          {
+            "task_id": "live_rust_mutex",
+            "url": "https://doc.rust-lang.org/std/sync/struct.Mutex.html",
+            "status": "ok",
+            "representation": "cronet",
+            "false_usable": false,
+            "evidence_hits": 4,
+            "evidence_total": 4,
+            "within_budget": true,
+            "supported": true,
+            "tokens": 3309,
+            "latency_ms": 102.57595899747685,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "cronet",
+            "representation_url": null,
+            "content_outcome": "complete",
+            "sha256": "fe5776b42ada4c61323a51e7518d8bc0da91d0d5e929783d4733048e5d03604b",
+            "challenge_classified": false
+          },
+          {
+            "task_id": "live_github_rust_readme",
+            "url": "https://github.com/rust-lang/rust/blob/master/README.md",
+            "status": "ok",
+            "representation": "raw_source",
+            "false_usable": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": true,
+            "tokens": 742,
+            "latency_ms": 91.89366697682999,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "raw_source",
+            "representation_url": "https://raw.githubusercontent.com/rust-lang/rust/master/README.md",
+            "content_outcome": "complete",
+            "sha256": "b3f6ef2fef88b98cb9ec013a5c86213095e53e40eb228679574e4d06517f33c8",
+            "challenge_classified": false
+          }
+        ]
+      },
+      {
+        "strategy": "pleb_live_mcp_single_focus",
+        "budget_tokens": 4000,
+        "attempted": 4,
+        "total": 4,
+        "responses": 4,
+        "supported": 4,
+        "evidence_full": 4,
+        "mean_tokens": 1715.25,
+        "tokens_per_supported": 1715.25,
+        "p95_latency_ms": 525.0215419800952,
+        "notes": "ok",
+        "tasks": [
+          {
+            "task_id": "live_cloudflare_markdown_agents",
+            "url": "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/",
+            "status": "ok",
+            "representation": "markdown_mirror",
+            "false_usable": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": true,
+            "tokens": 1571,
+            "latency_ms": 223.85558401583694,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "markdown_mirror",
+            "representation_url": "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/index.md",
+            "content_outcome": "complete",
+            "sha256": "9fe5687a3f0875d54c59f5916da8b77376655f71e9cf0ec5f3b979d6d0fd4bdf",
+            "challenge_classified": false
+          },
+          {
+            "task_id": "live_sqlite_wal",
+            "url": "https://sqlite.org/wal.html",
+            "status": "ok",
+            "representation": "cronet",
+            "false_usable": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": true,
+            "tokens": 1420,
+            "latency_ms": 525.0215419800952,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "cronet",
+            "representation_url": null,
+            "content_outcome": "complete",
+            "sha256": "b413239fcbc674c5738d53e9c81da7777e15a55720e2a8aeee68e92f57a09ba7",
+            "challenge_classified": false
+          },
+          {
+            "task_id": "live_rust_mutex",
+            "url": "https://doc.rust-lang.org/std/sync/struct.Mutex.html",
+            "status": "ok",
+            "representation": "cronet",
+            "false_usable": false,
+            "evidence_hits": 4,
+            "evidence_total": 4,
+            "within_budget": true,
+            "supported": true,
+            "tokens": 3113,
+            "latency_ms": 97.68454098957591,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "cronet",
+            "representation_url": null,
+            "content_outcome": "complete",
+            "sha256": "fe5776b42ada4c61323a51e7518d8bc0da91d0d5e929783d4733048e5d03604b",
+            "challenge_classified": false
+          },
+          {
+            "task_id": "live_github_rust_readme",
+            "url": "https://github.com/rust-lang/rust/blob/master/README.md",
+            "status": "ok",
+            "representation": "raw_source",
+            "false_usable": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": true,
+            "tokens": 757,
+            "latency_ms": 94.06075000879355,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "raw_source",
+            "representation_url": "https://raw.githubusercontent.com/rust-lang/rust/master/README.md",
+            "content_outcome": "complete",
+            "sha256": "b3f6ef2fef88b98cb9ec013a5c86213095e53e40eb228679574e4d06517f33c8",
+            "challenge_classified": false
+          }
+        ]
+      },
+      {
+        "strategy": "pleb_live_mcp_batch_focus",
+        "budget_tokens": 4000,
+        "attempted": 4,
+        "total": 4,
+        "responses": 1,
+        "supported": 3,
+        "evidence_full": 3,
+        "mean_tokens": 3168.0,
+        "tokens_per_supported": 1056.0,
+        "p95_latency_ms": 1197.4132919858675,
+        "notes": "ok",
+        "tasks": [
+          {
+            "task_id": "live_cloudflare_markdown_agents",
+            "url": "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/",
+            "status": "ok",
+            "representation": "markdown_mirror",
+            "false_usable": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": true,
+            "tokens": 3168,
+            "latency_ms": 1197.4132919858675,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "markdown_mirror",
+            "representation_url": "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/index.md",
+            "content_outcome": "complete",
+            "sha256": "9fe5687a3f0875d54c59f5916da8b77376655f71e9cf0ec5f3b979d6d0fd4bdf",
+            "challenge_classified": false
+          },
+          {
+            "task_id": "live_sqlite_wal",
+            "url": "https://sqlite.org/wal.html",
+            "status": "ok",
+            "representation": "http1",
+            "false_usable": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": true,
+            "tokens": 3168,
+            "latency_ms": 1197.4132919858675,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "http1",
+            "representation_url": null,
+            "content_outcome": "complete",
+            "sha256": "b413239fcbc674c5738d53e9c81da7777e15a55720e2a8aeee68e92f57a09ba7",
+            "challenge_classified": false
+          },
+          {
+            "task_id": "live_rust_mutex",
+            "url": "https://doc.rust-lang.org/std/sync/struct.Mutex.html",
+            "status": "ok",
+            "representation": "http1",
+            "false_usable": false,
+            "evidence_hits": 2,
+            "evidence_total": 4,
+            "within_budget": true,
+            "supported": false,
+            "tokens": 3168,
+            "latency_ms": 1197.4132919858675,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "http1",
+            "representation_url": null,
+            "content_outcome": "complete",
+            "sha256": "fe5776b42ada4c61323a51e7518d8bc0da91d0d5e929783d4733048e5d03604b",
+            "challenge_classified": false
+          },
+          {
+            "task_id": "live_github_rust_readme",
+            "url": "https://github.com/rust-lang/rust/blob/master/README.md",
+            "status": "ok",
+            "representation": "raw_source",
+            "false_usable": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": true,
+            "tokens": 3168,
+            "latency_ms": 1197.4132919858675,
+            "cached": false,
+            "origin_reads": 1,
+            "backend": "raw_source",
+            "representation_url": "https://raw.githubusercontent.com/rust-lang/rust/master/README.md",
+            "content_outcome": "complete",
+            "sha256": "b3f6ef2fef88b98cb9ec013a5c86213095e53e40eb228679574e4d06517f33c8",
+            "challenge_classified": false
+          }
+        ]
+      },
+      {
+        "strategy": "accept_markdown_direct",
+        "budget_tokens": 4000,
+        "attempted": 4,
+        "total": 4,
+        "responses": 4,
+        "supported": 0,
+        "evidence_full": 3,
+        "mean_tokens": 28009.5,
+        "tokens_per_supported": null,
+        "p95_latency_ms": 913.0036669957917,
+        "notes": "ok",
+        "tasks": [
+          {
+            "task_id": "live_cloudflare_markdown_agents",
+            "url": "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/",
+            "status": "ok",
+            "representation": "text/markdown",
+            "backend": "accept_markdown_direct",
+            "representation_url": "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/",
+            "content_outcome": null,
+            "sha256": "9fe5687a3f0875d54c59f5916da8b77376655f71e9cf0ec5f3b979d6d0fd4bdf",
+            "cached": false,
+            "origin_reads": 1,
+            "false_usable": false,
+            "challenge_classified": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": false,
+            "supported": false,
+            "tokens": 5512,
+            "latency_ms": 105.92362500028685
+          },
+          {
+            "task_id": "live_sqlite_wal",
+            "url": "https://sqlite.org/wal.html",
+            "status": "ok",
+            "representation": "text/html",
+            "backend": "accept_markdown_direct",
+            "representation_url": "https://sqlite.org/wal.html",
+            "content_outcome": null,
+            "sha256": "b413239fcbc674c5738d53e9c81da7777e15a55720e2a8aeee68e92f57a09ba7",
+            "cached": false,
+            "origin_reads": 1,
+            "false_usable": false,
+            "challenge_classified": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": false,
+            "supported": false,
+            "tokens": 10659,
+            "latency_ms": 475.8828330086544
+          },
+          {
+            "task_id": "live_rust_mutex",
+            "url": "https://doc.rust-lang.org/std/sync/struct.Mutex.html",
+            "status": "ok",
+            "representation": "text/html",
+            "backend": "accept_markdown_direct",
+            "representation_url": "https://doc.rust-lang.org/std/sync/struct.Mutex.html",
+            "content_outcome": null,
+            "sha256": "fe5776b42ada4c61323a51e7518d8bc0da91d0d5e929783d4733048e5d03604b",
+            "cached": false,
+            "origin_reads": 1,
+            "false_usable": false,
+            "challenge_classified": false,
+            "evidence_hits": 2,
+            "evidence_total": 4,
+            "within_budget": false,
+            "supported": false,
+            "tokens": 22062,
+            "latency_ms": 109.05587498564273
+          },
+          {
+            "task_id": "live_github_rust_readme",
+            "url": "https://github.com/rust-lang/rust/blob/master/README.md",
+            "status": "ok",
+            "representation": "text/html",
+            "backend": "accept_markdown_direct",
+            "representation_url": "https://github.com/rust-lang/rust/blob/master/README.md",
+            "content_outcome": null,
+            "sha256": "f7c505d0c304e168b7b2a132499d2c1ab6bef6eba1eedff2aa0f1f0ca749c862",
+            "cached": false,
+            "origin_reads": 1,
+            "false_usable": false,
+            "challenge_classified": false,
+            "evidence_hits": 3,
+            "evidence_total": 3,
+            "within_budget": false,
+            "supported": false,
+            "tokens": 73805,
+            "latency_ms": 913.0036669957917
+          }
+        ]
+      },
+      {
+        "strategy": "jina_reader",
+        "budget_tokens": 4000,
+        "attempted": 4,
+        "total": 4,
+        "responses": 4,
+        "supported": 0,
+        "evidence_full": 0,
+        "mean_tokens": 0.0,
+        "tokens_per_supported": null,
+        "p95_latency_ms": 153.2419160066638,
+        "notes": "auth_required(set JINA_API_KEY)",
+        "tasks": [
+          {
+            "task_id": "live_cloudflare_markdown_agents",
+            "url": "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/",
+            "status": "auth_required(set JINA_API_KEY)",
+            "representation": "text/plain",
+            "backend": "jina_reader",
+            "representation_url": "https://r.jina.ai/https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/",
+            "content_outcome": null,
+            "sha256": null,
+            "cached": false,
+            "origin_reads": 1,
+            "false_usable": false,
+            "challenge_classified": false,
+            "evidence_hits": 0,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": false,
+            "tokens": 0,
+            "latency_ms": 128.10041700140573
+          },
+          {
+            "task_id": "live_sqlite_wal",
+            "url": "https://sqlite.org/wal.html",
+            "status": "auth_required(set JINA_API_KEY)",
+            "representation": "text/plain",
+            "backend": "jina_reader",
+            "representation_url": "https://r.jina.ai/https://sqlite.org/wal.html",
+            "content_outcome": null,
+            "sha256": null,
+            "cached": false,
+            "origin_reads": 1,
+            "false_usable": false,
+            "challenge_classified": false,
+            "evidence_hits": 0,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": false,
+            "tokens": 0,
+            "latency_ms": 153.2419160066638
+          },
+          {
+            "task_id": "live_rust_mutex",
+            "url": "https://doc.rust-lang.org/std/sync/struct.Mutex.html",
+            "status": "auth_required(set JINA_API_KEY)",
+            "representation": "text/plain",
+            "backend": "jina_reader",
+            "representation_url": "https://r.jina.ai/https://doc.rust-lang.org/std/sync/struct.Mutex.html",
+            "content_outcome": null,
+            "sha256": null,
+            "cached": false,
+            "origin_reads": 1,
+            "false_usable": false,
+            "challenge_classified": false,
+            "evidence_hits": 0,
+            "evidence_total": 4,
+            "within_budget": true,
+            "supported": false,
+            "tokens": 0,
+            "latency_ms": 130.63983301981352
+          },
+          {
+            "task_id": "live_github_rust_readme",
+            "url": "https://github.com/rust-lang/rust/blob/master/README.md",
+            "status": "auth_required(set JINA_API_KEY)",
+            "representation": "text/plain",
+            "backend": "jina_reader",
+            "representation_url": "https://r.jina.ai/https://github.com/rust-lang/rust/blob/master/README.md",
+            "content_outcome": null,
+            "sha256": null,
+            "cached": false,
+            "origin_reads": 1,
+            "false_usable": false,
+            "challenge_classified": false,
+            "evidence_hits": 0,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": false,
+            "tokens": 0,
+            "latency_ms": 119.37633299385197
+          }
+        ]
+      },
+      {
+        "strategy": "firecrawl_api",
+        "budget_tokens": 4000,
+        "attempted": 0,
+        "total": 4,
+        "responses": 0,
+        "supported": 0,
+        "evidence_full": 0,
+        "mean_tokens": 0.0,
+        "tokens_per_supported": null,
+        "p95_latency_ms": 0.0,
+        "notes": "skipped_no_api_key",
+        "tasks": [
+          {
+            "task_id": "live_cloudflare_markdown_agents",
+            "url": "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/",
+            "status": "skipped_no_api_key",
+            "representation": "text/markdown",
+            "backend": "firecrawl_api",
+            "representation_url": null,
+            "content_outcome": null,
+            "sha256": null,
+            "cached": false,
+            "origin_reads": 0,
+            "false_usable": false,
+            "challenge_classified": false,
+            "evidence_hits": 0,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": false,
+            "tokens": 0,
+            "latency_ms": 0.0
+          },
+          {
+            "task_id": "live_sqlite_wal",
+            "url": "https://sqlite.org/wal.html",
+            "status": "skipped_no_api_key",
+            "representation": "text/markdown",
+            "backend": "firecrawl_api",
+            "representation_url": null,
+            "content_outcome": null,
+            "sha256": null,
+            "cached": false,
+            "origin_reads": 0,
+            "false_usable": false,
+            "challenge_classified": false,
+            "evidence_hits": 0,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": false,
+            "tokens": 0,
+            "latency_ms": 0.0
+          },
+          {
+            "task_id": "live_rust_mutex",
+            "url": "https://doc.rust-lang.org/std/sync/struct.Mutex.html",
+            "status": "skipped_no_api_key",
+            "representation": "text/markdown",
+            "backend": "firecrawl_api",
+            "representation_url": null,
+            "content_outcome": null,
+            "sha256": null,
+            "cached": false,
+            "origin_reads": 0,
+            "false_usable": false,
+            "challenge_classified": false,
+            "evidence_hits": 0,
+            "evidence_total": 4,
+            "within_budget": true,
+            "supported": false,
+            "tokens": 0,
+            "latency_ms": 0.0
+          },
+          {
+            "task_id": "live_github_rust_readme",
+            "url": "https://github.com/rust-lang/rust/blob/master/README.md",
+            "status": "skipped_no_api_key",
+            "representation": "text/markdown",
+            "backend": "firecrawl_api",
+            "representation_url": null,
+            "content_outcome": null,
+            "sha256": null,
+            "cached": false,
+            "origin_reads": 0,
+            "false_usable": false,
+            "challenge_classified": false,
+            "evidence_hits": 0,
+            "evidence_total": 3,
+            "within_budget": true,
+            "supported": false,
+            "tokens": 0,
+            "latency_ms": 0.0
+          }
+        ]
+      }
+    ],
+    "notes": "jina_reader returned HTTP 401 (JINA_API_KEY unset); firecrawl_api skipped (FIRECRAWL_API_KEY unset)"
+  },
+  "unblock_canary_cronet_only": {
+    "targets": 6,
+    "complete_verified": 5,
+    "challenge_classified": 1,
+    "incomplete_shell": 0,
+    "missing_evidence": 0,
+    "blocked_other": 0,
+    "errors": 0,
+    "challenge_target": "https://www.reddit.com/r/rust/ (BotChallenge, 184 ms)"
+  },
+  "l0_macos_cef_sigkill": {
+    "warm_idle_daemon_sigkill_exit_s": 0.27,
+    "warm_idle_orphans": 0,
+    "mid_render_cli_sigkill_timeout_20s_alive_at_10s": 6,
+    "mid_render_cli_sigkill_timeout_5s_exit_s": 4.1,
+    "indefinite_orphan_observed": false
+  },
+  "b4_dev_risk_coverage": {
+    "split": "dev",
+    "pages": 1497,
+    "rc5_tail_total": 120,
+    "clean_also_below_0_50": 82,
+    "renorm_only_artifacts": 3,
+    "true_article_vs_clean_renorm_tail": 35,
+    "true_article_vs_clean_direct": 43,
+    "auc_all_120_tails": {
+      "art_md_over_clean_md": 0.6358,
+      "dropped_sib_share": 0.6216,
+      "selected_over_body_nc_nl": 0.635,
+      "dropped_sib_share_plus_h1": 0.6198
+    },
+    "auc_recoverable_direct_43": {
+      "art_md_over_clean_md": 0.8838,
+      "dropped_sib_share": 0.6904,
+      "selected_over_body_nc_nl": 0.7409,
+      "dropped_sib_share_plus_h1": 0.7
+    }
+  },
+  "barrier3_dev_disagreement_audit": {
+    "A15_linkled_base_to_h1_final": {
+      "pos_pub_neg_climb_gt_0_01": 6,
+      "neg_pub_pos_climb_gt_0_01": 0,
+      "cause": "MathJax TeX backslash stripping in python-markdown -> html2text renorm"
+    },
+    "A21_hilla2_to_hillb2": {
+      "pos_pub_neg_climb_gt_0_01": 8,
+      "neg_pub_pos_climb_gt_0_01": 0,
+      "cause": "1-col layout table unwrapping breaks ROUGE-5 windows across short cells in renorm"
+    },
+    "A16_A17_A18_A20_A22_A23_Wave4": {
+      "pos_pub_neg_climb_gt_0_01": 0,
+      "neg_pub_pos_climb_gt_0_01": 0
+    }
+  }
+}
