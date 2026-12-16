@@ -27,7 +27,7 @@ pub use resources::{
 
 use acquire::{
     acquire_page, classify_cdp_attach_result, map_cdp_error, map_transport_error,
-    resolve_and_check_robots, try_fetch_feed_rewrite, try_fetch_raw_source,
+    resolve_and_check_robots, try_fetch_feed_rewrite, try_fetch_raw_source, AcquireRequest,
 };
 use resources::{enrich_document_resources, infer_subresource_dest};
 
@@ -277,28 +277,9 @@ impl FetchOptions {
     }
 }
 
-/// Machine-readable completeness classification of acquired document content.
-#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContentOutcome {
-    /// Acquired document passed response classification with usable content.
-    Complete,
-    /// Response remained an unhydrated JavaScript shell (unrendered or after rendering).
-    IncompleteShell,
-    /// Document (e.g., scanned PDF) contains only image/non-text content with zero extractable text.
-    ImageOnlyDocument,
-}
-
-impl ContentOutcome {
-    /// Returns the canonical snake_case string name for this outcome.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::IncompleteShell => "incomplete_shell",
-            Self::ImageOnlyDocument => "image_only_document",
-        }
-    }
-}
+pub use crate::policy::ContentOutcome;
+pub(crate) use crate::sha256_digest_hex;
+pub use crate::sha256_hex;
 
 fn mime_for_known_extension(ext: &str) -> Option<&'static str> {
     match ext {
@@ -588,20 +569,6 @@ fn verify_acquired_digest(actual: String, expected: Option<&str>) -> Result<Stri
         });
     }
     Ok(actual)
-}
-
-/// Compute lowercase SHA-256 hex digest over exact acquired source bytes.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    sha256_digest_hex(ring::digest::digest(&ring::digest::SHA256, bytes))
-}
-
-pub(crate) fn sha256_digest_hex(digest: ring::digest::Digest) -> String {
-    let mut out = String::with_capacity(digest.as_ref().len() * 2);
-    for byte in digest.as_ref() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1710,26 +1677,28 @@ async fn fetch_navigated_with_links(
     let acquire = |render, reveal| {
         acquire_page(
             ctx,
-            None,
-            &effective,
-            render,
-            effective_source_mode,
-            options.wait_for_selector.as_deref(),
-            options.respect_robots,
-            is_axtree,
-            reveal,
-            options.scroll_steps,
-            options.no_cache
-                || url::Url::parse(url)
-                    .is_ok_and(|u| crate::policy::page_cache::credential_query(&u)),
-            options.public_only,
-            authorized_origin.as_ref(),
-            collect_links,
-            options.expected_sha256.as_deref(),
-            if static_first && render == RenderMode::Cronet {
-                acquire::AcquisitionMode::StaticReveal
-            } else {
-                acquire::AcquisitionMode::Standard
+            AcquireRequest {
+                override_client: None,
+                parsed: &effective,
+                render_mode: render,
+                source_mode: effective_source_mode,
+                wait_for_selector: options.wait_for_selector.as_deref(),
+                respect_robots: options.respect_robots,
+                capture_axtree: is_axtree,
+                reveal,
+                scroll_steps: options.scroll_steps,
+                no_cache: options.no_cache
+                    || url::Url::parse(url)
+                        .is_ok_and(|u| crate::policy::page_cache::credential_query(&u)),
+                public_only: options.public_only,
+                authorized_origin: authorized_origin.as_ref(),
+                collect_links,
+                expected_sha256: options.expected_sha256.as_deref(),
+                mode: if static_first && render == RenderMode::Cronet {
+                    acquire::AcquisitionMode::StaticReveal
+                } else {
+                    acquire::AcquisitionMode::Standard
+                },
             },
         )
     };

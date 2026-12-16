@@ -99,7 +99,7 @@ impl SiteCache {
         format!(
             "{}/{}",
             url.origin().ascii_serialization(),
-            crate::fetch::sha256_hex(segment.as_bytes())
+            crate::sha256_hex(segment.as_bytes())
         )
     }
 

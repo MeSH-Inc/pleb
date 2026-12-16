@@ -34,7 +34,6 @@ use crate::context::{McpProfile, RuntimeContext};
 use crate::fetch::{FetchError, PublicRequestError};
 use crate::schema::mcp_tool_definitions_for_profile;
 use crate::search;
-use crate::transport::cef;
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MCP_BATCH_RESPONSE_BYTES: usize = 256 * 1024;
@@ -410,11 +409,7 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
     let agent_identity =
         crate::auth::agent_identity_status_from_results(&credentials, ctx.config.no_web_bot_auth);
     let search_onboarding = search::search_onboarding(state_dir, &search_providers);
-    let cef_renderer = cef::probe_renderer_with_override(
-        &ctx.config.state_dir,
-        ctx.config.cef_renderer_executable.as_deref(),
-    )
-    .to_status();
+    let cef_renderer = ctx.config.probe_cef_renderer().to_status();
 
     let cdp_url = ctx
         .configured_cdp_url()

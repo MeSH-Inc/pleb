@@ -878,21 +878,23 @@ mod tests {
         let parsed = url::Url::parse(&format!("http://{addr}/doc")).unwrap();
         let page = acquire_page(
             &ctx,
-            None,
-            &parsed,
-            RenderMode::Cronet,
-            SourceMode::Auto,
-            None,
-            false,
-            false,
-            crate::extract::RevealPolicy::None,
-            0,
-            false,
-            false,
-            None,
-            false,
-            None,
-            AcquisitionMode::Standard,
+            super::super::AcquireRequest {
+                override_client: None,
+                parsed: &parsed,
+                render_mode: RenderMode::Cronet,
+                source_mode: SourceMode::Auto,
+                wait_for_selector: None,
+                respect_robots: false,
+                capture_axtree: false,
+                reveal: crate::extract::RevealPolicy::None,
+                scroll_steps: 0,
+                no_cache: false,
+                public_only: false,
+                authorized_origin: None,
+                collect_links: false,
+                expected_sha256: None,
+                mode: AcquisitionMode::Standard,
+            },
         )
         .await
         .unwrap();

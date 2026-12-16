@@ -147,6 +147,14 @@ impl std::fmt::Debug for RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// Side-effect-free CEF renderer capability probe shared by CLI `status`, `setup`, and MCP `pleb_status`.
+    pub fn probe_cef_renderer(&self) -> crate::transport::cef::RendererProbe {
+        crate::transport::cef::probe_renderer_with_override(
+            &self.state_dir,
+            self.cef_renderer_executable.as_deref(),
+        )
+    }
+
     /// Resolve the configured CDP endpoint, falling back to PLEB_CDP_URL.
     pub fn resolve_cdp_url(&self) -> Option<String> {
         self.cdp_url

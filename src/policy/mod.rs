@@ -24,6 +24,31 @@ pub use source::{
     RawSourceKind,
 };
 
+/// Machine-readable completeness classification of acquired document content.
+#[derive(
+    schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentOutcome {
+    /// Acquired document passed response classification with usable content.
+    Complete,
+    /// Response remained an unhydrated JavaScript shell (unrendered or after rendering).
+    IncompleteShell,
+    /// Document (e.g., scanned PDF) contains only image/non-text content with zero extractable text.
+    ImageOnlyDocument,
+}
+
+impl ContentOutcome {
+    /// Returns the canonical snake_case string name for this outcome.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::IncompleteShell => "incomplete_shell",
+            Self::ImageOnlyDocument => "image_only_document",
+        }
+    }
+}
+
 /// Linked resource indexing and enrichment policy.
 #[derive(
     Debug,

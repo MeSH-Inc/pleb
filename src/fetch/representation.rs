@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    acquire::{acquire_page, acquire_raw_source, check_capture_robots, AcquisitionMode},
+    acquire::{
+        acquire_page, acquire_raw_source, check_capture_robots, AcquireRequest, AcquisitionMode,
+    },
     validate_public_runtime, ContentOutcome, FetchError, PublicFetchRequest,
 };
 use crate::context::RuntimeContext;
@@ -233,21 +235,23 @@ async fn acquire_public_representation_for_evidence_inner(
         None => {
             acquire_page(
                 ctx,
-                Some(&client),
-                &effective,
-                RenderMode::Cronet,
-                options.source,
-                None,
-                true,
-                false,
-                RevealPolicy::None,
-                0,
-                true,
-                options.public_only,
-                None,
-                false,
-                options.expected_sha256.as_deref(),
-                mode,
+                AcquireRequest {
+                    override_client: Some(&client),
+                    parsed: &effective,
+                    render_mode: RenderMode::Cronet,
+                    source_mode: options.source,
+                    wait_for_selector: None,
+                    respect_robots: true,
+                    capture_axtree: false,
+                    reveal: RevealPolicy::None,
+                    scroll_steps: 0,
+                    no_cache: true,
+                    public_only: options.public_only,
+                    authorized_origin: None,
+                    collect_links: false,
+                    expected_sha256: options.expected_sha256.as_deref(),
+                    mode,
+                },
             )
             .await?
             .into_handoff(request.url(), options.expected_sha256.as_deref())?

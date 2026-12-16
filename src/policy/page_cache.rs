@@ -5,8 +5,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::ContentOutcome;
 use crate::context::{acquire_private_lock, ensure_private_dir, write_private_file_atomic};
-use crate::fetch::{sha256_hex, ContentOutcome};
+use crate::sha256_hex;
 use crate::transport::HttpCacheEvidence;
 
 pub const PAGE_CACHE_DEFAULT_TTL_SECS: u64 = 300;

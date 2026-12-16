@@ -283,7 +283,7 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
             if json {
                 print_json(&report)?;
             } else if !quiet {
-                let cef_probe = cef::probe_renderer_in(&config.state_dir);
+                let cef_probe = config.probe_cef_renderer();
                 print_setup_report(&report, &cef_probe);
             }
             Ok(ExitCode::SUCCESS)
@@ -447,7 +447,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
         },
         Command::Status { .. } => {
-            let probe = cef::probe_renderer_in(&config.state_dir);
+            let probe = config.probe_cef_renderer();
             let renderer_json = probe.to_status();
             let daemon_json = daemon_status_json(&config.state_dir).await;
             let all_creds = auth::resolve_all_provider_results(&config.state_dir)

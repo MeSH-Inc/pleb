@@ -54,6 +54,21 @@ pub(crate) fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+/// Compute lowercase SHA-256 hex digest over exact acquired source bytes.
+#[doc(hidden)]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    sha256_digest_hex(ring::digest::digest(&ring::digest::SHA256, bytes))
+}
+
+pub(crate) fn sha256_digest_hex(digest: ring::digest::Digest) -> String {
+    let mut out = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 #[doc(hidden)]
 pub mod arguments;
 #[doc(hidden)]

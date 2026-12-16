@@ -428,43 +428,71 @@ pub(super) async fn resolve_and_check_robots(
     Ok((effective, host))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Per-attempt acquisition inputs for [`acquire_page`], replacing positional parameter lists.
+pub(super) struct AcquireRequest<'a> {
+    pub(super) override_client: Option<&'a TransportClient>,
+    pub(super) parsed: &'a url::Url,
+    pub(super) render_mode: RenderMode,
+    pub(super) source_mode: SourceMode,
+    pub(super) wait_for_selector: Option<&'a str>,
+    pub(super) respect_robots: bool,
+    pub(super) capture_axtree: bool,
+    pub(super) reveal: crate::extract::RevealPolicy,
+    pub(super) scroll_steps: usize,
+    pub(super) no_cache: bool,
+    pub(super) public_only: bool,
+    pub(super) authorized_origin: Option<&'a CanonicalOrigin>,
+    pub(super) collect_links: bool,
+    pub(super) expected_sha256: Option<&'a str>,
+    pub(super) mode: AcquisitionMode<'a>,
+}
+
 pub(super) async fn acquire_page(
     ctx: &RuntimeContext,
-    override_client: Option<&TransportClient>,
-    parsed: &url::Url,
-    render_mode: RenderMode,
-    source_mode: SourceMode,
-    wait_for_selector: Option<&str>,
-    respect_robots: bool,
-    capture_axtree: bool,
-    reveal: crate::extract::RevealPolicy,
-    scroll_steps: usize,
-    no_cache: bool,
-    public_only: bool,
-    authorized_origin: Option<&CanonicalOrigin>,
-    collect_links: bool,
-    expected_sha256: Option<&str>,
-    mode: AcquisitionMode<'_>,
+    req: AcquireRequest<'_>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
-    let evidence_capture = mode.is_public_capture();
-    let static_probe = matches!(mode, AcquisitionMode::StaticReveal);
-    let expected_for_store = expected_sha256.filter(|_| !static_probe);
-    let effective_selector = wait_for_selector.or_else(|| {
-        parsed
+    let evidence_capture = req.mode.is_public_capture();
+    let static_probe = matches!(req.mode, AcquisitionMode::StaticReveal);
+    let expected_for_store = req.expected_sha256.filter(|_| !static_probe);
+    let effective_selector = req.wait_for_selector.or_else(|| {
+        req.parsed
             .host_str()
             .and_then(|host| ctx.rules.get(host))
             .and_then(|r| r.wait_for_selector.as_deref())
     });
-    let accept_class = effective_accept_class(ctx, parsed, source_mode);
-    let mut page = acquire_page_inner(
+    let accept_class = effective_accept_class(ctx, req.parsed, req.source_mode);
+    let mut page = acquire_page_inner(ctx, &req, accept_class, effective_selector).await?;
+    maybe_store_daemon_digest(
         ctx,
+        req.parsed,
+        accept_class,
+        effective_selector,
+        req.reveal,
+        req.scroll_steps,
+        req.capture_axtree,
+        req.no_cache,
+        evidence_capture,
+        static_probe,
+        req.override_client.is_some(),
+        expected_for_store,
+        &mut page,
+    )
+    .await;
+    Ok(page)
+}
+
+async fn acquire_page_inner(
+    ctx: &RuntimeContext,
+    req: &AcquireRequest<'_>,
+    accept_class: AcceptClass,
+    effective_selector: Option<&str>,
+) -> std::result::Result<AcquiredPage, FetchError> {
+    let AcquireRequest {
         override_client,
         parsed,
         render_mode,
         source_mode,
-        accept_class,
-        wait_for_selector,
+        wait_for_selector: _,
         respect_robots,
         capture_axtree,
         reveal,
@@ -475,47 +503,7 @@ pub(super) async fn acquire_page(
         collect_links,
         expected_sha256,
         mode,
-    )
-    .await?;
-    maybe_store_daemon_digest(
-        ctx,
-        parsed,
-        accept_class,
-        effective_selector,
-        reveal,
-        scroll_steps,
-        capture_axtree,
-        no_cache,
-        evidence_capture,
-        static_probe,
-        override_client.is_some(),
-        expected_for_store,
-        &mut page,
-    )
-    .await;
-    Ok(page)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn acquire_page_inner(
-    ctx: &RuntimeContext,
-    override_client: Option<&TransportClient>,
-    parsed: &url::Url,
-    render_mode: RenderMode,
-    source_mode: SourceMode,
-    accept_class: AcceptClass,
-    wait_for_selector: Option<&str>,
-    respect_robots: bool,
-    capture_axtree: bool,
-    reveal: crate::extract::RevealPolicy,
-    scroll_steps: usize,
-    no_cache: bool,
-    public_only: bool,
-    authorized_origin: Option<&CanonicalOrigin>,
-    collect_links: bool,
-    expected_sha256: Option<&str>,
-    mode: AcquisitionMode<'_>,
-) -> std::result::Result<AcquiredPage, FetchError> {
+    } = *req;
     let evidence_capture = mode.is_public_capture();
     let static_probe = matches!(mode, AcquisitionMode::StaticReveal);
     // Only the selected representation must match. An incomplete static page
@@ -585,8 +573,6 @@ async fn acquire_page_inner(
         ctx.cdp_renderer()
     };
     let cdp_available = cdp_renderer.is_some();
-    let effective_selector =
-        wait_for_selector.or_else(|| rule.and_then(|r| r.wait_for_selector.as_deref()));
 
     if render_mode == RenderMode::Cef {
         if let Err(reason) = cef_proxy {
