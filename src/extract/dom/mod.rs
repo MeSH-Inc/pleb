@@ -1,0 +1,1413 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+use url::Url;
+
+use crate::contains_ascii_ci;
+
+use super::html_tree::{has_ancestor_tag, Element, Html, Node, NodeId, NodeRef};
+
+use super::resources::{index_resources_in_subtree, ResourceDescriptor};
+use super::ui_gates::{finalize_ui_gates, plan_disclosures_and_gates, UiGateDescriptor};
+use super::url::{normalize_crawl_url, resolve_and_clean_url, ResolvedUrl};
+use super::{ExtractionScope, OutputFormat, RevealPolicy};
+
+mod media_and_tables;
+mod metrics;
+mod prune;
+mod root;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use media_and_tables::*;
+pub use media_and_tables::{may_contain_meta_refresh, parse_best_srcset_url};
+pub use metrics::NodeMetrics;
+pub(crate) use metrics::*;
+pub(in crate::extract) use prune::*;
+pub(crate) use root::*;
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DomTextMetrics {
+    pub visible_text_len: usize,
+    pub unhidden_visible_text_len: usize,
+    pub prose_bytes: usize,
+    pub script_count: usize,
+    pub has_empty_spa_root: bool,
+    pub has_password_input: bool,
+    pub has_visible_password_input: bool,
+    pub has_visible_login_form: bool,
+}
+
+#[inline]
+fn is_main_landmark(el: &Element) -> bool {
+    el.name() == "main" || has_role_token(el, &["main"])
+}
+
+/// Unified structural visibility classification shared across pruning, disclosure rescue,
+/// UI-gate indexing, and WebMCP discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ElementVisibility {
+    /// No structural hiding or hard exclusion signal on this element.
+    Visible,
+    /// Hidden solely by a recoverable disclosure mechanism (`[hidden]`, `[aria-hidden="true"]`,
+    /// inline `display: none` / `visibility: hidden`, or `hidden`/`d-none`/`is-hidden` classes).
+    StructuralDisclosureHidden,
+    /// Disqualified from rescue, control eligibility, visible text, and WebMCP discovery.
+    HardExcluded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RescuedPanelKind {
+    Tab,
+    Disclosure,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RescuedPanelMeta {
+    pub(crate) kind: RescuedPanelKind,
+    pub(crate) label: String,
+    pub(crate) was_hidden: bool,
+    pub(crate) heading_level: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentMetadata {
+    pub author: Option<String>,
+    pub published_date: Option<String>,
+    pub is_paid_content: bool,
+}
+
+/// HTML document parsed once via `html5ever` into a compact arena for metrics,
+/// link discovery, and pruned extraction.
+pub struct ParsedHtml {
+    doc: Html,
+    text_metrics_cache: OnceLock<DomTextMetrics>,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum LinkPriority {
+    Content,
+    #[default]
+    Normal,
+    Chrome,
+}
+
+fn inherited_priority(node: NodeRef<'_>, tag: &Element, parent: LinkPriority) -> LinkPriority {
+    if parent == LinkPriority::Chrome {
+        return parent;
+    }
+    if matches!(tag.name(), "nav" | "header" | "footer" | "menu")
+        || has_role_token(
+            tag,
+            &["navigation", "menubar", "menu", "banner", "contentinfo"],
+        )
+        || [tag.attr("class"), tag.attr("id")]
+            .into_iter()
+            .flatten()
+            .flat_map(str::split_ascii_whitespace)
+            .any(|t| {
+                eq_any_ci(
+                    t,
+                    &[
+                        "navbar",
+                        "nav-bar",
+                        "topbar",
+                        "top-bar",
+                        "menu",
+                        "mainmenu",
+                        "main-menu",
+                        "submenu",
+                        "site-nav",
+                        "topnav",
+                        "nav",
+                    ],
+                )
+            })
+        || (tag.name() == "table" && navigation_table(node, true))
+    {
+        LinkPriority::Chrome
+    } else if matches!(tag.name(), "main" | "article") || has_role_token(tag, &["main", "article"])
+    {
+        LinkPriority::Content
+    } else {
+        parent
+    }
+}
+
+impl ParsedHtml {
+    pub fn parse(html: &str) -> Self {
+        let mut doc = Html::parse_document(html);
+        if contains_ascii_ci(html.as_bytes(), b"shadowrootmode") {
+            unwrap_declarative_shadow_dom(&mut doc);
+        }
+        if html.contains("$RC(") || html.contains("$RS(") {
+            resolve_react_streaming_ssr(&mut doc);
+        }
+        Self {
+            doc,
+            text_metrics_cache: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn opening_masthead(&self) -> Option<String> {
+        let heading = self
+            .doc
+            .root_element()
+            .descendants()
+            .find(|n| n.value().as_element().is_some_and(|e| e.name() == "h1"))?;
+        let el = heading.value().as_element()?;
+        let next = heading.next_siblings().find(|n| n.value().is_element())?;
+        let article_kicker = has_class_token(el, "small")
+            && heading
+                .parent()
+                .and_then(|p| p.value().as_element())
+                .is_some_and(|p| p.name() == "article" || has_class_token(p, "article"));
+        if next.value().as_element()?.name() != "h1"
+            || !(article_kicker
+                || has_class_token(el, "masthead")
+                || has_class_token(el, "site-title"))
+        {
+            return None;
+        }
+        collapsed_node_text(heading)
+    }
+
+    pub fn title(&self) -> Option<String> {
+        let (title_el, _) = self
+            .doc
+            .elements()
+            .find(|&(node, el)| el.name() == "title" && has_ancestor_tag(node, "head"))?;
+        collapsed_node_text(title_el)
+    }
+
+    /// Some saved HTML fragments put the document title outside the head.
+    /// Never promote an embedded graphic or template title to page metadata.
+    pub(crate) fn fallback_titles(&self) -> impl Iterator<Item = String> + '_ {
+        self.doc.elements().filter_map(|(node, el)| {
+            if el.name() != "title"
+                || node.ancestors().any(|a| {
+                    matches!(a.value(), Node::Fragment)
+                        || a.value()
+                            .as_element()
+                            .is_some_and(|el| matches!(el.name(), "svg" | "math" | "template"))
+                })
+            {
+                return None;
+            }
+            collapsed_node_text(node)
+        })
+    }
+
+    /// Extract document provenance (`author`, normalized `published_date`) and structured
+    /// paywall declaration (`isAccessibleForFree: false`) from HTML `<meta>` tags and JSON-LD.
+    pub fn document_metadata(&self) -> DocumentMetadata {
+        let mut citation_authors: Vec<String> = Vec::new();
+        let mut meta_authors: Vec<String> = Vec::new();
+        let mut meta_date_primary: Option<String> = None;
+        let mut meta_date_secondary: Option<String> = None;
+
+        for (_, val) in self.doc.elements() {
+            if val.name() != "meta" {
+                continue;
+            }
+            let Some(raw_content) = val.attr("content").map(str::trim).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let key_raw = val.attr("name").or_else(|| val.attr("property"));
+            let Some(key) = key_raw.map(|k| k.trim().to_ascii_lowercase()) else {
+                continue;
+            };
+            match key.as_str() {
+                "citation_author" => {
+                    if let Some(author) = normalize_meta_author(raw_content) {
+                        if citation_authors.len() < 4
+                            && !citation_authors
+                                .iter()
+                                .any(|existing| existing.eq_ignore_ascii_case(&author))
+                        {
+                            citation_authors.push(author);
+                        }
+                    }
+                }
+                "author" | "article:author" | "dc.creator" | "dcterms.creator"
+                | "parsely-author" | "byl" => {
+                    if let Some(name) = normalize_meta_author(raw_content) {
+                        if meta_authors.len() < 4
+                            && !meta_authors.iter().any(|v| v.eq_ignore_ascii_case(&name))
+                        {
+                            meta_authors.push(name);
+                        }
+                    }
+                }
+                "article:published_time"
+                | "og:article:published_time"
+                | "citation_publication_date"
+                | "citation_date"
+                | "citation_online_date"
+                | "datepublished"
+                | "publish-date"
+                | "publish_date"
+                | "pubdate"
+                | "dc.date.issued"
+                | "dcterms.issued"
+                | "parsely-pub-date"
+                | "sailthru.date" => {
+                    if let Some(d) = normalize_meta_date(raw_content) {
+                        if meta_date_primary.is_none()
+                            || (is_iso_ymd(&d)
+                                && !meta_date_primary.as_deref().is_some_and(is_iso_ymd))
+                        {
+                            meta_date_primary = Some(d);
+                        }
+                    }
+                }
+                "date" | "dc.date" if meta_date_secondary.is_none() => {
+                    meta_date_secondary = normalize_meta_date(raw_content);
+                }
+                _ => {}
+            }
+        }
+
+        let mut ld_person_author: Option<String> = None;
+        let mut ld_fallback_author: Option<String> = None;
+        let mut ld_date: Option<String> = None;
+        let mut is_paid_content = false;
+
+        let mut scanned_scripts = 0usize;
+        for (script, script_el) in self.doc.elements() {
+            if script_el.name() != "script" {
+                continue;
+            }
+            let is_ld = script_el.attr("type").is_some_and(|ty| {
+                let t = ty.trim();
+                t.eq_ignore_ascii_case("application/ld+json")
+                    || strip_prefix_ci(t, "application/ld+json;").is_some()
+            });
+            if !is_ld {
+                continue;
+            }
+            scanned_scripts += 1;
+            if scanned_scripts > 16 {
+                break;
+            }
+            let mut raw = String::new();
+            let mut oversized = false;
+            for child in script.children() {
+                if let Node::Text(text) = child.value() {
+                    if raw.len().saturating_add(text.len()) > 256 * 1024 {
+                        oversized = true;
+                        break;
+                    }
+                    raw.push_str(text);
+                }
+            }
+            let trimmed = raw.trim();
+            if oversized || trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                walk_json_ld_metadata(
+                    &val,
+                    0,
+                    &mut ld_person_author,
+                    &mut ld_fallback_author,
+                    &mut ld_date,
+                    &mut is_paid_content,
+                );
+            }
+        }
+
+        let author = if !citation_authors.is_empty() {
+            format_author_list(&citation_authors)
+        } else {
+            ld_person_author
+                .or_else(|| format_author_list(&meta_authors))
+                .or(ld_fallback_author)
+        };
+
+        let published_date = match (meta_date_primary, ld_date) {
+            (Some(m), _) if is_iso_ymd(&m) => Some(m),
+            (_, Some(l)) if is_iso_ymd(&l) => Some(l),
+            (Some(m), _) => Some(m),
+            (None, Some(l)) => Some(l),
+            (None, None) => meta_date_secondary,
+        };
+
+        DocumentMetadata {
+            author,
+            published_date,
+            is_paid_content,
+        }
+    }
+
+    pub fn base_href(&self) -> Option<String> {
+        self.doc
+            .elements()
+            .find_map(|(_, el)| (el.name() == "base").then(|| el.attr("href")).flatten())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    pub fn markdown_alternate_url(&self, page_url: &Url) -> Option<Url> {
+        self.markdown_advertisement(page_url, false)
+    }
+
+    pub(crate) fn markdown_advertisement(&self, page_url: &Url, allow_self: bool) -> Option<Url> {
+        let head = self
+            .doc
+            .elements()
+            .find_map(|(node, el)| (el.name() == "head").then_some(node))?;
+        let mut base: Option<Url> = None;
+        let mut is_discourse_generator = false;
+        for (_, el) in head.elements() {
+            let tag = el.name();
+            if tag == "meta" && !is_discourse_generator {
+                if el
+                    .attr("name")
+                    .is_some_and(|n| n.trim().eq_ignore_ascii_case("generator"))
+                    && el
+                        .attr("content")
+                        .is_some_and(is_discourse_generator_content)
+                {
+                    is_discourse_generator = true;
+                }
+                continue;
+            }
+            if tag != "link" {
+                continue;
+            }
+            let Some(rel) = el.attr("rel") else {
+                continue;
+            };
+            if !rel
+                .split_whitespace()
+                .any(|tok| tok.eq_ignore_ascii_case("alternate"))
+                || !crate::policy::is_markdown_content_type(el.attr("type"))
+            {
+                continue;
+            }
+            let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let base_url = base.get_or_insert_with(|| self.effective_base_url(page_url));
+            let Ok(mut resolved) = base_url.join(href) else {
+                continue;
+            };
+            resolved.set_fragment(None);
+            if (allow_self
+                || resolved[..url::Position::AfterQuery] != page_url[..url::Position::AfterQuery])
+                && crate::policy::is_safe_alternate_url(page_url, &resolved)
+            {
+                return Some(resolved);
+            }
+        }
+        if is_discourse_generator {
+            if let Some((topic_id, post_num)) = discourse_topic_target(page_url) {
+                let mut candidate = page_url.clone();
+                match post_num {
+                    Some(post) if post > 1 => {
+                        candidate.set_path(&format!("/raw/{topic_id}/{post}"));
+                    }
+                    _ => candidate.set_path(&format!("/raw/{topic_id}")),
+                }
+                candidate.set_query(None);
+                candidate.set_fragment(None);
+                if crate::policy::is_safe_alternate_url(page_url, &candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn meta_refresh_url(&self, page_url: &Url) -> Option<Url> {
+        match self.inspect_meta_refresh(page_url) {
+            Some(Ok(url)) => Some(url),
+            _ => None,
+        }
+    }
+
+    /// Inspects `<meta http-equiv="refresh">` targets, distinguishing safe followable
+    /// redirects (`Ok(url)`) from credentialed userinfo redirects (`Err(())`) so callers
+    /// can fail loud without leaking credentials or silently capturing a redirect stub.
+    pub fn inspect_meta_refresh(&self, page_url: &Url) -> Option<Result<Url, ()>> {
+        if self.text_metrics().visible_text_len >= 200 {
+            return None;
+        }
+        let base = self.effective_base_url(page_url);
+        for (_, el) in self.doc.elements() {
+            if el.name() != "meta" {
+                continue;
+            }
+            let Some(equiv) = el.attr("http-equiv") else {
+                continue;
+            };
+            if !equiv.trim().eq_ignore_ascii_case("refresh") {
+                continue;
+            }
+            let Some(content) = el.attr("content") else {
+                continue;
+            };
+            let Some(raw_target) = parse_meta_refresh_target(content) else {
+                continue;
+            };
+            let Ok(resolved) = base.join(raw_target) else {
+                continue;
+            };
+            if resolved == *page_url {
+                continue;
+            }
+            if matches!(resolved.scheme(), "http" | "https")
+                && (!resolved.username().is_empty() || resolved.password().is_some())
+            {
+                return Some(Err(()));
+            }
+            if crate::policy::is_safe_subresource_url(page_url, &resolved) {
+                return Some(Ok(resolved));
+            }
+        }
+        None
+    }
+
+    pub fn effective_base_url(&self, page_url: &Url) -> Url {
+        if page_url.as_str() == super::url::OFFLINE_NO_BASE_URL {
+            return page_url.clone();
+        }
+        self.base_href()
+            .and_then(|href| page_url.join(&href).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .unwrap_or_else(|| page_url.clone())
+    }
+
+    pub fn extract_webmcp_tools(&self, page_url: &Url) -> Vec<super::webmcp::WebMcpToolDescriptor> {
+        let effective_base = self.effective_base_url(page_url);
+        super::webmcp::extract_declarative_tools(&self.doc, page_url, &effective_base)
+    }
+
+    /// Compute bottom-up `NodeMetrics` in a single `O(N)` post-order pass over the DOM,
+    /// returning `(metrics_by_node, visited_node_count)`.
+    pub fn compute_node_metrics(&self) -> (HashMap<NodeId, NodeMetrics>, usize) {
+        collect_doc_metrics(&self.doc, None)
+    }
+
+    pub fn text_metrics(&self) -> DomTextMetrics {
+        *self
+            .text_metrics_cache
+            .get_or_init(|| self.compute_text_metrics())
+    }
+
+    pub(crate) fn visible_wall_text(&self) -> String {
+        let mut text = String::new();
+        if let Some(body) = self.doc.tree.get(body_or_root_id(&self.doc)) {
+            walk_bounded_visible_text(body, 604, &mut text, |el| {
+                matches!(
+                    el.name(),
+                    "nav" | "footer" | "aside" | "dialog" | "header" | "form" | "button" | "svg"
+                ) || has_role_token(el, &["navigation", "search", "banner", "dialog"])
+            });
+        }
+        text
+    }
+
+    pub(crate) fn visible_main_text(&self) -> Option<String> {
+        let landmark = self
+            .doc
+            .elements()
+            .filter(|&(_, el)| is_main_landmark(el))
+            .chain(
+                self.doc
+                    .elements()
+                    .filter(|&(_, el)| el.name() == "article"),
+            )
+            .find(|&(node, _)| !is_hidden_or_inert(node))?
+            .0;
+        let mut text = String::new();
+        walk_bounded_visible_text(landmark, 4096, &mut text, |el| {
+            matches!(el.name(), "nav" | "footer" | "aside" | "form" | "button")
+                || has_role_token(el, &["navigation", "search", "banner"])
+        });
+        Some(text)
+    }
+
+    /// Detects an active hidden JavaScript/proof-of-work challenge form paired with scripts.
+    ///
+    /// Inspects parsed DOM `<form>` and `<input type="hidden" name="...">` elements so escaped
+    /// code examples inside `<pre>`/`<code>` never trigger false positives.
+    pub fn has_hidden_js_challenge_form(&self) -> bool {
+        if self.text_metrics().script_count == 0 {
+            return false;
+        }
+        const CHALLENGE_INPUT_NAMES: &[&str] = &[
+            "js_challenge",
+            "jsc_token",
+            "jschl_vc",
+            "jschl_answer",
+            "pow_solution",
+            "challenge_solution",
+            "challenge_token",
+        ];
+        for (form, form_el) in self.doc.elements() {
+            if form_el.name() != "form" {
+                continue;
+            }
+            let form_hidden = form_el.attr("hidden").is_some()
+                || form_el.attr("style").is_some_and(|style| {
+                    style.split(';').any(|decl| {
+                        decl.split_once(':').is_some_and(|(prop, val)| {
+                            prop.trim().eq_ignore_ascii_case("display")
+                                && val
+                                    .split_whitespace()
+                                    .next()
+                                    .is_some_and(|v| v.eq_ignore_ascii_case("none"))
+                        })
+                    })
+                });
+            let mut hidden_input_count = 0usize;
+            let mut has_solution_input = false;
+            for (_, input_el) in form.elements() {
+                if input_el.name() != "input"
+                    || !input_el
+                        .attr("type")
+                        .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden"))
+                {
+                    continue;
+                }
+                let Some(name) = input_el.attr("name").map(str::trim) else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                hidden_input_count += 1;
+                if CHALLENGE_INPUT_NAMES
+                    .iter()
+                    .any(|candidate| name.eq_ignore_ascii_case(candidate))
+                {
+                    return true;
+                }
+                if name.eq_ignore_ascii_case("solution") {
+                    has_solution_input = true;
+                }
+            }
+            if form_hidden && has_solution_input && hidden_input_count >= 2 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn compute_text_metrics(&self) -> DomTextMetrics {
+        let body_id = body_or_root_id(&self.doc);
+        let mut scan = TextMetricsScan::default();
+        let (map, _) = collect_doc_metrics(&self.doc, Some(&mut scan));
+
+        let body_metrics = map.get(&body_id).copied().unwrap_or_default();
+        let visible_text_len = body_metrics.prose_bytes + body_metrics.code_bytes;
+        let has_empty_spa_root = scan.spa_root_ids.into_iter().any(|id| {
+            let m = map.get(&id).copied().unwrap_or_default();
+            m.prose_bytes + m.code_bytes < 50
+        });
+
+        DomTextMetrics {
+            visible_text_len,
+            unhidden_visible_text_len: scan.unhidden_visible_text_len,
+            prose_bytes: body_metrics.prose_bytes,
+            script_count: scan.script_count,
+            has_empty_spa_root,
+            has_password_input: scan.has_password_input,
+            has_visible_password_input: scan.has_visible_password_input,
+            has_visible_login_form: scan.has_visible_login_form,
+        }
+    }
+
+    pub fn links(&self, page_url: &Url) -> Vec<Url> {
+        self.links_with_titles(page_url)
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect()
+    }
+
+    pub fn links_with_titles(&self, page_url: &Url) -> Vec<(Url, Option<String>)> {
+        self.navigation_links(page_url)
+            .into_iter()
+            .map(|(url, title, _)| (url, title))
+            .collect()
+    }
+
+    pub(crate) fn navigation_links(
+        &self,
+        page_url: &Url,
+    ) -> Vec<(Url, Option<String>, LinkPriority)> {
+        let base = self.effective_base_url(page_url);
+        let mut links: Vec<(Url, Option<String>, LinkPriority)> = Vec::new();
+        let mut seen = HashMap::<String, usize>::new();
+        let mut stack = vec![(self.doc.root_element(), LinkPriority::Normal)];
+        while let Some((element, parent)) = stack.pop() {
+            let Some(el) = element.value().as_element() else {
+                continue;
+            };
+            let inherited = inherited_priority(element, el, parent);
+            stack.extend(
+                element
+                    .children()
+                    .rev()
+                    .filter(|n| n.value().is_element())
+                    .map(|n| (n, inherited)),
+            );
+            if el.name() != "a" {
+                continue;
+            }
+            let Some(href) = el.attr("href") else {
+                continue;
+            };
+            let trimmed = href.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let ResolvedUrl::Resolved(cleaned) = resolve_and_clean_url(trimmed, &base) {
+                if let Ok(resolved) = Url::parse(&cleaned) {
+                    if !matches!(resolved.scheme(), "http" | "https") {
+                        continue;
+                    }
+                    let norm = normalize_crawl_url(&resolved);
+                    let priority = if parent == LinkPriority::Normal && element.child_elements().any(|n| matches!(n.value(), Node::Element(e) if e.name()=="img" && has_class_token(e,"logo"))) {
+                        LinkPriority::Chrome
+                    } else { parent };
+                    if let Some(&index) = seen.get(&norm) {
+                        links[index].2 = links[index].2.min(priority);
+                    } else {
+                        seen.insert(norm, links.len());
+                        let raw_label = element.text().collect::<String>();
+                        let label = super::normalize_navigation_title(&raw_label)
+                            .or_else(|| {
+                                el.attr("title").and_then(super::normalize_navigation_title)
+                            })
+                            .or_else(|| {
+                                el.attr("aria-label")
+                                    .and_then(super::normalize_navigation_title)
+                            });
+                        links.push((resolved, label, priority));
+                    }
+                }
+            }
+        }
+
+        links.sort_by_key(|link| link.2);
+        links
+    }
+
+    pub(crate) fn satisfies_reveal(&self, options: &super::ExtractOptions) -> bool {
+        let mut doc = self.doc.clone();
+        // Full scope skips gate discovery during rendering. Probe separately
+        // so a missing panel can still request a browser.
+        let scope = match options.scope {
+            ExtractionScope::Full => ExtractionScope::Clean,
+            scope => scope,
+        };
+        let (plan, _, _, survivors) = Self::prune_with_gates(
+            &mut doc,
+            scope,
+            options.reveal,
+            OutputFormat::Markdown,
+            None,
+        );
+        plan.satisfies(options.reveal, &survivors)
+    }
+
+    fn prune_with_gates(
+        doc: &mut Html,
+        mode: ExtractionScope,
+        reveal: RevealPolicy,
+        format: OutputFormat,
+        page_url: Option<&Url>,
+    ) -> (
+        super::ui_gates::DisclosurePlan,
+        NodeId,
+        RenderHints,
+        HashSet<NodeId>,
+    ) {
+        let mut plan = plan_disclosures_and_gates(doc, mode, reveal, format);
+        let rescued_ids: HashSet<NodeId> = plan.rescued_panels.keys().copied().collect();
+        let mut hints = RenderHints::default();
+        let metrics = prune_dom(doc, mode, &rescued_ids, &mut hints, page_url);
+
+        let doc_root_id = doc.root_element().id();
+        let body_id = doc
+            .elements()
+            .find(|(_, el)| el.name() == "body")
+            .map(|(node, _)| node.id())
+            .unwrap_or(doc_root_id);
+        let root_id = match plan.baseline_root_id.filter(|&id| {
+            id == doc_root_id
+                || doc
+                    .tree
+                    .get(id)
+                    .is_some_and(|n| n.ancestors().any(|a| a.id() == doc_root_id))
+        }) {
+            Some(id) if mode == ExtractionScope::Article && id != body_id && id != doc_root_id => {
+                let post_bytes = metrics.get(&id).map_or(0, |m| m.prose_bytes + m.code_bytes);
+                if post_bytes < 100
+                    || post_bytes.saturating_mul(ARTICLE_MIN_BODY_SHARE) < plan.baseline_root_bytes
+                {
+                    let fallback = select_root_id(doc, mode, &metrics);
+                    let fallback_bytes = metrics
+                        .get(&fallback)
+                        .map_or(0, |m| m.prose_bytes + m.code_bytes);
+                    if fallback_bytes > post_bytes.saturating_mul(2) {
+                        fallback
+                    } else {
+                        id
+                    }
+                } else {
+                    id
+                }
+            }
+            Some(id) => id,
+            None => select_root_id(doc, mode, &metrics),
+        };
+        // Narrow on post-prune metrics: the baseline root was chosen while select
+        // options and other detached text still counted as prose.
+        let root_id = if mode == ExtractionScope::Article {
+            narrow_article_root(doc, root_id, &metrics)
+        } else {
+            root_id
+        };
+
+        let surviving_rescued: HashSet<NodeId> = plan
+            .rescued_panels
+            .keys()
+            .copied()
+            .filter(|id| {
+                doc.tree.get(*id).is_some_and(|n| {
+                    (n.id() == root_id || n.ancestors().any(|a| a.id() == root_id))
+                        && n.text().any(|text| {
+                            text.chars().any(|c| {
+                                !c.is_whitespace() && !super::webmcp::is_stripped_control(c)
+                            })
+                        })
+                })
+            })
+            .collect();
+        plan.rescued_panels
+            .retain(|id, _| surviving_rescued.contains(id));
+
+        (plan, root_id, hints, surviving_rescued)
+    }
+
+    fn prune_and_render_with_gates(
+        mut self,
+        mode: ExtractionScope,
+        reveal: RevealPolicy,
+        format: OutputFormat,
+        resources_base: Option<&Url>,
+        render: impl FnOnce(NodeRef<'_>, &HashMap<NodeId, RescuedPanelMeta>, &RenderHints, &mut String),
+    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>, bool) {
+        let (plan, root_id, hints, surviving_rescued) =
+            Self::prune_with_gates(&mut self.doc, mode, reveal, format, resources_base);
+        let reveal_capped = plan.reveal_capped;
+        let ui_gates = finalize_ui_gates(&plan.pending_gates, &surviving_rescued);
+
+        let mut out = String::new();
+        let mut resources = Vec::new();
+        if let Some(root) = self.doc.tree.get(root_id) {
+            if let Some(base) = resources_base {
+                resources = index_resources_in_subtree(&self.doc, root, base);
+            }
+            render(root, &plan.rescued_panels, &hints, &mut out);
+        }
+        (out, resources, ui_gates, reveal_capped)
+    }
+
+    pub(crate) fn into_markdown_with_gates(
+        self,
+        mode: ExtractionScope,
+        reveal: RevealPolicy,
+        base_url: &Url,
+        include_images: bool,
+        include_links: bool,
+    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>, bool) {
+        let opts = super::html_markdown::MarkdownRenderOptions {
+            full: mode == ExtractionScope::Full,
+            base_url,
+            include_images,
+            include_links,
+        };
+        let (raw, resources, ui_gates, reveal_capped) = self.prune_and_render_with_gates(
+            mode,
+            reveal,
+            OutputFormat::Markdown,
+            Some(base_url),
+            |r, rescued, hints, o| {
+                super::html_markdown::render_pruned_dom_to_markdown(r, rescued, hints, opts, o)
+            },
+        );
+        (
+            super::markdown::compact_html_markdown(&raw, opts.full),
+            resources,
+            ui_gates,
+            reveal_capped,
+        )
+    }
+
+    pub(crate) fn into_sanitized_html_fragment(
+        self,
+        base_url: &Url,
+    ) -> (String, Vec<ResourceDescriptor>) {
+        let (html, resources, _, _) = self.prune_and_render_with_gates(
+            ExtractionScope::Clean,
+            RevealPolicy::None,
+            OutputFormat::Html,
+            Some(base_url),
+            |root, _, _, out| serialize_sanitized_html_fragment(root, out),
+        );
+        (html, resources)
+    }
+
+    pub fn into_plain_text(self, mode: ExtractionScope) -> String {
+        self.into_plain_text_with_gates(mode, RevealPolicy::None, None)
+            .0
+    }
+
+    pub(crate) fn into_plain_text_with_gates(
+        self,
+        mode: ExtractionScope,
+        reveal: RevealPolicy,
+        base_url: Option<&Url>,
+    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>, bool) {
+        let (raw, resources, ui_gates, reveal_capped) = self.prune_and_render_with_gates(
+            mode,
+            reveal,
+            OutputFormat::Text,
+            base_url,
+            |r, rescued, hints, o| collect_plain_text(r, false, false, rescued, hints, o),
+        );
+        (
+            normalize_plain_text(&raw),
+            resources,
+            ui_gates,
+            reveal_capped,
+        )
+    }
+
+    pub(crate) fn extract_resources_and_gates(
+        self,
+        mode: ExtractionScope,
+        format: OutputFormat,
+        base_url: &Url,
+    ) -> (Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
+        let (_, resources, ui_gates, _) = self.prune_and_render_with_gates(
+            mode,
+            RevealPolicy::None,
+            format,
+            Some(base_url),
+            |_, _, _, _| {},
+        );
+        (resources, ui_gates)
+    }
+}
+
+const MAX_SHADOW_ROOT_UNWRAPS: usize = 512;
+
+/// Unwraps HTML5 Declarative Shadow DOM `<template shadowrootmode="open|closed">` elements
+/// in-place (deepest first) while leaving ordinary inert `<template>` tags untouched.
+fn unwrap_declarative_shadow_dom(doc: &mut Html) {
+    let mut shadow_templates: Vec<NodeId> = Vec::new();
+    for desc in doc.root_element().descendants() {
+        if shadow_templates.len() >= MAX_SHADOW_ROOT_UNWRAPS {
+            break;
+        }
+        if let Node::Element(el) = desc.value() {
+            if el.name() == "template"
+                && el.attr("shadowrootmode").is_some_and(|mode| {
+                    let m = mode.trim();
+                    m.eq_ignore_ascii_case("open") || m.eq_ignore_ascii_case("closed")
+                })
+            {
+                shadow_templates.push(desc.id());
+            }
+        }
+    }
+    // Process deepest shadow templates first so nested declarative shadow roots unwrap cleanly.
+    for template_id in shadow_templates.into_iter().rev() {
+        let Some(template_ref) = doc.tree.get(template_id) else {
+            continue;
+        };
+        if template_ref.parent().is_none() {
+            continue;
+        }
+        let mut hoist_ids: Vec<NodeId> = Vec::new();
+        for child in template_ref.children() {
+            if matches!(child.value(), Node::Fragment) {
+                hoist_ids.extend(child.children().map(|gc| gc.id()));
+            } else {
+                hoist_ids.push(child.id());
+            }
+        }
+        for child_id in hoist_ids {
+            if child_id == template_id || is_ancestor_or_eq(doc, child_id, template_id) {
+                continue;
+            }
+            if let Some(mut tmpl_mut) = doc.tree.get_mut(template_id) {
+                if tmpl_mut.parent().is_some() {
+                    tmpl_mut.insert_id_before(child_id);
+                }
+            }
+        }
+        if let Some(mut tmpl_mut) = doc.tree.get_mut(template_id) {
+            if tmpl_mut.parent().is_some() {
+                tmpl_mut.detach();
+            }
+        }
+    }
+}
+
+const MAX_REACT_STREAM_OPS: usize = 512;
+
+enum ReactStreamOp {
+    Boundary {
+        target_id: String,
+        source_id: String,
+    },
+    Segment {
+        source_id: String,
+        placeholder_id: String,
+    },
+}
+
+fn is_valid_react_stream_id(id: &str, prefix: &str) -> bool {
+    id.len() > prefix.len()
+        && id.len() <= 64
+        && id.starts_with(prefix)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+}
+
+fn parse_quoted_js_arg(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let quote = *bytes.get(i)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    i += 1;
+    let arg_start = i;
+    while i < bytes.len() && bytes[i] != quote {
+        if bytes[i] == b'\\' || bytes[i] == b'\n' || bytes[i] == b'\r' {
+            return None;
+        }
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let arg = std::str::from_utf8(&bytes[arg_start..i]).ok()?;
+    Some((arg, i + 1))
+}
+
+fn extract_react_stream_ops(script: &str, out: &mut Vec<ReactStreamOp>) {
+    let bytes = script.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() && out.len() < MAX_REACT_STREAM_OPS {
+        // Skip comments and quoted data before recognizing literal calls.
+        if bytes[i..].starts_with(b"//") {
+            i += bytes[i..]
+                .iter()
+                .position(|b| matches!(b, b'\r' | b'\n'))
+                .unwrap_or(bytes.len() - i);
+            continue;
+        }
+        if bytes[i..].starts_with(b"/*") {
+            let Some(end) = script[i + 2..].find("*/") else {
+                break;
+            };
+            i += end + 4;
+            continue;
+        }
+        if matches!(bytes[i], b'\'' | b'"' | b'\x60') {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if b == quote {
+                    break;
+                }
+                if b == b'\\' {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'$' && bytes[i + 1] == b'R' && bytes[i + 3] == b'(' {
+            let kind = bytes[i + 2];
+            let boundary_before = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[i - 1], b'_' | b'$' | b'.'));
+            if boundary_before && matches!(kind, b'C' | b'S') {
+                if let Some((first, mut pos)) = parse_quoted_js_arg(bytes, i + 4) {
+                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if bytes.get(pos) == Some(&b',') {
+                        if let Some((second, mut end)) = parse_quoted_js_arg(bytes, pos + 1) {
+                            while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                                end += 1;
+                            }
+                            if bytes.get(end) == Some(&b')') {
+                                if kind == b'C'
+                                    && is_valid_react_stream_id(first, "B:")
+                                    && is_valid_react_stream_id(second, "S:")
+                                {
+                                    out.push(ReactStreamOp::Boundary {
+                                        target_id: first.to_string(),
+                                        source_id: second.to_string(),
+                                    });
+                                } else if kind == b'S'
+                                    && is_valid_react_stream_id(first, "S:")
+                                    && is_valid_react_stream_id(second, "P:")
+                                {
+                                    out.push(ReactStreamOp::Segment {
+                                        source_id: first.to_string(),
+                                        placeholder_id: second.to_string(),
+                                    });
+                                }
+                                i = end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn is_ancestor_or_eq(doc: &Html, maybe_ancestor: NodeId, node_id: NodeId) -> bool {
+    if maybe_ancestor == node_id {
+        return true;
+    }
+    doc.tree
+        .get(node_id)
+        .is_some_and(|n| n.ancestors().any(|a| a.id() == maybe_ancestor))
+}
+
+/// Reconstructs React 18/19 out-of-order streaming SSR payloads (`$RS("S:x","P:y")` segment splices
+/// and `$RC("B:x","S:y")` Suspense boundary completions) directly in the parsed DOM tree so
+/// streamed content hidden in `<div hidden id="S:...">` templates lands in its real document slot.
+fn resolve_react_streaming_ssr(doc: &mut Html) {
+    let mut ops = Vec::new();
+    for (script, el) in doc.elements() {
+        if el.name() != "script"
+            || el.attr("src").is_some()
+            || !matches!(
+                el.attr("type")
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "" | "module"
+                    | "text/javascript"
+                    | "application/javascript"
+                    | "application/ecmascript"
+                    | "text/ecmascript"
+            )
+        {
+            continue;
+        }
+        if ops.len() >= MAX_REACT_STREAM_OPS {
+            break;
+        }
+        let text: String = script.text().collect();
+        if text.contains("$RC(") || text.contains("$RS(") {
+            extract_react_stream_ops(&text, &mut ops);
+        }
+    }
+    if ops.is_empty() {
+        return;
+    }
+
+    let mut templates: HashMap<String, NodeId> = HashMap::new();
+    let mut sources: HashMap<String, NodeId> = HashMap::new();
+    for desc in doc.root_element().descendants() {
+        let Node::Element(el) = desc.value() else {
+            continue;
+        };
+        let Some(id) = el.attr("id") else {
+            continue;
+        };
+        if el.name() == "template" && (id.starts_with("B:") || id.starts_with("P:")) {
+            templates.entry(id.to_string()).or_insert(desc.id());
+        } else if el.name() == "div" && el.attr("hidden").is_some() && id.starts_with("S:") {
+            sources.entry(id.to_string()).or_insert(desc.id());
+        }
+    }
+    if templates.is_empty() || sources.is_empty() {
+        return;
+    }
+
+    let mut consumed_sources: HashSet<NodeId> = HashSet::new();
+    for op in ops {
+        let (target_key, source_key, is_boundary) = match &op {
+            ReactStreamOp::Boundary {
+                target_id,
+                source_id,
+            } => (target_id.as_str(), source_id.as_str(), true),
+            ReactStreamOp::Segment {
+                source_id,
+                placeholder_id,
+            } => (placeholder_id.as_str(), source_id.as_str(), false),
+        };
+        let (Some(&target_id), Some(&source_id)) =
+            (templates.get(target_key), sources.get(source_key))
+        else {
+            continue;
+        };
+        if !consumed_sources.insert(source_id) {
+            continue;
+        }
+        let target_attached = doc
+            .tree
+            .get(target_id)
+            .is_some_and(|n| n.parent().is_some());
+        let source_attached = doc
+            .tree
+            .get(source_id)
+            .is_some_and(|n| n.parent().is_some());
+        if !target_attached
+            || !source_attached
+            || is_ancestor_or_eq(doc, source_id, target_id)
+            || is_ancestor_or_eq(doc, target_id, source_id)
+        {
+            continue;
+        }
+
+        let children: Vec<NodeId> = doc
+            .tree
+            .get(source_id)
+            .map(|n| n.children().map(|c| c.id()).collect())
+            .unwrap_or_default();
+
+        let fallback_ids: Vec<NodeId> = if is_boundary {
+            let mut collected = Vec::new();
+            let mut found_close = false;
+            let mut depth = 0usize;
+            let mut cursor = doc.tree.get(target_id);
+            while let Some(node) = cursor {
+                if let Node::Comment(comment) = node.value() {
+                    let data = comment.comment.as_ref();
+                    if data == "/$" || data == "/&" {
+                        if depth == 0 {
+                            found_close = true;
+                            break;
+                        }
+                        depth -= 1;
+                    } else if matches!(data, "$" | "$?" | "$~" | "$!" | "&") {
+                        depth += 1;
+                    }
+                }
+                collected.push(node.id());
+                cursor = node.next_sibling();
+            }
+            if found_close {
+                collected
+            } else {
+                vec![target_id]
+            }
+        } else {
+            vec![target_id]
+        };
+
+        for child_id in children {
+            if let Some(mut target_mut) = doc.tree.get_mut(target_id) {
+                target_mut.insert_id_before(child_id);
+            }
+        }
+        detach_nodes(doc, fallback_ids);
+        if let Some(mut src_mut) = doc.tree.get_mut(source_id) {
+            if src_mut.parent().is_some() {
+                src_mut.detach();
+            }
+        }
+    }
+}
+
+fn is_spa_root(el: &Element) -> bool {
+    if el.name() == "app-root"
+        || el.attr("data-reactroot").is_some()
+        || el.attr("data-sveltekit-preload-data").is_some()
+    {
+        return true;
+    }
+    matches!(el.attr("id"), Some("root" | "app" | "__next" | "__nuxt"))
+}
+
+pub(super) fn has_role_token(el: &Element, roles: &[&str]) -> bool {
+    el.attr("role")
+        .is_some_and(|r| r.split_ascii_whitespace().any(|tok| eq_any_ci(tok, roles)))
+}
+
+pub(crate) fn is_landmark_element(el: &Element) -> bool {
+    is_main_landmark(el) || el.name() == "article"
+}
+
+pub(crate) fn is_inert_tag(tag: &str) -> bool {
+    matches!(tag, "script" | "style" | "noscript" | "template")
+}
+
+pub(crate) fn is_heading_tag(tag: &str) -> bool {
+    matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+pub(crate) fn body_or_root_id(doc: &Html) -> NodeId {
+    doc.elements()
+        .find_map(|(node, el)| (el.name() == "body").then_some(node.id()))
+        .unwrap_or_else(|| doc.root_element().id())
+}
+
+pub(crate) fn is_math_container(el: &Element) -> bool {
+    el.name() == "math"
+        || el.attr("class").is_some_and(|c| {
+            c.split_whitespace()
+                .any(|t| eq_any_ci(t, &["katex", "katex-mathml", "mjx-container", "MathJax"]))
+        })
+}
+
+pub(crate) fn has_h1_descendant(node: NodeRef<'_>) -> bool {
+    node.descendants()
+        .any(|d| matches!(d.value(), Node::Element(e) if e.name() == "h1"))
+}
+
+pub(crate) fn doc_has_content_landmark(doc: &Html) -> bool {
+    doc.elements().any(|(_, el)| is_landmark_element(el))
+}
+
+const MAX_HTML_SERIALIZE_DEPTH: usize = 96;
+
+/// Minimal iterative HTML serializer for browser-revealed panel fragments after `prune_dom`.
+fn serialize_sanitized_html_fragment(root: NodeRef<'_>, out: &mut String) {
+    enum Step<'a> {
+        Enter { node: NodeRef<'a>, depth: usize },
+        Close(&'a str),
+    }
+
+    let mut stack = vec![Step::Enter {
+        node: root,
+        depth: 0,
+    }];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Close(tag) => {
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+            }
+            Step::Enter { node, depth } => match node.value() {
+                Node::Text(text) => push_escaped_text(text, out),
+                Node::Element(el) => {
+                    let tag = el.name();
+                    if is_inert_tag(tag) || matches!(tag, "track" | "head" | "meta" | "link") {
+                        continue;
+                    }
+                    let emit_tag =
+                        !matches!(tag, "html" | "body") && depth < MAX_HTML_SERIALIZE_DEPTH;
+                    if emit_tag {
+                        out.push('<');
+                        out.push_str(tag);
+                        for (name, val) in el.attrs() {
+                            if matches!(
+                                name,
+                                "href"
+                                    | "src"
+                                    | "alt"
+                                    | "title"
+                                    | "colspan"
+                                    | "rowspan"
+                                    | "lang"
+                                    | "dir"
+                                    | "role"
+                            ) {
+                                out.push(' ');
+                                out.push_str(name);
+                                out.push_str("=\"");
+                                push_escaped_attr(val, out);
+                                out.push('"');
+                            }
+                        }
+                        out.push('>');
+                        if is_void_element(tag) {
+                            continue;
+                        }
+                        stack.push(Step::Close(tag));
+                    }
+                    let next_depth = if emit_tag { depth + 1 } else { depth };
+                    for child in node.children().rev() {
+                        stack.push(Step::Enter {
+                            node: child,
+                            depth: next_depth,
+                        });
+                    }
+                }
+                _ => {
+                    for child in node.children().rev() {
+                        stack.push(Step::Enter { node: child, depth });
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn is_void_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn push_escaped_text(text: &str, out: &mut String) {
+    push_escaped(text, false, out);
+}
+
+fn push_escaped_attr(val: &str, out: &mut String) {
+    push_escaped(val, true, out);
+}
+
+fn push_escaped(val: &str, escape_quote: bool, out: &mut String) {
+    for ch in val.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' if escape_quote => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
