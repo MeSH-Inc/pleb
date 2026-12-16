@@ -2941,20 +2941,6 @@ impl<'a> FindRegion<'a> {
             span_range: 0..0,
         }
     }
-
-    fn normalized_section_label(&self) -> Option<String> {
-        let raw = self.raw_label.as_deref()?;
-        let mut label = normalize_heading_label(raw);
-        if label.is_empty() {
-            return None;
-        }
-        if let Some((byte_idx, _)) = label.char_indices().nth(MAX_FIND_SECTION_CHARS) {
-            let cut = label[..byte_idx].trim_end().len();
-            label.truncate(cut);
-            label.push('…');
-        }
-        Some(label)
-    }
 }
 
 fn trimmed_slice_with_start(content: &str, start: usize, end: usize) -> (&str, usize) {
@@ -2975,10 +2961,11 @@ fn trimmed_slice_with_start(content: &str, start: usize, end: usize) -> (&str, u
     (trimmed, start + lead)
 }
 
-/// Compute the last region index inside each heading's subtree in O(R) using a
-/// monotonic heading-level stack.
-fn compute_heading_subtree_ends(regions: &[FindRegion<'_>]) -> Vec<usize> {
+/// Compute each heading's subtree end index and immediate enclosing heading index
+/// in O(R) using a monotonic heading-level stack.
+fn compute_heading_hierarchy(regions: &[FindRegion<'_>]) -> (Vec<usize>, Vec<Option<usize>>) {
     let mut subtree_end: Vec<usize> = (0..regions.len()).collect();
+    let mut parent: Vec<Option<usize>> = vec![None; regions.len()];
     let mut stack: Vec<usize> = Vec::new();
     for (idx, region) in regions.iter().enumerate() {
         if !region.is_heading {
@@ -2994,6 +2981,7 @@ fn compute_heading_subtree_ends(regions: &[FindRegion<'_>]) -> Vec<usize> {
             let open = stack.pop().unwrap();
             subtree_end[open] = idx - 1;
         }
+        parent[idx] = stack.last().copied();
         stack.push(idx);
     }
     if let Some(last_idx) = regions.len().checked_sub(1) {
@@ -3001,7 +2989,65 @@ fn compute_heading_subtree_ends(regions: &[FindRegion<'_>]) -> Vec<usize> {
             subtree_end[open] = last_idx;
         }
     }
-    subtree_end
+    (subtree_end, parent)
+}
+
+fn enclosing_context_heading(
+    regions: &[FindRegion<'_>],
+    parents: &[Option<usize>],
+    r_idx: usize,
+) -> Option<usize> {
+    let r = regions.get(r_idx)?;
+    if !r.is_heading {
+        return None;
+    }
+    let p_idx = parents.get(r_idx).copied().flatten()?;
+    (regions[p_idx].is_heading && regions[p_idx].level >= 2 && !regions[p_idx].heading.is_empty())
+        .then_some(p_idx)
+}
+
+fn truncate_find_label(label: &str, max_chars: usize) -> String {
+    if let Some((byte_idx, _)) = label.char_indices().nth(max_chars) {
+        let cut = label[..byte_idx].trim_end().len();
+        let mut out = label[..cut].to_string();
+        out.push('…');
+        out
+    } else {
+        label.to_string()
+    }
+}
+
+fn find_section_label_with_parent(
+    regions: &[FindRegion<'_>],
+    parents: &[Option<usize>],
+    r_idx: usize,
+) -> Option<String> {
+    let leaf_raw = regions[r_idx].raw_label.as_deref()?;
+    let leaf = normalize_heading_label(leaf_raw);
+    if leaf.is_empty() {
+        return None;
+    }
+    if let Some(p_idx) = enclosing_context_heading(regions, parents, r_idx) {
+        if let Some(parent_raw) = regions[p_idx].raw_label.as_deref() {
+            let parent = normalize_heading_label(parent_raw);
+            if !parent.is_empty() && !leaf.starts_with(&parent) {
+                let sep = " > ";
+                if parent.chars().count() + sep.len() + leaf.chars().count()
+                    <= MAX_FIND_SECTION_CHARS
+                {
+                    return Some(format!("{parent}{sep}{leaf}"));
+                }
+                let parent_budget = (MAX_FIND_SECTION_CHARS / 2).saturating_sub(sep.len());
+                let p_short = truncate_find_label(&parent, parent_budget);
+                let leaf_budget = MAX_FIND_SECTION_CHARS
+                    .saturating_sub(p_short.chars().count() + sep.len())
+                    .max(12);
+                let l_short = truncate_find_label(&leaf, leaf_budget);
+                return Some(format!("{p_short}{sep}{l_short}"));
+            }
+        }
+    }
+    Some(truncate_find_label(&leaf, MAX_FIND_SECTION_CHARS))
 }
 
 /// Whole-document case-insensitive exact phrase search (`--find`).
@@ -3117,7 +3163,7 @@ pub(super) fn apply_find(
         &raw[..trimmed_len]
     };
 
-    let subtree_ends = compute_heading_subtree_ends(&regions);
+    let (subtree_ends, parents) = compute_heading_hierarchy(&regions);
 
     if total_matches == 1 {
         let r_idx = regions
@@ -3135,7 +3181,7 @@ pub(super) fn apply_find(
             defined_refs,
         );
         let single_match = super::FindMatch {
-            section: regions[r_idx].normalized_section_label(),
+            section: find_section_label_with_parent(&regions, &parents, r_idx),
             snippet,
         };
         let mut last_r = if regions[r_idx].is_heading && regions[r_idx].body.is_empty() {
@@ -3151,7 +3197,14 @@ pub(super) fn apply_find(
         let rel_span = (span.0 - slice_start, span.1 - slice_start);
         let (out_content, expanded, out_truncated) =
             if fits_safely(expanded_text, budget, is_markdown) {
-                (expanded_text.to_string(), true, false)
+                let with_parent = enclosing_context_heading(&regions, &parents, r_idx)
+                    .map(|p_idx| format!("{}\n\n{expanded_text}", regions[p_idx].heading))
+                    .filter(|candidate| fits_safely(candidate, budget, is_markdown));
+                (
+                    with_parent.unwrap_or_else(|| expanded_text.to_string()),
+                    true,
+                    false,
+                )
             } else {
                 let trimmed = bounded_single_match_region(
                     regions[r_idx].heading,
@@ -3182,7 +3235,7 @@ pub(super) fn apply_find(
     // Normalize heading labels lazily ONLY for matching regions.
     let matching_sections: Vec<Option<String>> = matching_region_indices
         .iter()
-        .map(|&idx| regions[idx].normalized_section_label())
+        .map(|&idx| find_section_label_with_parent(&regions, &parents, idx))
         .collect();
 
     // Count matching named sections by region index so duplicate heading names count distinctly.
@@ -3243,18 +3296,18 @@ pub(super) fn apply_find(
     // 1) Try returning all unique matching sections in document order in O(R + M),
     //    merging overlapping/cross-section intervals and extending the running end
     //    for every hit whose start falls inside the covered range.
-    let mut section_parts: Vec<&str> = Vec::new();
+    let mut section_intervals: Vec<(usize, usize, &str)> = Vec::new();
     let mut section_bytes = 0usize;
     let mut sections_fit = true;
     let mut current_interval: Option<(usize, usize, usize)> = None;
     let mut flush_interval = |first_r: usize, last_r: usize, min_end: usize| -> bool {
         let part = region_slice(regions[first_r].start, regions[last_r].end, min_end);
-        let sep = if section_parts.is_empty() { 0 } else { 2 };
+        let sep = if section_intervals.is_empty() { 0 } else { 2 };
         section_bytes = section_bytes.saturating_add(sep + part.len());
         if section_bytes > budget {
             return false;
         }
-        section_parts.push(part);
+        section_intervals.push((first_r, last_r, part));
         true
     };
     for (m_pos, &r_idx) in matching_region_indices.iter().enumerate() {
@@ -3311,7 +3364,31 @@ pub(super) fn apply_find(
     };
 
     if sections_fit {
-        let joined_sections = section_parts.join("\n\n");
+        let mut with_parents: Vec<&str> = Vec::with_capacity(section_intervals.len() * 2);
+        let mut emitted_parents: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        for &(first_r, last_r, part) in &section_intervals {
+            if let Some(p_idx) = enclosing_context_heading(&regions, &parents, first_r) {
+                if !emitted_parents.contains(&p_idx) {
+                    emitted_parents.insert(p_idx);
+                    with_parents.push(regions[p_idx].heading);
+                }
+            }
+            for covered in first_r..=last_r {
+                emitted_parents.insert(covered);
+            }
+            with_parents.push(part);
+        }
+        let joined_with_parents = with_parents.join("\n\n");
+        let joined_sections = if fits_safely(&joined_with_parents, budget, is_markdown) {
+            joined_with_parents
+        } else {
+            section_intervals
+                .iter()
+                .map(|&(_, _, part)| part)
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
         if fits_safely(&joined_sections, budget, is_markdown) {
             return outcome(
                 joined_sections,
@@ -3325,7 +3402,7 @@ pub(super) fn apply_find(
 
     // 2) Try returning all unique matching subblocks in O(blocks + spans) by intersecting
     //    subblock byte ranges against the already-computed global `all_spans` slice.
-    let mut block_parts: Vec<String> = Vec::new();
+    let mut block_parts: Vec<(usize, String)> = Vec::new();
     let mut block_bytes = 0usize;
     let mut blocks_fit = true;
     for &r_idx in &matching_region_indices {
@@ -3390,11 +3467,33 @@ pub(super) fn apply_find(
                 blocks_fit = false;
                 break;
             }
-            block_parts.push(part);
+            block_parts.push((r_idx, part));
         }
     }
     if blocks_fit {
-        let joined_blocks = block_parts.join("\n\n");
+        let mut with_parents: Vec<&str> = Vec::with_capacity(block_parts.len() * 2);
+        let mut emitted_parents: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        for (r_idx, part) in &block_parts {
+            if let Some(p_idx) = enclosing_context_heading(&regions, &parents, *r_idx) {
+                if !emitted_parents.contains(&p_idx) {
+                    emitted_parents.insert(p_idx);
+                    with_parents.push(regions[p_idx].heading);
+                }
+            }
+            emitted_parents.insert(*r_idx);
+            with_parents.push(part.as_str());
+        }
+        let joined_with_parents = with_parents.join("\n\n");
+        let joined_blocks = if fits_safely(&joined_with_parents, budget, is_markdown) {
+            joined_with_parents
+        } else {
+            block_parts
+                .iter()
+                .map(|(_, part)| part.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
         if !joined_blocks.is_empty() && fits_safely(&joined_blocks, budget, is_markdown) {
             return outcome(
                 joined_blocks,
@@ -8712,5 +8811,121 @@ fn round10_exact_snippet_budgeting_and_inline_code_snippet_protection() {
             && prose_reextracted.content.contains("handlers[j](payload)"),
         "re-extracting straddled inline-code snippets lost payload:\n{}",
         prose_reextracted.content
+    );
+}
+
+#[test]
+fn find_surfaces_enclosing_parent_heading_context_and_respects_budget() {
+    let md = "\
+# Struct HashMap
+
+## Methods
+
+### impl<K, V> HashMap<K, V>
+
+#### fn reserve(&mut self, additional: usize)
+
+Reserves capacity for at least `additional` more elements.
+
+#### fn try_reserve(&mut self, additional: usize)
+
+Tries to reserve capacity without aborting on OOM.
+
+### impl<K, V> Extend<(K, V)> for HashMap<K, V>
+
+#### fn extend_reserve(&mut self, additional: usize)
+
+Reserves space before extending the map with unique_marker_extend.
+
+## Flat Overview
+
+Top-level section mentioning flat_only_marker once.
+";
+
+    // 1. Single match in deep subsection includes enclosing level>=2 parent heading and parent > leaf label.
+    let single = apply_find(
+        md,
+        "unique_marker_extend",
+        super::ExtractionScope::Clean,
+        true,
+        Some(4096),
+        false,
+    );
+    assert!(single.result.expanded);
+    assert!(!single.truncated);
+    assert!(
+        single.content.starts_with(
+            "### impl<K, V> Extend<(K, V)> for HashMap<K, V>\n\n#### fn extend_reserve"
+        ),
+        "expected enclosing impl heading above expanded leaf:\n{}",
+        single.content
+    );
+    assert_eq!(
+        single.result.matches[0].section.as_deref(),
+        Some("impl<K, V> Extend<(K, V)> for HashMap<K, V> > fn extend_reserve(&mut self, additional: usize)")
+    );
+
+    // 2. Multi-match across sibling methods deduplicates shared parent heading and surfaces distinct impl blocks.
+    let multi = apply_find(
+        md,
+        "reserve",
+        super::ExtractionScope::Clean,
+        true,
+        Some(4096),
+        false,
+    );
+    assert!(multi.result.expanded);
+    assert!(!multi.truncated);
+    assert_eq!(
+        multi
+            .content
+            .matches("### impl<K, V> HashMap<K, V>")
+            .count(),
+        1,
+        "shared parent heading should appear once:\n{}",
+        multi.content
+    );
+    assert_eq!(
+        multi
+            .content
+            .matches("### impl<K, V> Extend<(K, V)> for HashMap<K, V>")
+            .count(),
+        1,
+        "distinct parent heading should appear once:\n{}",
+        multi.content
+    );
+
+    // 3. Tight budget where leaf fits without parent gracefully omits parent without truncating.
+    let leaf_only = "#### fn extend_reserve(&mut self, additional: usize)\n\nReserves space before extending the map with unique_marker_extend.";
+    let tight = apply_find(
+        md,
+        "unique_marker_extend",
+        super::ExtractionScope::Clean,
+        true,
+        Some(leaf_only.len() + 4),
+        false,
+    );
+    assert!(tight.result.expanded, "{}", tight.content);
+    assert!(!tight.truncated, "{}", tight.content);
+    assert!(tight.content.contains("unique_marker_extend"));
+    assert!(tight.content.len() <= leaf_only.len() + 4);
+
+    // 4. Flat ## under # H1 does not prepend redundant H1 document title.
+    let flat = apply_find(
+        md,
+        "flat_only_marker",
+        super::ExtractionScope::Clean,
+        true,
+        Some(4096),
+        false,
+    );
+    assert!(
+        !flat.content.contains("# Struct HashMap"),
+        "{}",
+        flat.content
+    );
+    assert_eq!(
+        flat.result.matches[0].section.as_deref(),
+        Some("Flat Overview")
     );
 }
