@@ -467,6 +467,44 @@ pub async fn crawl(
     options: CrawlOptions,
 ) -> Result<CrawlResult> {
     let start = Instant::now();
+    let result = crawl_inner(ctx, start_url, options, start).await;
+    match &result {
+        Ok(res) => crate::stats::record_for_context(
+            ctx,
+            crate::stats::StatsEvent::Crawl {
+                surface: ctx.config.caller_surface,
+                ok: true,
+                pages_crawled: res.pages.len() as u64,
+                pages_failed: res.failed_pages.len() as u64,
+                urls_discovered: res.urls_discovered as u64,
+                sitemaps_fetched: res.sitemaps_fetched as u64,
+                output_bytes: res.output_bytes as u64,
+                timing_ms: res.timing_ms,
+            },
+        ),
+        Err(_) => crate::stats::record_for_context(
+            ctx,
+            crate::stats::StatsEvent::Crawl {
+                surface: ctx.config.caller_surface,
+                ok: false,
+                pages_crawled: 0,
+                pages_failed: 0,
+                urls_discovered: 0,
+                sitemaps_fetched: 0,
+                output_bytes: 0,
+                timing_ms: start.elapsed().as_millis() as u64,
+            },
+        ),
+    }
+    result
+}
+
+async fn crawl_inner(
+    ctx: &RuntimeContext,
+    start_url: &str,
+    options: CrawlOptions,
+    start: Instant,
+) -> Result<CrawlResult> {
     let mut parsed = Url::parse(start_url)?;
     parsed.set_fragment(None);
     let start_url = parsed.as_str();
@@ -1252,6 +1290,40 @@ pub struct MapResult {
 
 pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> Result<MapResult> {
     let start = Instant::now();
+    let result = map_inner(ctx, start_url, options, start).await;
+    match &result {
+        Ok(res) => crate::stats::record_for_context(
+            ctx,
+            crate::stats::StatsEvent::Map {
+                surface: ctx.config.caller_surface,
+                ok: true,
+                urls_found: res.urls.len() as u64,
+                from_sitemap: res.from_sitemap as u64,
+                pages_attempted: res.pages_attempted as u64,
+                timing_ms: res.timing_ms,
+            },
+        ),
+        Err(_) => crate::stats::record_for_context(
+            ctx,
+            crate::stats::StatsEvent::Map {
+                surface: ctx.config.caller_surface,
+                ok: false,
+                urls_found: 0,
+                from_sitemap: 0,
+                pages_attempted: 0,
+                timing_ms: start.elapsed().as_millis() as u64,
+            },
+        ),
+    }
+    result
+}
+
+async fn map_inner(
+    ctx: &RuntimeContext,
+    start_url: &str,
+    options: MapOptions,
+    start: Instant,
+) -> Result<MapResult> {
     let mut parsed = Url::parse(start_url)?;
     parsed.set_fragment(None);
     let start_url = parsed.as_str();

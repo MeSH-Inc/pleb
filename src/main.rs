@@ -30,9 +30,11 @@ use pleb::arguments::{Surface, ValidationContext};
 use pleb::auth;
 use pleb::cli::{
     AuthAction, Cli, Command, DaemonAction, ExtractCommandLine, FetchCommandLine, GlobalArguments,
-    HookAction, SessionAction, SkillAction,
+    HookAction, SessionAction, SkillAction, StatsAction,
 };
-use pleb::context::{clear_state_dir, default_state_dir, RuntimeConfig, RuntimeContext};
+use pleb::context::{
+    clear_state_dir, default_state_dir, CallerSurface, RuntimeConfig, RuntimeContext,
+};
 use pleb::crawl;
 #[cfg(unix)]
 use pleb::daemon;
@@ -187,6 +189,7 @@ fn build_runtime_config(command: &Command, global: &GlobalArguments) -> RuntimeC
     {
         config.mcp_public_only = *public_only;
         config.mcp_profile = *profile;
+        config.caller_surface = CallerSurface::Mcp;
     }
     config
 }
@@ -303,6 +306,43 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
             command: Command::Auth { action },
         })),
         Command::Auth { action } => SyncDispatch::Done(run_sync_auth(action, &config, quiet, json)),
+        Command::Stats {
+            action,
+            since,
+            month,
+            daily,
+            section,
+            provider,
+            refresh,
+        } => {
+            if refresh && action.is_none() {
+                SyncDispatch::Async(Box::new(Cli {
+                    global: cli.global,
+                    command: Command::Stats {
+                        action,
+                        since,
+                        month,
+                        daily,
+                        section,
+                        provider,
+                        refresh,
+                    },
+                }))
+            } else {
+                SyncDispatch::Done(run_sync_stats(
+                    &config.state_dir,
+                    action,
+                    since,
+                    month,
+                    daily,
+                    section,
+                    provider,
+                    refresh,
+                    quiet,
+                    json,
+                ))
+            }
+        }
         other => SyncDispatch::Async(Box::new(Cli {
             global: cli.global,
             command: other,
@@ -511,6 +551,24 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         }
         Command::Skill { .. } | Command::Setup { .. } | Command::Hook { .. } => {
             unreachable!("sync commands are dispatched before runtime startup")
+        }
+        Command::Stats {
+            action,
+            since,
+            month,
+            daily,
+            section,
+            provider,
+            refresh,
+        } => {
+            if action.is_some() || !refresh {
+                unreachable!("non-refresh stats commands are dispatched before runtime startup")
+            }
+            let query = build_stats_query(since, month, daily, section, provider)?;
+            let ctx =
+                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
+            search::refresh_stale_budgets(&ctx, &search::UsageEndpoints::default(), true).await;
+            emit_stats_query(&ctx.config.state_dir, &query, json)
         }
         Command::Mcp { public_only, .. } => {
             if public_only && config.proxy.is_active() {
@@ -1216,7 +1274,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             };
             let extract_opts = &plan.options;
 
-            let offline = fetch::extract_offline_bytes(
+            let raw_byte_len = raw_bytes.len() as u64;
+            let input_is_pdf = initial_content_type.to_ascii_lowercase().contains("pdf");
+            let offline = match fetch::extract_offline_bytes(
                 &raw_bytes,
                 &parsed_url,
                 initial_content_type,
@@ -1226,16 +1286,34 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 config.pdf_worker_executable.as_deref(),
             )
             .await
-            .map_err(|err| match err {
-                fetch::OfflineExtractError::UnsupportedContent(message) => CliError {
-                    message,
-                    kind: "unsupported_content_type",
-                    hint: None,
-                    block_reason: None,
-                    exit_code: 5,
-                },
-                fetch::OfflineExtractError::Extract(e) => CliError::runtime("extract_error", e),
-            })?;
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    pleb::stats::record_event(
+                        &config.state_dir,
+                        pleb::stats::StatsEvent::Extract {
+                            surface: CallerSurface::Cli,
+                            ok: false,
+                            pdf: input_is_pdf,
+                            raw_bytes: raw_byte_len,
+                            output_bytes: 0,
+                            timing_ms: start.elapsed().as_millis() as u64,
+                        },
+                    );
+                    return Err(match err {
+                        fetch::OfflineExtractError::UnsupportedContent(message) => CliError {
+                            message,
+                            kind: "unsupported_content_type",
+                            hint: None,
+                            block_reason: None,
+                            exit_code: 5,
+                        },
+                        fetch::OfflineExtractError::Extract(e) => {
+                            CliError::runtime("extract_error", e)
+                        }
+                    });
+                }
+            };
             let fetch::OfflineExtractResult {
                 document: mut doc,
                 content_type,
@@ -1255,6 +1333,17 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 doc.feed_ends = None;
             }
             let content_bytes = doc.content.len();
+            pleb::stats::record_event(
+                &config.state_dir,
+                pleb::stats::StatsEvent::Extract {
+                    surface: CallerSurface::Cli,
+                    ok: true,
+                    pdf: input_is_pdf || content_type.to_ascii_lowercase().contains("pdf"),
+                    raw_bytes: raw_byte_len,
+                    output_bytes: content_bytes as u64,
+                    timing_ms,
+                },
+            );
 
             if json {
                 let payload = ExtractOutput {
@@ -1521,6 +1610,122 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn build_stats_query(
+    since: Option<String>,
+    month: Option<String>,
+    daily: bool,
+    section: Option<pleb::stats::StatsSection>,
+    provider: Option<search::ConcreteProvider>,
+) -> Result<pleb::stats::StatsQuery, CliError> {
+    let window = match (since, month) {
+        (Some(raw), None) => pleb::stats::StatsWindow::parse_since(&raw)
+            .map_err(|e| CliError::invalid_input(e.to_string()))?,
+        (None, Some(raw)) => pleb::stats::StatsWindow::parse_month(&raw)
+            .map_err(|e| CliError::invalid_input(e.to_string()))?,
+        (None, None) => pleb::stats::StatsWindow::default(),
+        (Some(_), Some(_)) => {
+            return Err(CliError::invalid_input(
+                "--since cannot be combined with --month",
+            ));
+        }
+    };
+    let effective_section = match (section, provider) {
+        (Some(sec), Some(_))
+            if !matches!(
+                sec,
+                pleb::stats::StatsSection::All | pleb::stats::StatsSection::Search
+            ) =>
+        {
+            return Err(CliError::invalid_input(
+                "--provider can only be used with --section search or --section all",
+            ));
+        }
+        (Some(sec), _) => sec,
+        (None, Some(_)) => pleb::stats::StatsSection::Search,
+        (None, None) => pleb::stats::StatsSection::All,
+    };
+    Ok(pleb::stats::StatsQuery {
+        window,
+        daily,
+        section: effective_section,
+        provider: provider.map(|p| p.as_str().to_string()),
+    })
+}
+
+fn emit_stats_query(
+    state_dir: &Path,
+    query: &pleb::stats::StatsQuery,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    let report = pleb::stats::query_stats(state_dir, query)
+        .map_err(|e| CliError::runtime("stats_error", e))?;
+    if json {
+        print_json(&report)?;
+    } else {
+        print!("{}", pleb::stats::format_stats_report(&report));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sync_stats(
+    state_dir: &Path,
+    action: Option<StatsAction>,
+    since: Option<String>,
+    month: Option<String>,
+    daily: bool,
+    section: Option<pleb::stats::StatsSection>,
+    provider: Option<search::ConcreteProvider>,
+    refresh: bool,
+    quiet: bool,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    if let Some(StatsAction::Reset { before }) = action {
+        if since.is_some()
+            || month.is_some()
+            || daily
+            || section.is_some()
+            || provider.is_some()
+            || refresh
+        {
+            return Err(CliError::invalid_input(
+                "query flags cannot be combined with `pleb stats reset`",
+            ));
+        }
+        let validated_before = match before.as_deref() {
+            Some(raw) => {
+                Some(pleb::stats::validate_month_arg(raw).map_err(CliError::invalid_input)?)
+            }
+            None => None,
+        };
+        let outcome = pleb::stats::reset_stats(state_dir, validated_before.as_deref())
+            .map_err(|e| CliError::runtime("stats_error", e))?;
+        if json {
+            print_json(&outcome)?;
+        } else if !quiet {
+            if outcome.cleared_all {
+                if outcome.months_removed.is_empty() && !outcome.journal_cleared {
+                    println!("No usage stats to clear.");
+                } else {
+                    println!(
+                        "Cleared usage stats ({} month file(s) removed).",
+                        outcome.months_removed.len()
+                    );
+                }
+            } else if let Some(ref cutoff) = outcome.before {
+                println!(
+                    "Pruned {} month file(s) before {cutoff}.",
+                    outcome.months_removed.len()
+                );
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let query = build_stats_query(since, month, daily, section, provider)?;
+    emit_stats_query(state_dir, &query, json)
 }
 
 #[cfg(test)]

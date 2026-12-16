@@ -87,4 +87,6 @@ pub mod search;
 #[doc(hidden)]
 pub mod setup;
 #[doc(hidden)]
+pub mod stats;
+#[doc(hidden)]
 pub mod transport;

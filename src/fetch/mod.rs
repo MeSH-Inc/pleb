@@ -787,6 +787,7 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
 pub struct FetchedNavigationDocument {
     pub output: FetchOutput,
     pub discovered_links_with_titles: NavigationLinks,
+    pub(crate) raw_bytes: usize,
 }
 
 /// Shared acquisition entry point for multi-page exploration (`crawl`/`map`).
@@ -1399,11 +1400,17 @@ pub async fn fetch_target(
     let is_axtree = options.extract.format == OutputFormat::Axtree;
     validate_axtree_prereqs(ctx, options, is_axtree)?;
 
+    let surgical = crate::stats::SurgicalFlags {
+        focus: options.extract.focus.is_some(),
+        sections: !options.extract.sections.is_empty(),
+        find: options.extract.find.is_some(),
+        outline: options.extract.outline,
+        offset: options.extract.offset > 0,
+    };
+
     let result = match target {
         FetchTarget::Navigate(ref url) => {
-            fetch_navigated_with_links(ctx, url, options, is_axtree, start, false)
-                .await
-                .map(|nav| nav.output)
+            fetch_navigated_with_links(ctx, url, options, is_axtree, start, false).await
         }
         FetchTarget::AttachCdp {
             ref expected_origin,
@@ -1417,6 +1424,50 @@ pub async fn fetch_target(
             fetch_attached_cdp(ctx, expected_origin.as_deref(), options, is_axtree, start).await
         }
     };
+    match &result {
+        Ok(nav) => {
+            let out = &nav.output;
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::Fetch {
+                    surface: ctx.config.caller_surface,
+                    ok: true,
+                    raw: false,
+                    staged: false,
+                    strategy: Some(out.strategy.clone()),
+                    cached: out.cached,
+                    escalated: out.escalated,
+                    outcome: Some(crate::stats::content_outcome_kind(out.content_outcome)),
+                    error_kind: None,
+                    raw_bytes: nav.raw_bytes as u64,
+                    output_bytes: out.content_bytes as u64,
+                    timing_ms: out.timing_ms,
+                    surgical,
+                },
+            );
+        }
+        Err(err) => {
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::Fetch {
+                    surface: ctx.config.caller_surface,
+                    ok: false,
+                    raw: false,
+                    staged: false,
+                    strategy: None,
+                    cached: false,
+                    escalated: false,
+                    outcome: None,
+                    error_kind: Some(crate::stats::fetch_error_kind(err).to_string()),
+                    raw_bytes: 0,
+                    output_bytes: 0,
+                    timing_ms: start.elapsed().as_millis() as u64,
+                    surgical,
+                },
+            );
+        }
+    }
+    let result = result.map(|nav| nav.output);
     if ctx.is_authenticated() {
         result.map_err(sanitize_authenticated_error)
     } else {
@@ -1430,7 +1481,7 @@ async fn fetch_attached_cdp(
     options: &FetchOptions,
     is_axtree: bool,
     start: Instant,
-) -> std::result::Result<FetchOutput, FetchError> {
+) -> std::result::Result<FetchedNavigationDocument, FetchError> {
     if options.scroll_steps > 0 {
         return Err(FetchError::CdpUnavailable(
             "--no-navigate is passive and cannot be combined with --scroll".to_string(),
@@ -1499,7 +1550,6 @@ async fn fetch_attached_cdp(
         false,
     )
     .await
-    .map(|nav| nav.output)
 }
 
 fn static_reveal_can_escalate(error: &FetchError) -> bool {
@@ -1627,9 +1677,11 @@ async fn fetch_navigated_with_links(
             )
             .await?
             {
+                let raw_bytes = output.content_bytes;
                 return Ok(FetchedNavigationDocument {
                     output,
                     discovered_links_with_titles,
+                    raw_bytes,
                 });
             }
         }
@@ -1819,6 +1871,7 @@ async fn extract_and_finalize_page_with_links(
         }
         pdf_res.document.warning = warning;
         page.content_outcome = pdf_res.content_outcome;
+        let raw_bytes = representation.raw_bytes.len();
         return Ok(FetchedNavigationDocument {
             output: representation.into_output(
                 page.content_outcome,
@@ -1827,6 +1880,7 @@ async fn extract_and_finalize_page_with_links(
                 pdf_res.document,
             ),
             discovered_links_with_titles: Vec::new(),
+            raw_bytes,
         });
     }
 
@@ -2020,9 +2074,11 @@ async fn extract_and_finalize_page_with_links(
     merge_warning(&mut warning, extracted.warning.take());
 
     extracted.warning = warning;
+    let raw_bytes = representation.raw_bytes.len();
     Ok(FetchedNavigationDocument {
         output: representation.into_output(page.content_outcome, page.escalated, start, extracted),
         discovered_links_with_titles,
+        raw_bytes,
     })
 }
 
@@ -2094,8 +2150,9 @@ pub async fn fetch_raw(
     url: &str,
     respect_robots: bool,
 ) -> std::result::Result<FetchRawResult, FetchError> {
+    let start = Instant::now();
+    let mut transport_name: Option<String> = None;
     let inner = async {
-        let start = Instant::now();
         let (parsed, host) =
             resolve_and_check_robots(ctx, url, false, respect_robots, false).await?;
         let authorized_origin = validate_authenticated_origin(ctx, &parsed)?;
@@ -2106,6 +2163,7 @@ pub async fn fetch_raw(
             .unwrap_or(DEFAULT_RAW_MAX_RESPONSE_BYTES);
         let req_opts = RequestHeaderOptions::default();
         let client = ctx.client().map_err(FetchError::Transport)?;
+        transport_name = Some(client.transport_name().to_string());
         let resp = execute_ctx_http_get(
             ctx,
             &client,
@@ -2159,6 +2217,44 @@ pub async fn fetch_raw(
         })
     }
     .await;
+    match &inner {
+        Ok(res) => crate::stats::record_for_context(
+            ctx,
+            crate::stats::StatsEvent::Fetch {
+                surface: ctx.config.caller_surface,
+                ok: true,
+                raw: true,
+                staged: false,
+                strategy: transport_name.or_else(|| Some("raw".to_string())),
+                cached: false,
+                escalated: false,
+                outcome: None,
+                error_kind: None,
+                raw_bytes: res.bytes.len() as u64,
+                output_bytes: res.bytes.len() as u64,
+                timing_ms: res.timing_ms,
+                surgical: crate::stats::SurgicalFlags::default(),
+            },
+        ),
+        Err(err) => crate::stats::record_for_context(
+            ctx,
+            crate::stats::StatsEvent::Fetch {
+                surface: ctx.config.caller_surface,
+                ok: false,
+                raw: true,
+                staged: false,
+                strategy: None,
+                cached: false,
+                escalated: false,
+                outcome: None,
+                error_kind: Some(crate::stats::fetch_error_kind(err).to_string()),
+                raw_bytes: 0,
+                output_bytes: 0,
+                timing_ms: start.elapsed().as_millis() as u64,
+                surgical: crate::stats::SurgicalFlags::default(),
+            },
+        ),
+    }
     if ctx.is_authenticated() {
         inner.map_err(sanitize_authenticated_error)
     } else {
@@ -2172,8 +2268,9 @@ pub async fn fetch_staged_asset(
     referer: Option<&str>,
     respect_robots: bool,
 ) -> std::result::Result<StagedAssetOutput, FetchError> {
+    let start = Instant::now();
+    let mut transport_name: Option<String> = None;
     let inner = async {
-        let start = Instant::now();
         let (parsed, host) =
             resolve_and_check_robots(ctx, url, false, respect_robots, false).await?;
         let authorized_origin = validate_authenticated_origin(ctx, &parsed)?;
@@ -2200,6 +2297,7 @@ pub async fn fetch_staged_asset(
             .max_response_bytes
             .unwrap_or(DEFAULT_RAW_MAX_RESPONSE_BYTES);
         let client = ctx.client().map_err(FetchError::Transport)?;
+        transport_name = Some(client.transport_name().to_string());
         let resp = execute_ctx_http_get(
             ctx,
             &client,
@@ -2264,6 +2362,44 @@ pub async fn fetch_staged_asset(
         })
     }
     .await;
+    match &inner {
+        Ok(res) => crate::stats::record_for_context(
+            ctx,
+            crate::stats::StatsEvent::Fetch {
+                surface: ctx.config.caller_surface,
+                ok: true,
+                raw: false,
+                staged: true,
+                strategy: transport_name.or_else(|| Some("staged".to_string())),
+                cached: false,
+                escalated: false,
+                outcome: None,
+                error_kind: None,
+                raw_bytes: res.byte_count as u64,
+                output_bytes: res.byte_count as u64,
+                timing_ms: res.timing_ms,
+                surgical: crate::stats::SurgicalFlags::default(),
+            },
+        ),
+        Err(err) => crate::stats::record_for_context(
+            ctx,
+            crate::stats::StatsEvent::Fetch {
+                surface: ctx.config.caller_surface,
+                ok: false,
+                raw: false,
+                staged: true,
+                strategy: None,
+                cached: false,
+                escalated: false,
+                outcome: None,
+                error_kind: Some(crate::stats::fetch_error_kind(err).to_string()),
+                raw_bytes: 0,
+                output_bytes: 0,
+                timing_ms: start.elapsed().as_millis() as u64,
+                surgical: crate::stats::SurgicalFlags::default(),
+            },
+        ),
+    }
     if ctx.is_authenticated() {
         inner.map_err(sanitize_authenticated_error)
     } else {

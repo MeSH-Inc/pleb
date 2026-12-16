@@ -47,9 +47,10 @@ Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown
 ## Quick Start
 
 ```bash
-# Fall back only when built-in WebFetch errors (--hooks fallback), or inspect readiness
+# Fall back only when built-in WebFetch errors (--hooks fallback), or inspect readiness and usage
 pleb setup --hooks fallback
 pleb status
+pleb stats
 
 # Fetch as clean Markdown (auto-escalates 403/JS shells to CEF/CDP; extracts HTML, PDF, JSON/NDJSON/CSV, feeds, and transcripts)
 pleb fetch https://example.com

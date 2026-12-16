@@ -35,6 +35,32 @@ pub(super) async fn call_evidence(
     budget: WireBudget<'_>,
     args: EvidenceToolArguments,
 ) -> Result<Value, EvidenceError> {
+    let op = match args.action {
+        EvidenceActionKind::Capture => crate::stats::EvidenceOpKind::Capture,
+        EvidenceActionKind::Read => crate::stats::EvidenceOpKind::Read,
+        EvidenceActionKind::Search => crate::stats::EvidenceOpKind::Search,
+        EvidenceActionKind::Diff => crate::stats::EvidenceOpKind::Diff,
+        EvidenceActionKind::Outline => crate::stats::EvidenceOpKind::Outline,
+        EvidenceActionKind::List => crate::stats::EvidenceOpKind::List,
+        EvidenceActionKind::Delete => crate::stats::EvidenceOpKind::Delete,
+    };
+    let result = call_evidence_inner(ctx, budget, args).await;
+    crate::stats::record_for_context(
+        ctx,
+        crate::stats::StatsEvent::Evidence {
+            surface: crate::context::CallerSurface::Mcp,
+            op,
+            ok: result.is_ok(),
+        },
+    );
+    result
+}
+
+async fn call_evidence_inner(
+    ctx: &RuntimeContext,
+    budget: WireBudget<'_>,
+    args: EvidenceToolArguments,
+) -> Result<Value, EvidenceError> {
     use EvidenceActionKind::*;
     let state_dir = &ctx.config.state_dir;
     let max_bytes = args.max_bytes.map(ByteCount::as_usize);

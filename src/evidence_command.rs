@@ -71,6 +71,22 @@ pub enum SyncDispatch<T> {
     Async(Box<T>),
 }
 
+fn evidence_op_kind(action: &EvidenceAction) -> pleb::stats::EvidenceOpKind {
+    use pleb::stats::EvidenceOpKind::*;
+    match action {
+        EvidenceAction::Init(_) => Init,
+        EvidenceAction::Capture(_) => Capture,
+        EvidenceAction::Import(_) => Import,
+        EvidenceAction::Outline(_) => Outline,
+        EvidenceAction::Read(_) => Read,
+        EvidenceAction::Search(_) => Search,
+        EvidenceAction::Diff(_) => Diff,
+        EvidenceAction::List(_) => List,
+        EvidenceAction::Verify(_) => Verify,
+        EvidenceAction::Delete(_) => Delete,
+    }
+}
+
 /// Dispatches purely synchronous evidence commands without starting a Tokio runtime.
 pub fn try_run_sync(
     action: EvidenceAction,
@@ -78,6 +94,7 @@ pub fn try_run_sync(
     json: bool,
 ) -> SyncDispatch<EvidenceAction> {
     let state_dir = &config.state_dir;
+    let op = evidence_op_kind(&action);
     let res = match action {
         EvidenceAction::Init(args) => (|| {
             let result = init_collection(
@@ -270,6 +287,16 @@ pub fn try_run_sync(
         | EvidenceAction::Import(_)
         | EvidenceAction::Diff(_)) => return SyncDispatch::Async(Box::new(async_action)),
     };
+    if state_dir.exists() && res.is_ok() {
+        pleb::stats::record_event(
+            state_dir,
+            pleb::stats::StatsEvent::Evidence {
+                surface: pleb::context::CallerSurface::Cli,
+                op,
+                ok: true,
+            },
+        );
+    }
     SyncDispatch::Done(res)
 }
 
@@ -282,6 +309,33 @@ pub async fn run(
         SyncDispatch::Done(res) => return res,
         SyncDispatch::Async(async_action) => *async_action,
     };
+    let state_dir = config.state_dir.clone();
+    let op = evidence_op_kind(&action);
+    let result = run_async_evidence(action, config, json).await;
+    if state_dir.exists()
+        && (result.is_ok()
+            || matches!(
+                op,
+                pleb::stats::EvidenceOpKind::Capture | pleb::stats::EvidenceOpKind::Import
+            ))
+    {
+        pleb::stats::record_event(
+            &state_dir,
+            pleb::stats::StatsEvent::Evidence {
+                surface: pleb::context::CallerSurface::Cli,
+                op,
+                ok: result.is_ok(),
+            },
+        );
+    }
+    result
+}
+
+async fn run_async_evidence(
+    action: EvidenceAction,
+    config: RuntimeConfig,
+    json: bool,
+) -> Result<ExitCode, CliError> {
     let state_dir = &config.state_dir;
     let pdf_worker = config.pdf_worker_executable.as_deref();
     match action {

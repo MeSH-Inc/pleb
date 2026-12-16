@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Added
+
+- **Local usage ledger & `pleb stats` (`docs/54`)**: Added a zero-dependency, strictly local daily usage ledger under `<state_dir>/stats/` (`journal.jsonl` shared-lock `O_APPEND` writes lazily compacted into `YYYY-MM.json` daily rollups; durable across `pleb session clear`; zero URLs/queries/credentials persisted; completely skipped during authenticated `--storage-state` / `--cookie-header` runs) and the synchronous `pleb stats` CLI command (`--since`, `--month`, `--daily`, `--section`, `--provider`, `--refresh`, `--json`, and `pleb stats reset [--before YYYY-MM]`) reporting search provider weighted credits, Exa `lite`/`auto` spend, burn rate vs. budgets, fetch cache hit rate, browser escalation rescue rate, byte/token compression, typed blocks/errors, crawl/map/extract/evidence activity, and `<state_dir>` storage footprint.
+
 ## [1.0.0-rc.7] - 2026-12-15
 
 The seventh release candidate hardens Chromium CEF egress and cache isolation (`egress-v1`), protects upgraded shared daemons from stale long-lived MCP/CLI clients, and adds daemon-only UTC lifecycle logging and abandoned atomic-temp cleanup.

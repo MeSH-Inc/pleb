@@ -1105,6 +1105,12 @@ pub(super) async fn call_extract(
         (ExtractInput::Bytes(bytes), ct)
     };
 
+    let raw_byte_len = match &source {
+        ExtractInput::Utf8(text) => text.len() as u64,
+        ExtractInput::Bytes(raw_bytes) => raw_bytes.len() as u64,
+    };
+    let input_is_pdf = initial_content_type.to_ascii_lowercase().contains("pdf");
+
     let offline = match match source {
         ExtractInput::Utf8(text) => {
             fetch::extract_offline_utf8(
@@ -1133,6 +1139,17 @@ pub(super) async fn call_extract(
     } {
         Ok(res) => res,
         Err(fetch::OfflineExtractError::UnsupportedContent(error)) => {
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::Extract {
+                    surface: crate::context::CallerSurface::Mcp,
+                    ok: false,
+                    pdf: input_is_pdf,
+                    raw_bytes: raw_byte_len,
+                    output_bytes: 0,
+                    timing_ms: start.elapsed().as_millis() as u64,
+                },
+            );
             return Ok(tool_error(
                 structured,
                 json!({
@@ -1143,6 +1160,17 @@ pub(super) async fn call_extract(
             ));
         }
         Err(fetch::OfflineExtractError::Extract(err)) => {
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::Extract {
+                    surface: crate::context::CallerSurface::Mcp,
+                    ok: false,
+                    pdf: input_is_pdf,
+                    raw_bytes: raw_byte_len,
+                    output_bytes: 0,
+                    timing_ms: start.elapsed().as_millis() as u64,
+                },
+            );
             return Ok(tool_error(
                 structured,
                 json!({
@@ -1159,6 +1187,17 @@ pub(super) async fn call_extract(
         content_outcome,
         acquired_sha256,
     } = offline;
+    crate::stats::record_for_context(
+        ctx,
+        crate::stats::StatsEvent::Extract {
+            surface: crate::context::CallerSurface::Mcp,
+            ok: true,
+            pdf: input_is_pdf || content_type.to_ascii_lowercase().contains("pdf"),
+            raw_bytes: raw_byte_len,
+            output_bytes: doc.content.len() as u64,
+            timing_ms: start.elapsed().as_millis() as u64,
+        },
+    );
 
     let next_offset = visible_offset(doc.next_offset, doc.slice_origin, metadata_only);
     let bounded = if structured {

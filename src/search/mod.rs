@@ -88,7 +88,7 @@ pub enum SearchProvider {
     Federated,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, clap::ValueEnum)]
 pub enum ConcreteProvider {
     Brave,
     Tavily,
@@ -96,6 +96,7 @@ pub enum ConcreteProvider {
     Exa,
     Firecrawl,
     Searxng,
+    #[value(name = "duckduckgo")]
     DuckDuckGo,
 }
 
@@ -110,7 +111,7 @@ impl ConcreteProvider {
         Self::DuckDuckGo,
     ];
 
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Brave => "brave",
             Self::Tavily => "tavily",
@@ -1150,7 +1151,30 @@ pub async fn search_with_endpoints(
     if !refreshed {
         let _ = tokio::time::timeout(REFRESH_GRACE, &mut refresh).await;
     }
-    let mut response = response?;
+    let dispatch_res = response;
+    let mode = match options.provider {
+        SearchProvider::Auto => crate::stats::SearchModeKind::Auto,
+        SearchProvider::Federated => crate::stats::SearchModeKind::Federated,
+        _ => crate::stats::SearchModeKind::Explicit,
+    };
+    let mut response = match dispatch_res {
+        Ok(resp) => resp,
+        Err(err) => {
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::SearchQuery {
+                    surface: ctx.config.caller_surface,
+                    mode,
+                    ok: false,
+                    timing_ms: start.elapsed().as_millis() as u64,
+                    paced_ms: 0,
+                    collapsed_duplicates: 0,
+                    fallback_from: Vec::new(),
+                },
+            );
+            return Err(err);
+        }
+    };
     if let Some(site) = site_constraint(query, options.site.as_deref()) {
         let before = response.results.len();
         response
@@ -1171,7 +1195,30 @@ pub async fn search_with_endpoints(
     }
     response.collapsed_duplicates = collapsed;
     response.timing_ms = start.elapsed().as_millis() as u64;
+    crate::stats::record_for_context(
+        ctx,
+        crate::stats::StatsEvent::SearchQuery {
+            surface: ctx.config.caller_surface,
+            mode,
+            ok: true,
+            timing_ms: response.timing_ms,
+            paced_ms: response.paced_ms,
+            collapsed_duplicates: response.collapsed_duplicates as u64,
+            fallback_from: response
+                .fallback_from
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        },
+    );
     Ok(response)
+}
+
+fn exa_variant_for(provider: ConcreteProvider) -> Option<crate::stats::ExaVariant> {
+    (provider == ConcreteProvider::Exa).then(|| match providers::exa_search_type() {
+        "auto" => crate::stats::ExaVariant::Auto,
+        _ => crate::stats::ExaVariant::Lite,
+    })
 }
 
 fn bounded_snippet(text: &str) -> String {
@@ -1247,6 +1294,7 @@ async fn search_explicit(
     reserve_explicit(&ctx.config.state_dir, provider, fp_opt.clone()).await?;
     let cost = budget::estimated_cost(provider, count, options);
 
+    let call_start = Instant::now();
     let outcome = execute_concrete_provider(
         ctx,
         provider,
@@ -1257,6 +1305,7 @@ async fn search_explicit(
         endpoints,
     )
     .await;
+    let call_ms = call_start.elapsed().as_millis() as u64;
 
     match outcome {
         Ok(ProviderSuccess {
@@ -1273,6 +1322,17 @@ async fn search_explicit(
                 },
             )
             .await?;
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::SearchProvider {
+                    provider: provider.as_str().to_string(),
+                    outcome: crate::stats::ProviderCallOutcome::Succeeded,
+                    credits: cost,
+                    exa_variant: exa_variant_for(provider),
+                    paced_ms: 0,
+                    timing_ms: call_ms,
+                },
+            );
             Ok(SearchResponse {
                 provider: provider.as_str(),
                 providers_used: vec![],
@@ -1294,6 +1354,17 @@ async fn search_explicit(
                 },
             )
             .await;
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::SearchProvider {
+                    provider: provider.as_str().to_string(),
+                    outcome: crate::stats::provider_failure_outcome(failure.status),
+                    credits: 0,
+                    exa_variant: None,
+                    paced_ms: 0,
+                    timing_ms: call_ms,
+                },
+            );
             bail!("{}", failure.message);
         }
     }
@@ -1389,6 +1460,7 @@ async fn search_auto(
         let fp = fingerprints.get(&provider).cloned();
         let cost = budget::estimated_cost(provider, count, options);
         let hop = SEARCH_HOP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+        let call_start = Instant::now();
         let outcome = tokio::time::timeout(
             hop,
             execute_concrete_provider(ctx, provider, secret, raw_query, count, options, endpoints),
@@ -1401,6 +1473,7 @@ async fn search_auto(
                 message: format!("no answer within {}ms", hop.as_millis()),
             })
         });
+        let call_ms = call_start.elapsed().as_millis() as u64;
         match outcome {
             Ok(ProviderSuccess {
                 results,
@@ -1416,6 +1489,17 @@ async fn search_auto(
                     },
                 )
                 .await?;
+                crate::stats::record_for_context(
+                    ctx,
+                    crate::stats::StatsEvent::SearchProvider {
+                        provider: provider.as_str().to_string(),
+                        outcome: crate::stats::ProviderCallOutcome::Succeeded,
+                        credits: cost,
+                        exa_variant: exa_variant_for(provider),
+                        paced_ms: wait_ms,
+                        timing_ms: call_ms,
+                    },
+                );
                 if results.is_empty() && continues_past_empty(provider) {
                     // A self-hosted or scraped index can answer 200 with nothing when its
                     // upstream engines are blocked; a keyed provider may still find results.
@@ -1442,6 +1526,17 @@ async fn search_auto(
                     },
                 )
                 .await;
+                crate::stats::record_for_context(
+                    ctx,
+                    crate::stats::StatsEvent::SearchProvider {
+                        provider: provider.as_str().to_string(),
+                        outcome: crate::stats::provider_failure_outcome(failure.status),
+                        credits: 0,
+                        exa_variant: None,
+                        paced_ms: wait_ms,
+                        timing_ms: call_ms,
+                    },
+                );
                 attempts.push(ProviderAttempt::Failed {
                     provider,
                     status: failure.status,
@@ -1558,6 +1653,7 @@ async fn search_federated(
     {
         let (slot, provider, _wait_ms) = reservation.selected[0];
         let effective_query = build_effective_query(raw_query, options.site.as_deref());
+        let call_start = Instant::now();
         match search_ddg(
             ctx,
             &endpoints.ddg_url,
@@ -1568,6 +1664,7 @@ async fn search_federated(
         .await
         {
             Ok(mut results) => {
+                let call_ms = call_start.elapsed().as_millis() as u64;
                 sanitize_search_results(&mut results);
                 record_outcome(
                     &ctx.config.state_dir,
@@ -1579,9 +1676,21 @@ async fn search_federated(
                     },
                 )
                 .await?;
+                crate::stats::record_for_context(
+                    ctx,
+                    crate::stats::StatsEvent::SearchProvider {
+                        provider: provider.as_str().to_string(),
+                        outcome: crate::stats::ProviderCallOutcome::Succeeded,
+                        credits: 0,
+                        exa_variant: None,
+                        paced_ms: 0,
+                        timing_ms: call_ms,
+                    },
+                );
                 successes.push((slot, provider, results));
             }
             Err(failure) => {
+                let call_ms = call_start.elapsed().as_millis() as u64;
                 let _ = record_outcome(
                     &ctx.config.state_dir,
                     provider,
@@ -1592,6 +1701,17 @@ async fn search_federated(
                     },
                 )
                 .await;
+                crate::stats::record_for_context(
+                    ctx,
+                    crate::stats::StatsEvent::SearchProvider {
+                        provider: provider.as_str().to_string(),
+                        outcome: crate::stats::provider_failure_outcome(failure.status),
+                        credits: 0,
+                        exa_variant: None,
+                        paced_ms: 0,
+                        timing_ms: call_ms,
+                    },
+                );
                 attempts.push(ProviderAttempt::Failed {
                     provider,
                     status: failure.status,
@@ -1600,13 +1720,16 @@ async fn search_federated(
             }
         }
     } else {
+        struct FederatedCallResult {
+            slot: usize,
+            provider: ConcreteProvider,
+            wait_ms: u64,
+            call_ms: u64,
+            res: Result<ProviderSuccess, ProviderFailure>,
+        }
         let client = ctx.http_client()?;
         let timeout = ctx.config.timeout.min(SEARCH_HOP_TIMEOUT);
-        let mut join_set: JoinSet<(
-            usize,
-            ConcreteProvider,
-            Result<ProviderSuccess, ProviderFailure>,
-        )> = JoinSet::new();
+        let mut join_set: JoinSet<FederatedCallResult> = JoinSet::new();
 
         let reservation_selected = reservation.selected;
         for &(slot, provider, wait_ms) in &reservation_selected {
@@ -1622,12 +1745,20 @@ async fn search_federated(
                 if wait_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 }
+                let call_start = Instant::now();
                 let res = execute_json_provider(
                     &client, timeout, provider, &secret, &raw_query, sub_limit, &options,
                     &endpoints,
                 )
                 .await;
-                (slot, provider, res)
+                let call_ms = call_start.elapsed().as_millis() as u64;
+                FederatedCallResult {
+                    slot,
+                    provider,
+                    wait_ms,
+                    call_ms,
+                    res,
+                }
             });
         }
 
@@ -1654,8 +1785,14 @@ async fn search_federated(
             let Some(joined) = next else {
                 break;
             };
-            let (slot, provider, res) = match joined {
-                Ok(tuple) => tuple,
+            let FederatedCallResult {
+                slot,
+                provider,
+                wait_ms,
+                call_ms,
+                res,
+            } = match joined {
+                Ok(item) => item,
                 Err(err) => {
                     crate::log::warn!("federated search task panicked/cancelled: {err}");
                     continue;
@@ -1668,6 +1805,7 @@ async fn search_federated(
                     mut results,
                     observed_budget,
                 }) => {
+                    let cost = budget::estimated_cost(provider, sub_limit, options);
                     sanitize_search_results(&mut results);
                     grace_deadline
                         .get_or_insert_with(|| tokio::time::Instant::now() + FEDERATED_GRACE);
@@ -1676,11 +1814,22 @@ async fn search_federated(
                         provider,
                         fp,
                         DispatchOutcome::Success {
-                            cost: budget::estimated_cost(provider, sub_limit, options),
+                            cost,
                             observed: observed_budget,
                         },
                     )
                     .await?;
+                    crate::stats::record_for_context(
+                        ctx,
+                        crate::stats::StatsEvent::SearchProvider {
+                            provider: provider.as_str().to_string(),
+                            outcome: crate::stats::ProviderCallOutcome::Succeeded,
+                            credits: cost,
+                            exa_variant: exa_variant_for(provider),
+                            paced_ms: wait_ms,
+                            timing_ms: call_ms,
+                        },
+                    );
                     successes.push((slot, provider, results));
                 }
                 Err(failure) => {
@@ -1699,6 +1848,17 @@ async fn search_federated(
                         },
                     )
                     .await;
+                    crate::stats::record_for_context(
+                        ctx,
+                        crate::stats::StatsEvent::SearchProvider {
+                            provider: provider.as_str().to_string(),
+                            outcome: crate::stats::provider_failure_outcome(failure.status),
+                            credits: 0,
+                            exa_variant: None,
+                            paced_ms: wait_ms,
+                            timing_ms: call_ms,
+                        },
+                    );
                     attempts.push(ProviderAttempt::Failed {
                         provider,
                         status: failure.status,
@@ -1710,6 +1870,17 @@ async fn search_federated(
         // Abandoned requests may still be billed; they set no cooldown, since the provider
         // was only slower than the others, not failing.
         for provider in pending {
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::SearchProvider {
+                    provider: provider.as_str().to_string(),
+                    outcome: crate::stats::ProviderCallOutcome::Abandoned,
+                    credits: budget::estimated_cost(provider, sub_limit, options),
+                    exa_variant: None,
+                    paced_ms: 0,
+                    timing_ms: 0,
+                },
+            );
             attempts.push(ProviderAttempt::Failed {
                 provider,
                 status: None,

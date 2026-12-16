@@ -478,6 +478,29 @@ pub enum Command {
         #[command(flatten)]
         network: NetworkArguments,
     },
+    /// Show local usage ledger stats (search credits, fetch efficiency, errors, and disk footprint)
+    Stats {
+        #[command(subcommand)]
+        action: Option<StatsAction>,
+        /// Rolling or calendar window (`today`, `7d`, `30d`, `90d`, `<N>d`, `month`, `all`, `YYYY-MM`, `YYYY-MM-DD`; default `30d`)
+        #[arg(long, value_name = "WINDOW", conflicts_with = "month")]
+        since: Option<String>,
+        /// Exact UTC month (`YYYY-MM`, e.g. `2026-12`)
+        #[arg(long, value_name = "YYYY-MM", conflicts_with = "since")]
+        month: Option<String>,
+        /// Include a per-day breakdown table
+        #[arg(long)]
+        daily: bool,
+        /// Limit output to one section (defaults to `all`, or `search` when `--provider` is set)
+        #[arg(long, value_enum)]
+        section: Option<crate::stats::StatsSection>,
+        /// Filter search breakdown to one concrete provider
+        #[arg(long, value_enum)]
+        provider: Option<crate::search::ConcreteProvider>,
+        /// Refresh Tavily/Firecrawl credit balances from their usage endpoints before printing
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Print or install the canonical version-locked pleb agent skill
     Skill {
         #[command(subcommand)]
@@ -874,8 +897,18 @@ pub enum DaemonAction {
 
 #[derive(Subcommand)]
 pub enum SessionAction {
-    /// Stop daemon and clear caches, artifacts, and site/search state (preserves credentials and site-rules.json)
+    /// Stop daemon and clear caches, artifacts, and site/search state (preserves credentials, budgets, usage stats, and site-rules.json)
     Clear,
+}
+
+#[derive(Subcommand)]
+pub enum StatsAction {
+    /// Clear all usage ledger history, or prune monthly files strictly before `YYYY-MM`
+    Reset {
+        /// Only prune monthly rollup files strictly before this UTC month (`YYYY-MM`)
+        #[arg(long, value_name = "YYYY-MM")]
+        before: Option<String>,
+    },
 }
 
 #[test]

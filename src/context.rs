@@ -46,6 +46,15 @@ impl AuthenticatedSession {
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Surface from which a pleb operation was invoked (for local usage ledger attribution).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerSurface {
+    #[default]
+    Cli,
+    Mcp,
+}
+
 /// MCP tool catalog profile exposed by `pleb mcp`.
 #[derive(
     Clone,
@@ -86,6 +95,7 @@ pub struct RuntimeConfig {
     pub prefer_cdp: bool,
     pub mcp_public_only: bool,
     pub mcp_profile: McpProfile,
+    pub caller_surface: CallerSurface,
     /// Internal integration-test override; never enabled by CLI/MCP production code.
     #[doc(hidden)]
     pub allow_local_page_cache_for_tests: bool,
@@ -123,6 +133,7 @@ impl std::fmt::Debug for RuntimeConfig {
             .field("prefer_cdp", &self.prefer_cdp)
             .field("mcp_public_only", &self.mcp_public_only)
             .field("mcp_profile", &self.mcp_profile)
+            .field("caller_surface", &self.caller_surface)
             .field(
                 "allow_local_page_cache_for_tests",
                 &self.allow_local_page_cache_for_tests,
@@ -172,6 +183,7 @@ impl Default for RuntimeConfig {
             prefer_cdp: false,
             mcp_public_only: false,
             mcp_profile: McpProfile::Full,
+            caller_surface: CallerSurface::Cli,
             allow_local_page_cache_for_tests: false,
             allow_local_mcp_batch_for_tests: false,
         }
@@ -240,7 +252,7 @@ fn unwritable_state_hint(error: &std::io::Error) -> &'static str {
     ""
 }
 
-pub fn acquire_private_lock(lock_path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_private_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
     let mut lock_opts = std::fs::OpenOptions::new();
     lock_opts
         .create(true)
@@ -277,8 +289,28 @@ pub fn acquire_private_lock(lock_path: &Path) -> std::io::Result<std::fs::File> 
             lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
     }
+    Ok(lock_file)
+}
+
+pub fn acquire_private_lock(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    let lock_file = open_private_lock_file(lock_path)?;
     lock_file.lock()?;
     Ok(lock_file)
+}
+
+pub(crate) fn acquire_private_lock_shared(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    let lock_file = open_private_lock_file(lock_path)?;
+    lock_file.lock_shared()?;
+    Ok(lock_file)
+}
+
+pub(crate) fn try_acquire_private_lock(lock_path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let lock_file = open_private_lock_file(lock_path)?;
+    match lock_file.try_lock() {
+        Ok(()) => Ok(Some(lock_file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
 }
 
 pub fn write_private_file_atomic(path: &Path, payload: &[u8]) -> std::io::Result<()> {

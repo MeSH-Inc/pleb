@@ -254,6 +254,7 @@ CLI / Library Call
 | `src/extract/` | Single-parse HTML pruning (`dom.rs`), Markdown conversion and compaction (`markdown.rs`), supervised native PDF worker (`pdf.rs`), structured JSON/NDJSON/CSV/TSV projector (`data.rs`), WebMCP tool indexing (`webmcp.rs`), CDP accessibility tree formatter (`axtree.rs`), native Markdown (`native_markdown.rs`), URL hygiene (`url.rs`), charset decoding (`charset.rs`), feeds (`feed.rs`), transcripts (`transcript.rs`), YouTube watch extraction (`youtube.rs`), and resource salience indexing (`resources.rs`) |
 | `src/artifacts.rs` | Content-addressed `<state_dir>/artifacts/` store, magic-byte validation, disguised-HTML rejection, and `256 MiB` LRU eviction |
 | `src/search/` | Multi-provider search dispatch, intent routing, Reciprocal Rank Fusion (`mod.rs`), provider HTTP adapters (`providers.rs`), and locked health/cooldown/pacing state (`state.rs`) |
+| `src/stats/` | Local append-journal and monthly daily-rollup usage ledger (`storage.rs`, `model.rs`, `report.rs`) powering `pleb stats` |
 | `src/auth.rs` | 3-tier credential resolution (`env` -> AES-256-GCM `credentials.enc` vault wrapped by macOS Keychain `vault-key` -> `credentials.json`), secret zeroization, and status reporting |
 | `cef/` | C/Objective-C/JS sources for the `v6-meta` offscreen CEF renderer and helper (`protocol.h`, `browser_environment.h`, `reveal_script.js` (compiled into a generated header by Python 3), `renderer_core.h`, `helper_core.h`, macOS `.m` and Linux `.c` entrypoints) |
 | `data/site-rules.json` | Bundled structural host rewrite and mandatory CEF overrides |
@@ -535,6 +536,22 @@ pleb auth budget serper --clear
 ```
 
 Declarations live in `<state_dir>/search-budgets.json`, which `pleb session clear` keeps. `pleb auth status --json`, `pleb status --json`, and `pleb_status` report each provider's `budget` (`standing`, `remaining`, `limit`, `cycle_end_epoch_secs`, `source`, `paid`).
+
+### Usage Ledger (`pleb stats`)
+
+`pleb` maintains a local, zero-telemetry daily usage ledger under `<state_dir>/stats/` (`0o700` directory, `0o600` files) using a shared-lock append journal (`journal.jsonl`) that compacts lazily into monthly daily-rollup files (`YYYY-MM.json`). The ledger never stores URLs, hostnames, search queries, or credentials, never writes during authenticated `--storage-state` / `--cookie-header` runs, and survives `pleb session clear` (docs/54).
+
+```bash
+pleb stats
+pleb stats --since 7d --daily
+pleb stats --month 2026-12 --json
+pleb stats --section search --refresh
+pleb stats --provider exa
+pleb stats reset --before 2026-11
+pleb stats reset
+```
+
+`pleb stats` runs synchronously offline by default (`--refresh` polls Tavily/Firecrawl `/usage` first) and reports per-provider search requests, weighted credits, Exa `lite`/`auto` cost split, burn rate and projected days remaining against budgets, fetch cache hit rate, escalation rescue rate, raw-vs-delivered compression and estimated tokens saved, typed blocks/errors, crawl/map/extract/evidence counts, and point-in-time `<state_dir>` storage footprint.
 
 ### WebMCP Tool Indexing (`--tools`)
 
