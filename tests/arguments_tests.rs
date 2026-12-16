@@ -123,7 +123,7 @@ fn projection_cases(formats: &[&str]) -> Vec<Vec<(&'static str, Option<Value>)>>
 /// single fetch, an offline extraction, and a `requests` item under a shared `format`.
 #[test]
 fn projection_schema_agrees_with_validation() {
-    let fetch: Vec<_> = projection_cases(&["markdown", "html", "text", "axtree"])
+    let fetch: Vec<_> = projection_cases(&["markdown", "html", "text"])
         .into_iter()
         .map(|mut fields| {
             fields.push(("url", Some(json!(URL))));
@@ -170,7 +170,7 @@ fn projection_schema_agrees_with_validation() {
         .collect();
     assert_eq!(
         fetch.len() + extract.len() + requests.len(),
-        6 * 240 + 3 * 5 * 240 + 4 * 60
+        5 * 240 + 3 * 5 * 240 + 4 * 60
     );
     let mut problems = Vec::new();
     let fetch_schema = &contract_catalog(SchemaOperation::Fetch)["mcp_input"];
@@ -194,7 +194,7 @@ fn check_acquisition(targets: [Vec<(&str, Value)>; 3]) {
     let mut checked = 0;
     let mut accepted = 0;
     for target in targets {
-        for format in ["markdown", "html", "text", "axtree"] {
+        for format in ["markdown", "html", "text"] {
             for render in [
                 json!("auto"),
                 json!("cef"),
@@ -245,7 +245,7 @@ fn check_acquisition(targets: [Vec<(&str, Value)>; 3]) {
             }
         }
     }
-    assert_eq!(checked, 3 * 4 * 5 * 2 * 4 * 3 * 4 * 3 * 2);
+    assert_eq!(checked, 3 * 3 * 5 * 2 * 4 * 3 * 4 * 3 * 2);
     assert!(accepted > 0 && accepted < checked, "{accepted} accepted");
     assert_agreement("acquisition", problems);
 }
@@ -356,7 +356,6 @@ fn every_shared_rule_differs_across_surfaces_only_in_parameter_spelling() {
         cdp_endpoint: Some(CdpEndpoint::Other),
         proxy: false,
     };
-    let unconfigured = ValidationContext::default();
     let seven_kinds = vec!["diagram"; 7];
     let seventeen_sections: Vec<String> = (0..17).map(|index| format!("S{index}")).collect();
     let many_sections: Vec<&str> = seventeen_sections
@@ -482,24 +481,6 @@ fn every_shared_rule_differs_across_surfaces_only_in_parameter_spelling() {
             json!({"render": "cronet", "scroll": 1}),
             loopback,
             "--scroll requires a browser renderer and cannot be combined with --render cronet",
-        ),
-        (
-            vec!["--format", "axtree", "--render", "cef"],
-            json!({"format": "axtree", "render": "cef"}),
-            loopback,
-            "--format axtree requires --render auto or --render cdp",
-        ),
-        (
-            vec!["--format", "axtree"],
-            json!({"format": "axtree"}),
-            proxy,
-            "--format axtree cannot be combined with --proxy",
-        ),
-        (
-            vec!["--format", "axtree"],
-            json!({"format": "axtree"}),
-            unconfigured,
-            "--format axtree requires --cdp-url or PLEB_CDP_URL",
         ),
         (
             vec!["--no-navigate"],
@@ -632,7 +613,7 @@ fn every_shared_rule_differs_across_surfaces_only_in_parameter_spelling() {
     // projection case repeats a fetch message on the extract surfaces.
     assert_eq!(
         rule_sites(),
-        27,
+        24,
         "a shared rule was added or removed; cover it here"
     );
     assert_eq!(distinct.len(), rule_sites() + 3);

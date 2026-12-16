@@ -1128,7 +1128,6 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         "pleb skill install",
         "pleb auth set",
         "FetchOutput",
-        "WebMcpToolDescriptor",
         "PLEB_NO_KEYCHAIN",
         "content_outcome",
         "acquired_sha256",
@@ -2061,47 +2060,9 @@ async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
     assert!(auth_json.get("cdp_access").is_some());
     assert_eq!(auth_json["cdp_access"]["client_id_configured"], false);
 
-    // 3. Invalid Milestone 6 CLI flag combinations fail with exit code 1 before network calls.
+    // 3. Invalid CLI flag combinations fail with exit code 6 before network calls.
     for args in [
-        vec![
-            "fetch",
-            "https://example.com",
-            "--tools",
-            "manifest",
-            "--stage",
-        ],
-        vec![
-            "fetch",
-            "https://example.com",
-            "--tools",
-            "manifest",
-            "--raw",
-            "--output",
-            "/tmp/pleb-unused",
-        ],
-        vec![
-            "fetch",
-            "https://example.com",
-            "--format",
-            "axtree",
-            "--stage",
-        ],
-        vec![
-            "fetch",
-            "https://example.com",
-            "--format",
-            "axtree",
-            "--render",
-            "cronet",
-        ],
-        vec![
-            "fetch",
-            "https://example.com",
-            "--format",
-            "axtree",
-            "--render",
-            "cef",
-        ],
+        vec!["fetch", "https://example.com", "--tools", "manifest"],
         vec!["fetch", "https://example.com", "--format", "axtree"],
         vec![
             "--cdp-url",
@@ -2166,7 +2127,7 @@ async fn boolean_env_flags_accept_documented_numeric_values() {
 }
 
 #[tokio::test]
-async fn cli_fetch_render_cdp_emits_tools_json_metadata() {
+async fn cli_fetch_render_cdp_emits_json_metadata() {
     use pleb::transport::cdp::ws::{accept_server, WsMessage as Message};
     use serde_json::{json, Value};
 
@@ -2210,7 +2171,7 @@ async fn cli_fetch_render_cdp_emits_tools_json_metadata() {
                             vec![mk(Some(id), None, json!({ "sessionId": "sess-cli" }))]
                         }
                         "Target.closeTarget" | "Page.enable" | "Network.enable"
-                        | "Fetch.enable" | "WebMCP.enable" => vec![mk(Some(id), None, json!({}))],
+                        | "Fetch.enable" => vec![mk(Some(id), None, json!({}))],
                         "Page.getFrameTree" => vec![mk(
                             Some(id),
                             None,
@@ -2229,17 +2190,6 @@ async fn cli_fetch_render_cdp_emits_tools_json_metadata() {
                                         "status": 200,
                                         "headers": { "Content-Type": "text/html" }
                                     }
-                                }),
-                            ),
-                            mk(
-                                None,
-                                Some("WebMCP.toolsAdded"),
-                                json!({
-                                    "tools": [{
-                                        "name": "search_docs",
-                                        "description": "Search docs",
-                                        "frameId": "mf-cli"
-                                    }]
                                 }),
                             ),
                             mk(Some(id), None, json!({})),
@@ -2304,7 +2254,8 @@ async fn cli_fetch_render_cdp_emits_tools_json_metadata() {
     );
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["strategy"], "cdp");
-    assert_eq!(val["tools"][0]["name"], "search_docs");
+    assert_eq!(val["title"], "CLI CDP");
+    assert!(val.get("tools").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3610,8 +3561,7 @@ async fn network_options_follow_network_subcommands_and_keep_environment_variabl
         "--json",
         "fetch",
         "--no-daemon",
-        "--format",
-        "axtree",
+        "--no-navigate",
         "--render",
         "cdp",
         "https://example.com/",
@@ -3624,7 +3574,7 @@ async fn network_options_follow_network_subcommands_and_keep_environment_variabl
     let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(
         error["error"],
-        "--format axtree cannot be combined with --proxy"
+        "--no-navigate cannot be combined with --proxy"
     );
 }
 

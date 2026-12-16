@@ -644,7 +644,7 @@ pub(super) fn walk_bounded_visible_text(
         match node.value() {
             Node::Text(text) => {
                 for ch in text.chars() {
-                    if crate::extract::webmcp::is_stripped_control(ch) {
+                    if crate::extract::is_stripped_control(ch) {
                         if matches!(ch, '\t' | '\n' | '\r') && !out.is_empty() {
                             pending_space = true;
                         }

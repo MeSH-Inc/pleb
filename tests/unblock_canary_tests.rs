@@ -415,7 +415,6 @@ fn canary_evaluator_rejects_nonempty_shell_and_separates_challenges() {
         find_result: None,
         resources: Vec::new(),
         sections: Vec::new(),
-        tools: Vec::new(),
         ui_gates: Vec::new(),
     };
     let cases = [

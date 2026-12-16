@@ -6,10 +6,7 @@ mod session;
 pub mod ws;
 
 use attach::PassiveAttachSession;
-use session::{
-    CdpSession, RpcCallOutcome, RpcError, RpcEventEnvelope, WebMcpToolsAddedParams,
-    WebMcpToolsRemovedParams,
-};
+use session::{CdpSession, RpcError, RpcEventEnvelope};
 
 use crate::extract::RevealPolicy;
 use crate::policy::{is_local_or_private_host, is_loopback_host};
@@ -26,11 +23,9 @@ use tokio::time::Instant;
 use url::Url;
 use ws::WsError;
 
-use super::{ResponseTooLargeError, TransportError, TransportErrorKind};
+use super::{TransportError, TransportErrorKind};
 use crate::auth::storage_state::{CanonicalOrigin, CdpCookieSeed, CookieDomainPin};
 use crate::auth::{resolve_credentials, CredentialProvider, SecretString};
-use crate::extract::webmcp::sanitize_webmcp_tool;
-use crate::extract::{WebMcpToolAnnotations, WebMcpToolDescriptor, WebMcpToolSource};
 use crate::policy::source::canonical_url_host;
 
 pub const MAX_HTML_BYTES: usize = 64 * 1024 * 1024;
@@ -74,7 +69,6 @@ impl fmt::Debug for CdpAuthSeed {
 #[derive(Debug, Clone, Default)]
 pub struct CdpRenderOptions {
     pub wait_for_selector: Option<String>,
-    pub capture_axtree: bool,
     pub max_response_bytes: usize,
     pub allow_local_targets: bool,
     pub reveal: RevealPolicy,
@@ -90,8 +84,6 @@ pub struct CdpRenderResult {
     pub content_type: Option<String>,
     pub link_header: Option<String>,
     pub(crate) diagnostics: super::DiagnosticHeaders,
-    pub axtree_text: Option<String>,
-    pub imperative_tools: Vec<WebMcpToolDescriptor>,
     pub capture_meta: BrowserCaptureMetadata,
 }
 
@@ -181,9 +173,7 @@ impl CdpRenderer {
 
         let deadline = Instant::now() + timeout;
         let is_page_endpoint = cdp_url.path().starts_with("/devtools/page/");
-        let needs_layout = options.capture_axtree
-            || options.reveal != RevealPolicy::None
-            || options.scroll_steps > 0;
+        let needs_layout = options.reveal != RevealPolicy::None || options.scroll_steps > 0;
         let ws_url = prepare_cdp_ws_url(&cdp_url, needs_layout, is_page_endpoint);
 
         let (ws_stream, peer_ip, port) = self
@@ -656,101 +646,6 @@ fn parse_event_params<T: for<'de> Deserialize<'de>>(raw: &str) -> Option<T> {
     serde_json::from_str::<RpcEventEnvelope<T>>(raw)
         .ok()
         .and_then(|ev| ev.params)
-}
-
-fn ingest_webmcp_tools_added(
-    raw: &str,
-    main_frame_id: Option<&str>,
-    cdp_tools: &mut Vec<WebMcpToolDescriptor>,
-) {
-    let Some(main_fid) = main_frame_id else {
-        return;
-    };
-    let Some(params) = parse_event_params::<WebMcpToolsAddedParams>(raw) else {
-        return;
-    };
-    for tool in params.tools {
-        if tool.frame_id.as_deref() != Some(main_fid) {
-            continue;
-        }
-        let source = if tool.backend_node_id.is_some_and(|id| id > 0) {
-            WebMcpToolSource::Declarative
-        } else {
-            WebMcpToolSource::Imperative
-        };
-        let annotations = WebMcpToolAnnotations {
-            read_only: tool.annotations.as_ref().and_then(|a| a.read_only),
-            autosubmit: tool.annotations.as_ref().and_then(|a| a.autosubmit),
-            untrusted_content: Some(true),
-        };
-        let descriptor = WebMcpToolDescriptor {
-            name: tool.name,
-            description: tool.description,
-            title: tool.title,
-            source,
-            input_schema: tool.input_schema,
-            annotations: Some(annotations),
-            action_url: None,
-            method: None,
-        };
-        if let Some(clean) = sanitize_webmcp_tool(descriptor) {
-            if let Some(existing) = cdp_tools.iter_mut().find(|t| t.name == clean.name) {
-                *existing = clean;
-            } else {
-                cdp_tools.push(clean);
-            }
-        }
-    }
-}
-
-fn remove_webmcp_tools(
-    raw: &str,
-    main_frame_id: Option<&str>,
-    cdp_tools: &mut Vec<WebMcpToolDescriptor>,
-) {
-    let Some(main_fid) = main_frame_id else {
-        return;
-    };
-    let Some(params) = parse_event_params::<WebMcpToolsRemovedParams>(raw) else {
-        return;
-    };
-    for removed in params.tools {
-        if removed.frame_id.as_deref() == Some(main_fid) {
-            cdp_tools.retain(|t| t.name != removed.name);
-        }
-    }
-}
-
-fn format_bounded_axtree_outcome(
-    outcome: RpcCallOutcome<serde_json::Value>,
-    max_bytes: usize,
-) -> Result<String> {
-    match outcome {
-        RpcCallOutcome::Ok(val) => {
-            let raw_json = serde_json::to_string(&val).map_err(|e| {
-                cdp_err(
-                    TransportErrorKind::ProtocolMismatch,
-                    format!("failed to serialize Accessibility.getFullAXTree payload: {e}"),
-                )
-            })?;
-            if raw_json.len() > max_bytes {
-                return Err(anyhow::Error::new(ResponseTooLargeError {
-                    limit_bytes: max_bytes,
-                }));
-            }
-            crate::extract::axtree::format_axtree_from_cdp_json(&raw_json)
-        }
-        RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {
-            Err(anyhow::Error::new(ResponseTooLargeError {
-                limit_bytes: max_bytes,
-            }))
-        }
-        RpcCallOutcome::RpcErr(err) => Err(rpc_failure_err(
-            "Accessibility.getFullAXTree",
-            &err,
-            TransportErrorKind::LoadError,
-        )),
-    }
 }
 
 fn map_connect_io_or_transport(err: anyhow::Error, _url: &str) -> anyhow::Error {

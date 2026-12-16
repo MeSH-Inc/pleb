@@ -1,4 +1,3 @@
-pub mod axtree;
 pub mod charset;
 mod cmark;
 pub mod data;
@@ -17,11 +16,9 @@ pub mod resources;
 pub mod transcript;
 pub mod ui_gates;
 pub mod url;
-pub mod webmcp;
 pub(crate) mod xml;
 pub mod youtube;
 
-pub use axtree::format_axtree_from_cdp_json;
 pub use charset::{decode_text_bytes, decode_text_bytes_cow, decode_text_bytes_with_status};
 pub use dom::ParsedHtml;
 pub use focus::{
@@ -36,14 +33,9 @@ pub use ui_gates::{
     format_ui_gates_cue, format_ui_gates_cue_with_details, reconcile_revealed_gates,
     ui_gate_identifier, InDomRescue, UiGateDescriptor, UiGateKind, UiGatePresence,
 };
-pub use webmcp::{
-    format_webmcp_cue, format_webmcp_cue_with_details, format_webmcp_manifest_markdown,
-    merge_webmcp_tools, sanitize_webmcp_tool, WebMcpToolAnnotations, WebMcpToolDescriptor,
-    WebMcpToolSource,
-};
 
 use crate::arguments::{ArgumentError, Surface};
-use anyhow::{bail, Result};
+use anyhow::Result;
 
 pub(crate) const TRUNCATED_SUFFIX: &str = "\n\n[... truncated]";
 
@@ -66,38 +58,6 @@ pub enum OutputFormat {
     Markdown,
     Html,
     Text,
-    Axtree,
-}
-
-/// Format delivered by offline extraction, which has no accessibility tree.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Default,
-    clap::ValueEnum,
-    serde::Serialize,
-    serde::Deserialize,
-    schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum DocumentFormat {
-    #[default]
-    Markdown,
-    Html,
-    Text,
-}
-
-impl From<DocumentFormat> for OutputFormat {
-    fn from(format: DocumentFormat) -> Self {
-        match format {
-            DocumentFormat::Markdown => Self::Markdown,
-            DocumentFormat::Html => Self::Html,
-            DocumentFormat::Text => Self::Text,
-        }
-    }
 }
 
 /// Extraction scope: how much of the page counts as document content.
@@ -465,7 +425,6 @@ pub struct ExtractedDocument {
     pub warning: Option<String>,
     pub resources: Vec<ResourceDescriptor>,
     pub section_matches: Vec<SectionMatch>,
-    pub tools: Vec<WebMcpToolDescriptor>,
     pub ui_gates: Vec<UiGateDescriptor>,
 }
 
@@ -603,7 +562,7 @@ pub fn wrap_raw_code_document(
         options.validate_projection().is_ok(),
         "unvalidated projection"
     );
-    Ok(raw_code_draft(filename, code, language, options).finalize(options, false, false))
+    Ok(raw_code_draft(filename, code, language, options).finalize(options, false))
 }
 
 pub(crate) fn raw_code_draft(
@@ -727,7 +686,7 @@ pub fn extract_document_bytes(
 ) -> Result<ExtractedDocument> {
     Ok(
         extract_document_bytes_draft(body, page_url, content_type, options)?
-            .finalize(options, false, false),
+            .finalize(options, false),
     )
 }
 
@@ -762,9 +721,6 @@ pub(crate) fn extract_document_bytes_draft(
             options.validate_projection().is_ok(),
             "unvalidated projection"
         );
-        if options.format == OutputFormat::Axtree {
-            bail!("OutputFormat::Axtree requires CDP Accessibility.getFullAXTree");
-        }
         data::extract_structured_data_draft_with_clip(&decoded, data_format, options, true)
     } else {
         extract(&decoded)?
@@ -800,6 +756,44 @@ pub fn is_concealed_unicode(c: char) -> bool {
         c,
         '\u{E0000}'..='\u{E007F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+pub(crate) fn is_stripped_control(ch: char) -> bool {
+    ch < '\x20'
+        || ch == '\x7f'
+        || is_concealed_unicode(ch)
+        || matches!(ch, '\u{061C}' | '\u{200E}'..='\u{200F}')
+}
+
+/// Strips control and bidi characters, collapses whitespace runs to single spaces, and caps
+/// the result at `max_bytes` on a character boundary.
+pub(crate) fn sanitize_collapsed_text(raw: &str, max_bytes: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if is_stripped_control(ch) {
+            if matches!(ch, '\t' | '\n' | '\r') && !cleaned.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !cleaned.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            cleaned.push(' ');
+            pending_space = false;
+        }
+        cleaned.push(ch);
+    }
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let end = floor_char_boundary(&cleaned, max_bytes);
+    cleaned[..end].trim_end().to_string()
 }
 
 const MAX_CSI_SEQUENCE_BYTES: usize = 256;
@@ -1102,7 +1096,7 @@ pub fn extract_document_parsed(
 ) -> Result<ExtractedDocument> {
     Ok(
         extract_document_parsed_draft(body, parsed, page_url, content_type, options)?
-            .finalize(options, false, false),
+            .finalize(options, false),
     )
 }
 
@@ -1203,28 +1197,20 @@ impl ExtractedDocumentDraft {
         self,
         options: &ExtractOptions,
         append_resources_manifest: bool,
-        append_tools_manifest: bool,
     ) -> ExtractedDocument {
-        self.finish(
-            options,
-            append_resources_manifest,
-            append_tools_manifest,
-            false,
-        )
+        self.finish(options, append_resources_manifest, false)
     }
 
     pub(crate) fn finish(
         mut self,
         options: &ExtractOptions,
         append_resources_manifest: bool,
-        append_tools_manifest: bool,
         redact_authenticated_misses: bool,
     ) -> ExtractedDocument {
         finalize_document(
             &mut self.document,
             options,
             append_resources_manifest,
-            append_tools_manifest,
             self.selection,
             redact_authenticated_misses,
         );
@@ -1244,9 +1230,6 @@ pub(crate) fn extract_document_core(
         options.validate_projection().is_ok(),
         "unvalidated projection"
     );
-    if options.format == OutputFormat::Axtree {
-        bail!("OutputFormat::Axtree requires CDP Accessibility.getFullAXTree");
-    }
 
     let mime = extract_mime(content_type);
     let inner = options.without_projection_or_slice();
@@ -1327,7 +1310,6 @@ fn extract_document_parsed_inner(
     }
     let meta = doc.document_metadata();
     let effective_base = doc.effective_base_url(page_url);
-    let tools = doc.extract_webmcp_tools(page_url);
 
     let (raw_content, resources, ui_gates, reveal_capped) = match options.format {
         OutputFormat::Html => {
@@ -1381,7 +1363,6 @@ fn extract_document_parsed_inner(
             };
             (raw_content, resources, ui_gates, reveal_capped)
         }
-        OutputFormat::Axtree => unreachable!(),
     };
     let warning = if meta.is_paid_content
         && options.format != OutputFormat::Html
@@ -1401,7 +1382,6 @@ fn extract_document_parsed_inner(
         content: raw_content,
         warning,
         resources,
-        tools,
         ui_gates,
         completeness: if reveal_capped {
             CompletenessFlags::REVEAL_CAPPED
@@ -1514,10 +1494,7 @@ pub fn merge_revealed_panels(
     if panels.is_empty() && !reveal_capped {
         return;
     }
-    let format = match extract_opts.format {
-        OutputFormat::Html | OutputFormat::Text | OutputFormat::Markdown => extract_opts.format,
-        OutputFormat::Axtree => return,
-    };
+    let format = extract_opts.format;
     let panel_opts = ExtractOptions {
         format,
         scope: ExtractionScope::Clean,
@@ -1607,7 +1584,6 @@ pub fn merge_revealed_panels(
                     "\n<section data-pleb-revealed=\"true\"><h{level}>{escaped_h}</h{level}>\n{body}\n</section>"
                 ));
             }
-            OutputFormat::Axtree => unreachable!(),
         }
     }
 
@@ -1627,13 +1603,12 @@ fn append_markdown_block(content: &mut String, block: &str) {
     content.push_str(trimmed);
 }
 
-/// Finalize an extracted document by appending optional resource/tool manifests before running
+/// Finalize an extracted document by appending an optional resource manifest before running
 /// `--focus`, `--section`, `--offset`, and `--max-bytes` projection or slicing.
 pub fn finalize_extracted_document(
     doc: &mut ExtractedDocument,
     options: &ExtractOptions,
     append_resources_manifest: bool,
-    append_tools_manifest: bool,
 ) -> anyhow::Result<()> {
     debug_assert!(
         options.validate_projection().is_ok(),
@@ -1643,7 +1618,6 @@ pub fn finalize_extracted_document(
         doc,
         options,
         append_resources_manifest,
-        append_tools_manifest,
         AppliedSelection::None,
         false,
     );
@@ -1654,7 +1628,6 @@ fn finalize_document(
     doc: &mut ExtractedDocument,
     options: &ExtractOptions,
     append_resources_manifest: bool,
-    append_tools_manifest: bool,
     selection: AppliedSelection,
     redact_authenticated_misses: bool,
 ) {
@@ -1665,12 +1638,6 @@ fn finalize_document(
         append_markdown_block(
             &mut doc.content,
             &resources::format_resource_manifest_markdown(&doc.resources),
-        );
-    }
-    if append_tools_manifest && !skip_manifests && !doc.tools.is_empty() {
-        append_markdown_block(
-            &mut doc.content,
-            &webmcp::format_webmcp_manifest_markdown(&doc.tools),
         );
     }
     sanitize_extracted_document(doc, options);
@@ -2870,7 +2837,7 @@ fn authenticated_focus_miss_redacts_final_warning_and_repairs_fence() {
             focus: Some(query.into()),
             ..Default::default()
         };
-        let doc = draft.finish(&options, false, false, true);
+        let doc = draft.finish(&options, false, true);
         assert!(doc.content.ends_with("\n~~~"));
         let warning = doc.warning.unwrap();
         assert!(warning.contains("matched no sections"));
@@ -2898,7 +2865,6 @@ Use connect\_pool with v2.50 and [the guide](https://docs.test/secretIdentifier)
                 focus: Some(query.to_owned()),
                 ..Default::default()
             },
-            false,
             false,
             private,
         )
@@ -3085,7 +3051,7 @@ fn sanitize_extracted_document_cleans_warning_field() {
         "\x1b[31malert\x1b[0m \x1b]52;c;ZGF0YQ==\x07\u{202E}clean".into(),
     ))
     .into();
-    let doc = draft.finalize(&ExtractOptions::default(), false, false);
+    let doc = draft.finalize(&ExtractOptions::default(), false);
     assert_eq!(doc.title.as_deref(), Some("Title"));
     assert_eq!(doc.warning.as_deref(), Some("alert clean"));
 
@@ -3093,7 +3059,7 @@ fn sanitize_extracted_document_cleans_warning_field() {
         ExtractedDocument::plain(Some("\x1b".into()), "Body".into(), false)
             .with_warning(Some("\x1b]52;c;ZGF0YQ==\x07\u{E0041}".into()))
             .into();
-    let cleaned = only_controls.finalize(&ExtractOptions::default(), false, false);
+    let cleaned = only_controls.finalize(&ExtractOptions::default(), false);
     assert!(cleaned.title.is_none(), "{:?}", cleaned.title);
     assert!(cleaned.warning.is_none(), "{:?}", cleaned.warning);
 
@@ -3227,7 +3193,7 @@ fn feed_projection_and_openapi_with_embedded_esc_osc_keep_valid_offsets_without_
         if format == OutputFormat::Markdown {
             assert!(!spans.is_empty(), "expected OpenAPI projection unit spans");
         }
-        let doc = draft.finalize(&opts, false, false);
+        let doc = draft.finalize(&opts, false);
         assert!(
             !doc.content.contains('\x1b')
                 && !doc.content.contains('\x07')

@@ -808,7 +808,6 @@ fn render_malformed_fallback(
                 fenced
             )
         }
-        OutputFormat::Axtree => excerpt.to_string(),
     };
 
     let mut doc = ExtractedDocument::plain(None, content, truncated)
@@ -881,7 +880,6 @@ fn render_full_mode(
         OutputFormat::Markdown => {
             render_fenced_block(source, format.fence_lang(), MAX_DATA_OUTPUT_BYTES)
         }
-        OutputFormat::Axtree => (source.to_string(), false),
     };
 
     truncated |= pretty_truncated || input_too_large;
@@ -4467,7 +4465,7 @@ pub fn extract_structured_data(
     format: DataFormat,
     options: &ExtractOptions,
 ) -> ExtractedDocument {
-    extract_structured_data_draft(body, format, options).finalize(options, false, false)
+    extract_structured_data_draft(body, format, options).finalize(options, false)
 }
 
 pub(super) fn extract_structured_data_draft(

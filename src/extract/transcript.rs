@@ -222,7 +222,7 @@ pub(crate) fn extract_validated_transcript(
         !is_passthrough && parsed.incomplete,
         super::CompletenessFlags::MALFORMED_RECORD,
     );
-    let doc = super::ExtractedDocumentDraft::from(raw).finalize(options, false, false);
+    let doc = super::ExtractedDocumentDraft::from(raw).finalize(options, false);
     (!doc.content.trim().is_empty()).then_some((doc, parsed.format))
 }
 

@@ -658,7 +658,7 @@ async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
             &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
                 "name":"pleb_extract","arguments":{
                     "content":html,"url":"https://example.org/guide",
-                    "content_type":"text/html","max_bytes":2000,"resources":policy,"tools":policy
+                    "content_type":"text/html","max_bytes":2000,"resources":policy
                 }
             }}),
         )
@@ -678,7 +678,6 @@ async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
         assert!(!header.contains("--"));
         if policy == "manifest" {
             assert!(!header.contains("Resources:"));
-            assert!(!header.contains("Tools:"));
         } else {
             let resources = header
                 .lines()
@@ -686,14 +685,6 @@ async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
                 .unwrap();
             assert!(resources.contains("resources=\"manifest\""), "{resources}");
             assert!(!resources.contains("stage_resources"), "{resources}");
-            let tools = header
-                .lines()
-                .find(|line| line.starts_with("Tools:"))
-                .unwrap();
-            assert!(
-                tools.contains("search_docs") && tools.contains("tools=\"manifest\""),
-                "{tools}"
-            );
         }
     }
 
@@ -1517,39 +1508,12 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
     let sec_text = sec_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(sec_text.contains("## Examples"), "text={sec_text}");
     assert!(sec_text.contains("Bytes:"), "text={sec_text}");
-    assert!(sec_text.contains("tools=\"manifest\""), "text={sec_text}");
     assert!(!sec_text.contains("Opening notes for MCP parity verification."));
     assert!(!sec_text.contains("Closing notes here."));
     assert!(!sec_text.contains("/fig.png"));
     assert!(!sec_text.contains("](/ref"));
 
-    // 3. tools="manifest" appends ## Page Tools (WebMCP).
-    let tools_resp = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_fetch",
-                "arguments": {
-                    "url": format!("{base}/"),
-                    "render": "cronet",
-                    "tools": "manifest"
-                }
-            }
-        }),
-    )
-    .await;
-    let tools_text = tools_resp["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(
-        tools_text.contains("## Page Tools (WebMCP)"),
-        "text={tools_text}"
-    );
-    assert!(tools_text.contains("search_docs"), "text={tools_text}");
-
-    // 4. metadata_only omits document body while preserving status/bytes headers.
+    // 3. metadata_only omits document body while preserving status/bytes headers.
     let meta_resp = send_rpc(
         &mut writer,
         &mut reader,
@@ -1663,7 +1627,7 @@ async fn mcp_fetch_supports_reveal_no_navigate_optional_url_and_ui_gated_headers
                     let id = val["id"].as_i64().unwrap();
                     let method = val["method"].as_str().unwrap_or("");
                     let result = match method {
-                        "Page.enable" | "DOM.enable" | "WebMCP.enable" => json!({}),
+                        "Page.enable" | "DOM.enable" => json!({}),
                         "Page.getFrameTree" => json!({
                             "frameTree": {
                                 "frame": {

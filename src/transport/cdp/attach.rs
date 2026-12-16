@@ -1,7 +1,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
-use std::time::Duration;
 use tokio::time::Instant;
 use url::Url;
 
@@ -12,13 +11,11 @@ use super::session::{
 };
 use super::ws::{MaybeTlsStream, WsMessage, WsStream};
 use super::{
-    cdp_err, format_bounded_axtree_outcome, ingest_webmcp_tools_added, is_ip_self_ssrf,
-    map_ws_error, origin_tuple, parse_event_params, remove_webmcp_tools, rpc_failure_err,
+    cdp_err, is_ip_self_ssrf, map_ws_error, origin_tuple, parse_event_params, rpc_failure_err,
     validate_target_url, CdpRenderOptions, CdpRenderResult, WaitForSelectorOutcome,
     CDP_ERR_METHOD_NOT_FOUND, CDP_ERR_SERVER_ERROR, EARLY_GATE_RECHECK_INTERVAL, MAX_EVENT_BYTES,
     MAX_HTML_BYTES, MAX_UNSOLICITED_EVENTS, SELECTOR_POLL_INTERVAL, TEARDOWN_GRACE,
 };
-use crate::extract::{WebMcpToolDescriptor, WebMcpToolSource};
 use crate::transport::reveal::BrowserCaptureMetadata;
 use crate::transport::{DiagnosticHeaders, ResponseTooLargeError, TransportErrorKind};
 
@@ -46,7 +43,6 @@ pub(super) struct PassiveAttachSession {
     binding: Option<AttachedDocumentBinding>,
     document_invalidated: bool,
     invalidation_reason: Option<String>,
-    cdp_tools: Vec<WebMcpToolDescriptor>,
 }
 
 impl PassiveAttachSession {
@@ -72,7 +68,6 @@ impl PassiveAttachSession {
             binding: None,
             document_invalidated: false,
             invalidation_reason: None,
-            cdp_tools: Vec::new(),
         }
     }
 
@@ -85,8 +80,6 @@ impl PassiveAttachSession {
                 | "DOM.getDocument"
                 | "DOM.querySelector"
                 | "DOM.getOuterHTML"
-                | "Accessibility.getFullAXTree"
-                | "WebMCP.enable"
         )
     }
 
@@ -379,18 +372,8 @@ impl PassiveAttachSession {
                     }
                 }
             }
-            "DOM.documentUpdated" => {
-                if self.binding.is_some() {
-                    self.invalidate("attached CDP document was replaced during capture");
-                }
-            }
-            "WebMCP.toolsAdded" => {
-                let main_fid = self.binding.as_ref().map(|b| b.frame_id.as_str());
-                ingest_webmcp_tools_added(raw, main_fid, &mut self.cdp_tools);
-            }
-            "WebMCP.toolsRemoved" => {
-                let main_fid = self.binding.as_ref().map(|b| b.frame_id.as_str());
-                remove_webmcp_tools(raw, main_fid, &mut self.cdp_tools);
+            "DOM.documentUpdated" if self.binding.is_some() => {
+                self.invalidate("attached CDP document was replaced during capture");
             }
             _ => {}
         }
@@ -654,7 +637,7 @@ impl PassiveAttachSession {
                             let html = self.read_outer_html(max_bytes).await?;
                             self.verify_binding(binding, options).await?;
                             last_gate_check = Some(Instant::now());
-                            if self.is_early_gate(&binding.url, &html, false) {
+                            if self.is_early_gate(&binding.url, &html) {
                                 return Ok(WaitForSelectorOutcome::EarlyGate(html));
                             }
                         }
@@ -687,7 +670,7 @@ impl PassiveAttachSession {
         }
     }
 
-    fn is_early_gate(&self, binding_url: &str, html: &str, include_status_200_block: bool) -> bool {
+    fn is_early_gate(&self, binding_url: &str, html: &str) -> bool {
         let mut parsed = None;
         let cls = crate::policy::classify_response_with_context(
             200,
@@ -697,10 +680,7 @@ impl PassiveAttachSession {
             html,
             &mut parsed,
         );
-        let is_gate = matches!(cls, crate::policy::ResponseClassification::Challenge { .. })
-            || (include_status_200_block
-                && matches!(cls, crate::policy::ResponseClassification::Blocked { .. }));
-        is_gate
+        matches!(cls, crate::policy::ResponseClassification::Challenge { .. })
             || crate::policy::classify::detect_interstitial_challenge_with_parsed(html, &mut parsed)
                 .is_some()
     }
@@ -709,14 +689,7 @@ impl PassiveAttachSession {
         &self,
         binding: AttachedDocumentBinding,
         html: String,
-        axtree_text: Option<String>,
     ) -> CdpRenderResult {
-        let imperative_tools = self
-            .cdp_tools
-            .iter()
-            .filter(|t| t.source == WebMcpToolSource::Imperative)
-            .cloned()
-            .collect();
         CdpRenderResult {
             html,
             final_url: binding.url,
@@ -724,21 +697,8 @@ impl PassiveAttachSession {
             content_type: binding.mime_type.or_else(|| Some("text/html".to_string())),
             link_header: None,
             diagnostics: DiagnosticHeaders::default(),
-            axtree_text,
-            imperative_tools,
             capture_meta: BrowserCaptureMetadata::default(),
         }
-    }
-
-    async fn read_axtree(&mut self, frame_id: &str, max_bytes: usize) -> Result<String> {
-        let outcome = self
-            .call_typed::<_, serde_json::Value>(
-                "Accessibility.getFullAXTree",
-                serde_json::json!({ "frameId": frame_id }),
-            )
-            .await?;
-        self.check_not_invalidated()?;
-        format_bounded_axtree_outcome(outcome, max_bytes)
     }
 
     pub(super) async fn execute(&mut self, options: &CdpRenderOptions) -> Result<CdpRenderResult> {
@@ -755,14 +715,6 @@ impl PassiveAttachSession {
         let binding = self.validate_frame_binding(&frame_tree.frame_tree.frame, options)?;
         self.binding = Some(binding.clone());
 
-        if self
-            .call_best_effort("WebMCP.enable", serde_json::json!({}))
-            .await?
-        {
-            self.pump_until(Instant::now() + Duration::from_millis(100))
-                .await?;
-        }
-
         let max_bytes = if options.max_response_bytes > 0 {
             options.max_response_bytes
         } else {
@@ -772,17 +724,10 @@ impl PassiveAttachSession {
         let mut outer_html = self.read_outer_html(max_bytes).await?;
         self.verify_binding(&binding, options).await?;
 
-        if (options.wait_for_selector.is_some() || options.capture_axtree)
-            && self.is_early_gate(
-                &binding.url,
-                &outer_html,
-                options.wait_for_selector.is_none(),
-            )
-        {
+        if options.wait_for_selector.is_some() && self.is_early_gate(&binding.url, &outer_html) {
             // Fail fast on active challenges/interstitials before waiting on
-            // `--wait-for-selector` (preserving transient status-200 login hydration),
-            // and fail fast on challenges/walls before capturing the accessibility tree.
-            return Ok(self.build_render_result(binding, outer_html, None));
+            // `--wait-for-selector` (preserving transient status-200 login hydration).
+            return Ok(self.build_render_result(binding, outer_html));
         }
 
         if let Some(selector) = options.wait_for_selector.as_deref() {
@@ -794,23 +739,14 @@ impl PassiveAttachSession {
                     outer_html = self.read_outer_html(max_bytes).await?;
                 }
                 WaitForSelectorOutcome::EarlyGate(early_html) => {
-                    return Ok(self.build_render_result(binding, early_html, None));
+                    return Ok(self.build_render_result(binding, early_html));
                 }
             }
         }
 
-        let axtree_text = if options.capture_axtree
-            && !(options.wait_for_selector.is_some()
-                && self.is_early_gate(&binding.url, &outer_html, true))
-        {
-            Some(self.read_axtree(&binding.frame_id, max_bytes).await?)
-        } else {
-            None
-        };
-
         self.verify_binding(&binding, options).await?;
 
-        Ok(self.build_render_result(binding, outer_html, axtree_text))
+        Ok(self.build_render_result(binding, outer_html))
     }
 
     pub(super) async fn teardown(&mut self) {
@@ -841,9 +777,7 @@ mod tests {
     async fn passive_attach_wait_for_selector_rechecks_in_place_interstitial_but_allows_login_hydration(
     ) {
         let mode = Arc::new(Mutex::new("interstitial"));
-        let axtree_calls = Arc::new(AtomicU64::new(0));
         let mode_bg = Arc::clone(&mode);
-        let axtree_bg = Arc::clone(&axtree_calls);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -853,7 +787,6 @@ mod tests {
                     break;
                 };
                 let mode = Arc::clone(&mode_bg);
-                let axtree_calls = Arc::clone(&axtree_bg);
                 tokio::spawn(async move {
                     let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
                         return;
@@ -875,9 +808,7 @@ mod tests {
                                 };
                                 let current = *mode.lock().unwrap();
                                 let out = match method {
-                                    "Page.enable" | "DOM.enable" | "WebMCP.enable" => {
-                                        reply(json!({}))
-                                    }
+                                    "Page.enable" | "DOM.enable" => reply(json!({})),
                                     "Page.getFrameTree" => reply(json!({
                                         "frameTree": {
                                             "frame": {
@@ -923,10 +854,6 @@ mod tests {
                                         } else {
                                             reply(json!({ "nodeId": 0 }))
                                         }
-                                    }
-                                    "Accessibility.getFullAXTree" => {
-                                        axtree_calls.fetch_add(1, Ordering::SeqCst);
-                                        reply(json!({ "nodes": [] }))
                                     }
                                     _ => WsMessage::Text(
                                         json!({
@@ -1053,34 +980,6 @@ mod tests {
         assert!(initial_hydrated
             .content
             .contains("Full body after transient status-200 login form."));
-
-        // 5. Inverse: without --wait-for-selector, capture_axtree still aborts before getFullAXTree on a login wall.
-        axtree_calls.store(0, Ordering::SeqCst);
-        let blocked_axtree = fetch_target(
-            &ctx,
-            FetchTarget::AttachCdp {
-                expected_origin: Some("https://portal.example.com/".to_string()),
-            },
-            &FetchOptions {
-                render: RenderMode::Cdp,
-                extract: crate::extract::ExtractOptions {
-                    format: crate::extract::OutputFormat::Axtree,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("login wall without wait_for_selector must abort before AXTree capture");
-        assert!(
-            matches!(blocked_axtree, FetchError::Blocked { status: 0, .. }),
-            "expected Blocked(status=0), got {blocked_axtree:?}"
-        );
-        assert_eq!(
-            axtree_calls.load(Ordering::SeqCst),
-            0,
-            "Accessibility.getFullAXTree must not be called on an initial login wall"
-        );
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);

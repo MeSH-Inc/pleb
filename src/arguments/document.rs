@@ -8,7 +8,6 @@ use crate::extract::{
     ExtractOptions, ExtractionScope, OutputFormat, ResourceKind, RevealPolicy,
     MAX_SECTION_SELECTORS, RESOURCE_KIND_COUNT,
 };
-use crate::policy::ToolPolicy;
 
 /// How a document converts to text.
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
@@ -23,9 +22,6 @@ pub struct TextArguments {
     /// matching panels already present in the DOM.
     #[arg(long, value_enum, default_value_t)]
     pub reveal: RevealPolicy,
-    /// WebMCP.
-    #[arg(long, value_enum, default_value_t)]
-    pub tools: ToolPolicy,
     /// Drop images.
     #[arg(long)]
     pub no_images: bool,

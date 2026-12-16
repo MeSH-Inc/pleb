@@ -1897,9 +1897,6 @@ pub(super) fn prune_dom(
                 let mut detach_self =
                     matches!(tag, "nav" | "footer" | "option" | "optgroup" | "datalist")
                         || (tag == "form" && is_control_form(node, ctx.in_landmark))
-                        || (tag == "form"
-                            && el.attr("toolname").is_some()
-                            && el.attr("tooldescription").is_some())
                         || (!is_root_tag
                             && el.attr("inert").is_some()
                             && !rescued_ids.contains(&id))

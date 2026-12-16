@@ -7,7 +7,6 @@ use super::{
     FetchOutput,
 };
 use crate::context::RuntimeContext;
-use crate::extract::OutputFormat;
 use crate::policy::{is_local_or_private_host, RenderMode, ResourcePolicy};
 
 #[derive(Debug, Error)]
@@ -27,8 +26,6 @@ pub enum PublicRequestError {
         "'{parameter}' targets a local or private host, which is disallowed for public requests"
     )]
     PrivateHost { parameter: String },
-    #[error("public requests forbid format='axtree'")]
-    OutputFormat,
     #[error("public requests require render='auto' or 'cronet'")]
     RenderMode,
     #[error("public requests forbid browser actions ('scroll' and 'wait_for_selector')")]
@@ -57,13 +54,6 @@ pub(crate) fn validate_public_runtime(
 ) -> Result<(), PublicRequestError> {
     if public_egress(ctx)? != public_only {
         return Err(PublicRequestError::RuntimePolicyMismatch);
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_public_format(format: OutputFormat) -> Result<(), PublicRequestError> {
-    if format == OutputFormat::Axtree {
-        return Err(PublicRequestError::OutputFormat);
     }
     Ok(())
 }
@@ -136,7 +126,6 @@ impl PublicFetchRequest {
             options.extract.validate_projection().is_ok(),
             "public requests receive validated options"
         );
-        validate_public_format(options.extract.format)?;
         if matches!(options.render, RenderMode::Cef | RenderMode::Cdp) {
             return Err(PublicRequestError::RenderMode);
         }
@@ -381,16 +370,6 @@ mod tests {
                 PublicRequestError::RenderMode,
             );
         }
-        reject(
-            FetchOptions {
-                extract: ExtractOptions {
-                    format: OutputFormat::Axtree,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            PublicRequestError::OutputFormat,
-        );
         for options in [
             FetchOptions {
                 scroll_steps: 1,
@@ -479,17 +458,6 @@ mod tests {
         }
         assert!(crawl(PUBLIC_URL).unwrap().options().public_only);
         assert!(map(PUBLIC_URL).unwrap().options().public_only);
-        assert!(matches!(
-            PublicCrawlRequest::new(
-                &ctx,
-                PUBLIC_URL,
-                CrawlOptions {
-                    format: OutputFormat::Axtree,
-                    ..Default::default()
-                }
-            ),
-            Err(PublicRequestError::OutputFormat)
-        ));
     }
 
     #[tokio::test]

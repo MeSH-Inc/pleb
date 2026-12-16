@@ -112,13 +112,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
         && !crate::policy::page_cache::credential_query(effective_url)
         && url::Url::parse(original_url)
             .is_ok_and(|u| !crate::policy::page_cache::credential_query(&u))
-        && page_cache_phase_a_eligible(
-            ctx,
-            &candidate.raw_url,
-            options.render,
-            options.no_cache,
-            false,
-        )?;
+        && page_cache_phase_a_eligible(ctx, &candidate.raw_url, options.render, options.no_cache)?;
     if options.public_only {
         ensure_public_only_url(&candidate.raw_url)?;
     }
@@ -530,7 +524,6 @@ async fn raw_source_output(
     let mut extracted = draft.finish(
         &options.extract,
         options.resources == crate::policy::ResourcePolicy::Manifest,
-        options.tools == crate::fetch::ToolPolicy::Manifest,
         ctx.is_authenticated(),
     );
     crate::fetch::merge_warning(
@@ -595,7 +588,7 @@ pub(super) async fn fetch_validated_mirror(
     let mut mirror_lookup = None;
     if stateless_anonymous
         && !evidence_capture
-        && page_cache_phase_a_eligible(ctx, &mirror_url, RenderMode::Cronet, false, false)?
+        && page_cache_phase_a_eligible(ctx, &mirror_url, RenderMode::Cronet, false)?
     {
         let key = PageCacheKey::build(&mirror_url, AcceptClass::MarkdownNegotiate).key_hex();
         let (lookup, generation, revision) =
@@ -724,7 +717,7 @@ pub(super) async fn fetch_validated_mirror(
                 if let Some(rev) = revision {
                     let _ = ctx.page_cache.evict_if_matches(generation, &old_key, rev);
                 }
-                if page_cache_phase_a_eligible(ctx, &next_url, RenderMode::Cronet, false, false)? {
+                if page_cache_phase_a_eligible(ctx, &next_url, RenderMode::Cronet, false)? {
                     let key =
                         PageCacheKey::build(&next_url, AcceptClass::MarkdownNegotiate).key_hex();
                     let (_, next_gen, revision) =
@@ -994,8 +987,6 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         cached: false,
         warning: None,
         parsed: None,
-        axtree_text: None,
-        imperative_tools: Vec::new(),
         capture_meta: Default::default(),
         pending_pdf_cache: None,
         mirror_metadata: None,

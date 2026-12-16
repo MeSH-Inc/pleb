@@ -27,13 +27,13 @@
 
 ## Overview and Design Boundaries
 
-`pleb` acquires public web documents over browser-grade network and offscreen-rendering transports and emits compact, structurally faithful Markdown, plain text, HTML, accessibility trees (`axtree`), or raw bytes with deterministic metadata and exit codes.
+`pleb` acquires public web documents over browser-grade network and offscreen-rendering transports and emits compact, structurally faithful Markdown, plain text, HTML, or raw bytes with deterministic metadata and exit codes.
 
 Key capabilities beyond upstream `wickproject/wick`:
 
 - **Zero telemetry and local-only configuration**: All upstream telemetry pings and remote `site-rules.json` sync calls are removed. Per-site routing rules are bundled statically and optionally overlaid from `<state_dir>/site-rules.json`.
 - **Unified warm transport daemon (`daemon.sock`, protocol `6`)**: Shares persistent Cronet engines and warm CEF renderer processes across invocations, partitioned by proxy configuration, with automatic restart on binary rebuild (`PLEB_BUILD_ID`).
-- **CEF `v6-meta` and external CDP/Kitesurf renderers**: Local CEF reports real HTTP status codes, final redirect URLs, bounded pre-capture `--reveal`/`--scroll` panels, passive XHR JSON datasets, and typed transport error kinds over a framed stdio protocol; `--cdp-url` / `PLEB_CDP_URL` connects over WebSocket (`ws://` loopback or `wss://` with optional Cloudflare Access service tokens) to Chrome DevTools Protocol / Kitesurf for DOM, `--format axtree`, `--reveal`, `--scroll`, XHR dataset indexing, and imperative WebMCP discovery (`--tools manifest`).
+- **CEF `v6-meta` and external CDP/Kitesurf renderers**: Local CEF reports real HTTP status codes, final redirect URLs, bounded pre-capture `--reveal`/`--scroll` panels, passive XHR JSON datasets, and typed transport error kinds over a framed stdio protocol; `--cdp-url` / `PLEB_CDP_URL` connects over WebSocket (`ws://` loopback or `wss://` with optional Cloudflare Access service tokens) to Chrome DevTools Protocol / Kitesurf for DOM rendering, `--reveal`, `--scroll`, and XHR dataset indexing.
 - **HTTP Message Signatures (`web-bot-auth`)**: Optional RFC 9421 Ed25519 request signing on outbound HTTPS requests (`pleb auth set web-bot-auth-jwk`, disabled per invocation with `--no-web-bot-auth`).
 - **Structured source negotiation and first-class non-HTML parsing**: Rewrites GitHub, GitLab, and Gist pages to raw source, follows advertised Markdown mirrors, negotiates `text/markdown`, converts RSS/Atom/JSON feeds to Markdown digests, extracts YouTube metadata and captions, and cleans WebVTT/SRT transcripts.
 - **Single-parse `O(N)` DOM extraction and zero-fetch resource indexing**: Prunes chrome, rescues code tables, math, and SVG labels, indexes high-salience linked assets without extra requests, and stages binary artifacts on demand with magic-byte verification.
@@ -251,7 +251,7 @@ CLI / Library Call
 | `src/transport/` | `TransportClient`, Chrome 154 headers, RFC 9421 Web Bot Auth (`web_bot_auth.rs`), Cronet FFI (`cronet.rs`, `cronet_ffi.rs`), CEF manager (`cef.rs`), async WebSocket CDP / Kitesurf renderer (`cdp/`), typed `TransportError` |
 | `src/daemon/` | Persistent Unix-socket transport daemon (`protocol.rs` v6, `server.rs`, `client.rs`) handling `Ping`, `Shutdown`, `HttpGet`, and `CefRender` |
 | `src/policy/` | Response classifier (`classify.rs`), strategy planner (`mod.rs`), host/mirror/raw-source resolver (`source.rs`), `site-rules.json` loader (`rules.rs`), per-site strategy cache (`cache.rs`), strictly anonymous RFC 9111 HTTP pagination cache (`page_cache.rs`), and `robots.txt` cache (`robots.rs`) |
-| `src/extract/` | Single-parse HTML pruning (`dom.rs`), Markdown conversion and compaction (`markdown.rs`), supervised native PDF worker (`pdf.rs`), structured JSON/NDJSON/CSV/TSV projector (`data.rs`), WebMCP tool indexing (`webmcp.rs`), CDP accessibility tree formatter (`axtree.rs`), native Markdown (`native_markdown.rs`), URL hygiene (`url.rs`), charset decoding (`charset.rs`), feeds (`feed.rs`), transcripts (`transcript.rs`), YouTube watch extraction (`youtube.rs`), and resource salience indexing (`resources.rs`) |
+| `src/extract/` | Single-parse HTML pruning (`dom/`), Markdown conversion and compaction (`markdown.rs`), supervised native PDF worker (`pdf.rs`), structured JSON/NDJSON/CSV/TSV projector (`data.rs`), native Markdown (`native_markdown.rs`), URL hygiene (`url.rs`), charset decoding (`charset.rs`), feeds (`feed.rs`), transcripts (`transcript.rs`), YouTube watch extraction (`youtube.rs`), and resource salience indexing (`resources.rs`) |
 | `src/artifacts.rs` | Content-addressed `<state_dir>/artifacts/` store, magic-byte validation, disguised-HTML rejection, and `256 MiB` LRU eviction |
 | `src/search/` | Multi-provider search dispatch, intent routing, Reciprocal Rank Fusion (`mod.rs`), provider HTTP adapters (`providers.rs`), and locked health/cooldown/pacing state (`state.rs`) |
 | `src/stats/` | Local append-journal and monthly daily-rollup usage ledger (`storage.rs`, `model.rs`, `report.rs`) powering `pleb stats` |
@@ -307,13 +307,12 @@ In `--render auto` mode (default):
 
 Use `--render cef` to force local Chromium rendering, `--render cdp` to force remote/local WebSocket CDP rendering, or `--render cronet` to force network-only transport. Pass `--prefer-cdp` (`PLEB_PREFER_CDP`) to escalate to CDP ahead of local CEF in `--render auto`.
 
-### Pluggable CDP / Kitesurf Renderer (`--render cdp`, `--format axtree`)
+### Pluggable CDP / Kitesurf Renderer (`--render cdp`)
 
 When `--cdp-url` (`PLEB_CDP_URL`) is configured (and `--proxy` is unset so WebSockets never bypass `--proxy`), `pleb` connects directly from the CLI process over its owned RFC 6455 WebSocket client (`rustls` `ring` provider + native root CAs):
 
 - **Endpoint security**: Plaintext `ws://` is restricted to loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) and verified via post-TCP-connect `peer_addr().ip().is_loopback()` before WebSocket upgrade. Remote `wss://` endpoints reject local/private target URLs, sanitize non-`101` HTTP errors to status code only, redact query parameters (`?token=...`) in logs/`status`, and attach host-scoped `CF-Access-Client-Id` / `CF-Access-Client-Secret` headers only when the `wss://` host matches `cdp-access-host`.
-- **Kitesurf fast mode & isolation**: Automatically appends `?layout=off` on `/devtools/browser` (or sends `Kitesurf.setLayoutMode({ mode: "off" })` on `/devtools/page/<id>`) unless `--format axtree` needs CSS visibility layout. Intercepts sub-navigations via `Fetch.enable` (`Fetch.requestPaused`) and navigation events against SSRF and CDP self-SSRF, captures `WebMCP.enable` imperative tools, polls `Kitesurf.getPageState` (`125ms` ticks, max `1s`, or `250ms` fallback), and closes owned targets cleanly (`Target.closeTarget`, `500ms` grace) without invoking `Browser.close`.
-- **`--format axtree`**: Requests `Accessibility.getFullAXTree`, skips ignored/generic wrapper nodes while promoting children, escapes control bytes, and truncates safely via `--max-bytes`. Requires CDP (rejects `--stage`, `--render cronet`, `--render cef`, `--proxy`, and unset `--cdp-url`).
+- **Kitesurf fast mode & isolation**: Automatically appends `?layout=off` on `/devtools/browser` (or sends `Kitesurf.setLayoutMode({ mode: "off" })` on `/devtools/page/<id>`) unless `--reveal` or `--scroll` needs layout. Intercepts sub-navigations via `Fetch.enable` (`Fetch.requestPaused`) and navigation events against SSRF and CDP self-SSRF, polls `Kitesurf.getPageState` (`125ms` ticks, max `1s`, or `250ms` fallback), and closes owned targets cleanly (`Target.closeTarget`, `500ms` grace) without invoking `Browser.close`.
 
 ### Web Bot Auth (RFC 9421 Ed25519)
 
@@ -343,7 +342,7 @@ Raw HTML spends most of its bytes on navigation menus, hidden popovers, cookie b
 | :--- | :--- |
 | `--source auto` *(default)* | Preserves Chrome's primary `Accept` header while rewriting GitHub `/blob/`, GitLab `/-/blob/`, Codeberg/Forgejo `/src/`, and Gist URLs to lossless raw sources (`strategy: "raw_source"`, with automatic HTML fallback on `404` or binary responses), rewriting anonymous Reddit pages to `.rss` feeds (`strategy: "feed_rewrite"`, terminal on `403`/`429`/challenge with zero HTML retry), and following advertised RFC 8288 `Link`, HTML `<link rel="alternate" type="text/markdown">`, or Discourse `<meta name="generator">` `/raw/<id>` mirrors (`strategy: "markdown_mirror"`). |
 | `--source negotiate` | Sends `Accept: text/markdown` on the primary HTTP GET (`strategy: "markdown_negotiated"`) and probes `<path>.md` on documentation paths when HTML lacks an alternate link. |
-| `--source literal` | Fetches exactly the requested URL: disables host rewrites from `site-rules.json`, forge raw-source rewrites, Markdown mirror discovery, and `Accept: text/markdown` negotiation. `--raw` also skips raw-source rewrites, Markdown negotiation, and host rewrites. `--format html`, `--format axtree`, `--render cef`, and `--render cdp` skip raw-source rewrites and negotiation while retaining host rewrites. |
+| `--source literal` | Fetches exactly the requested URL: disables host rewrites from `site-rules.json`, forge raw-source rewrites, Markdown mirror discovery, and `Accept: text/markdown` negotiation. `--raw` also skips raw-source rewrites, Markdown negotiation, and host rewrites. `--format html`, `--render cef`, and `--render cdp` skip raw-source rewrites and negotiation while retaining host rewrites. |
 
 ### Five-Stage Cleanup Pipeline
 
@@ -553,13 +552,6 @@ pleb stats reset
 
 `pleb stats` runs synchronously offline by default (`--refresh` polls Tavily/Firecrawl `/usage` first) and reports per-provider search requests, weighted credits, Exa `lite`/`auto` cost split, burn rate and projected days remaining against budgets, fetch cache hit rate, escalation rescue rate, raw-vs-delivered compression and estimated tokens saved, typed blocks/errors, crawl/map/extract/evidence counts, and point-in-time `<state_dir>` storage footprint.
 
-### WebMCP Tool Indexing (`--tools`)
-
-Pages declaring HTML `<form toolname="..." tooldescription="...">` controls or registering imperative tools via `navigator.modelContext.registerTool(...)` (captured over CDP `WebMCP.enable`) are indexed read-only into `tools` (`WebMcpToolDescriptor[]`, capped at `32` tools per page with `untrusted_content: true` enforced):
-
-- `--tools none` *(default)*: Populates `tools` in `--json`/`--jsonl`/`--metadata-only` and prints a concise one-line `stderr` cue (`Tools: ...`) on non-JSON fetches.
-- `--tools manifest`: Appends a `## Page Tools (WebMCP)` Markdown section and tool input JSON Schemas (conflicts with `--stage` and `--raw`).
-
 ### Credential Storage (`pleb auth`)
 
 Store search provider keys, Web Bot Auth credentials, or Cloudflare Access CDP service tokens locally without exporting secrets in shell profiles or passing them on the command line:
@@ -760,13 +752,12 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--cookie-header` | — | string | — | Read a raw `Cookie:` header (`name=value; ...`) from stdin (`-` only); requires `--cookie-domain`. |
 | `--cookie-domain` | — | string | — | Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`. |
 | `--output-dir` | — | string | — | Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams\|all`. |
-| `--format` | `format` | `markdown`, `html`, `text`, `axtree` | `markdown` | Format. `axtree` returns the accessibility tree and requires CDP. |
+| `--format` | `format` | `markdown`, `html`, `text` | `markdown` | Format. |
 | `--resources` | `resources` | `none`, `manifest`, `transcripts`, `diagrams`, `all` | `none` | Assets. |
 | `--offset` | `offset` | integer | `0` | Resume byte. |
 | `--no-navigate` | `no_navigate` | boolean | — | Read the CDP tab in place. Never navigates or mutates the page. Requires `render` `cdp` and a `ws://<loopback>/devtools/page/<id>` endpoint; a given URL only asserts the expected origin. |
 | `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Scope. |
 | `--reveal` | `reveal` | `none`, `tabs`, `disclosures`, `all` | `none` | Panels to reveal. Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM. `none`: Keep hidden and collapsed panels pruned. `tabs`: In-landmark `[role="tabpanel"]` tabs. `disclosures`: Collapsed disclosures with explicit targets or an unambiguous hidden sibling. `all`: Tabs and disclosures. |
-| `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP. |
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
 | `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
@@ -840,7 +831,6 @@ pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 | `--content-type` | `content_type` | string | — | Input MIME type. Inferred from the file or URL extension when omitted; defaults to `text/html`. |
 | `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Scope. |
 | `--reveal` | `reveal` | `none`, `tabs`, `disclosures`, `all` | `none` | Panels to reveal. Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM. `none`: Keep hidden and collapsed panels pruned. `tabs`: In-landmark `[role="tabpanel"]` tabs. `disclosures`: Collapsed disclosures with explicit targets or an unambiguous hidden sibling. `all`: Tabs and disclosures. |
-| `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP. |
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
 | `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
@@ -966,7 +956,7 @@ MCP sessions that negotiate version `2025-11-25` or `2025-06-18` receive `struct
 
 MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
 
-Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `find`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Each item's `max_bytes` defaults to `12000` content bytes and is capped at `120000` bytes divided by the item count. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `8`.
+Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `find`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Each item's `max_bytes` defaults to `12000` content bytes and is capped at `120000` bytes divided by the item count. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `8`.
 
 This `tools/call` request fetches two public pages, each with its own selection:
 
@@ -1087,7 +1077,7 @@ A staged result includes the absolute `staged_path`, the file size in bytes, the
 
 ### `ResourceDescriptor` (entries in `resources`)
 
-Use a resource identifier such as `r_01ab23cd` with `--stage-resources`. Dimensions, when available, are `[width, height]` in pixels. Staging fields appear after staging. The `tools` manifest uses `WebMcpToolDescriptor` entries for page-authored WebMCP tools.
+Use a resource identifier such as `r_01ab23cd` with `--stage-resources`. Dimensions, when available, are `[width, height]` in pixels. Staging fields appear after staging.
 
 ### `SearchResponse` and `SearchResult` (`pleb search --json`)
 

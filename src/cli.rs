@@ -661,7 +661,7 @@ pub struct FetchCommandLine {
         help = "Write raw bytes",
         long_help = "Write the raw response bytes, without extraction, to stdout or `--output`",
         conflicts_with_all = [
-            "format", "scope", "reveal", "tools", "focus", "find", "sections", "outline", "offset",
+            "format", "scope", "reveal", "focus", "find", "sections", "outline", "offset",
             "metadata_only", "max_bytes", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
         ]
     )]
@@ -672,7 +672,7 @@ pub struct FetchCommandLine {
         help = "Stage asset into artifacts/",
         long_help = "Stage one fetched asset into `<state_dir>/artifacts/` and print its local path",
         conflicts_with_all = [
-            "raw", "output", "format", "reveal", "tools", "focus", "find", "sections", "outline", "offset",
+            "raw", "output", "format", "reveal", "focus", "find", "sections", "outline", "offset",
             "metadata_only", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
         ]
     )]

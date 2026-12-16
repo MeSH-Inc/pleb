@@ -6,7 +6,7 @@ use super::markdown::{
     is_empty_atx_heading, open_fence_at, open_fence_info_at, split_atx_heading,
     standalone_fence_lines, truncate_markdown_with_source,
 };
-use super::{floor_char_boundary, webmcp::sanitize_collapsed_text, SectionMatch};
+use super::{floor_char_boundary, sanitize_collapsed_text, SectionMatch};
 use crate::arguments::Surface;
 
 /// Default byte budget (~2,000 tokens) when `--focus` is used without explicit `--max-bytes`.
@@ -5913,7 +5913,7 @@ fn whole_document_literal_verification_distinguishes_absent_vs_elsewhere() {
         full_md.clone(),
         false,
     ))
-    .finish(&opts_absent, false, false, false);
+    .finish(&opts_absent, false, false);
     assert_eq!(
         doc_absent.focus_outcome,
         Some(super::FocusOutcome::MissingLiteral)
@@ -5938,7 +5938,7 @@ fn whole_document_literal_verification_distinguishes_absent_vs_elsewhere() {
         full_md.clone(),
         false,
     ))
-    .finish(&opts_elsewhere, false, false, false);
+    .finish(&opts_elsewhere, false, false);
     assert_eq!(
         doc_elsewhere.focus_outcome,
         Some(super::FocusOutcome::MissingLiteral)
@@ -5964,7 +5964,7 @@ fn whole_document_literal_verification_distinguishes_absent_vs_elsewhere() {
         full_md.clone(),
         false,
     ))
-    .finish(&opts_mixed, false, false, false);
+    .finish(&opts_mixed, false, false);
     assert_eq!(
         doc_mixed.focus_outcome,
         Some(super::FocusOutcome::MissingLiteral)
@@ -5982,7 +5982,7 @@ fn whole_document_literal_verification_distinguishes_absent_vs_elsewhere() {
         full_md.clone(),
         false,
     ))
-    .finish(&opts_mixed, false, false, true);
+    .finish(&opts_mixed, false, true);
     let warn_mixed_auth = doc_mixed_auth.warning.as_deref().unwrap();
     assert!(
         !warn_mixed_auth.contains("nonexistent_method")
@@ -5993,7 +5993,7 @@ fn whole_document_literal_verification_distinguishes_absent_vs_elsewhere() {
     // 4. Pre-truncated document never claims whole-document absence.
     let doc_partial =
         super::ExtractedDocumentDraft::from(super::ExtractedDocument::plain(None, full_md, true))
-            .finish(&opts_absent, false, false, false);
+            .finish(&opts_absent, false, false);
     assert_eq!(
         doc_partial.focus_outcome,
         Some(super::FocusOutcome::MissingLiteral)
@@ -6575,7 +6575,7 @@ fn find_exact_newlines_duplicate_sections_default_budget_and_plain_text_focus() 
         plain.to_string(),
         false,
     ))
-    .finish(&plain_opts, false, false, false);
+    .finish(&plain_opts, false, false);
     assert_eq!(plain_doc.focus_outcome, Some(super::FocusOutcome::Ranked));
     assert!(plain_doc.warning.is_none(), "{:?}", plain_doc.warning);
 }
@@ -6601,7 +6601,6 @@ fn find_and_focus_handle_literal_backslashes_without_hanging() {
             focus: Some(r#""C:\Users\alice" "\alpha""#.into()),
             ..Default::default()
         },
-        false,
         false,
         false,
     );
@@ -6666,7 +6665,6 @@ fn focus_visible_markdown_matches_emphasis_and_escaped_links() {
         },
         false,
         false,
-        false,
     );
     assert_eq!(hit.focus_outcome, Some(super::FocusOutcome::Ranked));
     assert!(hit.warning.is_none(), "{:?}", hit.warning);
@@ -6683,7 +6681,6 @@ fn focus_visible_markdown_matches_emphasis_and_escaped_links() {
                 focus: Some(format!("Read {absent_lit}")),
                 ..Default::default()
             },
-            false,
             false,
             false,
         );

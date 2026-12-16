@@ -164,7 +164,7 @@ fn extract_manifests_paginate_and_atomic_output_preserves_existing_file_on_error
     let out_path = dir.path().join("result.json");
     let unwritable_home = "/dev/null/pleb-extract-nope";
 
-    // 1. Combined `--resources manifest --tools manifest` crosses `--max-bytes` boundary cleanly.
+    // 1. `--resources manifest` crosses `--max-bytes` boundary cleanly.
     let first = run_with_stdin(
         &[
             "--json",
@@ -172,8 +172,6 @@ fn extract_manifests_paginate_and_atomic_output_preserves_existing_file_on_error
             "--url",
             "https://docs.example.com/api",
             "--resources",
-            "manifest",
-            "--tools",
             "manifest",
             "--max-bytes",
             "120",
@@ -196,8 +194,6 @@ fn extract_manifests_paginate_and_atomic_output_preserves_existing_file_on_error
                 "--url",
                 "https://docs.example.com/api",
                 "--resources",
-                "manifest",
-                "--tools",
                 "manifest",
                 "--max-bytes",
                 "120",
@@ -223,11 +219,6 @@ fn extract_manifests_paginate_and_atomic_output_preserves_existing_file_on_error
         "combined={combined}"
     );
     assert!(combined.contains("/diagram.png"), "combined={combined}");
-    assert!(
-        combined.contains("## Page Tools (WebMCP)"),
-        "combined={combined}"
-    );
-    assert!(combined.contains("search_docs"), "combined={combined}");
 
     // 2. `--json -o <path>` writes valid JSON to `-o` with empty stdout.
     let write_ok = run_with_stdin(

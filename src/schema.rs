@@ -457,10 +457,6 @@ fn canonical_input(operation: SchemaOperation) -> Value {
                     "if": when("render", json!({"const": "cronet"})),
                     "then": {"properties": {"scroll": {"const": 0}}}
                 }),
-                json!({
-                    "if": when("format", json!({"const": "axtree"})),
-                    "then": {"properties": {"render": {"enum": ["auto", "cdp"]}}}
-                }),
             ]);
             input["allOf"] = json!(rules);
         }
@@ -682,7 +678,6 @@ fn output_definitions() -> Value {
             "type": "array", "minItems": 1, "maxItems": MAX_SECTION_SELECTORS,
             "items": reference("SectionMatch")
         },
-        "tools": nonempty_array(reference("WebMcpToolDescriptor")),
         "ui_gates": nonempty_array(reference("UiGateDescriptor")),
         "next_offset": count, "warning": string,
         "focus_outcome": focus_outcome,
@@ -759,7 +754,6 @@ fn output_definitions() -> Value {
     });
     let mcp_discovery = json!({
         "resources": array(reference("ResourceDescriptor")),
-        "tools": array(reference("WebMcpToolDescriptor")),
         "ui_gates": array(reference("UiGateDescriptor")),
     });
     let mcp_document_optional = json!({
@@ -768,7 +762,7 @@ fn output_definitions() -> Value {
         "next_offset": positive_count, "warning": string,
         "focus_outcome": focus_outcome,
         "find_result": reference("FindResult"),
-        "omitted_resources": positive_count, "omitted_tools": positive_count,
+        "omitted_resources": positive_count,
         "omitted_ui_gates": positive_count, "omitted_headers": positive_count,
     });
     let mut mcp_fetch_required = fetch_required.clone();
@@ -885,15 +879,6 @@ fn output_definitions() -> Value {
             "mime_hint": string, "section_heading": string, "label": string, "staged_path": string,
             "byte_count": count, "content_type": string,
             "dimensions": {"type": "array", "minItems": 2, "maxItems": 2, "items": count},
-        })),
-        "WebMcpToolDescriptor": object(json!({
-            "name": string, "description": string, "source": {"enum": ["declarative", "imperative"]},
-        }), json!({
-            "title": string, "input_schema": {}, "annotations": reference("WebMcpToolAnnotations"),
-            "action_url": string, "method": string,
-        })),
-        "WebMcpToolAnnotations": object(json!({}), json!({
-            "read_only": boolean, "autosubmit": boolean, "untrusted_content": boolean,
         })),
         "UiGateDescriptor": object(json!({
             "identifier": string,

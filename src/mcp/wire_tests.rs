@@ -59,7 +59,6 @@ fn batch_item(url: &str, body: &str, metadata_only: bool) -> BatchItemResult {
             pre_slice_sections: None,
             resources: Vec::new(),
             sections: Vec::new(),
-            tools: Vec::new(),
             ui_gates: Vec::new(),
         }),
         metadata_only,

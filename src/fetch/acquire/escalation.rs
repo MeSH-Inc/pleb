@@ -19,7 +19,6 @@ pub(super) enum RendererEscalation {
     RenderFailed(FetchError),
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn try_network_error_browser_escalation(
     ctx: &RuntimeContext,
     escalation: EscalationBackend,
@@ -28,7 +27,6 @@ pub(super) async fn try_network_error_browser_escalation(
     start: Instant,
     url: &str,
     wait_for_selector: Option<&str>,
-    capture_axtree: bool,
 ) -> Option<std::result::Result<AcquiredPage, FetchError>> {
     let (backend, outcome) = match escalation {
         EscalationBackend::Cef => (
@@ -39,16 +37,7 @@ pub(super) async fn try_network_error_browser_escalation(
             let cdp = cdp_renderer?;
             (
                 "CDP",
-                try_cdp_escalation(
-                    ctx,
-                    cdp,
-                    site_key,
-                    start,
-                    url,
-                    wait_for_selector,
-                    capture_axtree,
-                )
-                .await,
+                try_cdp_escalation(ctx, cdp, site_key, start, url, wait_for_selector).await,
             )
         }
         EscalationBackend::None => return None,
@@ -103,7 +92,6 @@ pub(super) async fn try_cef_escalation(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn try_cdp_escalation(
     ctx: &RuntimeContext,
     cdp: &CdpRenderer,
@@ -111,7 +99,6 @@ pub(super) async fn try_cdp_escalation(
     start: Instant,
     url: &str,
     wait_for_selector: Option<&str>,
-    capture_axtree: bool,
 ) -> RendererEscalation {
     match acquire_via_cdp(
         ctx,
@@ -119,7 +106,6 @@ pub(super) async fn try_cdp_escalation(
         site_key,
         url,
         wait_for_selector,
-        capture_axtree,
         crate::extract::RevealPolicy::None,
         0,
         start,
@@ -151,7 +137,6 @@ pub(super) async fn acquire_via_cdp(
     site_key: &str,
     url: &str,
     wait_for_selector: Option<&str>,
-    capture_axtree: bool,
     reveal: crate::extract::RevealPolicy,
     scroll_steps: usize,
     start: Instant,
@@ -202,7 +187,6 @@ pub(super) async fn acquire_via_cdp(
         .is_some_and(|seed| seed.pin.is_localhost());
     let opts = CdpRenderOptions {
         wait_for_selector: wait_for_selector.map(|s| s.to_string()),
-        capture_axtree,
         max_response_bytes: max_bytes,
         allow_local_targets,
         reveal,
@@ -234,8 +218,6 @@ pub(super) fn classify_rendered_result(
     status_code: u16,
     html: String,
     content_type: Option<String>,
-    axtree_text: Option<String>,
-    imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
     capture_meta: crate::transport::BrowserCaptureMetadata,
     escalated: bool,
 ) -> std::result::Result<AcquiredPage, FetchError> {
@@ -251,8 +233,6 @@ pub(super) fn classify_rendered_result(
         content_type,
         &DiagnosticHeaders::default(),
         None,
-        axtree_text,
-        imperative_tools,
         capture_meta,
         escalated,
     )
@@ -271,8 +251,6 @@ fn classify_rendered_result_with_parsed(
     content_type: Option<String>,
     diagnostics: &DiagnosticHeaders,
     mut parsed_html: Option<ParsedHtml>,
-    axtree_text: Option<String>,
-    imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
     capture_meta: crate::transport::BrowserCaptureMetadata,
     escalated: bool,
 ) -> std::result::Result<AcquiredPage, FetchError> {
@@ -311,8 +289,6 @@ fn classify_rendered_result_with_parsed(
                 cached: false,
                 warning: None,
                 parsed: parsed_html,
-                axtree_text,
-                imperative_tools,
                 capture_meta,
                 pending_pdf_cache: None,
                 mirror_metadata: None,
@@ -337,8 +313,6 @@ fn classify_rendered_result_with_parsed(
                 strategy.to_ascii_uppercase()
             )),
             parsed: parsed_html,
-            axtree_text,
-            imperative_tools,
             capture_meta,
             pending_pdf_cache: None,
             mirror_metadata: None,
@@ -446,8 +420,6 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
             cached: false,
             warning: None,
             parsed: parsed_html,
-            axtree_text: res.axtree_text,
-            imperative_tools: res.imperative_tools,
             capture_meta: Default::default(),
             pending_pdf_cache: None,
             mirror_metadata: None,
@@ -470,8 +442,6 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
                 "JavaScript shell remained unhydrated in attached CDP page ({reason}); returning partial HTML"
             )),
             parsed: parsed_html,
-            axtree_text: res.axtree_text,
-            imperative_tools: res.imperative_tools,
             capture_meta: Default::default(),
             pending_pdf_cache: None,
             mirror_metadata: None,
@@ -539,8 +509,6 @@ pub(super) fn classify_cdp_result(
         content_type,
         &res.diagnostics,
         parsed_html,
-        res.axtree_text,
-        res.imperative_tools,
         res.capture_meta,
         escalated,
     )
@@ -601,8 +569,6 @@ pub(in crate::fetch) fn classify_cef_result(
         Some("text/html".to_string()),
         &DiagnosticHeaders::default(),
         parsed_html,
-        None,
-        Vec::new(),
         res.capture_meta,
         escalated,
     )
@@ -821,8 +787,6 @@ mod tests {
             content_type: Some("text/html".into()),
             link_header: None,
             diagnostics: waf_headers,
-            axtree_text: None,
-            imperative_tools: Vec::new(),
             capture_meta: Default::default(),
         };
         let waf_err = classify_cdp_result(
@@ -860,8 +824,6 @@ mod tests {
             content_type: Some("text/html".into()),
             link_header: None,
             diagnostics: rl_headers,
-            axtree_text: None,
-            imperative_tools: Vec::new(),
             capture_meta: Default::default(),
         };
         let rl_err = classify_cdp_result(
@@ -965,7 +927,7 @@ mod tests {
                                         vec![reply(json!({ "sessionId": "s-429" }))]
                                     }
                                     "Target.closeTarget" | "Page.enable" | "Network.enable"
-                                    | "Fetch.enable" | "WebMCP.enable" => vec![reply(json!({}))],
+                                    | "Fetch.enable" => vec![reply(json!({}))],
                                     "Page.getFrameTree" => vec![reply(
                                         json!({ "frameTree": { "frame": { "id": "mf-429" } } }),
                                     )],
@@ -1034,16 +996,8 @@ mod tests {
 
         // Direct check: `try_cdp_escalation` returns `Completed(Err(Blocked(429, RateLimited)))`, NOT `RenderFailed`.
         let cdp = CdpRenderer::new(cdp_url, state.path().to_path_buf(), None);
-        let outcome = try_cdp_escalation(
-            &ctx,
-            &cdp,
-            "127.0.0.1",
-            Instant::now(),
-            &target_url,
-            None,
-            false,
-        )
-        .await;
+        let outcome =
+            try_cdp_escalation(&ctx, &cdp, "127.0.0.1", Instant::now(), &target_url, None).await;
         match outcome {
             RendererEscalation::Completed(res) => match *res {
                 Err(FetchError::Blocked {

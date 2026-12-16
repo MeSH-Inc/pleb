@@ -32,8 +32,7 @@
           "enum": [
             "markdown",
             "html",
-            "text",
-            "axtree"
+            "text"
           ],
           "type": "string"
         },
@@ -240,15 +239,6 @@
             "type": "string"
           },
           "type": "array"
-        },
-        "tools": {
-          "default": "none",
-          "description": "WebMCP.",
-          "enum": [
-            "none",
-            "manifest"
-          ],
-          "type": "string"
         },
         "url": {
           "description": "HTTP(S) URL.",
@@ -632,15 +622,6 @@
           },
           "maxItems": 16,
           "type": "array"
-        },
-        "tools": {
-          "default": "none",
-          "description": "WebMCP.",
-          "enum": [
-            "none",
-            "manifest"
-          ],
-          "type": "string"
         },
         "url": {
           "description": "Base URL; never fetched.",

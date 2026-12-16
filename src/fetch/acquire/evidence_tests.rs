@@ -363,7 +363,7 @@ fn cdp_learns_only_from_organic_escalation() {
     let url = "https://example.org/docs/page";
     let key = SiteCache::key(&url::Url::parse(url).unwrap());
     for escalated in [false, true] {
-        classify_rendered_result(&ctx,Some(&key),url,Instant::now(),"cdp",url.into(),200,"<main><h1>Guide</h1><p>This page has finished rendering with useful content.</p></main>".into(),Some("text/html".into()),None,Vec::new(),Default::default(),escalated).unwrap();
+        classify_rendered_result(&ctx,Some(&key),url,Instant::now(),"cdp",url.into(),200,"<main><h1>Guide</h1><p>This page has finished rendering with useful content.</p></main>".into(),Some("text/html".into()),Default::default(),escalated).unwrap();
         let sibling = SiteCache::key(&url::Url::parse("https://example.org/docs/next").unwrap());
         assert_eq!(
             ctx.site_cache.get(&sibling).map(|e| e.strategy).as_deref(),
@@ -393,8 +393,6 @@ fn rendered_landmarks_distinguish_hydrated_pages_from_js_shells() {
             200,
             html.into(),
             Some("text/html".into()),
-            None,
-            Vec::new(),
             Default::default(),
             true,
         )
@@ -447,7 +445,7 @@ fn github_blob_data_uses_structured_projection_and_preserves_raw_bytes() {
             options,
         )
         .unwrap()
-        .finalize(options, false, false)
+        .finalize(options, false)
     };
     let clean = extract::ExtractOptions::default();
     let csv = "id,name\n1,alpha\n";

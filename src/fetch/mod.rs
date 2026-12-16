@@ -13,7 +13,7 @@ pub use batch::{
 pub use public::{
     fetch_public_batch, fetch_public_document, PublicFetchRequest, PublicRequestError, PublicUrl,
 };
-pub(crate) use public::{public_egress, validate_public_format, validate_public_runtime};
+pub(crate) use public::{public_egress, validate_public_runtime};
 pub(crate) use representation::{acquire_for_collection, document_recipe};
 pub use representation::{
     acquire_public_representation_for_evidence, project_representation,
@@ -33,7 +33,7 @@ use resources::{enrich_document_resources, infer_subresource_dest};
 
 use crate::policy::{
     compute_safe_referer, resolve_feed_rewrite, resolve_raw_source_candidate, BlockReason,
-    RenderMode, ResourcePolicy, SourceMode, ToolPolicy,
+    RenderMode, ResourcePolicy, SourceMode,
 };
 use crate::transport::cdp::{CdpRenderOptions, CdpRenderer};
 pub(crate) use crate::transport::reveal::MAX_SCROLL_STEPS;
@@ -214,7 +214,6 @@ pub struct FetchOptions {
     pub render: RenderMode,
     pub source: SourceMode,
     pub resources: ResourcePolicy,
-    pub tools: ToolPolicy,
     pub stage_resources: Vec<String>,
     pub referer: Option<String>,
     pub wait_for_selector: Option<String>,
@@ -232,7 +231,6 @@ impl Default for FetchOptions {
             render: RenderMode::Auto,
             source: SourceMode::Auto,
             resources: ResourcePolicy::None,
-            tools: ToolPolicy::None,
             stage_resources: Vec::new(),
             referer: None,
             wait_for_selector: None,
@@ -265,12 +263,10 @@ impl FetchOptions {
         if self.render == RenderMode::Cef {
             return Some("CEF renderer cannot be used with --storage-state or --cookie-header");
         }
-        let requires_cdp = self.has_browser_actions()
-            || self.wait_for_selector.is_some()
-            || self.extract.format == OutputFormat::Axtree;
+        let requires_cdp = self.has_browser_actions() || self.wait_for_selector.is_some();
         if requires_cdp && self.render != RenderMode::Cdp {
             return Some(
-                "browser-only options (--reveal, --scroll, --wait-for-selector, --format axtree) require explicit --render cdp when using --storage-state or --cookie-header",
+                "browser-only options (--reveal, --scroll, --wait-for-selector) require explicit --render cdp when using --storage-state or --cookie-header",
             );
         }
         None
@@ -397,7 +393,6 @@ pub async fn extract_offline_bytes(
     initial_content_type: String,
     extract_opts: &ExtractOptions,
     include_resource_manifest: bool,
-    include_tool_manifest: bool,
     pdf_worker_executable: Option<&std::path::Path>,
 ) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
     extract_offline_inner(
@@ -407,7 +402,6 @@ pub async fn extract_offline_bytes(
         initial_content_type,
         extract_opts,
         include_resource_manifest,
-        include_tool_manifest,
         pdf_worker_executable,
     )
     .await
@@ -422,7 +416,6 @@ pub async fn extract_offline_utf8(
     initial_content_type: String,
     extract_opts: &ExtractOptions,
     include_resource_manifest: bool,
-    include_tool_manifest: bool,
     pdf_worker_executable: Option<&std::path::Path>,
 ) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
     extract_offline_inner(
@@ -432,13 +425,11 @@ pub async fn extract_offline_utf8(
         initial_content_type,
         extract_opts,
         include_resource_manifest,
-        include_tool_manifest,
         pdf_worker_executable,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn extract_offline_inner(
     raw_bytes: &[u8],
     utf8_text: Option<&str>,
@@ -446,7 +437,6 @@ async fn extract_offline_inner(
     initial_content_type: String,
     extract_opts: &ExtractOptions,
     include_resource_manifest: bool,
-    include_tool_manifest: bool,
     pdf_worker_executable: Option<&std::path::Path>,
 ) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
     debug_assert!(
@@ -531,11 +521,7 @@ async fn extract_offline_inner(
             )
         };
         (
-            draft.finalize(
-                extract_opts,
-                include_resource_manifest,
-                include_tool_manifest,
-            ),
+            draft.finalize(extract_opts, include_resource_manifest),
             content_outcome,
         )
     };
@@ -614,8 +600,6 @@ pub struct FetchOutput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<crate::extract::SectionMatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<crate::extract::WebMcpToolDescriptor>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_gates: Vec<crate::extract::UiGateDescriptor>,
 }
 
@@ -670,7 +654,6 @@ impl FetchOutput {
             warning: document.warning,
             resources: document.resources,
             sections: document.section_matches,
-            tools: document.tools,
             ui_gates: document.ui_gates,
         }
     }
@@ -711,8 +694,6 @@ pub struct FetchMetadataOutput<'a> {
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     sections: &'a [crate::extract::SectionMatch],
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
-    tools: &'a [extract::WebMcpToolDescriptor],
-    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     ui_gates: &'a [extract::UiGateDescriptor],
 }
 
@@ -741,7 +722,6 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
             warning: res.warning.as_deref(),
             resources: &res.resources,
             sections: &res.sections,
-            tools: &res.tools,
             ui_gates: &res.ui_gates,
         }
     }
@@ -772,11 +752,8 @@ pub async fn fetch_document_with_links(
         "unvalidated projection"
     );
     let start = Instant::now();
-    let is_axtree = options.extract.format == OutputFormat::Axtree;
-    validate_axtree_prereqs(ctx, options, is_axtree)?;
 
-    let result =
-        fetch_navigated_with_links(ctx, url, options, is_axtree, start, collect_links).await;
+    let result = fetch_navigated_with_links(ctx, url, options, start, collect_links).await;
     if ctx.is_authenticated() {
         result.map_err(sanitize_authenticated_error)
     } else {
@@ -829,8 +806,6 @@ struct AcquiredPage {
     pub(super) cached: bool,
     pub(super) warning: Option<String>,
     pub(super) parsed: Option<ParsedHtml>,
-    pub(super) axtree_text: Option<String>,
-    pub(super) imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
     pub(super) capture_meta: crate::transport::BrowserCaptureMetadata,
     pub(super) pending_pdf_cache: Option<PendingPdfCacheCommit>,
     mirror_metadata: Option<crate::policy::page_cache::MirrorMetadata>,
@@ -845,8 +820,6 @@ struct AcquiredPageDetails {
     escalated: bool,
     warning: Option<String>,
     parsed: Option<ParsedHtml>,
-    axtree_text: Option<String>,
-    imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
     capture_meta: crate::transport::BrowserCaptureMetadata,
 }
 
@@ -917,8 +890,6 @@ impl AcquiredPage {
                 escalated: self.escalated,
                 warning: self.warning,
                 parsed: self.parsed,
-                axtree_text: self.axtree_text,
-                imperative_tools: self.imperative_tools,
                 capture_meta: self.capture_meta,
             },
         ))
@@ -1329,30 +1300,6 @@ pub async fn fetch_document(
     fetch_target(ctx, FetchTarget::Navigate(url.to_string()), options).await
 }
 
-fn validate_axtree_prereqs(
-    ctx: &RuntimeContext,
-    options: &FetchOptions,
-    is_axtree: bool,
-) -> std::result::Result<(), FetchError> {
-    if is_axtree {
-        if matches!(options.render, RenderMode::Cronet | RenderMode::Cef) {
-            return Err(FetchError::CdpUnavailable(
-                "--format axtree requires CDP rendering (cannot be used with --render cronet or --render cef)"
-                    .to_string(),
-            ));
-        }
-        if ctx.config.proxy.is_active() {
-            return Err(FetchError::cdp_proxy_bypass());
-        }
-        if ctx.configured_cdp_url().is_none() {
-            return Err(FetchError::CdpUnavailable(
-                "--format axtree requires --cdp-url or PLEB_CDP_URL".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 pub async fn fetch_target(
     ctx: &RuntimeContext,
     target: FetchTarget,
@@ -1364,9 +1311,6 @@ pub async fn fetch_target(
     );
     let start = Instant::now();
 
-    let is_axtree = options.extract.format == OutputFormat::Axtree;
-    validate_axtree_prereqs(ctx, options, is_axtree)?;
-
     let surgical = crate::stats::SurgicalFlags {
         focus: options.extract.focus.is_some(),
         sections: !options.extract.sections.is_empty(),
@@ -1377,7 +1321,7 @@ pub async fn fetch_target(
 
     let result = match target {
         FetchTarget::Navigate(ref url) => {
-            fetch_navigated_with_links(ctx, url, options, is_axtree, start, false).await
+            fetch_navigated_with_links(ctx, url, options, start, false).await
         }
         FetchTarget::AttachCdp {
             ref expected_origin,
@@ -1388,7 +1332,7 @@ pub async fn fetch_target(
                         .to_string(),
                 ));
             }
-            fetch_attached_cdp(ctx, expected_origin.as_deref(), options, is_axtree, start).await
+            fetch_attached_cdp(ctx, expected_origin.as_deref(), options, start).await
         }
     };
     match &result {
@@ -1446,7 +1390,6 @@ async fn fetch_attached_cdp(
     ctx: &RuntimeContext,
     expected_origin: Option<&str>,
     options: &FetchOptions,
-    is_axtree: bool,
     start: Instant,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
     if options.scroll_steps > 0 {
@@ -1492,7 +1435,6 @@ async fn fetch_attached_cdp(
     let cdp = CdpRenderer::new(cdp_url.clone(), ctx.config.state_dir.clone(), None);
     let opts = CdpRenderOptions {
         wait_for_selector: options.wait_for_selector.clone(),
-        capture_axtree: is_axtree,
         max_response_bytes,
         allow_local_targets: true,
         ..Default::default()
@@ -1506,17 +1448,8 @@ async fn fetch_attached_cdp(
         .map(str::to_string)
         .unwrap_or_else(|| res.final_url.clone());
     let page = classify_cdp_attach_result(expected_origin, res)?;
-    extract_and_finalize_page_with_links(
-        ctx,
-        &requested_url,
-        page,
-        options,
-        is_axtree,
-        None,
-        start,
-        false,
-    )
-    .await
+    extract_and_finalize_page_with_links(ctx, &requested_url, page, options, None, start, false)
+        .await
 }
 
 fn static_reveal_can_escalate(error: &FetchError) -> bool {
@@ -1533,7 +1466,6 @@ async fn fetch_navigated_with_links(
     ctx: &RuntimeContext,
     url: &str,
     options: &FetchOptions,
-    is_axtree: bool,
     start: Instant,
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
@@ -1558,15 +1490,12 @@ async fn fetch_navigated_with_links(
         && has_browser_actions
         && options.scroll_steps == 0
         && options.wait_for_selector.is_none()
-        && !is_axtree
         && !ctx.is_authenticated();
     let effective_render = if ctx.is_authenticated() {
         match options.render {
             RenderMode::Auto => RenderMode::Cronet,
             other => other,
         }
-    } else if is_axtree && options.render == RenderMode::Auto {
-        RenderMode::Cdp
     } else if static_first {
         RenderMode::Cronet
     } else if has_browser_actions {
@@ -1618,10 +1547,7 @@ async fn fetch_navigated_with_links(
     };
     let effective_source_mode = if static_first
         || options.source == SourceMode::Literal
-        || matches!(
-            options.extract.format,
-            OutputFormat::Html | OutputFormat::Axtree
-        )
+        || options.extract.format == OutputFormat::Html
         || matches!(effective_render, RenderMode::Cef | RenderMode::Cdp)
     {
         SourceMode::Literal
@@ -1664,7 +1590,6 @@ async fn fetch_navigated_with_links(
                     url,
                     page,
                     options,
-                    is_axtree,
                     authorized_origin.as_ref(),
                     start,
                     collect_links,
@@ -1684,7 +1609,6 @@ async fn fetch_navigated_with_links(
                 source_mode: effective_source_mode,
                 wait_for_selector: options.wait_for_selector.as_deref(),
                 respect_robots: options.respect_robots,
-                capture_axtree: is_axtree,
                 reveal,
                 scroll_steps: options.scroll_steps,
                 no_cache: options.no_cache
@@ -1753,7 +1677,6 @@ async fn fetch_navigated_with_links(
         url,
         page,
         options,
-        is_axtree,
         authorized_origin.as_ref(),
         start,
         collect_links,
@@ -1761,13 +1684,11 @@ async fn fetch_navigated_with_links(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn extract_and_finalize_page_with_links(
     ctx: &RuntimeContext,
     url: &str,
     page: AcquiredPage,
     options: &FetchOptions,
-    is_axtree: bool,
     authorized_origin: Option<&CanonicalOrigin>,
     start: Instant,
     collect_links: bool,
@@ -1776,7 +1697,7 @@ async fn extract_and_finalize_page_with_links(
     let (mut representation, mut page) =
         page.into_handoff(url, options.expected_sha256.as_deref())?;
     let final_url_parsed = &page.final_url;
-    if !is_axtree && matches!(representation.recipe, ProjectionRecipe::Pdf) {
+    if matches!(representation.recipe, ProjectionRecipe::Pdf) {
         let mut pdf_res = match extract::pdf::extract_pdf_for_document(
             &representation.raw_bytes,
             &options.extract,
@@ -1905,14 +1826,6 @@ async fn extract_and_finalize_page_with_links(
     ) || !options.stage_resources.is_empty();
     let has_revealed_panels =
         !page.capture_meta.revealed_panels.is_empty() || page.capture_meta.reveal_capped;
-    let initial_extract_opts = ExtractOptions {
-        format: if is_axtree {
-            OutputFormat::Html
-        } else {
-            options.extract.format
-        },
-        ..options.extract.clone()
-    };
     let mut draft = if matches!(
         representation.strategy.as_str(),
         "markdown_mirror" | "markdown_negotiated"
@@ -1926,7 +1839,7 @@ async fn extract_and_finalize_page_with_links(
             lossy,
             extract_url,
             extract_url,
-            &initial_extract_opts,
+            &options.extract,
         )?
     } else if page.parsed.is_some() || page.body_is_utf8 {
         let (body_text, lossy) = decoded_body_cache.unwrap_or_else(decode_body);
@@ -1935,7 +1848,7 @@ async fn extract_and_finalize_page_with_links(
             page.parsed.take(),
             extract_url,
             representation.content_type.as_deref(),
-            &initial_extract_opts,
+            &options.extract,
         )?;
         draft
             .document
@@ -1946,7 +1859,7 @@ async fn extract_and_finalize_page_with_links(
             &representation.raw_bytes,
             extract_url,
             representation.content_type.as_deref(),
-            &initial_extract_opts,
+            &options.extract,
         )?
     };
     let extracted = &mut draft.document;
@@ -1957,12 +1870,7 @@ async fn extract_and_finalize_page_with_links(
     }
 
     let reveal_capped = page.capture_meta.reveal_capped;
-    if is_axtree {
-        extracted.content = page.axtree_text.take().ok_or_else(|| {
-            FetchError::CdpUnavailable("CDP render did not capture accessibility tree".to_string())
-        })?;
-        extracted.truncated = false;
-    } else if has_revealed_panels {
+    if has_revealed_panels {
         extract::merge_revealed_panels(
             extracted,
             &page.capture_meta.revealed_panels,
@@ -1986,15 +1894,6 @@ async fn extract_and_finalize_page_with_links(
     extracted.filter_resources(&options.extract.resource_kinds);
     if ctx.is_authenticated() {
         sanitize_authenticated_extraction_warning(extracted);
-    }
-
-    if !page.imperative_tools.is_empty() {
-        let imperative: Vec<_> = std::mem::take(&mut page.imperative_tools)
-            .into_iter()
-            .filter(|t| t.source == extract::WebMcpToolSource::Imperative)
-            .collect();
-        extracted.tools =
-            extract::webmcp::merge_webmcp_tools(std::mem::take(&mut extracted.tools), imperative);
     }
 
     let mut warning = if ctx.is_authenticated() {
@@ -2033,11 +1932,9 @@ async fn extract_and_finalize_page_with_links(
     }
 
     let append_resources_manifest = options.resources == ResourcePolicy::Manifest;
-    let append_tools_manifest = options.tools == ToolPolicy::Manifest;
     let mut extracted = draft.finish(
         &options.extract,
         append_resources_manifest,
-        append_tools_manifest,
         ctx.is_authenticated(),
     );
     merge_warning(&mut warning, extracted.warning.take());
@@ -3327,7 +3224,6 @@ mod tests {
             "text/html; charset=utf-8".to_string(),
             &find_opts,
             false,
-            false,
             None,
         )
         .await
@@ -3366,7 +3262,6 @@ mod tests {
             "text/html; charset=utf-8".to_string(),
             &find_opts,
             false,
-            false,
             None,
         )
         .await
@@ -3387,7 +3282,6 @@ mod tests {
             &url,
             "text/html; charset=utf-8".to_string(),
             &find_opts,
-            false,
             false,
             None,
         )
@@ -3429,7 +3323,7 @@ mod tests {
         draft
             .document
             .mark_incomplete(extract::CompletenessFlags::REVEAL_CAPPED);
-        let doc = draft.finish(&find_opts, false, false, false);
+        let doc = draft.finish(&find_opts, false, false);
         let out = FetchOutput::from_document(
             url.as_str(),
             url.to_string(),
@@ -3505,7 +3399,6 @@ mod tests {
             "text/html; charset=utf-8".to_string(),
             &extract_opts,
             true,
-            false,
             None,
         )
         .await
@@ -3609,7 +3502,7 @@ mod tests {
         let mut bytes_doc =
             extract::extract_document_bytes_draft(&raw_html, &parsed_url, Some(ct), &find_opts)
                 .unwrap()
-                .finalize(&find_opts, false, false);
+                .finalize(&find_opts, false);
         bytes_doc.finalize_find_provenance(sha256_hex(&raw_html), true);
         let bytes_find = bytes_doc.find_result.as_ref().unwrap();
         assert!(!bytes_find.complete);
@@ -3621,7 +3514,6 @@ mod tests {
             &parsed_url,
             ct.to_string(),
             &find_opts,
-            false,
             false,
             None,
         )
@@ -4365,7 +4257,6 @@ mod tests {
                 },
                 ..Default::default()
             },
-            false,
             None,
             Instant::now(),
             false,
@@ -4802,18 +4693,10 @@ mod tests {
             ),
         ] {
             let parsed = url::Url::parse(url_str).unwrap();
-            let res = extract_offline_bytes(
-                vtt,
-                &parsed,
-                ct.to_string(),
-                &find_alice,
-                false,
-                false,
-                None,
-            )
-            .await
-            .ok()
-            .expect("offline VTT extraction must succeed");
+            let res = extract_offline_bytes(vtt, &parsed, ct.to_string(), &find_alice, false, None)
+                .await
+                .ok()
+                .expect("offline VTT extraction must succeed");
             assert_eq!(res.content_type, "text/vtt");
             let find = res.document.find_result.as_ref().unwrap();
             assert_eq!(find.total_matches, 1, "url={url_str} find={find:?}");
@@ -4830,7 +4713,6 @@ mod tests {
             srt_ct.to_string(),
             &ExtractOptions::default(),
             false,
-            false,
             None,
         )
         .await
@@ -4844,7 +4726,6 @@ mod tests {
             &url::Url::parse("https://example.org/talk.vtt").unwrap(),
             "text/html".to_string(),
             &find_alice,
-            false,
             false,
             None,
         )
@@ -4866,7 +4747,6 @@ mod tests {
             &url::Url::parse("https://example.org/talk.vtt").unwrap(),
             "text/vtt".to_string(),
             &ExtractOptions::default(),
-            false,
             false,
             None,
         )

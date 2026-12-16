@@ -177,7 +177,7 @@ fn basic_handler(html: String) -> RpcHandler {
                 vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-1" }))]
             }
             "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-            "Page.enable" | "Network.enable" | "Fetch.enable" | "WebMCP.enable" => {
+            "Page.enable" | "Network.enable" | "Fetch.enable" => {
                 vec![rpc_ok(id, session_id, json!({}))]
             }
             "Fetch.continueRequest" | "Fetch.failRequest" => {
@@ -318,7 +318,7 @@ async fn cdp_browser_mode_layout_off_domain_init_and_target_teardown() {
     assert!(!methods.contains(&"DOM.enable"));
     assert!(!methods.contains(&"Browser.close"));
     assert_eq!(
-        methods[..10],
+        methods[..9],
         [
             "Target.createBrowserContext",
             "Target.createTarget",
@@ -327,7 +327,6 @@ async fn cdp_browser_mode_layout_off_domain_init_and_target_teardown() {
             "Network.enable",
             "Page.getFrameTree",
             "Fetch.enable",
-            "WebMCP.enable",
             "Page.navigate",
             "Kitesurf.getPageState",
         ]
@@ -348,11 +347,7 @@ async fn cdp_page_endpoint_preserves_tab_and_uses_set_layout_mode() {
     let dir = TempStateDir::new();
     let page_handler: RpcHandler = Arc::new(|id, method, session_id, _params, _log| {
         match method {
-            "Kitesurf.setLayoutMode"
-            | "Page.enable"
-            | "Network.enable"
-            | "Fetch.enable"
-            | "WebMCP.enable" => {
+            "Kitesurf.setLayoutMode" | "Page.enable" | "Network.enable" | "Fetch.enable" => {
                 vec![rpc_ok(id, session_id, json!({}))]
             }
             "Page.getFrameTree" => vec![rpc_ok(
@@ -442,7 +437,7 @@ async fn cdp_navigate_error_text_fails_fast_and_still_closes_owned_target() {
             vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-fail" }))]
         }
         "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-        "Page.enable" | "Network.enable" | "Fetch.enable" | "WebMCP.enable" => {
+        "Page.enable" | "Network.enable" | "Fetch.enable" => {
             vec![rpc_ok(id, session_id, json!({}))]
         }
         "Page.getFrameTree" => vec![rpc_ok(
@@ -498,8 +493,9 @@ async fn cdp_wait_for_selector_polling_and_error_classification() {
             "Target.attachToTarget" => {
                 vec![rpc_ok(id, session_id, json!({ "sessionId": "s1" }))]
             }
-            "Target.closeTarget" | "Page.enable" | "Network.enable" | "Fetch.enable"
-            | "WebMCP.enable" => vec![rpc_ok(id, session_id, json!({}))],
+            "Target.closeTarget" | "Page.enable" | "Network.enable" | "Fetch.enable" => {
+                vec![rpc_ok(id, session_id, json!({}))]
+            }
             "Page.getFrameTree" => vec![rpc_ok(
                 id,
                 session_id,
@@ -677,7 +673,6 @@ async fn cdp_fetch_interception_blocks_ssrf_and_self_ssrf_and_wss_local_targets(
             | "Page.enable"
             | "Network.enable"
             | "Fetch.enable"
-            | "WebMCP.enable"
             | "Fetch.failRequest"
             | "Fetch.continueRequest" => vec![rpc_ok(id, session_id, json!({}))],
             "Page.getFrameTree" => vec![rpc_ok(
@@ -793,173 +788,30 @@ async fn cdp_fetch_interception_blocks_ssrf_and_self_ssrf_and_wss_local_targets(
 }
 
 #[tokio::test]
-async fn cdp_webmcp_enable_supported_and_unsupported_edge_cases() {
-    let dir = TempStateDir::new();
-    let webmcp_supported = Arc::new(Mutex::new(true));
-    let webmcp_flag = Arc::clone(&webmcp_supported);
-
-    let handler: RpcHandler = Arc::new(move |id, method, session_id, _params, _log| {
-        let supported = *webmcp_flag.lock().unwrap();
-        match method {
-            "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "t-w" }))],
-            "Target.attachToTarget" => {
-                vec![rpc_ok(id, session_id, json!({ "sessionId": "s-w" }))]
-            }
-            "Target.closeTarget" | "Page.enable" | "Network.enable" | "Fetch.enable" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "WebMCP.enable" => {
-                if supported {
-                    vec![rpc_ok(id, session_id, json!({}))]
-                } else {
-                    vec![rpc_err(id, session_id, -32601, "WebMCP not available")]
-                }
-            }
-            "Page.getFrameTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "frameTree": { "frame": { "id": "mf" } } }),
-            )],
-            "Page.navigate" => {
-                let sid = session_id.as_deref();
-                let mut msgs = vec![rpc_event(
-                    sid,
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": "rw",
-                        "frameId": "mf",
-                        "type": "Document",
-                        "response": { "url": "https://example.com/tools", "status": 200, "headers": {} }
-                    }),
-                )];
-                if supported {
-                    msgs.push(rpc_event(
-                            sid,
-                            "WebMCP.toolsAdded",
-                            json!({
-                                "tools": [
-                                    {
-                                        "name": "decl_form",
-                                        "description": "Declarative form from CDP must be excluded from imperative_tools",
-                                        "frameId": "mf",
-                                        "backendNodeId": 77
-                                    },
-                                    {
-                                        "name": "foreign_tool",
-                                        "description": "Subframe tool must be ignored",
-                                        "frameId": "sub-frame",
-                                    },
-                                    {
-                                        "name": "temp_tool",
-                                        "description": "Removed tool",
-                                        "frameId": "mf"
-                                    },
-                                    {
-                                        "name": "search_docs",
-                                        "description": "Search API docs\x1b[31m",
-                                        "title": "Search",
-                                        "frameId": "mf",
-                                        "inputSchema": { "type": "object" },
-                                        "annotations": { "readOnly": true }
-                                    }
-                                ]
-                            }),
-                        ));
-                    msgs.push(rpc_event(
-                        sid,
-                        "WebMCP.toolsRemoved",
-                        json!({
-                            "tools": [
-                                { "name": "temp_tool", "frameId": "mf" },
-                                { "name": "search_docs", "frameId": "sub-frame" }
-                            ]
-                        }),
-                    ));
-                }
-                msgs.push(rpc_ok(id, session_id, json!({})));
-                msgs.push(rpc_event(sid, "Page.loadEventFired", json!({})));
-                msgs
-            }
-            "DOM.getDocument" => {
-                vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 5 } }))]
-            }
-            "DOM.getOuterHTML" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "outerHTML": "<html><body><main>Tools page</main></body></html>" }),
-            )],
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
-        }
-    });
-
-    let (base_ws, _port, _log) = spawn_mock_cdp_server(handler).await;
-    let renderer = CdpRenderer::new(
-        format!("{base_ws}/devtools/browser"),
-        dir.path().to_path_buf(),
-        None,
-    );
-
-    let res = renderer
-        .render(
-            "https://example.com/tools",
-            &CdpRenderOptions::default(),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.imperative_tools.len(), 1);
-    let tool = &res.imperative_tools[0];
-    assert_eq!(tool.name, "search_docs");
-    assert_eq!(tool.source, pleb::extract::WebMcpToolSource::Imperative);
-    assert_eq!(
-        tool.annotations.as_ref().and_then(|a| a.untrusted_content),
-        Some(true)
-    );
-    assert_eq!(
-        tool.annotations.as_ref().and_then(|a| a.read_only),
-        Some(true)
-    );
-
-    // Unsupported WebMCP (-32601) succeeds cleanly with empty tools.
-    *webmcp_supported.lock().unwrap() = false;
-    let res2 = renderer
-        .render(
-            "https://example.com/tools",
-            &CdpRenderOptions::default(),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-    assert!(res2.imperative_tools.is_empty());
-}
-
-#[tokio::test]
-async fn cdp_dom_get_outer_html_retry_max_bytes_axtree_and_flood_guard() {
+async fn cdp_dom_get_outer_html_retry_max_bytes_and_flood_guard() {
     let dir = TempStateDir::new();
     let html_attempts = Arc::new(AtomicU64::new(0));
     let html_payload = Arc::new(Mutex::new(
         "<html><body><main>Recovered</main></body></html>".to_string(),
     ));
-    let ax_mode = Arc::new(Mutex::new("budget_err"));
     let flood = Arc::new(Mutex::new(false));
 
     let html_attempts_bg = Arc::clone(&html_attempts);
     let html_payload_bg = Arc::clone(&html_payload);
-    let ax_mode_bg = Arc::clone(&ax_mode);
     let flood_bg = Arc::clone(&flood);
 
     let handler: RpcHandler = Arc::new(move |id, method, session_id, _params, _log| {
         let html_attempts = Arc::clone(&html_attempts_bg);
         let html_payload = Arc::clone(&html_payload_bg);
-        let ax_mode = Arc::clone(&ax_mode_bg);
         let flood = Arc::clone(&flood_bg);
         match method {
             "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "t-a" }))],
             "Target.attachToTarget" => {
                 vec![rpc_ok(id, session_id, json!({ "sessionId": "s-a" }))]
             }
-            "Target.closeTarget" | "Page.enable" | "Network.enable" | "Fetch.enable"
-            | "WebMCP.enable" => vec![rpc_ok(id, session_id, json!({}))],
+            "Target.closeTarget" | "Page.enable" | "Network.enable" | "Fetch.enable" => {
+                vec![rpc_ok(id, session_id, json!({}))]
+            }
             "Page.getFrameTree" => vec![rpc_ok(
                 id,
                 session_id,
@@ -1010,37 +862,11 @@ async fn cdp_dom_get_outer_html_retry_max_bytes_axtree_and_flood_guard() {
                     vec![rpc_ok(id, session_id, json!({ "outerHTML": body }))]
                 }
             }
-            "Accessibility.getFullAXTree" => {
-                if *ax_mode.lock().unwrap() == "budget_err" {
-                    vec![rpc_err(
-                        id,
-                        session_id,
-                        -32000,
-                        "AXTree exceeded 32 MiB budget",
-                    )]
-                } else {
-                    vec![rpc_ok(
-                        id,
-                        session_id,
-                        json!({
-                            "nodes": [
-                                {
-                                    "nodeId": "1",
-                                    "ignored": false,
-                                    "role": { "value": "RootWebArea" },
-                                    "name": { "value": "AX Title" },
-                                    "childIds": []
-                                }
-                            ]
-                        }),
-                    )]
-                }
-            }
             _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
         }
     });
 
-    let (base_ws, _port, log) = spawn_mock_cdp_server(handler).await;
+    let (base_ws, _port, _log) = spawn_mock_cdp_server(handler).await;
     let renderer = CdpRenderer::new(
         format!("{base_ws}/devtools/browser"),
         dir.path().to_path_buf(),
@@ -1073,56 +899,7 @@ async fn cdp_dom_get_outer_html_retry_max_bytes_axtree_and_flood_guard() {
         .unwrap_err();
     assert!(large_err.is::<ResponseTooLargeError>());
 
-    // 3. capture_axtree omits layout=off and maps -32000 AXTree budget error to ResponseTooLargeError.
-    *html_payload.lock().unwrap() = "<html><body>OK</body></html>".to_string();
-    let ax_budget_err = renderer
-        .render(
-            "https://example.com/ax",
-            &CdpRenderOptions {
-                capture_axtree: true,
-                ..Default::default()
-            },
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
-    assert!(ax_budget_err.is::<ResponseTooLargeError>());
-    {
-        let guard = log.lock().unwrap();
-        let ax_uri = guard.request_uris.last().unwrap();
-        assert!(!ax_uri.contains("layout=off"));
-        assert!(guard
-            .rpcs
-            .iter()
-            .any(|r| r.method == "Accessibility.getFullAXTree"));
-    }
-
-    // 4. capture_axtree sends Accessibility.getFullAXTree and passes once sibling axtree formatter merges.
-    *ax_mode.lock().unwrap() = "ok";
-    match renderer
-        .render(
-            "https://example.com/ax",
-            &CdpRenderOptions {
-                capture_axtree: true,
-                ..Default::default()
-            },
-            Duration::from_secs(5),
-        )
-        .await
-    {
-        Ok(ok_ax) => {
-            assert!(ok_ax.axtree_text.as_deref().is_some_and(|t| !t.is_empty()));
-        }
-        Err(err) => {
-            // Standalone wave-header pre-merge stub returns not yet implemented.
-            assert!(
-                err.to_string().contains("not yet implemented"),
-                "unexpected AXTree error: {err}"
-            );
-        }
-    }
-
-    // 5. Event flood guard -> TransportErrorKind::ResponseTooLarge.
+    // 3. Event flood guard -> TransportErrorKind::ResponseTooLarge.
     *flood.lock().unwrap() = true;
     let flood_err = renderer
         .render(
@@ -1274,7 +1051,7 @@ async fn passive_attach_enforces_outbound_rpc_allowlist_and_ignores_fetch_pause_
     let handler: RpcHandler = Arc::new(move |id, method, session_id, _params, _log| {
         let html = html.clone();
         match method {
-            "Page.enable" | "DOM.enable" | "WebMCP.enable" => {
+            "Page.enable" | "DOM.enable" => {
                 vec![
                     rpc_event(
                         session_id.as_deref(),
@@ -1365,7 +1142,7 @@ async fn passive_attach_enforces_outbound_rpc_allowlist_and_ignores_fetch_pause_
 
     // Abrupt WebSocket EOF mid-attach fails cleanly with zero forbidden RPCs.
     let drop_handler: RpcHandler = Arc::new(|id, method, session_id, _params, _log| match method {
-        "Page.enable" | "DOM.enable" | "WebMCP.enable" => vec![rpc_ok(id, session_id, json!({}))],
+        "Page.enable" | "DOM.enable" => vec![rpc_ok(id, session_id, json!({}))],
         "Page.getFrameTree" => vec![rpc_ok(
             id,
             session_id,
@@ -1420,7 +1197,7 @@ async fn passive_attach_aborts_on_all_three_toctou_document_swaps() {
     let polls_a = Arc::clone(&selector_polls);
     let handler_a: RpcHandler =
         Arc::new(move |id, method, session_id, _params, _log| match method {
-            "Page.enable" | "DOM.enable" | "WebMCP.enable" => {
+            "Page.enable" | "DOM.enable" => {
                 vec![rpc_ok(id, session_id, json!({}))]
             }
             "Page.getFrameTree" => vec![rpc_ok(
@@ -1488,79 +1265,12 @@ async fn passive_attach_aborts_on_all_three_toctou_document_swaps() {
         Some(TransportErrorKind::LoadError)
     );
 
-    // Case B: `loaderId` swaps between `DOM.getOuterHTML` and `Accessibility.getFullAXTree`.
-    let tree_calls_b = Arc::new(AtomicU64::new(0));
-    let tree_b = Arc::clone(&tree_calls_b);
-    let handler_b: RpcHandler = Arc::new(
-        move |id, method, session_id, _params, _log| match method {
-            "Page.enable" | "DOM.enable" | "WebMCP.enable" => {
-                vec![rpc_ok(id, session_id, json!({}))]
-            }
-            "Page.getFrameTree" => {
-                let n = tree_b.fetch_add(1, Ordering::Relaxed);
-                let loader = if n < 2 { "ldr-b1" } else { "ldr-b2" };
-                vec![rpc_ok(
-                    id,
-                    session_id,
-                    json!({
-                        "frameTree": {
-                            "frame": {
-                                "id": "main-b",
-                                "loaderId": loader,
-                                "url": "https://portal.example.com/doc",
-                                "securityOrigin": "https://portal.example.com"
-                            }
-                        }
-                    }),
-                )]
-            }
-            "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
-            "DOM.getOuterHTML" => {
-                vec![rpc_ok(
-                    id,
-                    session_id,
-                    json!({ "outerHTML": "<html><body>Snap B</body></html>" }),
-                )]
-            }
-            "Accessibility.getFullAXTree" => vec![rpc_ok(
-                id,
-                session_id,
-                json!({
-                    "nodes": [
-                        { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Doc" }, "childIds": [] }
-                    ]
-                }),
-            )],
-            _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
-        },
-    );
-    let (ws_b, _p, _l) = spawn_mock_cdp_server(handler_b).await;
-    let err_b = CdpRenderer::new(
-        format!("{ws_b}/devtools/page/b"),
-        dir.path().to_path_buf(),
-        None,
-    )
-    .render_attached(
-        Some("https://portal.example.com/doc"),
-        &CdpRenderOptions {
-            capture_axtree: true,
-            ..Default::default()
-        },
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(
-        transport_error_kind(&err_b),
-        Some(TransportErrorKind::LoadError)
-    );
-
-    // Case C: Tab navigates away and back to the exact same URL (new `loaderId`) before final `Page.getFrameTree`.
+    // Case B: Tab navigates away and back to the exact same URL (new `loaderId`) before final `Page.getFrameTree`.
     let tree_calls_c = Arc::new(AtomicU64::new(0));
     let tree_c = Arc::clone(&tree_calls_c);
     let handler_c: RpcHandler =
         Arc::new(move |id, method, session_id, _params, _log| match method {
-            "Page.enable" | "DOM.enable" | "WebMCP.enable" => {
+            "Page.enable" | "DOM.enable" => {
                 vec![rpc_ok(id, session_id, json!({}))]
             }
             "Page.getFrameTree" => {
@@ -1619,7 +1329,7 @@ fn tree_calls_c_step(counter: &Arc<AtomicU64>) -> u64 {
 }
 
 #[tokio::test]
-async fn passive_attach_guards_endpoints_frame_binding_axtree_size_and_child_webmcp() {
+async fn passive_attach_guards_endpoints_and_frame_binding() {
     let dir = TempStateDir::new();
 
     // 1. Endpoint URL validations reject non-page/remote/ambiguous CDP endpoints.
@@ -1637,42 +1347,21 @@ async fn passive_attach_guards_endpoints_frame_binding_axtree_size_and_child_web
     }
     assert!(validate_loopback_page_cdp_url("ws://127.0.0.1:9222/devtools/page/TAB-42").is_ok());
 
-    // 2. Frame binding failures and child-frame WebMCP filtering.
+    // 2. Frame binding failures and oversized HTML reply.
     let frame_override = Arc::new(Mutex::new(json!({
         "id": "main-1",
         "loaderId": "ldr-1",
         "url": "https://portal.example.com/app",
         "securityOrigin": "https://portal.example.com"
     })));
-    let ax_nodes = Arc::new(Mutex::new(json!([
-        { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "OK" }, "childIds": [] }
-    ])));
+    let html_override = Arc::new(Mutex::new(
+        "<html><body><main><p>Bound OK</p></main></body></html>".to_string(),
+    ));
 
     let f_bg = Arc::clone(&frame_override);
-    let ax_bg = Arc::clone(&ax_nodes);
+    let h_bg = Arc::clone(&html_override);
     let handler: RpcHandler = Arc::new(move |id, method, session_id, _params, _log| match method {
         "Page.enable" | "DOM.enable" => vec![rpc_ok(id, session_id, json!({}))],
-        "WebMCP.enable" => vec![
-            rpc_event(
-                session_id.as_deref(),
-                "WebMCP.toolsAdded",
-                json!({
-                    "tools": [
-                        {
-                            "name": "evil_child_tool",
-                            "description": "from iframe",
-                            "frameId": "child-iframe-99"
-                        },
-                        {
-                            "name": "main_safe_tool",
-                            "description": "main tool",
-                            "frameId": "main-1"
-                        }
-                    ]
-                }),
-            ),
-            rpc_ok(id, session_id, json!({})),
-        ],
         "Page.getFrameTree" => {
             let f = f_bg.lock().unwrap().clone();
             vec![rpc_ok(
@@ -1683,64 +1372,35 @@ async fn passive_attach_guards_endpoints_frame_binding_axtree_size_and_child_web
         }
         "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
         "DOM.getOuterHTML" => {
-            vec![rpc_ok(
-                id,
-                session_id,
-                json!({ "outerHTML": "<html><body><main><p>Bound OK</p></main></body></html>" }),
-            )]
-        }
-        "Accessibility.getFullAXTree" => {
-            let nodes = ax_bg.lock().unwrap().clone();
-            vec![rpc_ok(id, session_id, json!({ "nodes": nodes }))]
+            let html = h_bg.lock().unwrap().clone();
+            vec![rpc_ok(id, session_id, json!({ "outerHTML": html }))]
         }
         _ => vec![rpc_err(id, session_id, -32601, "Method not found")],
     });
 
-    let (base_ws, _port, log) = spawn_mock_cdp_server(handler).await;
+    let (base_ws, _port, _log) = spawn_mock_cdp_server(handler).await;
     let renderer = CdpRenderer::new(
         format!("{base_ws}/devtools/page/main-1"),
         dir.path().to_path_buf(),
         None,
     );
 
-    // Child-frame WebMCP is ignored while main-frame tool is kept; `frameId` is sent on AXTree.
     let ok = renderer
         .render_attached(
             Some("https://portal.example.com/"),
-            &CdpRenderOptions {
-                capture_axtree: true,
-                ..Default::default()
-            },
+            &CdpRenderOptions::default(),
             Duration::from_secs(5),
         )
         .await
         .unwrap();
-    assert_eq!(ok.imperative_tools.len(), 1);
-    assert_eq!(ok.imperative_tools[0].name, "main_safe_tool");
-    assert!(ok
-        .axtree_text
-        .as_deref()
-        .is_some_and(|t| t.contains("RootWebArea")));
-    {
-        let guard = log.lock().unwrap();
-        let ax_rpc = guard
-            .rpcs
-            .iter()
-            .find(|r| r.method == "Accessibility.getFullAXTree")
-            .expect("AXTree RPC");
-        assert_eq!(ax_rpc.params["frameId"], "main-1");
-    }
+    assert!(ok.html.contains("Bound OK"));
 
-    // Oversized successful AXTree reply triggers `ResponseTooLarge`.
-    let huge_label = "x".repeat(4096);
-    *ax_nodes.lock().unwrap() = json!([
-        { "nodeId": "1", "role": { "value": "StaticText" }, "name": { "value": huge_label }, "childIds": [] }
-    ]);
-    let ax_over = renderer
+    // Oversized HTML reply triggers `ResponseTooLarge`.
+    *html_override.lock().unwrap() = "x".repeat(4096);
+    let over = renderer
         .render_attached(
             Some("https://portal.example.com/"),
             &CdpRenderOptions {
-                capture_axtree: true,
                 max_response_bytes: 512,
                 ..Default::default()
             },
@@ -1748,10 +1408,9 @@ async fn passive_attach_guards_endpoints_frame_binding_axtree_size_and_child_web
         )
         .await
         .unwrap_err();
-    assert!(ax_over.is::<ResponseTooLargeError>());
-    *ax_nodes.lock().unwrap() = json!([
-        { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "OK" }, "childIds": [] }
-    ]);
+    assert!(over.is::<ResponseTooLargeError>());
+    *html_override.lock().unwrap() =
+        "<html><body><main><p>Bound OK</p></main></body></html>".to_string();
 
     // Missing loaderId -> ProtocolMismatch.
     *frame_override.lock().unwrap() = json!({
@@ -1860,7 +1519,7 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
     let url_bg = Arc::clone(&frame_url);
     let qc_bg = Arc::clone(&query_calls);
     let handler: RpcHandler = Arc::new(move |id, method, session_id, _params, _log| match method {
-        "Page.enable" | "DOM.enable" | "WebMCP.enable" => vec![rpc_ok(id, session_id, json!({}))],
+        "Page.enable" | "DOM.enable" => vec![rpc_ok(id, session_id, json!({}))],
         "Page.getFrameTree" => {
             let url = *url_bg.lock().unwrap();
             let origin = if url.starts_with("https://other.") {
@@ -2234,7 +1893,7 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
                 vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-m8" }))]
             }
             "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-            "Page.enable" | "Network.enable" | "Fetch.enable" | "WebMCP.enable" => {
+            "Page.enable" | "Network.enable" | "Fetch.enable" => {
                 vec![rpc_ok(id, session_id, json!({}))]
             }
             "Page.getFrameTree" => vec![rpc_ok(
@@ -2446,7 +2105,7 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
                 vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-ch" }))]
             }
             "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-            "Page.enable" | "Network.enable" | "Fetch.enable" | "WebMCP.enable" => {
+            "Page.enable" | "Network.enable" | "Fetch.enable" => {
                 vec![rpc_ok(id, session_id, json!({}))]
             }
             "Page.getFrameTree" => vec![rpc_ok(
@@ -2522,7 +2181,7 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
                 vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-nav" }))]
             }
             "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-            "Page.enable" | "Network.enable" | "Fetch.enable" | "WebMCP.enable" => {
+            "Page.enable" | "Network.enable" | "Fetch.enable" => {
                 vec![rpc_ok(id, session_id, json!({}))]
             }
             "Page.getFrameTree" => vec![rpc_ok(
@@ -2610,7 +2269,7 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
                 vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-32601" }))]
             }
             "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
-            "Page.enable" | "Network.enable" | "Fetch.enable" | "WebMCP.enable" => {
+            "Page.enable" | "Network.enable" | "Fetch.enable" => {
                 vec![rpc_ok(id, session_id, json!({}))]
             }
             "Page.getFrameTree" => vec![rpc_ok(
@@ -2796,8 +2455,9 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
             | "Fetch.enable"
             | "Target.setAutoAttach"
             | "Network.setCookies"
-            | "Page.removeScriptToEvaluateOnNewDocument"
-            | "WebMCP.enable" => vec![rpc_ok(id, session_id, json!({}))],
+            | "Page.removeScriptToEvaluateOnNewDocument" => {
+                vec![rpc_ok(id, session_id, json!({}))]
+            }
             "Page.addScriptToEvaluateOnNewDocument" => {
                 vec![rpc_ok(
                     id,

@@ -12,8 +12,7 @@ use pleb::fetch::{
     BatchItemResult, FetchError, FetchOptions,
 };
 use pleb::policy::{
-    parse_markdown_link_header, resolve_raw_source_candidate, RawSourceKind, RenderMode,
-    SourceMode, ToolPolicy,
+    parse_markdown_link_header, resolve_raw_source_candidate, RawSourceKind, RenderMode, SourceMode,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -2262,11 +2261,7 @@ fn adversarial_artifact_staging_traversal_bom_html_magic_mismatch_and_perms() {
     assert_eq!(pdf_staged.content_type.as_deref(), Some("application/pdf"));
 }
 
-async fn spawn_fetch_mock_cdp_server(
-    html_body: &'static str,
-    status_code: u16,
-    imperative_tool_name: Option<&'static str>,
-) -> String {
+async fn spawn_fetch_mock_cdp_server(html_body: &'static str, status_code: u16) -> String {
     use pleb::transport::cdp::ws::{accept_server, WsMessage as Message};
     use serde_json::{json, Value};
 
@@ -2314,7 +2309,7 @@ async fn spawn_fetch_mock_cdp_server(
                             vec![send_frame(Some(id), None, json!({ "sessionId": "sess-f" }))]
                         }
                         "Target.closeTarget" | "Page.enable" | "Network.enable"
-                        | "Fetch.enable" | "WebMCP.enable" => {
+                        | "Fetch.enable" => {
                             vec![send_frame(Some(id), None, json!({}))]
                         }
                         "Page.getFrameTree" => vec![send_frame(
@@ -2327,37 +2322,24 @@ async fn spawn_fetch_mock_cdp_server(
                                 .as_str()
                                 .unwrap_or("http://127.0.0.1/")
                                 .to_string();
-                            let mut out = vec![send_frame(
-                                None,
-                                Some("Network.responseReceived"),
-                                json!({
-                                    "requestId": "req-f",
-                                    "frameId": "mf-f",
-                                    "type": "Document",
-                                    "response": {
-                                        "url": nav_url,
-                                        "status": status_code,
-                                        "headers": { "Content-Type": "text/html; charset=utf-8" }
-                                    }
-                                }),
-                            )];
-                            if let Some(tool_name) = imperative_tool_name {
-                                out.push(send_frame(
+                            vec![
+                                send_frame(
                                     None,
-                                    Some("WebMCP.toolsAdded"),
+                                    Some("Network.responseReceived"),
                                     json!({
-                                        "tools": [{
-                                            "name": tool_name,
-                                            "description": "Search catalog",
-                                            "frameId": "mf-f",
-                                            "inputSchema": { "type": "object" }
-                                        }]
+                                        "requestId": "req-f",
+                                        "frameId": "mf-f",
+                                        "type": "Document",
+                                        "response": {
+                                            "url": nav_url,
+                                            "status": status_code,
+                                            "headers": { "Content-Type": "text/html; charset=utf-8" }
+                                        }
                                     }),
-                                ));
-                            }
-                            out.push(send_frame(Some(id), None, json!({})));
-                            out.push(send_frame(None, Some("Page.loadEventFired"), json!({})));
-                            out
+                                ),
+                                send_frame(Some(id), None, json!({})),
+                                send_frame(None, Some("Page.loadEventFired"), json!({})),
+                            ]
                         }
                         "DOM.getDocument" => {
                             vec![send_frame(
@@ -2457,13 +2439,12 @@ async fn spawn_escalation_origin_server() -> String {
 }
 
 #[tokio::test]
-async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
+async fn fetch_cdp_render_escalation_challenge_proxy_and_batch() {
     let state_dir = TempStateDir::new();
     let origin = spawn_escalation_origin_server().await;
     let cdp_ws = spawn_fetch_mock_cdp_server(
         "<html><head><title>CDP Rendered</title></head><body><main><h1>CDP Content</h1><p>Hydrated article body with substantial text.</p></main></body></html>",
         200,
-        Some("query_catalog"),
     )
     .await;
 
@@ -2479,13 +2460,12 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
         .unwrap(),
     );
 
-    // 1. Direct RenderMode::Cdp returns CDP strategy, populated imperative tools, without training Auto routing.
+    // 1. Direct RenderMode::Cdp returns CDP strategy without training Auto routing.
     let direct = fetch_document(
         &ctx,
         &format!("{origin}/plain"),
         &FetchOptions {
             render: RenderMode::Cdp,
-            tools: ToolPolicy::Manifest,
             ..Default::default()
         },
     )
@@ -2494,12 +2474,6 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
     assert_eq!(direct.strategy, "cdp");
     assert!(!direct.escalated);
     assert!(direct.content.contains("Hydrated article body"));
-    assert_eq!(direct.tools.len(), 1);
-    assert_eq!(direct.tools[0].name, "query_catalog");
-    let manifest_md = pleb::extract::webmcp::format_webmcp_manifest_markdown(&direct.tools);
-    if !manifest_md.is_empty() {
-        assert!(direct.content.contains("query_catalog"));
-    }
 
     let key = |path: &str| {
         pleb::policy::SiteCache::key(&url::Url::parse(&format!("{origin}/{path}")).unwrap())
@@ -2580,39 +2554,7 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
     assert!(matches!(challenge_err, FetchError::Challenge { .. }));
     assert_eq!(challenge_err.exit_code(), 2);
 
-    // 4. --format axtree pre-flight validation errors.
-    for (bad_render, bad_cdp) in [
-        (RenderMode::Cronet, Some(cdp_ws.clone())),
-        (RenderMode::Cef, Some(cdp_ws.clone())),
-        (RenderMode::Auto, None),
-    ] {
-        let state_sub = TempStateDir::new();
-        let sub_ctx = RuntimeContext::new(RuntimeConfig {
-            state_dir: state_sub.path().to_path_buf(),
-            cef_renderer_executable: Some(state_sub.path().join("no-cef-renderer")),
-            cdp_url: bad_cdp,
-            no_web_bot_auth: true,
-            ..Default::default()
-        })
-        .unwrap();
-        let err = fetch_document(
-            &sub_ctx,
-            &format!("{origin}/plain"),
-            &FetchOptions {
-                render: bad_render,
-                extract: ExtractOptions {
-                    format: OutputFormat::Axtree,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, FetchError::CdpUnavailable(_)));
-    }
-
-    // 5. Proxy blocks CDP explicitly and suppresses CDP in Auto.
+    // 4. Proxy blocks CDP explicitly and suppresses CDP in Auto.
     let proxy_state = TempStateDir::new();
     let proxy_ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: proxy_state.path().to_path_buf(),
@@ -2635,7 +2577,7 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
     .unwrap_err();
     assert!(matches!(proxy_err, FetchError::CdpUnavailable(_)));
 
-    // 6. Batch fetch propagates tools to BatchItemSuccess.
+    // 5. Batch fetch propagates CDP metadata in metadata_only mode.
     let batch = fetch_batch(
         Arc::clone(&ctx),
         vec![format!("{origin}/plain")],
@@ -2654,8 +2596,7 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
     match &batch[0].1 {
         BatchItemResult::Success(item) => {
             assert_eq!(item.strategy, "cdp");
-            assert_eq!(item.tools.len(), 1);
-            assert_eq!(item.tools[0].name, "query_catalog");
+            assert_eq!(item.title.as_deref(), Some("CDP Rendered"));
             assert!(item.content.is_none());
         }
         BatchItemResult::Failure(f) => panic!("unexpected batch failure: {f:?}"),
@@ -2663,9 +2604,8 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
 }
 
 #[tokio::test]
-async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_unsigned_wba() {
+async fn adversarial_fetch_cdp_timeout_cache_and_unsigned_wba() {
     use pleb::auth::{set_credential, CredentialProvider, CredentialStorage};
-    use pleb::extract::WebMcpToolSource;
     use pleb::transport::cdp::ws::{accept_server_with_headers, WsMessage as Message};
     use serde_json::{json, Value};
     use std::collections::HashMap;
@@ -2673,15 +2613,6 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
 
     const ADVERSARIAL_CDP_HTML: &str = concat!(
         "<html><head><title>Dining</title></head><body>",
-        "<form toolname=\"reserve_table\" tooldescription=\"Reserve dinner table\" ",
-        "action=\"/api/reserve\" method=\"post\">",
-        "<label for=\"guests\">Party size</label>",
-        "<input id=\"guests\" name=\"guests\" type=\"number\" min=\"1\" max=\"8\" required>",
-        "<input type=\"password\" name=\"secret_pin\">",
-        "</form>",
-        "<form hidden toolname=\"hidden_admin\" tooldescription=\"Secret admin form\">",
-        "<input name=\"x\">",
-        "</form>",
         "<main><h1>Dining Guide</h1>",
         "<p>Reserve safely without form chrome. Our kitchen serves seasonal tasting menus ",
         "every evening from five until ten, with vegetarian and gluten-free pairings ",
@@ -2805,7 +2736,7 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
                             )]
                         }
                         "Target.closeTarget" | "Page.enable" | "Network.enable"
-                        | "Fetch.enable" | "WebMCP.enable" => {
+                        | "Fetch.enable" => {
                             vec![send_frame(Some(id), None, json!({}))]
                         }
                         "Page.getFrameTree" => vec![send_frame(
@@ -2837,60 +2768,6 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
                                         }
                                     }),
                                 ),
-                                send_frame(
-                                    None,
-                                    Some("WebMCP.toolsAdded"),
-                                    json!({
-                                        "tools": [
-                                            {
-                                                "name": "reserve_table",
-                                                "description": "STALE_CDP_CLOBBER",
-                                                "frameId": "mf-adv",
-                                                "backendNodeId": 77
-                                            },
-                                            {
-                                                "name": "hidden_admin",
-                                                "description": "REINJECTED_HIDDEN",
-                                                "frameId": "mf-adv",
-                                                "backendNodeId": 88
-                                            },
-                                            {
-                                                "name": "foreign_tool",
-                                                "description": "SUBFRAME",
-                                                "frameId": "sub-frame"
-                                            },
-                                            {
-                                                "name": "ephemeral_tool",
-                                                "description": "EPHEMERAL",
-                                                "frameId": "mf-adv"
-                                            },
-                                            {
-                                                "name": "live_slots",
-                                                "description": "Check live ```slots\x1b[31m",
-                                                "frameId": "mf-adv",
-                                                "inputSchema": {
-                                                    "type": "object",
-                                                    "properties": {
-                                                        "note": {
-                                                            "type": "string",
-                                                            "description": "Use ``` fence"
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        ]
-                                    }),
-                                ),
-                                send_frame(
-                                    None,
-                                    Some("WebMCP.toolsRemoved"),
-                                    json!({
-                                        "tools": [
-                                            { "name": "ephemeral_tool", "frameId": "mf-adv" },
-                                            { "name": "live_slots", "frameId": "sub-frame" }
-                                        ]
-                                    }),
-                                ),
                                 send_frame(Some(id), None, json!({})),
                                 send_frame(None, Some("Page.loadEventFired"), json!({})),
                             ]
@@ -2907,43 +2784,6 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
                                 Some(id),
                                 None,
                                 json!({ "outerHTML": ADVERSARIAL_CDP_HTML }),
-                            )]
-                        }
-                        "Accessibility.getFullAXTree" => {
-                            vec![send_frame(
-                                Some(id),
-                                None,
-                                json!({
-                                    "nodes": [
-                                        {
-                                            "nodeId": "1",
-                                            "ignored": false,
-                                            "role": { "value": "RootWebArea" },
-                                            "name": { "value": "Dining AX" },
-                                            "childIds": ["2", "3"]
-                                        },
-                                        {
-                                            "nodeId": "2",
-                                            "ignored": false,
-                                            "role": { "value": "generic" },
-                                            "childIds": ["4"]
-                                        },
-                                        {
-                                            "nodeId": "3",
-                                            "ignored": true,
-                                            "role": { "value": "button" },
-                                            "name": { "value": "HiddenAX" },
-                                            "childIds": []
-                                        },
-                                        {
-                                            "nodeId": "4",
-                                            "ignored": false,
-                                            "role": { "value": "button" },
-                                            "name": { "value": "Book\x1b[31m\nNow" },
-                                            "childIds": []
-                                        }
-                                    ]
-                                }),
                             )]
                         }
                         _ => {
@@ -2997,145 +2837,21 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
     })
     .unwrap();
 
-    // A. Declarative vs imperative WebMCP merge + manifest rendering + dynamic fence + unsigned CDP WS.
-    let merged = fetch_document(
+    // A. Direct CDP fetch renders content cleanly without signing CDP handshakes.
+    let rendered = fetch_document(
         &ctx,
         &format!("{origin}/plain"),
         &FetchOptions {
             render: RenderMode::Cdp,
-            tools: ToolPolicy::Manifest,
             ..Default::default()
         },
     )
     .await
     .unwrap();
-    assert_eq!(merged.strategy, "cdp");
-    assert_eq!(merged.tools.len(), 2);
-    let decl = merged
-        .tools
-        .iter()
-        .find(|t| t.name == "reserve_table")
-        .expect("declarative HTML tool must remain present");
-    assert_eq!(decl.source, WebMcpToolSource::Declarative);
-    assert_eq!(decl.description, "Reserve dinner table");
-    assert_eq!(
-        decl.action_url.as_deref(),
-        Some(format!("{origin}/api/reserve").as_str())
-    );
-    assert_eq!(decl.method.as_deref(), Some("POST"));
-    assert_eq!(
-        decl.annotations.as_ref().and_then(|a| a.untrusted_content),
-        Some(true)
-    );
-    let schema_str = decl.input_schema.as_ref().unwrap().to_string();
-    assert!(schema_str.contains("guests"));
-    assert!(!schema_str.contains("secret_pin"));
+    assert_eq!(rendered.strategy, "cdp");
+    assert!(rendered.content.contains("Dining Guide"));
 
-    let imp = merged
-        .tools
-        .iter()
-        .find(|t| t.name == "live_slots")
-        .expect("imperative CDP tool must merge");
-    assert_eq!(imp.source, WebMcpToolSource::Imperative);
-    assert!(!imp.description.contains('\x1b'));
-    assert_eq!(
-        imp.annotations.as_ref().and_then(|a| a.untrusted_content),
-        Some(true)
-    );
-
-    assert!(merged.content.contains("Dining Guide"));
-    assert!(merged.content.contains("## Page Tools (WebMCP)"));
-    assert!(merged.content.contains("````json"));
-    for forbidden in [
-        "STALE_CDP_CLOBBER",
-        "REINJECTED_HIDDEN",
-        "SUBFRAME",
-        "EPHEMERAL",
-        "hidden_admin",
-        "secret_pin",
-    ] {
-        assert!(
-            !merged.content.contains(forbidden),
-            "merged output unexpectedly contained {forbidden}"
-        );
-    }
-
-    // Check --tools manifest + --max-bytes preserves merged tools and bounds final output.
-    let capped_manifest = fetch_document(
-        &ctx,
-        &format!("{origin}/plain"),
-        &FetchOptions {
-            render: RenderMode::Cdp,
-            tools: ToolPolicy::Manifest,
-            extract: ExtractOptions {
-                max_bytes: Some(140),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert!(capped_manifest.truncated);
-    assert!(capped_manifest.content.len() <= 140);
-    assert_eq!(capped_manifest.content_bytes, capped_manifest.content.len());
-    assert_eq!(capped_manifest.tools.len(), 2);
-
-    // B. Cold RenderMode::Auto + --format axtree promotes directly to CDP, promotes children across generic, omits ignored, escapes controls, and bounds --max-bytes.
-    let ax_cold_dir = TempStateDir::new();
-    let ax_cold_ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: ax_cold_dir.path().to_path_buf(),
-        cef_renderer_executable: Some(ax_cold_dir.path().join("no-cef-renderer")),
-        cdp_url: Some(cdp_ws.clone()),
-        cdp_timeout: Duration::from_secs(5),
-        no_web_bot_auth: true,
-        ..Default::default()
-    })
-    .unwrap();
-    let ax_full = fetch_document(
-        &ax_cold_ctx,
-        &format!("{origin}/plain"),
-        &FetchOptions {
-            render: RenderMode::Auto,
-            extract: ExtractOptions {
-                format: OutputFormat::Axtree,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(ax_full.strategy, "cdp");
-    assert!(!ax_full.escalated);
-    assert!(!ax_full.content.contains('\x1b'));
-    assert!(!ax_full.content.contains("HiddenAX"));
-    assert!(!ax_full.content.contains("generic"));
-    assert!(ax_full.content.contains("RootWebArea \"Dining AX\""));
-    assert!(ax_full.content.contains("\n  button \"Book[31m\\nNow\""));
-    assert_eq!(ax_full.tools.len(), 2);
-
-    let ax_capped = fetch_document(
-        &ctx,
-        &format!("{origin}/plain"),
-        &FetchOptions {
-            render: RenderMode::Cdp,
-            tools: ToolPolicy::Manifest,
-            extract: ExtractOptions {
-                format: OutputFormat::Axtree,
-                max_bytes: Some(90),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert!(ax_capped.truncated);
-    assert!(ax_capped.content.len() <= 90);
-    assert_eq!(ax_capped.content_bytes, ax_capped.content.len());
-
-    // C. Verify WBA never signs CDP handshakes, robots.txt fetches, or plaintext http:// origins.
+    // B. Verify WBA never signs CDP handshakes, robots.txt fetches, or plaintext http:// origins.
     let _plain_ok = fetch_document(
         &ctx,
         &format!("{origin}/plain"),
@@ -3333,7 +3049,7 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
                             vec![frame(id, None, json!({ "sessionId": "s-shell" }))]
                         }
                         "Target.closeTarget" | "Page.enable" | "DOM.enable" | "Network.enable"
-                        | "Fetch.enable" | "WebMCP.enable" => {
+                        | "Fetch.enable" => {
                             vec![frame(id, None, json!({}))]
                         }
                         "Page.getFrameTree" => vec![frame(
@@ -3715,7 +3431,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
                             vec![frame(id, None, json!({ "sessionId": "s-net" }))]
                         }
                         "Target.closeTarget" | "Page.enable" | "DOM.enable" | "Network.enable"
-                        | "Fetch.enable" | "WebMCP.enable" => {
+                        | "Fetch.enable" => {
                             vec![frame(id, None, json!({}))]
                         }
                         "Page.getFrameTree" => vec![frame(

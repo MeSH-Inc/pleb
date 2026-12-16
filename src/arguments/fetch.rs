@@ -19,8 +19,6 @@ use crate::policy::{RenderMode, ResourcePolicy, RobotsPolicy, SourceMode};
 #[serde(default)]
 pub struct FetchDocumentArguments {
     /// Format.
-    ///
-    /// `axtree` returns the accessibility tree and requires CDP.
     #[arg(long, value_enum, default_value_t)]
     pub format: OutputFormat,
     /// Assets.
@@ -180,32 +178,6 @@ impl FetchArguments {
             }
         }
 
-        if document.format == OutputFormat::Axtree {
-            let axtree = || Parameter::set_to("format", "axtree");
-            if matches!(render, RenderMode::Cronet | RenderMode::Cef) {
-                return Err(ArgumentError::rule(
-                    "{0} requires {1} or {2}",
-                    [
-                        axtree(),
-                        Parameter::set_to("render", "auto"),
-                        Parameter::set_to("render", "cdp"),
-                    ],
-                ));
-            }
-            if context.proxy {
-                return Err(ArgumentError::rule(
-                    "{0} cannot be combined with --proxy",
-                    [axtree()],
-                ));
-            }
-            if context.cdp_endpoint.is_none() {
-                return Err(ArgumentError::rule(
-                    "{0} requires --cdp-url or PLEB_CDP_URL",
-                    [axtree()],
-                ));
-            }
-        }
-
         if document.no_navigate {
             let no_navigate = || Parameter::named("no_navigate");
             if render != RenderMode::Cdp {
@@ -249,7 +221,6 @@ impl FetchArguments {
         }
 
         let metadata_only = selection.metadata_only;
-        let tools = text.tools;
         let extract = selection.into_extract_options(document.format, text, document.offset.get());
         Ok(FetchPlan {
             options: FetchOptions {
@@ -257,7 +228,6 @@ impl FetchArguments {
                 render,
                 source: acquisition.source,
                 resources: document.resources,
-                tools,
                 stage_resources: acquisition
                     .stage_resources
                     .into_iter()

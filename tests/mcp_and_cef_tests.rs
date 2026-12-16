@@ -969,14 +969,12 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
         assert_eq!(item["content_bytes"], 0);
         assert_eq!(item["truncated"], true);
         assert!(item.get("next_offset").is_none());
-        for (field, omitted, total) in [
-            ("resources", "omitted_resources", DISCOVERY_RESOURCE_COUNT),
-            ("tools", "omitted_tools", DISCOVERY_TOOL_COUNT),
-        ] {
-            let count = item[omitted].as_u64().unwrap_or(0) as usize;
-            assert_eq!(item[field].as_array().unwrap().len() + count, total);
-            trimmed |= count > 0;
-        }
+        let count = item["omitted_resources"].as_u64().unwrap_or(0) as usize;
+        assert_eq!(
+            item["resources"].as_array().unwrap().len() + count,
+            DISCOVERY_RESOURCE_COUNT
+        );
+        trimmed |= count > 0;
     }
     assert!(trimmed);
     let text = inventory_response["result"]["content"][0]["text"]
@@ -1932,14 +1930,12 @@ async fn negotiated_extract_bounds_large_resource_and_tool_metadata() {
     assert_eq!(result["isError"], false);
     let metadata = &result["structuredContent"];
     assert!(serde_json::to_vec(metadata).unwrap().len() <= MAX_MCP_SINGLE_STRUCTURED_BYTES);
-    for (field, omitted, total) in [
-        ("resources", "omitted_resources", DISCOVERY_RESOURCE_COUNT),
-        ("tools", "omitted_tools", DISCOVERY_TOOL_COUNT),
-    ] {
-        let retained = metadata[field].as_array().unwrap().len();
-        assert!(retained < total, "{field}");
-        assert_eq!(metadata[omitted], total - retained, "{field}");
-    }
+    let retained = metadata["resources"].as_array().unwrap().len();
+    assert!(retained < DISCOVERY_RESOURCE_COUNT);
+    assert_eq!(
+        metadata["omitted_resources"],
+        DISCOVERY_RESOURCE_COUNT - retained
+    );
     let text = result["content"][0]["text"].as_str().unwrap();
     let (_, body) = text.split_once("\n\n").unwrap();
     assert_eq!(metadata["content_bytes"], body.len());
@@ -1952,7 +1948,6 @@ async fn negotiated_extract_bounds_large_resource_and_tool_metadata() {
 }
 
 const DISCOVERY_RESOURCE_COUNT: usize = 640;
-const DISCOVERY_TOOL_COUNT: usize = 32;
 
 fn large_discovery_document() -> String {
     use std::fmt::Write as _;
@@ -1964,22 +1959,6 @@ fn large_discovery_document() -> String {
             "<a href='/assets/{resource_segment}-{index}.pdf'>Reference {index}</a>"
         )
         .unwrap();
-    }
-    let description = "Parameter documentation. ".repeat(18);
-    for index in 0..DISCOVERY_TOOL_COUNT {
-        write!(
-            document,
-            "<form toolname='read_{index}' tooldescription='Read a record'>"
-        )
-        .unwrap();
-        for field in 0..30 {
-            write!(
-                document,
-                "<input name='field_{field}' toolparamdescription='{description}'>"
-            )
-            .unwrap();
-        }
-        document.push_str("</form>");
     }
     document.push_str("</main>");
     document

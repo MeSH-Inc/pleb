@@ -155,8 +155,7 @@ fn plural(n: usize, singular: &str, plural: &str) -> String {
 /// Sanitizes an untrusted control label for cue output; double quotes become single quotes
 /// so labels can be quoted safely.
 pub(crate) fn sanitize_cue_label(raw: &str) -> Option<String> {
-    let label =
-        super::webmcp::sanitize_collapsed_text(raw, MAX_UI_GATE_LABEL_BYTES).replace('"', "'");
+    let label = super::sanitize_collapsed_text(raw, MAX_UI_GATE_LABEL_BYTES).replace('"', "'");
     (!label.is_empty()).then_some(label)
 }
 
@@ -185,7 +184,7 @@ fn collect_cue_labels(visible_labels: &mut Vec<String>, gate: &UiGateDescriptor)
 /// How a caller can rescue gated panels that are already in the DOM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InDomRescue {
-    /// Static rescue does not apply (format `html` or `axtree`, or scope `full`).
+    /// Static rescue does not apply (format `html` or scope `full`).
     Unavailable,
     /// Pass `reveal` on the same acquisition path.
     Reveal,
@@ -554,7 +553,7 @@ pub(crate) fn plan_disclosures_and_gates(
 
     let effective_reveal = match format {
         OutputFormat::Markdown | OutputFormat::Text => reveal,
-        OutputFormat::Html | OutputFormat::Axtree => RevealPolicy::None,
+        OutputFormat::Html => RevealPolicy::None,
     };
 
     let mut state = AnalyzerState {

@@ -1282,7 +1282,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 initial_content_type,
                 extract_opts,
                 plan.resource_manifest,
-                plan.tool_manifest,
                 config.pdf_worker_executable.as_deref(),
             )
             .await
@@ -1364,7 +1363,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     warning: doc.warning.as_deref(),
                     resources: &doc.resources,
                     sections: &doc.section_matches,
-                    tools: &doc.tools,
                     ui_gates: &doc.ui_gates,
                 };
                 let encoded = serde_json::to_string(&payload)
@@ -1407,13 +1405,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     if !plan.resource_manifest {
                         if let Some(cue) =
                             fetch::format_resource_cue(&doc.resources, Surface::CliExtract)
-                        {
-                            push_line(&cue);
-                        }
-                    }
-                    if !plan.tool_manifest {
-                        if let Some(cue) =
-                            pleb::extract::format_webmcp_cue(&doc.tools, Surface::CliExtract)
                         {
                             push_line(&cue);
                         }
@@ -1792,7 +1783,6 @@ mod tests {
             content: Some(content),
             resources: vec![],
             sections: vec![],
-            tools: vec![],
             ui_gates: vec![],
         }
     }
@@ -1977,7 +1967,7 @@ mod tests {
     fn authenticated_fetch_stderr_cues_contain_only_counts_and_actions() {
         use pleb::extract::{
             ResourceDescriptor, ResourceKind, ResourceSalience, UiGateDescriptor, UiGateKind,
-            UiGatePresence, WebMcpToolDescriptor,
+            UiGatePresence,
         };
 
         let staged_path = "/private/output/secret.png";
@@ -2024,16 +2014,6 @@ mod tests {
                 content_type: None,
             }],
             sections: Vec::new(),
-            tools: vec![WebMcpToolDescriptor {
-                name: "private_tool".into(),
-                description: String::new(),
-                title: None,
-                source: pleb::extract::WebMcpToolSource::Declarative,
-                input_schema: None,
-                annotations: None,
-                action_url: None,
-                method: None,
-            }],
             ui_gates: vec![UiGateDescriptor {
                 identifier: "g_deadbeef".into(),
                 kind: UiGateKind::Tablist,
@@ -2053,7 +2033,6 @@ mod tests {
             authenticated,
             [
                 "Resources: 1 diagram — pass --resources manifest or --stage-resources <ids>",
-                "Tools: 1 WebMCP tool — pass --tools manifest or --json",
                 "UI-Gated: 1 tab in DOM (pass --render cronet --reveal tabs)",
                 "Staged: 1 resource",
             ]
@@ -2067,7 +2046,6 @@ mod tests {
             "Sections (",
             "PrivateHeading",
             "r_deadbeef",
-            "private_tool",
             "PrivateTab",
             staged_path,
         ] {

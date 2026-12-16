@@ -4,20 +4,14 @@ mod metamorphic;
 
 use common::build_minimal_text_pdf;
 
-use pleb::extract::webmcp::{
-    format_webmcp_manifest_markdown, MAX_ENUM_VALUES, MAX_SCHEMA_BYTES, MAX_SCHEMA_PROPERTIES,
-};
 use pleb::extract::{
     decode_text_bytes, detect_binary_content, extract_document_bytes, extract_document_parsed,
     format_resource_manifest_markdown, format_ui_gates_cue, is_html_content_type, ExtractOptions,
     ExtractionScope, InDomRescue, OutputFormat, ParsedHtml, ResourceKind, RevealPolicy,
 };
 use pleb::fetch::ContentOutcome;
-use pleb::policy::{
-    classify_response_with_context, is_safe_redirect_url, BlockReason, ResponseClassification,
-};
+use pleb::policy::{classify_response_with_context, BlockReason, ResponseClassification};
 use serde::Deserialize;
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -90,12 +84,6 @@ struct VariantSpec {
     expected_resource_kinds: Vec<String>,
     #[serde(default)]
     forbidden_resource_urls: Vec<String>,
-    #[serde(default)]
-    expected_tool_names: Vec<String>,
-    #[serde(default)]
-    forbidden_tool_names: Vec<String>,
-    #[serde(default)]
-    expected_tool_count: Option<usize>,
     #[serde(default)]
     expected_ui_gates: Vec<ExpectedUiGate>,
     #[serde(default)]
@@ -473,14 +461,12 @@ fn combined_outputs(
 ) -> String {
     let in_dom_rescue = InDomRescue::for_document(format, scope, true);
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
         doc.content,
         doc.title.as_deref().unwrap_or(""),
         serde_json::to_string(&doc.resources).unwrap_or_default(),
-        serde_json::to_string(&doc.tools).unwrap_or_default(),
         serde_json::to_string(&doc.ui_gates).unwrap_or_default(),
         format_resource_manifest_markdown(&doc.resources),
-        format_webmcp_manifest_markdown(&doc.tools),
         format_ui_gates_cue(
             &doc.ui_gates,
             in_dom_rescue,
@@ -591,7 +577,6 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
                         .clone()
                         .expect("offline fixture content type"),
                     &opts,
-                    false,
                     false,
                     None,
                 ))
@@ -821,135 +806,6 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             }
         }
 
-        let tool_names: Vec<&str> = doc.tools.iter().map(|t| t.name.as_str()).collect();
-        for tool_name in &v.expected_tool_names {
-            out.expected_total += 1;
-            if tool_names.iter().any(|&n| n == tool_name) {
-                out.expected_hits += 1;
-            } else {
-                out.failures.push(format!(
-                    "{}: missing tool {tool_name} (found {tool_names:?})",
-                    v.name
-                ));
-            }
-        }
-        for forb_tool in &v.forbidden_tool_names {
-            out.forbidden_total += 1;
-            if tool_names.iter().any(|&n| n == forb_tool) {
-                out.failures
-                    .push(format!("{}: forbidden tool {forb_tool}", v.name));
-            } else {
-                out.forbidden_clean += 1;
-            }
-        }
-        if let Some(exp_count) = v.expected_tool_count {
-            out.expected_total += 1;
-            if doc.tools.len() == exp_count {
-                out.expected_hits += 1;
-            } else {
-                out.failures.push(format!(
-                    "{}: tool count {} != {exp_count} (found {tool_names:?})",
-                    v.name,
-                    doc.tools.len()
-                ));
-            }
-        }
-        if v.expected_tool_count.is_some() || !v.expected_tool_names.is_empty() {
-            let mut seen_tools = HashSet::new();
-            for tool in &doc.tools {
-                if !seen_tools.insert(tool.name.as_str()) {
-                    out.failures
-                        .push(format!("{}: duplicate tool {}", v.name, tool.name));
-                }
-                if tool.annotations.as_ref().and_then(|a| a.untrusted_content) != Some(true) {
-                    out.failures.push(format!(
-                        "{}: tool {} missing untrusted_content=true",
-                        v.name, tool.name
-                    ));
-                }
-                if tool.description.trim().is_empty()
-                    || tool.description.len() > 1024
-                    || tool.description.bytes().any(|b| b < 0x20 || b == 0x7f)
-                {
-                    out.failures.push(format!(
-                        "{}: tool {} has empty or unsanitized description",
-                        v.name, tool.name
-                    ));
-                }
-                if tool
-                    .title
-                    .as_deref()
-                    .is_some_and(|t| t.len() > 256 || t.bytes().any(|b| b < 0x20 || b == 0x7f))
-                {
-                    out.failures.push(format!(
-                        "{}: tool {} has oversized or unsanitized title",
-                        v.name, tool.name
-                    ));
-                }
-                if let Some(action_str) = &tool.action_url {
-                    match Url::parse(action_str) {
-                        Ok(resolved) => {
-                            let downgrade =
-                                page_url.scheme() == "https" && resolved.scheme() != "https";
-                            let has_creds_or_frag = !resolved.username().is_empty()
-                                || resolved.password().is_some()
-                                || resolved.fragment().is_some();
-                            if downgrade
-                                || has_creds_or_frag
-                                || !is_safe_redirect_url(&page_url, &resolved)
-                            {
-                                out.failures.push(format!(
-                                    "{}: tool {} has unsafe action_url {action_str}",
-                                    v.name, tool.name
-                                ));
-                            }
-                        }
-                        Err(_) => out.failures.push(format!(
-                            "{}: tool {} has unparseable action_url {action_str}",
-                            v.name, tool.name
-                        )),
-                    }
-                }
-                if let Some(schema) = &tool.input_schema {
-                    let serialized_len = serde_json::to_vec(schema)
-                        .map(|b| b.len())
-                        .unwrap_or(usize::MAX);
-                    if serialized_len > MAX_SCHEMA_BYTES {
-                        out.failures.push(format!(
-                            "{}: tool {} schema exceeds MAX_SCHEMA_BYTES ({serialized_len})",
-                            v.name, tool.name
-                        ));
-                    }
-                    if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
-                        if props.len() > MAX_SCHEMA_PROPERTIES {
-                            out.failures.push(format!(
-                                "{}: tool {} properties {} > MAX_SCHEMA_PROPERTIES",
-                                v.name,
-                                tool.name,
-                                props.len()
-                            ));
-                        }
-                        for (prop_name, prop_val) in props {
-                            if let Some(enum_arr) = prop_val
-                                .get("enum")
-                                .or_else(|| prop_val.get("items").and_then(|i| i.get("enum")))
-                                .and_then(|e| e.as_array())
-                            {
-                                if enum_arr.len() > MAX_ENUM_VALUES {
-                                    out.failures.push(format!(
-                                        "{}: tool {} prop {prop_name} enum {} > MAX_ENUM_VALUES",
-                                        v.name,
-                                        tool.name,
-                                        enum_arr.len()
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         if let Some(st) = &v.expected_structure {
             let got = count_structure(&doc.content, links.len(), blocks.len());
             let want = [
@@ -991,7 +847,7 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
 
 /// HTML fixtures in the original `v0.4.0` baseline cohort.
 /// Reporting both cohorts prevents fixture-mix changes from masking signal-density regressions.
-const ORIGINAL_BASELINE_HTML_FIXTURES: [&str; 69] = [
+const ORIGINAL_BASELINE_HTML_FIXTURES: [&str; 67] = [
     "frontier_adversarial_disclosure_injection",
     "frontier_aria_disclosure_banner",
     "frontier_aria_menu_popover",
@@ -1042,8 +898,6 @@ const ORIGINAL_BASELINE_HTML_FIXTURES: [&str; 69] = [
     "frontier_m4_srt_transcript",
     "frontier_m4_svg_text_rescue",
     "frontier_m4_webvtt_transcript",
-    "frontier_m6_webmcp_adversarial_forms",
-    "frontier_m6_webmcp_declarative_forms",
     "frontier_markdown_mirror_skip_and_nested_text",
     "frontier_nav_accordion_non_landmark",
     "frontier_nested_layout_table",
@@ -1287,8 +1141,8 @@ fn corpus_evaluation_scorecard() {
         "[SCORECARD] ratchet={ratchet_pass}/{ratchet_total} ({ratchet_rate:.3}) frontier={frontier_pass}/{frontier_total} frontier_cls={f_cls} frontier_recall={f_rec} frontier_suppress={f_sup} signal_density={density:.3} baseline_signal_density={baseline_density:.3}"
     );
     assert!(
-        baseline_density + 1e-6 >= 0.522,
-        "Original 72-case baseline cohort signal_density regressed: {baseline_density:.4} < 0.522"
+        baseline_density + 1e-6 >= 0.521,
+        "Original 70-case baseline cohort signal_density regressed: {baseline_density:.4} < 0.521"
     );
     assert!(
         ratchet_errors.is_empty() && (ratchet_rate - 1.0).abs() < f64::EPSILON,

@@ -42,7 +42,7 @@ fn is_main_landmark(el: &Element) -> bool {
 }
 
 /// Unified structural visibility classification shared across pruning, disclosure rescue,
-/// UI-gate indexing, and WebMCP discovery.
+/// and UI-gate indexing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ElementVisibility {
     /// No structural hiding or hard exclusion signal on this element.
@@ -50,7 +50,7 @@ pub(crate) enum ElementVisibility {
     /// Hidden solely by a recoverable disclosure mechanism (`[hidden]`, `[aria-hidden="true"]`,
     /// inline `display: none` / `visibility: hidden`, or `hidden`/`d-none`/`is-hidden` classes).
     StructuralDisclosureHidden,
-    /// Disqualified from rescue, control eligibility, visible text, and WebMCP discovery.
+    /// Disqualified from rescue, control eligibility, and visible text.
     HardExcluded,
 }
 
@@ -490,11 +490,6 @@ impl ParsedHtml {
             .unwrap_or_else(|| page_url.clone())
     }
 
-    pub fn extract_webmcp_tools(&self, page_url: &Url) -> Vec<super::webmcp::WebMcpToolDescriptor> {
-        let effective_base = self.effective_base_url(page_url);
-        super::webmcp::extract_declarative_tools(&self.doc, page_url, &effective_base)
-    }
-
     /// Compute bottom-up `NodeMetrics` in a single `O(N)` post-order pass over the DOM,
     /// returning `(metrics_by_node, visited_node_count)`.
     pub fn compute_node_metrics(&self) -> (HashMap<NodeId, NodeMetrics>, usize) {
@@ -792,9 +787,8 @@ impl ParsedHtml {
                 doc.tree.get(*id).is_some_and(|n| {
                     (n.id() == root_id || n.ancestors().any(|a| a.id() == root_id))
                         && n.text().any(|text| {
-                            text.chars().any(|c| {
-                                !c.is_whitespace() && !super::webmcp::is_stripped_control(c)
-                            })
+                            text.chars()
+                                .any(|c| !c.is_whitespace() && !super::is_stripped_control(c))
                         })
                 })
             })

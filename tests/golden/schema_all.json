@@ -5468,15 +5468,6 @@
             "maxItems": 16,
             "type": "array"
           },
-          "tools": {
-            "default": "none",
-            "description": "WebMCP.",
-            "enum": [
-              "none",
-              "manifest"
-            ],
-            "type": "string"
-          },
           "url": {
             "default": null,
             "description": "Base URL; never fetched.\n\nResolves relative links and supplies the base href fallback and metadata; relative\nlinks stay unexpanded without it.",
@@ -5567,13 +5558,6 @@
                       "type": "null"
                     }
                   ]
-                },
-                "tools": {
-                  "items": {
-                    "$ref": "#/$defs/WebMcpToolDescriptor"
-                  },
-                  "minItems": 1,
-                  "type": "array"
                 },
                 "truncated": {
                   "type": "boolean"
@@ -5808,56 +5792,6 @@
                 "untrusted_content"
               ],
               "type": "object"
-            },
-            "WebMcpToolAnnotations": {
-              "properties": {
-                "autosubmit": {
-                  "type": "boolean"
-                },
-                "read_only": {
-                  "type": "boolean"
-                },
-                "untrusted_content": {
-                  "type": "boolean"
-                }
-              },
-              "required": [],
-              "type": "object"
-            },
-            "WebMcpToolDescriptor": {
-              "properties": {
-                "action_url": {
-                  "type": "string"
-                },
-                "annotations": {
-                  "$ref": "#/$defs/WebMcpToolAnnotations"
-                },
-                "description": {
-                  "type": "string"
-                },
-                "input_schema": {},
-                "method": {
-                  "type": "string"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "source": {
-                  "enum": [
-                    "declarative",
-                    "imperative"
-                  ]
-                },
-                "title": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "description",
-                "name",
-                "source"
-              ],
-              "type": "object"
             }
           },
           "$ref": "#/$defs/ExtractOutput",
@@ -5966,10 +5900,6 @@
                   "minimum": 1,
                   "type": "integer"
                 },
-                "omitted_tools": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
                 "omitted_ui_gates": {
                   "minimum": 1,
                   "type": "integer"
@@ -6005,12 +5935,6 @@
                     }
                   ]
                 },
-                "tools": {
-                  "items": {
-                    "$ref": "#/$defs/WebMcpToolDescriptor"
-                  },
-                  "type": "array"
-                },
                 "truncated": {
                   "type": "boolean"
                 },
@@ -6035,7 +5959,6 @@
                 "resources",
                 "timing_ms",
                 "title",
-                "tools",
                 "truncated",
                 "ui_gates"
               ],
@@ -6191,56 +6114,6 @@
                 "kind",
                 "presence",
                 "untrusted_content"
-              ],
-              "type": "object"
-            },
-            "WebMcpToolAnnotations": {
-              "properties": {
-                "autosubmit": {
-                  "type": "boolean"
-                },
-                "read_only": {
-                  "type": "boolean"
-                },
-                "untrusted_content": {
-                  "type": "boolean"
-                }
-              },
-              "required": [],
-              "type": "object"
-            },
-            "WebMcpToolDescriptor": {
-              "properties": {
-                "action_url": {
-                  "type": "string"
-                },
-                "annotations": {
-                  "$ref": "#/$defs/WebMcpToolAnnotations"
-                },
-                "description": {
-                  "type": "string"
-                },
-                "input_schema": {},
-                "method": {
-                  "type": "string"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "source": {
-                  "enum": [
-                    "declarative",
-                    "imperative"
-                  ]
-                },
-                "title": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "description",
-                "name",
-                "source"
               ],
               "type": "object"
             }
@@ -6735,45 +6608,6 @@
               "properties": {
                 "scroll": {
                   "const": 0
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "format": {
-                  "allOf": [
-                    {
-                      "not": {
-                        "anyOf": [
-                          {
-                            "type": "null"
-                          },
-                          {
-                            "maxItems": 0,
-                            "type": "array"
-                          }
-                        ]
-                      }
-                    },
-                    {
-                      "const": "axtree"
-                    }
-                  ]
-                }
-              },
-              "required": [
-                "format"
-              ]
-            },
-            "then": {
-              "properties": {
-                "render": {
-                  "enum": [
-                    "auto",
-                    "cdp"
-                  ]
                 }
               }
             }
@@ -7456,12 +7290,11 @@
           },
           "format": {
             "default": "markdown",
-            "description": "Format.\n\n`axtree` returns the accessibility tree and requires CDP.",
+            "description": "Format.",
             "enum": [
               "markdown",
               "html",
-              "text",
-              "axtree"
+              "text"
             ],
             "type": "string"
           },
@@ -8027,15 +7860,6 @@
             },
             "type": "array"
           },
-          "tools": {
-            "default": "none",
-            "description": "WebMCP.",
-            "enum": [
-              "none",
-              "manifest"
-            ],
-            "type": "string"
-          },
           "url": {
             "default": null,
             "description": "HTTP(S) URL.",
@@ -8255,13 +8079,6 @@
                       "type": "null"
                     }
                   ]
-                },
-                "tools": {
-                  "items": {
-                    "$ref": "#/$defs/WebMcpToolDescriptor"
-                  },
-                  "minItems": 1,
-                  "type": "array"
                 },
                 "truncated": {
                   "type": "boolean"
@@ -8520,56 +8337,6 @@
                 "untrusted_content"
               ],
               "type": "object"
-            },
-            "WebMcpToolAnnotations": {
-              "properties": {
-                "autosubmit": {
-                  "type": "boolean"
-                },
-                "read_only": {
-                  "type": "boolean"
-                },
-                "untrusted_content": {
-                  "type": "boolean"
-                }
-              },
-              "required": [],
-              "type": "object"
-            },
-            "WebMcpToolDescriptor": {
-              "properties": {
-                "action_url": {
-                  "type": "string"
-                },
-                "annotations": {
-                  "$ref": "#/$defs/WebMcpToolAnnotations"
-                },
-                "description": {
-                  "type": "string"
-                },
-                "input_schema": {},
-                "method": {
-                  "type": "string"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "source": {
-                  "enum": [
-                    "declarative",
-                    "imperative"
-                  ]
-                },
-                "title": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "description",
-                "name",
-                "source"
-              ],
-              "type": "object"
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -8681,13 +8448,6 @@
                       "type": "null"
                     }
                   ]
-                },
-                "tools": {
-                  "items": {
-                    "$ref": "#/$defs/WebMcpToolDescriptor"
-                  },
-                  "minItems": 1,
-                  "type": "array"
                 },
                 "truncated": {
                   "type": "boolean"
@@ -8928,56 +8688,6 @@
                 "untrusted_content"
               ],
               "type": "object"
-            },
-            "WebMcpToolAnnotations": {
-              "properties": {
-                "autosubmit": {
-                  "type": "boolean"
-                },
-                "read_only": {
-                  "type": "boolean"
-                },
-                "untrusted_content": {
-                  "type": "boolean"
-                }
-              },
-              "required": [],
-              "type": "object"
-            },
-            "WebMcpToolDescriptor": {
-              "properties": {
-                "action_url": {
-                  "type": "string"
-                },
-                "annotations": {
-                  "$ref": "#/$defs/WebMcpToolAnnotations"
-                },
-                "description": {
-                  "type": "string"
-                },
-                "input_schema": {},
-                "method": {
-                  "type": "string"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "source": {
-                  "enum": [
-                    "declarative",
-                    "imperative"
-                  ]
-                },
-                "title": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "description",
-                "name",
-                "source"
-              ],
-              "type": "object"
             }
           },
           "$ref": "#/$defs/FetchOutput",
@@ -9167,13 +8877,6 @@
                     }
                   ]
                 },
-                "tools": {
-                  "items": {
-                    "$ref": "#/$defs/WebMcpToolDescriptor"
-                  },
-                  "minItems": 1,
-                  "type": "array"
-                },
                 "truncated": {
                   "type": "boolean"
                 },
@@ -9431,56 +9134,6 @@
                 "untrusted_content"
               ],
               "type": "object"
-            },
-            "WebMcpToolAnnotations": {
-              "properties": {
-                "autosubmit": {
-                  "type": "boolean"
-                },
-                "read_only": {
-                  "type": "boolean"
-                },
-                "untrusted_content": {
-                  "type": "boolean"
-                }
-              },
-              "required": [],
-              "type": "object"
-            },
-            "WebMcpToolDescriptor": {
-              "properties": {
-                "action_url": {
-                  "type": "string"
-                },
-                "annotations": {
-                  "$ref": "#/$defs/WebMcpToolAnnotations"
-                },
-                "description": {
-                  "type": "string"
-                },
-                "input_schema": {},
-                "method": {
-                  "type": "string"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "source": {
-                  "enum": [
-                    "declarative",
-                    "imperative"
-                  ]
-                },
-                "title": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "description",
-                "name",
-                "source"
-              ],
-              "type": "object"
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -9623,13 +9276,6 @@
                       "type": "null"
                     }
                   ]
-                },
-                "tools": {
-                  "items": {
-                    "$ref": "#/$defs/WebMcpToolDescriptor"
-                  },
-                  "minItems": 1,
-                  "type": "array"
                 },
                 "truncated": {
                   "type": "boolean"
@@ -9869,56 +9515,6 @@
                 "untrusted_content"
               ],
               "type": "object"
-            },
-            "WebMcpToolAnnotations": {
-              "properties": {
-                "autosubmit": {
-                  "type": "boolean"
-                },
-                "read_only": {
-                  "type": "boolean"
-                },
-                "untrusted_content": {
-                  "type": "boolean"
-                }
-              },
-              "required": [],
-              "type": "object"
-            },
-            "WebMcpToolDescriptor": {
-              "properties": {
-                "action_url": {
-                  "type": "string"
-                },
-                "annotations": {
-                  "$ref": "#/$defs/WebMcpToolAnnotations"
-                },
-                "description": {
-                  "type": "string"
-                },
-                "input_schema": {},
-                "method": {
-                  "type": "string"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "source": {
-                  "enum": [
-                    "declarative",
-                    "imperative"
-                  ]
-                },
-                "title": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "description",
-                "name",
-                "source"
-              ],
-              "type": "object"
             }
           },
           "$ref": "#/$defs/FetchMetadataOutput",
@@ -10106,10 +9702,6 @@
                   "minimum": 1,
                   "type": "integer"
                 },
-                "omitted_tools": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
                 "omitted_ui_gates": {
                   "minimum": 1,
                   "type": "integer"
@@ -10156,12 +9748,6 @@
                     }
                   ]
                 },
-                "tools": {
-                  "items": {
-                    "$ref": "#/$defs/WebMcpToolDescriptor"
-                  },
-                  "type": "array"
-                },
                 "truncated": {
                   "type": "boolean"
                 },
@@ -10191,7 +9777,6 @@
                 "strategy",
                 "timing_ms",
                 "title",
-                "tools",
                 "truncated",
                 "ui_gates",
                 "url"
@@ -10389,10 +9974,6 @@
                   "minimum": 1,
                   "type": "integer"
                 },
-                "omitted_tools": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
                 "omitted_ui_gates": {
                   "minimum": 1,
                   "type": "integer"
@@ -10439,12 +10020,6 @@
                     }
                   ]
                 },
-                "tools": {
-                  "items": {
-                    "$ref": "#/$defs/WebMcpToolDescriptor"
-                  },
-                  "type": "array"
-                },
                 "truncated": {
                   "type": "boolean"
                 },
@@ -10476,7 +10051,6 @@
                 "strategy",
                 "timing_ms",
                 "title",
-                "tools",
                 "truncated",
                 "ui_gates",
                 "url"
@@ -10633,56 +10207,6 @@
                 "kind",
                 "presence",
                 "untrusted_content"
-              ],
-              "type": "object"
-            },
-            "WebMcpToolAnnotations": {
-              "properties": {
-                "autosubmit": {
-                  "type": "boolean"
-                },
-                "read_only": {
-                  "type": "boolean"
-                },
-                "untrusted_content": {
-                  "type": "boolean"
-                }
-              },
-              "required": [],
-              "type": "object"
-            },
-            "WebMcpToolDescriptor": {
-              "properties": {
-                "action_url": {
-                  "type": "string"
-                },
-                "annotations": {
-                  "$ref": "#/$defs/WebMcpToolAnnotations"
-                },
-                "description": {
-                  "type": "string"
-                },
-                "input_schema": {},
-                "method": {
-                  "type": "string"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "source": {
-                  "enum": [
-                    "declarative",
-                    "imperative"
-                  ]
-                },
-                "title": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "description",
-                "name",
-                "source"
               ],
               "type": "object"
             }

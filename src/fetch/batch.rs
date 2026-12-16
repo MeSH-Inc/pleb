@@ -55,8 +55,6 @@ pub struct BatchItemSuccess {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<crate::extract::SectionMatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<crate::extract::WebMcpToolDescriptor>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_gates: Vec<crate::extract::UiGateDescriptor>,
 }
 
@@ -79,7 +77,7 @@ pub(crate) fn select_feed_boundary(
 
 impl BatchItemSuccess {
     /// Computes the projected mutable fields for `limit_content` without cloning
-    /// invariant arrays (`resources`, `tools`, `ui_gates`, `find_result`).
+    /// invariant arrays (`resources`, `ui_gates`, `find_result`).
     /// Returns `None` when `self.content` is absent or already fits within `limit`.
     #[doc(hidden)]
     pub fn project_content_limit(
@@ -210,7 +208,6 @@ impl BatchItemResult {
                 content: (!metadata_only).then_some(out.content),
                 resources: out.resources,
                 sections: out.sections,
-                tools: out.tools,
                 ui_gates: out.ui_gates,
             })),
             Err(err) => {
@@ -655,7 +652,6 @@ mod tests {
             content: Some(long_excerpt.clone()),
             resources: Vec::new(),
             sections: Vec::new(),
-            tools: Vec::new(),
             ui_gates: Vec::new(),
         };
 
@@ -723,7 +719,6 @@ mod tests {
             find_result: None,
             resources: Vec::new(),
             sections: Vec::new(),
-            tools: Vec::new(),
             ui_gates: Vec::new(),
         };
 

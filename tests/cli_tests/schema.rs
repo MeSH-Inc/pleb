@@ -278,7 +278,6 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"url": "http://localhost/", "sections": ["Install"], "offset": 10}),
             json!({"render": "cdp", "no_navigate": true}),
             json!({"render": "cdp", "no_navigate": true, "url": URL}),
-            json!({"url": URL, "format": "axtree", "render": "cdp"}),
             json!({"urls": [URL, FINAL_URL], "resources": "manifest", "max_bytes": 12000}),
             json!({"requests": [{"url": URL}], "no_navigate": false}),
             json!({"url": URL, "max_bytes": 500_000, "outline": false, "focus": "query", "offset": 0}),
@@ -455,7 +454,6 @@ fn fetch_output() -> FetchOutput {
                 warning: Some("heading is absent".into()),
             },
         ],
-        tools: vec![],
         ui_gates: vec![],
     }
 }
@@ -1496,7 +1494,7 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
         if name == "fetch" {
             if missing == "items" {
                 let items = structured["items"].as_array().unwrap();
-                for key in ["resources", "tools", "ui_gates", "sections"] {
+                for key in ["resources", "ui_gates", "sections"] {
                     assert!(
                         !items[0][key].as_array().unwrap().is_empty(),
                         "{key}: {response}"
@@ -1687,12 +1685,8 @@ fn omitted_options_default_identically_on_both_surfaces() {
 #[test]
 fn option_enums_spell_variants_identically_everywhere() {
     use clap::{CommandFactory, ValueEnum};
-    use pleb::extract::{
-        DocumentFormat, ExtractionScope, OutputFormat, ResourceKind, RevealPolicy,
-    };
-    use pleb::policy::{
-        RenderMode, ResourceListing, ResourcePolicy, RobotsPolicy, SourceMode, ToolPolicy,
-    };
+    use pleb::extract::{ExtractionScope, OutputFormat, ResourceKind, RevealPolicy};
+    use pleb::policy::{RenderMode, ResourceListing, ResourcePolicy, RobotsPolicy, SourceMode};
     use pleb::search::{Freshness, SearchMode, SearchProvider};
 
     fn members(schema: &Value) -> Vec<Value> {
@@ -1724,7 +1718,6 @@ fn option_enums_spell_variants_identically_everywhere() {
         assert_eq!(command_line, schema, "{name}");
     }
     spellings::<OutputFormat>();
-    spellings::<DocumentFormat>();
     spellings::<ExtractionScope>();
     spellings::<RevealPolicy>();
     spellings::<RenderMode>();
@@ -1732,7 +1725,6 @@ fn option_enums_spell_variants_identically_everywhere() {
     spellings::<RobotsPolicy>();
     spellings::<ResourcePolicy>();
     spellings::<ResourceListing>();
-    spellings::<ToolPolicy>();
     spellings::<ResourceKind>();
     spellings::<SearchProvider>();
     spellings::<SearchMode>();

@@ -33,12 +33,10 @@ pub(super) fn page_cache_phase_a_eligible(
     parsed: &url::Url,
     render_mode: RenderMode,
     no_cache: bool,
-    capture_axtree: bool,
 ) -> std::result::Result<bool, FetchError> {
     if ctx.is_authenticated()
         || no_cache
         || !matches!(render_mode, RenderMode::Auto | RenderMode::Cronet)
-        || capture_axtree
         || ctx.config.proxy.is_active()
         || !page_cache_url_allowed(ctx, parsed)
     {
@@ -141,8 +139,6 @@ pub(super) fn cached_entry_to_acquired_page(
         cached: true,
         warning: None,
         parsed: None,
-        axtree_text: None,
-        imperative_tools: Vec::new(),
         capture_meta: Default::default(),
         pending_pdf_cache: None,
         mirror_metadata: entry.mirror_metadata,
@@ -277,7 +273,6 @@ fn digest_buffer_eligible(
     ctx: &RuntimeContext,
     parsed: &url::Url,
     no_cache: bool,
-    capture_axtree: bool,
     evidence_capture: bool,
     static_probe: bool,
     has_override_client: bool,
@@ -285,7 +280,6 @@ fn digest_buffer_eligible(
     if evidence_capture
         || static_probe
         || no_cache
-        || capture_axtree
         || has_override_client
         || !ctx.config.use_daemon
         || ctx.config.proxy.is_env()
@@ -371,7 +365,6 @@ pub(super) async fn try_daemon_digest_lookup(
     reveal: crate::extract::RevealPolicy,
     scroll_steps: usize,
     respect_robots: bool,
-    capture_axtree: bool,
     no_cache: bool,
     public_only: bool,
     collect_links: bool,
@@ -392,7 +385,6 @@ pub(super) async fn try_daemon_digest_lookup(
         ctx,
         parsed,
         no_cache,
-        capture_axtree,
         evidence_capture,
         static_probe,
         has_override_client,
@@ -469,8 +461,6 @@ pub(super) async fn try_daemon_digest_lookup(
         cached: true,
         warning: None,
         parsed: None,
-        axtree_text: None,
-        imperative_tools: Vec::new(),
         capture_meta: meta.capture_meta,
         pending_pdf_cache: None,
         mirror_metadata: meta.mirror_metadata,
@@ -496,7 +486,6 @@ pub(super) async fn try_daemon_digest_lookup(
     _reveal: crate::extract::RevealPolicy,
     _scroll_steps: usize,
     _respect_robots: bool,
-    _capture_axtree: bool,
     _no_cache: bool,
     _public_only: bool,
     _collect_links: bool,
@@ -545,7 +534,6 @@ pub(super) async fn maybe_store_daemon_digest(
     wait_for_selector: Option<&str>,
     reveal: crate::extract::RevealPolicy,
     scroll_steps: usize,
-    capture_axtree: bool,
     no_cache: bool,
     evidence_capture: bool,
     static_probe: bool,
@@ -561,7 +549,6 @@ pub(super) async fn maybe_store_daemon_digest(
             ctx,
             parsed,
             no_cache,
-            capture_axtree,
             evidence_capture,
             static_probe,
             has_override_client,
@@ -637,7 +624,6 @@ pub(super) async fn maybe_store_daemon_digest(
     _wait_for_selector: Option<&str>,
     _reveal: crate::extract::RevealPolicy,
     _scroll_steps: usize,
-    _capture_axtree: bool,
     _no_cache: bool,
     _evidence_capture: bool,
     _static_probe: bool,
@@ -667,8 +653,6 @@ mod tests {
             cached: false,
             warning: None,
             parsed: None,
-            axtree_text: None,
-            imperative_tools: Vec::new(),
             capture_meta: Default::default(),
             pending_pdf_cache: None,
             mirror_metadata: None,
@@ -885,7 +869,6 @@ mod tests {
                 source_mode: SourceMode::Auto,
                 wait_for_selector: None,
                 respect_robots: false,
-                capture_axtree: false,
                 reveal: crate::extract::RevealPolicy::None,
                 scroll_steps: 0,
                 no_cache: false,

@@ -436,7 +436,6 @@ pub(super) struct AcquireRequest<'a> {
     pub(super) source_mode: SourceMode,
     pub(super) wait_for_selector: Option<&'a str>,
     pub(super) respect_robots: bool,
-    pub(super) capture_axtree: bool,
     pub(super) reveal: crate::extract::RevealPolicy,
     pub(super) scroll_steps: usize,
     pub(super) no_cache: bool,
@@ -469,7 +468,6 @@ pub(super) async fn acquire_page(
         effective_selector,
         req.reveal,
         req.scroll_steps,
-        req.capture_axtree,
         req.no_cache,
         evidence_capture,
         static_probe,
@@ -494,7 +492,6 @@ async fn acquire_page_inner(
         source_mode,
         wait_for_selector: _,
         respect_robots,
-        capture_axtree,
         reveal,
         scroll_steps,
         no_cache,
@@ -522,8 +519,8 @@ async fn acquire_page_inner(
     let rule = ctx.rules.get(host);
     let site_key = SiteCache::key(parsed);
     let mut effective_accept_markdown = matches!(accept_class, AcceptClass::MarkdownNegotiate);
-    let cache_eligible = !evidence_capture
-        && page_cache_phase_a_eligible(ctx, parsed, render_mode, no_cache, capture_axtree)?;
+    let cache_eligible =
+        !evidence_capture && page_cache_phase_a_eligible(ctx, parsed, render_mode, no_cache)?;
     let html_key = PageCacheKey::build(parsed, AcceptClass::Html).key_hex();
     let cache_key = cache_eligible.then(|| {
         if effective_accept_markdown {
@@ -643,7 +640,6 @@ async fn acquire_page_inner(
             reveal,
             scroll_steps,
             respect_robots,
-            capture_axtree,
             no_cache,
             public_only,
             collect_links,
@@ -673,7 +669,6 @@ async fn acquire_page_inner(
             &site_key,
             url_str,
             effective_selector,
-            capture_axtree,
             reveal,
             scroll_steps,
             start,
@@ -996,7 +991,6 @@ async fn acquire_page_inner(
                                     start,
                                     &current_url,
                                     effective_selector,
-                                    capture_axtree,
                                 )
                                 .await
                                 {
@@ -1236,8 +1230,6 @@ async fn acquire_page_inner(
                         cached: false,
                         warning: None,
                         parsed: None,
-                        axtree_text: None,
-                        imperative_tools: Vec::new(),
                         capture_meta: Default::default(),
                         pending_pdf_cache,
                         mirror_metadata: None,
@@ -1516,8 +1508,6 @@ async fn acquire_page_inner(
             cached: false,
             warning: None,
             parsed,
-            axtree_text: None,
-            imperative_tools: Vec::new(),
             capture_meta: Default::default(),
             pending_pdf_cache: None,
             mirror_metadata,
@@ -1738,7 +1728,6 @@ async fn acquire_page_inner(
                             start,
                             &final_url,
                             effective_selector,
-                            capture_axtree,
                         )
                         .await
                         {
@@ -1793,8 +1782,6 @@ async fn acquire_page_inner(
                 cached: false,
                 warning,
                 parsed: parsed_html,
-                axtree_text: None,
-                imperative_tools: Vec::new(),
                 capture_meta: Default::default(),
                 pending_pdf_cache: None,
                 mirror_metadata: None,
@@ -1847,7 +1834,6 @@ async fn acquire_page_inner(
                             start,
                             &final_url,
                             effective_selector,
-                            capture_axtree,
                         )
                         .await
                         {

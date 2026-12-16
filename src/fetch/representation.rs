@@ -186,7 +186,6 @@ async fn acquire_public_representation_for_evidence_inner(
     validate_public_runtime(ctx, options.public_only)?;
     if options.extract.reveal != RevealPolicy::None
         || options.resources != ResourcePolicy::None
-        || options.tools != super::ToolPolicy::None
         || options.referer.is_some()
     {
         return Err(FetchError::InvalidInput(
@@ -242,7 +241,6 @@ async fn acquire_public_representation_for_evidence_inner(
                     source_mode: options.source,
                     wait_for_selector: None,
                     respect_robots: true,
-                    capture_axtree: false,
                     reveal: RevealPolicy::None,
                     scroll_steps: 0,
                     no_cache: true,
@@ -393,7 +391,7 @@ pub async fn project_representation_offline(
         ProjectionRecipe::Pdf => unreachable!("PDF dispatched to the worker"),
     };
     let spans = std::mem::take(&mut draft.open_api_spans);
-    let document = draft.finalize(options, false, false);
+    let document = draft.finalize(options, false);
     let units_hint = if spans.is_empty() {
         ProjectionUnitsHint::Markdown
     } else {

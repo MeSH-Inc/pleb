@@ -106,7 +106,7 @@ pub(crate) fn extract_native_markdown_with_bases(
                 plain_body
             }
         }
-        OutputFormat::Html | OutputFormat::Axtree => unreachable!(),
+        OutputFormat::Html => unreachable!(),
     };
     let mut doc = ExtractedDocument::plain(title, content, false);
     if let Some(fm) = frontmatter {

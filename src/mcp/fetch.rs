@@ -81,7 +81,6 @@ pub(super) async fn call_fetch(
         passive_attach,
     } = plan;
     let resources = opts.resources;
-    let tools = opts.tools;
     let has_stage_request = !opts.stage_resources.is_empty();
     let url = url.map(|url| url.to_string());
 
@@ -178,11 +177,6 @@ pub(super) async fn call_fetch(
                 } else {
                     &[]
                 },
-                if tools == crate::policy::ToolPolicy::None {
-                    &res.tools
-                } else {
-                    &[]
-                },
                 &res.ui_gates,
                 Surface::McpFetch,
             );
@@ -217,14 +211,12 @@ fn append_discovery_cues(
     lines: &mut Vec<String>,
     in_dom_rescue: crate::extract::InDomRescue,
     resources: &[crate::extract::ResourceDescriptor],
-    tools: &[crate::extract::WebMcpToolDescriptor],
     ui_gates: &[crate::extract::UiGateDescriptor],
     surface: Surface,
 ) {
     lines.extend(
         [
             fetch::format_resource_cue(resources, surface),
-            crate::extract::format_webmcp_cue(tools, surface),
             crate::extract::format_ui_gates_cue(ui_gates, in_dom_rescue, surface),
         ]
         .into_iter()
@@ -232,9 +224,8 @@ fn append_discovery_cues(
     );
 }
 
-const DISCOVERY_FIELDS: [(&str, &str); 3] = [
+const DISCOVERY_FIELDS: [(&str, &str); 2] = [
     ("resources", "omitted_resources"),
-    ("tools", "omitted_tools"),
     ("ui_gates", "omitted_ui_gates"),
 ];
 
@@ -292,7 +283,7 @@ fn decimal_digits(mut value: usize) -> usize {
     digits
 }
 
-/// Discovery arrays (`resources`, `tools`, `ui_gates`) separated from fixed metadata
+/// Discovery arrays (`resources`, `ui_gates`) separated from fixed metadata
 /// fields along with precomputed compact-JSON byte prefix lengths so binary-search
 /// fitting never clones multi-thousand-entry arrays on probe iterations.
 struct ItemDiscoveries {
@@ -637,7 +628,6 @@ pub(super) fn preflight_mcp_batch<'a>(
                     content: None,
                     resources: Vec::new(),
                     sections: Vec::new(),
-                    tools: Vec::new(),
                     ui_gates: Vec::new(),
                 })),
                 None,
@@ -711,7 +701,7 @@ pub(super) fn fit_mcp_batch_output(
                         "content_type": item.content_type, "title": item.title, "strategy": item.strategy,
                         "content_outcome": item.content_outcome, "acquired_sha256": item.acquired_sha256,
                         "cached": item.cached, "escalated": item.escalated, "timing_ms": item.timing_ms,
-                        "resources": [], "tools": [], "ui_gates": [],
+                        "resources": [], "ui_gates": [],
                     });
                     set_optional(
                         &mut metadata,
@@ -729,7 +719,6 @@ pub(super) fn fit_mcp_batch_output(
                     set_optional(&mut metadata, "find_result", item.find_result.as_ref());
                     let discoveries = ItemDiscoveries::from_arrays([
                         value_array(json!(item.resources)),
-                        value_array(json!(item.tools)),
                         value_array(json!(item.ui_gates)),
                     ]);
                     (metadata, Some(discoveries))
@@ -871,9 +860,8 @@ pub(super) fn fit_mcp_batch_output(
                         truncated |= machine.get("omitted_headers").is_some() || trimmed_find;
                         let _ = write!(
                             text,
-                            "\nResources: {} | Tools: {} | UI-Gates: {}",
+                            "\nResources: {} | UI-Gates: {}",
                             item.resources.len(),
-                            item.tools.len(),
                             item.ui_gates.len()
                         );
                     }
@@ -1119,7 +1107,6 @@ pub(super) async fn call_extract(
                 initial_content_type,
                 &extract_opts,
                 plan.resource_manifest,
-                plan.tool_manifest,
                 ctx.config.pdf_worker_executable.as_deref(),
             )
             .await
@@ -1131,7 +1118,6 @@ pub(super) async fn call_extract(
                 initial_content_type,
                 &extract_opts,
                 plan.resource_manifest,
-                plan.tool_manifest,
                 ctx.config.pdf_worker_executable.as_deref(),
             )
             .await
@@ -1206,7 +1192,7 @@ pub(super) async fn call_extract(
             "content_outcome": content_outcome, "acquired_sha256": acquired_sha256,
             "truncated": doc.truncated, "timing_ms": start.elapsed().as_millis() as u64,
             "content_bytes": doc.content.len(), "resources": doc.resources,
-            "tools": doc.tools, "ui_gates": doc.ui_gates,
+            "ui_gates": doc.ui_gates,
         });
         set_optional(&mut metadata, "next_offset", next_offset);
         set_optional(
@@ -1268,7 +1254,6 @@ pub(super) async fn call_extract(
         } else {
             &doc.resources
         },
-        if plan.tool_manifest { &[] } else { &doc.tools },
         &doc.ui_gates,
         Surface::McpExtract,
     );
@@ -1610,7 +1595,6 @@ mod tests {
             content: Some(content),
             resources: Vec::new(),
             sections: Vec::new(),
-            tools: Vec::new(),
             ui_gates: Vec::new(),
         }))
     }
@@ -1728,7 +1712,6 @@ mod tests {
                 content: Some(doc.content.clone()),
                 resources: Vec::new(),
                 sections: Vec::new(),
-                tools: Vec::new(),
                 ui_gates: Vec::new(),
             }))
         };
@@ -1797,7 +1780,6 @@ mod tests {
             "timing_ms": 5,
             "content_bytes": 120,
             "resources": [],
-            "tools": [],
             "ui_gates": [],
             "find_result": find_with_huge_section,
         });
@@ -1848,7 +1830,6 @@ mod tests {
             "timing_ms": 5,
             "content_bytes": 120,
             "resources": [],
-            "tools": [],
             "ui_gates": [],
             "find_result": find_with_huge_matches,
         });
@@ -2000,7 +1981,6 @@ mod tests {
             "timing_ms": 12,
             "content_bytes": 512,
             "resources": single_resources,
-            "tools": [],
             "ui_gates": [],
         });
         let single_bounded = bound_document_metadata(single_meta)
@@ -2011,7 +1991,6 @@ mod tests {
         let omitted_single = single_bounded["omitted_resources"].as_u64().unwrap() as usize;
         assert!(retained_single > 0 && retained_single < 2_400);
         assert_eq!(retained_single + omitted_single, 2_400);
-        assert!(single_bounded.get("omitted_tools").is_none());
         assert!(single_bounded.get("omitted_ui_gates").is_none());
         // Verify optimality: adding one more resource would exceed 64 KiB.
         let mut plus_one = single_bounded.clone();

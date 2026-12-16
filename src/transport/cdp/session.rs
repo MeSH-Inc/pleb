@@ -8,18 +8,16 @@ use url::Url;
 
 use super::ws::{MaybeTlsStream, WsMessage, WsStream};
 use super::{
-    cdp_err, format_bounded_axtree_outcome, header_case_insensitive, ingest_webmcp_tools_added,
-    is_ip_self_ssrf, is_url_self_ssrf, map_ws_error, normalize_link_header,
-    origin_and_path_changed, parse_event_params, remove_webmcp_tools, rpc_failure_err, CdpAuthSeed,
-    CdpRenderOptions, CdpRenderResult, WaitForSelectorOutcome, CDP_ERR_METHOD_NOT_FOUND,
-    CDP_ERR_SERVER_ERROR, EARLY_GATE_RECHECK_INTERVAL, MAX_EVENT_BYTES, MAX_HTML_BYTES,
-    MAX_UNSOLICITED_EVENTS, PAGE_STATE_FALLBACK_SETTLE, PAGE_STATE_MAX_WAIT,
+    cdp_err, header_case_insensitive, is_ip_self_ssrf, is_url_self_ssrf, map_ws_error,
+    normalize_link_header, origin_and_path_changed, parse_event_params, rpc_failure_err,
+    CdpAuthSeed, CdpRenderOptions, CdpRenderResult, WaitForSelectorOutcome,
+    CDP_ERR_METHOD_NOT_FOUND, CDP_ERR_SERVER_ERROR, EARLY_GATE_RECHECK_INTERVAL, MAX_EVENT_BYTES,
+    MAX_HTML_BYTES, MAX_UNSOLICITED_EVENTS, PAGE_STATE_FALLBACK_SETTLE, PAGE_STATE_MAX_WAIT,
     PAGE_STATE_POLL_INTERVAL, SELECTOR_POLL_INTERVAL, TEARDOWN_GRACE,
 };
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::auth::SecretString;
-use crate::extract::RevealPolicy;
-use crate::extract::{is_html_content_type, WebMcpToolDescriptor, WebMcpToolSource};
+use crate::extract::{is_html_content_type, RevealPolicy};
 use crate::policy::classify::detect_interstitial_challenge_with_parsed;
 use crate::policy::{
     classify_response_with_headers, is_local_or_private_host, is_safe_redirect_url,
@@ -68,7 +66,6 @@ struct SessionEventState {
     document_generation: u64,
     load_fired: bool,
     terminal_error: Option<TransportError>,
-    cdp_tools: Vec<WebMcpToolDescriptor>,
     blocked_interception_ids: HashSet<String>,
     xhr_get_requests: HashSet<String>,
     captured_datasets: Vec<CapturedDataset>,
@@ -398,49 +395,6 @@ pub(super) struct NavigatedWithinDocumentParams {
     #[serde(rename = "frameId")]
     pub(super) frame_id: String,
     pub(super) url: String,
-}
-
-#[derive(Deserialize)]
-pub(super) struct WebMcpToolsAddedParams {
-    #[serde(default)]
-    pub(super) tools: Vec<CdpWebMcpTool>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct CdpWebMcpTool {
-    pub(super) name: String,
-    #[serde(default)]
-    pub(super) description: String,
-    #[serde(default)]
-    pub(super) title: Option<String>,
-    #[serde(rename = "frameId")]
-    pub(super) frame_id: Option<String>,
-    #[serde(rename = "inputSchema")]
-    pub(super) input_schema: Option<serde_json::Value>,
-    #[serde(rename = "backendNodeId")]
-    pub(super) backend_node_id: Option<i64>,
-    #[serde(default)]
-    pub(super) annotations: Option<CdpWebMcpAnnotations>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct CdpWebMcpAnnotations {
-    #[serde(rename = "readOnly")]
-    pub(super) read_only: Option<bool>,
-    pub(super) autosubmit: Option<bool>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct WebMcpToolsRemovedParams {
-    #[serde(default)]
-    pub(super) tools: Vec<CdpWebMcpRemovedTool>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct CdpWebMcpRemovedTool {
-    pub(super) name: String,
-    #[serde(rename = "frameId")]
-    pub(super) frame_id: Option<String>,
 }
 
 pub(super) enum RpcCallOutcome<R> {
@@ -1241,20 +1195,6 @@ impl CdpSession {
                     ));
                 }
             }
-            "WebMCP.toolsAdded" => {
-                ingest_webmcp_tools_added(
-                    raw,
-                    self.state.main_frame_id.as_deref(),
-                    &mut self.state.cdp_tools,
-                );
-            }
-            "WebMCP.toolsRemoved" => {
-                remove_webmcp_tools(
-                    raw,
-                    self.state.main_frame_id.as_deref(),
-                    &mut self.state.cdp_tools,
-                );
-            }
             _ => {}
         }
         Ok(())
@@ -1270,9 +1210,7 @@ impl CdpSession {
     }
 
     pub(super) async fn execute(&mut self, options: &CdpRenderOptions) -> Result<CdpRenderResult> {
-        let needs_layout = options.capture_axtree
-            || options.reveal != RevealPolicy::None
-            || options.scroll_steps > 0;
+        let needs_layout = options.reveal != RevealPolicy::None || options.scroll_steps > 0;
         let auth_seed = self.auth_seed.clone();
         if let Some(ref auth) = auth_seed {
             // 1. Create a disposable BrowserContext so imported credentials never
@@ -1507,9 +1445,6 @@ impl CdpSession {
                 )
                 .await?;
         }
-        let _ = self
-            .call_best_effort("WebMCP.enable", serde_json::json!({}), true)
-            .await?;
 
         // Navigate and process events.
         let nav: NavigateReply = self
@@ -1610,11 +1545,7 @@ impl CdpSession {
             if let WaitForSelectorOutcome::EarlyGate(early_html) =
                 self.wait_for_selector(selector, max_bytes).await?
             {
-                return self.finish_render_result(
-                    early_html,
-                    None,
-                    BrowserCaptureMetadata::default(),
-                );
+                return self.finish_render_result(early_html, BrowserCaptureMetadata::default());
             }
         }
 
@@ -1626,7 +1557,6 @@ impl CdpSession {
         let needs_reveal_or_scroll =
             options.reveal != RevealPolicy::None || options.scroll_steps > 0;
         let mut pre_parsed = None;
-        let mut gate_detected = None;
         if needs_reveal_or_scroll {
             let pre_state_final_url = self.state.final_url.clone();
             let pre_url = pre_state_final_url
@@ -1634,7 +1564,6 @@ impl CdpSession {
                 .unwrap_or_else(|| self.initial_target_url.as_str())
                 .to_string();
             let skip_for_gate = self.has_challenge_or_block_gate(&outer_html, &mut pre_parsed);
-            gate_detected = Some(skip_for_gate);
             if !skip_for_gate {
                 let remaining_ms = self
                     .deadline
@@ -1686,8 +1615,6 @@ impl CdpSession {
                                         capture_meta.reveal_warning = outcome.warning;
                                         outer_html =
                                             self.read_bounded_outer_html(max_bytes).await?;
-                                        pre_parsed = None;
-                                        gate_detected = None;
                                     }
                                 }
                                 Err(err) => {
@@ -1715,16 +1642,7 @@ impl CdpSession {
         }
         capture_meta.datasets = std::mem::take(&mut self.state.captured_datasets);
 
-        let axtree_text = if options.capture_axtree
-            && !gate_detected
-                .unwrap_or_else(|| self.has_challenge_or_block_gate(&outer_html, &mut pre_parsed))
-        {
-            Some(self.read_axtree(max_bytes).await?)
-        } else {
-            None
-        };
-
-        self.finish_render_result(outer_html, axtree_text, capture_meta)
+        self.finish_render_result(outer_html, capture_meta)
     }
 
     async fn remove_local_storage_script_best_effort(&mut self, script_id: String) {
@@ -1826,7 +1744,6 @@ impl CdpSession {
     fn finish_render_result(
         &self,
         html: String,
-        axtree_text: Option<String>,
         capture_meta: BrowserCaptureMetadata,
     ) -> Result<CdpRenderResult> {
         if let Some(challenge) = self.definitive_header_challenge() {
@@ -1837,13 +1754,6 @@ impl CdpSession {
             .final_url
             .clone()
             .unwrap_or_else(|| self.initial_target_url.to_string());
-        let imperative_tools: Vec<WebMcpToolDescriptor> = self
-            .state
-            .cdp_tools
-            .iter()
-            .filter(|t| t.source == WebMcpToolSource::Imperative)
-            .cloned()
-            .collect();
 
         Ok(CdpRenderResult {
             html,
@@ -1852,8 +1762,6 @@ impl CdpSession {
             content_type: self.state.content_type.clone(),
             link_header: self.state.link_header.clone(),
             diagnostics: self.state.diagnostics.clone(),
-            axtree_text,
-            imperative_tools,
             capture_meta,
         })
     }
@@ -2152,17 +2060,6 @@ impl CdpSession {
         ))
     }
 
-    async fn read_axtree(&mut self, max_bytes: usize) -> Result<String> {
-        let outcome = self
-            .call_typed::<_, serde_json::Value>(
-                "Accessibility.getFullAXTree",
-                serde_json::json!({}),
-                true,
-            )
-            .await?;
-        format_bounded_axtree_outcome(outcome, max_bytes)
-    }
-
     async fn call_auth_protocol_required<P: Serialize, R: for<'de> Deserialize<'de>>(
         &mut self,
         method: &str,
@@ -2422,7 +2319,7 @@ mod tests {
                                         vec![reply(json!({ "sessionId": "s-early" }))]
                                     }
                                     "Target.closeTarget" | "Page.enable" | "Network.enable"
-                                    | "Fetch.enable" | "WebMCP.enable" => vec![reply(json!({}))],
+                                    | "Fetch.enable" => vec![reply(json!({}))],
                                     "Page.getFrameTree" => vec![reply(
                                         json!({ "frameTree": { "frame": { "id": "mf" } } }),
                                     )],
@@ -2953,7 +2850,6 @@ mod tests {
                                     | "Fetch.enable"
                                     | "Target.setAutoAttach"
                                     | "Network.setCookies"
-                                    | "WebMCP.enable"
                                     | "Target.closeTarget"
                                     | "Target.disposeBrowserContext" => vec![reply(json!({}))],
                                     "Runtime.evaluate" => {

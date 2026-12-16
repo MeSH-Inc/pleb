@@ -10,7 +10,7 @@ use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::daemon::DaemonStatusJson;
 use pleb::extract::InDomRescue;
 use pleb::fetch::{self, BatchItemResult, FetchError, FetchOptions};
-use pleb::policy::{ResourcePolicy, ToolPolicy};
+use pleb::policy::ResourcePolicy;
 use pleb::schema::{contract_catalog, SchemaOperation};
 use pleb::search::SearchProviderStatus;
 use pleb::transport::{cdp, cef};
@@ -121,8 +121,6 @@ pub(crate) struct ExtractOutput<'a> {
     pub(crate) resources: &'a [pleb::extract::ResourceDescriptor],
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     pub(crate) sections: &'a [pleb::extract::SectionMatch],
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub(crate) tools: &'a [pleb::extract::WebMcpToolDescriptor],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub(crate) ui_gates: &'a [pleb::extract::UiGateDescriptor],
 }
@@ -485,7 +483,7 @@ pub(crate) fn bounded_jsonl(
                 let high = orig_content.len();
                 if high > 0 {
                     // Measure invariant record bytes once so binary search never clones
-                    // or re-serializes oversized `resources`/`tools`/`ui_gates` arrays.
+                    // or re-serializes oversized `resources`/`ui_gates` arrays.
                     let orig_mutable = mutable_json_overhead(
                         orig_content,
                         &original.sections,
@@ -886,13 +884,6 @@ pub(crate) fn fetch_stderr_cues(
             !authenticated,
         ));
     }
-    if options.tools == ToolPolicy::None {
-        cues.extend(pleb::extract::format_webmcp_cue_with_details(
-            &res.tools,
-            surface,
-            !authenticated,
-        ));
-    }
     cues.extend(pleb::extract::format_ui_gates_cue_with_details(
         &res.ui_gates,
         InDomRescue::for_document(
@@ -1124,7 +1115,6 @@ mod tests {
             content: Some(content),
             resources: Vec::new(),
             sections: Vec::new(),
-            tools: Vec::new(),
             ui_gates: Vec::new(),
         }
     }

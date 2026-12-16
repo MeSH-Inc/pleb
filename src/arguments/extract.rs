@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 
 use super::document::{SelectionArguments, TextArguments};
 use super::{parse_group, ArgumentError, ByteOffset, HttpUrl, NonblankString, Parameter};
-use crate::extract::{DocumentFormat, ExtractOptions};
-use crate::policy::{ResourceListing, ToolPolicy};
+use crate::extract::{ExtractOptions, OutputFormat};
+use crate::policy::ResourceListing;
 
 /// What offline extraction delivers and how it reads the input.
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
@@ -15,7 +15,7 @@ use crate::policy::{ResourceListing, ToolPolicy};
 pub struct ExtractDocumentArguments {
     /// Delivered format.
     #[arg(long, value_enum, default_value_t)]
-    pub format: DocumentFormat,
+    pub format: OutputFormat,
     /// Resource listing.
     #[arg(long, value_enum, default_value_t)]
     pub resources: ResourceListing,
@@ -59,8 +59,6 @@ pub struct ExtractPlan {
     pub content_type: Option<String>,
     /// Append the resource descriptor manifest.
     pub resource_manifest: bool,
-    /// Append the WebMCP tool manifest.
-    pub tool_manifest: bool,
     /// Deliver metadata without the body.
     pub metadata_only: bool,
 }
@@ -93,7 +91,7 @@ impl ExtractArguments {
             text,
             selection,
         } = self;
-        let format = document.format.into();
+        let format = document.format;
         selection.validate(format, document.offset.get())?;
         let url = document.url.map(|url| url.as_url().clone());
         if url
@@ -106,13 +104,11 @@ impl ExtractArguments {
             ));
         }
         let metadata_only = selection.metadata_only;
-        let tool_manifest = text.tools == ToolPolicy::Manifest;
         Ok(ExtractPlan {
             options: selection.into_extract_options(format, text, document.offset.get()),
             url,
             content_type: document.content_type.map(NonblankString::into_string),
             resource_manifest: document.resources == ResourceListing::Manifest,
-            tool_manifest,
             metadata_only,
         })
     }

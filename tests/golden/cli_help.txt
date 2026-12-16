@@ -156,12 +156,10 @@ Options:
           Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams|all`
 
       --format <FORMAT>
-          Format.
-          
-          `axtree` returns the accessibility tree and requires CDP.
+          Format
           
           [default: markdown]
-          [possible values: markdown, html, text, axtree]
+          [possible values: markdown, html, text]
 
       --resources <RESOURCES>
           Assets
@@ -197,12 +195,6 @@ Options:
           - all:         Tabs and disclosures
           
           [default: none]
-
-      --tools <TOOLS>
-          WebMCP
-          
-          [default: none]
-          [possible values: none, manifest]
 
       --no-images
           Drop images
@@ -411,12 +403,6 @@ Options:
           - all:         Tabs and disclosures
           
           [default: none]
-
-      --tools <TOOLS>
-          WebMCP
-          
-          [default: none]
-          [possible values: none, manifest]
 
       --no-images
           Drop images

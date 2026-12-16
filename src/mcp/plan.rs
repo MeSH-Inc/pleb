@@ -531,12 +531,6 @@ impl FetchToolArguments {
 /// Options a public batch item permits beyond the shared fetch rules: network-only
 /// acquisition of a text format with at most a resource manifest.
 fn check_public_options(options: &FetchOptions) -> std::result::Result<(), ArgumentError> {
-    if options.extract.format == OutputFormat::Axtree {
-        return Err(ArgumentError::rule(
-            "public batches forbid {0}",
-            [Parameter::set_to("format", "axtree")],
-        ));
-    }
     if matches!(options.render, RenderMode::Cef | RenderMode::Cdp) {
         return Err(ArgumentError::rule(
             "public batches require {0} or {1}",

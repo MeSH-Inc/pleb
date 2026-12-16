@@ -92,26 +92,6 @@ pub enum ResourceListing {
     Manifest,
 }
 
-/// WebMCP tool indexing policy.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Default,
-    clap::ValueEnum,
-    serde::Serialize,
-    serde::Deserialize,
-    schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolPolicy {
-    #[default]
-    None,
-    Manifest,
-}
-
 /// Transport used to acquire a page.
 #[derive(
     Debug,

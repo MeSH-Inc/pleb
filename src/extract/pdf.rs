@@ -280,7 +280,7 @@ async fn extract_pdf_worker(
 
     let worker_format = match options.format {
         OutputFormat::Markdown => PdfWorkerFormat::Markdown,
-        OutputFormat::Text | OutputFormat::Html | OutputFormat::Axtree => PdfWorkerFormat::Text,
+        OutputFormat::Text | OutputFormat::Html => PdfWorkerFormat::Text,
     };
     let req_header = PdfWorkerRequestHeader {
         format: worker_format,
@@ -480,7 +480,7 @@ fn finalize_pdf_worker_response(
     if !page_starts.is_empty() {
         draft.selection = super::AppliedSelection::PdfPages;
     }
-    let doc = draft.finish(options, false, false, redact_authenticated_misses);
+    let doc = draft.finish(options, false, redact_authenticated_misses);
 
     PdfExtractionResult {
         document: doc,

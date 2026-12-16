@@ -3,7 +3,7 @@ use super::*;
 use pleb::extract::html_tree::{Html, NodeRef};
 use pleb::fetch::{extract_offline_utf8, sha256_hex, OfflineExtractResult};
 use pulldown_cmark::{Event, Parser, Tag};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 const PANEL: &str = include_str!("wave2.txt");
 const NAV: &str =
@@ -129,7 +129,6 @@ async fn extract(html: &str, spec: &FixtureSpec, opts: &ExtractOptions) -> Offli
         spec.content_type.clone().unwrap(),
         opts,
         false,
-        false,
         None,
     )
     .await
@@ -233,13 +232,13 @@ async fn wave2_silent_losses() {
     }
     assert_eq!(
         identities.len(),
-        579,
+        559,
         "rebaseline changed panel before comparison"
     );
     let fingerprint = sha256_hex(inputs.as_bytes());
     eprintln!("[WAVE2-INPUTS] {fingerprint}");
     assert_eq!(
-        fingerprint, "560e4f14ce1ffb061a5a04e83afaf1f23f9514292904fd98f5d3f104c0057263",
+        fingerprint, "11e35a66969ab2b8c8b8c52f605696206244fca10e80d94883b467c430f17d16",
         "changed fixtures or contracts require a paired rebaseline (docs/45 §2)"
     );
     eprintln!("[WAVE2] {}", serde_json::to_string(&scores).unwrap());

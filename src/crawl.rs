@@ -17,9 +17,8 @@ use crate::extract::{
     OutputFormat,
 };
 use crate::fetch::{
-    self, public_egress, sanitize_diagnostic_origin, validate_public_format,
-    validate_public_runtime, ContentOutcome, FetchError, FetchOptions, PublicRequestError,
-    PublicUrl,
+    self, public_egress, sanitize_diagnostic_origin, validate_public_runtime, ContentOutcome,
+    FetchError, FetchOptions, PublicRequestError, PublicUrl,
 };
 use crate::policy::{RenderMode, SourceMode};
 
@@ -153,7 +152,6 @@ impl PublicCrawlRequest {
     ) -> Result<Self, PublicRequestError> {
         let public_only = public_egress(ctx)?;
         let url = PublicUrl::parse(ctx, raw_url, "url")?;
-        validate_public_format(options.format)?;
         options.public_only = public_only;
         Ok(Self { url, options })
     }
