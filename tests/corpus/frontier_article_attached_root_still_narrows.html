@@ -1,0 +1,26 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://blog.example.org/posts/arena-trees","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Arena DOM Trees","variants":[{"name":"article_md","format":"markdown","scope":"article","expected_substrings":["Detaching a subtree unlinks parent pointers without freeing arena slots.","Always verify root attachment after pruning"],"forbidden_substrings":["Site navigation link","Subscribe to weekly notes","Copyright 2026 Blog Footer"],"minimum_output_bytes":150,"maximum_output_bytes":1500}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Arena DOM Trees</title></head>
+<body>
+  <nav><a href="/home">Site navigation link</a></nav>
+  <div class="content-shell">
+    <div class="post-body">
+      <h1>Arena DOM Trees</h1>
+      <p>Detaching a subtree unlinks parent pointers without freeing arena slots. Because slot indices remain valid after detachment, any cached node identifier captured before pruning can still resolve to the unlinked boilerplate tree.</p>
+      <p>In arena-allocated document trees, every node keeps a stable numeric identifier across mutations so sibling pointers and descendant walks can operate without heap reallocation or reference counting overhead. That stability is convenient for pre-prune analysis passes, but it means existence in the backing vector does not prove membership in the live document tree.</p>
+      <p>Always verify root attachment after pruning so article extraction falls back to post-prune root selection whenever the pre-prune candidate was removed.</p>
+    </div>
+    <div class="sidebar-promo">
+      <h3>Newsletter</h3>
+      <p>Subscribe to weekly notes and engineering updates.</p>
+      <p><a href="/newsletter">Sign up now</a></p>
+    </div>
+  </div>
+  <footer>
+    <div class="footer-about">
+      <p>Copyright 2026 Blog Footer. Subscribe to our newsletter and read our privacy policy for site notices.</p>
+    </div>
+  </footer>
+</body>
+</html>

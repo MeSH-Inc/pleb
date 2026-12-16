@@ -795,9 +795,16 @@ impl ParsedHtml {
         let mut hints = RenderHints::default();
         let metrics = prune_dom(doc, mode, &rescued_ids, &mut hints, page_url);
 
+        let doc_root_id = doc.root_element().id();
         let root_id = plan
             .baseline_root_id
-            .filter(|id| doc.tree.get(*id).is_some())
+            .filter(|&id| {
+                id == doc_root_id
+                    || doc
+                        .tree
+                        .get(id)
+                        .is_some_and(|n| n.ancestors().any(|a| a.id() == doc_root_id))
+            })
             .unwrap_or_else(|| select_root_id(doc, mode, &metrics));
         // Narrow on post-prune metrics: the baseline root was chosen while select
         // options and other detached text still counted as prose.
