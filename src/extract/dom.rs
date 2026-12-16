@@ -796,16 +796,39 @@ impl ParsedHtml {
         let metrics = prune_dom(doc, mode, &rescued_ids, &mut hints, page_url);
 
         let doc_root_id = doc.root_element().id();
-        let root_id = plan
-            .baseline_root_id
-            .filter(|&id| {
-                id == doc_root_id
-                    || doc
-                        .tree
-                        .get(id)
-                        .is_some_and(|n| n.ancestors().any(|a| a.id() == doc_root_id))
-            })
-            .unwrap_or_else(|| select_root_id(doc, mode, &metrics));
+        let body_id = doc
+            .elements()
+            .find(|(_, el)| el.name() == "body")
+            .map(|(node, _)| node.id())
+            .unwrap_or(doc_root_id);
+        let root_id = match plan.baseline_root_id.filter(|&id| {
+            id == doc_root_id
+                || doc
+                    .tree
+                    .get(id)
+                    .is_some_and(|n| n.ancestors().any(|a| a.id() == doc_root_id))
+        }) {
+            Some(id) if mode == ExtractionScope::Article && id != body_id && id != doc_root_id => {
+                let post_bytes = metrics.get(&id).map_or(0, |m| m.prose_bytes + m.code_bytes);
+                if post_bytes < 100
+                    || post_bytes.saturating_mul(ARTICLE_MIN_BODY_SHARE) < plan.baseline_root_bytes
+                {
+                    let fallback = select_root_id(doc, mode, &metrics);
+                    let fallback_bytes = metrics
+                        .get(&fallback)
+                        .map_or(0, |m| m.prose_bytes + m.code_bytes);
+                    if fallback_bytes > post_bytes.saturating_mul(2) {
+                        fallback
+                    } else {
+                        id
+                    }
+                } else {
+                    id
+                }
+            }
+            Some(id) => id,
+            None => select_root_id(doc, mode, &metrics),
+        };
         // Narrow on post-prune metrics: the baseline root was chosen while select
         // options and other detached text still counted as prose.
         let root_id = if mode == ExtractionScope::Article {

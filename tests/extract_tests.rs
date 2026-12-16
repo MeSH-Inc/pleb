@@ -8503,3 +8503,34 @@ fn article_narrows_to_a_lone_wrapped_paragraph_beside_a_feed() {
     assert!(doc.content.contains("the crossing"));
     assert!(!doc.content.contains("Marina news"));
 }
+
+#[test]
+fn article_keeps_surviving_baseline_root_when_fallback_is_not_substantially_larger() {
+    let url = Url::parse("https://club.example.org/clubs/odiham").unwrap();
+    let options = (1..=40)
+        .map(|i| format!("<option>Regional Division {i} Directory Entry</option>"))
+        .collect::<String>();
+    let html = format!(
+        r#"<!doctype html><html><head><title>Odiham Club</title></head><body>
+        <div class="club-card">
+          <h1>Odiham Club</h1>
+          <p>Address: North Hangar Lane, Hampshire. Affiliated regional shooting club with Saturday coaching and range safety briefings.</p>
+          <form><select name="jump">{options}</select></form>
+        </div>
+        <div class="site-credit">
+          <p>Website designed by Studio Example. Association registered in England and Wales under company number 123456.</p>
+        </div>
+        </body></html>"#
+    );
+    let opts = ExtractOptions {
+        scope: ExtractionScope::Article,
+        ..Default::default()
+    };
+    let doc = extract_document(&html, &url, Some("text/html"), &opts).unwrap();
+    assert!(
+        doc.content.contains("North Hangar Lane"),
+        "expected surviving baseline club card, got: {}",
+        doc.content
+    );
+    assert!(!doc.content.contains("Studio Example"));
+}

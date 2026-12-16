@@ -415,6 +415,7 @@ pub(crate) struct DisclosurePlan {
     unresolved_trigger: bool,
     pub(crate) reveal_capped: bool,
     pub(crate) baseline_root_id: Option<NodeId>,
+    pub(crate) baseline_root_bytes: usize,
     pub(crate) rescued_panels: HashMap<NodeId, RescuedPanelMeta>,
     pub(crate) pending_gates: Vec<PendingUiGate>,
 }
@@ -545,6 +546,7 @@ pub(crate) fn plan_disclosures_and_gates(
             unresolved_trigger: false,
             reveal_capped: false,
             baseline_root_id: None,
+            baseline_root_bytes: 0,
             rescued_panels: HashMap::new(),
             pending_gates: Vec::new(),
         };
@@ -614,6 +616,10 @@ pub(crate) fn plan_disclosures_and_gates(
         }
     }
     let baseline_root_id = select_root_id(doc, mode, &state.baseline_metrics);
+    let baseline_root_bytes = state
+        .baseline_metrics
+        .get(&baseline_root_id)
+        .map_or(0, |m| m.prose_bytes + m.code_bytes);
     let doc_has_landmark = doc_has_content_landmark(doc);
 
     let mut rescued_panels: HashMap<NodeId, RescuedPanelMeta> = HashMap::new();
@@ -1207,6 +1213,7 @@ pub(crate) fn plan_disclosures_and_gates(
         unresolved_trigger,
         reveal_capped,
         baseline_root_id: Some(baseline_root_id),
+        baseline_root_bytes,
         rescued_panels,
         pending_gates,
     }
