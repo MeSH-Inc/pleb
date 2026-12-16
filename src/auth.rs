@@ -14,7 +14,10 @@ use std::sync::atomic::{compiler_fence, Ordering};
 pub mod bundle;
 pub mod storage_state;
 
-use crate::context::{acquire_private_lock, ensure_private_dir, write_private_file_atomic};
+use crate::context::{
+    acquire_private_lock, cleanup_abandoned_atomic_temps, ensure_private_dir,
+    write_private_file_atomic,
+};
 
 pub const MAX_SECRET_BYTES: usize = 4096;
 const MAX_WEB_BOT_AUTH_AGENT_BYTES: usize = 512;
@@ -842,6 +845,7 @@ fn write_credentials_map_locked(creds_path: &Path, map: &BTreeMap<String, String
     json_bytes.push(b'\n');
     let json_bytes = ZeroizingBytes(json_bytes);
     write_private_file_atomic(creds_path, &json_bytes.0)?;
+    cleanup_abandoned_atomic_temps(creds_path);
     Ok(())
 }
 
@@ -982,6 +986,7 @@ fn vault_delete_with_store(
         let sealed = seal_vault_map(&map.0, &key.0)?;
         write_private_file_atomic(&vault_path, &sealed.0)?;
     }
+    cleanup_abandoned_atomic_temps(&vault_path);
     Ok(true)
 }
 
@@ -1309,6 +1314,7 @@ fn set_credentials_with_store(
         map.set_many(credentials);
         let sealed = seal_vault_map(&map.0, &key.0)?;
         write_private_file_atomic(&vault_path, &sealed.0)?;
+        cleanup_abandoned_atomic_temps(&vault_path);
         return Ok(CredentialSource::Keychain);
     }
 

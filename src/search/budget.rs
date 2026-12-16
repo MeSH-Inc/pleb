@@ -13,7 +13,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::context::{
-    acquire_private_lock, ensure_private_dir, write_private_file_atomic, RuntimeContext,
+    acquire_private_lock, cleanup_abandoned_atomic_temps, ensure_private_dir,
+    write_private_file_atomic, RuntimeContext,
 };
 use crate::transport::http1::header::CONTENT_TYPE;
 
@@ -787,7 +788,9 @@ pub(crate) fn save_user_budgets(
 
 fn save_budget_config(state_dir: &Path, config: &BudgetConfig) -> Result<()> {
     let json = serde_json::to_vec_pretty(config)?;
-    write_private_file_atomic(&budgets_path(state_dir), &json)?;
+    let path = budgets_path(state_dir);
+    write_private_file_atomic(&path, &json)?;
+    cleanup_abandoned_atomic_temps(&path);
     Ok(())
 }
 

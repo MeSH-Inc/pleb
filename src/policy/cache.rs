@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::context::{acquire_private_lock, write_private_file_atomic};
+use crate::context::{
+    acquire_private_lock, cleanup_abandoned_atomic_temps, write_private_file_atomic,
+};
 
 const MAX_SITE_CACHE_HOSTS: usize = 512;
 const SITE_CACHE_SCHEMA_VERSION: u32 = 1;
@@ -236,6 +238,7 @@ impl SiteCache {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
+        cleanup_abandoned_atomic_temps(path);
         drop(lock_file);
         Ok(())
     }
@@ -347,7 +350,9 @@ fn save_atomic(path: &Path, entries: &HashMap<String, SiteCacheEntry>) -> std::i
     };
     let data = serde_json::to_vec_pretty(&payload)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    write_private_file_atomic(path, &data)
+    write_private_file_atomic(path, &data)?;
+    cleanup_abandoned_atomic_temps(path);
+    Ok(())
 }
 
 fn now_epoch_secs() -> u64 {
@@ -396,6 +401,31 @@ mod tests {
             assert!(entries.contains_key("new.example"));
             assert!(entries.contains_key("newer.example"));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn site_cache_record_and_clear_reclaim_abandoned_temp_files() {
+        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-511", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::context::ensure_private_dir(&dir).unwrap();
+        let path = dir.join("site-cache.json");
+        let orphan_a = dir.join("site-cache.json.tmp.5093.0");
+        let unrelated = dir.join("site-cache.json.bak");
+        std::fs::write(&orphan_a, b"abandoned").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        let cache = SiteCache::load(path.clone());
+        cache.record_at("example.com", "http1", 12, 100);
+        assert!(!orphan_a.exists());
+        assert!(unrelated.exists());
+
+        let orphan_b = dir.join("site-cache.json.tmp.9001.3");
+        std::fs::write(&orphan_b, b"abandoned-2").unwrap();
+        cache.clear().unwrap();
+        assert!(!orphan_b.exists());
+        assert!(unrelated.exists());
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

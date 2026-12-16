@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::auth::CredentialProvider;
 use crate::context::{
-    acquire_private_lock, ensure_private_dir, write_private_file_atomic_advisory,
+    acquire_private_lock, cleanup_abandoned_atomic_temps, ensure_private_dir,
+    write_private_file_atomic_advisory,
 };
 
 use super::budget::{read_user_budgets, save_user_budgets, BudgetSnapshot};
@@ -644,7 +645,9 @@ pub fn clear_search_state(state_dir: &Path) -> Result<()> {
     }
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
     let path = state_dir.join(STATE_FILE_NAME);
-    crate::context::remove_private_state_entry(&path)
+    crate::context::remove_private_state_entry(&path)?;
+    cleanup_abandoned_atomic_temps(&path);
+    Ok(())
 }
 
 pub fn clear_provider_cooldown(state_dir: &Path, provider: CredentialProvider) -> Result<()> {
@@ -696,6 +699,7 @@ fn read_state_map(path: &Path) -> BTreeMap<String, ProviderHealthEntry> {
 fn save_state_atomic(path: &Path, map: &BTreeMap<String, ProviderHealthEntry>) -> Result<()> {
     let payload = serde_json::to_vec_pretty(map)?;
     write_private_file_atomic_advisory(path, &payload)?;
+    cleanup_abandoned_atomic_temps(path);
     Ok(())
 }
 

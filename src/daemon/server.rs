@@ -526,6 +526,10 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                             idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                         }
                         let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                            crate::log::warn!(
+                                "daemon connection limit reached (max {}); rejecting connection",
+                                MAX_CONCURRENT_CONNECTIONS
+                            );
                             let (_, mut write_half) = stream.into_split();
                             let hdr = DaemonResponseHeader::err(
                                 "daemon connection limit reached; retry shortly",
@@ -581,6 +585,10 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
         .await
         .is_err()
     {
+        crate::log::warn!(
+            "daemon shutdown drain timed out after {}s; aborting remaining tasks",
+            DRAIN_TIMEOUT.as_secs()
+        );
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }

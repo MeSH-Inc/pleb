@@ -362,6 +362,59 @@ fn write_private_file_atomic_with(
     Ok(())
 }
 
+/// Reclaims abandoned `{file_name}.tmp.<pid>.<seq>` regular files left by crashed
+/// atomic writers in `path.parent()`. Callers must hold the exclusive file lock
+/// serializing writes to `path` so no live writer can be creating a matching temp file.
+pub(crate) fn cleanup_abandoned_atomic_temps(path: &Path) -> usize {
+    let Some(parent) = path.parent() else {
+        return 0;
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return 0;
+    };
+    let prefix = format!("{file_name}.tmp.");
+    let Ok(read_dir) = std::fs::read_dir(parent) else {
+        return 0;
+    };
+
+    let mut removed = 0usize;
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some((pid_str, seq_str)) = rest.split_once('.') else {
+            continue;
+        };
+        if pid_str.parse::<u32>().is_err() || seq_str.parse::<u64>().is_err() {
+            continue;
+        }
+        let candidate = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        if !crate::anchored_file::owned_by_current_user(&meta) {
+            continue;
+        }
+        if std::fs::remove_file(&candidate).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub struct RuntimeContext {
     pub config: RuntimeConfig,
     client: Mutex<Option<Arc<TransportClient>>>,
@@ -696,9 +749,73 @@ pub fn clear_state_dir(state_dir: &Path) -> Result<()> {
 
     let cache_file = state_dir.join("site-cache.json");
     remove_private_state_entry(&cache_file)?;
+    cleanup_abandoned_atomic_temps(&cache_file);
     drop(lock_file);
 
     crate::policy::page_cache::clear_page_cache(state_dir)?;
     crate::search::clear_search_state(state_dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_abandoned_atomic_temps_removes_only_matching_regular_files() {
+        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-ctx-tmp", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure_private_dir(&dir).unwrap();
+
+        let target = dir.join("site-cache.json");
+        std::fs::write(&target, b"{}").unwrap();
+        let stale_a = dir.join("site-cache.json.tmp.5093.0");
+        let stale_b = dir.join("site-cache.json.tmp.99999.42");
+        let keep_bak = dir.join("site-cache.json.bak");
+        let keep_bad_pid = dir.join("site-cache.json.tmp.notapid.0");
+        let keep_extra_suffix = dir.join("site-cache.json.tmp.5093.0.keep");
+        let keep_other = dir.join("other.json.tmp.5093.0");
+        for p in [
+            &stale_a,
+            &stale_b,
+            &keep_bak,
+            &keep_bad_pid,
+            &keep_extra_suffix,
+            &keep_other,
+        ] {
+            std::fs::write(p, b"data").unwrap();
+        }
+        let keep_dir = dir.join("site-cache.json.tmp.777.0");
+        std::fs::create_dir(&keep_dir).unwrap();
+
+        #[cfg(unix)]
+        let (sym_target, sym_link) = {
+            let sym_target = dir.join("protected.txt");
+            let sym_link = dir.join("site-cache.json.tmp.888.1");
+            std::fs::write(&sym_target, b"keep-me").unwrap();
+            std::os::unix::fs::symlink(&sym_target, &sym_link).unwrap();
+            (sym_target, sym_link)
+        };
+
+        let removed = cleanup_abandoned_atomic_temps(&target);
+        assert_eq!(removed, 2);
+        assert!(!stale_a.exists());
+        assert!(!stale_b.exists());
+        assert!(target.exists());
+        assert!(keep_bak.exists());
+        assert!(keep_bad_pid.exists());
+        assert!(keep_extra_suffix.exists());
+        assert!(keep_other.exists());
+        assert!(keep_dir.is_dir());
+        #[cfg(unix)]
+        {
+            assert!(std::fs::symlink_metadata(&sym_link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(std::fs::read(&sym_target).unwrap(), b"keep-me");
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
