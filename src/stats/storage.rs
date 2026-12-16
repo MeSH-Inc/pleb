@@ -534,6 +534,21 @@ pub struct StorageFootprint {
     pub total_bytes: u64,
 }
 
+fn allocated_file_bytes(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Clamp logical length to physical 512-byte blocks so sparse Chromium cache files
+        // report actual disk usage rather than hundreds of GiB of virtual holes, while keeping
+        // exact byte counts for small regular files.
+        meta.len().min(meta.blocks().saturating_mul(512))
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
+}
+
 fn dir_size_bounded(root: &Path, depth: usize) -> u64 {
     if depth > MAX_STORAGE_WALK_DEPTH {
         return 0;
@@ -545,7 +560,7 @@ fn dir_size_bounded(root: &Path, depth: usize) -> u64 {
         return 0;
     }
     if meta.is_file() {
-        return meta.len();
+        return allocated_file_bytes(&meta);
     }
     if !meta.is_dir() {
         return 0;
@@ -563,7 +578,7 @@ fn dir_size_bounded(root: &Path, depth: usize) -> u64 {
             continue;
         }
         if meta.is_file() {
-            total = total.saturating_add(meta.len());
+            total = total.saturating_add(allocated_file_bytes(&meta));
         } else if meta.is_dir() {
             total = total.saturating_add(dir_size_bounded(&path, depth + 1));
         }

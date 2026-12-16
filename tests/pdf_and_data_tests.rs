@@ -255,6 +255,7 @@ async fn image_only_pdf_classifies_honestly_online_and_offline() {
     let pdf_file = dir.path().join("scan.pdf");
     std::fs::write(&pdf_file, &scan_pdf).unwrap();
     let cli_out = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", dir.path())
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
         .args([
@@ -492,6 +493,7 @@ async fn structured_data_online_offline_and_raw_passthrough() {
     let csv_path = dir.path().join("metrics.csv");
     std::fs::write(&csv_path, raw_csv).unwrap();
     let cli_out = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", dir.path())
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
         .args([
@@ -560,7 +562,9 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
     );
 
     // 3. Plain text declared application/x-pdf fails offline extract with exit 5.
+    let cli_xpdf_state = common::TempStateDir::new();
     let cli_xpdf = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", cli_xpdf_state.path())
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
         .args([

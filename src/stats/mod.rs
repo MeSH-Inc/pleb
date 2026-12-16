@@ -326,6 +326,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn storage_footprint_clamps_sparse_files_to_allocated_blocks() {
+        let dir = temp_state_dir("sparse");
+        let cef_dir = dir.join("cef-cache");
+        std::fs::create_dir_all(&cef_dir).unwrap();
+        let sparse = cef_dir.join("sparse.bin");
+        let f = std::fs::File::create(&sparse).unwrap();
+        // 1 GiB logical hole with zero written blocks.
+        f.set_len(1024 * 1024 * 1024).unwrap();
+        drop(f);
+
+        let footprint = storage::compute_storage_footprint(&dir);
+        assert!(
+            footprint.cef_cache_bytes < 1024 * 1024,
+            "sparse 1 GiB hole should report allocated blocks, got {} bytes",
+            footprint.cef_cache_bytes
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn parses_since_and_month_windows() {
         assert_eq!(
