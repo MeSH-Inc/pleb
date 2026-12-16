@@ -1953,3 +1953,72 @@ fn citation_window_drops_partial_markdown_links() {
     assert_eq!(excerpt, "needle");
     assert_eq!(range, Some((first, first + 6)));
 }
+
+#[test]
+fn evidence_search_demotes_toc_units_and_dot_leader_snippets_with_exact_replay() {
+    let state = StateDirectory::new();
+    let (store, name, _) = initialize(&state, 4);
+
+    // 1. Single-unit RFC-like plain-text document with a dot-leader TOC before body sections.
+    let rfc = concat!(
+        "```\n",
+        "Table of Contents\n\n",
+        "   3. 428 Precondition Required .......................................2\n",
+        "   4. 429 Too Many Requests ...........................................3\n",
+        "   5. 431 Request Header Fields Too Large .............................4\n",
+        "```\n\n",
+        "* * *\n\n",
+        "```\n",
+        "4.  429 Too Many Requests\n\n",
+        "   The 429 status code indicates that the user has sent too many\n",
+        "   requests in a given amount of time (\"rate limiting\").\n",
+        "   Responses MAY include a Retry-After header.\n",
+        "```\n",
+    );
+    store
+        .commit_snapshot(&name, local_snapshot(rfc.as_bytes(), &document(rfc)))
+        .unwrap();
+
+    for query in ["429", "429 Too Many Requests"] {
+        let out =
+            super::search::search_evidence_collection(state.path(), &name, query, 4, None).unwrap();
+        assert_eq!(out.matches.len(), 1);
+        let hit = &out.matches[0];
+        assert!(
+            hit.snippet.contains("The 429 status code indicates"),
+            "query {query:?} landed on TOC instead of body: {:?}",
+            hit.snippet
+        );
+        let handle = hit.snippet_citation.as_ref().unwrap().as_handle();
+        let replay =
+            super::ops::read_evidence_citation(state.path(), &handle, 0, None, false).unwrap();
+        assert_eq!(replay.content, hit.snippet);
+    }
+
+    // 2. Multi-unit Markdown document with a short link-heavy Table of Contents unit.
+    let state2 = StateDirectory::new();
+    let (store2, name2, _) = initialize(&state2, 4);
+    let md = concat!(
+        "# Spec\n\n",
+        "## Table of Contents\n\n",
+        "- [1. Overview](#overview)\n",
+        "- [2. Signature Base](#signature-base)\n",
+        "- [3. Security](#security)\n\n",
+        "## 1. Overview\n\n",
+        "Background text about HTTP messages.\n\n",
+        "## 2. Signature Base\n\n",
+        "The signature base is constructed deterministically from covered components, ",
+        "including every required parameter and ordered component line in the specification.\n",
+    );
+    store2
+        .commit_snapshot(&name2, local_snapshot(md.as_bytes(), &document(md)))
+        .unwrap();
+
+    let out =
+        super::search::search_evidence_collection(state2.path(), &name2, "Signature Base", 4, None)
+            .unwrap();
+    assert_eq!(out.matches.len(), 2);
+    assert_eq!(out.matches[0].heading, "2. Signature Base");
+    assert_eq!(out.matches[1].heading, "Table of Contents");
+    assert!(out.matches[0].score > out.matches[1].score);
+}

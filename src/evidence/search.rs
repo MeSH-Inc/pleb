@@ -7,7 +7,7 @@ use serde::Serialize;
 use super::ops::existing_store;
 use super::{
     ByteSlice, CitationLocator, CollectionManifest, CollectionName, EvidenceError, PassageUnit,
-    SnapshotId, SnapshotRead, SnippetCitation,
+    SnapshotId, SnapshotRead, SnippetCitation, UnitKind,
 };
 use crate::extract::focus::{bm25_idf, bm25_term_score, for_each_term_span, tokenize_query_terms};
 use crate::extract::{ceil_char_boundary, floor_char_boundary};
@@ -184,7 +184,8 @@ pub(crate) fn search_snapshots(
                 inline_excerpts = None;
                 selector.reset(snippet_bytes);
             }
-            let exact = crate::extract::focus::phrase_span(passage, phrase.as_deref());
+            let exact = preferred_phrase_span(passage, phrase.as_deref());
+            let is_toc = is_toc_unit(&unit, passage);
             if let Some(excerpts) = &mut inline_excerpts {
                 selector.prefer(exact);
                 let (snippet, snippet_range) = selector.finish(passage);
@@ -199,6 +200,7 @@ pub(crate) fn search_snapshots(
                 snapshot_idx,
                 unit_index,
                 exact: exact.is_some(),
+                is_toc,
                 unit_length: statistics.length,
                 heading_match,
                 term_frequencies,
@@ -262,10 +264,7 @@ pub(crate) fn search_snapshots(
                 let passage = &read.projection[unit.byte_start..unit.byte_end];
                 selector.reset(snippet_bytes);
                 stream_occurrences(passage, &term_indices, &mut selector);
-                selector.prefer(crate::extract::focus::phrase_span(
-                    passage,
-                    phrase.as_deref(),
-                ));
+                selector.prefer(preferred_phrase_span(passage, phrase.as_deref()));
                 let (snippet, snippet_range) = selector.finish(passage);
                 let excerpt =
                     InlineExcerpt::new(unit.clone(), passage.len(), snippet, snippet_range)?;
@@ -290,6 +289,7 @@ struct MatchedUnitScore {
     snapshot_idx: usize,
     unit_index: usize,
     exact: bool,
+    is_toc: bool,
     unit_length: usize,
     heading_match: bool,
     term_frequencies: Vec<(usize, usize)>,
@@ -314,6 +314,9 @@ impl MatchedUnitScore {
         }
         if self.exact {
             score += 1000.;
+        }
+        if self.is_toc {
+            score *= 0.25;
         }
         (score * 1_000_000.0).round() / 1_000_000.0
     }
@@ -410,6 +413,7 @@ impl UnitStatistics {
             self.frequencies[index] = 0;
         }
         self.length = 0;
+        let mut toc_cursor = LineTocCursor::default();
         for_each_term_span(passage, |start, end, term| {
             self.length += 1;
             if let Some(&index) = term_indices.get(term) {
@@ -418,7 +422,8 @@ impl UnitStatistics {
                 }
                 self.frequencies[index] += 1;
                 if let Some(selector) = &mut selector {
-                    selector.push(start, end, index);
+                    let on_toc = toc_cursor.is_toc_at(passage, start);
+                    selector.push(start, end, index, on_toc);
                 }
             }
         });
@@ -430,11 +435,183 @@ fn stream_occurrences(
     term_indices: &BTreeMap<&str, usize>,
     selector: &mut SnippetWindowSelector,
 ) {
+    let mut toc_cursor = LineTocCursor::default();
     for_each_term_span(passage, |start, end, term| {
         if let Some(&index) = term_indices.get(term) {
-            selector.push(start, end, index);
+            let on_toc = toc_cursor.is_toc_at(passage, start);
+            selector.push(start, end, index, on_toc);
         }
     });
+}
+
+/// Returns `true` when `line` is a dot-leader Table of Contents / index entry
+/// such as `4. 429 Too Many Requests ......................... 3` or
+/// `Appendix A. Examples . . . . . . . . . . . . . . . . . . A-1`.
+/// Requires at least 4 leader dots (solid or spaced) before a trailing page
+/// locator token so standard 3-dot ellipses and code ranges never trigger it.
+fn is_dot_leader_toc_line(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = bytes.len();
+    // 1. Trailing page/appendix locator (1..=8 ASCII alnum/`-`, containing a
+    //    digit or short lowercase Roman numeral).
+    let locator_end = i;
+    while i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-') {
+        i -= 1;
+    }
+    let locator = &bytes[i..locator_end];
+    if locator.is_empty() || locator.len() > 8 {
+        return false;
+    }
+    let valid_locator = locator.iter().any(u8::is_ascii_digit)
+        || (locator.len() <= 6
+            && locator
+                .iter()
+                .all(|&b| matches!(b, b'i' | b'v' | b'x' | b'l' | b'c')));
+    if !valid_locator {
+        return false;
+    }
+
+    // 2. Skip optional whitespace between dot leader and page locator.
+    while i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+
+    // 3. Require at least 4 leader dots (solid `....` or spaced `. . . .`).
+    if i == 0 || bytes[i - 1] != b'.' {
+        return false;
+    }
+    let mut dots = 0usize;
+    let mut j = i;
+    while j > 0 {
+        if bytes[j - 1] == b'.' {
+            dots += 1;
+            j -= 1;
+        } else if bytes[j - 1] == b' ' {
+            // Allow single/multiple spaces inside spaced dot leaders if another dot precedes.
+            let mut k = j;
+            while k > 0 && bytes[k - 1] == b' ' {
+                k -= 1;
+            }
+            if k > 0 && bytes[k - 1] == b'.' {
+                j = k;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if dots < 4 {
+        return false;
+    }
+
+    // 4. Require non-empty label text before the dot leader.
+    trimmed[..j].bytes().any(|b| !b.is_ascii_whitespace())
+}
+
+fn line_bounds_at(passage: &str, pos: usize) -> (usize, usize) {
+    let start = passage[..pos].rfind('\n').map_or(0, |nl| nl + 1);
+    let end = passage[pos..]
+        .find('\n')
+        .map_or(passage.len(), |rel| pos + rel);
+    (start, end)
+}
+
+/// Monotonic O(N) cursor caching dot-leader TOC classification for the line
+/// containing non-decreasing byte offsets.
+#[derive(Default)]
+struct LineTocCursor {
+    initialized: bool,
+    next_line_start: usize,
+    is_toc: bool,
+}
+
+impl LineTocCursor {
+    fn is_toc_at(&mut self, passage: &str, pos: usize) -> bool {
+        if !self.initialized || pos >= self.next_line_start {
+            let search_from = if self.initialized {
+                self.next_line_start
+            } else {
+                0
+            };
+            let line_start = passage[search_from..pos]
+                .rfind('\n')
+                .map_or(search_from, |rel| search_from + rel + 1);
+            let line_end = passage[pos..]
+                .find('\n')
+                .map_or(passage.len(), |rel| pos + rel);
+            self.initialized = true;
+            self.next_line_start = if line_end < passage.len() {
+                line_end + 1
+            } else {
+                usize::MAX
+            };
+            self.is_toc = is_dot_leader_toc_line(&passage[line_start..line_end]);
+        }
+        self.is_toc
+    }
+}
+
+/// Find a phrase span in `passage`, preferring a non-TOC occurrence when the
+/// first match sits on a dot-leader Table of Contents line.
+fn preferred_phrase_span(passage: &str, phrase: Option<&str>) -> Option<(usize, usize, bool)> {
+    let phrase = phrase?;
+    let first = crate::extract::focus::phrase_span(passage, Some(phrase))?;
+    let (line_start, line_end) = line_bounds_at(passage, first.0);
+    if !is_dot_leader_toc_line(&passage[line_start..line_end]) {
+        return Some((first.0, first.1, false));
+    }
+    let mut offset = line_end.saturating_add(1);
+    while offset < passage.len() {
+        let Some((rel_start, rel_end)) =
+            crate::extract::focus::phrase_span(&passage[offset..], Some(phrase))
+        else {
+            break;
+        };
+        let abs_start = offset + rel_start;
+        let abs_end = offset + rel_end;
+        let (ls, le) = line_bounds_at(passage, abs_start);
+        if !is_dot_leader_toc_line(&passage[ls..le]) {
+            return Some((abs_start, abs_end, false));
+        }
+        offset = le.saturating_add(1);
+    }
+    Some((first.0, first.1, true))
+}
+
+fn is_toc_unit(unit: &PassageUnit, passage: &str) -> bool {
+    if unit.kind == UnitKind::PdfContents {
+        return true;
+    }
+    if unit.kind != UnitKind::MarkdownSection {
+        return false;
+    }
+    if !(unit.heading.eq_ignore_ascii_case("table of contents")
+        || unit.heading.eq_ignore_ascii_case("contents"))
+    {
+        return false;
+    }
+    let mut body_lines = 0usize;
+    let mut toc_lines = 0usize;
+    for line in passage.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        body_lines += 1;
+        let stripped = trimmed
+            .trim_start_matches(|c: char| matches!(c, '*' | '-' | '+' | ' ' | '\t'))
+            .trim_start();
+        let is_md_toc_link = stripped.starts_with('[') && stripped.contains("](#");
+        if is_md_toc_link || is_dot_leader_toc_line(trimmed) {
+            toc_lines += 1;
+        }
+    }
+    toc_lines >= 2 && toc_lines * 2 >= body_lines
 }
 
 /// Streaming, bounded-memory window selector for ordered matched occurrences.
@@ -447,9 +624,9 @@ struct SnippetWindowSelector {
     maximum: usize,
     first_start: Option<usize>,
     starts: VecDeque<usize>,
-    per_term: Vec<VecDeque<(usize, usize)>>,
+    per_term: Vec<VecDeque<(usize, usize, bool)>>,
     active_terms: Vec<usize>,
-    best: (std::cmp::Reverse<usize>, usize, usize),
+    best: (bool, std::cmp::Reverse<usize>, usize, usize),
     #[cfg(debug_assertions)]
     last_start: Option<usize>,
 }
@@ -462,7 +639,7 @@ impl SnippetWindowSelector {
             starts: VecDeque::new(),
             per_term: vec![VecDeque::new(); term_count],
             active_terms: Vec::new(),
-            best: (std::cmp::Reverse(0), usize::MAX, usize::MAX),
+            best: (true, std::cmp::Reverse(0), usize::MAX, usize::MAX),
             #[cfg(debug_assertions)]
             last_start: None,
         }
@@ -475,14 +652,14 @@ impl SnippetWindowSelector {
         for term in self.active_terms.drain(..) {
             self.per_term[term].clear();
         }
-        self.best = (std::cmp::Reverse(0), usize::MAX, usize::MAX);
+        self.best = (true, std::cmp::Reverse(0), usize::MAX, usize::MAX);
         #[cfg(debug_assertions)]
         {
             self.last_start = None;
         }
     }
 
-    fn push(&mut self, start: usize, end: usize, term: usize) {
+    fn push(&mut self, start: usize, end: usize, term: usize, on_toc: bool) {
         if self.maximum == 0 {
             return;
         }
@@ -513,43 +690,54 @@ impl SnippetWindowSelector {
         if deque.is_empty() {
             self.active_terms.push(term);
         }
-        while deque.back().is_some_and(|&(_, back_end)| back_end >= end) {
+        while deque
+            .back()
+            .is_some_and(|&(_, back_end, back_toc)| back_end >= end && (back_toc || !on_toc))
+        {
             deque.pop_back();
         }
-        deque.push_back((start, end));
+        deque.push_back((start, end, on_toc));
     }
 
     fn evaluate_start(&mut self, start: usize) {
         let bound = start.saturating_add(self.maximum);
         let mut distinct = 0usize;
+        let mut any_body = false;
         let mut tight_end = start;
         self.active_terms.retain(|&term| {
             let deque = &mut self.per_term[term];
             while deque
                 .front()
-                .is_some_and(|&(occ_start, _)| occ_start < start)
+                .is_some_and(|&(occ_start, _, _)| occ_start < start)
             {
                 deque.pop_front();
             }
-            let Some(&(_, end)) = deque.front() else {
+            let Some(&(_, end, on_toc)) = deque.front() else {
                 return false;
             };
             if end <= bound {
                 distinct += 1;
+                any_body |= !on_toc;
                 tight_end = tight_end.max(end);
             }
             true
         });
         if distinct > 0 {
-            self.best = self
-                .best
-                .min((std::cmp::Reverse(distinct), tight_end - start, start));
+            let toc_only = !any_body;
+            self.best = self.best.min((
+                toc_only,
+                std::cmp::Reverse(distinct),
+                tight_end - start,
+                start,
+            ));
         }
     }
 
-    fn prefer(&mut self, span: Option<(usize, usize)>) {
-        if let Some((start, end)) = span.filter(|(a, b)| b - a <= self.maximum) {
-            self.best = (std::cmp::Reverse(usize::MAX), end - start, start);
+    fn prefer(&mut self, span: Option<(usize, usize, bool)>) {
+        if let Some((start, end, on_toc)) = span.filter(|(a, b, _)| b - a <= self.maximum) {
+            self.best = self
+                .best
+                .min((on_toc, std::cmp::Reverse(usize::MAX), end - start, start));
         }
     }
 
@@ -565,10 +753,10 @@ impl SnippetWindowSelector {
         };
         let end_at =
             |start: usize| floor_char_boundary(passage, start.saturating_add(self.maximum));
-        let (raw_start, raw_end) = if self.best.0 .0 == 0 {
+        let (raw_start, raw_end) = if self.best.1 .0 == 0 {
             (first_start, end_at(first_start))
         } else {
-            let (_, span_length, span_start) = self.best;
+            let (_, _, span_length, span_start) = self.best;
             let span_end = span_start + span_length;
             let slack = self.maximum - span_length;
             let lead = (slack / 4).min(span_start);
@@ -582,7 +770,7 @@ impl SnippetWindowSelector {
         };
 
         // Keep the winning term and stay within the byte budget.
-        let (_, length, first) = self.best;
+        let (_, _, length, first) = self.best;
         let (start, end) = if length == usize::MAX {
             (raw_start, raw_end)
         } else {
@@ -620,8 +808,10 @@ pub(crate) fn select_snippet_window(
     ordered.sort_unstable();
     let term_count = ordered.iter().map(|occ| occ.2 + 1).max().unwrap_or(0);
     let mut selector = SnippetWindowSelector::new(term_count, maximum);
+    let mut toc_cursor = LineTocCursor::default();
     for &(start, end, term) in &ordered {
-        selector.push(start, end, term);
+        let on_toc = toc_cursor.is_toc_at(passage, start);
+        selector.push(start, end, term, on_toc);
     }
     selector.finish(passage)
 }
@@ -637,4 +827,151 @@ fn link_at_eof_replays_as_exact_source_bytes() {
         assert_eq!(snippet, &text[a..b]);
         assert!(snippet.contains(link));
     }
+}
+
+#[test]
+fn dot_leader_toc_line_classifier_distinguishes_toc_from_prose() {
+    // Solid and spaced dot leaders with numeric, appendix, and Roman page locators.
+    assert!(is_dot_leader_toc_line(
+        "   4. 429 Too Many Requests ...........................................3"
+    ));
+    assert!(is_dot_leader_toc_line(
+        "   4. 429 Too Many Requests . . . . . . . . . . . . . . . . . . . . . 3"
+    ));
+    assert!(is_dot_leader_toc_line(
+        "Appendix A. Examples ............................................. A-1"
+    ));
+    assert!(is_dot_leader_toc_line(
+        "Preface .......................................................... iv"
+    ));
+
+    // Inverse guards: 3-dot ellipses, ranges, URLs/versions, bare separators, normal prose.
+    assert!(!is_dot_leader_toc_line(
+        "Wait... 3 seconds before retrying."
+    ));
+    assert!(!is_dot_leader_toc_line("Wait... 3"));
+    assert!(!is_dot_leader_toc_line("// ... lines 1..40 ..."));
+    assert!(!is_dot_leader_toc_line("............ 3"));
+    assert!(!is_dot_leader_toc_line("Release v1.0.0-rc.7"));
+    assert!(!is_dot_leader_toc_line("4.  429 Too Many Requests"));
+    assert!(!is_dot_leader_toc_line(
+        "The 429 status code indicates rate limiting in section 4."
+    ));
+}
+
+#[test]
+fn snippet_selector_prefers_body_over_dot_leader_toc_and_preserves_toc_only_fallback() {
+    let rfc = concat!(
+        "Table of Contents\n\n",
+        "   3. 428 Precondition Required .......................................2\n",
+        "   4. 429 Too Many Requests ...........................................3\n",
+        "   5. 431 Request Header Fields Too Large .............................4\n",
+        "   6. 511 Network Authentication Required .............................4\n\n",
+        "4.  429 Too Many Requests\n\n",
+        "   The 429 status code indicates that the user has sent too many\n",
+        "   requests in a given amount of time (\"rate limiting\").\n",
+    );
+
+    // Single-term query ("429") should skip the dotted TOC line and land on Section 4 body.
+    let mut terms = BTreeMap::new();
+    terms.insert("429", 0usize);
+    let mut selector = SnippetWindowSelector::new(1, 200);
+    stream_occurrences(rfc, &terms, &mut selector);
+    selector.prefer(preferred_phrase_span(rfc, Some("429")));
+    let (snippet, range) = selector.finish(rfc);
+    let (a, b) = range.unwrap();
+    assert_eq!(snippet, &rfc[a..b]);
+    assert!(
+        snippet.contains("The 429 status code indicates"),
+        "expected body snippet, got: {snippet:?}"
+    );
+    assert!(!snippet.contains("....3"));
+
+    // Multi-word exact phrase query ("429 Too Many Requests") must also skip the TOC line.
+    let mut phrase_terms = BTreeMap::new();
+    for (i, t) in ["429", "too", "many", "requests"].into_iter().enumerate() {
+        phrase_terms.insert(t, i);
+    }
+    let mut selector = SnippetWindowSelector::new(4, 200);
+    stream_occurrences(rfc, &phrase_terms, &mut selector);
+    selector.prefer(preferred_phrase_span(rfc, Some("429 Too Many Requests")));
+    let (snippet, range) = selector.finish(rfc);
+    let (a, b) = range.unwrap();
+    assert_eq!(snippet, &rfc[a..b]);
+    assert!(
+        snippet.contains("The 429 status code indicates"),
+        "expected body snippet for phrase query, got: {snippet:?}"
+    );
+    assert!(!snippet.contains("....3"));
+
+    // Fallback: a term that appears ONLY in the TOC (511) must still return a valid snippet.
+    let mut toc_only = BTreeMap::new();
+    toc_only.insert("511", 0usize);
+    let mut selector = SnippetWindowSelector::new(1, 200);
+    stream_occurrences(rfc, &toc_only, &mut selector);
+    selector.prefer(preferred_phrase_span(rfc, Some("511")));
+    let (snippet, range) = selector.finish(rfc);
+    let (a, b) = range.unwrap();
+    assert_eq!(snippet, &rfc[a..b]);
+    assert!(snippet.contains("511 Network Authentication Required"));
+
+    // Inverse guard: a normal prose line with a 3-dot ellipsis is NOT demoted.
+    let prose = "Wait... 429 triggers backoff immediately.\n\nLater note mentions 429 again.\n";
+    let mut selector = SnippetWindowSelector::new(1, 80);
+    stream_occurrences(prose, &terms, &mut selector);
+    selector.prefer(preferred_phrase_span(prose, Some("429")));
+    let (snippet, _) = selector.finish(prose);
+    assert!(snippet.contains("Wait... 429"));
+}
+
+#[test]
+fn toc_unit_classifier_demotes_pdf_contents_and_link_toc_but_not_prose_contents() {
+    let pdf_toc = PassageUnit {
+        locator: "toc".into(),
+        kind: UnitKind::PdfContents,
+        heading: "Contents".into(),
+        heading_path: vec!["Contents".into()],
+        alignment_key: "toc".into(),
+        occurrence: 0,
+        byte_start: 0,
+        byte_end: 0,
+        unit_sha256: String::new(),
+    };
+    assert!(is_toc_unit(
+        &pdf_toc,
+        "## Contents\n\n- 429 Too Many Requests"
+    ));
+
+    let md_toc = PassageUnit {
+        locator: "s1".into(),
+        kind: UnitKind::MarkdownSection,
+        heading: "Table of Contents".into(),
+        heading_path: vec!["Table of Contents".into()],
+        alignment_key: "h:table of contents#0".into(),
+        occurrence: 0,
+        byte_start: 0,
+        byte_end: 0,
+        unit_sha256: String::new(),
+    };
+    assert!(is_toc_unit(
+        &md_toc,
+        "## Table of Contents\n\n- [1. Intro](#intro)\n- [2. Rate Limiting](#rate)\n"
+    ));
+
+    // Inverse guard: a prose section titled "Contents" describing package contents is NOT a TOC.
+    let prose_contents = PassageUnit {
+        locator: "s2".into(),
+        kind: UnitKind::MarkdownSection,
+        heading: "Contents".into(),
+        heading_path: vec!["Contents".into()],
+        alignment_key: "h:contents#0".into(),
+        occurrence: 0,
+        byte_start: 0,
+        byte_end: 0,
+        unit_sha256: String::new(),
+    };
+    assert!(!is_toc_unit(
+        &prose_contents,
+        "## Contents\n\nThe archive contains calibration matrices and signed manifests.\n"
+    ));
 }
