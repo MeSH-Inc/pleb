@@ -604,7 +604,7 @@ fn is_toc_unit(unit: &PassageUnit, passage: &str) -> bool {
         }
         body_lines += 1;
         let stripped = trimmed
-            .trim_start_matches(|c: char| matches!(c, '*' | '-' | '+' | ' ' | '\t'))
+            .trim_start_matches(['*', '-', '+', ' ', '\t'])
             .trim_start();
         let is_md_toc_link = stripped.starts_with('[') && stripped.contains("](#");
         if is_md_toc_link || is_dot_leader_toc_line(trimmed) {

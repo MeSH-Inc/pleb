@@ -1991,7 +1991,7 @@ fn evidence_search_demotes_toc_units_and_dot_leader_snippets_with_exact_replay()
         );
         let handle = hit.snippet_citation.as_ref().unwrap().as_handle();
         let replay =
-            super::ops::read_evidence_citation(state.path(), &handle, 0, None, false).unwrap();
+            super::ops::read_evidence_citation(state.path(), handle, 0, None, false).unwrap();
         assert_eq!(replay.content, hit.snippet);
     }
 
