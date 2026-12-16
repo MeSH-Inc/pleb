@@ -1,0 +1,37 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://docs.example.org/spec/sqlite3.html","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Transaction Control and Signature Rules","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["through the [`Connection.autocommit`](#sqlite3.Connection.autocommit) attribute","parameter of [`connect()`](#sqlite3.connect)","Use [`fields()`](#dataclasses.fields) instead.","defined in [Section 2.5](#create-sig-input).","See [HTTP](#RFC9110) and [STRUCTURED-FIELDS](#RFC8941)."],"forbidden_substrings":["Back to top","Share"],"minimum_output_bytes":300,"maximum_output_bytes":3500,"expected_structure":{"minimum_headings":2,"minimum_links":5}},{"name":"article_md","format":"markdown","scope":"article","expected_substrings":["[`Connection.autocommit`](#sqlite3.Connection.autocommit)","[`connect()`](#sqlite3.connect)","[`fields()`](#dataclasses.fields)","[Section 2.5](#create-sig-input)","[HTTP](#RFC9110)"],"forbidden_substrings":["Back to top","Share"],"minimum_output_bytes":300,"maximum_output_bytes":3500}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Transaction Control and Signature Rules</title></head>
+<body>
+  <main>
+    <h1>Transaction Control and Signature Rules</h1>
+    <section id="tx">
+      <h2>Transaction Control</h2>
+      <p>The recommended way of controlling transaction behaviour is through the <a class="reference internal" href="#sqlite3.Connection.autocommit"><code class="xref">Connection.autocommit</code></a> attribute, set using the <em>autocommit</em> parameter of <a class="reference internal" href="#sqlite3.connect"><code class="xref">connect()</code></a>.</p>
+      <p>Repeated references in prose: set <a class="reference internal" href="#sqlite3.Connection.autocommit"><code class="xref">Connection.autocommit</code></a> via <a class="reference internal" href="#sqlite3.connect"><code class="xref">connect()</code></a>; inspect <a class="reference internal" href="#sqlite3.Connection.autocommit"><code class="xref">Connection.autocommit</code></a> after <a class="reference internal" href="#sqlite3.connect"><code class="xref">connect()</code></a>; reset <a class="reference internal" href="#sqlite3.Connection.autocommit"><code class="xref">Connection.autocommit</code></a> before <a class="reference internal" href="#sqlite3.connect"><code class="xref">connect()</code></a>; validate <a class="reference internal" href="#sqlite3.Connection.autocommit"><code class="xref">Connection.autocommit</code></a> inside <a class="reference internal" href="#sqlite3.connect"><code class="xref">connect()</code></a>; test <a class="reference internal" href="#sqlite3.Connection.autocommit"><code class="xref">Connection.autocommit</code></a> with <a class="reference internal" href="#sqlite3.connect"><code class="xref">connect()</code></a>.</p>
+      <p>Use <a class="reference internal" href="#dataclasses.fields"><code>fields()</code></a> instead.</p>
+      <dl>
+        <dt><a class="reference internal" href="#dataclasses.fields"><code>fields()</code></a></dt><dd>Returns a tuple of Field objects.</dd>
+        <dt><a class="reference internal" href="#dataclasses.fields"><code>fields()</code></a></dt><dd>Preserves declared field ordering.</dd>
+        <dt><a class="reference internal" href="#dataclasses.fields"><code>fields()</code></a></dt><dd>Works on frozen dataclass instances.</dd>
+        <dt><a class="reference internal" href="#dataclasses.fields"><code>fields()</code></a></dt><dd>Works on slotted dataclass types.</dd>
+      </dl>
+      <p><a href="#top">Back to top</a></p>
+      <div class="actions"><a href="#share">Share</a></div>
+    </section>
+    <section id="sig">
+      <h2>Signature Base Rules</h2>
+      <p>The signature base is created using the algorithm defined in <a href="#create-sig-input" class="xref">Section 2.5</a>. See <a href="#RFC9110">HTTP</a> and <a href="#RFC8941">STRUCTURED-FIELDS</a>.</p>
+      <p>Clause 2 follows <a href="#create-sig-input" class="xref">Section 2.5</a> (<a href="#RFC9110">HTTP</a>, <a href="#RFC8941">STRUCTURED-FIELDS</a>).</p>
+      <p>Clause 3 follows <a href="#create-sig-input" class="xref">Section 2.5</a> (<a href="#RFC9110">HTTP</a>, <a href="#RFC8941">STRUCTURED-FIELDS</a>).</p>
+      <p>Clause 4 follows <a href="#create-sig-input" class="xref">Section 2.5</a> (<a href="#RFC9110">HTTP</a>, <a href="#RFC8941">STRUCTURED-FIELDS</a>).</p>
+      <p>Clause 5 follows <a href="#create-sig-input" class="xref">Section 2.5</a> (<a href="#RFC9110">HTTP</a>, <a href="#RFC8941">STRUCTURED-FIELDS</a>).</p>
+      <p><a href="#top">Back to top</a></p>
+      <div class="actions"><a href="#share">Share</a></div>
+    </section>
+    <section id="s3"><p>Third section body.</p><p><a href="#top">Back to top</a></p><div class="actions"><a href="#share">Share</a></div></section>
+    <section id="s4"><p>Fourth section body.</p><p><a href="#top">Back to top</a></p><div class="actions"><a href="#share">Share</a></div></section>
+    <section id="s5"><p>Fifth section body.</p><p><a href="#top">Back to top</a></p><div class="actions"><a href="#share">Share</a></div></section>
+  </main>
+</body>
+</html>

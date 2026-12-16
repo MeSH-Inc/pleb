@@ -71,7 +71,7 @@ pub(super) fn format_anchor_markdown(
         } else {
             format!("{core}\n\n[{dest}]({formatted_dest})")
         }
-    } else if already_linked && wraps_block {
+    } else if already_linked && (wraps_block || dest.starts_with('#')) {
         core.to_string()
     } else {
         format!("[{core}]({formatted_dest})")

@@ -3248,6 +3248,153 @@ fn classify_micro_control_anchor<'u>(
     None
 }
 
+fn is_inline_phrasing_wrapper(tag: &str) -> bool {
+    matches!(
+        tag,
+        "span"
+            | "em"
+            | "strong"
+            | "b"
+            | "i"
+            | "u"
+            | "s"
+            | "small"
+            | "sub"
+            | "sup"
+            | "mark"
+            | "cite"
+            | "q"
+            | "abbr"
+            | "del"
+            | "ins"
+            | "code"
+            | "kbd"
+            | "samp"
+            | "var"
+            | "dfn"
+            | "bdi"
+            | "bdo"
+            | "time"
+    )
+}
+
+fn inline_node_has_alphanumeric_prose(node: NodeRef<'_>, budget: &mut usize) -> bool {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match cur.value() {
+            Node::Text(t) => {
+                if t.chars().any(char::is_alphanumeric) {
+                    return true;
+                }
+            }
+            Node::Element(el) => {
+                let name = el.name();
+                if matches!(name, "a" | "button") || !is_inline_phrasing_wrapper(name) {
+                    continue;
+                }
+                for child in cur.children() {
+                    stack.push(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns true when a named `#fragment` anchor is an inline cross-reference
+/// (wraps inline code such as Sphinx/Rustdoc symbols, or sits inline beside
+/// alphanumeric prose words in the same block run) rather than a standalone
+/// repeated UI micro-control (`#top`, `#share`).
+fn is_inline_prose_fragment_anchor(node: NodeRef<'_>) -> bool {
+    let mut desc_budget = 16usize;
+    let mut stack: Vec<NodeRef<'_>> = node.children().collect();
+    while let Some(cur) = stack.pop() {
+        if desc_budget == 0 {
+            break;
+        }
+        desc_budget -= 1;
+        if let Node::Element(el) = cur.value() {
+            if matches!(el.name(), "code" | "kbd" | "samp" | "var") {
+                return true;
+            }
+            for child in cur.children() {
+                stack.push(child);
+            }
+        }
+    }
+
+    let scan_side = |siblings: &mut dyn Iterator<Item = NodeRef<'_>>| {
+        let mut budget = 32usize;
+        let mut saw_clause_punct = false;
+        for sib in siblings {
+            if budget == 0 {
+                return false;
+            }
+            match sib.value() {
+                Node::Text(t) => {
+                    budget = budget.saturating_sub(1);
+                    if t.chars().any(char::is_alphanumeric) {
+                        return true;
+                    }
+                    if t.bytes()
+                        .any(|b| matches!(b, b',' | b';' | b':' | b'(' | b')' | b'[' | b']'))
+                    {
+                        saw_clause_punct = true;
+                    }
+                }
+                Node::Element(el) => {
+                    let name = el.name();
+                    if name == "button" {
+                        return false;
+                    }
+                    if name == "a" {
+                        // Space-separated link chains (`[pdf] [source] [Share]`) are action bars,
+                        // whereas comma/parenthesis-joined lists (`(HTTP, STRUCTURED-FIELDS)`) stay prose.
+                        if !saw_clause_punct {
+                            return false;
+                        }
+                        saw_clause_punct = false;
+                        budget = budget.saturating_sub(1);
+                        continue;
+                    }
+                    if !is_inline_phrasing_wrapper(name) {
+                        return false;
+                    }
+                    if inline_node_has_alphanumeric_prose(sib, &mut budget) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+
+    let mut cur = node;
+    for _ in 0..=4 {
+        if scan_side(&mut cur.prev_siblings()) || scan_side(&mut cur.next_siblings()) {
+            return true;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if !parent
+            .value()
+            .as_element()
+            .is_some_and(|e| is_inline_phrasing_wrapper(e.name()))
+        {
+            break;
+        }
+        cur = parent;
+    }
+    false
+}
+
 fn is_attached_to_root(
     doc: &Html,
     root_id: NodeId,
@@ -3613,14 +3760,18 @@ fn prune_dom(
                         if let Some(kind) =
                             classify_micro_control_anchor(el, page_url, &mut base_pairs_cache)
                         {
-                            if let Some(label) = collapsed_node_text(node)
-                                .filter(|s| s.chars().count() <= MICRO_CONTROL_MAX_LABEL_CHARS)
+                            if !(matches!(kind, MicroAnchorKind::Fragment(_))
+                                && is_inline_prose_fragment_anchor(node))
                             {
-                                let frag = match kind {
-                                    MicroAnchorKind::Fragment(f) => Some(f),
-                                    MicroAnchorKind::ActionOrPlaceholder => None,
-                                };
-                                anchor_groups.entry(label).or_default().push((id, frag));
+                                if let Some(label) = collapsed_node_text(node)
+                                    .filter(|s| s.chars().count() <= MICRO_CONTROL_MAX_LABEL_CHARS)
+                                {
+                                    let frag = match kind {
+                                        MicroAnchorKind::Fragment(f) => Some(f),
+                                        MicroAnchorKind::ActionOrPlaceholder => None,
+                                    };
+                                    anchor_groups.entry(label).or_default().push((id, frag));
+                                }
                             }
                         }
                     }
@@ -7679,11 +7830,16 @@ mod meta_refresh_tests {
         let base = Url::parse("https://docs.example.org/spec").unwrap();
         let html = r##"<!doctype html><html><body><main>
             <h1>Specification</h1>
-            <p>Clause A (<a href="#note-1">[1]</a>, see <a href="#sec-1">here</a>, <a href="#dup">SameFrag</a>).</p>
-            <p>Clause B (<a href="#note-2">[1]</a>, see <a href="#sec-2">here</a>, <a href="#dup">SameFrag</a>).</p>
-            <p>Clause C (<a href="#note-3">[1]</a>, see <a href="#sec-3">here</a>, <a href="#dup">SameFrag</a>).</p>
-            <p>Clause D (<a href="#note-4">[1]</a>, see <a href="#sec-4">here</a>, <a href="#dup">SameFrag</a>).</p>
-            <p>Clause E (<a href="#note-5">[1]</a>, see <a href="#sec-5">here</a>, <a href="#dup">SameFrag</a>).</p>
+            <p>Clause A (<a href="#note-1">[1]</a>, see <a href="#sec-1">here</a>, <a href="#sec-ref">Section 2.5</a>).</p>
+            <div class="actions"><a href="#dup">SameFrag</a></div>
+            <p>Clause B (<a href="#note-2">[1]</a>, see <a href="#sec-2">here</a>, <a href="#sec-ref">Section 2.5</a>).</p>
+            <div class="actions"><a href="#dup">SameFrag</a></div>
+            <p>Clause C (<a href="#note-3">[1]</a>, see <a href="#sec-3">here</a>, <a href="#sec-ref">Section 2.5</a>).</p>
+            <div class="actions"><a href="#dup">SameFrag</a></div>
+            <p>Clause D (<a href="#note-4">[1]</a>, see <a href="#sec-4">here</a>, <a href="#sec-ref">Section 2.5</a>).</p>
+            <div class="actions"><a href="#dup">SameFrag</a></div>
+            <p>Clause E (<a href="#note-5">[1]</a>, see <a href="#sec-5">here</a>, <a href="#sec-ref">Section 2.5</a>).</p>
+            <div class="actions"><a href="#dup">SameFrag</a></div>
             <form action="/a"><input name="item" value="1"><button type="button">Apply</button></form>
             <form action="/b"><input name="item" value="2"><button type="button">Apply</button></form>
             <form action="/c"><input name="item" value="3"><button type="button">Apply</button></form>
@@ -7707,10 +7863,22 @@ mod meta_refresh_tests {
             &crate::extract::ExtractOptions::default(),
         )
         .unwrap();
-        // Distinct `#fragment` anchors outside `<li>` are preserved globally.
+        // Distinct `#fragment` anchors and repeated inline prose cross-references are preserved
+        // (first same-page fragment keeps its link target; repeats keep clean inline text).
         assert_eq!(doc.content.matches("[1]").count(), 5, "{}", doc.content);
         assert_eq!(doc.content.matches("[here]").count(), 5, "{}", doc.content);
-        // Repeated anchors pointing to the exact same `#dup` fragment are still pruned.
+        assert!(
+            doc.content.contains("[Section 2.5](#sec-ref)"),
+            "{}",
+            doc.content
+        );
+        assert_eq!(
+            doc.content.matches("Section 2.5").count(),
+            5,
+            "{}",
+            doc.content
+        );
+        // Standalone repeated anchors pointing to the exact same `#dup` fragment are still pruned.
         assert!(!doc.content.contains("SameFrag"), "{}", doc.content);
         // Buttons inside `<form>`, with `type="submit"`, or with `formaction` are preserved.
         assert!(doc.content.contains("Apply"), "{}", doc.content);
