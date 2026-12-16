@@ -1,8 +1,12 @@
 # 50 — Versioned rc.6 candidate
 
-**2026-12-15.** All six suites and three local package checks passed.
+**Release update.** [Published rc.6 verification](51-rc6-release.md)
+records the final tag, Apple notarization, checksums and clean installs.
+Use its hashes for the public downloads.
+
+**Pre-release record, 2026-12-15.** All six suites and three local package checks passed.
 The four article repairs and MCP cancellation passed again on each
-unpacked executable. [Distribution](#remaining-work) is still pending.
+unpacked executable. [Distribution](#remaining-work) was pending.
 
 The production code for `1.0.0-rc.6` is at `fe7bed5`. The final test
 revision and verified crate are at `e91a307`. The candidate includes [article
@@ -274,15 +278,9 @@ provider. The test logs include the excluded attempts described above.
 
 ## Remaining work
 
-1. **Keep the candidate fixed for distribution.** The changelog still
-   lists rc.6 under Unreleased. The registry install example stays
-   pinned to rc.5 until publication. For an authorized release, finalize
-   release metadata and obtain the signed and notarized macOS archive.
-   Check the final binaries, hashes, SBOMs, signatures, crate contents,
-   hosted source checksum, tap and supported installations. Rerun smoke
-   and both replays on the actual packages. Repeat affected qualification
-   if the binaries change. No tag, registry upload, tap update or hosted
-   release was made here.
+1. **Distribution completed.** [The release record](51-rc6-release.md)
+   covers the subsequent tag, registry upload, tap update and verification
+   of the public downloads. Repeat affected checks if binaries change.
 2. **Keep independent extraction verification on schedule.** The
    [wave barrier](36-webmainbench-hillclimb-protocol.md#6-wave-barrier)
    is due after three to six accepted changes or one week, whichever

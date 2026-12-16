@@ -1,6 +1,6 @@
 # Engineering roadmap after rc.5
 
-**After the rc.5 release.** See [50 — versioned rc.6 candidate](50-rc6-candidate.md) for the latest qualification and [49](49-rc6-qualification.md) for the initial comparison. G1a, G1b, article recovery, MCP cancellation and CEF startup diagnostics have landed. The original assessment below records the pre-release baseline.
+**rc.6 is published.** See [51 — release verification](51-rc6-release.md) for the published artifacts and installs, [50](50-rc6-candidate.md) for qualification and [49](49-rc6-qualification.md) for the initial comparison. G1a, G1b, article recovery, MCP cancellation and CEF startup diagnostics have landed. The original assessment below records the pre-release baseline.
 
 **Original recommendation for 2026-12-15.** Finish the rc.5 extraction and ranking work. At handoff, fix the help snapshot that fails with Buildkite's `PLEB_HOME` setting. Decide GA on the resulting qualification evidence and the installed candidate's soak. Keep the acquisition redesign, MCP cancellation and new public fields off that critical path unless a reproduced release blocker changes the decision.
 
