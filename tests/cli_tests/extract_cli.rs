@@ -13,12 +13,16 @@ fn run_with_stdin(args: &[&str], stdin_bytes: &[u8], pleb_home: &str) -> std::pr
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn pleb extract");
-    child
+    if let Err(err) = child
         .stdin
         .as_mut()
         .expect("piped stdin")
         .write_all(stdin_bytes)
-        .expect("write stdin");
+    {
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            panic!("write stdin: {err:?}");
+        }
+    }
     child.wait_with_output().expect("wait pleb extract")
 }
 
