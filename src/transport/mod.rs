@@ -165,7 +165,8 @@ impl HttpCacheEvidence {
     /// monotonically into `max_chain_expires_at_unix`, alongside chain-wide disqualifiers,
     /// completeness, cookie usage, `no-store`, public-egress attestation, and redirect history
     /// with earlier refusals taking precedence.
-    pub(crate) fn merge_hop(&mut self, previous: &Self) {
+    #[doc(hidden)]
+    pub fn merge_hop(&mut self, previous: &Self) {
         self.first_refusal =
             classify_hop_evidence_refusal(previous).or_else(|| classify_hop_evidence_refusal(self));
         self.disqualified_any_hop = self.first_refusal.is_some();

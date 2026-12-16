@@ -277,3 +277,202 @@ fn fuzz_regression_pdf_parser_handles_malformed_and_mutated_pdfs_without_panic()
         pleb::extract::pdf::fuzz_parse_pdf_bytes(&mutated);
     }
 }
+
+#[test]
+fn semantic_oracle_citations_round_trip_and_cache_merge_is_monotone() {
+    use pleb::transport::HttpCacheEvidence;
+
+    let valid_handles = [
+        "cite:audit/ev_0123456789abcdef#doc",
+        "cite:audit/ev_0123456789abcdef#sec:0",
+        "cite:audit/ev_0123456789abcdef#doc@0..12",
+        "cite:audit/ev_0123456789abcdef#page:1@4..18",
+    ];
+    for raw in valid_handles {
+        let parsed = CitationHandle::parse(raw).expect("valid handle");
+        let reparsed = CitationHandle::parse(&parsed.to_string()).expect("round-trip handle");
+        assert_eq!(reparsed, parsed);
+    }
+
+    let valid_locators = ["doc", "toc", "tail", "sec:0", "sec:12", "page:1"];
+    for raw in valid_locators {
+        let parsed = CitationLocator::parse(raw).expect("valid locator");
+        let reparsed = CitationLocator::parse(&parsed.to_string()).expect("round-trip locator");
+        assert_eq!(reparsed, parsed);
+    }
+
+    let valid_snippets = [
+        "cite:audit/ev_0123456789abcdef#doc@0..12",
+        "cite:audit/ev_0123456789abcdef#sec:0@4..18",
+    ];
+    for raw in valid_snippets {
+        let parsed = SnippetCitation::parse(raw).expect("valid snippet citation");
+        let reparsed =
+            SnippetCitation::parse(&parsed.to_string()).expect("round-trip snippet citation");
+        assert_eq!(reparsed, parsed);
+    }
+
+    // Mutated multi-hop HTTP cache header sequences must preserve monotonic custody flags.
+    let header_seeds = [
+        "Set-Cookie: sid=1; Path=/\nCache-Control: public, max-age=300\n",
+        "Cache-Control: no-store\nETag: \"v1\"\n",
+        "Cache-Control: public, max-age=60\nAge: 10\n",
+        "Cache-Control: public, max-age=3600\nVary: *\n",
+        "Age: invalid-non-numeric\nCache-Control: max-age=120\n",
+    ];
+    let mut rng = Rng::new(0x51a7_5005);
+    for i in 0..120 {
+        let raw1 =
+            String::from_utf8_lossy(&rng.mutate(header_seeds[i % header_seeds.len()].as_bytes()))
+                .into_owned();
+        let raw2 = String::from_utf8_lossy(
+            &rng.mutate(header_seeds[(i + 1) % header_seeds.len()].as_bytes()),
+        )
+        .into_owned();
+        let mut hop1 = HttpCacheEvidence {
+            verified_public_egress: i % 3 != 0,
+            cache_evidence_complete: true,
+            received_at_unix: Some(1_800_000_000),
+            ..Default::default()
+        };
+        for line in raw1.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                hop1.capture_header(k.trim(), v.trim());
+            }
+        }
+        let mut hop2 = HttpCacheEvidence {
+            verified_public_egress: true,
+            cache_evidence_complete: true,
+            received_at_unix: Some(1_800_000_010),
+            ..Default::default()
+        };
+        for line in raw2.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                hop2.capture_header(k.trim(), v.trim());
+            }
+        }
+
+        let before_cookie = hop1.had_set_cookie_any_hop;
+        let before_no_store = hop1.any_no_store;
+        let before_incomplete = !hop1.cache_evidence_complete;
+        let before_unverified = !hop1.verified_public_egress;
+
+        hop2.merge_hop(&hop1);
+
+        if before_cookie {
+            assert!(hop2.had_set_cookie_any_hop);
+        }
+        if before_no_store {
+            assert!(hop2.any_no_store);
+        }
+        if before_incomplete {
+            assert!(!hop2.cache_evidence_complete);
+        }
+        if before_unverified {
+            assert!(!hop2.verified_public_egress);
+        }
+    }
+}
+
+#[test]
+fn semantic_oracle_find_certified_absent_and_concealed_html_non_leak() {
+    let url = Url::parse("https://fuzz.example/oracle").unwrap();
+    let hidden_markers = [
+        "PLEB_HIDDEN_OPACITY_ORACLE_771",
+        "PLEB_HIDDEN_FONTSIZE_ORACLE_772",
+        "PLEB_HIDDEN_ATTR_ORACLE_773",
+    ];
+    let body_seeds = [
+        "<p>Normal paragraph</p><div>Sibling content</div>",
+        "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>",
+        "<pre><code>fn main() {}</code></pre><details><summary>More</summary><p>Detail</p></details>",
+        "<script>var x = '</section>';</script><p>After script</p>",
+    ];
+    let mut rng = Rng::new(0x51a7_6006);
+    for i in 0..80 {
+        let mut_body =
+            String::from_utf8_lossy(&rng.mutate(body_seeds[i % body_seeds.len()].as_bytes()))
+                .into_owned();
+        let html = format!(
+            "<!doctype html><html><body><main>\
+             <h1>Oracle Document</h1>\
+             <p>Visible baseline paragraph for concealed-content verification.</p>\
+             <span style=\"opacity:0\">{}</span>\
+             <span style=\"font-size:0\">{}</span>\
+             <div hidden>{}</div>\
+             <section>{mut_body}</section>\
+             </main></body></html>",
+            hidden_markers[0], hidden_markers[1], hidden_markers[2]
+        );
+        for scope in [
+            pleb::extract::ExtractionScope::Clean,
+            pleb::extract::ExtractionScope::Article,
+        ] {
+            let opts = ExtractOptions {
+                scope,
+                ..ExtractOptions::default()
+            };
+            let doc = extract_document_bytes(
+                html.as_bytes(),
+                &url,
+                Some("text/html; charset=utf-8"),
+                &opts,
+            )
+            .unwrap();
+            for marker in hidden_markers {
+                assert!(
+                    !doc.content.contains(marker),
+                    "hidden marker {marker} leaked under {scope:?}"
+                );
+            }
+        }
+    }
+
+    // `--find` soundness: present sentinel is never certified_absent, and certified_absent
+    // implies total_matches == 0 && complete == true.
+    let sentinel = "PLEB_FUZZ_FIND_SENTINEL_9421";
+    let md_seeds = [
+        "# Title\n\nParagraph text.\n\n```rs\nlet x = 1;\n```\n",
+        "## Overview\n- item 1\n- item 2\n",
+        "Plain markdown body without headings.\n",
+    ];
+    for i in 0..80 {
+        let mutated = String::from_utf8_lossy(&rng.mutate(md_seeds[i % md_seeds.len()].as_bytes()))
+            .into_owned();
+        let present_md = format!("# Sentinel\n\n{sentinel}\n\n{mutated}");
+        let find_present = ExtractOptions {
+            find: Some(sentinel.to_string()),
+            max_bytes: Some(512),
+            ..ExtractOptions::default()
+        };
+        let doc = extract_document_bytes(
+            present_md.as_bytes(),
+            &url,
+            Some("text/markdown; charset=utf-8"),
+            &find_present,
+        )
+        .unwrap();
+        let find = doc.find_result.as_ref().expect("find_result present");
+        assert!(!find.certified_absent, "present sentinel certified absent");
+        assert!(find.total_matches >= 1);
+
+        let find_absent = ExtractOptions {
+            find: Some("ZZZ_DEFINITELY_NOT_IN_SEED_9999".to_string()),
+            max_bytes: Some(64),
+            ..ExtractOptions::default()
+        };
+        let doc = extract_document_bytes(
+            mutated.as_bytes(),
+            &url,
+            Some("text/markdown; charset=utf-8"),
+            &find_absent,
+        )
+        .unwrap();
+        if let Some(ref find) = doc.find_result {
+            if find.certified_absent {
+                assert_eq!(find.total_matches, 0);
+                assert!(find.complete);
+            }
+        }
+    }
+}
