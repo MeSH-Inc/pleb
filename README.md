@@ -11,8 +11,8 @@ Choose one installation route. You can read a page without registering hooks, ad
 | Route | What you get |
 | --- | --- |
 | `brew install MeSH-Inc/tap/pleb` or a [verified release archive](README-FULL.md#distribution-and-packaging) | Chromium 154 Cronet with Chrome TLS, HTTP/2 and QUIC on Apple Silicon and Linux x86_64 or aarch64 |
-| `cargo install pleb --version '=1.0.0-rc.6' --locked` | Rust HTTP/1.1 with rustls and session cookies. No Chrome TLS. Intel Macs use a source build |
-| [Build rc.6 from this checkout](README-FULL.md#installation-and-runtime-setup) | Download the pinned Cronet library for your platform, then run `cargo install --path . --features cronet --locked` |
+| `cargo install pleb --version '=1.0.0-rc.7' --locked` | Rust HTTP/1.1 with rustls and session cookies. No Chrome TLS. Intel Macs use a source build |
+| [Build rc.7 from this checkout](README-FULL.md#installation-and-runtime-setup) | Download the pinned Cronet library for your platform, then run `cargo install --path . --features cronet --locked` |
 
 Read a page, then try a literal check on a small offline example.
 

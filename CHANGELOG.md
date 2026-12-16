@@ -6,6 +6,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.0.0-rc.7] - 2026-12-15
+
+The seventh release candidate hardens Chromium CEF egress and cache isolation (`egress-v1`), protects upgraded shared daemons from stale long-lived MCP/CLI clients, and adds daemon-only UTC lifecycle logging and abandoned atomic-temp cleanup.
+
+### Security
+
+- **CEF `egress-v1` background-traffic suppression & policy verification**: Suppressed Chromium 154 browser-process background networking, component updates (`component_updates.component_updates_enabled=false`, `--component-updater=disable-background-downloads,disable-pings,url-source=http://127.0.0.1:0`), GAIA (`--gaia-url=http://127.0.0.1:0`, `signin.allowed=false`, `signin.allowed_on_next_startup=false`), and search preconnects (`PreconnectToSearch` merged into `--disable-features`, `net.network_prediction_options=2`), empirically verified via NetLog on macOS `arm64` and Linux `arm64` (direct and controlled local proxy, zero unexpected external egress). Added exact `PLEB_RENDERER_POLICY=egress-v1` binary and ready-banner enforcement across Rust and both CEF installers, nonempty joined-only `--log-net-log=<path>` / `--proxy-server=<value>` launcher allowlisting, `--disk-cache-size=128 MiB`, and fail-closed `cef-cache/` containment (rejecting `..` traversal and symlinked descendants—including `/tmp` ↔ `/private/tmp` aliases—before launching Chromium).
+- **Backup-exclusion `CACHEDIR.TAG` markers**: Wrote standard `CACHEDIR.TAG` markers via descriptor-anchored, symlink-refusing I/O inside owned disposable cache directories (`data/`, `page-cache/`, `artifacts/`, and `cef-cache/`).
+
+### Changed
+
+- **Stale-client daemon guard & capability-verified reuse**: Captured startup executable identity (`exe_path`, `(dev, ino)`, executable-checked bare `argv[0]` `PATH` scan matching `exe_id`, and `PLEB_DAEMON_EXECUTABLE` / programmatic overrides resolved once to preserved absolute invocation paths) across CLI and daemon-capable library constructors. Replaced, deleted, or Homebrew symlink-retargeted clients never stop or auto-spawn over an upgraded daemon; cross-build reuse requires explicit daemon capability parity (`protocol_version`, `cef_policy_revision`, `cronet_enabled`) and build-pinned retries, and automatic restarts use conditional `Shutdown { expected_build_id }` plus explicit `version_rejected_before_exec` wire signaling.
+- **Daemon-only UTC lifecycle logging & operational warnings**: Prefixed background `pleb daemon run` stderr (`daemon.log`) with UTC ISO-8601 timestamps and compact `daemon ready` / `daemon stopped` `INFO` lines (suppressed under foreground `--quiet` and `--json` without changing CLI stderr or golden schemas), and emitted warnings on 64-connection saturation and forced shutdown drain aborts.
+
+### Fixed
+
+- **Abandoned atomic temp reclamation**: Added symlink-safe `cleanup_abandoned_atomic_temps` under exclusive locks across `site-cache.json`, `search-state.json`, `search-budget.json`, credential vault/plaintext files (including interrupted first writes during idempotent removal), `page-cache.gen`, and `clear_state_dir()`.
+- **Daemon error classification & truncated-frame safety**: Stopped HTTP daemon protocol mismatches from mapping to `cef_unavailable` (exit `8`), propagated non-OK error frames on explicit `pleb daemon stop` instead of reporting the daemon absent, and wrapped mid-header / mid-body daemon disconnects in non-retryable `DaemonTruncatedFrameError` so neither daemon IPC nor CEF acquisition replays partial frames.
+
 ## [1.0.0-rc.6] - 2026-12-15
 
 The sixth release candidate improves article recovery and lets MCP clients cancel queued or active work. [Qualification results](docs/50-rc6-candidate.md) cover all three supported binary targets.
@@ -415,7 +434,9 @@ Initial `pleb` release, forked from `wickproject/wick`, relicensed MIT, and rebu
 
 - **Telemetry, hosted services, & anti-bot evasion**: Deleted upstream usage telemetry, hosted Cloudflare worker, Pro tier, CAPTCHA auto-clicker, and browser stealth patches; renamed package and binary to `pleb`.
 
-[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.5...HEAD
+[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.7...HEAD
+[1.0.0-rc.7]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.6...v1.0.0-rc.7
+[1.0.0-rc.6]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.5...v1.0.0-rc.6
 [1.0.0-rc.5]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.4...v1.0.0-rc.5
 [1.0.0-rc.4]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.3...v1.0.0-rc.4
 [1.0.0-rc.3]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.2...v1.0.0-rc.3
