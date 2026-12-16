@@ -1,0 +1,24 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://journal.example.org/posts/primary-article-landmark","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Primary Article Landmark - Networking Journal","variants":[{"name":"article_md","format":"markdown","scope":"article","expected_substrings":["Primary Article Landmark","deterministic cache validation","conditional GET responses","304 Not Modified"],"forbidden_substrings":["Unrelated sidebar digest","Mini promo blurb"],"minimum_output_bytes":300,"maximum_output_bytes":1600}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Primary Article Landmark - Networking Journal</title></head>
+<body>
+  <div class="layout">
+    <main>
+      <article class="primary-post">
+        <h1>Primary Article Landmark</h1>
+        <p>HTTP caching layers rely on deterministic cache validation so clients can reuse verified representations without re-downloading identical payloads over constrained links.</p>
+        <p>When origin servers attach strong entity tags and clear freshness lifetimes, conditional GET responses return 304 Not Modified in a single round trip while keeping local stores coherent.</p>
+      </article>
+      <article class="mini-card">
+        <h3>Related Note</h3>
+        <p>Mini promo blurb for an archived webinar series on browser networking fundamentals.</p>
+      </article>
+    </main>
+    <div class="extra-column">
+      <h3>Sidebar Digest</h3>
+      <p>Unrelated sidebar digest listing upcoming regional meetups, newsletter signups, and seasonal conference call deadlines for subscribers.</p>
+    </div>
+  </div>
+</body>
+</html>

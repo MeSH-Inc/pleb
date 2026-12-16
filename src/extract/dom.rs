@@ -5152,7 +5152,7 @@ fn select_article_landmark_id(
         .filter(|(_, len)| *len >= 100)
         .collect();
 
-    // A lone teaser card marked up as <article> is not the page's article.
+    // A lone or dominant teaser card marked up as <article> is not the page's article.
     if let [(id, len)] = articles[..] {
         if len * ARTICLE_MIN_BODY_SHARE >= body_text_len {
             return id;
@@ -5161,17 +5161,23 @@ fn select_article_landmark_id(
     if articles.len() > 1 {
         let total: usize = articles.iter().map(|(_, l)| *l).sum();
         if let Some((best_id, best_len)) = articles.iter().max_by_key(|(_, l)| *l) {
-            if *best_len * 100 >= total * 65 {
+            if *best_len * 100 >= total * 65 && *best_len * ARTICLE_MIN_BODY_SHARE >= body_text_len
+            {
                 return *best_id;
             }
         }
     }
 
-    if let Some((main_node, _)) = doc
+    if let Some((main_node, main_len)) = doc
         .elements()
-        .find(|&(node, el)| is_main_landmark(el) && node_text_len(node.id()) >= 100)
+        .filter(|&(_, el)| is_main_landmark(el))
+        .map(|(node, _)| (node, node_text_len(node.id())))
+        .filter(|&(_, len)| len >= 100)
+        .max_by_key(|&(_, len)| len)
     {
-        return main_node.id();
+        if main_len * ARTICLE_MIN_BODY_SHARE >= body_text_len || has_h1_descendant(main_node) {
+            return main_node.id();
+        }
     }
 
     let non_link_score = |id: NodeId| {
