@@ -35,11 +35,10 @@ int main(int argc, char* argv[]) {
             cache_dir_arg = argv[i] + 12;
         } else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
             cache_dir_arg = argv[++i];
-        } else if (strncmp(argv[i], "--proxy-server=", 15) == 0) {
+        } else if (strncmp(argv[i], "--proxy-server=", 15) == 0 && argv[i][15] != '\0') {
             new_argv[new_argc++] = argv[i];
-        } else if (strcmp(argv[i], "--proxy-server") == 0 && i + 1 < argc) {
+        } else if (strncmp(argv[i], "--log-net-log=", 14) == 0 && argv[i][14] != '\0') {
             new_argv[new_argc++] = argv[i];
-            new_argv[new_argc++] = argv[++i];
         }
     }
     new_argv[new_argc++] = (char*)"--disable-gpu-compositing";

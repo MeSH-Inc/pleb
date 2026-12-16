@@ -6,10 +6,12 @@ pub mod client;
 pub mod server;
 
 #[cfg(unix)]
+pub(crate) use client::prepare_override_executable;
+#[cfg(unix)]
 pub use client::{
     daemon_cef_render, daemon_cef_render_with_executable, daemon_http_get,
     daemon_http_get_with_executable, daemon_ping, daemon_stop, is_daemon_running,
-    resolve_daemon_executable,
+    record_startup_executable_identity, resolve_daemon_executable,
 };
 pub use protocol::{
     lock_path, log_path, socket_path, storage_key, DaemonRequest, DaemonResponseHeader,

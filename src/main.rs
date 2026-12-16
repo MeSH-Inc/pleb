@@ -83,6 +83,9 @@ fn main() -> ExitCode {
         return ExitCode::from(pleb::extract::pdf::run_pdf_worker_stdio() as u8);
     }
 
+    #[cfg(unix)]
+    pleb::daemon::record_startup_executable_identity();
+
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
@@ -116,7 +119,16 @@ fn main() -> ExitCode {
         Command::Crawl { storage, .. } => storage.is_authenticated(),
         _ => false,
     };
-    pleb::log::init(cli.global.verbose, is_auth_cmd);
+    if matches!(
+        cli.command,
+        Command::Daemon {
+            action: DaemonAction::Run { .. }
+        }
+    ) {
+        pleb::log::init_daemon(cli.global.verbose, cli.global.quiet || cli.global.json);
+    } else {
+        pleb::log::init(cli.global.verbose, is_auth_cmd);
+    }
     let json_error_mode = cli.global.json
         || matches!(
             &cli.command,

@@ -14,8 +14,10 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 pub const EXPECTED_PROTOCOL: &str = "v6-meta";
 pub const EXPECTED_SANDBOX_CAPABILITY: &str = "sandbox-v1";
+pub const EXPECTED_POLICY_REVISION: &str = "egress-v1";
 const PROTOCOL_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_PROTOCOL=";
 const SANDBOX_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_SANDBOX=";
+const POLICY_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_POLICY=";
 const MAX_READY_LINE_BYTES: usize = 64 * 1024;
 const MAX_RENDER_HEADER_LINE_BYTES: usize = 64 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 64 * 1024;
@@ -172,6 +174,8 @@ struct ReadyBanner {
     #[serde(default)]
     sandbox_capability: Option<String>,
     #[serde(default)]
+    policy_revision: Option<String>,
+    #[serde(default)]
     renderer_sandbox: Option<RendererSandboxEvidence>,
     #[serde(default)]
     error: Option<String>,
@@ -293,6 +297,10 @@ impl CefRenderer {
         use_daemon: bool,
         verbose: bool,
     ) -> Self {
+        #[cfg(unix)]
+        if use_daemon {
+            crate::daemon::record_startup_executable_identity();
+        }
         Self {
             state_dir,
             cache_dir: None,
@@ -317,6 +325,8 @@ impl CefRenderer {
     }
 
     pub fn with_daemon_executable(mut self, daemon_executable: Option<PathBuf>) -> Self {
+        #[cfg(unix)]
+        let daemon_executable = daemon_executable.map(crate::daemon::prepare_override_executable);
         self.daemon_executable = daemon_executable;
         self
     }
@@ -557,6 +567,7 @@ impl CefRenderer {
             .stderr(Stdio::piped())
             .env("PLEB_HOME", &self.state_dir);
 
+        prepare_cef_cache_dirs(&self.state_dir, self.cache_dir.as_deref())?;
         if let Some(ref cache_dir) = self.cache_dir {
             cmd.arg(format!("--cache-dir={}", cache_dir.display()));
         }
@@ -785,6 +796,14 @@ fn read_ready_banner(stdout: &mut BufReader<ChildStdout>) -> Result<()> {
             "pleb-renderer reported sandbox capability '{}' (expected {}); rebuild with: {}",
             banner.sandbox_capability.as_deref().unwrap_or("none"),
             EXPECTED_SANDBOX_CAPABILITY,
+            rebuild_command_hint()
+        ))));
+    }
+    if banner.policy_revision.as_deref() != Some(EXPECTED_POLICY_REVISION) {
+        return Err(anyhow::Error::new(CefProtocolError(format!(
+            "pleb-renderer reported policy revision '{}' (expected {}); rebuild with: {}",
+            banner.policy_revision.as_deref().unwrap_or("none"),
+            EXPECTED_POLICY_REVISION,
             rebuild_command_hint()
         ))));
     }
@@ -1093,18 +1112,26 @@ pub fn probe_renderer_binary(path: &Path) -> RendererProbe {
 
     let found_protocol = extract_marker_value(&bytes, PROTOCOL_MARKER_PREFIX);
     let found_sandbox = extract_marker_value(&bytes, SANDBOX_MARKER_PREFIX);
+    let found_policy = extract_marker_value(&bytes, POLICY_MARKER_PREFIX);
     match found_protocol {
         Some(ref ver)
             if ver == EXPECTED_PROTOCOL
-                && found_sandbox.as_deref() == Some(EXPECTED_SANDBOX_CAPABILITY) =>
+                && found_sandbox.as_deref() == Some(EXPECTED_SANDBOX_CAPABILITY)
+                && found_policy.as_deref() == Some(EXPECTED_POLICY_REVISION) =>
         {
             RendererProbe::Ready(path.to_path_buf())
         }
         Some(ver) if ver == EXPECTED_PROTOCOL => RendererProbe::ProtocolMismatch {
             path: path.to_path_buf(),
-            found: Some(match found_sandbox {
-                Some(cap) => format!("{ver} ({cap})"),
-                None => format!("{ver} (unsandboxed)"),
+            found: Some(match (found_sandbox, found_policy) {
+                (Some(cap), Some(pol)) if cap == EXPECTED_SANDBOX_CAPABILITY => {
+                    format!("{ver} ({cap}, {pol})")
+                }
+                (Some(cap), None) if cap == EXPECTED_SANDBOX_CAPABILITY => {
+                    format!("{ver} ({cap}, legacy-egress)")
+                }
+                (Some(cap), _) => format!("{ver} ({cap})"),
+                (None, _) => format!("{ver} (unsandboxed)"),
             }),
             expected: EXPECTED_PROTOCOL,
         },
@@ -1219,9 +1246,88 @@ fn linux_multiarch_lib_dir() -> Option<PathBuf> {
     None
 }
 
+fn is_owned_cef_cache_dir(cache_root: &Path, candidate: &Path) -> bool {
+    let Ok(rel) = candidate.strip_prefix(cache_root) else {
+        return false;
+    };
+    for comp in rel.components() {
+        if !matches!(comp, std::path::Component::Normal(_)) {
+            return false;
+        }
+    }
+    if std::fs::symlink_metadata(cache_root)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let mut cur = cache_root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn prepare_cef_cache_dirs(state_dir: &Path, cache_dir: Option<&Path>) -> Result<()> {
+    let cache_root = state_dir.join("cef-cache");
+    crate::context::ensure_private_dir(&cache_root)?;
+    crate::context::ensure_cache_dir_tag(&cache_root);
+    if let Some(cache_dir) = cache_dir {
+        if cache_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            anyhow::bail!(
+                "refusing CEF cache directory with parent traversal: {}",
+                cache_dir.display()
+            );
+        }
+        let canon_root = std::fs::canonicalize(&cache_root).ok();
+        let matched_root = if cache_dir.starts_with(&cache_root) {
+            Some(cache_root.as_path())
+        } else if let Some(ref cr) = canon_root {
+            if cache_dir.starts_with(cr) {
+                Some(cr.as_path())
+            } else {
+                // Handle OS root aliases in either direction (e.g. state_dir under `/private/tmp`
+                // and cache_dir under `/tmp`, or vice versa) by matching any ancestor of
+                // `cache_dir` whose canonical path equals `canon_root`.
+                cache_dir.ancestors().find(|ancestor| {
+                    std::fs::canonicalize(ancestor)
+                        .ok()
+                        .is_some_and(|canon| canon == *cr)
+                })
+            }
+        } else {
+            None
+        };
+        if let Some(root) = matched_root {
+            if cache_dir == root {
+                return Ok(());
+            }
+            if !is_owned_cef_cache_dir(root, cache_dir) {
+                anyhow::bail!(
+                    "refusing symlinked or escaped CEF cache directory under {}: {}",
+                    root.display(),
+                    cache_dir.display()
+                );
+            }
+            crate::context::ensure_private_dir(cache_dir)?;
+            crate::context::ensure_cache_dir_tag(cache_dir);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::validate_cef_proxy_arg;
+    use super::{is_owned_cef_cache_dir, prepare_cef_cache_dirs, validate_cef_proxy_arg};
 
     #[test]
     fn validate_cef_proxy_arg_never_leaks_schemeless_credentials_or_bad_scheme() {
@@ -1248,5 +1354,69 @@ mod tests {
             err_scheme.contains("unsupported proxy scheme"),
             "unexpected error: {err_scheme}"
         );
+    }
+
+    #[test]
+    fn prepare_cef_cache_dirs_rejects_parent_traversal_and_symlink_escapes() {
+        let root = std::env::temp_dir().join(format!(
+            "pleb-cef-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let evidence = root.join("evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+
+        // Lexical `..` traversal out of `cef-cache` must fail closed before launching Chromium.
+        let traversal = root.join("cef-cache").join("..").join("evidence");
+        assert!(!is_owned_cef_cache_dir(&root.join("cef-cache"), &traversal));
+        let err = prepare_cef_cache_dirs(&root, Some(&traversal))
+            .expect_err("parent traversal cache_dir must fail closed");
+        assert!(err.to_string().contains("parent traversal"), "{err:#}");
+        assert!(root.join("cef-cache").join("CACHEDIR.TAG").is_file());
+        assert!(
+            !evidence.join("CACHEDIR.TAG").exists(),
+            "parent traversal must not write CACHEDIR.TAG into evidence/"
+        );
+
+        // Strict relative Normal child inside `cef-cache` is owned and tagged.
+        let slot_dir = root.join("cef-cache").join("slot-0");
+        assert!(is_owned_cef_cache_dir(&root.join("cef-cache"), &slot_dir));
+        prepare_cef_cache_dirs(&root, Some(&slot_dir)).unwrap();
+        assert!(slot_dir.join("CACHEDIR.TAG").is_file());
+
+        // External explicit cache dir outside `cef-cache` (without `..`) succeeds without tagging.
+        let external_dir = root.join("custom-external-cache");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        prepare_cef_cache_dirs(&root, Some(&external_dir)).unwrap();
+        assert!(!external_dir.join("CACHEDIR.TAG").exists());
+
+        // Symlinked intermediate or leaf directory inside `cef-cache` fails closed.
+        #[cfg(unix)]
+        {
+            let link = root.join("cef-cache").join("escape-link");
+            std::os::unix::fs::symlink(&evidence, &link).unwrap();
+            let err_leaf = prepare_cef_cache_dirs(&root, Some(&link))
+                .expect_err("symlinked leaf under cef-cache must fail closed");
+            assert!(err_leaf.to_string().contains("symlinked"), "{err_leaf:#}");
+
+            let escaped_child = link.join("nested");
+            assert!(!is_owned_cef_cache_dir(
+                &root.join("cef-cache"),
+                &escaped_child
+            ));
+            let err_nested = prepare_cef_cache_dirs(&root, Some(&escaped_child))
+                .expect_err("symlinked intermediate under cef-cache must fail closed");
+            assert!(
+                err_nested.to_string().contains("symlinked"),
+                "{err_nested:#}"
+            );
+            assert!(!evidence.join("nested").exists());
+            assert!(!evidence.join("CACHEDIR.TAG").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

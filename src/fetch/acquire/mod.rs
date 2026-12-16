@@ -4,11 +4,11 @@ mod escalation;
 mod evidence_tests;
 mod source;
 
-#[cfg(test)]
-pub(super) use escalation::is_non_retryable_cef_error;
 pub(super) use escalation::{
     classify_cdp_attach_result, classify_cef_result, map_cdp_error, map_transport_error,
 };
+#[cfg(test)]
+pub(super) use escalation::{is_non_retryable_cef_error, map_cef_error};
 pub(super) use source::{acquire_raw_source, try_fetch_feed_rewrite, try_fetch_raw_source};
 
 use cache::{

@@ -11,6 +11,7 @@
 
 #define PLEB_RENDERER_PROTOCOL_VERSION "v6-meta"
 #define PLEB_RENDERER_SANDBOX_CAPABILITY "sandbox-v1"
+#define PLEB_RENDERER_POLICY_REVISION "egress-v1"
 #define PLEB_MAX_REQUEST_LINE_BYTES (64 * 1024)
 #define PLEB_MAX_SCROLL_STEPS 20
 #define PLEB_MAX_REVEAL_META_BYTES (4 * 1024 * 1024)
@@ -20,6 +21,9 @@ __attribute__((used)) static const char PLEB_RENDERER_PROTOCOL[] =
 
 __attribute__((used)) static const char PLEB_RENDERER_SANDBOX_MARKER[] =
     "PLEB_RENDERER_SANDBOX=" PLEB_RENDERER_SANDBOX_CAPABILITY;
+
+__attribute__((used)) static const char PLEB_RENDERER_POLICY_MARKER[] =
+    "PLEB_RENDERER_POLICY=" PLEB_RENDERER_POLICY_REVISION;
 
 typedef struct {
     int verified;
@@ -460,10 +464,12 @@ static void pleb_write_ready_detailed(
     const char* error,
     const char* error_kind
 ) {
-    fprintf(out, "{\"ready\":%s,\"protocol\":\"%s\",\"sandbox_capability\":\"%s\"",
+    fprintf(out,
+            "{\"ready\":%s,\"protocol\":\"%s\",\"sandbox_capability\":\"%s\",\"policy_revision\":\"%s\"",
             ok ? "true" : "false",
             PLEB_RENDERER_PROTOCOL_VERSION,
-            PLEB_RENDERER_SANDBOX_CAPABILITY);
+            PLEB_RENDERER_SANDBOX_CAPABILITY,
+            PLEB_RENDERER_POLICY_REVISION);
     if (sandbox && sandbox->platform[0]) {
         fprintf(out, ",\"renderer_sandbox\":{\"verified\":%s,\"platform\":",
                 sandbox->verified ? "true" : "false");

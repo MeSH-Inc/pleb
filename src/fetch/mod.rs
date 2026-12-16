@@ -2429,15 +2429,39 @@ mod tests {
             }
         ));
 
-        let mismatch = map_transport_error(
+        let http_mismatch = map_transport_error(
             "https://example.com",
             anyhow::Error::new(TransportError::new(
                 TransportErrorKind::ProtocolMismatch,
-                "expected v6-meta",
+                "daemon protocol v7 incompatible",
             )),
             1024,
         );
-        assert!(matches!(mismatch, FetchError::CefUnavailable(_)));
+        assert!(matches!(http_mismatch, FetchError::Transport(_)));
+        assert_eq!(http_mismatch.kind(), "transport");
+        assert_eq!(http_mismatch.exit_code(), 1);
+
+        let cef_proto_mismatch = map_transport_error(
+            "https://example.com",
+            anyhow::Error::new(crate::transport::cef::CefProtocolError(
+                "expected v6-meta".into(),
+            )),
+            1024,
+        );
+        assert!(matches!(cef_proto_mismatch, FetchError::CefUnavailable(_)));
+        assert_eq!(cef_proto_mismatch.kind(), "cef_unavailable");
+        assert_eq!(cef_proto_mismatch.exit_code(), 8);
+
+        let cef_daemon_mismatch = super::acquire::map_cef_error(
+            "https://example.com",
+            anyhow::Error::new(TransportError::new(
+                TransportErrorKind::ProtocolMismatch,
+                "legacy daemon missing egress-v1",
+            )),
+        );
+        assert!(matches!(cef_daemon_mismatch, FetchError::CefUnavailable(_)));
+        assert_eq!(cef_daemon_mismatch.kind(), "cef_unavailable");
+        assert_eq!(cef_daemon_mismatch.exit_code(), 8);
 
         let cdp_mismatch = map_cdp_error(
             "https://example.com",
@@ -3637,9 +3661,10 @@ mod tests {
         std::fs::write(
             &fake_renderer,
             format!(
-                "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL={}\n# PLEB_RENDERER_SANDBOX={}\nexit 99\n",
+                "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL={}\n# PLEB_RENDERER_SANDBOX={}\n# PLEB_RENDERER_POLICY={}\nexit 99\n",
                 crate::transport::cef::EXPECTED_PROTOCOL,
                 crate::transport::cef::EXPECTED_SANDBOX_CAPABILITY,
+                crate::transport::cef::EXPECTED_POLICY_REVISION,
             ),
         )
         .unwrap();

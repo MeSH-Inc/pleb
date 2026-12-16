@@ -420,10 +420,8 @@ async fn daemon_restarts_automatically_on_build_id_mismatch() {
                 let _ = std::fs::remove_file(&sock_c);
                 break;
             } else {
-                let mut hdr = DaemonResponseHeader::ok_empty();
+                let mut hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
                 hdr.build_id = "stale-build-id".to_string();
-                hdr.status_code = Some(200);
-                hdr.final_url = Some("http://mock/stale".to_string());
                 let mut enc = serde_json::to_string(&hdr).unwrap();
                 enc.push('\n');
                 let _ = write_half.write_all(enc.as_bytes()).await;
@@ -861,11 +859,11 @@ async fn daemon_restarts_automatically_on_protocol_version_mismatch() {
             let mut line = String::new();
             let _ = reader.read_line(&mut line).await;
             let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-            let mut hdr = DaemonResponseHeader::ok_empty();
-            hdr.protocol_version = 1;
-            hdr.build_id = BUILD_ID.to_string();
             if val["op"] == "shutdown" {
                 saw_shutdown_c.fetch_add(1, Ordering::AcqRel);
+                let mut hdr = DaemonResponseHeader::ok_empty();
+                hdr.protocol_version = 1;
+                hdr.build_id = BUILD_ID.to_string();
                 let mut enc = serde_json::to_string(&hdr).unwrap();
                 enc.push('\n');
                 let _ = write_half.write_all(enc.as_bytes()).await;
@@ -874,8 +872,10 @@ async fn daemon_restarts_automatically_on_protocol_version_mismatch() {
                 let _ = std::fs::remove_file(&sock_c);
                 break;
             } else {
-                hdr.status_code = Some(200);
-                hdr.final_url = Some("http://mock/v1".to_string());
+                let mut hdr =
+                    DaemonResponseHeader::version_mismatch("daemon protocol version mismatch");
+                hdr.protocol_version = 1;
+                hdr.build_id = BUILD_ID.to_string();
                 let mut enc = serde_json::to_string(&hdr).unwrap();
                 enc.push('\n');
                 let _ = write_half.write_all(enc.as_bytes()).await;
@@ -1330,10 +1330,11 @@ async fn daemon_cancels_inflight_cef_render_on_client_disconnect() {
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
 import json, sys, time
 
 flag_path = {flag_path:?}
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:
@@ -1544,9 +1545,10 @@ async fn daemon_cef_render_roundtrips_reveal_and_capture_metadata() {
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
 import json, sys
 
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:
@@ -2064,4 +2066,1059 @@ async fn daemon_in_memory_digest_buffer_replays_pinned_reads_without_disk_writes
     // Stop daemon and verify no page-cache files were ever written on disk.
     assert!(daemon_stop(state.path()).await.unwrap());
     assert_eq!(count_page_cache_files(state.path()), 0);
+}
+
+#[tokio::test]
+async fn detached_daemon_writes_timestamped_ready_and_stopped_lifecycle_lines_and_cache_tags() {
+    let (base, _slow) = spawn_daemon_test_server().await;
+    let dir = TempStateDir::new();
+
+    let resp = daemon_http_get_with_executable(
+        dir.path(),
+        None,
+        Duration::from_secs(5),
+        1024 * 1024,
+        Duration::from_secs(30),
+        false,
+        &format!("{base}/fast-a"),
+        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.text(), "alpha");
+
+    assert!(daemon_stop(dir.path()).await.unwrap());
+
+    let log_text = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap();
+    let ready_line = log_text
+        .lines()
+        .find(|l| l.contains("INFO pleb::daemon::server: daemon ready "))
+        .unwrap_or_else(|| panic!("expected daemon ready line in daemon.log, got:\n{log_text}"));
+    assert!(
+        ready_line.len() > 25
+            && ready_line.as_bytes()[4] == b'-'
+            && ready_line.as_bytes()[10] == b'T'
+            && ready_line.as_bytes()[23] == b'Z',
+        "expected UTC ISO-8601 timestamp prefix on ready line: {ready_line}"
+    );
+    assert!(
+        ready_line.contains(&format!("build_id={}", pleb::daemon::BUILD_ID))
+            && ready_line.contains(&format!("protocol={}", pleb::daemon::PROTOCOL_VERSION)),
+        "ready line missing identity fields: {ready_line}"
+    );
+
+    let stopped_line = log_text
+        .lines()
+        .find(|l| l.contains("INFO pleb::daemon::server: daemon stopped "))
+        .unwrap_or_else(|| panic!("expected daemon stopped line in daemon.log, got:\n{log_text}"));
+    assert!(
+        stopped_line.contains("reason=rpc_shutdown")
+            && stopped_line.contains("drain=clean")
+            && stopped_line.contains("requests_served=1"),
+        "stopped line missing expected fields: {stopped_line}"
+    );
+
+    for cache_sub in ["data", "cef-cache"] {
+        let tag = std::fs::read_to_string(dir.path().join(cache_sub).join("CACHEDIR.TAG"))
+            .unwrap_or_else(|e| panic!("missing CACHEDIR.TAG in {cache_sub}: {e}"));
+        assert!(
+            tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55\n"),
+            "unexpected CACHEDIR.TAG content in {cache_sub}: {tag}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_mcp_client_never_stops_upgraded_daemon_and_reuses_compatible_protocol() {
+    use std::io::{BufRead as _, Write as _};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let dir = TempStateDir::new();
+    let bin_dir = TempStateDir::new();
+    let live_bin = bin_dir.path().join("pleb-live");
+    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &live_bin).unwrap();
+    std::fs::set_permissions(&live_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Launch a real long-lived `pleb mcp` process from `live_bin` so it records its startup inode.
+    let mut child = Command::new(&live_bin)
+        .arg("--state-dir")
+        .arg(dir.path())
+        .arg("mcp")
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env_remove("PLEB_DAEMON_EXECUTABLE")
+        .env_remove("PLEB_NO_DAEMON")
+        .env_remove("PLEB_PROXY")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut stdout_reader = std::io::BufReader::new(stdout);
+
+    // Complete MCP initialize so the server is warm and startup identity is captured.
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "stale-test", "version": "1.0"}
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut init_line = String::new();
+    stdout_reader.read_line(&mut init_line).unwrap();
+    let init_resp: serde_json::Value = serde_json::from_str(init_line.trim()).unwrap();
+    assert!(
+        init_resp.get("result").is_some(),
+        "init failed: {init_resp}"
+    );
+
+    // Atomically replace `live_bin` with a fresh copy (new inode) to simulate `cargo install`.
+    let replacement = bin_dir.path().join("pleb-live.next");
+    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &replacement).unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&replacement, &live_bin).unwrap();
+
+    // Part A: Mock upgraded daemon with same PROTOCOL_VERSION but different build_id.
+    let sock = socket_path(dir.path());
+    let listener = UnixListener::bind(&sock).unwrap();
+    let saw_shutdown = Arc::new(AtomicUsize::new(0));
+    let saw_first_build_id = Arc::new(AtomicUsize::new(0));
+    let saw_compat_retry = Arc::new(AtomicUsize::new(0));
+    let shut_c = Arc::clone(&saw_shutdown);
+    let first_c = Arc::clone(&saw_first_build_id);
+    let retry_c = Arc::clone(&saw_compat_retry);
+    let mock_compat = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            match val["op"].as_str().unwrap_or("") {
+                "shutdown" => {
+                    shut_c.fetch_add(1, Ordering::AcqRel);
+                    let hdr = DaemonResponseHeader::ok_empty();
+                    let mut enc = serde_json::to_string(&hdr).unwrap();
+                    enc.push('\n');
+                    let _ = write_half.write_all(enc.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                    break;
+                }
+                "http_get" => {
+                    let expected_bid = val.get("expected_build_id").and_then(|v| v.as_str());
+                    if expected_bid != Some("upgraded-build-v999") {
+                        assert!(
+                            expected_bid.is_some(),
+                            "initial request must carry client build_id"
+                        );
+                        first_c.fetch_add(1, Ordering::AcqRel);
+                        let mut hdr =
+                            DaemonResponseHeader::version_mismatch("daemon version mismatch");
+                        hdr.build_id = "upgraded-build-v999".to_string();
+                        let mut enc = serde_json::to_string(&hdr).unwrap();
+                        enc.push('\n');
+                        let _ = write_half.write_all(enc.as_bytes()).await;
+                        let _ = write_half.flush().await;
+                    } else {
+                        assert_eq!(
+                            val.get("expected_protocol_version")
+                                .and_then(|v| v.as_u64()),
+                            Some(u64::from(pleb::daemon::PROTOCOL_VERSION))
+                        );
+                        retry_c.fetch_add(1, Ordering::AcqRel);
+                        let body = b"<html><body><h1>Upgraded Daemon OK</h1><p>Served without restart.</p></body></html>";
+                        let mut hdr = DaemonResponseHeader::ok_empty();
+                        hdr.build_id = "upgraded-build-v999".to_string();
+                        hdr.status_code = Some(200);
+                        hdr.final_url = Some("http://127.0.0.1:9/upgraded-test".to_string());
+                        hdr.content_type = Some("text/html; charset=utf-8".to_string());
+                        hdr.body_bytes = body.len();
+                        let mut enc = serde_json::to_string(&hdr).unwrap();
+                        enc.push('\n');
+                        let _ = write_half.write_all(enc.as_bytes()).await;
+                        let _ = write_half.write_all(body).await;
+                        let _ = write_half.flush().await;
+                        break;
+                    }
+                }
+                _ => {
+                    let mut hdr = DaemonResponseHeader::err("unexpected op", None, None);
+                    hdr.build_id = "upgraded-build-v999".to_string();
+                    let mut enc = serde_json::to_string(&hdr).unwrap();
+                    enc.push('\n');
+                    let _ = write_half.write_all(enc.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                }
+            }
+        }
+    });
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {
+                    "url": "http://127.0.0.1:9/upgraded-test",
+                    "no_cache": true
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let call_line = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        stdout_reader.read_line(&mut line).unwrap();
+        (stdout_reader, line)
+    })
+    .await
+    .unwrap();
+    let (mut stdout_reader, call_line) = call_line;
+    let call_resp: serde_json::Value = serde_json::from_str(call_line.trim()).unwrap();
+    assert_eq!(
+        saw_shutdown.load(Ordering::Acquire),
+        0,
+        "stale MCP process must never stop an upgraded daemon"
+    );
+    assert_eq!(saw_first_build_id.load(Ordering::Acquire), 1);
+    assert_eq!(saw_compat_retry.load(Ordering::Acquire), 1);
+    let call_text = call_resp.to_string();
+    assert!(
+        call_text.contains("Upgraded Daemon OK"),
+        "expected stale MCP fetch to succeed via protocol-compatible daemon: {call_resp}"
+    );
+    let _ = mock_compat.await;
+    let _ = std::fs::remove_file(&sock);
+
+    // Part B: Mock upgraded daemon with an INCOMPATIBLE protocol version.
+    // Keep listening across a bounded observation window so any attempted shutdown is observed.
+    let listener2 = UnixListener::bind(&sock).unwrap();
+    let shut2 = Arc::clone(&saw_shutdown);
+    let incompat_reqs = Arc::new(AtomicUsize::new(0));
+    let incompat_reqs_c = Arc::clone(&incompat_reqs);
+    let mock_incompat = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Ok((stream, _))) =
+                tokio::time::timeout(Duration::from_millis(250), listener2.accept()).await
+            else {
+                if incompat_reqs_c.load(Ordering::Acquire) > 0 {
+                    break;
+                }
+                continue;
+            };
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            if val["op"] == "shutdown" {
+                shut2.fetch_add(1, Ordering::AcqRel);
+                let hdr = DaemonResponseHeader::ok_empty();
+                let mut enc = serde_json::to_string(&hdr).unwrap();
+                enc.push('\n');
+                let _ = write_half.write_all(enc.as_bytes()).await;
+                let _ = write_half.flush().await;
+                break;
+            }
+            incompat_reqs_c.fetch_add(1, Ordering::AcqRel);
+            let mut hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+            hdr.protocol_version = pleb::daemon::PROTOCOL_VERSION + 1;
+            hdr.build_id = "future-build-v7".to_string();
+            let mut enc = serde_json::to_string(&hdr).unwrap();
+            enc.push('\n');
+            let _ = write_half.write_all(enc.as_bytes()).await;
+            let _ = write_half.flush().await;
+        }
+    });
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {
+                    "url": "http://127.0.0.1:9/future-proto",
+                    "no_cache": true
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let (mut stdout_reader, call2_line) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            stdout_reader.read_line(&mut line).unwrap();
+            (stdout_reader, line)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let _ = mock_incompat.await;
+    let call2_resp: serde_json::Value = serde_json::from_str(call2_line.trim()).unwrap();
+    assert_eq!(
+        saw_shutdown.load(Ordering::Acquire),
+        0,
+        "stale MCP process must never stop an incompatible newer daemon"
+    );
+    assert_eq!(incompat_reqs.load(Ordering::Acquire), 1);
+    assert_eq!(call2_resp["result"]["isError"], serde_json::json!(true));
+    assert_eq!(
+        call2_resp["result"]["structuredContent"]["kind"],
+        serde_json::json!("transport"),
+        "HTTP daemon incompatibility must NOT be misclassified as cef_unavailable: {call2_resp}"
+    );
+    let call2_text = call2_resp.to_string().to_lowercase();
+    assert!(
+        call2_text.contains("restart")
+            && call2_text.contains("replaced on disk")
+            && !call2_text.contains("cef renderer unavailable"),
+        "expected actionable transport restart message for incompatible daemon, got: {call2_resp}"
+    );
+    let _ = std::fs::remove_file(&sock);
+
+    // Part C: Legacy protocol-6 daemon lacking `cef_policy_revision` must NOT receive a CEF
+    // retry and must NOT be stopped; typed ProtocolMismatch prevents CEF escalation retries.
+    let listener3 = UnixListener::bind(&sock).unwrap();
+    let shut3 = Arc::clone(&saw_shutdown);
+    let cef_reqs = Arc::new(AtomicUsize::new(0));
+    let cef_reqs_c = Arc::clone(&cef_reqs);
+    // Provide a valid marker file in state_dir/cef so MCP enters the CEF render path.
+    let fake_cef = dir.path().join("cef/pleb-renderer");
+    std::fs::create_dir_all(fake_cef.parent().unwrap()).unwrap();
+    std::fs::write(
+        &fake_cef,
+        "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_cef, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_legacy_cef = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Ok((stream, _))) =
+                tokio::time::timeout(Duration::from_millis(250), listener3.accept()).await
+            else {
+                if cef_reqs_c.load(Ordering::Acquire) > 0 {
+                    break;
+                }
+                continue;
+            };
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            if val["op"] == "shutdown" {
+                shut3.fetch_add(1, Ordering::AcqRel);
+                break;
+            }
+            cef_reqs_c.fetch_add(1, Ordering::AcqRel);
+            let mut hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+            hdr.build_id = "legacy-rc6-build".to_string();
+            hdr.cef_policy_revision = None;
+            hdr.cronet_enabled = None;
+            let mut enc = serde_json::to_string(&hdr).unwrap();
+            enc.push('\n');
+            let _ = write_half.write_all(enc.as_bytes()).await;
+            let _ = write_half.flush().await;
+        }
+    });
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {
+                    "url": "http://127.0.0.1:9/legacy-cef",
+                    "render": "cef",
+                    "no_cache": true
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let call3_line = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            stdout_reader.read_line(&mut line).unwrap();
+            line
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let _ = mock_legacy_cef.await;
+    let call3_resp: serde_json::Value = serde_json::from_str(call3_line.trim()).unwrap();
+    assert_eq!(
+        saw_shutdown.load(Ordering::Acquire),
+        0,
+        "stale MCP must never stop a legacy daemon on CEF policy mismatch"
+    );
+    assert_eq!(
+        cef_reqs.load(Ordering::Acquire),
+        1,
+        "typed ProtocolMismatch must prevent CEF escalation retries (got {} requests): {call3_resp}",
+        cef_reqs.load(Ordering::Acquire)
+    );
+    assert_eq!(
+        call3_resp["result"]["structuredContent"]["kind"],
+        serde_json::json!("cef_unavailable"),
+        "CEF daemon incompatibility should still report cef_unavailable: {call3_resp}"
+    );
+    let call3_text = call3_resp.to_string().to_lowercase();
+    assert!(
+        call3_text.contains("restart") && call3_text.contains("incompatible"),
+        "expected actionable restart/incompatible message for legacy CEF daemon, got: {call3_resp}"
+    );
+
+    drop(stdin);
+    let _ = child.wait();
+}
+
+#[tokio::test]
+async fn conditional_shutdown_rejects_mismatched_build_id_without_stopping_daemon() {
+    let dir = TempStateDir::new();
+    let state_dir = dir.path().to_path_buf();
+    let handle = tokio::spawn(async move {
+        let _ = run_daemon(state_dir, Duration::from_secs(30), false).await;
+    });
+    wait_for_ping(dir.path()).await;
+    let initial = daemon_ping(dir.path()).await.unwrap();
+
+    // Send Shutdown expecting a different build_id -> daemon must refuse and stay alive.
+    let sock = socket_path(dir.path());
+    let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let req = serde_json::to_string(&pleb::daemon::DaemonRequest::Shutdown {
+        expected_build_id: Some("wrong-build-id".to_string()),
+    })
+    .unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.write_all(b"\n").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).await.unwrap();
+    let hdr: DaemonResponseHeader = serde_json::from_str(line.trim()).unwrap();
+    assert!(!hdr.ok);
+    assert_eq!(
+        hdr.error_kind,
+        Some(pleb::transport::TransportErrorKind::ProtocolMismatch)
+    );
+
+    let after = daemon_ping(dir.path()).await.unwrap();
+    assert_eq!(after.pid, initial.pid, "daemon must remain alive");
+
+    // Unconditional explicit stop still succeeds cleanly.
+    assert!(daemon_stop(dir.path()).await.unwrap());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn explicit_daemon_stop_propagates_non_ok_error_instead_of_claiming_not_running() {
+    let dir = TempStateDir::new();
+    let sock = socket_path(dir.path());
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let mock_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line).await;
+        let hdr = DaemonResponseHeader::err(
+            "daemon busy (too many concurrent connections)",
+            Some(pleb::transport::TransportErrorKind::Network),
+            None,
+        );
+        let mut enc = serde_json::to_string(&hdr).unwrap();
+        enc.push('\n');
+        let _ = write_half.write_all(enc.as_bytes()).await;
+        let _ = write_half.flush().await;
+    });
+
+    let err = daemon_stop(dir.path())
+        .await
+        .expect_err("explicit daemon_stop must fail on non-OK daemon response");
+    assert!(
+        err.to_string().contains("daemon busy"),
+        "unexpected error: {err:#}"
+    );
+    let _ = mock_task.await;
+}
+
+#[tokio::test]
+async fn daemon_does_not_replay_already_executed_mismatched_response_or_truncated_body() {
+    // Part 1: Legacy daemon ignores expected_build_id and already executed a compatible ok=true
+    // response -> current client stops the stale daemon but does NOT replay the HTTP request.
+    let dir = TempStateDir::new();
+    let sock = socket_path(dir.path());
+    let listener = UnixListener::bind(&sock).unwrap();
+    let http_reqs = Arc::new(AtomicUsize::new(0));
+    let saw_shutdown = Arc::new(AtomicUsize::new(0));
+    let http_reqs_c = Arc::clone(&http_reqs);
+    let shut_c = Arc::clone(&saw_shutdown);
+    let sock_c = sock.clone();
+
+    let mock_legacy = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            if val["op"] == "shutdown" {
+                shut_c.fetch_add(1, Ordering::AcqRel);
+                let mut hdr = DaemonResponseHeader::ok_empty();
+                hdr.build_id = "legacy-already-exec".to_string();
+                let mut enc = serde_json::to_string(&hdr).unwrap();
+                enc.push('\n');
+                let _ = write_half.write_all(enc.as_bytes()).await;
+                let _ = write_half.flush().await;
+                drop(listener);
+                let _ = std::fs::remove_file(&sock_c);
+                break;
+            } else {
+                http_reqs_c.fetch_add(1, Ordering::AcqRel);
+                let body = b"already-executed-once";
+                let mut hdr = DaemonResponseHeader::ok_empty();
+                hdr.build_id = "legacy-already-exec".to_string();
+                hdr.status_code = Some(200);
+                hdr.final_url = Some("http://127.0.0.1:9/once".to_string());
+                hdr.body_bytes = body.len();
+                let mut enc = serde_json::to_string(&hdr).unwrap();
+                enc.push('\n');
+                let _ = write_half.write_all(enc.as_bytes()).await;
+                let _ = write_half.write_all(body).await;
+                let _ = write_half.flush().await;
+            }
+        }
+    });
+
+    let resp = daemon_http_get_with_executable(
+        dir.path(),
+        None,
+        Duration::from_secs(5),
+        1024 * 1024,
+        Duration::from_secs(5),
+        false,
+        "http://127.0.0.1:9/once",
+        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+    )
+    .await
+    .unwrap();
+    let _ = mock_legacy.await;
+    assert_eq!(resp.text(), "already-executed-once");
+    assert_eq!(
+        saw_shutdown.load(Ordering::Acquire),
+        1,
+        "stale daemon should still be stopped"
+    );
+    assert_eq!(
+        http_reqs.load(Ordering::Acquire),
+        1,
+        "already-executed mismatched response must never be replayed"
+    );
+
+    // Part 2: Daemon sends header claiming 64 body bytes, then drops mid-body after 10 bytes ->
+    // client must NOT replay the request on partial-body UnexpectedEof.
+    let dir2 = TempStateDir::new();
+    let sock2 = socket_path(dir2.path());
+    let listener2 = UnixListener::bind(&sock2).unwrap();
+    let trunc_reqs = Arc::new(AtomicUsize::new(0));
+    let trunc_reqs_c = Arc::clone(&trunc_reqs);
+    let mock_trunc = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Ok((stream, _))) =
+                tokio::time::timeout(Duration::from_millis(200), listener2.accept()).await
+            else {
+                if trunc_reqs_c.load(Ordering::Acquire) > 0 {
+                    break;
+                }
+                continue;
+            };
+            trunc_reqs_c.fetch_add(1, Ordering::AcqRel);
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            let mut hdr = DaemonResponseHeader::ok_empty();
+            hdr.status_code = Some(200);
+            hdr.final_url = Some("http://127.0.0.1:9/trunc".to_string());
+            hdr.body_bytes = 64;
+            let mut enc = serde_json::to_string(&hdr).unwrap();
+            enc.push('\n');
+            let _ = write_half.write_all(enc.as_bytes()).await;
+            let _ = write_half.write_all(b"partial-10").await;
+            let _ = write_half.flush().await;
+            drop(write_half);
+        }
+    });
+
+    let err = daemon_http_get_with_executable(
+        dir2.path(),
+        None,
+        Duration::from_secs(5),
+        1024 * 1024,
+        Duration::from_secs(5),
+        false,
+        "http://127.0.0.1:9/trunc",
+        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+    )
+    .await
+    .expect_err("truncated daemon body must fail");
+    let _ = mock_trunc.await;
+    assert_eq!(
+        trunc_reqs.load(Ordering::Acquire),
+        1,
+        "partial-body UnexpectedEof must never trigger replay: {err:#}"
+    );
+    assert!(err.to_string().contains("mid-response body"), "{err:#}");
+}
+
+#[tokio::test]
+async fn homebrew_symlink_retarget_refuses_auto_spawn_even_when_old_cellar_binary_exists() {
+    use std::io::{BufRead as _, Write as _};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let dir = TempStateDir::new();
+    let prefix = TempStateDir::new();
+    let shadow_dir = prefix.path().join("shadow");
+    let cellar_v1 = prefix.path().join("Cellar/pleb/1.0.0/bin");
+    let cellar_v2 = prefix.path().join("Cellar/pleb/1.0.1/bin");
+    let bin_dir = prefix.path().join("bin");
+    std::fs::create_dir_all(&shadow_dir).unwrap();
+    std::fs::create_dir_all(&cellar_v1).unwrap();
+    std::fs::create_dir_all(&cellar_v2).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    // Place a non-executable `pleb` file ahead of `bin_dir` in PATH to ensure bare `argv[0]`
+    // lookup skips non-executable shadows and still captures the Homebrew symlink.
+    let shadow_file = shadow_dir.join("pleb");
+    std::fs::write(&shadow_file, b"non-executable shadow").unwrap();
+    std::fs::set_permissions(&shadow_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let v1_bin = cellar_v1.join("pleb");
+    let v2_bin = cellar_v2.join("pleb");
+    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &v1_bin).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &v2_bin).unwrap();
+    std::fs::set_permissions(&v1_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&v2_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let symlink_bin = bin_dir.join("pleb");
+    std::os::unix::fs::symlink(&v1_bin, &symlink_bin).unwrap();
+
+    let mut path_entries = vec![shadow_dir, bin_dir.clone()];
+    if let Some(existing_path) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing_path));
+    }
+    let test_path = std::env::join_paths(path_entries).unwrap();
+
+    // Launch with bare `argv[0] = "pleb"` and `PATH = "<shadow_dir>:<bin_dir>:..."` (exact
+    // shell invocation semantics when a non-executable `pleb` shadows the Homebrew symlink).
+    let mut child = Command::new(&symlink_bin)
+        .arg0("pleb")
+        .arg("--state-dir")
+        .arg(dir.path())
+        .arg("mcp")
+        .env("PATH", &test_path)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env_remove("PLEB_DAEMON_EXECUTABLE")
+        .env_remove("PLEB_NO_DAEMON")
+        .env_remove("PLEB_PROXY")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout_reader = std::io::BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "brew-test", "version": "1.0"}
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut init_line = String::new();
+    stdout_reader.read_line(&mut init_line).unwrap();
+    let init_resp: serde_json::Value = serde_json::from_str(init_line.trim()).unwrap();
+    assert!(
+        init_resp.get("result").is_some(),
+        "init failed: {init_resp}"
+    );
+
+    // Simulate `brew upgrade`: retarget `bin/pleb` symlink to v2 while leaving v1 Cellar binary intact!
+    let next_link = bin_dir.join("pleb.next");
+    std::os::unix::fs::symlink(&v2_bin, &next_link).unwrap();
+    std::fs::rename(&next_link, &symlink_bin).unwrap();
+    assert!(v1_bin.exists(), "old Cellar binary must remain on disk");
+
+    // No daemon is running. Calling pleb_fetch must refuse to auto-spawn the obsolete v1 Cellar binary.
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {
+                    "url": "http://127.0.0.1:9/no-spawn",
+                    "no_cache": true
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let call_line = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            stdout_reader.read_line(&mut line).unwrap();
+            line
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let call_resp: serde_json::Value = serde_json::from_str(call_line.trim()).unwrap();
+    assert_eq!(call_resp["result"]["isError"], serde_json::json!(true));
+    assert_eq!(
+        call_resp["result"]["structuredContent"]["kind"],
+        serde_json::json!("transport"),
+        "refused stale auto-spawn must report transport error, got: {call_resp}"
+    );
+    let call_text = call_resp.to_string().to_lowercase();
+    assert!(
+        call_text.contains("replaced on disk") && call_text.contains("restart"),
+        "expected actionable restart message, got: {call_resp}"
+    );
+    assert!(
+        !pleb::daemon::is_daemon_running(dir.path()) && !socket_path(dir.path()).exists(),
+        "stale Homebrew client must never auto-spawn an obsolete Cellar binary"
+    );
+
+    drop(stdin);
+    let _ = child.wait();
+}
+
+#[tokio::test]
+async fn foreground_json_daemon_run_suppresses_plain_text_lifecycle_info() {
+    use std::process::{Command, Stdio};
+
+    let dir = TempStateDir::new();
+    let child = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .arg("--state-dir")
+        .arg(dir.path())
+        .arg("--json")
+        .arg("daemon")
+        .arg("run")
+        .arg("--daemon-idle-timeout")
+        .arg("30")
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    wait_for_ping(dir.path()).await;
+    assert!(daemon_stop(dir.path()).await.unwrap());
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.trim().is_empty(),
+        "foreground `--json daemon run` must suppress plain-text INFO logs on stderr, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn cef_fetch_never_retries_truncated_daemon_header_truncated_body_or_post_exec_mismatch() {
+    use pleb::context::{RuntimeConfig, RuntimeContext};
+    use pleb::fetch::{fetch_document, FetchOptions};
+    use pleb::policy::RenderMode;
+
+    // Helper: creates a fake marked CEF binary in state_dir/cef so fetch_url discovers a valid
+    // local renderer marker and routes RenderMode::Cef through the daemon socket (when
+    // cef_renderer_executable is None).
+    let write_marked_cef = |state_dir: &Path| {
+        let fake_cef = state_dir.join("cef/pleb-renderer");
+        std::fs::create_dir_all(fake_cef.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fake_cef,
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_cef, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    // Case 1: Truncated CEF response body (valid header declaring 64 bytes, only 10 written).
+    {
+        let dir = TempStateDir::new();
+        write_marked_cef(dir.path());
+        let sock = socket_path(dir.path());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let rpc_count = Arc::new(AtomicUsize::new(0));
+        let rpc_count_c = Arc::clone(&rpc_count);
+        let mock = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Ok((stream, _))) =
+                    tokio::time::timeout(Duration::from_millis(200), listener.accept()).await
+                else {
+                    if rpc_count_c.load(Ordering::Acquire) > 0 {
+                        break;
+                    }
+                    continue;
+                };
+                rpc_count_c.fetch_add(1, Ordering::AcqRel);
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let mut hdr = DaemonResponseHeader::ok_empty();
+                hdr.status_code = Some(200);
+                hdr.final_url = Some("http://127.0.0.1:9/cef-trunc-body".to_string());
+                hdr.body_bytes = 64;
+                let mut enc = serde_json::to_string(&hdr).unwrap();
+                enc.push('\n');
+                let _ = write_half.write_all(enc.as_bytes()).await;
+                let _ = write_half.write_all(b"partial-10").await;
+                let _ = write_half.flush().await;
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: true,
+            cef_timeout: Duration::from_secs(10),
+            daemon_executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
+            ..Default::default()
+        })
+        .unwrap();
+        let opts = FetchOptions {
+            render: RenderMode::Cef,
+            no_cache: true,
+            ..Default::default()
+        };
+        let err = fetch_document(&ctx, "http://127.0.0.1:9/cef-trunc-body", &opts)
+            .await
+            .expect_err("truncated CEF daemon body must fail");
+        let _ = mock.await;
+        assert_eq!(
+            rpc_count.load(Ordering::Acquire),
+            1,
+            "CEF acquisition must NOT retry truncated daemon body (got {} RPCs): {err:?}",
+            rpc_count.load(Ordering::Acquire)
+        );
+    }
+
+    // Case 2: Truncated CEF response header (partial JSON without newline).
+    {
+        let dir = TempStateDir::new();
+        write_marked_cef(dir.path());
+        let sock = socket_path(dir.path());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let rpc_count = Arc::new(AtomicUsize::new(0));
+        let rpc_count_c = Arc::clone(&rpc_count);
+        let mock = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Ok((stream, _))) =
+                    tokio::time::timeout(Duration::from_millis(200), listener.accept()).await
+                else {
+                    if rpc_count_c.load(Ordering::Acquire) > 0 {
+                        break;
+                    }
+                    continue;
+                };
+                rpc_count_c.fetch_add(1, Ordering::AcqRel);
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let _ = write_half
+                    .write_all(b"{\"ok\":true,\"status_code\":200")
+                    .await;
+                let _ = write_half.flush().await;
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: true,
+            cef_timeout: Duration::from_secs(10),
+            daemon_executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
+            ..Default::default()
+        })
+        .unwrap();
+        let opts = FetchOptions {
+            render: RenderMode::Cef,
+            no_cache: true,
+            ..Default::default()
+        };
+        let err = fetch_document(&ctx, "http://127.0.0.1:9/cef-trunc-hdr", &opts)
+            .await
+            .expect_err("truncated CEF daemon header must fail");
+        let _ = mock.await;
+        assert_eq!(
+            rpc_count.load(Ordering::Acquire),
+            1,
+            "CEF acquisition must NOT retry truncated daemon header (got {} RPCs): {err:?}",
+            rpc_count.load(Ordering::Acquire)
+        );
+    }
+
+    // Case 3: Post-execution CEF ProtocolMismatch (version_rejected_before_exec == false) from a
+    // mismatched build stops the stale daemon WITHOUT replaying the CEF render.
+    {
+        let dir = TempStateDir::new();
+        write_marked_cef(dir.path());
+        let sock = socket_path(dir.path());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let cef_count = Arc::new(AtomicUsize::new(0));
+        let shut_count = Arc::new(AtomicUsize::new(0));
+        let cef_count_c = Arc::clone(&cef_count);
+        let shut_count_c = Arc::clone(&shut_count);
+        let sock_c = sock.clone();
+        let mock = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                if val["op"] == "shutdown" {
+                    shut_count_c.fetch_add(1, Ordering::AcqRel);
+                    let mut hdr = DaemonResponseHeader::ok_empty();
+                    hdr.build_id = "legacy-post-exec-build".to_string();
+                    let mut enc = serde_json::to_string(&hdr).unwrap();
+                    enc.push('\n');
+                    let _ = write_half.write_all(enc.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                    drop(listener);
+                    let _ = std::fs::remove_file(&sock_c);
+                    break;
+                } else {
+                    cef_count_c.fetch_add(1, Ordering::AcqRel);
+                    let mut hdr = DaemonResponseHeader::err(
+                        "renderer returned post-exec protocol mismatch",
+                        Some(pleb::transport::TransportErrorKind::ProtocolMismatch),
+                        None,
+                    );
+                    hdr.build_id = "legacy-post-exec-build".to_string();
+                    assert!(!hdr.version_rejected_before_exec);
+                    let mut enc = serde_json::to_string(&hdr).unwrap();
+                    enc.push('\n');
+                    let _ = write_half.write_all(enc.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                }
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: true,
+            cef_timeout: Duration::from_secs(10),
+            daemon_executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
+            ..Default::default()
+        })
+        .unwrap();
+        let opts = FetchOptions {
+            render: RenderMode::Cef,
+            no_cache: true,
+            ..Default::default()
+        };
+        let err = fetch_document(&ctx, "http://127.0.0.1:9/cef-post-exec", &opts)
+            .await
+            .expect_err("post-exec CEF protocol mismatch must fail without replaying");
+        let _ = mock.await;
+        assert_eq!(shut_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            cef_count.load(Ordering::Acquire),
+            1,
+            "post-exec ProtocolMismatch without version_rejected_before_exec must never replay: {err:?}"
+        );
+    }
 }

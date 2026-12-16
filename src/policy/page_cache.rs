@@ -932,6 +932,7 @@ impl PageCache {
 
         let dir = self.cache_dir();
         ensure_private_dir(&dir)?;
+        crate::context::ensure_cache_dir_tag(&dir);
         let filename = Self::entry_filename(key_hex);
         if let Some(expected_rev) = expected_revision {
             let current = match read_verified_record_anchored(&dir, &filename, key_hex, false) {
@@ -1209,6 +1210,7 @@ pub fn clear_page_cache(state_dir: &Path) -> Result<()> {
     let gen_path = state_dir.join(PAGE_CACHE_GEN_NAME);
     let next_gen = read_generation_file(&gen_path).wrapping_add(1);
     write_private_file_atomic(&gen_path, format!("{next_gen}\n").as_bytes())?;
+    crate::context::cleanup_abandoned_atomic_temps(&gen_path);
 
     let cache_dir = state_dir.join(PAGE_CACHE_DIR_NAME);
     crate::context::remove_private_state_entry(&cache_dir)?;

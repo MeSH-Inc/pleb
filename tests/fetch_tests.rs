@@ -1150,10 +1150,11 @@ async fn assert_cef_challenge_is_terminal(render: RenderMode) {
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
 import json, sys
 
 count_path = {count_path:?}
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:
@@ -1251,10 +1252,11 @@ fn mock_renderer_context(state_dir: &TempStateDir, success: bool) -> RuntimeCont
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
 import json, sys
 open({marker:?}, "a").close()
 
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 for raw in sys.stdin:
     line = raw.strip()
@@ -1429,11 +1431,12 @@ async fn auto_mode_fails_fast_on_cronet_challenge_without_escalating_to_cef() {
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
 import json, sys
 
 with open({count_path:?}, "a") as f:
     f.write("spawned\n")
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 "#,
         count_path = count_file,
@@ -1488,11 +1491,12 @@ async fn adversarial_cef_transient_empty_render_retries_once_and_succeeds() {
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
 import json, sys
 
 count_path = {count_path:?}
 attempt = 0
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:

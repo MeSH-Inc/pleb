@@ -695,7 +695,9 @@ fn challenge_error_from_cef(
 }
 
 pub(in crate::fetch) fn is_non_retryable_cef_error(err: &anyhow::Error) -> bool {
-    if crate::transport::cef::cef_startup_failure_kind(err).is_some() {
+    if crate::transport::cef::cef_startup_failure_kind(err).is_some()
+        || err.is::<crate::daemon::protocol::DaemonTruncatedFrameError>()
+    {
         return true;
     }
     matches!(
@@ -715,7 +717,7 @@ fn map_backend_error(
     url: &str,
     err: anyhow::Error,
     max_response_bytes: usize,
-    on_protocol_mismatch: fn(String) -> FetchError,
+    on_protocol_mismatch: Option<fn(String) -> FetchError>,
 ) -> FetchError {
     if let Some(challenge) = err.downcast_ref::<crate::transport::ChallengeTransportError>() {
         return FetchError::Challenge {
@@ -740,7 +742,13 @@ fn map_backend_error(
             url: url.to_string(),
             limit_bytes: max_response_bytes,
         },
-        Some(TransportErrorKind::ProtocolMismatch) => on_protocol_mismatch(err.to_string()),
+        Some(TransportErrorKind::ProtocolMismatch) => {
+            if let Some(map_fn) = on_protocol_mismatch {
+                map_fn(err.to_string())
+            } else {
+                FetchError::Transport(err)
+            }
+        }
         _ => FetchError::Transport(err),
     }
 }
@@ -753,14 +761,22 @@ pub(in crate::fetch) fn map_transport_error(
     if err.is::<PublicCaptureDisallowedError>() {
         return FetchError::Transport(err);
     }
-    map_backend_error(url, err, max_response_bytes, FetchError::CefUnavailable)
+    if err.is::<crate::transport::cef::CefProtocolError>() {
+        return FetchError::CefUnavailable(err.to_string());
+    }
+    map_backend_error(url, err, max_response_bytes, None)
 }
 
-pub(super) fn map_cef_error(url: &str, err: anyhow::Error) -> FetchError {
+pub(in crate::fetch) fn map_cef_error(url: &str, err: anyhow::Error) -> FetchError {
     if err.is::<crate::transport::cef::CefSandboxError>() {
         return FetchError::CefUnavailable(err.to_string());
     }
-    map_transport_error(url, err, DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES)
+    map_backend_error(
+        url,
+        err,
+        DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
+        Some(FetchError::CefUnavailable),
+    )
 }
 
 pub(in crate::fetch) fn map_cdp_error(
@@ -768,7 +784,12 @@ pub(in crate::fetch) fn map_cdp_error(
     err: anyhow::Error,
     max_response_bytes: usize,
 ) -> FetchError {
-    map_backend_error(url, err, max_response_bytes, FetchError::CdpUnavailable)
+    map_backend_error(
+        url,
+        err,
+        max_response_bytes,
+        Some(FetchError::CdpUnavailable),
+    )
 }
 
 pub(super) fn is_acceptable_cef_render(res: &CefRenderResult) -> bool {

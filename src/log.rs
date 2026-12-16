@@ -1,7 +1,8 @@
 use std::fmt;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -148,14 +149,47 @@ pub fn build_log_filter(
         .unwrap_or_else(|| TargetLogFilter::parse(default_spec).expect("static default log spec"))
 }
 
+pub fn build_daemon_log_filter(
+    verbose: bool,
+    quiet: bool,
+    rust_log: Option<&str>,
+) -> TargetLogFilter {
+    let default_spec = if quiet {
+        "error,rustls=error"
+    } else if verbose {
+        "warn,pleb=debug,rustls=warn"
+    } else {
+        "warn,pleb::daemon=info,rustls=warn"
+    };
+    rust_log
+        .filter(|val| !val.trim().is_empty())
+        .and_then(TargetLogFilter::parse)
+        .unwrap_or_else(|| TargetLogFilter::parse(default_spec).expect("static daemon log spec"))
+}
+
 static MAX_LEVEL: AtomicU8 = AtomicU8::new(LevelFilter::Off as u8);
 static GLOBAL_FILTER: OnceLock<TargetLogFilter> = OnceLock::new();
+static INCLUDE_UTC_TIMESTAMPS: AtomicBool = AtomicBool::new(false);
 
 pub fn init(verbose: bool, authenticated: bool) {
     let rust_log = std::env::var("RUST_LOG").ok();
     let filter = build_log_filter(verbose, authenticated, rust_log.as_deref());
     let max_level = filter.max_level() as u8;
     if GLOBAL_FILTER.set(filter).is_ok() {
+        MAX_LEVEL.store(max_level, Ordering::Release);
+    }
+}
+
+/// Initializes logging for the background `pleb daemon run` process: prefixes every
+/// Rust log line with a UTC ISO-8601 timestamp and enables `pleb::daemon=info` by
+/// default (unless `quiet` is set) so `daemon.log` records compact lifecycle events
+/// without altering CLI stderr.
+pub fn init_daemon(verbose: bool, quiet: bool) {
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let filter = build_daemon_log_filter(verbose, quiet, rust_log.as_deref());
+    let max_level = filter.max_level() as u8;
+    if GLOBAL_FILTER.set(filter).is_ok() {
+        INCLUDE_UTC_TIMESTAMPS.store(true, Ordering::Release);
         MAX_LEVEL.store(max_level, Ordering::Release);
     }
 }
@@ -170,10 +204,50 @@ pub fn enabled(target: &str, level: Level) -> bool {
         .is_some_and(|filter| filter.allows(target, level))
 }
 
+fn format_utc_timestamp(now: SystemTime) -> String {
+    let dur = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (total_secs / 86_400) as i64;
+    let sod = total_secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+    // Howard Hinnant's civil_from_days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
 #[cold]
 pub fn emit(level: Level, target: &str, args: fmt::Arguments<'_>) {
     let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(stderr, "{:>5} {target}: {args}", level.as_str());
+    if INCLUDE_UTC_TIMESTAMPS.load(Ordering::Relaxed) {
+        let ts = format_utc_timestamp(SystemTime::now());
+        let _ = writeln!(stderr, "{ts} {:>5} {target}: {args}", level.as_str());
+    } else {
+        let _ = writeln!(stderr, "{:>5} {target}: {args}", level.as_str());
+    }
+}
+
+macro_rules! log_info {
+    ($($arg:tt)+) => {{
+        if $crate::log::enabled(module_path!(), $crate::log::Level::Info) {
+            $crate::log::emit(
+                $crate::log::Level::Info,
+                module_path!(),
+                format_args!($($arg)+),
+            );
+        }
+    }};
 }
 
 macro_rules! log_debug {
@@ -214,6 +288,7 @@ macro_rules! log_error {
 
 pub(crate) use log_debug as debug;
 pub(crate) use log_error as error;
+pub(crate) use log_info as info;
 pub(crate) use log_warn as warn;
 
 #[cfg(test)]
@@ -236,5 +311,29 @@ mod tests {
         assert!(!env_custom.allows("pleb::fetch", Level::Debug));
         assert!(env_custom.allows("rustls::conn", Level::Warn));
         assert!(!env_custom.allows("rustls::conn", Level::Info));
+
+        let daemon_default = build_daemon_log_filter(false, false, None);
+        assert!(daemon_default.allows("pleb::daemon::server", Level::Info));
+        assert!(!daemon_default.allows("pleb::daemon::server", Level::Debug));
+        assert!(!daemon_default.allows("pleb::fetch", Level::Info));
+        assert!(daemon_default.allows("pleb::fetch", Level::Warn));
+
+        let daemon_quiet = build_daemon_log_filter(false, true, None);
+        assert!(!daemon_quiet.allows("pleb::daemon::server", Level::Info));
+        assert!(!daemon_quiet.allows("pleb::daemon::server", Level::Warn));
+        assert!(daemon_quiet.allows("pleb::daemon::server", Level::Error));
+
+        let daemon_quiet_beats_verbose = build_daemon_log_filter(true, true, None);
+        assert!(!daemon_quiet_beats_verbose.allows("pleb::daemon::server", Level::Info));
+        assert!(!daemon_quiet_beats_verbose.allows("pleb::daemon::server", Level::Debug));
+        assert!(daemon_quiet_beats_verbose.allows("pleb::daemon::server", Level::Error));
+    }
+
+    #[test]
+    fn utc_timestamp_formatter_handles_epoch_and_leap_day() {
+        assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        // 2024-02-29T12:34:56.789Z = 1709210096s + 789ms
+        let leap = UNIX_EPOCH + std::time::Duration::new(1_709_210_096, 789_000_000);
+        assert_eq!(format_utc_timestamp(leap), "2024-02-29T12:34:56.789Z");
     }
 }

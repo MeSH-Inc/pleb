@@ -101,6 +101,9 @@ pub fn stage_artifact_in_dir(
     let hash = fnv1a_64(source_url.as_str().as_bytes(), bytes);
     let stem = sanitize_stem(source_url);
     ensure_private_dir(target_dir)?;
+    if apply_cache_eviction {
+        crate::context::ensure_cache_dir_tag(target_dir);
+    }
 
     let final_path = target_dir.join(format!("{hash:016x}-{stem}.{ext}"));
     write_atomic_private(target_dir, &final_path, bytes)?;
@@ -138,7 +141,7 @@ pub fn evict_artifacts_over_budget(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with(".tmp.") {
+        if name.starts_with(".tmp.") || name == "CACHEDIR.TAG" {
             continue;
         }
         let Ok(meta) = entry.metadata() else {

@@ -739,6 +739,7 @@ fn linux_cef_parity_contracts_in_renderer_c_and_installer_script() {
         "resources.pak",
         "PLEB_RENDERER_PROTOCOL=",
         "PLEB_RENDERER_SANDBOX=",
+        "PLEB_RENDERER_POLICY=",
     ] {
         assert!(
             installer.contains(required),

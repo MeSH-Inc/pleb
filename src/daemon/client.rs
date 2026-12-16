@@ -1,9 +1,11 @@
 use anyhow::{bail, Context, Result};
+use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -28,6 +30,415 @@ const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(8);
 const DAEMON_STOP_TIMEOUT: Duration = DRAIN_TIMEOUT.saturating_add(Duration::from_secs(3));
 const CLIENT_IO_GRACE: Duration = Duration::from_secs(5);
 const MAX_DAEMON_LOG_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExeIdentityStatus {
+    Current,
+    Stale,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StartupExeSnapshot {
+    /// Canonicalized executable path captured at startup (e.g. from `current_exe()`).
+    exe_path: PathBuf,
+    exe_id: FileIdentity,
+    /// Optional absolute invocation path (e.g. `/opt/homebrew/bin/pleb` symlink) recorded at
+    /// startup so symlink-based upgrades (like Homebrew) are detected even while the old Cellar
+    /// binary exists. Normalized to absolute at startup so later `chdir` cannot change its target.
+    argv0_path: Option<PathBuf>,
+    argv0_resolved: Option<(PathBuf, FileIdentity)>,
+    /// Optional `PLEB_DAEMON_EXECUTABLE` captured at startup:
+    /// `(raw_env_value, resolved_abs_invocation_path, canonical_path, file_identity)`.
+    env_override: Option<(OsString, PathBuf, PathBuf, FileIdentity)>,
+}
+
+type ResolvedExeIdentity = (PathBuf, FileIdentity);
+type OverrideExeSnapshotMap = std::collections::HashMap<PathBuf, Option<ResolvedExeIdentity>>;
+
+static STARTUP_EXE: OnceLock<Option<StartupExeSnapshot>> = OnceLock::new();
+static OVERRIDE_EXE_SNAPSHOTS: OnceLock<std::sync::Mutex<OverrideExeSnapshotMap>> = OnceLock::new();
+static LOGGED_COMPAT_DAEMON_BUILD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn log_compat_daemon_reuse_once(target_build_id: &str) {
+    let mut last = LOGGED_COMPAT_DAEMON_BUILD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() != Some(target_build_id) {
+        *last = Some(target_build_id.to_string());
+        drop(last);
+        crate::log::debug!(
+            "running pleb binary was replaced on disk (client build_id={}, daemon build_id={}); reusing capability-compatible daemon without restarting",
+            BUILD_ID,
+            target_build_id
+        );
+    }
+}
+
+fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+}
+
+fn stat_executable_identity(path: &Path) -> Option<(PathBuf, FileIdentity)> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&canon).ok()?;
+    if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
+        return None;
+    }
+    Some((
+        canon,
+        FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+    ))
+}
+
+fn has_path_separator(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().contains(&b'/')
+}
+
+fn absolutize_with_cwd(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        Some(cwd?.join(path))
+    }
+}
+
+/// Resolves an executable invocation string the same way POSIX `execvp` / `Command::new` does,
+/// preserving symlinks on the returned absolute path so symlink-based upgrades remain detectable:
+/// - Paths containing `/` are absolutized relative to `cwd` (never searched on `PATH`).
+/// - Bare names without `/` are searched on `PATH`, skipping non-executable regular files.
+fn resolve_executable_invocation_path_in(
+    raw: &Path,
+    cwd: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if raw.as_os_str().is_empty() {
+        return None;
+    }
+    if has_path_separator(raw) {
+        let abs = absolutize_with_cwd(raw, cwd)?;
+        return is_executable_regular_file(&abs).then_some(abs);
+    }
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        let candidate = if dir.as_os_str().is_empty() {
+            cwd?.join(raw)
+        } else if dir.is_absolute() {
+            dir.join(raw)
+        } else {
+            cwd?.join(dir).join(raw)
+        };
+        if is_executable_regular_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolves `argv[0]` to an absolute invocation path (preserving symlinks) whose canonical
+/// executable identity matches the running process's `exe_id`. For bare `argv[0]`, scans `PATH`
+/// across executable candidates so an earlier non-executable shadowing file never discards the
+/// real Homebrew/symlink invocation path.
+fn resolve_argv0_matching_exe_in(
+    arg0: &OsStr,
+    exe_id: &FileIdentity,
+    cwd: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> Option<(PathBuf, PathBuf, FileIdentity)> {
+    if arg0.is_empty() {
+        return None;
+    }
+    let raw = Path::new(arg0);
+    if has_path_separator(raw) {
+        let abs = absolutize_with_cwd(raw, cwd)?;
+        let (canon, id) = stat_executable_identity(&abs)?;
+        return (id == *exe_id).then_some((abs, canon, id));
+    }
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        let candidate = if dir.as_os_str().is_empty() {
+            cwd?.join(raw)
+        } else if dir.is_absolute() {
+            dir.join(raw)
+        } else {
+            cwd?.join(dir).join(raw)
+        };
+        if !is_executable_regular_file(&candidate) {
+            continue;
+        }
+        if let Some((canon, id)) = stat_executable_identity(&candidate) {
+            if id == *exe_id {
+                return Some((candidate, canon, id));
+            }
+        }
+    }
+    None
+}
+
+/// Captures client startup identity, resolves an explicit `daemon_executable` override ONCE to an
+/// absolute invocation path (preserving symlinks and resolving bare names through `PATH`), and
+/// snapshots its canonical target and `(dev, ino)` so later replacement, removal, or `chdir`
+/// cannot bypass staleness checks or cause validation and execution to observe different files.
+pub(crate) fn prepare_override_executable(path: PathBuf) -> PathBuf {
+    record_startup_executable_identity();
+    if path.as_os_str().is_empty() {
+        return path;
+    }
+    let cwd = std::env::current_dir().ok();
+    let path_var = std::env::var_os("PATH");
+    let map = OVERRIDE_EXE_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if let Some(abs) =
+        resolve_executable_invocation_path_in(&path, cwd.as_deref(), path_var.as_deref())
+    {
+        let resolved = stat_executable_identity(&abs);
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(abs.clone()).or_insert(resolved);
+        abs
+    } else if has_path_separator(&path) {
+        let abs = absolutize_with_cwd(&path, cwd.as_deref()).unwrap_or(path);
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(abs.clone()).or_insert(None);
+        abs
+    } else {
+        // Keep failed bare-name PATH lookups distinct from any `cwd/<name>` absolute path so
+        // an unresolved bare name can never collide with an explicit absolute override in cwd.
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(path.clone()).or_insert(None);
+        path
+    }
+}
+
+fn stat_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+fn capture_startup_exe() -> Option<StartupExeSnapshot> {
+    let raw_exe = std::env::current_exe().ok()?;
+    if raw_exe.to_str().is_some_and(|s| s.ends_with(" (deleted)")) {
+        return None;
+    }
+    let exe_path = std::fs::canonicalize(&raw_exe).ok()?;
+    let exe_id = stat_identity(&exe_path)?;
+    let cwd = std::env::current_dir().ok();
+    let path_var = std::env::var_os("PATH");
+    let (argv0_path, argv0_resolved) = std::env::args_os()
+        .next()
+        .and_then(|arg0| {
+            resolve_argv0_matching_exe_in(&arg0, &exe_id, cwd.as_deref(), path_var.as_deref())
+        })
+        .map(|(abs, canon, id)| (Some(abs), Some((canon, id))))
+        .unwrap_or((None, None));
+    let env_override = std::env::var_os("PLEB_DAEMON_EXECUTABLE")
+        .filter(|p| !p.is_empty())
+        .and_then(|raw| {
+            let abs = resolve_executable_invocation_path_in(
+                Path::new(&raw),
+                cwd.as_deref(),
+                path_var.as_deref(),
+            )?;
+            let (canon, id) = stat_executable_identity(&abs)?;
+            Some((raw, abs, canon, id))
+        });
+    Some(StartupExeSnapshot {
+        exe_path,
+        exe_id,
+        argv0_path,
+        argv0_resolved,
+        env_override,
+    })
+}
+
+/// Captures the running executable's `(dev, ino)` and optional absolute `argv[0]` symlink target
+/// at process startup so long-lived clients (such as `pleb mcp`) can detect when the on-disk
+/// binary was replaced or upgraded before deciding whether to restart a shared daemon.
+pub fn record_startup_executable_identity() {
+    let _ = STARTUP_EXE.get_or_init(capture_startup_exe);
+}
+
+fn snapshot_identity_status(
+    snap: &StartupExeSnapshot,
+    current_exe_now: Option<&Path>,
+    exe_id_now: Option<&FileIdentity>,
+    argv0_now: Option<&(PathBuf, FileIdentity)>,
+) -> ExeIdentityStatus {
+    if let Some(cur) = current_exe_now {
+        if cur.to_str().is_some_and(|s| s.ends_with(" (deleted)")) {
+            return ExeIdentityStatus::Stale;
+        }
+    } else {
+        return ExeIdentityStatus::Stale;
+    }
+    if exe_id_now != Some(&snap.exe_id) {
+        return ExeIdentityStatus::Stale;
+    }
+    if let Some((ref orig_canon, ref orig_id)) = snap.argv0_resolved {
+        match argv0_now {
+            Some((now_canon, now_id)) if now_canon == orig_canon && now_id == orig_id => {}
+            _ => return ExeIdentityStatus::Stale,
+        }
+    }
+    ExeIdentityStatus::Current
+}
+
+fn resolve_override_identity_status(
+    self_status: ExeIdentityStatus,
+    override_check: Option<ExeIdentityStatus>,
+    env_orig: Option<&(OsString, PathBuf, PathBuf, FileIdentity)>,
+    env_now: Option<Option<(OsString, PathBuf, PathBuf, FileIdentity)>>,
+) -> ExeIdentityStatus {
+    // The running client process's own identity is mandatory; neither a programmatic
+    // override nor PLEB_DAEMON_EXECUTABLE may grant restart/spawn authority to a stale client.
+    if self_status != ExeIdentityStatus::Current {
+        return self_status;
+    }
+    if let Some(status) = override_check {
+        return status;
+    }
+    match (env_orig, env_now) {
+        (None, None) => ExeIdentityStatus::Current,
+        (None, Some(_)) => ExeIdentityStatus::Unknown,
+        (Some(_), None) => ExeIdentityStatus::Stale,
+        (Some(orig), Some(Some(now))) if now == *orig => ExeIdentityStatus::Current,
+        (Some(_), Some(_)) => ExeIdentityStatus::Stale,
+    }
+}
+
+fn validate_daemon_executable_identity(
+    override_exe: Option<&Path>,
+) -> (ExeIdentityStatus, Option<PathBuf>) {
+    let Some(snap) = STARTUP_EXE.get_or_init(capture_startup_exe).as_ref() else {
+        return (ExeIdentityStatus::Unknown, None);
+    };
+    let current_exe_now = std::env::current_exe().ok();
+    let exe_id_now = stat_identity(&snap.exe_path);
+    let argv0_now = snap
+        .argv0_path
+        .as_ref()
+        .and_then(|p| stat_executable_identity(p));
+    let self_status = snapshot_identity_status(
+        snap,
+        current_exe_now.as_deref(),
+        exe_id_now.as_ref(),
+        argv0_now.as_ref(),
+    );
+    if self_status != ExeIdentityStatus::Current {
+        return (self_status, None);
+    }
+
+    let cwd = std::env::current_dir().ok();
+    let path_var = std::env::var_os("PATH");
+
+    if let Some(raw) = override_exe.filter(|p| !p.as_os_str().is_empty()) {
+        let map = OVERRIDE_EXE_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+        if !raw.is_absolute() && !has_path_separator(raw) {
+            let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(guard.get(raw), Some(None)) {
+                return (ExeIdentityStatus::Stale, None);
+            }
+        }
+        let abs = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            let Some(resolved) =
+                resolve_executable_invocation_path_in(raw, cwd.as_deref(), path_var.as_deref())
+            else {
+                return (ExeIdentityStatus::Stale, None);
+            };
+            resolved
+        };
+        let orig = {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .entry(abs.clone())
+                .or_insert_with(|| stat_executable_identity(&abs))
+                .clone()
+        };
+        let Some((orig_canon, orig_id)) = orig else {
+            return (ExeIdentityStatus::Stale, None);
+        };
+        return match stat_executable_identity(&abs) {
+            Some((now_canon, now_id)) if now_canon == orig_canon && now_id == orig_id => {
+                (ExeIdentityStatus::Current, Some(abs))
+            }
+            _ => (ExeIdentityStatus::Stale, None),
+        };
+    }
+
+    let env_now = std::env::var_os("PLEB_DAEMON_EXECUTABLE")
+        .filter(|p| !p.is_empty())
+        .map(|raw| {
+            // Re-validate the preserved startup `orig_abs` path directly when the env var value is
+            // unchanged so a subsequent `chdir` with a relative PATH entry never invalidates an
+            // unchanged executable or resolves a different file.
+            let Some((ref orig_raw, ref orig_abs, _, _)) = snap.env_override else {
+                let abs = resolve_executable_invocation_path_in(
+                    Path::new(&raw),
+                    cwd.as_deref(),
+                    path_var.as_deref(),
+                )?;
+                let (canon, id) = stat_executable_identity(&abs)?;
+                return Some((raw, abs, canon, id));
+            };
+            if raw != *orig_raw {
+                return None;
+            }
+            let (canon, id) = stat_executable_identity(orig_abs)?;
+            Some((raw, orig_abs.clone(), canon, id))
+        });
+
+    let status =
+        resolve_override_identity_status(self_status, None, snap.env_override.as_ref(), env_now);
+    if status == ExeIdentityStatus::Current {
+        let validated_env_path = snap.env_override.as_ref().map(|(_, abs, _, _)| abs.clone());
+        (ExeIdentityStatus::Current, validated_env_path)
+    } else {
+        (status, None)
+    }
+}
+
+fn exe_identity_status(override_exe: Option<&Path>) -> ExeIdentityStatus {
+    validate_daemon_executable_identity(override_exe).0
+}
+
+fn daemon_protocol_mismatch_error(msg: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(TransportError::new(
+        TransportErrorKind::ProtocolMismatch,
+        msg.into(),
+    ))
+}
+
+fn daemon_capabilities_compatible(req: &DaemonRequest, hdr: &DaemonResponseHeader) -> bool {
+    if hdr.protocol_version != PROTOCOL_VERSION {
+        return false;
+    }
+    match req {
+        DaemonRequest::HttpGet { .. } => hdr.cronet_enabled == Some(cfg!(feature = "cronet")),
+        DaemonRequest::CefRender { .. } => {
+            hdr.cef_policy_revision.as_deref()
+                == Some(crate::transport::cef::EXPECTED_POLICY_REVISION)
+        }
+        DaemonRequest::Ping
+        | DaemonRequest::Shutdown { .. }
+        | DaemonRequest::DigestLookup { .. }
+        | DaemonRequest::DigestStore { .. } => false,
+    }
+}
 
 pub(crate) fn rotate_daemon_log_if_oversized(log_path: &Path, max_bytes: u64) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -96,17 +507,36 @@ pub async fn daemon_ping(state_dir: &Path) -> Option<DaemonStatus> {
 }
 
 pub async fn daemon_stop(state_dir: &Path) -> Result<bool> {
+    daemon_stop_inner(state_dir, None).await
+}
+
+async fn daemon_stop_if_build(state_dir: &Path, expected_build_id: &str) -> Result<bool> {
+    daemon_stop_inner(state_dir, Some(expected_build_id.to_string())).await
+}
+
+async fn daemon_stop_inner(state_dir: &Path, expected_build_id: Option<String>) -> Result<bool> {
     stop_legacy_cef_daemon(state_dir).await;
     let sock = socket_path(state_dir);
-    match try_send_once(&sock, &DaemonRequest::Shutdown, Duration::from_secs(3), 0).await {
+    let is_conditional = expected_build_id.is_some();
+    let req = DaemonRequest::Shutdown { expected_build_id };
+    match try_send_once(&sock, &req, Duration::from_secs(3), 0).await {
         Ok((hdr, _)) => {
+            if !hdr.ok {
+                if is_conditional
+                    && hdr.version_rejected_before_exec
+                    && hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch)
+                {
+                    return Ok(false);
+                }
+                return Err(map_daemon_error(&hdr, "daemon refused shutdown", false));
+            }
             if !wait_for_daemon_exit(state_dir, &sock).await {
                 bail!(
                     "daemon at {} did not release its lock and remove its socket after shutdown",
                     state_dir.display()
                 );
             }
-            Ok(hdr.ok)
+            Ok(true)
         }
         Err(err) if is_retryable_pre_response_error(&err) => {
             if is_daemon_running(state_dir) && !wait_for_daemon_exit(state_dir, &sock).await {
@@ -199,7 +629,7 @@ pub async fn daemon_http_get_with_request_options(
     let rpc_body_limit = max_body_bytes.max(opts.pdf_max_body_bytes.unwrap_or(0));
     let (hdr, body) = send_daemon_rpc(
         state_dir,
-        &req,
+        req,
         io_timeout,
         rpc_body_limit,
         idle_timeout,
@@ -272,7 +702,7 @@ pub async fn daemon_cef_render_with_executable(
     let io_timeout = timeout.saturating_add(CLIENT_IO_GRACE);
     let (hdr, body) = send_daemon_rpc(
         state_dir,
-        &req,
+        req,
         io_timeout,
         MAX_FRAME_BODY_BYTES,
         idle_timeout,
@@ -443,7 +873,7 @@ fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str, is_cef: bool)
 
 async fn send_daemon_rpc(
     state_dir: &Path,
-    req: &DaemonRequest,
+    mut req: DaemonRequest,
     io_timeout: Duration,
     max_body_bytes: usize,
     idle_timeout: Duration,
@@ -451,31 +881,96 @@ async fn send_daemon_rpc(
     daemon_executable: Option<&Path>,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let sock = socket_path(state_dir);
-    let (hdr, body) = match try_send_once(&sock, req, io_timeout, max_body_bytes).await {
+    let (hdr, body) = match try_send_once(&sock, &req, io_timeout, max_body_bytes).await {
         Ok(res) => res,
         Err(err) if is_retryable_pre_response_error(&err) => {
             if !is_daemon_running(state_dir) {
                 spawn_detached_daemon(state_dir, idle_timeout, verbose, daemon_executable)?;
             }
-            send_with_start_retry(&sock, req, io_timeout, max_body_bytes).await?
+            send_with_start_retry(&sock, &req, io_timeout, max_body_bytes).await?
         }
         Err(err) => return Err(err),
     };
 
     if hdr.protocol_version != PROTOCOL_VERSION || hdr.build_id != BUILD_ID {
-        let _ = daemon_stop(state_dir).await;
-        spawn_detached_daemon(state_dir, idle_timeout, verbose, daemon_executable)?;
-        let (restarted_hdr, restarted_body) =
-            send_with_start_retry(&sock, req, io_timeout, max_body_bytes).await?;
-        if restarted_hdr.protocol_version != PROTOCOL_VERSION || restarted_hdr.build_id != BUILD_ID
-        {
-            bail!(
-                "daemon version mismatch after restart (got v{}/{}, expected v{}/{})",
-                restarted_hdr.protocol_version,
-                restarted_hdr.build_id,
+        let pre_exec_mismatch = !hdr.ok
+            && hdr.version_rejected_before_exec
+            && hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch);
+        let identity = exe_identity_status(daemon_executable);
+        if identity != ExeIdentityStatus::Current {
+            // Never shut down a live shared daemon when this client's executable was replaced
+            // on disk or its identity cannot be verified. Only retry when the daemon explicitly
+            // rejected the pre-execution mismatch AND advertises compatible transport/policy
+            // capabilities, pinning the retry to that exact daemon build_id.
+            if pre_exec_mismatch && daemon_capabilities_compatible(&req, &hdr) {
+                let target_build_id = hdr.build_id.clone();
+                req.set_expected_build_id(Some(target_build_id.clone()));
+                log_compat_daemon_reuse_once(&target_build_id);
+                let (compat_hdr, compat_body) =
+                    send_with_start_retry(&sock, &req, io_timeout, max_body_bytes).await?;
+                if compat_hdr.protocol_version != PROTOCOL_VERSION
+                    || compat_hdr.build_id != target_build_id
+                {
+                    return Err(daemon_protocol_mismatch_error(format!(
+                        "running pleb binary was replaced on disk and active daemon changed during request (got v{}/{}, expected v{}/{}); restart this MCP or client session to use the updated pleb binary",
+                        compat_hdr.protocol_version,
+                        compat_hdr.build_id,
+                        PROTOCOL_VERSION,
+                        target_build_id
+                    )));
+                }
+                return Ok((compat_hdr, compat_body));
+            }
+            let reason = if identity == ExeIdentityStatus::Stale {
+                "running pleb binary was replaced on disk"
+            } else {
+                "running pleb executable identity could not be verified"
+            };
+            return Err(daemon_protocol_mismatch_error(format!(
+                "{reason} and active daemon (v{}/{}, cef_policy={:?}, cronet={:?}) is incompatible with this session (v{}/{}); restart this MCP or client session to use the updated pleb binary",
+                hdr.protocol_version,
+                hdr.build_id,
+                hdr.cef_policy_revision,
+                hdr.cronet_enabled,
                 PROTOCOL_VERSION,
                 BUILD_ID
-            );
+            )));
+        }
+
+        // Conditional shutdown: only stop the daemon if its build_id is still the stale one we
+        // observed, so a concurrent upgrade by another client is never interrupted.
+        let _ = daemon_stop_if_build(state_dir, &hdr.build_id).await;
+        if !pre_exec_mismatch {
+            // A legacy daemon ignored `expected_build_id` and already executed the request.
+            // Never replay an already-executed request; stop the stale daemon above so subsequent
+            // calls launch the current binary, and only return a compatible response.
+            if hdr.ok && daemon_capabilities_compatible(&req, &hdr) {
+                return Ok((hdr, body));
+            }
+            if !hdr.ok && hdr.protocol_version == PROTOCOL_VERSION {
+                return Ok((hdr, body));
+            }
+            return Err(daemon_protocol_mismatch_error(format!(
+                "stale daemon (v{}/{}, cef_policy={:?}, cronet={:?}) executed request without pre-execution version check (expected v{}/{}); stale daemon was stopped or replaced—retry the request",
+                hdr.protocol_version,
+                hdr.build_id,
+                hdr.cef_policy_revision,
+                hdr.cronet_enabled,
+                PROTOCOL_VERSION,
+                BUILD_ID
+            )));
+        }
+        if !is_daemon_running(state_dir) {
+            spawn_detached_daemon(state_dir, idle_timeout, verbose, daemon_executable)?;
+        }
+        let (restarted_hdr, restarted_body) =
+            send_with_start_retry(&sock, &req, io_timeout, max_body_bytes).await?;
+        if restarted_hdr.protocol_version != PROTOCOL_VERSION || restarted_hdr.build_id != BUILD_ID
+        {
+            return Err(daemon_protocol_mismatch_error(format!(
+                "daemon version mismatch after restart (got v{}/{}, expected v{}/{})",
+                restarted_hdr.protocol_version, restarted_hdr.build_id, PROTOCOL_VERSION, BUILD_ID
+            )));
         }
         return Ok((restarted_hdr, restarted_body));
     }
@@ -507,17 +1002,30 @@ async fn send_with_start_retry(
 }
 
 pub fn resolve_daemon_executable(override_exe: Option<&Path>) -> Result<PathBuf> {
-    if let Some(path) = override_exe {
-        if !path.as_os_str().is_empty() {
-            return Ok(path.to_path_buf());
+    let (status, validated_override) = validate_daemon_executable_identity(override_exe);
+    match status {
+        ExeIdentityStatus::Current => {}
+        ExeIdentityStatus::Stale => {
+            return Err(daemon_protocol_mismatch_error(
+                "running pleb binary was replaced on disk; restart this MCP or client session to use the updated pleb binary",
+            ));
+        }
+        ExeIdentityStatus::Unknown => {
+            return Err(daemon_protocol_mismatch_error(
+                "running pleb executable identity could not be verified; restart this MCP or client session to use the updated pleb binary",
+            ));
         }
     }
-    if let Some(path) = std::env::var_os("PLEB_DAEMON_EXECUTABLE") {
-        if !path.is_empty() {
-            return Ok(PathBuf::from(path));
-        }
+    if let Some(validated_abs) = validated_override {
+        return Ok(validated_abs);
     }
     let exe = std::env::current_exe().context("failed to resolve current executable")?;
+    if !exe.exists() || exe.to_str().is_some_and(|s| s.ends_with(" (deleted)")) {
+        return Err(daemon_protocol_mismatch_error(format!(
+            "running pleb binary ({}) was removed or replaced on disk; restart this MCP or client session to use the updated pleb binary",
+            exe.display()
+        )));
+    }
     if exe
         .parent()
         .and_then(Path::file_name)
@@ -537,8 +1045,8 @@ fn spawn_detached_daemon(
     verbose: bool,
     daemon_executable: Option<&Path>,
 ) -> Result<()> {
-    ensure_private_dir(state_dir)?;
     let exe = resolve_daemon_executable(daemon_executable)?;
+    ensure_private_dir(state_dir)?;
     let idle_secs = idle_timeout.as_secs().max(1).to_string();
 
     let lp = log_path(state_dir);
@@ -551,7 +1059,6 @@ fn spawn_detached_daemon(
         .open(&lp)
         .context("failed to open daemon.log")?;
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let meta = log_file.metadata()?;
         let current_uid = unsafe { libc::geteuid() };
         if !meta.is_file() || meta.uid() != current_uid {
@@ -715,5 +1222,349 @@ mod challenge_tests {
         assert_eq!(decoded.url, challenge.url);
         assert_eq!(decoded.status, challenge.status);
         assert_eq!(decoded.reason, challenge.reason);
+    }
+
+    #[test]
+    fn executable_staleness_detects_inode_replace_deleted_linux_and_symlink_retarget() {
+        let orig_path = PathBuf::from("/opt/homebrew/Cellar/pleb/1.0.0/bin/pleb");
+        let orig_id = FileIdentity { dev: 1, ino: 100 };
+        let snap = StartupExeSnapshot {
+            exe_path: orig_path.clone(),
+            exe_id: orig_id.clone(),
+            argv0_path: Some(PathBuf::from("/opt/homebrew/bin/pleb")),
+            argv0_resolved: Some((orig_path.clone(), orig_id.clone())),
+            env_override: None,
+        };
+
+        // Unchanged executable and symlink target -> Current.
+        assert_eq!(
+            snapshot_identity_status(
+                &snap,
+                Some(&orig_path),
+                Some(&orig_id),
+                Some(&(orig_path.clone(), orig_id.clone())),
+            ),
+            ExeIdentityStatus::Current
+        );
+
+        // In-place replacement (cargo install) changes inode -> Stale.
+        let new_id = FileIdentity { dev: 1, ino: 200 };
+        assert_eq!(
+            snapshot_identity_status(
+                &snap,
+                Some(&orig_path),
+                Some(&new_id),
+                Some(&(orig_path.clone(), new_id.clone())),
+            ),
+            ExeIdentityStatus::Stale
+        );
+
+        // Unlinked executable on Linux (" (deleted)") -> Stale.
+        let deleted = PathBuf::from("/usr/local/bin/pleb (deleted)");
+        assert_eq!(
+            snapshot_identity_status(
+                &snap,
+                Some(&deleted),
+                Some(&orig_id),
+                Some(&(orig_path.clone(), orig_id.clone())),
+            ),
+            ExeIdentityStatus::Stale
+        );
+
+        // Homebrew symlink retargeted to new Cellar version while old Cellar binary stays on disk -> Stale.
+        let new_cellar = PathBuf::from("/opt/homebrew/Cellar/pleb/1.0.1/bin/pleb");
+        assert_eq!(
+            snapshot_identity_status(
+                &snap,
+                Some(&orig_path),
+                Some(&orig_id),
+                Some(&(new_cellar, new_id)),
+            ),
+            ExeIdentityStatus::Stale
+        );
+    }
+
+    #[test]
+    fn daemon_capabilities_enforce_cef_policy_and_cronet_parity() {
+        let http_req = DaemonRequest::HttpGet {
+            url: "https://example.com".into(),
+            proxy: None,
+            timeout_ms: 5_000,
+            max_body_bytes: 1024,
+            accept_markdown: false,
+            referer: None,
+            subresource_dest: None,
+            web_bot_auth: None,
+            disable_redirects: false,
+            if_none_match: None,
+            if_modified_since: None,
+            stateless_anonymous: false,
+            pdf_max_body_bytes: None,
+            expected_protocol_version: Some(PROTOCOL_VERSION),
+            expected_build_id: Some("old".into()),
+        };
+        let cef_req = DaemonRequest::CefRender {
+            url: "https://example.com".into(),
+            wait_for_selector: None,
+            proxy: None,
+            timeout_ms: 5_000,
+            reveal: crate::extract::RevealPolicy::default(),
+            scroll_steps: 0,
+            expected_protocol_version: Some(PROTOCOL_VERSION),
+            expected_build_id: Some("old".into()),
+        };
+
+        let matching = DaemonResponseHeader::ok_empty();
+        assert!(daemon_capabilities_compatible(&http_req, &matching));
+        assert!(daemon_capabilities_compatible(&cef_req, &matching));
+
+        // Legacy rc.6 daemon omits cef_policy_revision and cronet_enabled -> incompatible!
+        let mut legacy = DaemonResponseHeader::ok_empty();
+        legacy.cef_policy_revision = None;
+        legacy.cronet_enabled = None;
+        assert!(!daemon_capabilities_compatible(&http_req, &legacy));
+        assert!(!daemon_capabilities_compatible(&cef_req, &legacy));
+
+        // Different Cronet build feature -> HTTP incompatible.
+        let mut diff_cronet = DaemonResponseHeader::ok_empty();
+        diff_cronet.cronet_enabled = Some(!cfg!(feature = "cronet"));
+        assert!(!daemon_capabilities_compatible(&http_req, &diff_cronet));
+
+        // Different CEF policy revision -> CEF incompatible.
+        let mut diff_policy = DaemonResponseHeader::ok_empty();
+        diff_policy.cef_policy_revision = Some("egress-v0".into());
+        assert!(!daemon_capabilities_compatible(&cef_req, &diff_policy));
+    }
+
+    #[test]
+    fn override_and_env_checks_never_bypass_stale_client_identity() {
+        let env_orig = (
+            OsString::from("/usr/local/bin/pleb"),
+            PathBuf::from("/usr/local/bin/pleb"),
+            PathBuf::from("/usr/local/bin/pleb"),
+            FileIdentity { dev: 1, ino: 10 },
+        );
+        let env_replaced = (
+            OsString::from("/usr/local/bin/pleb"),
+            PathBuf::from("/usr/local/bin/pleb"),
+            PathBuf::from("/usr/local/bin/pleb"),
+            FileIdentity { dev: 1, ino: 20 },
+        );
+
+        // Stale client stays Stale even with Current programmatic override or unchanged env override.
+        assert_eq!(
+            resolve_override_identity_status(
+                ExeIdentityStatus::Stale,
+                Some(ExeIdentityStatus::Current),
+                None,
+                None,
+            ),
+            ExeIdentityStatus::Stale
+        );
+        assert_eq!(
+            resolve_override_identity_status(
+                ExeIdentityStatus::Stale,
+                None,
+                Some(&env_orig),
+                Some(Some(env_orig.clone())),
+            ),
+            ExeIdentityStatus::Stale
+        );
+        assert_eq!(
+            resolve_override_identity_status(
+                ExeIdentityStatus::Unknown,
+                Some(ExeIdentityStatus::Current),
+                Some(&env_orig),
+                Some(Some(env_orig.clone())),
+            ),
+            ExeIdentityStatus::Unknown
+        );
+
+        // Current client requires matching override / env identity.
+        assert_eq!(
+            resolve_override_identity_status(
+                ExeIdentityStatus::Current,
+                Some(ExeIdentityStatus::Current),
+                None,
+                None,
+            ),
+            ExeIdentityStatus::Current
+        );
+        assert_eq!(
+            resolve_override_identity_status(
+                ExeIdentityStatus::Current,
+                Some(ExeIdentityStatus::Stale),
+                None,
+                None,
+            ),
+            ExeIdentityStatus::Stale
+        );
+        assert_eq!(
+            resolve_override_identity_status(
+                ExeIdentityStatus::Current,
+                None,
+                Some(&env_orig),
+                Some(Some(env_orig.clone())),
+            ),
+            ExeIdentityStatus::Current
+        );
+        assert_eq!(
+            resolve_override_identity_status(
+                ExeIdentityStatus::Current,
+                None,
+                Some(&env_orig),
+                Some(Some(env_replaced)),
+            ),
+            ExeIdentityStatus::Stale
+        );
+        assert_eq!(
+            resolve_override_identity_status(
+                ExeIdentityStatus::Current,
+                None,
+                Some(&env_orig),
+                None,
+            ),
+            ExeIdentityStatus::Stale
+        );
+        assert_eq!(
+            resolve_override_identity_status(
+                ExeIdentityStatus::Current,
+                None,
+                None,
+                Some(Some(env_orig)),
+            ),
+            ExeIdentityStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn filesystem_backed_override_and_path_resolution_handle_shadowing_replace_remove_and_cwd() {
+        let root = std::env::temp_dir().join(format!(
+            "pleb-exe-id-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shadow_dir = root.join("shadow");
+        let brew_dir = root.join("brew");
+        let cellar_v1 = root.join("cellar-v1");
+        let cellar_v2 = root.join("cellar-v2");
+        let cwd_a = root.join("cwd-a");
+        let cwd_b = root.join("cwd-b");
+        for d in [
+            &shadow_dir,
+            &brew_dir,
+            &cellar_v1,
+            &cellar_v2,
+            &cwd_a,
+            &cwd_b,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // 1. Bare `argv[0]` with an earlier non-executable shadowing `pleb` file in PATH must skip
+        //    the non-executable shadow and capture the real executable Homebrew symlink.
+        let shadow_file = shadow_dir.join("pleb");
+        std::fs::write(&shadow_file, b"not executable").unwrap();
+        std::fs::set_permissions(&shadow_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let v1_bin = cellar_v1.join("pleb");
+        let v2_bin = cellar_v2.join("pleb");
+        std::fs::write(&v1_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&v2_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&v1_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&v2_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let brew_link = brew_dir.join("pleb");
+        std::os::unix::fs::symlink(&v1_bin, &brew_link).unwrap();
+
+        // Also create a different executable `./pleb` in cwd_a to verify bare name ignores `./pleb`.
+        let cwd_a_bin = cwd_a.join("pleb");
+        std::fs::write(&cwd_a_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cwd_a_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_var = std::env::join_paths([&shadow_dir, &brew_dir]).unwrap();
+        let (v1_canon, v1_id) = stat_executable_identity(&v1_bin).unwrap();
+
+        // Bare invocation path skips non-executable shadow AND ignores cwd_a/pleb.
+        let resolved_bare = resolve_executable_invocation_path_in(
+            Path::new("pleb"),
+            Some(&cwd_a),
+            Some(path_var.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(resolved_bare, brew_link);
+
+        // `resolve_argv0_matching_exe_in` skips non-executable shadow and captures brew symlink.
+        let (argv0_abs, argv0_canon, argv0_id) = resolve_argv0_matching_exe_in(
+            OsStr::new("pleb"),
+            &v1_id,
+            Some(&cwd_a),
+            Some(path_var.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(argv0_abs, brew_link);
+        assert_eq!(argv0_canon, v1_canon);
+        assert_eq!(argv0_id, v1_id);
+
+        // Relative `./pleb` resolves relative to cwd_a (preserving exact file even if cwd changes).
+        let rel_resolved = resolve_executable_invocation_path_in(
+            Path::new("./pleb"),
+            Some(&cwd_a),
+            Some(path_var.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(rel_resolved, cwd_a_bin);
+
+        // 2. Real filesystem-backed programmatic override lifecycle: prepare -> Current ->
+        //    replace inode -> Stale -> remove -> Stale, all using the exact validated absolute path.
+        let prepared = prepare_override_executable(brew_link.clone());
+        assert_eq!(prepared, brew_link);
+        assert_eq!(
+            resolve_daemon_executable(Some(&prepared)).unwrap(),
+            brew_link
+        );
+
+        // Retarget symlink while v1_bin remains on disk -> Stale!
+        let next_link = brew_dir.join("pleb.next");
+        std::os::unix::fs::symlink(&v2_bin, &next_link).unwrap();
+        std::fs::rename(&next_link, &brew_link).unwrap();
+        assert!(v1_bin.exists());
+        assert_eq!(
+            exe_identity_status(Some(&prepared)),
+            ExeIdentityStatus::Stale
+        );
+        assert!(resolve_daemon_executable(Some(&prepared)).is_err());
+
+        // Separate override file: prepare -> Current -> remove -> Stale!
+        let removable = root.join("removable-pleb");
+        std::fs::write(&removable, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&removable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prepared_rem = prepare_override_executable(removable.clone());
+        assert_eq!(
+            resolve_daemon_executable(Some(&prepared_rem)).unwrap(),
+            removable
+        );
+        std::fs::remove_file(&removable).unwrap();
+        assert_eq!(
+            exe_identity_status(Some(&prepared_rem)),
+            ExeIdentityStatus::Stale
+        );
+        assert!(resolve_daemon_executable(Some(&prepared_rem)).is_err());
+
+        // 3. A failed bare-name override lookup must NEVER collide with an explicit absolute
+        //    override path in cwd (keeps bare lookup key distinct from `cwd/<name>`).
+        let unique_name = format!("pleb-no-path-collide-{}", std::process::id());
+        let prepared_missing_bare = prepare_override_executable(PathBuf::from(&unique_name));
+        assert_eq!(prepared_missing_bare, PathBuf::from(&unique_name));
+        assert_eq!(
+            exe_identity_status(Some(&prepared_missing_bare)),
+            ExeIdentityStatus::Stale
+        );
+        assert!(resolve_daemon_executable(Some(&prepared_missing_bare)).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

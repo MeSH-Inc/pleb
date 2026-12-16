@@ -464,12 +464,13 @@ async fn cancelling_a_held_cef_render_reaps_the_owned_process() {
     let renderer = state.path().join("cef/pleb-renderer");
     let marker = state.path().join("rendering");
     std::fs::create_dir(renderer.parent().unwrap()).unwrap();
-    let ready = json!({"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1",
+    let ready = json!({"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","policy_revision":"egress-v1",
         "renderer_sandbox":{"verified":true,"platform":pleb::transport::cef::expected_platform_sandbox(),"detail":"mock"}});
     let script = format!(
         r#"#!/bin/sh
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
 echo '{ready}'
 read -r request
 echo $$ > '{marker}'

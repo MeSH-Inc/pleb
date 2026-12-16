@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -16,7 +16,7 @@ use super::protocol::{
     DaemonResponseHeader, DigestBufferMetadata, BUILD_ID, MAX_DIGEST_ENTRY_BYTES,
     MAX_DIGEST_META_BYTES, MAX_HEADER_LINE_BYTES, PROTOCOL_VERSION,
 };
-use crate::context::ensure_private_dir;
+use crate::context::{ensure_cache_dir_tag, ensure_private_dir};
 use crate::transport::cef::{cef_startup_failure_kind, CefRenderOptions, CefRenderer};
 use crate::transport::{
     is_retryable_network_error, transport_error_kind, ChallengeTransportError,
@@ -320,7 +320,14 @@ impl SlotPool {
         let proxy_owned = normalized_proxy.map(str::to_string);
         let state_dir_owned = state_dir.to_path_buf();
         let new_slot = tokio::task::spawn_blocking(move || -> Result<Arc<ProxySlot>> {
+            let data_root = state_dir_owned.join("data");
+            ensure_private_dir(&data_root)?;
+            ensure_cache_dir_tag(&data_root);
             ensure_private_dir(&data_dir)?;
+            let cef_cache_root = state_dir_owned.join("cef-cache");
+            if ensure_private_dir(&cef_cache_root).is_ok() {
+                ensure_cache_dir_tag(&cef_cache_root);
+            }
             let client = Arc::new(TransportClient::new_direct(
                 &data_dir,
                 proxy_owned.as_deref(),
@@ -486,29 +493,41 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
         sock_path: sock_path.clone(),
     };
 
+    let started_at = Instant::now();
     let pool = Arc::new(SlotPool::default());
     let digest_buffer = Arc::new(DigestBuffer::default());
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let active_requests = Arc::new(AtomicUsize::new(0));
+    let requests_served = Arc::new(AtomicU64::new(0));
     let idle_notify = Arc::new(Notify::new());
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
 
+    crate::log::info!(
+        "daemon ready pid={} version={} build_id={} protocol={} idle_timeout_secs={} cronet={}",
+        std::process::id(),
+        env!("CARGO_PKG_VERSION"),
+        BUILD_ID,
+        PROTOCOL_VERSION,
+        idle_timeout.as_secs(),
+        cfg!(feature = "cronet"),
+    );
+
     let idle_sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle_sleep);
 
-    loop {
+    let stop_reason = loop {
         while tasks.try_join_next().is_some() {}
 
         let is_idle = active_requests.load(Ordering::Acquire) == 0;
         tokio::select! {
             _ = shutdown_signal() => {
                 let _ = shutdown_tx.send(true);
-                break;
+                break "signal";
             }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
-                    break;
+                    break "rpc_shutdown";
                 }
             }
             _ = idle_notify.notified() => {
@@ -517,7 +536,7 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                 }
             }
             _ = &mut idle_sleep, if is_idle => {
-                break;
+                break "idle_timeout";
             }
             res = listener.accept() => {
                 match res {
@@ -547,6 +566,7 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                         let pool_c = Arc::clone(&pool);
                         let digest_buffer_c = Arc::clone(&digest_buffer);
                         let active_c = Arc::clone(&active_requests);
+                        let served_c = Arc::clone(&requests_served);
                         let notify_c = Arc::clone(&idle_notify);
                         let shutdown_tx_c = shutdown_tx.clone();
                         tasks.spawn(async move {
@@ -557,6 +577,7 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                                 pool_c,
                                 digest_buffer_c,
                                 active_c,
+                                served_c,
                                 notify_c,
                                 shutdown_tx_c,
                                 verbose,
@@ -569,22 +590,24 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                     }
                     Err(err) => {
                         crate::log::error!("daemon accept failed: {}", err);
-                        break;
+                        break "accept_error";
                     }
                 }
             }
         }
-    }
+    };
 
     // Unlink socket before dropping listener so clients see NotFound immediately.
     drop(sock_guard);
     drop(listener);
 
+    let mut drain_aborted = false;
     let drain_fut = async { while tasks.join_next().await.is_some() {} };
     if tokio::time::timeout(DRAIN_TIMEOUT, drain_fut)
         .await
         .is_err()
     {
+        drain_aborted = true;
         crate::log::warn!(
             "daemon shutdown drain timed out after {}s; aborting remaining tasks",
             DRAIN_TIMEOUT.as_secs()
@@ -592,6 +615,19 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
+
+    crate::log::info!(
+        "daemon stopped pid={} uptime_secs={} reason={} drain={} requests_served={}",
+        std::process::id(),
+        started_at.elapsed().as_secs(),
+        stop_reason,
+        if drain_aborted {
+            "timeout_aborted"
+        } else {
+            "clean"
+        },
+        requests_served.load(Ordering::Relaxed),
+    );
 
     drop(pool);
     drop(lock_file);
@@ -605,6 +641,7 @@ async fn handle_connection(
     pool: Arc<SlotPool>,
     digest_buffer: Arc<DigestBuffer>,
     active_requests: Arc<AtomicUsize>,
+    requests_served: Arc<AtomicU64>,
     idle_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
     verbose: bool,
@@ -676,7 +713,17 @@ async fn handle_connection(
             write_frame(&mut write_half, &hdr, &[]).await?;
             Ok(())
         }
-        DaemonRequest::Shutdown => {
+        DaemonRequest::Shutdown { expected_build_id } => {
+            if expected_build_id
+                .as_deref()
+                .is_some_and(|id| id != BUILD_ID)
+            {
+                let hdr = DaemonResponseHeader::version_mismatch(
+                    "daemon build_id mismatch on conditional shutdown",
+                );
+                let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                return Ok(());
+            }
             let hdr = DaemonResponseHeader::ok_empty();
             let _ = write_frame(&mut write_half, &hdr, &[]).await;
             let _ = shutdown_tx.send(true);
@@ -700,14 +747,11 @@ async fn handle_connection(
             expected_build_id,
         } => {
             if is_version_mismatch(expected_protocol_version, expected_build_id.as_deref()) {
-                let hdr = DaemonResponseHeader::err(
-                    "daemon version mismatch",
-                    Some(TransportErrorKind::ProtocolMismatch),
-                    None,
-                );
+                let hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
                 let _ = write_frame(&mut write_half, &hdr, &[]).await;
                 return Ok(());
             }
+            requests_served.fetch_add(1, Ordering::Relaxed);
             let _active = ActiveRequestGuard::new(active_requests, idle_notify);
             let timeout = Duration::from_millis(timeout_ms.max(1));
             let (slot, _lease) = match pool
@@ -790,14 +834,11 @@ async fn handle_connection(
             expected_build_id,
         } => {
             if is_version_mismatch(expected_protocol_version, expected_build_id.as_deref()) {
-                let hdr = DaemonResponseHeader::err(
-                    "daemon version mismatch",
-                    Some(TransportErrorKind::ProtocolMismatch),
-                    None,
-                );
+                let hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
                 let _ = write_frame(&mut write_half, &hdr, &[]).await;
                 return Ok(());
             }
+            requests_served.fetch_add(1, Ordering::Relaxed);
             let _active = ActiveRequestGuard::new(active_requests, idle_notify);
             let timeout = Duration::from_millis(timeout_ms.max(1));
             let deadline = tokio::time::Instant::now() + timeout;
@@ -895,11 +936,7 @@ async fn handle_connection(
             expected_build_id,
         } => {
             if is_version_mismatch(expected_protocol_version, expected_build_id.as_deref()) {
-                let hdr = DaemonResponseHeader::err(
-                    "daemon version mismatch",
-                    Some(TransportErrorKind::ProtocolMismatch),
-                    None,
-                );
+                let hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
                 let _ = write_frame(&mut write_half, &hdr, &[]).await;
                 return Ok(());
             }
@@ -938,11 +975,7 @@ async fn handle_connection(
             expected_build_id,
         } => {
             if is_version_mismatch(expected_protocol_version, expected_build_id.as_deref()) {
-                let hdr = DaemonResponseHeader::err(
-                    "daemon version mismatch",
-                    Some(TransportErrorKind::ProtocolMismatch),
-                    None,
-                );
+                let hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
                 let _ = write_frame(&mut write_half, &hdr, &[]).await;
                 return Ok(());
             }

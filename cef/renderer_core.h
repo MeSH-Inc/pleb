@@ -28,8 +28,10 @@
 #include "include/capi/cef_frame_capi.h"
 #include "include/capi/cef_life_span_handler_capi.h"
 #include "include/capi/cef_load_handler_capi.h"
+#include "include/capi/cef_preference_capi.h"
 #include "include/capi/cef_process_message_capi.h"
 #include "include/capi/cef_render_handler_capi.h"
+#include "include/capi/cef_request_context_capi.h"
 #include "include/capi/cef_request_handler_capi.h"
 #include "include/capi/cef_resource_request_handler_capi.h"
 #include "include/capi/cef_values_capi.h"
@@ -1335,6 +1337,220 @@ static void pleb_append_keyring_isolation_switches(cef_command_line_t* cmd) {
     pleb_append_switch_value_if_missing(cmd, "password-store", "basic");
 }
 
+static int pleb_csv_contains_token(const char* csv, const char* token, size_t token_len) {
+    if (!csv || !token || token_len == 0) return 0;
+    const char* p = csv;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        const char* start = p;
+        while (*p && *p != ',') p++;
+        const char* end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if ((size_t)(end - start) == token_len && memcmp(start, token, token_len) == 0) {
+            return 1;
+        }
+        if (*p == ',') p++;
+    }
+    return 0;
+}
+
+// Merge comma-separated feature tokens into an existing Chromium switch without
+// clobbering features CEF itself injected before on_before_command_line_processing.
+static void pleb_merge_csv_switch(
+    cef_command_line_t* cmd, const char* name, const char* additions) {
+    if (!cmd || !cmd->is_valid || !cmd->is_valid(cmd) || !name || !name[0] || !additions || !additions[0]) {
+        return;
+    }
+    if (!cmd->append_switch_with_value) return;
+
+    cef_string_t sw = {};
+    cef_string_utf8_to_utf16(name, strlen(name), &sw);
+
+    char* existing_utf8 = NULL;
+    if (cmd->get_switch_value) {
+        cef_string_userfree_t existing = cmd->get_switch_value(cmd, &sw);
+        if (existing) {
+            if (existing->str && existing->length > 0) {
+                cef_string_utf8_t u8 = {};
+                if (cef_string_utf16_to_utf8(existing->str, existing->length, &u8) && u8.str) {
+                    existing_utf8 = strdup(u8.str);
+                }
+                cef_string_utf8_clear(&u8);
+            }
+            cef_string_userfree_free(existing);
+        }
+    }
+
+    size_t cap = (existing_utf8 ? strlen(existing_utf8) : 0) + strlen(additions) + 16;
+    char* merged = (char*)malloc(cap);
+    if (!merged) {
+        free(existing_utf8);
+        cef_string_clear(&sw);
+        return;
+    }
+    if (existing_utf8 && existing_utf8[0]) {
+        strcpy(merged, existing_utf8);
+    } else {
+        merged[0] = '\0';
+    }
+
+    const char* p = additions;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        const char* start = p;
+        while (*p && *p != ',') p++;
+        const char* end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        size_t tok_len = (size_t)(end - start);
+        if (tok_len > 0 && !pleb_csv_contains_token(merged, start, tok_len)) {
+            size_t cur_len = strlen(merged);
+            if (cur_len > 0 && merged[cur_len - 1] != ',') {
+                merged[cur_len++] = ',';
+            }
+            memcpy(merged + cur_len, start, tok_len);
+            merged[cur_len + tok_len] = '\0';
+        }
+        if (*p == ',') p++;
+    }
+
+    if (cmd->remove_switch) {
+        cmd->remove_switch(cmd, &sw);
+    }
+    cef_string_t val = {};
+    cef_string_utf8_to_utf16(merged, strlen(merged), &val);
+    cmd->append_switch_with_value(cmd, &sw, &val);
+    cef_string_clear(&val);
+    free(merged);
+    free(existing_utf8);
+    cef_string_clear(&sw);
+}
+
+static void pleb_append_egress_and_cache_switches(cef_command_line_t* cmd) {
+    if (!cmd || !cmd->is_valid || !cmd->is_valid(cmd)) return;
+    // Suppress Chromium browser-process background networking, component updater
+    // downloads, network-time pings, and desktop discovery services so optional CEF
+    // aligns with pleb's zero-phone-home egress contract.
+    pleb_append_switch_if_missing(cmd, "disable-component-update");
+    pleb_append_switch_if_missing(cmd, "disable-background-networking");
+    pleb_append_switch_if_missing(cmd, "disable-sync");
+    pleb_append_switch_if_missing(cmd, "disable-signin-promo");
+    pleb_append_switch_if_missing(cmd, "disable-domain-reliability");
+    pleb_append_switch_if_missing(cmd, "disable-default-apps");
+    pleb_append_switch_if_missing(cmd, "metrics-recording-only");
+    pleb_append_switch_if_missing(cmd, "no-first-run");
+    pleb_append_switch_if_missing(cmd, "no-default-browser-check");
+    // Point internal Chromium Component Updater and GAIA endpoints at blocked port 0
+    // (rejected locally via net::ERR_UNSAFE_PORT before any DNS or socket syscall)
+    // so unconditionally registered Chromium 154 services (OptimizationGuideModelsManifest
+    // and GaiaCookieManagerService::ListAccounts) cannot phone home without affecting
+    // user-requested page navigations to google.com or googleapis.com.
+    pleb_append_switch_value_if_missing(
+        cmd,
+        "component-updater",
+        "disable-background-downloads,disable-pings,url-source=http://127.0.0.1:0");
+    pleb_append_switch_value_if_missing(cmd, "gaia-url", "http://127.0.0.1:0");
+    // Bound Chromium's HTTP/code disk cache sizing (128 MiB positive ceiling; 0 selects default).
+    pleb_append_switch_value_if_missing(cmd, "disk-cache-size", "134217728");
+
+    const char* disabled_features =
+#ifdef __APPLE__
+        "MacAppCodeSignClone,"
+#endif
+        "NetworkTimeServiceQuerying,"
+        "NetworkQualityEstimator,"
+        "OptimizationGuideModelExecution,"
+        "OptimizationHints,"
+        "OptimizationHintsFetching,"
+        "OptimizationTargetPrediction,"
+        "PreconnectToSearch,"
+        "LoadingPredictorUseOptimizationGuide,"
+        "NavigationPredictor,"
+        "AccountConsistency,"
+        "AutofillServerCommunication,"
+        "MediaRouter,"
+        "Translate,"
+        "AimEnabled";
+    pleb_merge_csv_switch(cmd, "disable-features", disabled_features);
+}
+
+static void pleb_set_bool_pref(cef_preference_manager_t* mgr, const char* name, int val) {
+    if (!mgr || !name || !name[0] || !mgr->can_set_preference || !mgr->set_preference) return;
+    cef_string_t pref_name = {};
+    cef_string_utf8_to_utf16(name, strlen(name), &pref_name);
+    if (!mgr->can_set_preference(mgr, &pref_name)) {
+        fprintf(stderr, "pleb-renderer: warning: Chromium preference '%s' is unavailable or read-only\n", name);
+        cef_string_clear(&pref_name);
+        return;
+    }
+    cef_value_t* value = cef_value_create();
+    if (value) {
+        if (!value->set_bool(value, val)) {
+            value->base.release(&value->base);
+            fprintf(stderr, "pleb-renderer: warning: failed to encode bool preference '%s'\n", name);
+            cef_string_clear(&pref_name);
+            return;
+        }
+        cef_string_t err = {};
+        // set_preference takes ownership of `value` per CEF C API refcounting rules.
+        if (!mgr->set_preference(mgr, &pref_name, value, &err)) {
+            char* err_cstr = pleb_cef_string_to_cstr(&err);
+            fprintf(stderr, "pleb-renderer: warning: failed to set preference '%s': %s\n",
+                    name, err_cstr ? err_cstr : "unknown error");
+            free(err_cstr);
+        }
+        cef_string_clear(&err);
+    }
+    cef_string_clear(&pref_name);
+}
+
+static void pleb_set_int_pref(cef_preference_manager_t* mgr, const char* name, int val) {
+    if (!mgr || !name || !name[0] || !mgr->can_set_preference || !mgr->set_preference) return;
+    cef_string_t pref_name = {};
+    cef_string_utf8_to_utf16(name, strlen(name), &pref_name);
+    if (!mgr->can_set_preference(mgr, &pref_name)) {
+        fprintf(stderr, "pleb-renderer: warning: Chromium preference '%s' is unavailable or read-only\n", name);
+        cef_string_clear(&pref_name);
+        return;
+    }
+    cef_value_t* value = cef_value_create();
+    if (value) {
+        if (!value->set_int(value, val)) {
+            value->base.release(&value->base);
+            fprintf(stderr, "pleb-renderer: warning: failed to encode int preference '%s'\n", name);
+            cef_string_clear(&pref_name);
+            return;
+        }
+        cef_string_t err = {};
+        // set_preference takes ownership of `value` per CEF C API refcounting rules.
+        if (!mgr->set_preference(mgr, &pref_name, value, &err)) {
+            char* err_cstr = pleb_cef_string_to_cstr(&err);
+            fprintf(stderr, "pleb-renderer: warning: failed to set preference '%s': %s\n",
+                    name, err_cstr ? err_cstr : "unknown error");
+            free(err_cstr);
+        }
+        cef_string_clear(&err);
+    }
+    cef_string_clear(&pref_name);
+}
+
+static void CEF_CALLBACK on_context_initialized(cef_browser_process_handler_t* self) {
+    (void)self;
+    cef_preference_manager_t* global_prefs = cef_preference_manager_get_global();
+    if (global_prefs) {
+        pleb_set_bool_pref(global_prefs, "component_updates.component_updates_enabled", 0);
+        global_prefs->base.release(&global_prefs->base);
+    }
+    cef_request_context_t* req_ctx = cef_request_context_get_global_context();
+    if (req_ctx) {
+        cef_preference_manager_t* ctx_prefs = &req_ctx->base;
+        // 2 == NETWORK_PREDICTION_NEVER (disables background search/DNS preconnects).
+        pleb_set_int_pref(ctx_prefs, "net.network_prediction_options", 2);
+        pleb_set_bool_pref(ctx_prefs, "signin.allowed", 0);
+        pleb_set_bool_pref(ctx_prefs, "signin.allowed_on_next_startup", 0);
+        req_ctx->base.base.release(&req_ctx->base.base);
+    }
+}
+
 static void CEF_CALLBACK on_before_child_process_launch(
     cef_browser_process_handler_t* self,
     cef_command_line_t* command_line) {
@@ -1351,6 +1567,7 @@ static void CEF_CALLBACK on_before_command_line_processing(
     (void)self;
     if (!process_type || process_type->length == 0) {
         pleb_append_keyring_isolation_switches(command_line);
+        pleb_append_egress_and_cache_switches(command_line);
     }
 }
 
@@ -1364,6 +1581,7 @@ static cef_app_t g_app;
 
 static void pleb_init_cef_app(void) {
     init_base(&g_browser_process_handler.base, sizeof(cef_browser_process_handler_t));
+    g_browser_process_handler.on_context_initialized = on_context_initialized;
     g_browser_process_handler.on_before_child_process_launch = on_before_child_process_launch;
 
     init_base(&g_app.base, sizeof(cef_app_t));

@@ -967,6 +967,7 @@ fn vault_delete_with_store(
     }
     let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
     let vault_path = state_dir.join(VAULT_FILE_NAME);
+    cleanup_abandoned_atomic_temps(&vault_path);
     let Some(raw_bytes) = read_private_file_bytes_locked(&vault_path)? else {
         return Ok(false);
     };
@@ -996,6 +997,7 @@ fn file_delete(state_dir: &Path, provider: CredentialProvider) -> Result<bool> {
     }
     let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
     let creds_path = state_dir.join(CREDENTIALS_FILE_NAME);
+    cleanup_abandoned_atomic_temps(&creds_path);
     let (mut map, existed) = read_credentials_map_locked(&creds_path)?;
     if !existed {
         return Ok(false);
@@ -1270,6 +1272,8 @@ fn set_credentials_with_store(
     let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
     let file_path = state_dir.join(CREDENTIALS_FILE_NAME);
     let vault_path = state_dir.join(VAULT_FILE_NAME);
+    cleanup_abandoned_atomic_temps(&file_path);
+    cleanup_abandoned_atomic_temps(&vault_path);
     let require_absent = matches!(write, CredentialWrite::Initialize { force: false });
     let contains_credentials = |map: &ZeroizingCredentialMap| {
         credentials

@@ -362,6 +362,50 @@ fn write_private_file_atomic_with(
     Ok(())
 }
 
+#[cfg(any(not(unix), test))]
+const CACHE_DIR_TAG_NAME: &str = "CACHEDIR.TAG";
+const CACHE_DIR_TAG_CONTENT: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by pleb.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
+
+/// Best-effort creation of a standard `CACHEDIR.TAG` marker inside an already-validated
+/// disposable pleb-owned cache directory so cache-aware backup tools skip it automatically.
+/// On Unix, opens the directory descriptor with `O_NOFOLLOW` and creates the tag via `openat`
+/// so neither a symlinked directory nor a symlinked tag entry is ever followed.
+pub(crate) fn ensure_cache_dir_tag(dir: &Path) {
+    #[cfg(unix)]
+    {
+        let Ok(dir_fd) = crate::anchored_file::open_state_directory(dir) else {
+            return;
+        };
+        let Ok(meta) = dir_fd.metadata() else {
+            return;
+        };
+        if !meta.is_dir() || !crate::anchored_file::owned_by_current_user(&meta) {
+            return;
+        }
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if let Ok(mut file) = crate::anchored_file::open_at(&dir_fd, c"CACHEDIR.TAG", flags, 0o600)
+        {
+            let _ = file.write_all(CACHE_DIR_TAG_CONTENT);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+        let tag_path = dir.join(CACHE_DIR_TAG_NAME);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        if let Ok(mut file) = opts.open(&tag_path) {
+            let _ = file.write_all(CACHE_DIR_TAG_CONTENT);
+        }
+    }
+}
+
 /// Reclaims abandoned `{file_name}.tmp.<pid>.<seq>` regular files left by crashed
 /// atomic writers in `path.parent()`. Callers must hold the exclusive file lock
 /// serializing writes to `path` so no live writer can be creating a matching temp file.
@@ -378,6 +422,19 @@ pub(crate) fn cleanup_abandoned_atomic_temps(path: &Path) -> usize {
         return 0;
     };
     let prefix = format!("{file_name}.tmp.");
+    #[cfg(unix)]
+    let dir_fd = {
+        let Ok(fd) = crate::anchored_file::open_state_directory(parent) else {
+            return 0;
+        };
+        let Ok(meta) = fd.metadata() else {
+            return 0;
+        };
+        if !meta.is_dir() || !crate::anchored_file::owned_by_current_user(&meta) {
+            return 0;
+        }
+        fd
+    };
     let Ok(read_dir) = std::fs::read_dir(parent) else {
         return 0;
     };
@@ -394,22 +451,54 @@ pub(crate) fn cleanup_abandoned_atomic_temps(path: &Path) -> usize {
         let Some((pid_str, seq_str)) = rest.split_once('.') else {
             continue;
         };
-        if pid_str.parse::<u32>().is_err() || seq_str.parse::<u64>().is_err() {
-            continue;
-        }
-        let candidate = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if pid_str.is_empty()
+            || !pid_str.bytes().all(|b| b.is_ascii_digit())
+            || seq_str.is_empty()
+            || !seq_str.bytes().all(|b| b.is_ascii_digit())
+            || pid_str.parse::<u32>().is_err()
+            || seq_str.parse::<u64>().is_err()
+        {
             continue;
         }
         #[cfg(unix)]
-        if !crate::anchored_file::owned_by_current_user(&meta) {
-            continue;
+        {
+            use std::ffi::CString;
+            use std::os::fd::AsRawFd;
+            let Ok(c_name) = CString::new(name_str) else {
+                continue;
+            };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(
+                    dir_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                continue;
+            }
+            let current_uid = unsafe { libc::geteuid() };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != current_uid {
+                continue;
+            }
+            if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) } == 0 {
+                removed += 1;
+            }
         }
-        if std::fs::remove_file(&candidate).is_ok() {
-            removed += 1;
+        #[cfg(not(unix))]
+        {
+            let candidate = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if std::fs::remove_file(&candidate).is_ok() {
+                removed += 1;
+            }
         }
     }
     removed
@@ -525,16 +614,22 @@ impl RuntimeContext {
                 )
                 .with_daemon_executable(self.config.daemon_executable.clone())
             } else {
+                let data_dir = self.config.state_dir.join("data");
+                ensure_private_dir(&data_dir)?;
+                ensure_cache_dir_tag(&data_dir);
                 TransportClient::new_direct_with_policy(
-                    &self.config.state_dir.join("data"),
+                    &data_dir,
                     ProxyPolicy::Direct,
                     self.config.timeout,
                 )?
             }
             #[cfg(not(unix))]
             {
+                let data_dir = self.config.state_dir.join("data");
+                ensure_private_dir(&data_dir)?;
+                ensure_cache_dir_tag(&data_dir);
                 TransportClient::new_direct_with_policy(
-                    &self.config.state_dir.join("data"),
+                    &data_dir,
                     ProxyPolicy::Direct,
                     self.config.timeout,
                 )?
@@ -566,9 +661,18 @@ impl RuntimeContext {
         Ok(client)
     }
 
-    pub fn new(config: RuntimeConfig) -> Result<Self> {
+    pub fn new(mut config: RuntimeConfig) -> Result<Self> {
         ensure_private_dir(&config.state_dir)?;
 
+        #[cfg(unix)]
+        {
+            if config.use_daemon || config.daemon_executable.is_some() {
+                crate::daemon::record_startup_executable_identity();
+            }
+            if let Some(exe) = config.daemon_executable.take() {
+                config.daemon_executable = Some(crate::daemon::prepare_override_executable(exe));
+            }
+        }
         #[cfg(unix)]
         if !config.use_daemon && crate::daemon::is_daemon_running(&config.state_dir) {
             anyhow::bail!(
@@ -773,6 +877,7 @@ mod tests {
         let stale_b = dir.join("site-cache.json.tmp.99999.42");
         let keep_bak = dir.join("site-cache.json.bak");
         let keep_bad_pid = dir.join("site-cache.json.tmp.notapid.0");
+        let keep_plus_pid = dir.join("site-cache.json.tmp.+5093.0");
         let keep_extra_suffix = dir.join("site-cache.json.tmp.5093.0.keep");
         let keep_other = dir.join("other.json.tmp.5093.0");
         for p in [
@@ -780,6 +885,7 @@ mod tests {
             &stale_b,
             &keep_bak,
             &keep_bad_pid,
+            &keep_plus_pid,
             &keep_extra_suffix,
             &keep_other,
         ] {
@@ -804,6 +910,7 @@ mod tests {
         assert!(target.exists());
         assert!(keep_bak.exists());
         assert!(keep_bad_pid.exists());
+        assert!(keep_plus_pid.exists());
         assert!(keep_extra_suffix.exists());
         assert!(keep_other.exists());
         assert!(keep_dir.is_dir());
@@ -814,6 +921,42 @@ mod tests {
                 .file_type()
                 .is_symlink());
             assert_eq!(std::fs::read(&sym_target).unwrap(), b"keep-me");
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_cache_dir_tag_writes_standard_signature_and_refuses_symlinks() {
+        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-ctx-tag", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure_private_dir(&dir).unwrap();
+
+        ensure_cache_dir_tag(&dir);
+        let tag = dir.join(CACHE_DIR_TAG_NAME);
+        let content = std::fs::read_to_string(&tag).unwrap();
+        assert!(content.starts_with("Signature: 8a477f597d28d172789f06886806bc55\n"));
+
+        // Idempotent when already present.
+        ensure_cache_dir_tag(&dir);
+        assert_eq!(std::fs::read_to_string(&tag).unwrap(), content);
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&tag).unwrap();
+            let target = dir.join("protected.txt");
+            std::fs::write(&target, b"untouched").unwrap();
+            std::os::unix::fs::symlink(&target, &tag).unwrap();
+            ensure_cache_dir_tag(&dir);
+            assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+
+            // Symlinked directory itself must never be followed or tagged.
+            let real_user_dir = dir.join("user-data");
+            ensure_private_dir(&real_user_dir).unwrap();
+            let sym_dir = dir.join("symlinked-cache-dir");
+            std::os::unix::fs::symlink(&real_user_dir, &sym_dir).unwrap();
+            ensure_cache_dir_tag(&sym_dir);
+            assert!(!real_user_dir.join(CACHE_DIR_TAG_NAME).exists());
         }
 
         std::fs::remove_dir_all(&dir).unwrap();

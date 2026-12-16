@@ -80,7 +80,10 @@ pub struct DaemonStatus {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
     Ping,
-    Shutdown,
+    Shutdown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_build_id: Option<String>,
+    },
     HttpGet {
         url: String,
         proxy: Option<String>,
@@ -147,11 +150,37 @@ pub enum DaemonRequest {
     },
 }
 
+impl DaemonRequest {
+    pub(crate) fn set_expected_build_id(&mut self, build_id: Option<String>) {
+        match self {
+            Self::Ping => {}
+            Self::Shutdown { expected_build_id }
+            | Self::HttpGet {
+                expected_build_id, ..
+            }
+            | Self::CefRender {
+                expected_build_id, ..
+            }
+            | Self::DigestLookup {
+                expected_build_id, ..
+            }
+            | Self::DigestStore {
+                expected_build_id, ..
+            } => {
+                *expected_build_id = build_id;
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for DaemonRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ping => f.write_str("DaemonRequest::Ping"),
-            Self::Shutdown => f.write_str("DaemonRequest::Shutdown"),
+            Self::Shutdown { expected_build_id } => f
+                .debug_struct("DaemonRequest::Shutdown")
+                .field("expected_build_id", expected_build_id)
+                .finish(),
             Self::HttpGet {
                 url,
                 proxy,
@@ -254,6 +283,10 @@ impl std::fmt::Debug for DaemonRequest {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct DaemonTruncatedFrameError(pub String);
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DaemonResponseHeader {
     pub ok: bool,
@@ -261,6 +294,10 @@ pub struct DaemonResponseHeader {
     pub protocol_version: u32,
     #[serde(default)]
     pub build_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cef_policy_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cronet_enabled: Option<bool>,
     #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default)]
@@ -297,6 +334,10 @@ pub struct DaemonResponseHeader {
     pub cef_startup_failure: Option<CefStartupFailureKind>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub error_retryable: bool,
+    /// True only when the daemon rejected the request's `expected_protocol_version` or
+    /// `expected_build_id` BEFORE executing any upstream HTTP or CEF work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub version_rejected_before_exec: bool,
     #[serde(default)]
     pub limit_bytes: Option<usize>,
 }
@@ -319,6 +360,8 @@ impl DaemonResponseHeader {
             ok: true,
             protocol_version: PROTOCOL_VERSION,
             build_id: BUILD_ID.to_string(),
+            cef_policy_revision: Some(crate::transport::cef::EXPECTED_POLICY_REVISION.to_string()),
+            cronet_enabled: Some(cfg!(feature = "cronet")),
             pid: None,
             active_requests: None,
             cronet_slots: None,
@@ -337,6 +380,7 @@ impl DaemonResponseHeader {
             block_reason: None,
             cef_startup_failure: None,
             error_retryable: false,
+            version_rejected_before_exec: false,
             limit_bytes: None,
         }
     }
@@ -353,6 +397,12 @@ impl DaemonResponseHeader {
             limit_bytes,
             ..Self::ok_empty()
         }
+    }
+
+    pub fn version_mismatch(message: impl Into<String>) -> Self {
+        let mut header = Self::err(message, Some(TransportErrorKind::ProtocolMismatch), None);
+        header.version_rejected_before_exec = true;
+        header
     }
 
     pub fn with_retryable(mut self, retryable: bool) -> Self {
@@ -372,12 +422,23 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 ) -> Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
-        let chunk = reader.fill_buf().await?;
+        let chunk = match reader.fill_buf().await {
+            Ok(chunk) => chunk,
+            Err(err) if !buf.is_empty() => {
+                return Err(anyhow::Error::new(DaemonTruncatedFrameError(format!(
+                    "daemon closed connection mid-response header: {err}"
+                ))));
+            }
+            Err(err) => return Err(err.into()),
+        };
         if chunk.is_empty() {
             if buf.is_empty() {
                 return Ok(None);
             }
-            break;
+            return Err(anyhow::Error::new(DaemonTruncatedFrameError(
+                "daemon closed connection mid-response header (unexpected EOF before newline)"
+                    .to_string(),
+            )));
         }
         if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
             if buf.len() + nl_pos > max_bytes {
@@ -434,7 +495,11 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
         )
         .into());
     };
-    let header: DaemonResponseHeader = serde_json::from_str(line.trim())?;
+    let header: DaemonResponseHeader = serde_json::from_str(line.trim()).map_err(|err| {
+        anyhow::Error::new(DaemonTruncatedFrameError(format!(
+            "daemon returned malformed response header: {err}"
+        )))
+    })?;
     let effective_limit = max_body_bytes.min(MAX_FRAME_BODY_BYTES);
     if header.body_bytes > effective_limit {
         bail!(
@@ -445,7 +510,12 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
     }
     let mut body = vec![0u8; header.body_bytes];
     if header.body_bytes > 0 {
-        reader.read_exact(&mut body).await?;
+        reader.read_exact(&mut body).await.map_err(|err| {
+            anyhow::Error::new(DaemonTruncatedFrameError(format!(
+                "daemon closed connection mid-response body (expected {} bytes): {err}",
+                header.body_bytes
+            )))
+        })?;
     }
     Ok((header, body))
 }
@@ -464,5 +534,42 @@ mod tests {
             .await
             .expect_err("oversized body_bytes must fail before allocating");
         assert!(err.to_string().contains("1024 byte frame limit"));
+    }
+
+    #[tokio::test]
+    async fn read_frame_bounded_wraps_partial_body_eof_as_non_io_transport_error() {
+        let mut hdr = DaemonResponseHeader::ok_empty();
+        hdr.body_bytes = 64;
+        let mut raw = format!("{}\n", serde_json::to_string(&hdr).unwrap()).into_bytes();
+        raw.extend_from_slice(b"only-10-by");
+        let mut reader = tokio::io::BufReader::new(raw.as_slice());
+        let err = read_frame_bounded(&mut reader, 1024)
+            .await
+            .expect_err("truncated body must fail");
+        assert!(
+            err.downcast_ref::<std::io::Error>().is_none(),
+            "mid-body EOF must not surface as raw io::Error (would trigger pre-response replay): {err:?}"
+        );
+        assert!(err.is::<DaemonTruncatedFrameError>());
+        assert_eq!(
+            crate::transport::transport_error_kind(&err),
+            Some(TransportErrorKind::Network)
+        );
+        assert!(!crate::transport::is_retryable_network_error(&err));
+    }
+
+    #[tokio::test]
+    async fn read_frame_bounded_wraps_partial_header_eof_as_truncated_frame_error() {
+        let partial_header = b"{\"ok\":true,\"status_code\":200";
+        let mut reader = tokio::io::BufReader::new(partial_header.as_slice());
+        let err = read_frame_bounded(&mut reader, 1024)
+            .await
+            .expect_err("truncated header without newline must fail");
+        assert!(err.downcast_ref::<std::io::Error>().is_none());
+        assert!(err.is::<DaemonTruncatedFrameError>());
+        assert_eq!(
+            crate::transport::transport_error_kind(&err),
+            Some(TransportErrorKind::Network)
+        );
     }
 }

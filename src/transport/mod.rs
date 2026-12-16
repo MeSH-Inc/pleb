@@ -564,6 +564,9 @@ pub fn transport_error_kind(err: &anyhow::Error) -> Option<TransportErrorKind> {
     if err.is::<cef::CefSandboxError>() || err.is::<cef::CefStartupError>() {
         return Some(TransportErrorKind::LoadError);
     }
+    if err.is::<crate::daemon::protocol::DaemonTruncatedFrameError>() {
+        return Some(TransportErrorKind::Network);
+    }
     None
 }
 
@@ -832,6 +835,7 @@ impl TransportClient {
         idle_timeout: Duration,
         verbose: bool,
     ) -> Self {
+        crate::daemon::record_startup_executable_identity();
         let has_explicit_proxy = proxy
             .as_deref()
             .map(str::trim)
@@ -855,12 +859,13 @@ impl TransportClient {
 
     #[cfg(unix)]
     pub fn with_daemon_executable(mut self, daemon_executable: Option<PathBuf>) -> Self {
+        let prepared = daemon_executable.map(crate::daemon::prepare_override_executable);
         if let TransportBackend::Daemon {
             daemon_executable: ref mut slot,
             ..
         } = self.backend
         {
-            *slot = daemon_executable;
+            *slot = prepared;
         }
         self
     }

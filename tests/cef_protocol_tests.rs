@@ -35,13 +35,14 @@ async fn v4_meta_mock_renderer_handles_metadata_selectors_and_errors() {
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
 import json, sys
 
 args_log = {log_path:?}
 with open(args_log, "a") as f:
     f.write("ARGS=" + json.dumps(sys.argv[1:]) + "\n")
 
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:
@@ -315,6 +316,7 @@ async fn mismatched_ready_banner_preserves_protocol_error_without_relaunch() {
         r#"#!/bin/sh
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
 echo launch >> "$PLEB_HOME/renderer-launches"
 echo "renderer startup diagnostic" >&2
 printf '%s\n' '{"ready":true,"protocol":"v3-cf-aware"}'
@@ -369,7 +371,7 @@ fn renderer_override_and_no_home_cef_isolation() {
     let custom_bin = custom_dir.path().join("custom-renderer");
     write_executable(
         &custom_bin,
-        "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\nexit 0\n",
+        "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\nexit 0\n",
     );
 
     let renderer = CefRenderer::new_direct(empty_state.path().to_path_buf(), None, false)
@@ -445,6 +447,7 @@ int main(void) {
     assert(pleb_read_line(tmp, &rline, PLEB_MAX_REQUEST_LINE_BYTES, &too_long) == 1);
     assert(too_long == 0 && strstr(rline, "\"ready\":true") != NULL);
     assert(strstr(rline, "\"sandbox_capability\":\"sandbox-v1\"") != NULL);
+    assert(strstr(rline, "\"policy_revision\":\"egress-v1\"") != NULL);
     assert(strstr(rline, "\"verified\":true") != NULL);
     assert(strstr(rline, "\"platform\":\"macos_seatbelt\"") != NULL);
     free(rline);
@@ -504,7 +507,7 @@ fn adversarial_explicit_missing_renderer_override_does_not_fallback_to_state_dir
     let state_renderer = cef_dir.join("pleb-renderer");
     fs::write(
         &state_renderer,
-        b"#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n",
+        b"#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\n",
     )
     .unwrap();
 
@@ -799,9 +802,24 @@ fn chromium_cronet_cef_version_and_keyring_parity() {
     assert!(
         renderer_core.contains("on_before_command_line_processing")
             && renderer_core.contains("on_before_child_process_launch")
+            && renderer_core.contains("on_context_initialized")
+            && renderer_core.contains("component_updates.component_updates_enabled")
+            && renderer_core.contains("net.network_prediction_options")
             && renderer_core.contains("use-mock-keychain")
-            && renderer_core.contains("password-store"),
-        "cef/renderer_core.h must enforce keyring isolation across browser and child processes"
+            && renderer_core.contains("password-store")
+            && renderer_core.contains("disable-component-update")
+            && renderer_core.contains("disable-background-networking")
+            && renderer_core.contains("component-updater")
+            && renderer_core.contains("gaia-url")
+            && renderer_core.contains("disk-cache-size")
+            && renderer_core.contains("NetworkTimeServiceQuerying")
+            && renderer_core.contains("PreconnectToSearch")
+            && renderer_core.contains("pleb_merge_csv_switch"),
+        "cef/renderer_core.h must enforce keyring isolation, zero-egress suppression, verified pref names, feature merging, and disk cache cap"
+    );
+    assert!(
+        cef_mac.contains("PLEB_RENDERER_POLICY=") && cef_linux.contains("PLEB_RENDERER_POLICY="),
+        "macOS and Linux CEF installers must enforce PLEB_RENDERER_POLICY marker parity"
     );
     assert!(
         helper_core.contains("on_before_command_line_processing")
@@ -1445,6 +1463,41 @@ async fn legacy_unsandboxed_renderer_and_invalid_banners_fail_closed_before_url_
     assert!(err.is::<CefProtocolError>());
     assert!(!legacy_log.exists(), "legacy binary must never be launched");
 
+    // 1b. Legacy v6-meta + sandbox-v1 binary missing PLEB_RENDERER_POLICY=egress-v1 is also
+    //     rejected by disk probe before launch with zero URL delivery.
+    let legacy_egress_dir = state_dir_with_cef();
+    let legacy_egress_bin = legacy_egress_dir.path().join("cef/pleb-renderer");
+    let legacy_egress_log = legacy_egress_dir.path().join("legacy-egress.log");
+    write_executable(
+        &legacy_egress_bin,
+        &format!(
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\necho launched >> {:?}\nexit 0\n",
+            legacy_egress_log
+        ),
+    );
+    assert!(matches!(
+        probe_renderer_binary(&legacy_egress_bin),
+        RendererProbe::ProtocolMismatch {
+            found: Some(ref f),
+            ..
+        } if f.contains("legacy-egress")
+    ));
+    let legacy_egress_renderer =
+        CefRenderer::new_direct(legacy_egress_dir.path().to_path_buf(), None, false);
+    let err = legacy_egress_renderer
+        .render(
+            "https://mock.example/legacy-egress",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is::<CefProtocolError>());
+    assert!(
+        !legacy_egress_log.exists(),
+        "pre-egress-v1 binary must never be launched"
+    );
+
     // 2. Malformed / contradictory / wrong-platform / oversized banners fail with CefProtocolError,
     //    exactly 1 launch, and 0 URLs written.
     let wrong_platform = if expected_platform_sandbox() == "macos_seatbelt" {
@@ -1453,31 +1506,38 @@ async fn legacy_unsandboxed_renderer_and_invalid_banners_fail_closed_before_url_
         "macos_seatbelt"
     };
     let oversized = format!(
-        "{{\"ready\":true,\"protocol\":\"v6-meta\",\"sandbox_capability\":\"sandbox-v1\",\"renderer_sandbox\":{{\"verified\":true,\"platform\":\"{}\",\"detail\":\"{}\"}}}}",
+        "{{\"ready\":true,\"protocol\":\"v6-meta\",\"sandbox_capability\":\"sandbox-v1\",\"policy_revision\":\"egress-v1\",\"renderer_sandbox\":{{\"verified\":true,\"platform\":\"{}\",\"detail\":\"{}\"}}}}",
         expected_platform_sandbox(),
         "x".repeat(70 * 1024)
     );
     let protocol_cases = [
         (
+            "missing_policy_revision",
+            format!(
+                r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","renderer_sandbox":{{"verified":true,"platform":"{}","detail":"mock"}}}}"#,
+                expected_platform_sandbox()
+            ),
+        ),
+        (
             "missing_sandbox_evidence",
-            r#"{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1"}"#.to_string(),
+            r#"{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","policy_revision":"egress-v1"}"#.to_string(),
         ),
         (
             "contradictory_unverified",
             format!(
-                r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","renderer_sandbox":{{"verified":false,"platform":"{}"}}}}"#,
+                r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","policy_revision":"egress-v1","renderer_sandbox":{{"verified":false,"platform":"{}"}}}}"#,
                 expected_platform_sandbox()
             ),
         ),
         (
             "wrong_platform",
             format!(
-                r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","renderer_sandbox":{{"verified":true,"platform":"{wrong_platform}"}}}}"#
+                r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","policy_revision":"egress-v1","renderer_sandbox":{{"verified":true,"platform":"{wrong_platform}"}}}}"#
             ),
         ),
         (
             "unknown_error_kind",
-            r#"{"ready":false,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","error":"boom","error_kind":"mystery_kind"}"#.to_string(),
+            r#"{"ready":false,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","policy_revision":"egress-v1","error":"boom","error_kind":"mystery_kind"}"#.to_string(),
         ),
         ("malformed_json", "not-json".to_string()),
         ("oversized_banner", oversized),
@@ -1492,6 +1552,7 @@ async fn legacy_unsandboxed_renderer_and_invalid_banners_fail_closed_before_url_
             r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
 import sys
 with open({launch_log:?}, "a") as f:
     f.write("launch\n")
@@ -1555,6 +1616,7 @@ async fn typed_sandbox_failure_and_early_eof_fail_closed_without_retries() {
             r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
 import json, sys
 with open({launch_log:?}, "a") as f:
     f.write("launch\n")
@@ -1564,6 +1626,7 @@ sys.stdout.write(json.dumps({{
     "ready": False,
     "protocol": "v6-meta",
     "sandbox_capability": "sandbox-v1",
+    "policy_revision": "egress-v1",
     "renderer_sandbox": {{"verified": False, "platform": {platform:?}, "detail": "file_probe=unblocked"}},
     "error": "sandbox policy failed",
     "error_kind": "sandbox_init_failed"
@@ -1622,7 +1685,7 @@ if data:
     write_executable(
         &eof_bin,
         &format!(
-            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\necho launch >> {:?}\necho 'missing dylib diagnostic' >&2\nexit 42\n",
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\necho launch >> {:?}\necho 'missing dylib diagnostic' >&2\nexit 42\n",
             eof_log
         ),
     );
@@ -1655,6 +1718,7 @@ async fn early_exit_collects_late_stderr_without_waiting_for_an_inherited_pipe()
             r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
 import os, select, time
 with open({log:?}, "ab", buffering=0) as events:
     events.write(b"launch\n")
@@ -1741,7 +1805,7 @@ async fn cef_renderer_blocks_non_http_userinfo_and_unsafe_final_url() {
         "linux_namespace_seccomp"
     };
     let ready = format!(
-        r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","renderer_sandbox":{{"verified":true,"platform":"{}","detail":"mock"}}}}"#,
+        r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","policy_revision":"egress-v1","renderer_sandbox":{{"verified":true,"platform":"{}","detail":"mock"}}}}"#,
         platform
     );
     let body = "<html><body>secret metadata</body></html>";
@@ -1752,7 +1816,7 @@ async fn cef_renderer_blocks_non_http_userinfo_and_unsafe_final_url() {
     write_executable(
         &bin,
         &format!(
-            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\nprintf '%s\\n' '{}'\nwhile IFS= read -r _line; do\n  printf '%s\\n' '{}'\n  printf '%s' '{}'\ndone\n",
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\nprintf '%s\\n' '{}'\nwhile IFS= read -r _line; do\n  printf '%s\\n' '{}'\n  printf '%s' '{}'\ndone\n",
             ready, resp_hdr, body
         ),
     );
@@ -1842,7 +1906,7 @@ async fn cef_renderer_preserves_typed_size_protocol_errors_and_recycles_on_crash
         "linux_namespace_seccomp"
     };
     let ready = format!(
-        r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","renderer_sandbox":{{"verified":true,"platform":"{}","detail":"mock"}}}}"#,
+        r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","policy_revision":"egress-v1","renderer_sandbox":{{"verified":true,"platform":"{}","detail":"mock"}}}}"#,
         platform
     );
 
@@ -1853,7 +1917,7 @@ async fn cef_renderer_preserves_typed_size_protocol_errors_and_recycles_on_crash
     write_executable(
         &bin_big,
         &format!(
-            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\nprintf '%s\\n' '{}'\nIFS= read -r _line\nprintf '%s\\n' '{}'\n",
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\nprintf '%s\\n' '{}'\nIFS= read -r _line\nprintf '%s\\n' '{}'\n",
             ready, big_hdr
         ),
     );
@@ -1880,7 +1944,7 @@ async fn cef_renderer_preserves_typed_size_protocol_errors_and_recycles_on_crash
     write_executable(
         &bin_crash,
         &format!(
-            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\necho launch >> {:?}\nprintf '%s\\n' '{}'\nwhile IFS= read -r _line; do\n  printf '%s\\n' '{}'\ndone\n",
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\necho launch >> {:?}\nprintf '%s\\n' '{}'\nwhile IFS= read -r _line; do\n  printf '%s\\n' '{}'\ndone\n",
             launch_log, ready, crash_hdr
         ),
     );
@@ -1909,4 +1973,88 @@ async fn cef_renderer_preserves_typed_size_protocol_errors_and_recycles_on_crash
         "launch\nlaunch\n",
         "crashed renderer must not be reused across renders"
     );
+}
+
+#[tokio::test]
+async fn cef_renderer_rejects_escaped_or_symlinked_cache_dir_without_launching_chromium() {
+    let dir = state_dir_with_cef();
+    let evidence = dir.path().join("evidence");
+    fs::create_dir_all(&evidence).unwrap();
+    let launched_flag = dir.path().join("launched.flag");
+    let renderer_bin = dir.path().join("cef/pleb-renderer");
+    write_executable(
+        &renderer_bin,
+        &format!(
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\ntouch {:?}\nexit 1\n",
+            launched_flag
+        ),
+    );
+
+    // 1. Lexical `..` escape (`cef-cache/../evidence`) fails closed without launching renderer.
+    let traversal = dir.path().join("cef-cache").join("..").join("evidence");
+    let r_trav = CefRenderer::new_direct(dir.path().to_path_buf(), None, false)
+        .with_cache_dir(traversal)
+        .with_renderer_executable(Some(renderer_bin.clone()));
+    let err = r_trav
+        .render(
+            "https://example.com/",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("parent traversal cache_dir must fail closed");
+    assert!(err.to_string().contains("parent traversal"), "{err:#}");
+    assert!(!evidence.join("CACHEDIR.TAG").exists());
+    assert!(
+        !launched_flag.exists(),
+        "renderer must never launch when cache_dir fails containment"
+    );
+
+    // 2. Existing symlinked slot (`cef-cache/direct -> evidence`) fails closed without launching.
+    #[cfg(unix)]
+    {
+        let cache_root = dir.path().join("cef-cache");
+        fs::create_dir_all(&cache_root).unwrap();
+        let symlink_slot = cache_root.join("direct");
+        std::os::unix::fs::symlink(&evidence, &symlink_slot).unwrap();
+        let r_sym = CefRenderer::new_direct(dir.path().to_path_buf(), None, false)
+            .with_cache_dir(symlink_slot.clone())
+            .with_renderer_executable(Some(renderer_bin.clone()));
+        let err = r_sym
+            .render(
+                "https://example.com/",
+                &CefRenderOptions::default(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("symlinked cef-cache slot must fail closed");
+        assert!(err.to_string().contains("symlinked"), "{err:#}");
+        assert!(!evidence.join("CACHEDIR.TAG").exists());
+        assert!(
+            !launched_flag.exists(),
+            "renderer must never launch when cef-cache slot is a symlink"
+        );
+
+        // 3. Reverse root alias (e.g. state_dir canonicalized to `/private/tmp/...` on macOS
+        //    while cache_dir uses `/tmp/.../cef-cache/direct`) must ALSO fail closed.
+        let canon_state = fs::canonicalize(dir.path()).unwrap();
+        if canon_state != dir.path() {
+            let r_alias = CefRenderer::new_direct(canon_state, None, false)
+                .with_cache_dir(symlink_slot)
+                .with_renderer_executable(Some(renderer_bin));
+            let err = r_alias
+                .render(
+                    "https://example.com/",
+                    &CefRenderOptions::default(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect_err("reverse-aliased symlinked cef-cache slot must fail closed");
+            assert!(err.to_string().contains("symlinked"), "{err:#}");
+            assert!(
+                !launched_flag.exists(),
+                "renderer must never launch via reverse root alias"
+            );
+        }
+    }
 }

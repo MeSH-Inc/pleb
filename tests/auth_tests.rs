@@ -941,3 +941,30 @@ fn v0_10_0_credentials_json_upgrades_cleanly_and_undecryptable_vault_is_never_cl
         "credentials.enc must remain untouched when unreadable or bypassed"
     );
 }
+
+#[test]
+fn idempotent_remove_reclaims_abandoned_credential_temps_from_interrupted_first_write() {
+    let _env = EnvGuard::new(&[("PLEB_NO_KEYCHAIN", Some("1"))]);
+    let dir = TempStateDir::new();
+
+    // Simulate a crash during the very first atomic credential write (temp exists, final absent).
+    let orphan_json = dir.path().join("credentials.json.tmp.4242.0");
+    std::fs::write(&orphan_json, b"{\"brave\":\"orphaned-secret\"}").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&orphan_json, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let removed = remove_credential(
+        dir.path(),
+        CredentialProvider::Brave,
+        CredentialStorage::File,
+    )
+    .unwrap();
+    assert!(removed.is_empty());
+    assert!(
+        !orphan_json.exists(),
+        "idempotent remove must reclaim abandoned temp files even when final file does not exist"
+    );
+}
