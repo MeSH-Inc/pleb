@@ -1266,12 +1266,12 @@ fn shared_pdf_reader_binds_pages_to_source_without_certifying_misses() {
     let run = |hash: &str, second: usize, extra: &[&str]| {
         let response = serde_json::json!({
             "format":"pdf-engine-v1","sha256":hash,"page_count":2,"profile":"auto",
-            "certified_absent":false, "status":"ok",
-            "pages":[{"number":1,"text":"First\nline","issues":[]},{"number":second,"text":"Lemon tea $7.50","issues":[]}]
+            "certified_absent":false, "status":"partial",
+            "pages":[{"number":1,"text":"First\nline","issues":["ocr-pending"]},{"number":second,"text":"Lemon tea $7.50","issues":[]}]
         });
         std::fs::write(
             &exe,
-            format!("#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n{response}\nEOF\n"),
+            format!("#!/bin/sh\ncat >/dev/null\n[ -n \"$PDF_ENGINE_QUEUE\" ] && [ \"$7\" = --wait-ms ] && [ \"$8\" = 12000 ] || exit 8\ncat <<'EOF'\n{response}\nEOF\n"),
         )
         .unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1279,6 +1279,8 @@ fn shared_pdf_reader_binds_pages_to_source_without_certifying_misses() {
             .env("PLEB_HOME", state.path())
             .env("PLEB_NO_HOME_CEF", "1")
             .env("PLEB_NO_KEYCHAIN", "1")
+            .current_dir(state.path())
+            .env("PDF_ENGINE_QUEUE", state.path().join("queue"))
             .env("PDF_ENGINE", &exe)
             .args(["extract", "--json"])
             .args(extra)
@@ -1300,6 +1302,13 @@ fn shared_pdf_reader_binds_pages_to_source_without_certifying_misses() {
     let missed = run(&digest, 2, &["--find", "Peach"]);
     let parsed: serde_json::Value = serde_json::from_slice(&missed.stdout).unwrap();
     assert_eq!(parsed["find_result"]["certified_absent"], false, "{parsed}");
+    assert!(
+        parsed["warning"]
+            .as_str()
+            .unwrap()
+            .contains("OCR is queued"),
+        "{parsed}"
+    );
     assert!(!run("wrong", 2, &[]).status.success());
     assert!(!run(&digest, 1, &[]).status.success());
     std::fs::write(&input, build_encrypted_pdf()).unwrap();

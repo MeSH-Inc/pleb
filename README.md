@@ -58,7 +58,7 @@ pleb fetch --render cronet --reveal tabs --focus "rate limit retry" https://docs
 pleb fetch --section "Page 2" https://example.com/spec.pdf
 
 # Optional local OCR and form reader on Unix. Set the absolute path to a trusted installation.
-PDF_ENGINE="$HOME/apps/thepdfproblem/pdf-engine" pleb extract --json --find "Total" invoice.pdf
+PDF_ENGINE="$HOME/apps/thepdfproblem/pdf-engine" PDF_ENGINE_QUEUE="$HOME/apps/thepdfproblem/.state/ocr" pleb extract --json --find "Total" invoice.pdf
 
 # Extract offline HTML/PDF/JSON/CSV from Playwright or stdin, passively snapshot an open loopback CDP tab, or hand off domain-pinned storageState.json
 node dump-page.mjs | pleb extract --url https://docs.example.com/api --reveal tabs --focus "rate limits"

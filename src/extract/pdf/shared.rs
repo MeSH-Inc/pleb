@@ -52,6 +52,15 @@ pub(super) async fn read(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if let Some(directory) = std::env::var_os("PDF_ENGINE_QUEUE") {
+        if !Path::new(&directory).is_absolute() {
+            return Err(PdfWorkerError::WorkerFailed);
+        }
+        // Return the observed layers before the foreground watchdog fires. The
+        // queue owns its own process group and can finish after this read.
+        cmd.env("PDF_ENGINE_QUEUE", directory)
+            .args(["--wait-ms", "12000"]);
+    }
     for key in [
         "PATH",
         "HOME",
@@ -136,7 +145,15 @@ fn decode(
     meta.truncated = false;
     // Report what was read without promoting text or OCR to a PDF-wide absence proof.
     meta.has_incomplete_pages = true;
-    meta.warning_kind = partial.then_some(PdfWarningKind::UnresolvedLayers);
+    let pending = doc
+        .pages
+        .iter()
+        .any(|page| page.issues.iter().any(|issue| issue == "ocr-pending"));
+    meta.warning_kind = if pending {
+        Some(PdfWarningKind::OcrPending)
+    } else {
+        partial.then_some(PdfWarningKind::UnresolvedLayers)
+    };
     let md = req.format == PdfWorkerFormat::Markdown;
     let mut content = String::new();
     for (idx, page) in doc.pages.into_iter().enumerate() {
@@ -167,7 +184,8 @@ fn decode(
         }
     }
     meta.outcome = Some(if content.is_empty() {
-        meta.warning_kind = Some(PdfWarningKind::NoExtractableText);
+        meta.warning_kind
+            .get_or_insert(PdfWarningKind::NoExtractableText);
         ContentOutcome::IncompleteShell
     } else {
         ContentOutcome::Complete

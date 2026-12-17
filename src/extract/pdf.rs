@@ -51,6 +51,7 @@ pub enum PdfWarningKind {
     PageCapExceeded,
     PartialPageErrors,
     UnresolvedLayers,
+    OcrPending,
     ImageOnly,
     NoExtractableText,
 }
@@ -67,6 +68,7 @@ impl PdfWarningKind {
             Self::PartialPageErrors => {
                 "one or more PDF pages could not be decoded and were omitted"
             }
+            Self::OcrPending => "PDF text is partial. OCR is queued. Repeat the search after it finishes.",
             Self::UnresolvedLayers => "PDF text is partial. Some visual content or annotations could not be checked.",
             Self::ImageOnly => {
                 "PDF appears to be image-only (scanned) with zero extractable text"

@@ -1003,6 +1003,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_NO_KEYCHAIN=1` | Disables macOS Keychain reads/writes (forces `credentials.json` under `--storage auto`; required for hermetic tests). |
 | `PLEB_CEF_RENDERER` | Explicit path to a `v6-meta` `pleb-renderer` binary (overrides `<state_dir>/cef` discovery). |
 | `PDF_ENGINE` | Optional trusted absolute path to the local `pdf-engine` executable on Unix. Enables OCR and annotations for PDF extraction and search. |
+| `PDF_ENGINE_QUEUE` | Optional absolute private directory for the persistent local OCR queue. The worker retains queued page images and bounded results. Pleb waits up to 12 seconds for OCR within its existing deadline and labels pending pages as partial. Repeat the read after completion. |
 | `PDF_ENGINE_CACHE` | Optional absolute private directory for this reader's document observations. Contains extracted content. Leave unset for ephemeral processing. |
 | `PLEB_NO_HOME_CEF=1` | Disables fallback discovery of `~/.pleb/cef` (used in hermetic tests). |
 | `PLEB_DAEMON_EXECUTABLE` | Explicit path to the `pleb` executable spawned when auto-starting the background daemon. |
