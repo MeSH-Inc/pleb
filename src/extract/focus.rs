@@ -666,7 +666,52 @@ pub(super) fn focused_projection_with_source(
     } else {
         preamble.as_ref()
     };
-    let ranked = rank_indices(&scores);
+    let mut selection = FocusSelection::new(&sections, preamble, toc_budget);
+    let question = !anchored && query.contains(['?', '？']);
+    let rank_by_cost = index.weights.len() > 1
+        && quoted_literals.is_empty()
+        && !phrase_hits.as_ref().is_some_and(|hits| hits.any)
+        && (!anchored || all_literals.len() > 1);
+    let ranked = if rank_by_cost {
+        // Rank by the cost of delivering the hit, including any breadcrumb. Keep
+        // the original BM25 scores for the weak-tail and omission decisions.
+        let mut utility = scores.clone();
+        let grammar = all_literals.is_empty() && query_terms.iter().any(|s| s == "grammar");
+        // Keep the strongest keyword hit first. Questions can lead with a
+        // compact definition, or with the requested formal grammar.
+        let keep = if question || grammar {
+            None
+        } else {
+            let best = scores.iter().copied().fold(0., f64::max);
+            scores.iter().position(|&s| s == best)
+        };
+        for (i, value) in utility.iter_mut().enumerate() {
+            if *value == 0.0 || keep == Some(i) {
+                continue;
+            }
+            let meta = &selection.metadata[i];
+            if all_literals.is_empty() && section_terms[i].len() > 1 {
+                if question
+                    && meta.breadcrumb.is_none()
+                    && first_hit(&heading_labels[i], &index).is_some()
+                {
+                    *value *= HEADING_BOOST;
+                }
+                // A notation tag indicates form. Require independent topical
+                // matches and price this hit as an excerpt, not the entire spec.
+                if grammar && grammar_start(&sections[i].body, &query_terms).is_some() {
+                    *value *= HEADING_BOOST;
+                    continue;
+                }
+            }
+            // A short paragraph is cheap. Longer sections still compete, with
+            // a sublinear penalty so a terse mention needn't beat a definition.
+            *value /= (1.0 + (meta.heading_bytes + meta.body_bytes) as f64 / 256.0).sqrt();
+        }
+        rank_indices(&utility)
+    } else {
+        rank_indices(&scores)
+    };
     let top = ranked[0];
     let primary = &sections[top];
     let body_phrase =
@@ -732,7 +777,6 @@ pub(super) fn focused_projection_with_source(
             }
         }
     }
-    let mut selection = FocusSelection::new(&sections, preamble, toc_budget);
     let mut overrides = HashMap::new();
 
     // Empty parents provide context and may also match the query directly.
@@ -743,15 +787,23 @@ pub(super) fn focused_projection_with_source(
                 .is_some_and(|next| next.level > sections[idx].level)
     };
     // Preserve the document title and short parent context for selected hits.
-    // Long H1 intros that did not match the query keep only their title line so
-    // unrelated leads or infoboxes do not crowd out or dilute focused answers.
+    // Keep only the title when a long intro has no additional query terms.
+    // A separately anchored hit still gets to compete for its full body.
     let first = usize::from(exact_intro);
     if sections[first].level == 1 && !empty_parent(first) {
         let is_toc_intro = sections[first].body.len() > 512
             && is_link_heavy_markdown(&sections[first].body)
             && ranked.first().copied() != Some(first);
-        let unmatched_long_intro = scores[first] == 0.0 && sections[first].body.len() > 300;
-        if is_toc_intro || unmatched_long_intro {
+        let covered_intro = rank_by_cost
+            && first != top
+            && all_literals.is_empty()
+            && !section_terms[first].is_empty()
+            && section_terms[first]
+                .iter()
+                .all(|id| section_terms[top].binary_search(id).is_ok());
+        let redundant_intro =
+            sections[first].body.len() > 300 && (scores[first] == 0.0 || covered_intro);
+        if is_toc_intro || redundant_intro {
             if selection.try_add(&[first], Some(0), max_bytes / 3) {
                 overrides.insert(first, String::new());
             }
@@ -3910,6 +3962,71 @@ fn definition_excerpt(text: &str, allowance: usize) -> Option<Cow<'_, str>> {
     (end + '…'.len_utf8() <= allowance).then(|| Cow::Owned(format!("{}…", &text[..end])))
 }
 
+// Use the parsed opening fence, never a language name inside an example.
+fn grammar_start(body: &str, terms: &[String]) -> Option<usize> {
+    let generic = terms.iter().any(|term| term == "grammar");
+    cmark::code_block_ranges(body).into_iter().find_map(|span| {
+        let tag = span.lang.split_whitespace().next()?;
+        (span.is_closed()
+            && is_grammar_tag(tag)
+            && (generic || terms.iter().any(|term| tag.eq_ignore_ascii_case(term))))
+        .then_some(span.range.start)
+    })
+}
+
+fn is_grammar_tag(tag: &str) -> bool {
+    ["bnf", "abnf", "ebnf"]
+        .iter()
+        .any(|lang| tag.eq_ignore_ascii_case(lang))
+}
+
+// A list item can contain a condition, a number of intermediate paragraphs
+// and nested exceptions. Reserve the whole matching step alongside a requested
+// listing when both fit. Only inspect outer items so nested lists cost one pass.
+fn prioritize_listing(
+    body: &str,
+    ranges: &[(usize, usize)],
+    scores: &mut [f64],
+    listing_start: usize,
+    budget: usize,
+) {
+    use pulldown_cmark::{Event, Parser, Tag};
+    let Some(listing) = ranges
+        .iter()
+        .position(|&(s, e)| s <= listing_start && listing_start < e)
+    else {
+        return;
+    };
+    let (start, end) = ranges[listing];
+    let Some(room) = budget.checked_sub(end - start + 2 * TRAILING.len() + PART_SEPARATOR.len())
+    else {
+        return;
+    };
+    let high = scores.iter().copied().fold(0., f64::max) + 1.;
+    scores[listing] += high * 2.;
+    let mut cursor = end;
+    for (event, span) in Parser::new_ext(body, cmark::options()).into_offset_iter() {
+        if span.start < cursor {
+            continue;
+        }
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => break,
+            Event::Start(Tag::Item) => (),
+            _ => continue,
+        }
+        cursor = span.end;
+        let first = ranges.partition_point(|&(_, e)| e <= span.start);
+        let last = ranges.partition_point(|&(s, _)| s < span.end);
+        if last > first + 1
+            && ranges[last - 1].1 - ranges[first].0 <= room
+            && scores[first..last].iter().any(|&s| s > 0.)
+        {
+            scores[first..last].fill(high);
+            break;
+        }
+    }
+}
+
 fn block_scores(
     blocks: &[String],
     terms: &[String],
@@ -3936,7 +4053,8 @@ fn compress_blocks(
     timestamps: TimestampMode,
     defined_refs: Option<&HashSet<String>>,
 ) -> Option<String> {
-    let mut blocks = split_subblocks(body, timestamps, markdown);
+    let ranges = split_subblock_ranges(body, timestamps, markdown);
+    let mut blocks = subblock_text(body, &ranges);
     let phrase = priority_phrase(query);
     let (_, literals) = extract_query_literals(query);
     let mut scores = block_scores(
@@ -3948,7 +4066,21 @@ fn compress_blocks(
         defined_refs,
     );
 
-    // Rank the untouched blocks. Reserve the strongest match before
+    if markdown
+        && !heading.is_empty()
+        && literals.is_empty()
+        && query_terms
+            .iter()
+            .any(|t| t == "grammar" || is_grammar_tag(t))
+    {
+        if let Some(start) = grammar_start(body, query_terms).filter(|_| {
+            phrase_span_for_mode_with_refs(body, phrase.as_deref(), markdown, defined_refs)
+                .is_none()
+        }) {
+            prioritize_listing(body, &ranges, &mut scores, start, max_bytes);
+        }
+    }
+    // Reserve the strongest match before
     // allocating space to a definition or signature at the start.
     let mut ranked = rank_indices(&scores);
 
@@ -4456,9 +4588,13 @@ fn split_subblock_ranges(
 }
 
 fn split_subblocks(body: &str, timestamps: TimestampMode, is_markdown: bool) -> Vec<String> {
-    split_subblock_ranges(body, timestamps, is_markdown)
-        .into_iter()
-        .map(|(s, e)| {
+    subblock_text(body, &split_subblock_ranges(body, timestamps, is_markdown))
+}
+
+fn subblock_text(body: &str, ranges: &[(usize, usize)]) -> Vec<String> {
+    ranges
+        .iter()
+        .map(|&(s, e)| {
             let slice = &body[s..e];
             if slice.contains('\r') {
                 slice.lines().collect::<Vec<_>>().join("\n")
@@ -4894,6 +5030,8 @@ impl<'a> QueryTermIndex<'a> {
     }
 }
 
+const HEADING_BOOST: f64 = 1.6;
+
 fn bm25_block_scores(blocks: &[String], query_terms: &[String]) -> Vec<f64> {
     let index = QueryTermIndex::new(query_terms);
     bm25_scores_with_terms(blocks.iter().map(|s| ("", s.as_str())), &index, false).0
@@ -4941,7 +5079,7 @@ fn bm25_scores_with_terms<'a>(
             .into_iter()
             .map(|(id, (freq, heading))| {
                 let s = bm25_term_score(idfs[id], freq, len, average);
-                s * if heading { 1.6 } else { 1.0 } * index.weights[id] as f64
+                s * if heading { HEADING_BOOST } else { 1.0 } * index.weights[id] as f64
             })
             .sum();
         scores.push(score);
@@ -6092,6 +6230,65 @@ fn bm25_tail_pruning_drops_redundant_tails_but_keeps_new_term_coverage() {
         !focused.contains("## Weak Noise"),
         "redundant weak single-term tail should be collapsed:\n{focused}"
     );
+}
+
+#[test]
+fn focus_cost_keeps_explicit_anchors_ahead_of_compact_distractors() {
+    let doc = format!(
+        "# Formats\n\n## Record grammar\n\n~~~bnf\nrecord = name\n~~~\n\n\
+         ## Decoder\n\nUse decode_record for the extended record grammar.\n\n{}",
+        "The next paragraph describes older files. ".repeat(60),
+    );
+    for query in [
+        "decode_record",
+        "extended record grammar",
+        r#"Which record grammar uses "extended record"?"#,
+    ] {
+        let (out, _) = focused_projection(&doc, query, 160, true).unwrap();
+        assert!(out.len() <= 160);
+        assert!(out.contains("Use decode_record"), "{query}: {out}");
+        assert!(!out.contains("record = name"), "{query}: {out}");
+    }
+}
+
+#[test]
+fn focus_grammar_requires_a_matching_closed_fence() {
+    let terms = scoring_terms("grammar");
+    for body in [
+        "~~~text\n```abnf\nword = digit\n```\n~~~",
+        "```bnf\nword = digit",
+        "```ebnf-example\nword = digit\n```",
+    ] {
+        assert_eq!(grammar_start(body, &terms), None, "{body}");
+    }
+    let body = "```bnf\nold\n```\n\n~~~EBNF\nnew\n~~~";
+    assert_eq!(grammar_start(body, &terms), Some(0));
+    assert_eq!(
+        grammar_start(body, &scoring_terms("ebnf")),
+        body.find("~~~")
+    );
+    assert_eq!(grammar_start(body, &scoring_terms("abnf")), None);
+}
+
+#[test]
+fn focus_keeps_a_matching_procedure_with_its_low_overlap_exception() {
+    let doc = format!(
+        "# Record encoding\n\n~~~EBNF\nrecord = size, bytes\n~~~\n\n\
+         1. Decode the record.\n\n   Reject a negative length.\n\n   Check the checksum.\n\n\
+         2. Continue.\n\n{}",
+        "Each record uses the same encoding. ".repeat(50),
+    );
+    let (out, _) = focused_projection(
+        &doc,
+        "How do I decode a record? Give its grammar.",
+        190,
+        true,
+    )
+    .unwrap();
+    assert!(out.len() <= 190);
+    assert!(out.contains("~~~EBNF\nrecord = size, bytes\n~~~"), "{out}");
+    assert!(out.contains("Reject a negative length."), "{out}");
+    assert!(out.contains("Check the checksum."), "{out}");
 }
 
 #[test]

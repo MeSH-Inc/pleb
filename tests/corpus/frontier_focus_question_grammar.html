@@ -1,0 +1,11 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://docs.example.com/spec","content_type":"text/html","variants":[{"name":"cap_340","focus":"How is an archive input record encoded? Give the grammar and when reading repeated entries must fail.","max_bytes":340,"maximum_output_bytes":340,"require_balanced_fences":true,"expected_substrings":["record = length, payload, checksum","declared length is negative"]},{"name":"cap_450","focus":"How is an archive input record encoded? Give the grammar and when reading repeated entries must fail.","max_bytes":450,"maximum_output_bytes":450,"require_balanced_fences":true,"expected_substrings":["record = length, payload, checksum","declared length is negative"]}]} -->
+<main><h1>Archive format</h1>
+<h2>Repeated archive entries and reading records</h2>
+<p>Each archive entry is repeated in the index. Reading a repeated entry from a damaged archive may fail.</p>
+<p>Reading sequential records from a mounted archive consumes the input stream. Seek to the previous entry to read the same records again.</p>
+<p>For large inputs, consider reading each record in a separate buffer rather than repeatedly rewinding the entire archive.</p>
+<h2>Record encoding</h2>
+<p>The input record is encoded in EBNF as follows.</p>
+<pre><code class="language-ebnf">record = length, payload, checksum ;</code></pre>
+<p>Decoding must fail if the declared length is negative.</p>
+<h2>Notes</h2><p>Consult the release guide for installation instructions.</p></main>
