@@ -669,6 +669,7 @@ fn output_definitions() -> Value {
     });
     let error_optional = json!({"block_reason": reference("BlockReason")});
 
+    let focus_section = json!({"type": "string", "pattern": "^#0*[1-9][0-9]*$"});
     let focus_outcome = json!({"enum": ["ranked", "missing_literal", "no_match"]});
     let discovery = json!({
         "author": string,
@@ -681,6 +682,7 @@ fn output_definitions() -> Value {
         "ui_gates": nonempty_array(reference("UiGateDescriptor")),
         "next_offset": count, "warning": string,
         "focus_outcome": focus_outcome,
+        "focus_section": focus_section,
         "find_result": reference("FindResult"),
     });
     let fetch_required = json!({
@@ -761,6 +763,7 @@ fn output_definitions() -> Value {
         "sections": extract_optional["sections"],
         "next_offset": positive_count, "warning": string,
         "focus_outcome": focus_outcome,
+        "focus_section": focus_section,
         "find_result": reference("FindResult"),
         "omitted_resources": positive_count,
         "omitted_ui_gates": positive_count, "omitted_headers": positive_count,
@@ -909,6 +912,7 @@ fn output_definitions() -> Value {
             "requested_url": string, "representation_url": string, "alias_urls": nonempty_strings,
             "content_type": string, "cached": cached, "next_offset": count, "warning": string,
             "focus_outcome": focus_outcome,
+            "focus_section": focus_section,
         })),
         "CrawlFailure": object(json!({"url": string, "depth": count, "error": string, "kind": string}), json!({})),
         "DiscoveredDocumentLeaf": object(json!({

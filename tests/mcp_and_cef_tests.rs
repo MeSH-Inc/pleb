@@ -488,6 +488,113 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
 }
 
 #[tokio::test]
+async fn batch_focus_section_reopens_only_the_pinned_source() {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let dir = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: dir.path().to_owned(),
+        use_daemon: false,
+        allow_local_mcp_batch_for_tests: true,
+        no_web_bot_auth: true,
+        cef_renderer_executable: Some(dir.path().join("missing-cef")),
+        ..Default::default()
+    })
+    .unwrap();
+    let (mut writer, mut reader, handle) = spawn_mcp(Arc::new(ctx));
+    send_rpc(
+        &mut writer,
+        &mut reader,
+        &initialize_request(0, "2025-06-18"),
+    )
+    .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut queue_requests = 0;
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = BufReader::new(&mut socket);
+            let mut first = String::new();
+            request.read_line(&mut first).await.unwrap();
+            loop {
+                let mut line = String::new();
+                if request.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = if first.contains("/queue") {
+                queue_requests += 1;
+                if queue_requests > 2 {
+                    "<main><h1>Changed</h1><p>Queue policy updated.</p></main>"
+                } else {
+                    include_str!("corpus/frontier_focus_sibling_contracts.html")
+                }
+            } else {
+                include_str!("corpus/frontier_focus_comparison_context.html")
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let call = |id: u32, arguments: Value| {
+        json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":"pleb_fetch", "arguments":arguments}
+        })
+    };
+    let focus = "open_queue v3.1 close_queue pending messages";
+    let queue = format!("{base}/queue");
+    let batch = send_rpc(
+        &mut writer,
+        &mut reader,
+        &call(
+            1,
+            json!({
+                "no_cache":true, "requests":[
+                    {"url":format!("{base}/parcels"), "focus":focus, "max_bytes":200},
+                    {"url":queue, "focus":focus, "max_bytes":200}
+                ]
+            }),
+        ),
+    )
+    .await;
+    let items = &batch["result"]["structuredContent"]["items"];
+    assert!(items[0].get("focus_section").is_none());
+    let row = &items[1];
+    assert_eq!(row["url"], queue, "{batch}");
+    assert_eq!(row["focus_outcome"], "missing_literal");
+    assert_eq!(row["focus_section"], "#5");
+    let follow = json!({
+        "no_cache":true, "url":row["url"], "sections":[row["focus_section"]],
+        "expected_sha256":row["acquired_sha256"], "max_bytes":500
+    });
+    let reread = send_rpc(&mut writer, &mut reader, &call(2, follow.clone())).await;
+    let result = &reread["result"];
+    assert_eq!(result["isError"], false, "{reread}");
+    assert_eq!(
+        result["structuredContent"]["acquired_sha256"],
+        row["acquired_sha256"]
+    );
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("pending messages remain") && !text.contains("invalid directory"),
+        "{text}"
+    );
+    let changed = send_rpc(&mut writer, &mut reader, &call(3, follow)).await;
+    assert_eq!(changed["result"]["isError"], true, "{changed}");
+    assert_eq!(
+        changed["result"]["structuredContent"]["kind"], "digest_mismatch",
+        "{changed}"
+    );
+    drop(writer);
+    handle.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn mcp_pleb_extract_inline_confined_artifacts_and_security_rejections() {
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
     let dir = TempStateDir::new();

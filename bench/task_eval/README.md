@@ -99,6 +99,16 @@ python3 -B bench/task_eval/focus_budgets.py --pleb-bin ./target/release/pleb
 
 This check runs each original query and paraphrase on CLI and MCP at 3,200, 4,000, 5,000, 6,000 and 8,000 bytes. It pins the fixture digest and checks the returned evidence at every cap. The Rust case also checks that the stabilization version belongs to `clear_poison` and the panic condition belongs to `into_inner`. The command exits nonzero on any missing fact, wrong association, forbidden marker or invalid response. All 180 checks come from the same nine tasks. Use the paired gate below to measure the full response cost in tokens.
 
+## Comparing sources under one budget
+
+```bash
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/comparison.py --pleb-bin "$CANDIDATE"
+```
+
+Run this on both binaries with the same checkout. Each mixed batch runs in both input orders against local fixtures, with fresh state. The primary budget is 2,000 output tokens. A single pass uses the existing per-URL byte allocation at 1,200, 2,000 and 4,000 tokens. A second strategy reserves 800 of 2,000 tokens. It may reopen one complete source with a unique `focus_section` and its original digest. Selection uses only returned fields. Every response counts, even a failed reread. The CLI does not issue the follow-up automatically.
+
+The first path in each manifest entry owns the primary facts, independent of request order. The judge also checks each sibling’s evidence, the Rust version and error under their respective methods, the final URLs and fixture digests. The shell and challenge must retain their diagnoses with one GET each. `requests` counts actual GETs at the fixture server. Exit status is nonzero for failures at 2,000 or 4,000 tokens. The 1,200-token rows expose remaining gaps. These cases measure evidence delivered to a caller. They do not evaluate a reader’s final answer.
+
 ## Fallback recovery
 
 ```bash

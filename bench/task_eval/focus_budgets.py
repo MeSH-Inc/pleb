@@ -12,8 +12,12 @@ from retrieval import CASES
 CAPS = (3200, 4000, 5000, 6000, 8000)
 
 
-def mutex_evidence(content):
+def mutex_evidence(content, pinned_section=""):
     # Several methods share the panic wording. Bind each fact to its own heading.
+    def has_condition(body):
+        return ("If another user of this mutex panicked while holding the mutex" in body
+                and "underlying data instead" in body)
+
     version = error = False
     for section in re.split(r"(?m)^#{1,6}[ \t]+", content)[1:]:
         heading, _, body = section.partition("\n")
@@ -21,8 +25,19 @@ def mutex_evidence(content):
         if heading == "pub fn clear_poison(&self)":
             version |= body.split()[:1] == ["1.77.0"]
         if heading == "pub fn into_inner(self) -> LockResult<T> > Errors":
-            error |= ("If another user of this mutex panicked while holding the mutex" in body
-                      and "underlying data instead" in body)
+            error |= has_condition(body)
+
+    # A section read retains the original subtree instead of a focus breadcrumb.
+    # Only credit a direct Errors child of the selected method.
+    parts = re.split(r"(?m)^#####[ \t]+", pinned_section)
+    root = parts[0].partition("\n")[0]
+    if (root.startswith("#### ") and
+            normalize_for_evidence(root[5:]) == "pub fn into_inner(self) -> LockResult<T>" and
+            not re.search(r"(?m)^#{1,4}[ \t]+", pinned_section.partition("\n")[2])):
+        for child in parts[1:]:
+            label, _, body = child.partition("\n")
+            if label.strip() == "Errors":
+                error |= has_condition(normalize_for_evidence(re.split(r"(?m)^######[ \t]+", body)[0]))
     return version and error
 
 

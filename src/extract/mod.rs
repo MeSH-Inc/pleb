@@ -399,6 +399,8 @@ bitflags::bitflags! {
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDocument {
     pub focus_outcome: Option<FocusOutcome>,
+    /// Exact heading selector for a literal omitted from a focused excerpt.
+    pub focus_section: Option<String>,
     #[doc(hidden)]
     pub whole_doc_focus_absent: Option<WholeDocFocusSnapshot>,
     pub find_result: Option<FindResult>,
@@ -494,12 +496,14 @@ impl ExtractedDocument {
         if self.completeness.is_empty() {
             return;
         }
+        self.focus_section = None;
         if let Some(snapshot) = self.whole_doc_focus_absent.take() {
             let regenerated = focus::format_missing_literal_warning(
                 &snapshot.missing_from_excerpt,
                 &focus::WholeDocLiteralCheck::Unknown,
                 snapshot.scope,
                 snapshot.authenticated,
+                None,
             );
             match &mut self.warning {
                 Some(current) => {

@@ -203,6 +203,8 @@ pub struct CrawlPage {
     pub warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_outcome: Option<crate::extract::FocusOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_section: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -950,6 +952,7 @@ async fn fetch_and_extract_page(
             acquired_sha256: out.acquired_sha256,
             warning: out.warning,
             focus_outcome: out.focus_outcome,
+            focus_section: out.focus_section,
         },
         links: nav.discovered_links_with_titles,
         redirected_leaf,

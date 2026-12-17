@@ -437,6 +437,10 @@
                     "no_match"
                   ]
                 },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -5523,6 +5527,10 @@
                     "no_match"
                   ]
                 },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -5887,6 +5895,10 @@
                     "missing_literal",
                     "no_match"
                   ]
+                },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "next_offset": {
                   "minimum": 1,
@@ -8030,6 +8042,10 @@
                     "no_match"
                   ]
                 },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -8401,6 +8417,10 @@
                     "missing_literal",
                     "no_match"
                   ]
+                },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "next_offset": {
                   "minimum": 0,
@@ -8827,6 +8847,10 @@
                     "no_match"
                   ]
                 },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -9229,6 +9253,10 @@
                     "missing_literal",
                     "no_match"
                   ]
+                },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "next_offset": {
                   "minimum": 0,
@@ -9690,6 +9718,10 @@
                     "no_match"
                   ]
                 },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
                 "next_offset": {
                   "minimum": 1,
                   "type": "integer"
@@ -9954,6 +9986,10 @@
                     "missing_literal",
                     "no_match"
                   ]
+                },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "index": {
                   "minimum": 0,

@@ -47,6 +47,8 @@ pub struct BatchItemSuccess {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub find_result: Option<crate::extract::FindResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
@@ -203,6 +205,7 @@ impl BatchItemResult {
                 timing_ms: out.timing_ms,
                 content_bytes: out.content_bytes,
                 focus_outcome: out.focus_outcome,
+                focus_section: out.focus_section,
                 find_result: out.find_result,
                 warning: out.warning,
                 content: (!metadata_only).then_some(out.content),
@@ -637,6 +640,7 @@ mod tests {
             content_bytes: long_excerpt.len(),
             warning: None,
             focus_outcome: None,
+            focus_section: None,
             find_result: Some(FindResult {
                 digest: Some("0".repeat(64)),
                 checked_scope: "clean".to_string(),
@@ -716,6 +720,7 @@ mod tests {
             timing_ms: 1,
             warning: None,
             focus_outcome: None,
+            focus_section: None,
             find_result: None,
             resources: Vec::new(),
             sections: Vec::new(),

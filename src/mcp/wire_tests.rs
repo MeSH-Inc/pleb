@@ -53,6 +53,7 @@ fn batch_item(url: &str, body: &str, metadata_only: bool) -> BatchItemResult {
             timing_ms: 1,
             warning: None,
             focus_outcome: None,
+            focus_section: None,
             find_result: None,
             representation_url: None,
             feed_ends: None,
@@ -274,6 +275,7 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
             acquired_sha256: digest.clone(),
             warning: None,
             focus_outcome: None,
+            focus_section: None,
         })
         .collect();
     let crawl = crawl::CrawlResult {

@@ -1,0 +1,15 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/parcels","content_type":"text/html","variants":[{"name":"incidental_shared_term","focus":"cache state reset_entry v4.2 clear_entry invalidate","max_bytes":900,"maximum_output_bytes":900,"expected_warning":"reset_entry","expected_substrings":["Parcel dispatch","POST /parcels","tracking state"],"forbidden_substrings":["Ninth duplicate"]},{"name":"direct_heading","focus":"tracking state delivery details missing_entry","max_bytes":390,"maximum_output_bytes":390,"expected_substrings":["Tracking details","state disappears after delivery"]},{"name":"body_identifier","focus":"cache state reset_entry v4.2 retain_history invalidate","max_bytes":420,"maximum_output_bytes":420,"expected_substrings":["retain_history","thirty days"]}]} -->
+<main><h1>Parcel dispatch</h1>
+<h2>Sending a parcel</h2><p>Submit each parcel to <code>POST /parcels</code> using a shipment number.</p>
+<h2>Tracking details</h2>
+<p>The tracking state disappears after delivery.</p>
+<p>Second duplicate of the tracking state for each package.</p>
+<p>Third duplicate of the tracking state for each package.</p>
+<p>Fourth duplicate of the tracking state for each package.</p>
+<p>Fifth duplicate of the tracking state for each package.</p>
+<p>Sixth duplicate of the tracking state for each package.</p>
+<p>Seventh duplicate of the tracking state for each package.</p>
+<p>Eighth duplicate of the tracking state for each package.</p>
+<p>Ninth duplicate of the tracking state for each package.</p>
+<h2>History</h2><p>Set <code>retain_history</code> to retain the ledger for thirty days.</p>
+</main>

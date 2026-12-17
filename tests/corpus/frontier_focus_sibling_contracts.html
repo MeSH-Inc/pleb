@@ -1,0 +1,16 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/queue","content_type":"text/html","variants":[{"name":"comparison","focus":"open_queue v3.1 close_queue pending messages","max_bytes":525,"maximum_output_bytes":525,"require_balanced_fences":true,"expected_substrings":["## open\\_queue()","v3.1","## close\\_queue()","### close\\_queue() > Errors","pending messages remain","Flush the queue before closing"],"forbidden_substrings":["invalid directory"]},{"name":"explicit_example","focus":"open_queue example batch_count","max_bytes":420,"maximum_output_bytes":420,"require_balanced_fences":true,"expected_substrings":["batch_count","open_queue"]}]} -->
+<main><h1>Queue methods</h1>
+<h2>open_queue()</h2><p>Available since v3.1. Opens a named queue.</p>
+<h3>Errors</h3><p>Opening an invalid directory returns a path error.</p>
+<h3>Examples</h3><pre><code>let q = open_queue("messages");
+let batch_count = 8;
+let pending = q.pending();
+for i in 0..batch_count {
+    q.publish(i);
+}
+let messages = q.receive();
+log("received", messages);
+close_queue(q);</code></pre>
+<h2>close_queue()</h2><p>Closes the queue and releases its handle.</p>
+<h3>Errors</h3><p>Closing fails when pending messages remain. Flush the queue before closing.</p>
+<h3>Examples</h3><pre><code>close_queue(open_queue("jobs"));</code></pre></main>

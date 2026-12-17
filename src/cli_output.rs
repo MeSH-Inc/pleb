@@ -121,6 +121,8 @@ pub(crate) struct ExtractOutput<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) focus_outcome: Option<pleb::extract::FocusOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) focus_section: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) find_result: Option<&'a pleb::extract::FindResult>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub(crate) resources: &'a [pleb::extract::ResourceDescriptor],
@@ -1116,6 +1118,7 @@ mod tests {
             content_bytes: content.len(),
             warning: None,
             focus_outcome: None,
+            focus_section: None,
             find_result: None,
             content: Some(content),
             resources: Vec::new(),

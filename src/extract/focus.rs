@@ -45,6 +45,41 @@ pub struct OutlineResult {
     pub warning: Option<String>,
 }
 
+fn heading_selector(index: usize, collides: impl Fn(&str) -> bool) -> String {
+    let mut selector = format!("#{}", index + 1);
+    while collides(&selector[1..]) {
+        selector.insert(1, '0');
+    }
+    selector
+}
+
+// Only suggest a section for a known omission, never a whole-document miss.
+// Use an ordinal so untrusted heading text cannot become an argument, and
+// decline ambiguous matches instead of sending the reader to the wrong API.
+fn omitted_heading(markdown: &str, missing: &[String], absent: &[String]) -> Option<String> {
+    let mut elsewhere = missing.iter().filter(|lit| !absent.contains(lit));
+    let literal = elsewhere.next()?;
+    if elsewhere.next().is_some() {
+        return None;
+    }
+    let (_, sections) = split_sections(markdown);
+    let mut numeric = BTreeSet::new();
+    let mut found = None;
+    for (index, section) in sections.iter().enumerate() {
+        let label = normalize_heading_label(&section.heading);
+        if literal_span(&label, literal).is_some() {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(index);
+        }
+        if label.bytes().all(|b| b.is_ascii_digit()) {
+            numeric.insert(label);
+        }
+    }
+    Some(heading_selector(found?, |n| numeric.contains(n)))
+}
+
 /// Build a compact indented Markdown heading outline with subtree byte sizes so callers can
 /// follow up directly with `--section "<heading>"` or `--focus "<query>"`.
 pub fn extract_outline(markdown: &str) -> OutlineResult {
@@ -83,10 +118,7 @@ pub fn extract_outline(markdown: &str) -> OutlineResult {
         .collect();
     let mut lines = Vec::with_capacity(entries.len());
     for (idx, level, label) in &entries {
-        let mut selector = format!("#{}", idx + 1);
-        while numeric.contains(&selector[1..]) {
-            selector.insert(1, '0');
-        }
+        let selector = heading_selector(*idx, |n| numeric.contains(n));
         let subtree_bytes = section_subtree_bytes(&sections, *idx);
         let indent = "  ".repeat(usize::from(level.saturating_sub(min_level)));
         let hashes = "#".repeat(usize::from(*level));
@@ -619,7 +651,12 @@ pub(super) fn focused_projection_with_source(
         &index,
         true,
     );
-    let (anchored, phrase_hits) = prioritize_and_prune_sections(
+    let SectionAnchors {
+        anchored,
+        phrase_hits,
+        missing_anchors,
+        named,
+    } = prioritize_and_prune_sections(
         &sections,
         &heading_labels,
         &mut scores,
@@ -672,7 +709,7 @@ pub(super) fn focused_projection_with_source(
         && quoted_literals.is_empty()
         && !phrase_hits.as_ref().is_some_and(|hits| hits.any)
         && (!anchored || all_literals.len() > 1);
-    let ranked = if rank_by_cost {
+    let mut ranked = if rank_by_cost {
         // Rank by the cost of delivering the hit, including any breadcrumb. Keep
         // the original BM25 scores for the weak-tail and omission decisions.
         let mut utility = scores.clone();
@@ -712,8 +749,52 @@ pub(super) fn focused_projection_with_source(
     } else {
         rank_indices(&scores)
     };
+    // A sample can mention several requested symbols in one line. Preserve
+    // their definitions and related prose under each heading before spending
+    // the budget on repeated mentions in code.
+    let named_child = |meta: &FocusSection| {
+        meta.breadcrumb
+            .or(meta.parent)
+            .is_some_and(|p| named.get(p) == Some(&true))
+    };
+    if !named.is_empty() {
+        ranked.sort_by_cached_key(|&i| {
+            let meta = &selection.metadata[i];
+            if scores[i] == 0.0 {
+                3
+            } else if named[i] {
+                0
+            } else if named_child(meta)
+                && !section_terms[i].is_empty()
+                && cmark::code_block_at(&cmark::code_block_ranges(&sections[i].body), 0).is_none()
+            {
+                1
+            } else {
+                2
+            }
+        });
+    }
     let top = ranked[0];
     let primary = &sections[top];
+    // One background word shared across a source is weak evidence when
+    // all requested identifiers are missing. Keep the actual hit and lead.
+    let mut hits = section_terms.iter().flatten();
+    if missing_anchors
+        && !anchored
+        && !transcript
+        && preamble.is_empty()
+        && !omitted_preamble
+        && hits
+            .next()
+            .is_some_and(|first| hits.all(|hit| hit == first))
+        && heading_labels
+            .iter()
+            .all(|label| first_hit(label, &index).is_none())
+    {
+        if let Some(context) = selection.lead_and_hit(&sections, top, &index, max_bytes) {
+            return Some(context);
+        }
+    }
     let body_phrase =
         phrase_span_for_mode_with_refs(&primary.body, phrase.as_deref(), is_markdown, defined_refs);
     let heading_phrase = phrase_hits
@@ -846,7 +927,11 @@ pub(super) fn focused_projection_with_source(
             }
             overrides.get(&idx).is_none_or(|s| !s.is_empty())
         } else {
-            if !anchored && selected_hits > 0 && idx != top {
+            if !anchored
+                && selected_hits > 0
+                && idx != top
+                && !named_child(&selection.metadata[idx])
+            {
                 let adds_new_term = section_terms[idx]
                     .iter()
                     .any(|term_id| !covered_terms.contains(term_id));
@@ -1174,6 +1259,45 @@ impl FocusSelection {
             label_budget: toc_budget
                 .saturating_sub(COLLAPSED_PREFIX.len() + COLLAPSED_SUFFIX.len()),
         }
+    }
+
+    // Keep whole Markdown blocks. Fall back to the normal excerpt selection
+    // when the introduction and the matching paragraph do not fit together.
+    fn lead_and_hit(
+        &mut self,
+        sections: &[SectionBlock<'_>],
+        top: usize,
+        terms: &QueryTermIndex<'_>,
+        limit: usize,
+    ) -> Option<(String, bool)> {
+        let lead = sections
+            .iter()
+            .position(|section| !section.body.is_empty())?;
+        if lead == top || sections.iter().any(page_heading) {
+            return None;
+        }
+        let body = &sections[top].body;
+        let (start, end) = split_subblock_ranges(body, TimestampMode::Disabled, true)
+            .into_iter()
+            .find(|&(start, end)| first_hit(&body[start..end], terms).is_some())?;
+        let passage = &body[start..end];
+        let indices = [top, lead, 0];
+        let with_title = lead != 0 && sections[0].level == 1;
+        if !self.try_add(
+            &indices[..2 + usize::from(with_title)],
+            Some(passage.len()),
+            limit,
+        ) {
+            return None;
+        }
+        let overrides = HashMap::from([(top, passage.to_owned())]);
+        let (text, repaired) = self.render("", sections, &overrides, true);
+        let omitted = !self.omitted.is_empty() || passage.len() != body.len();
+        if text.len() > limit {
+            // Closing an incomplete Markdown fence can cost extra bytes.
+            return Some((truncate_for_mode(&text, limit, true).0, true));
+        }
+        Some((text, repaired || omitted))
     }
 
     // Price the exact headings, separators and remaining collapsed labels.
@@ -1780,6 +1904,13 @@ fn keep_matching_heading_descendants(
     }
 }
 
+struct SectionAnchors {
+    anchored: bool,
+    phrase_hits: Option<SectionPatternHits>,
+    missing_anchors: bool,
+    named: Vec<bool>,
+}
+
 // Prioritize contiguous phrase / literal matches and prune unanchored background
 // sections in one shared scan per pattern (reusing hits across both phases).
 #[allow(clippy::too_many_arguments)]
@@ -1793,7 +1924,7 @@ fn prioritize_and_prune_sections(
     query_term_count: usize,
     is_markdown: bool,
     defined_refs: Option<&HashSet<String>>,
-) -> (bool, Option<SectionPatternHits>) {
+) -> SectionAnchors {
     let lit_hits: Vec<SectionPatternHits> = all_literals
         .iter()
         .map(|lit| scan_section_pattern(sections, heading_labels, lit, is_markdown, defined_refs))
@@ -1855,11 +1986,34 @@ fn prioritize_and_prune_sections(
         }
     }
 
+    let missing_anchors = lit_hits.len() > 1 && !lit_hits.iter().any(|hit| hit.any);
+    let mut named = Vec::new();
+    if lit_hits.len() > 1
+        && quoted_literals.is_empty()
+        && !phrase_hits.is_some_and(|hits| hits.any)
+        && lit_hits
+            .iter()
+            .filter(|hit| hit.in_heading.contains(&true))
+            .count()
+            > 1
+    {
+        named = (0..sections.len())
+            .map(|i| lit_hits.iter().any(|hit| hit.in_heading[i]))
+            .collect();
+        if named.iter().filter(|&&hit| hit).nth(1).is_none() {
+            named.clear();
+        }
+    }
     let returned_phrase_hits = match (phrase_lit_idx, owned_phrase_hits) {
         (Some(idx), _) => lit_hits.into_iter().nth(idx),
         (None, hits) => hits,
     };
-    (anchored, returned_phrase_hits)
+    SectionAnchors {
+        anchored,
+        phrase_hits: returned_phrase_hits,
+        missing_anchors,
+        named,
+    }
 }
 
 // Rank contiguous hits against one another. A single atomic identifier
@@ -1952,6 +2106,7 @@ pub(super) fn annotate_with_whole_doc(
     is_markdown: bool,
 ) {
     use super::FocusOutcome;
+    doc.focus_section = None;
     let Some(query) = options.focus.as_deref() else {
         return;
     };
@@ -2012,8 +2167,20 @@ pub(super) fn annotate_with_whole_doc(
     } else {
         WholeDocLiteralCheck::Unknown
     };
-    let warning =
-        format_missing_literal_warning(&literals, &whole_doc, options.scope, authenticated);
+    if let (Some(source), WholeDocLiteralCheck::Complete { absent_from_doc }) =
+        (pre_projection, &whole_doc)
+    {
+        if is_markdown && !authenticated && !doc.is_source_incomplete() {
+            doc.focus_section = omitted_heading(source, &literals, absent_from_doc);
+        }
+    }
+    let warning = format_missing_literal_warning(
+        &literals,
+        &whole_doc,
+        options.scope,
+        authenticated,
+        doc.focus_section.as_deref(),
+    );
     if matches!(whole_doc, WholeDocLiteralCheck::Complete { .. }) {
         doc.whole_doc_focus_absent = Some(super::WholeDocFocusSnapshot {
             emitted_warning: warning.clone(),
@@ -2033,6 +2200,7 @@ pub(super) fn format_missing_literal_warning(
     whole_doc: &WholeDocLiteralCheck,
     scope: super::ExtractionScope,
     authenticated: bool,
+    section: Option<&str>,
 ) -> String {
     match whole_doc {
         WholeDocLiteralCheck::Unknown => {
@@ -2053,6 +2221,12 @@ pub(super) fn format_missing_literal_warning(
                     elsewhere.push(literal.as_str());
                 }
             }
+            let next = match section {
+                Some(id) => Cow::Owned(format!(
+                    "Remove --focus and use --section '{id}' (MCP sections=[\"{id}\"]) with the source digest."
+                )),
+                None => Cow::Borrowed("Remove --focus (MCP focus) and inspect --outline (outline=true)."),
+            };
             match (absent.is_empty(), elsewhere.is_empty()) {
                 (false, true) => {
                     let missing = if authenticated {
@@ -2076,13 +2250,13 @@ pub(super) fn format_missing_literal_warning(
                     } else {
                         format!(": {:?}", elsewhere)
                     };
-                    format!("focus literal missing from excerpt{missing} (present elsewhere in extracted document). Verify before citing. Remove --focus (MCP focus) and inspect --outline (outline=true).")
+                    format!("focus literal missing from excerpt{missing} (present elsewhere in extracted document). Verify before citing. {next}")
                 }
                 (false, false) => {
                     if authenticated {
                         "focus literal absent from entire extracted document and missing from excerpt (present elsewhere in extracted document). Verify before citing. Remove --focus (MCP focus) and inspect --outline (outline=true).".to_string()
                     } else {
-                        format!("focus literal absent from entire extracted document: {absent:?}; missing from excerpt (present elsewhere in extracted document): {elsewhere:?}. Verify before citing. Remove --focus (MCP focus) and inspect --outline (outline=true).")
+                        format!("focus literal absent from entire extracted document: {absent:?}; missing from excerpt (present elsewhere in extracted document): {elsewhere:?}. Verify before citing. {next}")
                     }
                 }
                 (true, true) => unreachable!("missing_from_excerpt is non-empty"),
@@ -6015,6 +6189,59 @@ fn outline_indices_round_trip_duplicates_and_literal_numeric_titles() {
     assert!(select("#3").contains("Literal"));
     let second = select("#03");
     assert!(second.contains("Second") && !second.contains("First"));
+}
+
+#[test]
+fn focus_section_requires_one_known_omission_and_one_unambiguous_heading() {
+    let annotate = |source: &str, query: &str, complete, authenticated| {
+        let mut doc = super::ExtractedDocument::plain(None, "# Guide".into(), true);
+        let opts = super::ExtractOptions {
+            focus: Some(query.into()),
+            ..Default::default()
+        };
+        annotate_with_whole_doc(&mut doc, &opts, authenticated, Some(source), complete, true);
+        assert_eq!(doc.focus_outcome, Some(super::FocusOutcome::MissingLiteral));
+        doc
+    };
+    let source = "# Guide\n\n## close_queue()\n\nRule\n\n## 2\n\nOther";
+    let mut doc = annotate(source, "close_queue", true, false);
+    let selector = doc.focus_section.as_deref().unwrap();
+    assert_eq!(selector, "#02");
+    assert!(doc.warning.as_ref().unwrap().contains("--section '#02'"));
+    let result = extract_section_with_redaction(source, selector, false, false);
+    assert!(result.content.contains("Rule") && !result.content.contains("Other"));
+    doc.finalize_focus_provenance(false);
+    assert!(doc.focus_section.is_none());
+    assert!(!doc.warning.unwrap().contains("#02"));
+    assert_eq!(
+        annotate(source, "close_queue missing_api", true, false)
+            .focus_section
+            .as_deref(),
+        Some("#02")
+    );
+    for (md, query, complete, auth) in [
+        (source, "close_queue", false, false),
+        (source, "close_queue", true, true),
+        (source, "missing_api", true, false),
+        ("# Guide\n\nUse close_queue().", "close_queue", true, false),
+        (
+            "# close_queue\n\n## close_queue",
+            "close_queue",
+            true,
+            false,
+        ),
+        (
+            "# close_queue\n\n## open_queue",
+            "open_queue close_queue",
+            true,
+            false,
+        ),
+    ] {
+        assert!(
+            annotate(md, query, complete, auth).focus_section.is_none(),
+            "{md}"
+        );
+    }
 }
 
 #[test]

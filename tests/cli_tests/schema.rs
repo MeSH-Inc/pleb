@@ -434,6 +434,7 @@ fn fetch_output() -> FetchOutput {
         timing_ms: 1,
         warning: None,
         focus_outcome: None,
+        focus_section: None,
         find_result: None,
         resources: vec![],
         sections: vec![
@@ -955,6 +956,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             acquired_sha256: output.acquired_sha256,
             warning: None,
             focus_outcome: None,
+            focus_section: None,
         }],
         scope: ExtractionScope::Clean,
         failed_pages: vec![failed_page.clone()],

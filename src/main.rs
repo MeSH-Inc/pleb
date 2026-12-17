@@ -1420,6 +1420,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     next_offset: doc.next_offset,
                     timing_ms,
                     focus_outcome: doc.focus_outcome,
+                    focus_section: doc.focus_section.as_deref(),
                     find_result: doc.find_result.as_ref(),
                     warning: doc.warning.as_deref(),
                     resources: &doc.resources,
@@ -1910,6 +1911,7 @@ mod tests {
             content_bytes: content.len(),
             warning: None,
             focus_outcome: None,
+            focus_section: None,
             find_result: None,
             content: Some(content),
             resources: vec![],
@@ -2130,6 +2132,7 @@ mod tests {
             timing_ms: 0,
             warning: None,
             focus_outcome: None,
+            focus_section: None,
             find_result: None,
             resources: vec![ResourceDescriptor {
                 identifier: "r_deadbeef".into(),

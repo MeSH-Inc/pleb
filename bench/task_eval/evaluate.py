@@ -195,9 +195,12 @@ class FixtureHTTPServer:
                 }
 
         routes = self.routes
+        self.requests: list[str] = []
+        requests = self.requests
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
+                requests.append(self.path)
                 entry = routes.get(self.path)
                 if entry is None:
                     self.send_response(404)

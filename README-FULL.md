@@ -458,6 +458,10 @@ A raw download can contain a login page. Before importing it as evidence, check 
 
 `content_outcome` describes acquisition. On focused reads `focus_outcome` describes retrieval. `ranked` means relevant content was selected, `no_match` can return a prefix, and `missing_literal` warns that a requested identifier, version or double-quoted phrase was absent from the excerpt. Verify the passage before citing it.
 
+**Compare sources under one budget.** Run `pleb fetch URL1 URL2 --focus 'method version error' --max-bytes 1600 --jsonl`. The cap applies to each URL. Count the whole response, including metadata, and reserve room for one follow-up. Keep the claim and its exception tied to the same source and method.
+
+For a public Markdown excerpt with `missing_literal`, `focus_section` can identify a unique heading for an omitted literal. Copy the selector exactly, including leading zeros. Reopen that row with `pleb fetch URL --section '#5' --expect-sha256 DIGEST --max-bytes 1800 --json`, substituting its selector and `acquired_sha256`. Keep the same scope and verify the final URL, section match and passage before citing. MCP takes per-item `focus` and `max_bytes` in `requests`, then a separate single-URL call with `sections` and `expected_sha256`. The hint triggers no requests. A missing hint does not establish absence.
+
 The literal check is a heuristic. It considers up to eight distinct anchors of up to 128 bytes, matches case-insensitively, and ignores collapsed section labels and Markdown link targets. Later output limits may shorten the excerpt. A miss alone cannot establish absence from the source. Authenticated warnings omit the query. Use a freshly inspected outline if the digest changes. For exact whole-document phrase lookup and absence certification on the CLI (`pleb fetch` and `pleb extract`), use `--find <QUERY>` (defaults to an `8 KiB` budget, auto-expands a single matching section, and sets `find_result.certified_absent` only when the full extracted document is complete).
 
 | Control | Behavior |
