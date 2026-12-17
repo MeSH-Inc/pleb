@@ -99,6 +99,18 @@ python3 -B bench/task_eval/focus_budgets.py --pleb-bin ./target/release/pleb
 
 This check runs each original query and paraphrase on CLI and MCP at 3,200, 4,000, 5,000, 6,000 and 8,000 bytes. It pins the fixture digest and checks the returned evidence at every cap. The Rust case also checks that the stabilization version belongs to `clear_poison` and the panic condition belongs to `into_inner`. The command exits nonzero on any missing fact, wrong association, forbidden marker or invalid response. All 180 checks come from the same nine tasks. Use the paired gate below to measure the full response cost in tokens.
 
+## Fallback recovery
+
+```bash
+uv run bench/task_eval/recovery.py --pleb-bin ./target/release/pleb > recovery.json
+```
+
+Use a Cronet release binary and a local Chrome or Chromium installation. Pass `--chrome PATH` for a nonstandard location. The harness starts a private headless profile and a loopback HTTP server. No live sites or user browser profile are needed. Run it once per pinned binary and compare reports with matching `contract_sha256` and case names. A failed check exits 1 after writing the report.
+
+The ordinary reader downloads each fixture with Python HTTP and extracts Markdown with Trafilatura. Each pleb mode reads the same URL independently from fresh state. Network mode disables browser escalation. Auto mode has a local CDP renderer. The server counts main-document reads separately for each attempt. A challenge, login or cookie wall must stop after one read, with the expected typed error. A pending view should remain incomplete with a warning if rendering is disabled or fails to populate the page.
+
+Only answerable pages that the ordinary reader misses count as recovery opportunities. The judge checks source identity, required passages, forbidden text, completeness and the acquired digest. The report separates static and browser recoveries. Controls detect needless renders and incomplete pages marked usable. Timing covers the pleb command through its response with an already running browser. The p95 uses successful recoveries only. Interpret it alongside the denominator and the failed rows. These fixtures exercise particular failure modes and cannot estimate the prevalence of live-site failures.
+
 ## Paired offline gate
 
 Use two pinned executables and one checkout of this harness. Set `BASE` and `CANDIDATE` to absolute binary paths. The commands below run from the repository root with Python 3.11+ and a cached tokenizer. Only the loopback fixture server is needed during evaluation.
