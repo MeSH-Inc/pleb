@@ -6,6 +6,7 @@ mod documentation;
 mod extract_cli;
 mod mcp_and_setup;
 mod schema;
+mod stats;
 
 /// `pleb` with state under `home`, no home CEF or keychain, and no CDP or proxy from the environment.
 fn pleb(home: impl AsRef<std::path::Path>) -> std::process::Command {

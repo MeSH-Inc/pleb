@@ -1,10 +1,8 @@
-mod common;
-
-use common::build_minimal_text_pdf;
+use crate::common::{build_minimal_text_pdf, TempStateDir};
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,36 +16,7 @@ use pleb::fetch::{fetch_document, ContentOutcome, FetchError, FetchOptions};
 use pleb::policy::page_cache::{page_cache_stats, AcceptClass};
 use pleb::policy::RenderMode;
 
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct HermeticStateDir(PathBuf);
-
-impl HermeticStateDir {
-    fn new() -> Self {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-w3-{seq}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        Self(dir)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for HermeticStateDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn cache_ctx(dir: &HermeticStateDir) -> RuntimeContext {
+fn cache_ctx(dir: &TempStateDir) -> RuntimeContext {
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
     RuntimeContext::new(RuntimeConfig {
         state_dir: dir.path().to_path_buf(),
@@ -97,7 +66,7 @@ async fn fresh_hit_serves_section_offset_focus_no_cache_bypasses_and_status_repo
 
     let base = format!("http://{addr}");
     let url = format!("{base}/guide");
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = cache_ctx(&dir);
 
     let first = fetch_document(
@@ -229,7 +198,7 @@ async fn outline_and_section_share_a_cached_markdown_response() {
         }
     });
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = cache_ctx(&dir);
     let options = FetchOptions {
         render: RenderMode::Cronet,
@@ -339,7 +308,7 @@ async fn stale_entry_revalidates_304_and_evicts_when_304_declares_no_store() {
     });
 
     let base = format!("http://{addr}");
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = cache_ctx(&dir);
     let opts = FetchOptions {
         render: RenderMode::Cronet,
@@ -443,7 +412,7 @@ async fn non_cacheable_policies_and_redirect_set_cookie_are_never_cached() {
     });
 
     let base = format!("http://{addr}");
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = cache_ctx(&dir);
     let opts = FetchOptions {
         render: RenderMode::Cronet,
@@ -643,7 +612,7 @@ async fn robots_recheck_blocks_cached_hit_corrupt_entry_recovers_and_auth_bypass
 
     let base = format!("http://{addr}");
     let url = format!("{base}/gated");
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx1 = cache_ctx(&dir);
 
     // 1. Initial fetch allowed by robots.txt -> caches entry.
@@ -828,7 +797,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
         }
     });
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = cache_ctx(&dir);
     let opts = FetchOptions {
         render: RenderMode::Cronet,
@@ -1218,7 +1187,7 @@ async fn wave3_crawl_map_fetch_page_cache_reuse_markdown_mirror_and_leaves() {
         }
     });
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: dir.path().to_path_buf(),
@@ -1420,7 +1389,7 @@ async fn wave3_crawl_map_fetch_page_cache_reuse_markdown_mirror_and_leaves() {
             .map(|page| &page.url)
             .collect::<Vec<_>>()
     );
-    let fetch_first_dir = HermeticStateDir::new();
+    let fetch_first_dir = TempStateDir::new();
     let fetch_first = cache_ctx(&fetch_first_dir);
     fetch_document(&fetch_first, &mirror_url, &FetchOptions::default())
         .await
@@ -1436,7 +1405,7 @@ async fn wave3_crawl_map_fetch_page_cache_reuse_markdown_mirror_and_leaves() {
         .await
         .unwrap();
     assert_ne!(html.strategy, "markdown_mirror");
-    let literal_dir = HermeticStateDir::new();
+    let literal_dir = TempStateDir::new();
     let literal_first = cache_ctx(&literal_dir);
     let html = fetch_document(&literal_first, &mirror_url, &literal)
         .await
@@ -1554,7 +1523,7 @@ async fn wave3_crawl_cache_inverse_security_guards() {
         }
     });
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = cache_ctx(&dir);
 
     // 1. `no-store` is never served from cache across crawl -> fetch.
@@ -1665,7 +1634,7 @@ async fn wave3_crawl_cache_inverse_security_guards() {
     assert!(matches!(blocked, FetchError::RobotsDisallowed { .. }));
 
     // 4. Authenticated crawl never reads or writes page-cache.
-    let auth_dir = HermeticStateDir::new();
+    let auth_dir = TempStateDir::new();
     let pin = CookieDomainPin::parse("localhost").unwrap();
     let jar = PinnedCookieJar::from_json_bytes(
         br#"{"cookies":[{"name":"sid","value":"auth-tok","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#,
@@ -1724,7 +1693,7 @@ fn refresh_304_declines_only_for_a_live_cacheable_revision() {
     use pleb::policy::{PageCache, PageCacheLookup, PageCacheStoreInput};
     use pleb::transport::HttpCacheEvidence;
 
-    let state = HermeticStateDir::new();
+    let state = TempStateDir::new();
     let cache = PageCache::new(state.path().to_path_buf());
     let key = "a".repeat(64);
     let generation = cache.current_generation();
@@ -1813,7 +1782,7 @@ async fn unverified_cli_entry_replays_only_in_ordinary_mcp_single() {
     cross_policy_replay(false).await;
 }
 async fn cross_policy_replay(verified: bool) {
-    use common::{initialize_request, send_rpc, TempStateDir};
+    use crate::common::{initialize_request, send_rpc};
     use pleb::policy::page_cache::{now_unix_secs, PageCacheKey, PageCacheStoreInput};
     use serde_json::json;
     use tokio::io::BufReader;
@@ -1979,7 +1948,7 @@ fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
     use pleb::policy::{PageCache, PageCacheKey, PageCacheLookup};
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = common::TempStateDir::new();
+    let dir = TempStateDir::new();
     let cache_dir = dir.path().join("page-cache");
     std::fs::create_dir_all(&cache_dir).unwrap();
     std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2136,7 +2105,7 @@ async fn negotiate_406_fallback_clears_stale_markdown_conditional_validators() {
     });
 
     let url = format!("http://{addr}/article");
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = cache_ctx(&dir);
     let opts = FetchOptions {
         render: RenderMode::Cronet,
@@ -2335,7 +2304,7 @@ async fn redirect_hop_freshness_bounds_and_stale_redirect_origin_revalidation() 
         }
     });
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = cache_ctx(&dir);
     let opts = FetchOptions {
         render: RenderMode::Cronet,

@@ -1,6 +1,4 @@
-mod common;
-
-use common::TempStateDir;
+use crate::common::TempStateDir;
 
 use pleb::auth::{set_credential, CredentialProvider, CredentialStorage};
 use pleb::context::{RuntimeConfig, RuntimeContext};

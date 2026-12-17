@@ -1,6 +1,4 @@
-mod common;
-
-use common::{initialize_request, scrub_proxy_env, TempStateDir};
+use crate::common::{initialize_request, scrub_proxy_env, TempStateDir};
 use pleb::arguments::SearchLimit;
 use pleb::auth::{set_credential, CredentialProvider, CredentialStorage};
 use pleb::context::{CallerSurface, RuntimeConfig, RuntimeContext};

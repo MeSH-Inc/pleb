@@ -25,4 +25,4 @@ cargo +nightly fuzz run fuzz_pdf_worker -- -max_total_time=60
 cargo +nightly fuzz run fuzz_markdown_and_data -- -max_total_time=60
 ```
 
-Fast deterministic regression tests covering all seven surfaces plus C `cef/protocol.h` JSON parsing also run on every `cargo test` in `tests/parser_fuzz_regression_tests.rs` and `tests/cef_protocol_tests.rs`.
+Fast deterministic regression tests covering all seven surfaces plus C `cef/protocol.h` JSON parsing also run on every `cargo test` in `tests/extract_tests/parser_fuzz_regression.rs` and `tests/cef_protocol_tests.rs`.

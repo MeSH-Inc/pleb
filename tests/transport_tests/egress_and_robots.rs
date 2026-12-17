@@ -1,9 +1,7 @@
 //! S10 qualification suite: strict RFC 9309 `robots.txt` enforcement,
 //! unified public-egress / SSRF refusal matrix, and zero-retry active-challenge guarantees.
 
-mod common;
-
-use common::TempStateDir;
+use crate::common::TempStateDir;
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::crawl::{crawl, map, CrawlOptions, MapOptions};
 use pleb::fetch::{fetch_document, FetchError, FetchOptions, PublicFetchRequest};

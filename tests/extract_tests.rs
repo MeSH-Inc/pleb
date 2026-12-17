@@ -1,4 +1,8 @@
 mod common;
+#[path = "extract_tests/parser_fuzz_regression.rs"]
+mod parser_fuzz_regression;
+#[path = "extract_tests/pdf_and_data.rs"]
+mod pdf_and_data;
 
 use pleb::extract::markdown::{compact_markdown, open_fence_at};
 use pleb::extract::url::{clean_url, resolve_and_clean_url, ResolvedUrl};

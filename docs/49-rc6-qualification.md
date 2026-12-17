@@ -75,13 +75,13 @@ See the [client example](../README-FULL.md) and [session implementation](../src/
   what can be confirmed. Session exit waits up to one second for owners.
   An attached page remains the user's.
 
-The [integration tests](../tests/mcp_cancellation.rs) hold real loopback
+The [integration tests](../tests/mcp_and_cef_tests/cancellation.rs) hold real loopback
 connections open, then require disconnect and successful reuse. They cross
 both profiles with four protocol revisions and daemon on/off. They also
 exercise independent sessions sharing an ID, malformed and late cancels,
 reused IDs, a completion race, a split frame, both queue limits, slow and
 broken output, piped EOF, search charges, batch workers, crawl and a held
-CEF process. The [browser regression](../tests/cdp_tests.rs) reproduced
+CEF process. The [browser regression](../tests/transport_tests/cdp.rs) reproduced
 zero close calls on immediate EOF after cancellation and now requires
 exactly one for the owned target.
 

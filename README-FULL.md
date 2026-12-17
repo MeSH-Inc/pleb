@@ -1129,7 +1129,17 @@ During development, select the test target as well as the test name. This keeps 
 cargo test --features cronet --lib extract::focus
 cargo test --features cronet --test arguments_tests acquisition_schema
 cargo test --features cronet --test cli_tests documentation::
+cargo test --features cronet --test transport_tests page_cache::
 ```
+
+For grouped suites, pass the module name as the filter, including the trailing `::`.
+
+| Integration target | Module filters |
+| --- | --- |
+| `transport_tests` | `auth_storage_state::`, `cdp::`, `egress_and_robots::`, `http1_conformance::`, `page_cache::` |
+| `extract_tests` | `parser_fuzz_regression::`, `pdf_and_data::` |
+| `mcp_and_cef_tests` | `cancellation::` |
+| `cli_tests` | `cli::`, `documentation::`, `extract_cli::`, `mcp_and_setup::`, `schema::`, `stats::` |
 
 With cargo-nextest installed, use the [verify profile](.config/nextest.toml) for a parallel pass across unit and integration tests. It runs the table scaling check alone and starts slow cases early. The explicit thread count overrides `NEXTEST_TEST_THREADS` for this run. Omit it to respect a local limit.
 

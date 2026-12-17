@@ -1,10 +1,7 @@
-mod common;
-
-use common::build_minimal_text_pdf;
+use crate::common::{build_minimal_text_pdf, TempStateDir};
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,35 +15,6 @@ use pleb::fetch::{
     FetchError, FetchOptions, UnsupportedContentReason,
 };
 use pleb::policy::RenderMode;
-
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct HermeticStateDir(PathBuf);
-
-impl HermeticStateDir {
-    fn new() -> Self {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-w2-{seq}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        Self(dir)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for HermeticStateDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// Build a minimal, spec-valid PDF 1.4 with a single page containing only an Image XObject (zero text).
 fn build_image_only_pdf() -> Vec<u8> {
@@ -156,7 +124,7 @@ async fn spawn_fixture_server(
     (format!("http://{addr}"), handle)
 }
 
-fn test_ctx(dir: &HermeticStateDir) -> RuntimeContext {
+fn test_ctx(dir: &TempStateDir) -> RuntimeContext {
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
     RuntimeContext::new(RuntimeConfig {
         state_dir: dir.path().to_path_buf(),
@@ -184,7 +152,7 @@ async fn online_pdf_fetch_extracts_multipage_markdown_supports_section_and_octet
     ])
     .await;
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = test_ctx(&dir);
     let opts = FetchOptions {
         render: RenderMode::Cronet,
@@ -233,7 +201,7 @@ async fn image_only_pdf_classifies_honestly_online_and_offline() {
     let (base, server) =
         spawn_fixture_server(vec![("/scan.pdf", "application/pdf", scan_pdf.clone())]).await;
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = test_ctx(&dir);
     let out = fetch_document(
         &ctx,
@@ -289,7 +257,7 @@ async fn encrypted_and_corrupt_pdfs_fail_exit_5_and_sanitize_authenticated_error
     ])
     .await;
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = test_ctx(&dir);
     let opts = FetchOptions {
         render: RenderMode::Cronet,
@@ -336,7 +304,7 @@ async fn disguised_html_served_as_application_pdf_routes_to_html() {
     let (base, server) =
         spawn_fixture_server(vec![("/report.pdf", "application/pdf", html_bytes)]).await;
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = test_ctx(&dir);
     let out = fetch_document(
         &ctx,
@@ -362,7 +330,7 @@ async fn disguised_html_served_as_application_pdf_routes_to_html() {
 async fn pdf_worker_timeout_kills_reaps_child_and_releases_semaphore_slot() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let sleeper = dir.path().join("fake-slow-pdf-worker.sh");
     std::fs::write(&sleeper, "#!/bin/sh\nsleep 30\n").unwrap();
     std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -401,7 +369,7 @@ async fn pdf_worker_rss_watchdog_kills_runaway_child_and_releases_semaphore_slot
     use pleb::extract::pdf::extract_pdf_supervised_with_limits;
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let balloon = dir.path().join("fake-rss-balloon-worker.py");
     std::fs::write(
         &balloon,
@@ -456,7 +424,7 @@ async fn structured_data_online_offline_and_raw_passthrough() {
     ])
     .await;
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = test_ctx(&dir);
     let opts = FetchOptions {
         render: RenderMode::Cronet,
@@ -562,7 +530,7 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
     );
 
     // 3. Plain text declared application/x-pdf fails offline extract with exit 5.
-    let cli_xpdf_state = common::TempStateDir::new();
+    let cli_xpdf_state = TempStateDir::new();
     let cli_xpdf = Command::new(env!("CARGO_BIN_EXE_pleb"))
         .env("PLEB_HOME", cli_xpdf_state.path())
         .env("PLEB_NO_HOME_CEF", "1")
@@ -621,7 +589,7 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
         }
     });
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let jar_json = r#"{"cookies":[{"name":"sid","value":"secret","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}],"origins":[]}"#;
     let pin = pleb::auth::storage_state::CookieDomainPin::parse("localhost").unwrap();
     let jar = pleb::auth::storage_state::PinnedCookieJar::from_json_bytes(jar_json.as_bytes(), pin)
@@ -836,7 +804,7 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
 
 #[test]
 fn offline_nested_pdf_section_retains_only_its_page_label_and_body() {
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let stream = "BT /F1 10 Tf 60 720 Td (Unrelated introductory prose.) Tj 0 -40 Td /F1 16 Tf (2.2 Types) Tj 0 -32 Td /F1 10 Tf (A set of 10) Tj /F1 7 Tf 4 Ts (10) Tj 0 Ts /F1 10 Tf ( records.) Tj 0 -12 Td (Many ter-) Tj 0 -12 Td (abytes of data.) Tj ET\n";
     let pdf = assemble_pdf(&[
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
@@ -866,7 +834,7 @@ fn offline_nested_pdf_section_retains_only_its_page_label_and_body() {
 
 #[test]
 fn offline_pdf_ligatures_are_searchable_and_filename_titles_fall_back() {
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let stream = concat!(
         "BT /F1 20 Tf 60 740 Td (The Google File System) Tj ET\n",
         "BT /F1 10 Tf 60 690 Td (The system oZers a consistent interface for reading and writing files.) Tj ET\n"
@@ -903,7 +871,7 @@ fn offline_pdf_ligatures_are_searchable_and_filename_titles_fall_back() {
 
 #[test]
 fn offline_spanning_code_fence_preserves_literal_page_and_section() {
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 >>".into(),
@@ -965,7 +933,7 @@ fn wave1_pdf_outline_and_structured_data_strip_esc_osc_c1_without_residue() {
     };
 
     // 1. Supervised PDF extraction with ESC CSI, OSC 52, C1 CSI, C1 OSC, and literal `[31m` in /Outlines title.
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let stream = "BT /F1 12 Tf 72 720 Td (Body prose on page one.) Tj ET\n";
     let outline_title_hex = encode_pdf_utf16be_hex(
         "\x1b[31mChapter 1\x1b[0m \x1b]52;c;ZGF0YQ==\x07\u{009B}32mOverview\u{009B}0m \u{009D}0;spoof\u{009C}Literal [31m",
@@ -1257,7 +1225,7 @@ fn wave2_additive_json_distillation_envelopes_hoisting_epochs_html_and_inverses(
 #[test]
 fn shared_pdf_reader_binds_pages_to_source_without_certifying_misses() {
     use std::os::unix::fs::PermissionsExt;
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     let input = state.path().join("sample.pdf");
     let exe = state.path().join("reader");
     let pdf = build_minimal_text_pdf(&["Native first page", "Native second page"]);
@@ -1319,7 +1287,7 @@ fn shared_pdf_reader_binds_pages_to_source_without_certifying_misses() {
 
 #[test]
 fn native_pdf_search_leaves_inline_images_and_annotations_unresolved() {
-    let state = common::TempStateDir::new();
+    let state = TempStateDir::new();
     for (extra, tag) in [
         (" /Annots [6 0 R]", ""),
         ("", "BI /W 1 /H 1 /BPC 8 /CS /RGB ID abc EI\n"),

@@ -1,3 +1,5 @@
+#[path = "mcp_and_cef_tests/cancellation.rs"]
+mod cancellation;
 mod common;
 
 use common::{

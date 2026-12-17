@@ -2,8 +2,7 @@
 //! ephemeral HTTP backends, `Set-Cookie` rotation, anonymous `robots.txt`,
 //! zero `state_dir` touch, private staging, diagnostic redaction, and crawl).
 
-mod common;
-use common::TempStateDir;
+use crate::common::{self, TempStateDir};
 use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::crawl::{crawl, CrawlOptions};

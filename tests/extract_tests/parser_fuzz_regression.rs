@@ -5,9 +5,7 @@
 //! focus/outline, and pure-safe PDF parsing) with hand-crafted adversarial edge cases and
 //! seeded deterministic byte mutations to guarantee zero panics and bounded runtime.
 
-mod common;
-
-use common::build_minimal_text_pdf;
+use crate::common::build_minimal_text_pdf;
 use pleb::evidence::citation::{CitationHandle, CitationLocator, SnippetCitation};
 use pleb::extract::data::{extract_structured_data, DataFormat};
 use pleb::extract::feed::extract_feed;

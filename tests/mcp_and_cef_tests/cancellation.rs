@@ -1,8 +1,6 @@
 #![cfg(unix)]
 
-mod common;
-
-use common::{initialize_request, send_rpc, TempStateDir};
+use crate::common::{self, initialize_request, send_rpc, TempStateDir};
 use pleb::context::{McpProfile, RuntimeConfig, RuntimeContext};
 use pleb::mcp::serve_io;
 use serde_json::{json, Value};

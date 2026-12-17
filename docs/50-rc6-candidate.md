@@ -41,7 +41,7 @@ file descriptor until exec. Closing the original descriptor leaves a window
 where executing the script can fail with `ETXTBSY`. The [test helper](../tests/common/mod.rs)
 pipes the bytes to `tee`, waits for it to exit successfully and then marks
 the private script executable. The test process never holds a writable
-descriptor for the script. The [MCP cancellation test](../tests/mcp_cancellation.rs)
+descriptor for the script. The [MCP cancellation test](../tests/mcp_and_cef_tests/cancellation.rs)
 uses the same helper. There is no renderer launch retry.
 
 ### Startup diagnostics
@@ -177,7 +177,7 @@ documentation, manifests, bundled skills and data.
 | Linux x86_64 via Rosetta | 1,158 | 1,161 | 0 | 5 |
 
 Each count sums 25 top-level targets and excludes nested worker output.
-Each suite passed all 11 [cancellation tests](../tests/mcp_cancellation.rs),
+Each suite passed all 11 [cancellation tests](../tests/mcp_and_cef_tests/cancellation.rs),
 17 offline CEF tests, 28 search tests and the existing typed-error check.
 The scan's [coverage limits](44-post-rc5-engineering-roadmap.md) remain.
 Formatting, Clippy with warnings denied, rustdoc and Rust 1.92 all-target
