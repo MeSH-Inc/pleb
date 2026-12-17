@@ -91,6 +91,14 @@ The diagnostic runs nine answerable tasks with the original query and a paraphra
 
 Six absent literals and six present controls on otherwise complete documents run through both CLI and MCP. Credit an absence only when the structured outcome and warning identify it. Credit a positive control only if the actual literal is visible without an erroneous warning. Neither score measures whether an agent ultimately abstains.
 
+### Evidence across byte caps
+
+```bash
+python3 -B bench/task_eval/focus_budgets.py --pleb-bin ./target/release/pleb
+```
+
+This check runs each original query and paraphrase on CLI and MCP at 3,200, 4,000, 5,000, 6,000 and 8,000 bytes. It pins the fixture digest and checks the returned evidence at every cap. The Rust case also checks that the stabilization version belongs to `clear_poison` and the panic condition belongs to `into_inner`. The command exits nonzero on any missing fact, wrong association, forbidden marker or invalid response. All 180 checks come from the same nine tasks. Use the paired gate below to measure the full response cost in tokens.
+
 ## Paired offline gate
 
 Use two pinned executables and one checkout of this harness. Set `BASE` and `CANDIDATE` to absolute binary paths. The commands below run from the repository root with Python 3.11+ and a cached tokenizer. Only the loopback fixture server is needed during evaluation.

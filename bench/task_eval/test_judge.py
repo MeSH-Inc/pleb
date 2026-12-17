@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import evaluate
+from focus_budgets import mutex_evidence
 
 
 TABLE = r"""| Engine | p50 Latency | p99 Latency | Throughput |
@@ -39,6 +40,20 @@ class JudgeTests(unittest.TestCase):
                 "pleb_focus_cli", [task], "https://fixture.test", "pleb", 4000,
                 SimpleNamespace(count=len))
         return report["tasks"][0]
+
+    def test_mutex_facts_belong_to_the_right_method(self):
+        valid = """#### pub fn [clear_poison](#clear_poison)(&self)
+1.77.0
+
+##### pub fn into_inner(self) -> LockResult<T> > Errors
+If another user of this mutex panicked while holding the mutex, then this call
+will return an error containing the underlying data instead."""
+        self.assertTrue(mutex_evidence(valid))
+        for extra in ["#### Other method\n1.77.0", "1.77.0-preview"]:
+            self.assertFalse(mutex_evidence(valid.replace("1.77.0", extra)))
+        self.assertFalse(mutex_evidence(valid.replace("> Errors", "> Examples")))
+        self.assertFalse(mutex_evidence(valid.replace("If another", "##### replace > Errors\nIf another")))
+        self.assertFalse(mutex_evidence(valid.replace("underlying data", "provided value")))
 
     def test_supported_controls(self):
         for task, body in [(self.table, TABLE), (self.change, CHANGE),
