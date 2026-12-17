@@ -1106,6 +1106,21 @@ Crawl returns pages and map returns discovered URLs. Both can report document le
 
 ## Testing and Design Documents
 
+### Optimized local builds
+
+Use the optional `preview` profile when you need an optimized CLI during development.
+It inherits the release settings and uses ThinLTO and eight codegen units for pleb
+to speed up rebuilds at the cost of a larger executable.
+
+```bash
+cargo build --profile preview --features cronet --locked
+./target/preview/pleb --version
+```
+
+Omit `--features cronet` for the default HTTP/1.1 transport. When testing the
+daemon, use a separate `--state-dir` because the build ID does not distinguish
+profiles. Keep the regular release profile for installation and packaging.
+
 ### Verification Commands
 
 During development, select the test target as well as the test name. This keeps Cargo from linking unrelated integration binaries after a source change.

@@ -89,3 +89,12 @@ opt-level = 3
 
 [profile.release.package.hayro-syntax]
 opt-level = 3
+
+# Optimized local builds. Installs and packaging stay on the release profile.
+[profile.preview]
+inherits = "release"
+lto = "thin"
+
+[profile.preview.package.pleb]
+codegen-units = 8
+strip = "symbols"
