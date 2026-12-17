@@ -676,7 +676,7 @@ pub(super) fn focused_projection_with_source(
         // Rank by the cost of delivering the hit, including any breadcrumb. Keep
         // the original BM25 scores for the weak-tail and omission decisions.
         let mut utility = scores.clone();
-        let grammar = all_literals.is_empty() && query_terms.iter().any(|s| s == "grammar");
+        let grammar = all_literals.is_empty() && query_terms.iter().any(|s| grammar_term(s));
         // Keep the strongest keyword hit first. Questions can lead with a
         // compact definition, or with the requested formal grammar.
         let keep = if question || grammar {
@@ -3962,9 +3962,13 @@ fn definition_excerpt(text: &str, allowance: usize) -> Option<Cow<'_, str>> {
     (end + '…'.len_utf8() <= allowance).then(|| Cow::Owned(format!("{}…", &text[..end])))
 }
 
+fn grammar_term(term: &str) -> bool {
+    matches!(term, "grammar" | "syntax")
+}
+
 // Use the parsed opening fence, never a language name inside an example.
 fn grammar_start(body: &str, terms: &[String]) -> Option<usize> {
-    let generic = terms.iter().any(|term| term == "grammar");
+    let generic = terms.iter().any(|term| grammar_term(term));
     cmark::code_block_ranges(body).into_iter().find_map(|span| {
         let tag = span.lang.split_whitespace().next()?;
         (span.is_closed()
@@ -4071,7 +4075,7 @@ fn compress_blocks(
         && literals.is_empty()
         && query_terms
             .iter()
-            .any(|t| t == "grammar" || is_grammar_tag(t))
+            .any(|t| grammar_term(t) || is_grammar_tag(t))
     {
         if let Some(start) = grammar_start(body, query_terms).filter(|_| {
             phrase_span_for_mode_with_refs(body, phrase.as_deref(), markdown, defined_refs)
@@ -6263,6 +6267,8 @@ fn focus_grammar_requires_a_matching_closed_fence() {
     }
     let body = "```bnf\nold\n```\n\n~~~EBNF\nnew\n~~~";
     assert_eq!(grammar_start(body, &terms), Some(0));
+    assert_eq!(grammar_start(body, &scoring_terms("syntax")), Some(0));
+    assert_eq!(grammar_start(body, &scoring_terms("encoding")), None);
     assert_eq!(
         grammar_start(body, &scoring_terms("ebnf")),
         body.find("~~~")

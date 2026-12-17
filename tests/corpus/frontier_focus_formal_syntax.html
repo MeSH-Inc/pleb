@@ -1,0 +1,12 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://docs.example.com/frames","content_type":"text/html","variants":[{"name":"syntax","focus":"What is the formal syntax for a packet header? Explain how flags are encoded and when to reject duplicate options.","max_bytes":340,"maximum_output_bytes":340,"require_balanced_fences":true,"expected_substrings":["header = flags length *option","same tag occurs twice"]}]} -->
+<main><h1>Frame protocol</h1>
+<h2>Duplicate options and encoded flags</h2>
+<p>Packet captures can display duplicate options. The header view defaults to encoded flags.</p>
+<p>To view a packet header, select its row. The inspector can also display flags in a separate window. Duplicate options appear in arrival order.</p>
+<h2>Packet header layout</h2>
+<p>Flags are encoded as one octet.</p>
+<pre><code class="language-abnf">header = flags length *option</code></pre>
+<p>Reject a frame if the same tag occurs twice.</p>
+<p>The reserved octet is always zero. Senders can reuse the buffer once a frame is on the wire. Readers consume bytes in network order and return the number of bytes consumed.</p>
+<p>Implementations may impose stricter limits on the size of variable length fields when operating with limited memory.</p>
+<h2>Tools</h2><p>Consult the release manual for more information about capture modes.</p></main>
