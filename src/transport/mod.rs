@@ -673,10 +673,16 @@ pub(crate) fn shared_native_root_store() -> Result<Arc<rustls::RootCertStore>> {
     Ok(ROOT_STORE.get().map(Arc::clone).unwrap_or(arc_store))
 }
 
+static HTTP1_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+
+/// Returns the cached HTTP/1.1 TLS config if already initialized, without loading native roots.
+pub(crate) fn cached_http1_tls_config() -> Option<Arc<rustls::ClientConfig>> {
+    HTTP1_TLS_CONFIG.get().map(Arc::clone)
+}
+
 /// Process-wide cached `rustls::ClientConfig` for HTTP/1.1 clients.
 pub(crate) fn shared_http1_tls_config() -> Result<Arc<rustls::ClientConfig>> {
-    static TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    if let Some(cfg) = TLS_CONFIG.get() {
+    if let Some(cfg) = HTTP1_TLS_CONFIG.get() {
         return Ok(Arc::clone(cfg));
     }
 
@@ -689,8 +695,8 @@ pub(crate) fn shared_http1_tls_config() -> Result<Arc<rustls::ClientConfig>> {
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let arc_cfg = Arc::new(cfg);
-    let _ = TLS_CONFIG.set(Arc::clone(&arc_cfg));
-    Ok(TLS_CONFIG.get().map(Arc::clone).unwrap_or(arc_cfg))
+    let _ = HTTP1_TLS_CONFIG.set(Arc::clone(&arc_cfg));
+    Ok(HTTP1_TLS_CONFIG.get().map(Arc::clone).unwrap_or(arc_cfg))
 }
 
 /// Process-wide cached `rustls::ClientConfig` for `wss://` CDP WebSocket connections.
@@ -713,7 +719,7 @@ pub(crate) fn shared_cdp_tls_config() -> Result<Arc<rustls::ClientConfig>> {
 }
 
 fn build_http1_client(proxy: ProxyPolicy) -> Result<http1::Http1Client> {
-    let builder = http1::Http1Client::builder(shared_http1_tls_config()?)
+    let builder = http1::Http1Client::builder_lazy()
         .user_agent(chrome_user_agent())
         .redirect_policy(http1::RedirectPolicy::None)
         .proxy_policy(proxy);

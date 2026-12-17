@@ -580,7 +580,7 @@ impl ResolvedProxyPolicy {
 
 #[derive(Clone)]
 pub struct Http1Client {
-    tls_config: Arc<rustls::ClientConfig>,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
     user_agent: String,
     default_headers: HeaderMap,
     proxy_policy: Arc<ResolvedProxyPolicy>,
@@ -598,9 +598,23 @@ impl Http1Client {
         self.proxy_policy.for_url(url).is_some()
     }
 
+    #[cfg(test)]
     pub fn builder(tls_config: Arc<rustls::ClientConfig>) -> Http1ClientBuilder {
         Http1ClientBuilder {
-            tls_config,
+            tls_config: Some(tls_config),
+            user_agent: String::new(),
+            default_headers: HeaderMap::new(),
+            proxy_policy: crate::transport::ProxyPolicy::Direct,
+            redirect_policy: RedirectPolicy::None,
+            default_timeout: None,
+        }
+    }
+
+    /// Creates a builder that initializes the shared native TLS root store lazily on the first
+    /// HTTPS hop (off the async executor) so plain `http://` requests pay zero root-store cost.
+    pub fn builder_lazy() -> Http1ClientBuilder {
+        Http1ClientBuilder {
+            tls_config: None,
             user_agent: String::new(),
             default_headers: HeaderMap::new(),
             proxy_policy: crate::transport::ProxyPolicy::Direct,
@@ -647,7 +661,7 @@ impl Http1Client {
 }
 
 pub struct Http1ClientBuilder {
-    tls_config: Arc<rustls::ClientConfig>,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
     user_agent: String,
     default_headers: HeaderMap,
     proxy_policy: crate::transport::ProxyPolicy,
@@ -1140,12 +1154,22 @@ async fn dial_tcp_host(
 async fn wrap_tls(
     tcp: TcpStream,
     host: &str,
-    tls_config: &Arc<rustls::ClientConfig>,
+    client: &Http1Client,
     deadline: tokio::time::Instant,
 ) -> Result<TlsStream<TcpStream>, Http1Error> {
+    let tls_config = match client.tls_config.as_ref() {
+        Some(cfg) => Arc::clone(cfg),
+        None => match crate::transport::cached_http1_tls_config() {
+            Some(cfg) => cfg,
+            None => tokio::task::spawn_blocking(crate::transport::shared_http1_tls_config)
+                .await
+                .map_err(|e| Http1Error::Builder(format!("TLS init task failed: {e}")))?
+                .map_err(|e| Http1Error::Builder(e.to_string()))?,
+        },
+    };
     let server_name = ServerName::try_from(host.to_owned())
         .map_err(|_| Http1Error::Connect(format!("invalid TLS server name '{host}'")))?;
-    let connector = TlsConnector::from(Arc::clone(tls_config));
+    let connector = TlsConnector::from(tls_config);
     let rem = remaining_timeout(deadline)?;
     tokio::time::timeout(rem, connector.connect(server_name, tcp))
         .await
@@ -1166,7 +1190,7 @@ async fn dial_target(
         let tcp = dial_tcp_addrs(addrs, deadline).await?;
         return if target_https {
             Ok(HttpStream::Tls(Box::new(
-                wrap_tls(tcp, target_host, &client.tls_config, deadline).await?,
+                wrap_tls(tcp, target_host, client, deadline).await?,
             )))
         } else {
             Ok(HttpStream::Plain(tcp))
@@ -1177,7 +1201,7 @@ async fn dial_target(
         let tcp = dial_tcp_host(target_host, target_port, deadline).await?;
         return if target_https {
             Ok(HttpStream::Tls(Box::new(
-                wrap_tls(tcp, target_host, &client.tls_config, deadline).await?,
+                wrap_tls(tcp, target_host, client, deadline).await?,
             )))
         } else {
             Ok(HttpStream::Plain(tcp))
@@ -1192,7 +1216,7 @@ async fn dial_target(
             }
             http_proxy_connect(&mut tcp, proxy, target_host, target_port, deadline).await?;
             Ok(HttpStream::Tls(Box::new(
-                wrap_tls(tcp, target_host, &client.tls_config, deadline).await?,
+                wrap_tls(tcp, target_host, client, deadline).await?,
             )))
         }
         ProxyScheme::Https => {
@@ -1201,7 +1225,7 @@ async fn dial_target(
                 "send_single_hop rejects HTTPS targets through https:// proxies"
             );
             let tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
-            let proxy_tls = wrap_tls(tcp, &proxy.host, &client.tls_config, deadline).await?;
+            let proxy_tls = wrap_tls(tcp, &proxy.host, client, deadline).await?;
             Ok(HttpStream::Tls(Box::new(proxy_tls)))
         }
         ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
@@ -1209,7 +1233,7 @@ async fn dial_target(
             socks5_handshake(&mut tcp, proxy, target_host, target_port, deadline).await?;
             if target_https {
                 Ok(HttpStream::Tls(Box::new(
-                    wrap_tls(tcp, target_host, &client.tls_config, deadline).await?,
+                    wrap_tls(tcp, target_host, client, deadline).await?,
                 )))
             } else {
                 Ok(HttpStream::Plain(tcp))

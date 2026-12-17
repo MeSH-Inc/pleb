@@ -821,7 +821,7 @@ impl RuntimeContext {
             header::ACCEPT_ENCODING,
             header::HeaderValue::from_static("gzip, deflate"),
         );
-        let builder = Http1Client::builder(crate::transport::shared_http1_tls_config()?)
+        let builder = Http1Client::builder_lazy()
             .user_agent(concat!("pleb/", env!("CARGO_PKG_VERSION")))
             .default_headers(default_headers)
             .redirect_policy(RedirectPolicy::SameOrigin { max_hops: 5 })
