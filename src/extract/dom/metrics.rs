@@ -89,9 +89,29 @@ struct FormLoginState {
     has_visible_login_submit: bool,
 }
 
+// Script data blocks (e.g. JSON-LD) cannot hydrate a page. Keep the raw
+// script count for challenge detection, independent of this narrower signal.
+fn is_javascript(el: &Element) -> bool {
+    let ty = el.attr("type").unwrap_or_default().trim();
+    ty.is_empty()
+        || ty.eq_ignore_ascii_case("module")
+        || eq_any_ci(
+            ty,
+            &[
+                "text/javascript",
+                "application/javascript",
+                "text/ecmascript",
+                "application/ecmascript",
+                "application/x-javascript",
+            ],
+        )
+}
+
 #[derive(Default)]
 pub(super) struct TextMetricsScan {
     pub(super) script_count: usize,
+    pub(super) js_script_count: usize,
+    pub(super) has_sparse_busy_content: bool,
     pub(super) unhidden_visible_text_len: usize,
     pub(super) has_password_input: bool,
     pub(super) has_visible_password_input: bool,
@@ -206,6 +226,7 @@ fn walk_node_metrics(
             parent_acc_idx: usize,
             exits_form: bool,
             exits_button: bool,
+            busy_start: Option<usize>,
         },
     }
 
@@ -227,8 +248,15 @@ fn walk_node_metrics(
                 parent_acc_idx,
                 exits_form,
                 exits_button,
+                busy_start,
             } => {
                 if let Some(s) = scan.as_deref_mut() {
+                    // Count only visible bytes within this container. Neither
+                    // surrounding navigation nor a hidden drawer proves readiness.
+                    if let Some(start) = busy_start {
+                        s.has_sparse_busy_content |= s.unhidden_visible_text_len - start < 200
+                            && accumulators[acc_idx].code_bytes == 0;
+                    }
                     if exits_button {
                         if let Some(label) = s.button_stack.pop() {
                             if matches_login_label(&label) {
@@ -286,6 +314,7 @@ fn walk_node_metrics(
                         if tag == "script" {
                             if let Some(s) = scan.as_deref_mut() {
                                 s.script_count += 1;
+                                s.js_script_count += usize::from(is_javascript(el));
                             }
                             continue;
                         }
@@ -309,6 +338,7 @@ fn walk_node_metrics(
                         };
                         let mut exits_form = false;
                         let mut exits_button = false;
+                        let mut busy_start = None;
                         if let Some(s) = scan.as_deref_mut() {
                             if tag == "input" {
                                 if let Some(ty) = el.attr("type").map(str::trim) {
@@ -353,8 +383,22 @@ fn walk_node_metrics(
                                     }
                                 }
                             }
-                            if is_spa_root(el) {
+                            let spa_root = is_spa_root(el);
+                            if spa_root {
                                 s.spa_root_ids.push(node.id());
+                            }
+                            // Only a content container can hold up acquisition.
+                            // Ignore controls, hidden panels and site navigation.
+                            if !child_in_login_excluded
+                                && el
+                                    .attr("aria-busy")
+                                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                                && (spa_root
+                                    || is_main_landmark(el)
+                                    || matches!(tag, "table" | "tbody")
+                                    || has_role_token(el, &["tabpanel", "grid", "table"]))
+                            {
+                                busy_start = Some(s.unhidden_visible_text_len);
                             }
                         }
 
@@ -372,6 +416,7 @@ fn walk_node_metrics(
                             parent_acc_idx,
                             exits_form,
                             exits_button,
+                            busy_start,
                         });
                         let closed_details =
                             scan.is_some() && tag == "details" && el.attr("open").is_none();

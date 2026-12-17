@@ -1480,13 +1480,7 @@ async fn fetch_attached_cdp(
 }
 
 fn static_reveal_can_escalate(error: &FetchError) -> bool {
-    matches!(
-        error,
-        FetchError::Blocked {
-            reason: BlockReason::EdgeWafBlock | BlockReason::OriginForbidden,
-            ..
-        }
-    )
+    matches!(error, FetchError::Blocked { reason, .. } if reason.allows_browser_fallback())
 }
 
 async fn fetch_navigated_with_links(

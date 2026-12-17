@@ -1836,12 +1836,17 @@ async fn acquire_page_inner(
             })
         }
         ResponseClassification::Blocked { status, reason } => {
-            if reason == BlockReason::CookieWall {
+            if !reason.allows_browser_fallback() {
+                let detail = match reason {
+                    BlockReason::CookieWall => "cookies required",
+                    BlockReason::LoginWall => "sign-in required",
+                    _ => reason.as_str(),
+                };
                 return Err(FetchError::Blocked {
                     url: final_url,
                     status,
                     reason,
-                    detail: format_block_detail("cookies required", &diagnostics),
+                    detail: format_block_detail(detail, &diagnostics),
                 });
             }
             let render_failure = |backend: &str, err: FetchError| FetchError::Blocked {

@@ -16,6 +16,10 @@ pub enum BlockReason {
 }
 
 impl BlockReason {
+    pub(crate) fn allows_browser_fallback(self) -> bool {
+        matches!(self, Self::EdgeWafBlock | Self::OriginForbidden)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CloudflareChallenge => "cloudflare_challenge",
@@ -275,7 +279,8 @@ fn classify_body(
             let m = parsed
                 .get_or_insert_with(|| dom::ParsedHtml::parse(body))
                 .text_metrics();
-            if m.prose_bytes >= 600 && m.unhidden_visible_text_len >= 200 {
+            if !m.has_pending_content && m.prose_bytes >= 600 && m.unhidden_visible_text_len >= 200
+            {
                 if is_login_wall(&m, parsed.as_ref(), requested_url, final_url) {
                     return ResponseClassification::Blocked {
                         status,
@@ -315,14 +320,14 @@ fn classify_body(
                     reason: "HTTP 203 proof-of-work or browser challenge interstitial".to_string(),
                 };
             }
-            if let Some(reason) = detect_js_shell_with_parsed(body, None, parsed, rendered) {
-                return ResponseClassification::JavaScriptShell { reason };
-            }
             if is_login_wall(&m, parsed.as_ref(), requested_url, final_url) {
                 return ResponseClassification::Blocked {
                     status,
                     reason: BlockReason::LoginWall,
                 };
+            }
+            if let Some(reason) = detect_js_shell_with_parsed(body, None, parsed, rendered) {
+                return ResponseClassification::JavaScriptShell { reason };
             }
             if m.prose_bytes < 300
                 && parsed
@@ -361,7 +366,11 @@ fn classify_body(
             let m = parsed
                 .get_or_insert_with(|| dom::ParsedHtml::parse(body))
                 .text_metrics();
-            if !cookie_wall && m.prose_bytes >= 600 && m.unhidden_visible_text_len >= 200 {
+            if !cookie_wall
+                && !m.has_pending_content
+                && m.prose_bytes >= 600
+                && m.unhidden_visible_text_len >= 200
+            {
                 if is_login_wall(&m, parsed.as_ref(), requested_url, final_url) {
                     return ResponseClassification::Blocked {
                         status,
@@ -420,21 +429,25 @@ fn classify_body(
                 reason: BlockReason::CookieWall,
             };
         }
+        // A visible login wall takes precedence over an app mount point.
+        // Preserve the no-DOM fast path for plain JavaScript prompt pages.
+        if lower.contains("<input") || is_login_redirect(requested_url, final_url) {
+            let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
+            if is_login_wall(&doc.text_metrics(), Some(doc), requested_url, final_url) {
+                return ResponseClassification::Blocked {
+                    status,
+                    reason: BlockReason::LoginWall,
+                };
+            }
+        }
         if let Some(reason) = detect_js_shell_with_parsed(body, Some(&lower), parsed, rendered) {
             return ResponseClassification::JavaScriptShell { reason };
         }
-
         let metrics = metrics_if_large.unwrap_or_else(|| {
-            let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
-            doc.text_metrics()
+            parsed
+                .get_or_insert_with(|| dom::ParsedHtml::parse(body))
+                .text_metrics()
         });
-
-        if is_login_wall(&metrics, parsed.as_ref(), requested_url, final_url) {
-            return ResponseClassification::Blocked {
-                status,
-                reason: BlockReason::LoginWall,
-            };
-        }
         if metrics.prose_bytes < 300 {
             let title = parsed.as_ref().and_then(dom::ParsedHtml::title);
             if title.as_deref().is_some_and(is_soft_404_title) {
@@ -1005,11 +1018,17 @@ fn detect_js_shell_with_parsed(
     }
     let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
     let metrics = doc.text_metrics();
+    // A remaining busy panel is still incomplete after rendering. A heading
+    // or an unrelated paragraph in the main landmark cannot prove hydration.
+    if metrics.has_pending_content {
+        return Some("visible content region is still aria-busy".into());
+    }
     let effective_visible = metrics
         .visible_text_len
         .min(metrics.unhidden_visible_text_len);
-    let empty_shell = (effective_visible == 0 && metrics.script_count >= 1)
-        || (effective_visible < 200 && (metrics.has_empty_spa_root || metrics.script_count >= 3));
+    let empty_shell = (effective_visible == 0 && metrics.js_script_count >= 1)
+        || (effective_visible < 200
+            && (metrics.has_empty_spa_root || metrics.js_script_count >= 3));
     if lower.is_none() && (!empty_shell || rendered) {
         signal = find_signal();
     }
@@ -1031,13 +1050,86 @@ fn detect_js_shell_with_parsed(
     }
     Some(format!(
         "empty SPA shell (visible_text_len={}, scripts={}, empty_root={})",
-        effective_visible, metrics.script_count, metrics.has_empty_spa_root
+        effective_visible, metrics.js_script_count, metrics.has_empty_spa_root
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_regions_require_visible_sparse_content_and_javascript() {
+        let classify = |body: &str| classify_response(200, true, body);
+        let chrome = "surrounding material ".repeat(50);
+        let panel = r#"<div role="tabpanel" aria-busy="TRUE">Loading the selected file</div>"#;
+        for busy in [
+            panel.to_owned(),
+            format!("<main aria-busy=true>Report<div hidden>{chrome}</div></main>"),
+            "<section role=main aria-busy=true>Preparing…</section>".into(),
+            "<table><tbody aria-busy=true></tbody></table>".into(),
+        ] {
+            let html =
+                format!("<header>{chrome}</header>{busy}<script type=module>void 0</script>");
+            assert!(matches!(
+                classify(&html),
+                ResponseClassification::JavaScriptShell { .. }
+            ));
+            assert!(matches!(
+                classify_rendered_html(
+                    200,
+                    None,
+                    "https://example.com",
+                    &html,
+                    &DiagnosticHeaders::default(),
+                    &mut None
+                ),
+                ResponseClassification::JavaScriptShell { .. }
+            ));
+        }
+        for content in [
+            format!("<aside>{panel}</aside>"),
+            format!("<section hidden>{panel}</section>"),
+            format!("<details><summary>More</summary>{panel}</details>"),
+            format!("<nav>{panel}</nav>"),
+            format!("<main aria-busy=true>{chrome}</main>"),
+            "<main aria-busy=false>Already loaded</main>".into(),
+            "<button aria-busy=true>Save</button>".into(),
+            "<pre>&lt;main aria-busy=true&gt;</pre>".into(),
+        ] {
+            let html = format!("<h1>Release notes</h1>{content}<script src='/ui.js'></script>");
+            assert_eq!(classify(&html), ResponseClassification::Ok, "{content}");
+        }
+        assert_eq!(
+            classify(&format!(
+                "{panel}<script type='application/json'>{{}}</script>"
+            )),
+            ResponseClassification::Ok
+        );
+        let challenge = format!("{panel}<script src='/ui.js'></script><h1>Prove your humanity</h1>Complete the challenge below");
+        assert!(matches!(
+            classify(&challenge),
+            ResponseClassification::Challenge { .. }
+        ));
+    }
+
+    #[test]
+    fn busy_panel_survives_large_html_fast_path_and_resolves_only_when_ready() {
+        let html = format!("<main><p>{}</p><section role=tabpanel aria-busy=true>Loading</section></main><script>{}</script>",
+            "Related published report. ".repeat(40), " ".repeat(LARGE_HTML_CLASSIFY_THRESHOLD));
+        assert!(matches!(
+            classify_response(200, true, &html),
+            ResponseClassification::JavaScriptShell { .. }
+        ));
+        assert_eq!(
+            classify_response(
+                200,
+                true,
+                &html.replace("aria-busy=true", "aria-busy=false")
+            ),
+            ResponseClassification::Ok
+        );
+    }
 
     #[test]
     fn sorry_interstitial_precedes_rate_limit() {

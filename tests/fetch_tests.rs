@@ -2409,6 +2409,10 @@ async fn spawn_escalation_origin_server() -> String {
                     .unwrap_or("/");
                 let resp = match path {
                     "/unmounted" => http_response("200 OK", "text/html", UNMOUNTED_HTML),
+                    "/busy-tab" => http_response("200 OK", "text/html",
+                        include_bytes!("corpus/frontier_busy_tab_report.html")),
+                    "/sign-in-required" => http_response("200 OK", "text/html",
+                        include_bytes!("corpus/frontier_login_before_shell.html")),
                     "/blocked-page" => http_response(
                         "403 Forbidden",
                         "text/html",
@@ -2540,6 +2544,55 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch() {
     .unwrap();
     assert_eq!(js_esc.strategy, "cdp");
     assert!(js_esc.escalated);
+
+    // A plain HTTP 200 can contain a partial page. Do not certify absence
+    // or teach a successful strategy until the requested panel is ready.
+    let partial = fetch_document(
+        &js_ctx,
+        &format!("{origin}/busy-tab"),
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            extract: ExtractOptions {
+                find: Some("8192 rows".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        partial.content_outcome,
+        pleb::policy::ContentOutcome::IncompleteShell
+    );
+    let search = partial.find_result.unwrap();
+    assert!(!search.complete && !search.certified_absent);
+    assert!(js_ctx.site_cache.get(&key("busy-tab")).is_none());
+    let hydrated = fetch_document(
+        &js_ctx,
+        &format!("{origin}/busy-tab"),
+        &FetchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(hydrated.escalated && hydrated.content.contains("Hydrated article body"));
+    assert_eq!(
+        js_ctx.site_cache.get(&key("busy-tab")).unwrap().strategy,
+        "cdp"
+    );
+
+    let wall = fetch_document(
+        &js_ctx,
+        &format!("{origin}/sign-in-required"),
+        &FetchOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        wall.block_reason(),
+        Some(pleb::policy::BlockReason::LoginWall)
+    );
+    assert!(js_ctx.site_cache.get(&key("sign-in-required")).is_none());
 
     // 3. Challenge fast-fail exits with FetchError::Challenge without bypassing via CDP.
     let chal_dir = TempStateDir::new();
