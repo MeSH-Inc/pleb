@@ -643,6 +643,17 @@ impl RuntimeContext {
             // so Cronet never fails open and the daemon wire protocol needs zero churn.
             TransportClient::new_http1_with_policy(self.config.proxy.clone(), self.config.timeout)?
         } else {
+            // Only the daemon owns a persistent Cronet cache. A standalone CLI
+            // and an MCP server may overlap even when both use --no-daemon.
+            let standalone = || {
+                #[cfg(feature = "cronet")]
+                return TransportClient::new_ephemeral_direct_with_policy(
+                    ProxyPolicy::Direct,
+                    self.config.timeout,
+                );
+                #[cfg(not(feature = "cronet"))]
+                TransportClient::new_http1_with_policy(ProxyPolicy::Direct, self.config.timeout)
+            };
             #[cfg(unix)]
             if self.config.use_daemon {
                 TransportClient::new_daemon(
@@ -654,26 +665,10 @@ impl RuntimeContext {
                 )
                 .with_daemon_executable(self.config.daemon_executable.clone())
             } else {
-                let data_dir = self.config.state_dir.join("data");
-                ensure_private_dir(&data_dir)?;
-                ensure_cache_dir_tag(&data_dir);
-                TransportClient::new_direct_with_policy(
-                    &data_dir,
-                    ProxyPolicy::Direct,
-                    self.config.timeout,
-                )?
+                standalone()?
             }
             #[cfg(not(unix))]
-            {
-                let data_dir = self.config.state_dir.join("data");
-                ensure_private_dir(&data_dir)?;
-                ensure_cache_dir_tag(&data_dir);
-                TransportClient::new_direct_with_policy(
-                    &data_dir,
-                    ProxyPolicy::Direct,
-                    self.config.timeout,
-                )?
-            }
+            standalone()?
         };
         let client = Arc::new(client);
         *guard = Some(Arc::clone(&client));
