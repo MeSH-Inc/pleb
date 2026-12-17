@@ -1,6 +1,6 @@
 # 54 — Local Usage Ledger and `pleb stats`
 
-Status: in implementation on `main` (2026-12-16).
+Status: implemented (shipped in `v1.0.0-rc.8`, 2026-12-16).
 
 ## 1. Problem
 

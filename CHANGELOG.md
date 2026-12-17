@@ -6,9 +6,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.0.0-rc.8] - 2026-12-16
+
+The eighth release candidate adds the local zero-telemetry usage ledger and redacted recent-failure diagnostics (`pleb stats`), fixes extraction and evidence-search defects surfaced by SREP09 ([docs/53-srep09-and-pre-ga-diagnostics.md](docs/53-srep09-and-pre-ga-diagnostics.md)), removes experimental WebMCP and CDP AXTree surfaces ahead of `1.0.0`, and decomposes `src/extract/dom.rs` behind semantic property fuzz oracles.
+
 ### Added
 
-- **Local usage ledger & `pleb stats` (`docs/54`)**: Added a zero-dependency, strictly local daily usage ledger under `<state_dir>/stats/` (`journal.jsonl` shared-lock `O_APPEND` writes lazily compacted into `YYYY-MM.json` daily rollups; durable across `pleb session clear`; zero URLs/queries/credentials persisted; completely skipped during authenticated `--storage-state` / `--cookie-header` runs) and the synchronous `pleb stats` CLI command (`--since`, `--month`, `--daily`, `--section`, `--provider`, `--refresh`, `--json`, and `pleb stats reset [--before YYYY-MM]`) reporting search provider weighted credits, Exa `lite`/`auto` spend, burn rate vs. budgets, fetch cache hit rate, browser escalation rescue rate, byte/token compression, typed blocks/errors, crawl/map/extract/evidence activity, and `<state_dir>` storage footprint.
+- **Local usage ledger & `pleb stats` ([docs/54-usage-ledger-and-stats.md](docs/54-usage-ledger-and-stats.md))**: Added a zero-dependency, strictly local daily usage ledger under `<state_dir>/stats/` (`journal.jsonl` shared-lock `O_APPEND` writes lazily compacted into `YYYY-MM.json` monthly rollups; durable across `pleb session clear`; strictly skipped during authenticated `--storage-state` / `--cookie-header` runs) and the synchronous `pleb stats` CLI command (`--since`, `--month`, `--daily`, `--section`, `--provider`, `--refresh`, `--json`, and `pleb stats reset [--before YYYY-MM]`). Reports per-provider search requests, weighted credits, Exa `lite`/`auto` spend, burn rate vs. budgets, fetch cache hit rate, browser escalation rescue rate, byte/token compression, crawl/map/extract/evidence activity, and physical-block-clamped `<state_dir>` disk footprint.
+- **Granular failure counters, bounded redacted failure log, and opt-out config**: Split fetch error counters into typed buckets (`cef_unavailable`, `cdp_unavailable`, `http_401`/`403`/`404`/`4xx`/`5xx`, `rate_limited`, and every `TransportErrorKind` variant), added per-strategy failure counts and error maps for search providers and offline `extract`, and added a bounded 200-entry redacted recent-failure ring buffer (`<state_dir>/stats/failures.jsonl`, `0o600`, cleared by `pleb session clear` and `pleb stats reset [--failures]`, inspected via `pleb stats --failures [--limit N]` / `--section failures`) with persistent and env-var opt-out (`pleb stats config --failure-log on|host|off`, `PLEB_FAILURE_LOG=on|host|off`).
+- **Enclosing parent heading context in `--find`**: Surfaced the enclosing parent heading above matched subsection snippets in `--find` so nested reference matches (such as Rustdoc `impl` blocks) keep their parent context without extra fetches.
+- **Semantic property fuzz oracles**: Added targeted regression and property oracle tests (`tests/parser_fuzz_regression_tests.rs`) covering citations, cache merge invariants, `--find` completeness, and concealed HTML.
+
+### Changed
+
+- **Extraction and acquisition module decomposition**: Split `src/extract/dom.rs` into cohesive submodules (`src/extract/dom/`), broke `policy -> fetch` coupling, unified CEF probe discovery (`RuntimeConfig::probe_cef_renderer`), and replaced positional acquisition arguments with `AcquireRequest`.
+- **Compact evidence workflow in `SKILL.md`**: Documented the `evidence init -> capture/import -> outline/search/read --verify-blob -> verify/diff` workflow directly in `skills/pleb/SKILL.md` to eliminate repeated `--help` discovery churn.
+
+### Fixed
+
+- **SREP09 inline cross-reference & article-scope recovery**: Preserved repeated inline cross-reference anchors in running prose (preventing silent deletion of Sphinx/RFC/API cross-references) while deduplicating same-page fragment chrome, ignored detached pre-prune `baseline_root_id` in `--scope article`, enforced body-share guards on multi-article and non-H1 `<main>` landmarks with post-prune root fallback when pruning empties a non-body root, and demoted dot-leader TOC lines behind body passages in `pleb evidence search`.
+- **Accurate failed-escalation and sparse-file stats**: Propagated attempted `strategy` and `escalated` status on fetch errors so failed browser escalations count accurately against escalation rescue rate, and clamped `StorageFootprint` file sizes to physical allocated blocks so sparse Chromium cache files report real disk usage.
+- **Lazy native TLS root-store initialization in `http1`**: Deferred native root-certificate loading inside `Http1Client` until the first `https://` hop (off the async executor via `spawn_blocking`) and pre-warmed `ctx.http_client()` before per-search deadlines in `search_auto`, eliminating cold-start multi-second stalls on plain `http://` targets and preventing macOS Security.framework initialization from consuming short timeouts.
+
+### Removed
+
+- **WebMCP tool indexing & CDP AXTree format *(pre-1.0 breaking)***: Removed experimental WebMCP manifest/declarative tool extraction (`--tools`, `WebMcpToolDescriptor`, `ToolPolicy`, CDP `WebMCP.*`) and the CDP accessibility tree format (`--format axtree`, `Accessibility.getFullAXTree`, `src/extract/axtree.rs`), unifying `DocumentFormat` into `OutputFormat` and trimming ~4,100 lines ahead of `1.0.0`.
 
 ## [1.0.0-rc.7] - 2026-12-15
 
