@@ -319,6 +319,13 @@ impl ReadOnlyPdf {
         Ok((text, title))
     }
 
+    pub(super) fn page_has_annotations(&self, page_idx: usize) -> bool {
+        self.pdf
+            .pages()
+            .get(page_idx)
+            .is_some_and(|page| page.raw().contains_key(b"Annots"))
+    }
+
     pub(super) fn page_has_images(&self, page_idx: usize) -> bool {
         let Some(page) = self.pdf.pages().get(page_idx) else {
             return false;

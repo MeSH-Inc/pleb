@@ -14,6 +14,9 @@ use crate::extract::{floor_char_boundary, ExtractOptions, ExtractedDocument, Out
 use crate::fetch::{ContentOutcome, UnsupportedContentReason};
 use crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES;
 
+#[cfg(unix)]
+mod shared;
+
 pub const MAX_PDF_PAGES: usize = 200;
 pub const MAX_PDF_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub const PDF_EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -47,6 +50,7 @@ pub enum PdfWarningKind {
     OutputTruncated,
     PageCapExceeded,
     PartialPageErrors,
+    UnresolvedLayers,
     ImageOnly,
     NoExtractableText,
 }
@@ -63,6 +67,7 @@ impl PdfWarningKind {
             Self::PartialPageErrors => {
                 "one or more PDF pages could not be decoded and were omitted"
             }
+            Self::UnresolvedLayers => "PDF text is partial. Some visual content or annotations could not be checked.",
             Self::ImageOnly => {
                 "PDF appears to be image-only (scanned) with zero extractable text"
             }
@@ -441,6 +446,21 @@ async fn extract_pdf_worker(
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
+        #[cfg(unix)]
+        let outcome = match outcome {
+            Ok(native) => {
+                shared::read(
+                    &pdf_owned,
+                    &req_header,
+                    native,
+                    deadline,
+                    &mut res_tx,
+                    max_rss_bytes,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         let _ = res_tx.send(outcome);
     });
 
@@ -897,6 +917,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     let mut extracted_text_chars = 0usize;
     let mut failed_pages = 0usize;
     let mut has_unextracted_image_page = false;
+    let mut has_annotations = false;
     let mut page_starts = Vec::new();
 
     doc.learn_margins(pages_to_inspect);
@@ -916,10 +937,10 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             super::strip_concealed_unicode(&mut page_text);
         }
         let non_ws = page_text.chars().filter(|ch| !ch.is_whitespace()).count();
+        // A native layer does not cover images and annotations on the same page.
+        has_unextracted_image_page = has_unextracted_image_page || doc.page_has_images(page_idx);
+        has_annotations = has_annotations || doc.page_has_annotations(page_idx);
         if non_ws == 0 {
-            if !has_unextracted_image_page && doc.page_has_images(page_idx) {
-                has_unextracted_image_page = true;
-            }
             continue;
         }
         let trimmed = page_text.trim();
@@ -999,7 +1020,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             page_count,
             extracted_text_chars,
             truncated,
-            has_incomplete_pages: failed_pages > 0 || has_unextracted_image_page,
+            has_incomplete_pages: failed_pages > 0 || has_unextracted_image_page || has_annotations,
             outcome: Some(outcome),
             warning_kind,
             page_starts,

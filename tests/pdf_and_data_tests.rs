@@ -1252,3 +1252,91 @@ fn wave2_additive_json_distillation_envelopes_hoisting_epochs_html_and_inverses(
         html_doc.content
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn shared_pdf_reader_binds_pages_to_source_without_certifying_misses() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = common::TempStateDir::new();
+    let input = state.path().join("sample.pdf");
+    let exe = state.path().join("reader");
+    let pdf = build_minimal_text_pdf(&["Native first page", "Native second page"]);
+    let digest = sha256_hex(&pdf);
+    std::fs::write(&input, &pdf).unwrap();
+    let run = |hash: &str, second: usize, extra: &[&str]| {
+        let response = serde_json::json!({
+            "format":"pdf-engine-v1","sha256":hash,"page_count":2,"profile":"auto",
+            "certified_absent":false, "status":"ok",
+            "pages":[{"number":1,"text":"First\nline","issues":[]},{"number":second,"text":"Lemon tea $7.50","issues":[]}]
+        });
+        std::fs::write(
+            &exe,
+            format!("#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n{response}\nEOF\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .env("PLEB_HOME", state.path())
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env("PDF_ENGINE", &exe)
+            .args(["extract", "--json"])
+            .args(extra)
+            .arg(&input)
+            .output()
+            .unwrap()
+    };
+    let result = run(&digest, 2, &["--section", "Page 2"]);
+    assert!(result.status.success(), "{result:?}");
+    let parsed: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(
+        parsed["content"]
+            .as_str()
+            .unwrap()
+            .contains("Lemon tea $7.50"),
+        "{parsed}"
+    );
+    assert!(!parsed["content"].as_str().unwrap().contains("First"));
+    let missed = run(&digest, 2, &["--find", "Peach"]);
+    let parsed: serde_json::Value = serde_json::from_slice(&missed.stdout).unwrap();
+    assert_eq!(parsed["find_result"]["certified_absent"], false, "{parsed}");
+    assert!(!run("wrong", 2, &[]).status.success());
+    assert!(!run(&digest, 1, &[]).status.success());
+    std::fs::write(&input, build_encrypted_pdf()).unwrap();
+    assert!(!run(&sha256_hex(&build_encrypted_pdf()), 2, &[])
+        .status
+        .success());
+}
+
+#[test]
+fn native_pdf_search_leaves_inline_images_and_annotations_unresolved() {
+    let state = common::TempStateDir::new();
+    for (extra, tag) in [
+        (" /Annots [6 0 R]", ""),
+        ("", "BI /W 1 /H 1 /BPC 8 /CS /RGB ID abc EI\n"),
+    ] {
+        let stream = format!("BT /F1 12 Tf 72 720 Td (Some native text.) Tj ET\n{tag}");
+        let data=assemble_pdf(&[
+           "<< /Type /Catalog /Pages 2 0 R >>".into(),
+           "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+           format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R{extra} >>"),
+           format!("<< /Length {} >>\nstream\n{stream}endstream",stream.len()),
+           "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+           "<< /Type /Annot /Subtype /FreeText /Rect [20 40 80 90] /Contents (Filed) >>".into()
+        ], None);
+        let input = state.path().join("mixed.pdf");
+        std::fs::write(&input, data).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .env("PLEB_HOME", state.path())
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env_remove("PDF_ENGINE")
+            .args(["extract", "--json", "--find", "Filed"])
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let parsed: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(parsed["find_result"]["certified_absent"], false, "{parsed}");
+    }
+}
