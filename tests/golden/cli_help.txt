@@ -124,7 +124,10 @@ Options:
           Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers
 
       --raw
-          Write the raw response bytes, without extraction, to stdout or `--output`
+          Write raw response bytes to stdout or `--output`. With `--output PATH --json`, check the download and print its receipt
+
+      --expect-content-type <TYPE/SUBTYPE>
+          Require a matching media type on a raw file download (ignores response parameters)
 
       --stage
           Stage one fetched asset into `<state_dir>/artifacts/` and print its local path
@@ -347,6 +350,9 @@ Arguments:
           Input file path, or `-` to read stdin
 
 Options:
+      --expect-sha256 <SHA256>
+          Require this SHA-256 of the local bytes before extraction
+
       --max-entries <N>
           Maximum feed entries (default 50). Byte limits keep whole entries
 

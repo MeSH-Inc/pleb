@@ -42,6 +42,13 @@ async fn spawn_cli_test_server() -> String {
                         "text/html; charset=utf-8",
                         b"<html><head><title>App</title></head><body><div id=\"root\"></div><script src=\"/app.js\"></script><noscript>You need to enable JavaScript to run this app.</noscript></body></html>",
                     ),
+                    "/latest" => ("302 Found\r\nLocation: /levels", "text/plain", b""),
+                    "/levels" => ("200 OK", "text/csv; charset=utf-8", b"station,level_cm\nPine,14\n"),
+                    "/report.pdf" => ("200 OK", "text/html", include_str!("../corpus/frontier_report_signin.html").split_once('\n').unwrap().1.as_bytes()),
+                    "/partial" => ("206 Partial Content", "application/pdf", b"%PDF-1.7"),
+                    "/empty" => ("200 OK", "application/pdf", b""),
+                    "/wrong.csv" => ("200 OK", "text/csv", b"%PDF-1.7\nbinary"),
+                    "/fake.pdf" => ("200 OK", "application/pdf", b"not a document"),
                     "/blocked" => ("403 Forbidden", "text/html", b"Forbidden"),
                     "/missing" => ("404 Not Found", "text/plain", b"Not Found"),
                     "/file.pdf" => ("200 OK", "application/pdf", b"%PDF-1.7\nbinary"),
@@ -68,6 +75,200 @@ async fn spawn_cli_test_server() -> String {
     });
 
     format!("http://{}", addr)
+}
+
+#[tokio::test]
+async fn checked_download_binds_one_file_to_a_local_citation() {
+    let base = spawn_cli_test_server().await;
+    let state = TempStateDir::new();
+    let path = state.path().join("samples.csv");
+    let file = path.to_str().unwrap();
+    let bytes = b"station,level_cm\nPine,14\n";
+    let digest = pleb::sha256_hex(bytes);
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pleb"));
+        cmd.env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .arg("--state-dir")
+            .arg(state.path())
+            .arg("--json")
+            .args(args);
+        async move { cmd.output().await.unwrap() }
+    };
+    let url = format!("{base}/latest");
+    let final_url = format!("{base}/levels");
+    let saved = run(&[
+        "fetch",
+        "--no-daemon",
+        &url,
+        "--raw",
+        "-o",
+        file,
+        "--expect-content-type",
+        "Text/CSV",
+        "--expect-sha256",
+        &digest.to_uppercase(),
+    ])
+    .await;
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&saved.stdout).unwrap();
+    assert_eq!(receipt["url"], url);
+    assert_eq!(receipt["final_url"], final_url);
+    assert_eq!(receipt["status_code"], 200);
+    assert_eq!(receipt["content_type"], "text/csv; charset=utf-8");
+    assert_eq!(receipt["byte_count"], bytes.len());
+    assert_eq!(receipt["acquired_sha256"], digest);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(!state.path().join("evidence").exists());
+    #[cfg(feature = "cronet")]
+    assert!(!state.path().join("data").exists());
+
+    let extract = [
+        "extract",
+        file,
+        "--expect-sha256",
+        &digest,
+        "--find",
+        "Pine",
+    ];
+    let offline = run(&extract).await;
+    assert!(
+        offline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&offline.stdout).unwrap();
+    assert_eq!(doc["acquired_sha256"], digest);
+    assert!(doc["content"].as_str().unwrap().contains("Pine"));
+    assert!(!state.path().join("evidence").exists());
+
+    let import = [
+        "evidence",
+        "import",
+        "study",
+        file,
+        "--url",
+        &final_url,
+        "--content-type",
+        "text/csv",
+        "--expect-sha256",
+        &digest,
+    ];
+    fs::write(&path, b"").unwrap();
+    assert_eq!(run(&import).await.status.code(), Some(8));
+    fs::write(&path, b"station,level_cm\nPine,17\n").unwrap();
+    let offline = run(&extract).await;
+    assert_eq!(offline.status.code(), Some(8));
+    assert!(offline.stdout.is_empty());
+    let changed = run(&import).await;
+    assert_eq!(changed.status.code(), Some(8));
+    let error: serde_json::Value = serde_json::from_slice(&changed.stderr).unwrap();
+    assert_eq!(error["kind"], "digest_mismatch");
+    assert!(!state.path().join("evidence/study/manifest.json").exists());
+    fs::write(&path, bytes).unwrap();
+    let stored = run(&import).await;
+    assert!(
+        stored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stored.stderr)
+    );
+    let citation: serde_json::Value = serde_json::from_slice(&stored.stdout).unwrap();
+    assert_eq!(citation["origin_kind"], "local_import");
+    assert_eq!(citation["acquired_sha256"], digest);
+    let replay = run(&[
+        "evidence",
+        "read",
+        citation["citation"].as_str().unwrap(),
+        "--verify-blob",
+    ])
+    .await;
+    let read: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(read["provenance"]["final_url"], final_url);
+    assert_eq!(read["provenance"]["acquired_sha256"], digest);
+    assert_eq!(read["integrity"]["blob_verified"], true);
+    assert!(read["content"].as_str().unwrap().contains("14"));
+}
+
+#[tokio::test]
+async fn checked_download_rejects_substitution_before_replacing_the_file() {
+    let base = spawn_cli_test_server().await;
+    let state = TempStateDir::new();
+    let path = state.path().join("report.pdf");
+    fs::write(&path, b"keep").unwrap();
+    let fetch = |route: &str, flags: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pleb"));
+        cmd.env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .arg("--state-dir")
+            .arg(state.path())
+            .args(["fetch", "--no-daemon", "--raw", "-o"])
+            .arg(&path)
+            .arg(format!("{base}{route}"))
+            .args(flags);
+        cmd
+    };
+    for (route, extra, kind) in [
+        ("/report.pdf", vec![], "blocked"),
+        ("/fake.png", vec![], "unsupported_content_type"),
+        ("/fake.pdf", vec![], "unsupported_content_type"),
+        (
+            "/wrong.csv",
+            vec!["--expect-content-type", "text/csv"],
+            "unsupported_content_type",
+        ),
+        (
+            "/file.pdf",
+            vec!["--expect-content-type", "text/csv"],
+            "unsupported_content_type",
+        ),
+        ("/partial", vec![], "http_error"),
+        ("/empty", vec![], "unsupported_content_type"),
+        ("/js-shell", vec![], "unsupported_content_type"),
+        (
+            "/ok",
+            vec!["--expect-content-type", "application/pdf"],
+            "unsupported_content_type",
+        ),
+        (
+            "/file.pdf",
+            vec!["--expect-sha256", &"0".repeat(64)],
+            "digest_mismatch",
+        ),
+    ] {
+        let result = fetch(route, &extra).arg("--json").output().await.unwrap();
+        assert!(!result.status.success(), "{route}");
+        assert!(result.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(error["kind"], kind, "{route} {error}");
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+    }
+
+    // A type pin alone enables the checks without changing plain file output.
+    let pin = ["--expect-content-type", "application/pdf"];
+    let refused = fetch("/fake.pdf", &pin).output().await.unwrap();
+    assert_eq!(refused.status.code(), Some(5));
+    assert_eq!(fs::read(&path).unwrap(), b"keep");
+    let valid = fetch("/file.pdf", &pin).output().await.unwrap();
+    assert!(valid.status.success());
+    assert!(valid.stdout.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), b"%PDF-1.7\nbinary");
+
+    // Unchecked raw saves still support inspecting a mislabeled response.
+    let exact = fetch("/fake.pdf", &[]).output().await.unwrap();
+    assert!(exact.status.success());
+    assert_eq!(fs::read(&path).unwrap(), b"not a document");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3478,6 +3679,16 @@ async fn wave14_cli_digest_preflight_rejects_bad_hex_and_incompatible_modes() {
         vec!["--expect-sha256", "invalid", url],
         vec!["--expect-sha256", &digest, "--stage", url],
         vec!["--expect-sha256", &digest, "--raw", url],
+        vec!["--expect-content-type", "text/csv", "--raw", url],
+        vec!["--expect-content-type", "text/csv", "-o", "unused", url],
+        vec![
+            "--expect-content-type",
+            "text",
+            "--raw",
+            "-o",
+            "unused",
+            url,
+        ],
         vec!["--expect-sha256", &digest, url, url],
         vec!["--expect-sha256", &digest, "-"],
         vec!["--section", "", url],

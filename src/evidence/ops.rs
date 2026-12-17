@@ -365,6 +365,7 @@ pub struct ImportOptions {
     pub source: ImportSource,
     pub url: Option<String>,
     pub content_type: Option<String>,
+    pub expected_sha256: Option<Sha256Digest>,
     pub allow_mcp_exposure: bool,
     pub max_collection_bytes: Option<u64>,
 }
@@ -424,6 +425,23 @@ pub async fn import_local_snapshot(
             url_path,
         )?,
     };
+    fetch::verify_input_digest(&raw_bytes, options.expected_sha256.as_ref())?;
+    if raw_bytes.is_empty() {
+        return Err(EvidenceError::InvalidInput("empty import input".into()));
+    }
+    if recipe != ProjectionRecipe::Pdf {
+        if let Some(detected) =
+            extract::detect_evidence_binary_content(Some(content_type), &raw_bytes)
+        {
+            return Err(FetchError::UnsupportedContentType {
+                url: "local import".into(),
+                content_type: detected,
+                byte_count: raw_bytes.len(),
+                reason: UnsupportedContentReason::BinaryPayload,
+            }
+            .into());
+        }
+    }
     let mut projected = fetch::project_representation_offline(
         pdf_worker_executable,
         &raw_bytes,
@@ -529,9 +547,6 @@ fn read_import<'a>(
     const PREFIX_BYTES: u64 = 8 * 1024;
     let mut bytes = Vec::new();
     (&mut reader).take(PREFIX_BYTES).read_to_end(&mut bytes)?;
-    if bytes.is_empty() {
-        return Err(EvidenceError::InvalidInput("empty import input".into()));
-    }
     let content_type = explicit_content_type.unwrap_or_else(|| {
         fetch::infer_offline_content_type_for_bytes(extension, url_path, &bytes)
     });
@@ -555,18 +570,6 @@ fn read_import<'a>(
             limit_bytes: cap,
         }
         .into());
-    }
-    if recipe != ProjectionRecipe::Pdf {
-        if let Some(detected) = extract::detect_evidence_binary_content(Some(content_type), &bytes)
-        {
-            return Err(FetchError::UnsupportedContentType {
-                url: "local import".into(),
-                content_type: detected,
-                byte_count: bytes.len(),
-                reason: UnsupportedContentReason::BinaryPayload,
-            }
-            .into());
-        }
     }
     Ok((bytes, recipe, content_type))
 }

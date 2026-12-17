@@ -2196,6 +2196,7 @@ async fn evidence_mcp_enforces_collection_access_and_passage_pagination_offline(
                     source: ops::ImportSource::Path(input.clone()),
                     url: None,
                     content_type: None,
+                    expected_sha256: None,
                     allow_mcp_exposure: true,
                     max_collection_bytes: None,
                 },

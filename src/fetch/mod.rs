@@ -60,15 +60,30 @@ const MAX_SUBRESOURCE_BYTES: usize = 16 * 1024 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum UnsupportedContentReason {
     BinaryPayload,
+    DownloadTypeMismatch,
+    InvalidDownload,
+    IncompleteShell,
     EncryptedPdf,
     PdfWorkerTimeout,
     PdfParseError,
+}
+
+impl UnsupportedContentReason {
+    pub fn is_download_rejection(self) -> bool {
+        matches!(
+            self,
+            Self::DownloadTypeMismatch | Self::InvalidDownload | Self::IncompleteShell
+        )
+    }
 }
 
 impl std::fmt::Display for UnsupportedContentReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BinaryPayload => f.write_str("binary payload"),
+            Self::DownloadTypeMismatch => f.write_str("unexpected response media type"),
+            Self::InvalidDownload => f.write_str("empty or mislabeled download"),
+            Self::IncompleteShell => f.write_str("incomplete JavaScript shell"),
             Self::EncryptedPdf => f.write_str("encrypted PDF"),
             Self::PdfWorkerTimeout => f.write_str("PDF extraction timed out"),
             Self::PdfParseError => f.write_str("PDF parse error"),
@@ -90,6 +105,9 @@ fn format_unsupported_content(
     let url = diagnostic_path(url);
     let quoted = shell_quote(&url);
     match reason {
+        reason if reason.is_download_rejection() => format!(
+            "download rejected ({reason}, {ct}) on {url} ({byte_count} bytes)"
+        ),
         UnsupportedContentReason::BinaryPayload => format!(
             "unsupported binary content ({ct}) on {url} ({byte_count} bytes); save it with `pleb fetch --stage {quoted}`"
         ),
@@ -540,6 +558,17 @@ async fn extract_offline_inner(
     })
 }
 
+/// Check a pinned local file or stdin buffer before projecting or storing it.
+pub fn verify_input_digest(
+    bytes: &[u8],
+    expected: Option<&crate::arguments::Sha256Digest>,
+) -> Result<(), FetchError> {
+    if let Some(expected) = expected {
+        acquired_digest(bytes, Some(expected))?;
+    }
+    Ok(())
+}
+
 fn acquired_digest(
     bytes: &[u8],
     expected: Option<&str>,
@@ -775,6 +804,8 @@ pub async fn fetch_document_with_links(
 
 #[derive(Debug, Clone)]
 pub struct FetchRawResult {
+    /// Present only for a checked download.
+    pub acquired_sha256: Option<String>,
     pub bytes: Vec<u8>,
     pub url: String,
     pub final_url: String,
@@ -2052,6 +2083,62 @@ pub async fn fetch_raw(
     url: &str,
     respect_robots: bool,
 ) -> std::result::Result<FetchRawResult, FetchError> {
+    fetch_raw_with_checks(ctx, url, respect_robots, None).await
+}
+
+/// Checks applied to the same response that supplies the output bytes.
+#[derive(Debug, Default)]
+pub struct DownloadChecks<'a> {
+    pub expected_sha256: Option<&'a str>,
+    pub expected_content_type: Option<&'a str>,
+}
+
+impl DownloadChecks<'_> {
+    fn verify(&self, requested: &str, response: &HttpResponse) -> Result<String, FetchError> {
+        use crate::policy::ResponseClassification;
+
+        let reject = |reason| FetchError::UnsupportedContentType {
+            url: response.final_url.clone(),
+            content_type: response.content_type.clone(),
+            byte_count: response.body.len(),
+            reason,
+        };
+        if let Some(classification) = acquire::probe_classification(response, Some(requested))? {
+            if matches!(
+                classification,
+                ResponseClassification::JavaScriptShell { .. }
+            ) {
+                return Err(reject(UnsupportedContentReason::IncompleteShell));
+            }
+            if let Some(error) = acquire::classification_error(
+                response.final_url.clone(),
+                classification,
+                &response.diagnostics,
+            ) {
+                return Err(error);
+            }
+        }
+        let content_type = response.content_type.as_deref();
+        if let Some(expected) = self.expected_content_type {
+            let actual = extract::extract_mime(content_type);
+            if !actual.is_some_and(|ty| ty.eq_ignore_ascii_case(expected)) {
+                return Err(reject(UnsupportedContentReason::DownloadTypeMismatch));
+            }
+        }
+        let bytes = &response.body;
+        if bytes.is_empty() || !crate::artifacts::download_matches_type(content_type, bytes) {
+            return Err(reject(UnsupportedContentReason::InvalidDownload));
+        }
+        acquired_digest(bytes, self.expected_sha256)
+    }
+}
+
+pub async fn fetch_raw_with_checks(
+    ctx: &RuntimeContext,
+    url: &str,
+    respect_robots: bool,
+    checks: Option<DownloadChecks<'_>>,
+) -> Result<FetchRawResult, FetchError> {
     let start = Instant::now();
     let mut transport_name: Option<String> = None;
     let inner = async {
@@ -2096,13 +2183,14 @@ pub async fn fetch_raw(
             }
         }
 
-        if resp.status >= 400 || resp.status == 206 {
+        if resp.status >= 400 || resp.status == 206 || (checks.is_some() && resp.status != 200) {
             return Err(FetchError::HttpError {
                 url: resp.final_url,
                 status: resp.status,
             });
         }
 
+        let acquired_sha256 = checks.map(|check| check.verify(url, &resp)).transpose()?;
         ctx.site_cache.record(
             &crate::policy::SiteCache::key(&parsed),
             client.transport_name(),
@@ -2110,6 +2198,7 @@ pub async fn fetch_raw(
         );
 
         Ok(FetchRawResult {
+            acquired_sha256,
             bytes: resp.body,
             url: url.to_string(),
             final_url: resp.final_url,

@@ -598,6 +598,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     urls,
                     referer,
                     raw,
+                    expect_content_type,
                     stage,
                     output,
                     concurrency,
@@ -683,9 +684,16 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     "--stage cannot be combined with batch mode",
                 ));
             }
-            if raw && (json || batch_mode) {
+            let checked_download =
+                raw && (json || opts.expected_sha256.is_some() || expect_content_type.is_some());
+            if raw && batch_mode {
                 return Err(CliError::invalid_input(
-                    "--raw cannot be combined with batch mode or --json",
+                    "--raw cannot be combined with batch mode",
+                ));
+            }
+            if checked_download && output.is_none() {
+                return Err(CliError::invalid_input(
+                    "--raw with --json or download checks requires --output <path>",
                 ));
             }
             if batch_mode && output.is_some() {
@@ -779,11 +787,15 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
             if raw {
                 let url = &target_urls[0];
-                let res = fetch::fetch_raw(&ctx, url, respect_robots)
+                let checks = checked_download.then_some(fetch::DownloadChecks {
+                    expected_sha256: opts.expected_sha256.as_deref(),
+                    expected_content_type: expect_content_type.as_deref(),
+                });
+                let res = fetch::fetch_raw_with_checks(&ctx, url, respect_robots, checks)
                     .await
                     .map_err(|err| CliError::from_fetch_with_auth(err, ctx.is_authenticated()))?;
 
-                if !quiet {
+                if !quiet && !json {
                     eprintln!(
                         "Status: {} | Time: {}ms | Bytes: {}",
                         res.status_code,
@@ -792,7 +804,21 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     );
                 }
                 if let Some(ref path) = output {
-                    write_cli_output_file(path, &res.bytes, ctx.is_authenticated())?;
+                    write_cli_output_file(
+                        path,
+                        &res.bytes,
+                        checked_download || ctx.is_authenticated(),
+                    )?;
+                    if json {
+                        print_json(&serde_json::json!({
+                            "url": res.url,
+                            "final_url": res.final_url,
+                            "status_code": res.status_code,
+                            "content_type": res.content_type,
+                            "byte_count": res.bytes.len(),
+                            "acquired_sha256": res.acquired_sha256,
+                        }))?;
+                    }
                 } else {
                     std::io::stdout()
                         .write_all(&res.bytes)
@@ -1221,6 +1247,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             command_line:
                 ExtractCommandLine {
                     input,
+                    expected_sha256,
                     output,
                     max_input_bytes,
                     max_entries,
@@ -1264,6 +1291,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 .and_then(|p| (p != Path::new("-")).then(|| p.extension().and_then(|e| e.to_str())))
                 .flatten()
                 .map(|s| s.to_ascii_lowercase());
+            fetch::verify_input_digest(&raw_bytes, expected_sha256.as_ref())
+                .map_err(CliError::from_fetch)?;
             let initial_content_type = plan.content_type.clone().unwrap_or_else(|| {
                 fetch::infer_offline_content_type_for_bytes(
                     input_ext.as_deref(),

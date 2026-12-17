@@ -81,7 +81,12 @@ pub fn stage_artifact_in_dir(
         bail!("refusing to stage disguised HTML payload for {source_url}");
     }
 
-    verify_claimed_magic(declared_mime.as_deref(), magic, source_url)?;
+    if !matches_claimed_magic(declared_mime.as_deref(), magic) {
+        bail!(
+            "payload magic bytes do not match declared content-type {} for {source_url}",
+            declared_mime.as_deref().unwrap_or("unknown")
+        );
+    }
 
     let ext = magic
         .map(|(ext, _)| ext)
@@ -212,28 +217,34 @@ fn write_atomic_private(dir: &Path, final_path: &Path, bytes: &[u8]) -> Result<(
     Ok(())
 }
 
-fn verify_claimed_magic(
-    declared_mime: Option<&str>,
-    magic: Option<(&str, &str)>,
-    source_url: &Url,
-) -> Result<()> {
+/// Verify recognizable file signatures without parsing or rewriting the payload.
+pub(crate) fn download_matches_type(content_type: Option<&str>, bytes: &[u8]) -> bool {
+    use crate::extract;
+    let mime = extract::extract_mime(content_type);
+    if !extract::is_html_content_type(content_type)
+        && extract::has_positive_html_prefix(bytes, content_type)
+    {
+        return false;
+    }
+    let declared_text = mime.as_deref().is_some_and(|ty| {
+        ty.starts_with("text/") || matches!(ty, "application/json" | "application/xhtml+xml")
+    });
+    if declared_text {
+        return extract::detect_binary_content_full(content_type, bytes).is_none();
+    }
+    matches_claimed_magic(mime.as_deref(), detect_magic(bytes))
+}
+
+fn matches_claimed_magic(declared_mime: Option<&str>, magic: Option<(&str, &str)>) -> bool {
     let expected = match declared_mime {
         Some("image/png") => Some("png"),
         Some("image/jpeg" | "image/jpg") => Some("jpg"),
         Some("image/gif") => Some("gif"),
         Some("image/webp") => Some("webp"),
-        Some("application/pdf") => Some("pdf"),
+        Some("application/pdf" | "application/x-pdf") => Some("pdf"),
         _ => None,
     };
-    if let Some(exp) = expected {
-        if magic.map(|(ext, _)| ext) != Some(exp) {
-            bail!(
-                "payload magic bytes do not match declared content-type {} for {source_url}",
-                declared_mime.unwrap_or("unknown")
-            );
-        }
-    }
-    Ok(())
+    expected.is_none_or(|exp| magic.map(|(ext, _)| ext) == Some(exp))
 }
 
 /// Returns true if a `%PDF-` header marker appears within the leading 1,024 bytes

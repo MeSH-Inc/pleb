@@ -328,7 +328,7 @@ On Unix systems, `pleb` automatically starts a background transport daemon bound
 - Restarts automatically if the client binary's compile-time `PLEB_BUILD_ID` differs from the running daemon.
 - Exits automatically after `--daemon-idle-timeout` seconds of inactivity (default `300`).
 
-Pass `--no-daemon` (or set `PLEB_NO_DAEMON=1`) to run transport in-process. If a daemon already owns `<state_dir>`, `--no-daemon` refuses to share the same state directory until you stop the daemon (`pleb daemon stop`) or select an isolated `--state-dir`.
+Pass `--no-daemon` (or set `PLEB_NO_DAEMON=1`) to run transport in-process. Standalone Cronet engines disable their disk cache so concurrent CLI and MCP processes can share the state directory. The separate page cache still honors `--no-cache`. If a daemon already owns `<state_dir>`, `--no-daemon` refuses to share the same state directory until you stop the daemon (`pleb daemon stop`) or select an isolated `--state-dir`.
 
 ---
 
@@ -617,9 +617,34 @@ pleb map https://example.com --limit 100 --max-attempts 20
 
 ## Local Evidence Snapshots and Citations
 
-Both `pleb fetch` and `pleb evidence capture` accept `--expected-sha256` as an alias for `--expect-sha256`. Plain `pleb evidence read --verify-blob` reports successful verification on stderr.
+The CLI accepts `--expect-sha256` (alias `--expected-sha256`) on `fetch`, `extract`, `evidence capture` and `evidence import`. Plain `pleb evidence read --verify-blob` reports successful verification on stderr.
 
 `pleb evidence` stores immutable source bytes, clean Markdown, and provenance in explicit local collections under `<state_dir>/evidence/`. Directories use `0o700` and files use `0o600`. Collections survive `pleb session clear`. Fetch, extract, crawl, and map do not pin evidence automatically. Collection limits reject new writes when full, preserving existing citations.
+
+### Cite a saved file
+
+For an authorized download, save one response and keep its JSON receipt. Check the redirect destination before citing it. The following example uses `jq` and a CSV. Set `URL` to your source.
+
+```bash
+set -e
+receipt=$(pleb fetch "$URL" --raw -o data.csv --expect-content-type text/csv --json)
+printf '%s\n' "$receipt"
+digest=$(printf '%s\n' "$receipt" | jq -er .acquired_sha256)
+final=$(printf '%s\n' "$receipt" | jq -er .final_url)
+mime=$(printf '%s\n' "$receipt" | jq -er .content_type)
+pleb extract data.csv --expect-sha256 "$digest" --content-type "$mime" --url "$final" --find 'Pine'
+printf '\n'
+```
+
+To keep a durable citation, import explicitly and verify the returned handle. You can skip the extract step.
+
+```bash
+stored=$(pleb evidence import audit data.csv --expect-sha256 "$digest" --url "$final" --content-type "$mime" --json)
+handle=$(printf '%s\n' "$stored" | jq -er .citation)
+pleb evidence read "$handle" --verify-blob --json
+```
+
+A changed input fails with `digest_mismatch` (exit 8) before extraction or storage. The receipt identifies the downloaded edition. A trusted digest supplied on the original fetch also pins which edition can be saved. A local import stays `local_import` even with a URL. The URL supplies link context only. Public acquisition uses `evidence capture` and its own access checks. MCP can replay a citation in a collection with a read grant. Import there requires explicit `--allow-mcp-exposure`.
 
 ### Evidence CLI
 
@@ -628,7 +653,7 @@ Each subcommand accepts `--json`. Square brackets mark optional arguments. Repla
 ```text
 pleb evidence init <collection> [--max-bytes <N>] [--max-snapshots <N>] [--mcp-access <none|read-only|read-write>]
 pleb evidence capture <collection> <url> [--expect-sha256 <64-hex>] [--max-collection-bytes <N>]
-pleb evidence import <collection> <path|-> [--url <base>] [--content-type <mime>] [--max-collection-bytes <N>] [--allow-mcp-exposure]
+pleb evidence import <collection> <path|-> [--url <base>] [--content-type <mime>] [--expect-sha256 <64-hex>] [--max-collection-bytes <N>] [--allow-mcp-exposure]
 pleb evidence read <citation> [--offset <N>] [--max-bytes <N>] [--verify-blob]
 pleb evidence search <collection> <query> [--limit <N>] [--max-bytes <N>]
 pleb evidence diff <left> <right> [--reextract] [--max-bytes <N>]
@@ -747,7 +772,8 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | — | `url` | HTTP(S) URL | — | HTTP(S) URL. |
 | — | `urls` | list of HTTP(S) URL, `1..=10` items | — | Public URL batch. |
 | `--referer` | — | string | — | Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers. |
-| `--raw` | — | boolean | — | Write the raw response bytes, without extraction, to stdout or `--output`. |
+| `--raw` | — | boolean | — | Write raw bytes. With `--output PATH --json`, check the download and print its receipt. |
+| `--expect-content-type` | — | string | — | Require a matching media type on a raw file download (ignores response parameters). |
 | `--stage` | — | boolean | — | Stage one fetched asset into `<state_dir>/artifacts/` and print its local path. |
 | `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
@@ -782,7 +808,9 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--wait-for-selector` | `wait_for_selector` | string | — | CSS selector to await. |
 <!-- /pleb:reference -->
 
-- `--raw` writes the response bytes without extraction or host rewrites. It rejects extraction and projection flags including `--max-bytes`, `--json`, `--jsonl`, `--stage`, batch mode, and writing to a TTY without `-o`.
+- `--raw` writes response bytes without extraction or host rewrites. It rejects projection flags including `--max-bytes`, `--jsonl`, `--stage`, batch mode and output to a terminal. Use `--output PATH` for a file.
+- `--raw --output PATH --json` checks the response before atomic replacement and prints a receipt on stdout with `url`, `final_url`, `status_code`, `content_type`, `byte_count` and `acquired_sha256`. The digest covers the exact saved bytes. Keep receipts private when URLs contain sensitive parameters. There is no automatic evidence import.
+- Either `--expect-content-type TYPE/SUBTYPE` or `--expect-sha256 DIGEST` also enables checks for raw files without JSON. All three options require a file destination in raw mode. The type pin compares the declared media type case-insensitively, ignoring parameters. Set it when a specific type is required. Checked downloads require a nonempty HTTP 200 response and reject detected walls, shells, HTML disguised as another type and invalid PDF, PNG, JPEG, GIF or WebP signatures. These checks do not validate an entire file or establish source authenticity.
 - `--reveal` reveals hidden in-landmark panels: `tabs` (`[role="tabpanel"]`), `disclosures` (`[aria-expanded="false"]`), or `all`, up to 32 panels. Disclosures use `aria-controls` when present. Without it, a button can reveal one adjacent hidden or inert panel with at least 32 bytes of text in the same wrapper. Without scrolling or a selector wait, `--render auto` first tries static HTML and skips the browser when all requested gated panels are present and recoverable. Billing switches appear as read-only `switch` descriptors. Browser renders (`cef`, `cdp`) click controls inside `<main>`/`[role="main"]` before capture, skip navigation, form, authentication and destructive labels, and stop cleanly on navigation. `--render cronet`, `--no-navigate` and `pleb extract` rescue only panels already in the DOM.
 - In `--source auto`, a self-referential Markdown alternate permits one `Accept: text/markdown` request if negotiation has not already been tried. A Markdown response uses `markdown_negotiated`. Mirrors inherit missing title, author and publication date from HTML. Clean extraction removes JSON-LD script blocks outside code fences.
 - `--scroll` runs progressive downward viewport scrolls over CEF `v6-meta` or navigated CDP, with quiet-window waits and an early exit when the page stops growing.
@@ -826,6 +854,7 @@ pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 | `<INPUT>` | — | string | — | Input file path, or `-` to read stdin. |
 | — | `artifact_path` | string | — | File in `<state_dir>/artifacts`. |
 | — | `content` | string | — | Inline text, at most 1.5 MiB. |
+| `--expect-sha256` | — | 64 hex digits | — | Require this SHA-256 of the local bytes before extraction. |
 | `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
 | `--max-input-bytes` | — | integer `>= 1` | `16777216` | Maximum raw input bytes to read before rejecting the input. |
@@ -1040,7 +1069,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `2` | Blocked by origin (`403`/`429`/`503`, login/cookie wall), active anti-bot challenge, or `robots.txt` disallow (see `block_reason`) |
 | `3` | Origin HTTP `4xx`/`5xx` error (including low-prose soft-`404` HTML pages) |
 | `4` | Partial batch failure (some URLs succeeded and some failed) |
-| `5` | Unsupported binary content type in non-raw mode (re-run with `--stage` or `--raw --output <path>`) |
+| `5` | Unsupported content or a failed download type, signature or completeness check |
 | `6` | Usage, invalid or conflicting CLI flags/input, invalid URL, or invalid citation |
 | `7` | Timeout or retryable network/transport failure |
 | `8` | Integrity or digest mismatch (`--expect-sha256` / evidence blob), response/input size or budget limit exceeded, or unavailable/mismatched CEF or CDP renderer |

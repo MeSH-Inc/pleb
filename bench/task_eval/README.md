@@ -129,3 +129,15 @@ python3 -B bench/task_eval/compare.py "$out/retrieval-base.json" "$out/retrieval
 ```
 
 Both comparisons must pass. Each checks the complete expected case matrix and rejects duplicate IDs, mismatched contracts and estimated token counts. The task gate requires seven strategies at three budgets and both batch modes at 4,000 tokens. The retrieval gate compares the same default responses at all three caps. Explicit and literal controls stay at 4,000. A win cannot offset a loss on another ID. Exit 0 means no losses or new reported violations, 1 means a regression and 2 means an invalid comparison. Inspect the token totals including unsuccessful attempts. Follow [the meta-hillclimb protocol](../../docs/45-meta-hillclimb-protocol.md) before claiming an improvement.
+
+## Raw downloads and citation replay
+
+With the research panel’s prewarmed `o200k_base` tokenizer, run
+`python3 bench/task_eval/research/receipts.py --pleb-bin target/release/pleb --repeats 3`.
+Each JSON line counts stdout, stderr and MCP protocol output for one fresh session.
+The CLI saves and imports. MCP uses a read-only grant for replay. One source request
+is allowed after discovery, plus one explicit refresh for the stale catalogue pin.
+The gate compares bytes, MIME type, URLs, digest, local provenance, integrity flags
+and the reviewed passage. It also requires four unavailable sources to leave no file.
+The changing CSV’s first edition says 14 cm. Keep running the original research
+journey separately to test recovery to the second edition (17 cm).

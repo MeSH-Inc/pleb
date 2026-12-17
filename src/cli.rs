@@ -644,6 +644,19 @@ impl StorageStateArguments {
     }
 }
 
+fn parse_media_type(value: &str) -> Result<String, String> {
+    let token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+    };
+    match value.split_once('/') {
+        Some((ty, subtype)) if token(ty) && token(subtype) => Ok(value.to_ascii_lowercase()),
+        _ => Err("expected a media type such as application/pdf without parameters".into()),
+    }
+}
+
 /// Command-line-only arguments of `pleb fetch`.
 #[derive(clap::Args, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FetchCommandLine {
@@ -661,17 +674,20 @@ pub struct FetchCommandLine {
         long_help = "Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers"
     )]
     pub referer: Option<String>,
-    /// Write the raw response bytes, without extraction, to stdout or `--output`.
+    /// Write raw bytes. With `--output PATH --json`, check the download and print its receipt.
     #[arg(
         long,
         help = "Write raw bytes",
-        long_help = "Write the raw response bytes, without extraction, to stdout or `--output`",
+        long_help = "Write raw response bytes to stdout or `--output`. With `--output PATH --json`, check the download and print its receipt",
         conflicts_with_all = [
             "format", "scope", "reveal", "focus", "find", "sections", "outline", "offset",
-            "metadata_only", "max_bytes", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
+            "metadata_only", "max_bytes", "max_entries", "jsonl", "no_navigate", "scroll",
         ]
     )]
     pub raw: bool,
+    /// Require a matching media type on a raw file download (ignores response parameters).
+    #[arg(long, requires_all = ["raw", "output"], value_name = "TYPE/SUBTYPE", value_parser = parse_media_type)]
+    pub expect_content_type: Option<String>,
     /// Stage one fetched asset into `<state_dir>/artifacts/` and print its local path.
     #[arg(
         long,
@@ -735,6 +751,13 @@ pub struct ExtractCommandLine {
     /// Input file path, or `-` to read stdin.
     #[arg(value_name = "INPUT")]
     pub input: Option<PathBuf>,
+    /// Require this SHA-256 of the local bytes before extraction.
+    #[arg(
+        long = "expect-sha256",
+        alias = "expected-sha256",
+        value_name = "SHA256"
+    )]
+    pub expected_sha256: Option<crate::arguments::Sha256Digest>,
     /// Maximum feed entries (default 50). Byte limits keep whole entries.
     #[arg(long, value_name = "N")]
     pub max_entries: Option<Bounded<1, 10000>>,

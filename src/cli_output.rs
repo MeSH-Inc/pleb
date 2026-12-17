@@ -56,6 +56,11 @@ impl CliError {
         } else {
             match &err {
                 FetchError::HttpError { status: 404, .. } => crate::fetch::fetch_error_hint(&err),
+                FetchError::UnsupportedContentType { reason, .. }
+                    if reason.is_download_rejection() =>
+                {
+                    None
+                }
                 FetchError::UnsupportedContentType { .. } => Some(
                     "Use --stage to save this asset or --raw -o <path> to download the response.",
                 ),

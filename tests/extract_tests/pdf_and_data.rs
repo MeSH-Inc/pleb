@@ -221,7 +221,28 @@ async fn image_only_pdf_classifies_honestly_online_and_offline() {
     );
 
     let pdf_file = dir.path().join("scan.pdf");
-    std::fs::write(&pdf_file, &scan_pdf).unwrap();
+    let download = tokio::process::Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", dir.path())
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args([
+            "fetch",
+            "--no-daemon",
+            "--raw",
+            "--json",
+            "--expect-content-type",
+            "application/pdf",
+            "-o",
+        ])
+        .arg(&pdf_file)
+        .arg(format!("{base}/scan.pdf"))
+        .output()
+        .await
+        .unwrap();
+    assert!(download.status.success(), "{download:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&download.stdout).unwrap();
+    assert_eq!(receipt["acquired_sha256"], sha256_hex(&scan_pdf));
+    server.abort();
     let cli_out = Command::new(env!("CARGO_BIN_EXE_pleb"))
         .env("PLEB_HOME", dir.path())
         .env("PLEB_NO_HOME_CEF", "1")
@@ -230,6 +251,10 @@ async fn image_only_pdf_classifies_honestly_online_and_offline() {
             "--json",
             "extract",
             pdf_file.to_str().unwrap(),
+            "--expect-sha256",
+            receipt["acquired_sha256"].as_str().unwrap(),
+            "--find",
+            "Pine",
             "--url",
             "https://docs.example.com/scan.pdf",
         ])
@@ -243,8 +268,7 @@ async fn image_only_pdf_classifies_honestly_online_and_offline() {
         .as_str()
         .unwrap_or("")
         .contains("image-only"));
-
-    server.abort();
+    assert_eq!(parsed["find_result"]["certified_absent"], false);
 }
 
 #[tokio::test]
@@ -1256,7 +1280,11 @@ fn shared_pdf_reader_binds_pages_to_source_without_certifying_misses() {
             .output()
             .unwrap()
     };
-    let result = run(&digest, 2, &["--section", "Page 2"]);
+    let result = run(
+        &digest,
+        2,
+        &["--expect-sha256", &digest, "--section", "Page 2"],
+    );
     assert!(result.status.success(), "{result:?}");
     let parsed: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert!(
@@ -1267,7 +1295,7 @@ fn shared_pdf_reader_binds_pages_to_source_without_certifying_misses() {
         "{parsed}"
     );
     assert!(!parsed["content"].as_str().unwrap().contains("First"));
-    let missed = run(&digest, 2, &["--find", "Peach"]);
+    let missed = run(&digest, 2, &["--expect-sha256", &digest, "--find", "Peach"]);
     let parsed: serde_json::Value = serde_json::from_slice(&missed.stdout).unwrap();
     assert_eq!(parsed["find_result"]["certified_absent"], false, "{parsed}");
     assert!(
@@ -1302,13 +1330,14 @@ fn native_pdf_search_leaves_inline_images_and_annotations_unresolved() {
            "<< /Type /Annot /Subtype /FreeText /Rect [20 40 80 90] /Contents (Filed) >>".into()
         ], None);
         let input = state.path().join("mixed.pdf");
-        std::fs::write(&input, data).unwrap();
+        std::fs::write(&input, &data).unwrap();
         let result = Command::new(env!("CARGO_BIN_EXE_pleb"))
             .env("PLEB_HOME", state.path())
             .env("PLEB_NO_HOME_CEF", "1")
             .env("PLEB_NO_KEYCHAIN", "1")
             .env_remove("PDF_ENGINE")
             .args(["extract", "--json", "--find", "Filed"])
+            .args(["--expect-sha256", &sha256_hex(&data)])
             .arg(&input)
             .output()
             .unwrap();

@@ -60,6 +60,13 @@ pub struct EvidenceImportArguments {
     /// Input MIME type.
     #[arg(long)]
     pub content_type: Option<NonblankString>,
+    /// Require this SHA-256 of the local bytes before projection or storage.
+    #[arg(
+        long = "expect-sha256",
+        alias = "expected-sha256",
+        value_name = "SHA256"
+    )]
+    pub expected_sha256: Option<Sha256Digest>,
     /// Permit the import into a collection with MCP access.
     #[arg(long)]
     #[serde(default)]
@@ -82,6 +89,7 @@ impl EvidenceImportArguments {
                 source,
                 url: self.url.map(|url| url.to_string()),
                 content_type: self.content_type.map(NonblankString::into_string),
+                expected_sha256: self.expected_sha256,
                 allow_mcp_exposure: self.allow_mcp_exposure,
                 max_collection_bytes: self.max_collection_bytes.map(Bounded::get),
             },
