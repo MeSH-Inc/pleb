@@ -17,17 +17,25 @@ blocks/failures, crawl/map/extract/evidence activity, or local disk footprint.
 1. **Zero telemetry & zero phone-home:** Strictly local private storage under `<state_dir>/stats/`
    (`0700` dir, `0600` files). `pleb stats` is 100% offline by default; live usage-endpoint polling
    happens only when the user passes `--refresh`.
-2. **Zero sensitive data persisted:** The ledger never stores URLs, hostnames, search queries,
-   credentials, headers, or free-form error strings — only closed enum tags, provider/strategy
-   names, and integer counters.
+2. **Separated custody for aggregate counters vs. recent failure diagnostics:** Monthly rollups
+   (`YYYY-MM.json`) and `journal.jsonl` never store URLs, hostnames, search queries, credentials,
+   headers, or free-form error strings — only closed enum tags, provider/strategy names, and
+   integer counters. Recent failure diagnostics live separately in a bounded, redacted ring buffer
+   (`failures.jsonl`, max 200 entries, `0600`) that strips queries/fragments/userinfo (or full paths
+   in `host` mode), never logs search queries, local file paths, headers, or bodies, can be opted
+   out via `pleb stats config --failure-log off` or `PLEB_FAILURE_LOG=off`, and is wiped by both
+   `pleb session clear` and `pleb stats reset`.
 3. **Strict authenticated isolation:** When `RuntimeContext::is_authenticated()` is true
    (`--storage-state` or `--cookie-header`), `pleb` never reads, creates, or writes
-   `<state_dir>/stats/`.
-4. **Best-effort hot-path recording:** Ledger write failures are silently ignored (debug-logged)
-   and never fail or slow down `fetch`, `search`, `extract`, `crawl`, `map`, or `evidence`.
-5. **Durable across `pleb session clear`:** Like `search-budgets.json`, usage history survives
-   `pleb session clear`. Clearing or pruning history requires explicit `pleb stats reset`
-   (optionally `--before YYYY-MM`).
+   `<state_dir>/stats/` (neither aggregate counters nor `failures.jsonl`).
+4. **Best-effort hot-path recording:** Ledger and failure-log write failures are silently ignored
+   (debug-logged) and never fail or slow down `fetch`, `search`, `extract`, `crawl`, `map`, or
+   `evidence`.
+5. **Clear vs. durable boundaries:** Like `search-budgets.json`, aggregate usage rollups
+   (`YYYY-MM.json`) and `stats/config.json` survive `pleb session clear`, whereas `failures.jsonl`
+   (which holds visited origins/paths) is wiped by `pleb session clear`. Clearing or pruning
+   aggregate history requires explicit `pleb stats reset` (with optional `--before YYYY-MM` or
+   `--failures`).
 6. **CLI-only surface:** `pleb stats` (+ global `--json`) is exposed solely via the CLI, leaving
    the frozen `pleb mcp` tool catalog byte cap untouched.
 
@@ -46,6 +54,14 @@ Under `<state_dir>/stats/`:
 - `YYYY-MM.json` (`0600`): Monthly rollup files (`schema_version: 1`, `month: "YYYY-MM"`,
   `days: BTreeMap<"YYYY-MM-DD", DailyBucket>`). Each month file stays ~20–60 KiB regardless of
   request volume.
+- `failures.jsonl` (`0600`): Bounded recent-failure ring buffer (max `200` entries, trimmed
+  atomically when oversized). Each line stores timestamp, surface, operation (`fetch`/`search`/
+  `extract`/`crawl`/`map`), typed `kind`, optional HTTP `status`, `strategy`, `escalated`,
+  `timing_ms`, redacted `target` (`origin+path` in `on` mode, `origin` only in `host` mode,
+  `provider:<name>` for search, omitted for local-file extracts), and short single-line sanitized
+  `detail` (URLs/credentials/query strings scrubbed, capped at 180 chars).
+- `config.json` (`0600`, created only when explicitly configured): Persisted `failure_log` mode
+  (`on` | `host` | `off`), overridden by `PLEB_FAILURE_LOG`.
 
 ### Compaction and Read Path
 
@@ -100,8 +116,12 @@ pleb stats --since 7d --daily           # 7-day summary with day-by-day breakdow
 pleb stats --month 2026-12 --json       # exact UTC month as JSON
 pleb stats --section search --refresh   # refresh Tavily/Firecrawl usage + show search section
 pleb stats --provider exa               # filter search breakdown to one provider
-pleb stats reset                        # delete all usage ledger history
-pleb stats reset --before 2026-11       # prune monthly rollup files strictly before 2026-11
+pleb stats --failures --limit 20        # inspect newest 20 redacted failures
+pleb stats config                       # show effective failure-log setting & source
+pleb stats config --failure-log off     # opt out of recent failure logging (or `host` / `on`)
+pleb stats reset --failures             # clear only failures.jsonl (keep aggregate counters)
+pleb stats reset --before 2026-11       # prune monthly rollups & failures strictly before 2026-11
+pleb stats reset                        # delete all usage ledger history & failure log
 ```
 
 ## 6. Verification

@@ -250,6 +250,7 @@ async fn acquire_public_representation_for_evidence_inner(
                     expected_sha256: options.expected_sha256.as_deref(),
                     mode,
                 },
+                None,
             )
             .await?
             .into_handoff(request.url(), options.expected_sha256.as_deref())?

@@ -297,7 +297,7 @@ These apply to every subcommand, before or after its name.
   - For single-document MCP `pleb_fetch` and `pleb_extract`, `max_bytes` has a ceiling and default of `262144` content bytes with `Next-Offset` continuation. With `focus` and no explicit `max_bytes`, the default is `8000` bytes. Markdown fetches of at least 12,000 bytes with at least two headings emit a `Sections:` cue when unauthenticated.
 - `pleb setup [--target all|claude|codex] [--scope user|local|project] [--hooks redirect|fallback|none] [--skip-skill] [--force] [--remove] [--dry-run]` *(registers `pleb mcp`, Claude Code `WebFetch` hook — `redirect` by default, or `fallback`/`none` — and auto-refreshes unmodified managed `SKILL.md` copies into Claude Code and Codex)*
 - `pleb hook claude-webfetch --mode <redirect|fallback>` *(Claude Code `PreToolUse` `WebFetch` block on exit `2`, or `PostToolUseFailure` fallback hint on exit `0`)*
-- `pleb status [--json]`, `pleb stats [--since <WINDOW> | --month <YYYY-MM>] [--daily] [--section <all|search|fetch|crawl|evidence|storage>] [--provider <brave|tavily|serper|exa|firecrawl|searxng|duckduckgo>] [--refresh] [--json]`, `pleb stats reset [--before <YYYY-MM>]`, `pleb daemon <status|stop|run>`, `pleb session clear`, `pleb skill print [--json]`, `pleb skill install [--dir <PATH>] [--force]`
+- `pleb status [--json]`, `pleb stats [--since <WINDOW> | --month <YYYY-MM>] [--daily] [--section <all|search|fetch|crawl|evidence|storage|failures>] [--provider <brave|tavily|serper|exa|firecrawl|searxng|duckduckgo>] [--failures] [--limit <N>] [--refresh] [--json]`, `pleb stats config [--failure-log <on|host|off>]`, `pleb stats reset [--before <YYYY-MM> | --failures]`, `pleb daemon <status|stop|run>`, `pleb session clear`, `pleb skill print [--json]`, `pleb skill install [--dir <PATH>] [--force]`
 
 ## Local Evidence Snapshots and Citations
 
@@ -389,6 +389,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_NO_WEB_BOT_AUTH` | Disables Web Bot Auth request signing (`--no-web-bot-auth`). |
 | `PLEB_CDP_URL`, `PLEB_CDP_TIMEOUT`, `PLEB_PREFER_CDP` | Default WebSocket CDP endpoint, timeout seconds, and `--render auto` preference. |
 | `PLEB_NO_KEYCHAIN=1` | Disables macOS Keychain reads/writes (uses `<state_dir>/credentials.json` under `--storage auto`). |
+| `PLEB_FAILURE_LOG` | Overrides `stats/config.json` recent failure diagnostic log mode: `on` (origin+path without query/fragment, default), `host` (origin only), or `off` (disabled). |
 | `PLEB_CEF_RENDERER` | Explicit path to a `v6-meta` `pleb-renderer` binary. |
 | `PLEB_NO_HOME_CEF=1` | Disables fallback discovery of `~/.pleb/cef`. |
 | `PLEB_DAEMON_EXECUTABLE` | Explicit `pleb` executable path spawned for `daemon.sock`. |

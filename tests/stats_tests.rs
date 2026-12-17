@@ -223,7 +223,7 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
             )
         } else if first.contains("GET /page2 ") {
             (200, "text/html; charset=utf-8", vec![], page2_body.clone())
-        } else if first.contains("GET /blocked ") {
+        } else if first.contains("GET /blocked") {
             (
                 403,
                 "text/html",
@@ -265,8 +265,8 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
         .unwrap();
     assert!(hit_fetch.cached);
 
-    // Blocked fetch -> cloudflare_challenge error counted
-    let blocked_url = format!("{web_base}/blocked");
+    // Blocked fetch with secret query & fragment -> cloudflare_challenge counted + redacted in failure log
+    let blocked_url = format!("{web_base}/blocked?token=topsecret123#frag");
     assert!(fetch_document(&ctx, &blocked_url, &fetch_opts)
         .await
         .is_err());
@@ -421,32 +421,80 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
     assert!(text.contains("tavily"));
     assert!(text.contains("Daily breakdown"));
 
-    // Privacy check: NO URL, query text, or token may exist anywhere in `<state_dir>/stats/`.
+    // Privacy check:
+    // - Aggregate ledger files (`YYYY-MM.json`, `journal.jsonl`) MUST NOT contain URLs, hosts, tokens, or queries.
+    // - `failures.jsonl` MUST NOT contain query tokens, fragments, or search queries, while recording redacted failure diagnostics.
     for entry in std::fs::read_dir(state.path().join("stats")).unwrap() {
         let path = entry.unwrap().path();
         if path.is_file() {
+            let name = path.file_name().unwrap().to_string_lossy();
             let content = std::fs::read_to_string(&path).unwrap_or_default();
             assert!(
                 !content.contains("topsecret123"),
                 "leaked URL token in {path:?}"
             );
             assert!(
+                !content.contains("#frag"),
+                "leaked URL fragment in {path:?}"
+            );
+            assert!(
                 !content.contains("secret search term"),
                 "leaked search query in {path:?}"
             );
-            assert!(
-                !content.contains("127.0.0.1"),
-                "leaked hostname in {path:?}"
-            );
+            if name != "failures.jsonl" {
+                assert!(
+                    !content.contains("127.0.0.1"),
+                    "leaked hostname in aggregate ledger {path:?}"
+                );
+            }
         }
     }
 
-    // Durability check: `pleb session clear` MUST preserve `<state_dir>/stats/`!
+    // Verify `pleb stats --failures --json` and plain text inspect the redacted failures.
+    let fail_out = pleb_cmd(state.path())
+        .args(["stats", "--failures", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        fail_out.status.success(),
+        "pleb stats --failures failed: {}",
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let fail_json: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_json["failures"]["mode"], "on");
+    assert_eq!(fail_json["failures"]["stored"], 2);
+    let fail_entries = fail_json["failures"]["entries"].as_array().unwrap();
+    assert_eq!(fail_entries.len(), 2);
+    // Newest first: blocked fetch, then Brave 429 search provider failure.
+    assert_eq!(fail_entries[0]["op"], "fetch");
+    assert_eq!(fail_entries[0]["kind"], "cloudflare_challenge");
+    assert_eq!(fail_entries[0]["status"], 403);
+    assert_eq!(fail_entries[0]["target"], format!("{web_base}/blocked"));
+    assert_eq!(fail_entries[1]["op"], "search");
+    assert_eq!(fail_entries[1]["kind"], "rate_limited");
+    assert_eq!(fail_entries[1]["status"], 429);
+    assert_eq!(fail_entries[1]["target"], "provider:brave");
+
+    let fail_text = pleb_cmd(state.path())
+        .args(["stats", "--failures"])
+        .output()
+        .unwrap();
+    assert!(fail_text.status.success());
+    let fail_text_str = String::from_utf8_lossy(&fail_text.stdout);
+    assert!(fail_text_str.contains("Recent Failures"));
+    assert!(fail_text_str.contains("cloudflare_challenge"));
+    assert!(fail_text_str.contains("provider:brave"));
+
+    // Durability check: `pleb session clear` MUST wipe `failures.jsonl` while preserving `<state_dir>/stats/` rollups!
     let clear_out = pleb_cmd(state.path())
         .args(["session", "clear", "--json"])
         .output()
         .unwrap();
     assert!(clear_out.status.success());
+    assert!(
+        !state.path().join("stats/failures.jsonl").exists(),
+        "pleb session clear must remove failures.jsonl"
+    );
     let after_clear = query_stats(state.path(), &StatsQuery::default()).unwrap();
     assert_eq!(after_clear.search.as_ref().unwrap().total_credits, 10);
     assert_eq!(after_clear.fetch.as_ref().unwrap().stats.total, 4);
@@ -536,6 +584,7 @@ fn stats_cli_handles_empty_missing_state_reset_prune_and_invalid_args() {
         StatsEvent::SearchProvider {
             provider: "brave".into(),
             outcome: ProviderCallOutcome::Succeeded,
+            error_kind: None,
             credits: 5,
             exa_variant: None,
             paced_ms: 0,
@@ -599,7 +648,11 @@ fn stats_cli_handles_empty_missing_state_reset_prune_and_invalid_args() {
         vec!["stats", "--since", "bogus"],
         vec!["stats", "--month", "2026-13"],
         vec!["stats", "--section", "fetch", "--provider", "exa"],
+        vec!["stats", "--section", "failures", "--provider", "exa"],
+        vec!["stats", "--limit", "0"],
+        vec!["stats", "--limit", "201"],
         vec!["stats", "--since", "7d", "reset"],
+        vec!["stats", "--since", "7d", "config"],
         vec!["stats", "reset", "--before", "not-a-month"],
     ] {
         let res = pleb_cmd(state.path()).args(&bad).output().unwrap();
@@ -611,4 +664,274 @@ fn stats_cli_handles_empty_missing_state_reset_prune_and_invalid_args() {
             String::from_utf8_lossy(&res.stderr)
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failure_log_config_opt_out_host_mode_redaction_and_escalation_accounting() {
+    let state = TempStateDir::new();
+
+    let (web_base, web_task) = spawn_http_server(|req| {
+        let first = req.lines().next().unwrap_or_default();
+        if first.contains("GET /robots.txt ") {
+            (
+                200,
+                "text/plain",
+                vec![],
+                "User-agent: *\nAllow: /\n".into(),
+            )
+        } else if first.contains("GET /waf") {
+            (
+                403,
+                "text/html",
+                vec![("Server", "cloudflare")],
+                "<html><title>Access Denied</title><body>Forbidden by WAF</body></html>".into(),
+            )
+        } else {
+            (404, "text/plain", vec![], "not found".into())
+        }
+    })
+    .await;
+
+    // 1. Default config is `on` (source: default) without creating config.json.
+    let cfg_default = pleb_cmd(state.path())
+        .env_remove("PLEB_FAILURE_LOG")
+        .args(["stats", "config", "--json"])
+        .output()
+        .unwrap();
+    assert!(cfg_default.status.success());
+    let cfg_json: Value = serde_json::from_slice(&cfg_default.stdout).unwrap();
+    assert_eq!(cfg_json["failure_log"], "on");
+    assert_eq!(cfg_json["source"], "default");
+    assert!(!state.path().join("stats/config.json").exists());
+
+    // 2. Opt out via `pleb stats config --failure-log off`.
+    let opt_out = pleb_cmd(state.path())
+        .env_remove("PLEB_FAILURE_LOG")
+        .args(["stats", "config", "--failure-log", "off", "--json"])
+        .output()
+        .unwrap();
+    assert!(opt_out.status.success());
+    let opt_out_json: Value = serde_json::from_slice(&opt_out.stdout).unwrap();
+    assert_eq!(opt_out_json["failure_log"], "off");
+    assert_eq!(opt_out_json["source"], "config");
+
+    // Failing fetches (404 + explicit --render cef with CEF absent) still record sharper aggregate
+    // error kinds (`http_404`, `cef_unavailable`) and strategy failure counts, but MUST NOT write `failures.jsonl`.
+    let missing_url = format!("{web_base}/missing/secret-path?api_key=abc123#frag");
+    let f404 = pleb_cmd(state.path())
+        .env_remove("PLEB_FAILURE_LOG")
+        .args(["fetch", "--no-daemon", "--render", "cronet", &missing_url])
+        .output()
+        .unwrap();
+    assert!(!f404.status.success());
+
+    let fcef = pleb_cmd(state.path())
+        .env_remove("PLEB_FAILURE_LOG")
+        .args(["fetch", "--no-daemon", "--render", "cef", &missing_url])
+        .output()
+        .unwrap();
+    assert!(!fcef.status.success());
+    assert!(
+        !state.path().join("stats/failures.jsonl").exists(),
+        "failures.jsonl must not be created while failure_log=off"
+    );
+
+    let agg_out = pleb_cmd(state.path())
+        .env_remove("PLEB_FAILURE_LOG")
+        .args(["stats", "--section", "fetch", "--json"])
+        .output()
+        .unwrap();
+    assert!(agg_out.status.success());
+    let agg: Value = serde_json::from_slice(&agg_out.stdout).unwrap();
+    assert_eq!(agg["fetch"]["errors"]["http_404"], 1);
+    assert_eq!(agg["fetch"]["errors"]["cef_unavailable"], 1);
+    assert_eq!(agg["fetch"]["strategies"]["cef"]["failed"], 1);
+
+    // 3. Env override `PLEB_FAILURE_LOG=host` overrides persisted `off` and records origin-only (path stripped).
+    let fhost = pleb_cmd(state.path())
+        .env("PLEB_FAILURE_LOG", "host")
+        .args(["fetch", "--no-daemon", "--render", "cronet", &missing_url])
+        .output()
+        .unwrap();
+    assert!(!fhost.status.success());
+    let host_fail = pleb_cmd(state.path())
+        .env("PLEB_FAILURE_LOG", "host")
+        .args(["stats", "--failures", "--json"])
+        .output()
+        .unwrap();
+    assert!(host_fail.status.success());
+    let host_json: Value = serde_json::from_slice(&host_fail.stdout).unwrap();
+    assert_eq!(host_json["failures"]["mode"], "host");
+    assert_eq!(host_json["failures"]["source"], "env");
+    let entries = host_json["failures"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["kind"], "http_404");
+    assert_eq!(entries[0]["target"], web_base);
+    assert!(!entries[0]["target"].as_str().unwrap().contains("missing"));
+    assert!(!entries[0]["target"].as_str().unwrap().contains("abc123"));
+
+    // 4. `pleb session clear` clears `failures.jsonl` while preserving `stats/config.json` (`off`).
+    let cleared = pleb_cmd(state.path())
+        .env_remove("PLEB_FAILURE_LOG")
+        .args(["session", "clear", "--json"])
+        .output()
+        .unwrap();
+    assert!(cleared.status.success());
+    assert!(!state.path().join("stats/failures.jsonl").exists());
+    let cfg_after = pleb_cmd(state.path())
+        .env_remove("PLEB_FAILURE_LOG")
+        .args(["stats", "config", "--json"])
+        .output()
+        .unwrap();
+    let cfg_after_json: Value = serde_json::from_slice(&cfg_after.stdout).unwrap();
+    assert_eq!(cfg_after_json["failure_log"], "off");
+
+    // 5. Re-enable (`on`) and verify:
+    //    - `PLEB_FAILURE_LOG=off` suppresses recording even when config is `on`.
+    //    - Offline `pleb extract` binary failure records `extract.errors["unsupported_content"]` and logs no local file path.
+    let reenable = pleb_cmd(state.path())
+        .env_remove("PLEB_FAILURE_LOG")
+        .args(["stats", "config", "--failure-log", "on", "--json"])
+        .output()
+        .unwrap();
+    assert!(reenable.status.success());
+
+    let env_off = pleb_cmd(state.path())
+        .env("PLEB_FAILURE_LOG", "off")
+        .args(["fetch", "--no-daemon", "--render", "cronet", &missing_url])
+        .output()
+        .unwrap();
+    assert!(!env_off.status.success());
+    assert!(!state.path().join("stats/failures.jsonl").exists());
+
+    // Offline extract binary failure from a local file path -> path must NOT appear in failures.jsonl!
+    let secret_bin = state.path().join("private-salary-dump.bin");
+    std::fs::write(&secret_bin, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+    let ext_fail = pleb_cmd(state.path())
+        .env_remove("PLEB_FAILURE_LOG")
+        .args([
+            "extract",
+            "--content-type",
+            "image/png",
+            secret_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!ext_fail.status.success());
+
+    // 6. Failed browser escalation accounting: fake failing CEF renderer on WAF 403 -> escalated=1, escalated_succeeded=0.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_cef = state.path().join("fake-cef-fail.sh");
+        std::fs::write(
+            &fake_cef,
+            format!(
+                "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL={}\n# PLEB_RENDERER_SANDBOX={}\n# PLEB_RENDERER_POLICY={}\nexit 99\n",
+                pleb::transport::cef::EXPECTED_PROTOCOL,
+                pleb::transport::cef::EXPECTED_SANDBOX_CAPABILITY,
+                pleb::transport::cef::EXPECTED_POLICY_REVISION,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_cef, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            use_daemon: false,
+            cef_renderer_executable: Some(fake_cef),
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        let waf_url = format!("{web_base}/waf?secret=zzz");
+        let err = fetch_document(&ctx, &waf_url, &FetchOptions::default()).await;
+        assert!(err.is_err());
+    }
+
+    let final_stats = pleb_cmd(state.path())
+        .env_remove("PLEB_FAILURE_LOG")
+        .args(["stats", "--section", "all", "--failures", "--json"])
+        .output()
+        .unwrap();
+    assert!(final_stats.status.success());
+    let final_json: Value = serde_json::from_slice(&final_stats.stdout).unwrap();
+    assert_eq!(final_json["extract"]["errors"]["unsupported_content"], 1);
+    let fail_text = std::fs::read_to_string(state.path().join("stats/failures.jsonl")).unwrap();
+    assert!(
+        !fail_text.contains("private-salary-dump.bin"),
+        "extract failure must never leak local file path"
+    );
+    assert!(
+        !fail_text.contains("secret=zzz"),
+        "fetch failure must never leak query string"
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(final_json["fetch"]["escalated"], 1);
+        assert_eq!(
+            final_json["fetch"]["escalated_succeeded"]
+                .as_u64()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(final_json["fetch"]["escalation_rescue_rate_pct"], 0.0);
+        let newest = &final_json["failures"]["entries"][0];
+        assert_eq!(newest["op"], "fetch");
+        assert_eq!(newest["escalated"], true);
+        assert_eq!(newest["strategy"], "cef");
+        assert_eq!(newest["target"], format!("{web_base}/waf"));
+    }
+
+    // 7. `pleb stats reset --failures` clears only failures.jsonl while keeping aggregate counters and config.json.
+    let reset_f = pleb_cmd(state.path())
+        .env_remove("PLEB_FAILURE_LOG")
+        .args(["stats", "reset", "--failures", "--json"])
+        .output()
+        .unwrap();
+    assert!(reset_f.status.success());
+    let reset_f_json: Value = serde_json::from_slice(&reset_f.stdout).unwrap();
+    assert_eq!(reset_f_json["failures_cleared"], true);
+    assert_eq!(reset_f_json["cleared_all"], false);
+    assert!(!state.path().join("stats/failures.jsonl").exists());
+    assert!(state.path().join("stats/config.json").is_file());
+    let after_reset_f = query_stats(state.path(), &StatsQuery::default()).unwrap();
+    assert!(after_reset_f.fetch.as_ref().unwrap().stats.failed >= 3);
+
+    // 8. Authenticated failing fetch must never create or write stats/ or failures.jsonl.
+    let auth_state = TempStateDir::new();
+    let cookie_dir = TempStateDir::new();
+    let storage_file = cookie_dir.path().join("auth.json");
+    std::fs::write(
+        &storage_file,
+        r#"{"cookies":[{"name":"sid","value":"secret","domain":"localhost","path":"/"}]}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&storage_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let auth_404_url = format!("{}/missing", web_base.replace("127.0.0.1", "localhost"));
+    let auth_out = pleb_cmd(auth_state.path())
+        .env_remove("PLEB_FAILURE_LOG")
+        .args([
+            "fetch",
+            "--no-daemon",
+            "--render",
+            "cronet",
+            "--storage-state",
+            storage_file.to_str().unwrap(),
+            "--cookie-domain",
+            "localhost",
+            &auth_404_url,
+        ])
+        .output()
+        .unwrap();
+    assert!(!auth_out.status.success());
+    assert!(
+        !auth_state.path().join("stats").exists(),
+        "authenticated failing fetch must never create stats/ or failures.jsonl"
+    );
+
+    web_task.abort();
 }

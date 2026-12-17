@@ -480,19 +480,30 @@ pub async fn crawl(
                 timing_ms: res.timing_ms,
             },
         ),
-        Err(_) => crate::stats::record_for_context(
-            ctx,
-            crate::stats::StatsEvent::Crawl {
-                surface: ctx.config.caller_surface,
-                ok: false,
-                pages_crawled: 0,
-                pages_failed: 0,
-                urls_discovered: 0,
-                sitemaps_fetched: 0,
-                output_bytes: 0,
-                timing_ms: start.elapsed().as_millis() as u64,
-            },
-        ),
+        Err(err) => {
+            let timing_ms = start.elapsed().as_millis() as u64;
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::Crawl {
+                    surface: ctx.config.caller_surface,
+                    ok: false,
+                    pages_crawled: 0,
+                    pages_failed: 0,
+                    urls_discovered: 0,
+                    sitemaps_fetched: 0,
+                    output_bytes: 0,
+                    timing_ms,
+                },
+            );
+            crate::stats::record_traversal_failure_for_context(
+                ctx,
+                crate::stats::FailureOp::Crawl,
+                start_url,
+                "crawl_error",
+                err,
+                timing_ms,
+            );
+        }
     }
     result
 }
@@ -1301,17 +1312,28 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                 timing_ms: res.timing_ms,
             },
         ),
-        Err(_) => crate::stats::record_for_context(
-            ctx,
-            crate::stats::StatsEvent::Map {
-                surface: ctx.config.caller_surface,
-                ok: false,
-                urls_found: 0,
-                from_sitemap: 0,
-                pages_attempted: 0,
-                timing_ms: start.elapsed().as_millis() as u64,
-            },
-        ),
+        Err(err) => {
+            let timing_ms = start.elapsed().as_millis() as u64;
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::Map {
+                    surface: ctx.config.caller_surface,
+                    ok: false,
+                    urls_found: 0,
+                    from_sitemap: 0,
+                    pages_attempted: 0,
+                    timing_ms,
+                },
+            );
+            crate::stats::record_traversal_failure_for_context(
+                ctx,
+                crate::stats::FailureOp::Map,
+                start_url,
+                "map_error",
+                err,
+                timing_ms,
+            );
+        }
     }
     result
 }

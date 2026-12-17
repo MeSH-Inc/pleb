@@ -314,6 +314,8 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
             section,
             provider,
             refresh,
+            failures,
+            limit,
         } => {
             if refresh && action.is_none() {
                 SyncDispatch::Async(Box::new(Cli {
@@ -326,6 +328,8 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
                         section,
                         provider,
                         refresh,
+                        failures,
+                        limit,
                     },
                 }))
             } else {
@@ -338,6 +342,8 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
                     section,
                     provider,
                     refresh,
+                    failures,
+                    limit,
                     quiet,
                     json,
                 ))
@@ -560,11 +566,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             section,
             provider,
             refresh,
+            failures,
+            limit,
         } => {
             if action.is_some() || !refresh {
                 unreachable!("non-refresh stats commands are dispatched before runtime startup")
             }
-            let query = build_stats_query(since, month, daily, section, provider)?;
+            let query = build_stats_query(since, month, daily, section, provider, failures, limit)?;
             let ctx =
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
             search::refresh_stale_budgets(&ctx, &search::UsageEndpoints::default(), true).await;
@@ -1288,16 +1296,39 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             {
                 Ok(res) => res,
                 Err(err) => {
+                    let timing_ms = start.elapsed().as_millis() as u64;
+                    let (error_kind, detail) = match &err {
+                        fetch::OfflineExtractError::UnsupportedContent(msg) => {
+                            ("unsupported_content", msg.clone())
+                        }
+                        fetch::OfflineExtractError::Extract(e) => (
+                            if input_is_pdf {
+                                "pdf_extract_error"
+                            } else {
+                                "extract_error"
+                            },
+                            e.to_string(),
+                        ),
+                    };
                     pleb::stats::record_event(
                         &config.state_dir,
                         pleb::stats::StatsEvent::Extract {
                             surface: CallerSurface::Cli,
                             ok: false,
                             pdf: input_is_pdf,
+                            error_kind: Some(error_kind.to_string()),
                             raw_bytes: raw_byte_len,
                             output_bytes: 0,
-                            timing_ms: start.elapsed().as_millis() as u64,
+                            timing_ms,
                         },
+                    );
+                    pleb::stats::record_extract_failure(
+                        &config.state_dir,
+                        CallerSurface::Cli,
+                        error_kind,
+                        plan.url.as_ref().map(url::Url::as_str),
+                        &detail,
+                        timing_ms,
                     );
                     return Err(match err {
                         fetch::OfflineExtractError::UnsupportedContent(message) => CliError {
@@ -1338,6 +1369,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     surface: CallerSurface::Cli,
                     ok: true,
                     pdf: input_is_pdf || content_type.to_ascii_lowercase().contains("pdf"),
+                    error_kind: None,
                     raw_bytes: raw_byte_len,
                     output_bytes: content_bytes as u64,
                     timing_ms,
@@ -1609,6 +1641,8 @@ fn build_stats_query(
     daily: bool,
     section: Option<pleb::stats::StatsSection>,
     provider: Option<search::ConcreteProvider>,
+    failures: bool,
+    limit: Option<usize>,
 ) -> Result<pleb::stats::StatsQuery, CliError> {
     let window = match (since, month) {
         (Some(raw), None) => pleb::stats::StatsWindow::parse_since(&raw)
@@ -1622,8 +1656,23 @@ fn build_stats_query(
             ));
         }
     };
-    let effective_section = match (section, provider) {
-        (Some(sec), Some(_))
+    if let Some(n) = limit {
+        if n == 0 || n > pleb::stats::MAX_FAILURE_LOG_ENTRIES {
+            return Err(CliError::invalid_input(format!(
+                "--limit must be between 1 and {}",
+                pleb::stats::MAX_FAILURE_LOG_ENTRIES
+            )));
+        }
+    }
+    let wants_failures =
+        failures || limit.is_some() || matches!(section, Some(pleb::stats::StatsSection::Failures));
+    if provider.is_some() && matches!(section, Some(pleb::stats::StatsSection::Failures)) {
+        return Err(CliError::invalid_input(
+            "--provider can only be used with --section search or --section all",
+        ));
+    }
+    let effective_section = match (section, provider, wants_failures) {
+        (Some(sec), Some(_), _)
             if !matches!(
                 sec,
                 pleb::stats::StatsSection::All | pleb::stats::StatsSection::Search
@@ -1633,15 +1682,18 @@ fn build_stats_query(
                 "--provider can only be used with --section search or --section all",
             ));
         }
-        (Some(sec), _) => sec,
-        (None, Some(_)) => pleb::stats::StatsSection::Search,
-        (None, None) => pleb::stats::StatsSection::All,
+        (Some(sec), _, _) => sec,
+        (None, Some(_), _) => pleb::stats::StatsSection::Search,
+        (None, None, true) => pleb::stats::StatsSection::Failures,
+        (None, None, false) => pleb::stats::StatsSection::All,
     };
     Ok(pleb::stats::StatsQuery {
         window,
         daily,
         section: effective_section,
         provider: provider.map(|p| p.as_str().to_string()),
+        include_failures: wants_failures,
+        failure_limit: limit,
     })
 }
 
@@ -1670,52 +1722,102 @@ fn run_sync_stats(
     section: Option<pleb::stats::StatsSection>,
     provider: Option<search::ConcreteProvider>,
     refresh: bool,
+    failures: bool,
+    limit: Option<usize>,
     quiet: bool,
     json: bool,
 ) -> Result<ExitCode, CliError> {
-    if let Some(StatsAction::Reset { before }) = action {
-        if since.is_some()
-            || month.is_some()
-            || daily
-            || section.is_some()
-            || provider.is_some()
-            || refresh
-        {
-            return Err(CliError::invalid_input(
-                "query flags cannot be combined with `pleb stats reset`",
-            ));
-        }
-        let validated_before = match before.as_deref() {
-            Some(raw) => {
-                Some(pleb::stats::validate_month_arg(raw).map_err(CliError::invalid_input)?)
-            }
-            None => None,
-        };
-        let outcome = pleb::stats::reset_stats(state_dir, validated_before.as_deref())
-            .map_err(|e| CliError::runtime("stats_error", e))?;
-        if json {
-            print_json(&outcome)?;
-        } else if !quiet {
-            if outcome.cleared_all {
-                if outcome.months_removed.is_empty() && !outcome.journal_cleared {
-                    println!("No usage stats to clear.");
-                } else {
-                    println!(
-                        "Cleared usage stats ({} month file(s) removed).",
-                        outcome.months_removed.len()
-                    );
+    let has_query_flags = since.is_some()
+        || month.is_some()
+        || daily
+        || section.is_some()
+        || provider.is_some()
+        || refresh
+        || failures
+        || limit.is_some();
+
+    if let Some(action) = action {
+        match action {
+            StatsAction::Reset {
+                before,
+                failures: failures_only,
+            } => {
+                if has_query_flags {
+                    return Err(CliError::invalid_input(
+                        "query flags cannot be combined with `pleb stats reset`",
+                    ));
                 }
-            } else if let Some(ref cutoff) = outcome.before {
-                println!(
-                    "Pruned {} month file(s) before {cutoff}.",
-                    outcome.months_removed.len()
-                );
+                let validated_before = match before.as_deref() {
+                    Some(raw) => Some(
+                        pleb::stats::validate_month_arg(raw).map_err(CliError::invalid_input)?,
+                    ),
+                    None => None,
+                };
+                let outcome =
+                    pleb::stats::reset_stats(state_dir, validated_before.as_deref(), failures_only)
+                        .map_err(|e| CliError::runtime("stats_error", e))?;
+                if json {
+                    print_json(&outcome)?;
+                } else if !quiet {
+                    if failures_only {
+                        if outcome.failures_cleared {
+                            println!("Cleared recent failure log.");
+                        } else {
+                            println!("No recent failure log to clear.");
+                        }
+                    } else if outcome.cleared_all {
+                        if outcome.months_removed.is_empty()
+                            && !outcome.journal_cleared
+                            && !outcome.failures_cleared
+                        {
+                            println!("No usage stats to clear.");
+                        } else {
+                            let failure_note = if outcome.failures_cleared {
+                                ", failure log cleared"
+                            } else {
+                                ""
+                            };
+                            println!(
+                                "Cleared usage stats ({} month file(s) removed{failure_note}).",
+                                outcome.months_removed.len()
+                            );
+                        }
+                    } else if let Some(ref cutoff) = outcome.before {
+                        let failure_note = if outcome.failures_pruned > 0 {
+                            format!(", {} failure entry(ies) pruned", outcome.failures_pruned)
+                        } else {
+                            String::new()
+                        };
+                        println!(
+                            "Pruned {} month file(s) before {cutoff}{failure_note}.",
+                            outcome.months_removed.len()
+                        );
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            StatsAction::Config { failure_log } => {
+                if has_query_flags {
+                    return Err(CliError::invalid_input(
+                        "query flags cannot be combined with `pleb stats config`",
+                    ));
+                }
+                let effective = match failure_log {
+                    Some(mode) => pleb::stats::set_failure_log_mode(state_dir, mode)
+                        .map_err(|e| CliError::runtime("stats_error", e))?,
+                    None => pleb::stats::resolve_stats_config(state_dir),
+                };
+                if json {
+                    print_json(&effective)?;
+                } else if !quiet {
+                    print!("{}", pleb::stats::format_stats_config(&effective));
+                }
+                return Ok(ExitCode::SUCCESS);
             }
         }
-        return Ok(ExitCode::SUCCESS);
     }
 
-    let query = build_stats_query(since, month, daily, section, provider)?;
+    let query = build_stats_query(since, month, daily, section, provider, failures, limit)?;
     emit_stats_query(state_dir, &query, json)
 }
 

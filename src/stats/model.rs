@@ -9,6 +9,134 @@ use std::collections::BTreeMap;
 use crate::context::CallerSurface;
 
 pub(crate) const LEDGER_SCHEMA_VERSION: u32 = 1;
+pub(crate) const STATS_CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const MAX_FAILURE_LOG_ENTRIES: usize = 200;
+pub const DEFAULT_FAILURE_LOG_LIMIT: usize = 25;
+
+/// Persistence mode for the bounded recent-failure diagnostic log (`<state_dir>/stats/failures.jsonl`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureLogMode {
+    /// Record redacted `scheme://host[:port]/path` (query, fragment, and userinfo stripped).
+    #[default]
+    On,
+    /// Record origin only (`scheme://host[:port]`, path stripped).
+    Host,
+    /// Disabled: never create or write `failures.jsonl`.
+    Off,
+}
+
+impl FailureLogMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Host => "host",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse_env(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "on" | "path" | "1" | "true" | "yes" => Some(Self::On),
+            "host" | "host-only" | "host_only" | "origin" => Some(Self::Host),
+            "off" | "0" | "false" | "no" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Where the active failure-log setting came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureLogConfigSource {
+    Default,
+    Config,
+    Env,
+}
+
+impl FailureLogConfigSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Config => "config",
+            Self::Env => "env",
+        }
+    }
+}
+
+/// Persisted stats configuration stored at `<state_dir>/stats/config.json` (`0o600`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsConfig {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub failure_log: FailureLogMode,
+}
+
+impl Default for StatsConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: STATS_CONFIG_SCHEMA_VERSION,
+            failure_log: FailureLogMode::On,
+        }
+    }
+}
+
+/// Effective stats configuration resolved from `PLEB_FAILURE_LOG`, `stats/config.json`, or default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EffectiveStatsConfig {
+    pub failure_log: FailureLogMode,
+    pub source: FailureLogConfigSource,
+    pub persisted_failure_log: FailureLogMode,
+    pub max_failure_entries: usize,
+    pub config_path: String,
+}
+
+/// Operation category for one logged failure entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureOp {
+    Fetch,
+    Search,
+    Extract,
+    Crawl,
+    Map,
+}
+
+impl FailureOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fetch => "fetch",
+            Self::Search => "search",
+            Self::Extract => "extract",
+            Self::Crawl => "crawl",
+            Self::Map => "map",
+        }
+    }
+}
+
+/// One bounded, redacted recent-failure record stored in `<state_dir>/stats/failures.jsonl`.
+///
+/// Never stores authenticated requests, credentials, query strings, URL fragments,
+/// search queries, cookies, headers, or response bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureEntry {
+    pub ts: u64,
+    pub surface: CallerSurface,
+    pub op: FailureOp,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub escalated: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub timing_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
 
 pub(crate) fn is_zero(value: &u64) -> bool {
     *value == 0
@@ -178,6 +306,8 @@ pub enum StatsEvent {
     SearchProvider {
         provider: String,
         outcome: ProviderCallOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_kind: Option<String>,
         #[serde(default, skip_serializing_if = "is_zero")]
         credits: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +348,8 @@ pub enum StatsEvent {
         ok: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pdf: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_kind: Option<String>,
         #[serde(default, skip_serializing_if = "is_zero")]
         raw_bytes: u64,
         #[serde(default, skip_serializing_if = "is_zero")]
@@ -371,6 +503,8 @@ pub struct ProviderDayStats {
     pub timing_ms: u64,
     #[serde(default, skip_serializing_if = "LatencyBuckets::is_empty")]
     pub latency: LatencyBuckets,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub errors: BTreeMap<String, u64>,
 }
 
 impl ProviderDayStats {
@@ -392,6 +526,10 @@ impl ProviderDayStats {
         self.paced_ms = self.paced_ms.saturating_add(other.paced_ms);
         self.timing_ms = self.timing_ms.saturating_add(other.timing_ms);
         self.latency.merge(&other.latency);
+        for (kind, count) in &other.errors {
+            let entry = self.errors.entry(kind.clone()).or_insert(0);
+            *entry = entry.saturating_add(*count);
+        }
     }
 
     pub fn avg_ms(&self) -> Option<u64> {
@@ -434,12 +572,15 @@ pub struct StrategyStats {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub count: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
+    pub failed: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub timing_ms: u64,
 }
 
 impl StrategyStats {
     pub fn merge(&mut self, other: &Self) {
         self.count = self.count.saturating_add(other.count);
+        self.failed = self.failed.saturating_add(other.failed);
         self.timing_ms = self.timing_ms.saturating_add(other.timing_ms);
     }
 }
@@ -644,6 +785,8 @@ pub struct ExtractDayStats {
     pub output_bytes: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub timing_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub errors: BTreeMap<String, u64>,
 }
 
 impl ExtractDayStats {
@@ -657,6 +800,10 @@ impl ExtractDayStats {
         self.raw_bytes = self.raw_bytes.saturating_add(other.raw_bytes);
         self.output_bytes = self.output_bytes.saturating_add(other.output_bytes);
         self.timing_ms = self.timing_ms.saturating_add(other.timing_ms);
+        for (kind, count) in &other.errors {
+            let entry = self.errors.entry(kind.clone()).or_insert(0);
+            *entry = entry.saturating_add(*count);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -877,6 +1024,7 @@ impl DailyBucket {
             StatsEvent::SearchProvider {
                 provider,
                 outcome,
+                error_kind,
                 credits,
                 exa_variant,
                 paced_ms,
@@ -915,6 +1063,10 @@ impl DailyBucket {
                         // Abandoned federated dispatches may still be billed by the provider.
                         entry.credits = entry.credits.saturating_add(*credits);
                     }
+                }
+                if let Some(ref kind) = error_kind {
+                    let count = entry.errors.entry(kind.clone()).or_insert(0);
+                    *count = count.saturating_add(1);
                 }
                 entry.paced_ms = entry.paced_ms.saturating_add(*paced_ms);
                 if !matches!(outcome, ProviderCallOutcome::Abandoned) {
@@ -972,6 +1124,9 @@ impl DailyBucket {
                 if let Some(ref strat) = strategy {
                     let entry = f.strategies.entry(strat.clone()).or_default();
                     entry.count = entry.count.saturating_add(1);
+                    if !*ok {
+                        entry.failed = entry.failed.saturating_add(1);
+                    }
                     entry.timing_ms = entry.timing_ms.saturating_add(*timing_ms);
                 }
                 if let Some(out) = outcome {
@@ -1007,6 +1162,7 @@ impl DailyBucket {
                 surface,
                 ok,
                 pdf,
+                error_kind,
                 raw_bytes,
                 output_bytes,
                 timing_ms,
@@ -1024,6 +1180,10 @@ impl DailyBucket {
                 }
                 if *pdf {
                     e.pdf = e.pdf.saturating_add(1);
+                }
+                if let Some(ref kind) = error_kind {
+                    let count = e.errors.entry(kind.clone()).or_insert(0);
+                    *count = count.saturating_add(1);
                 }
                 e.raw_bytes = e.raw_bytes.saturating_add(*raw_bytes);
                 e.output_bytes = e.output_bytes.saturating_add(*output_bytes);

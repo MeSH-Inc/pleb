@@ -449,6 +449,7 @@ pub(super) struct AcquireRequest<'a> {
 pub(super) async fn acquire_page(
     ctx: &RuntimeContext,
     req: AcquireRequest<'_>,
+    trace: Option<&mut super::FetchAttemptTrace>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
     let evidence_capture = req.mode.is_public_capture();
     let static_probe = matches!(req.mode, AcquisitionMode::StaticReveal);
@@ -460,7 +461,7 @@ pub(super) async fn acquire_page(
             .and_then(|r| r.wait_for_selector.as_deref())
     });
     let accept_class = effective_accept_class(ctx, req.parsed, req.source_mode);
-    let mut page = acquire_page_inner(ctx, &req, accept_class, effective_selector).await?;
+    let mut page = acquire_page_inner(ctx, &req, accept_class, effective_selector, trace).await?;
     maybe_store_daemon_digest(
         ctx,
         req.parsed,
@@ -484,6 +485,7 @@ async fn acquire_page_inner(
     req: &AcquireRequest<'_>,
     accept_class: AcceptClass,
     effective_selector: Option<&str>,
+    mut trace: Option<&mut super::FetchAttemptTrace>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
     let AcquireRequest {
         override_client,
@@ -572,6 +574,9 @@ async fn acquire_page_inner(
     let cdp_available = cdp_renderer.is_some();
 
     if render_mode == RenderMode::Cef {
+        if let Some(t) = trace.as_deref_mut() {
+            t.set_strategy("cef");
+        }
         if let Err(reason) = cef_proxy {
             return Err(FetchError::CefUnavailable(reason));
         }
@@ -583,6 +588,9 @@ async fn acquire_page_inner(
         }
     }
     if render_mode == RenderMode::Cdp {
+        if let Some(t) = trace.as_deref_mut() {
+            t.set_strategy("cdp");
+        }
         if ctx.config.proxy.is_active() {
             return Err(FetchError::cdp_proxy_bypass());
         }
@@ -658,6 +666,9 @@ async fn acquire_page_inner(
 
     let mut fallback_used = false;
     if plan.primary == PrimaryTransport::Cdp {
+        if let Some(t) = trace.as_deref_mut() {
+            t.set_strategy("cdp");
+        }
         let Some(cdp) = cdp_renderer.as_deref() else {
             return Err(FetchError::CdpUnavailable(
                 "CDP renderer is not configured".to_string(),
@@ -694,6 +705,9 @@ async fn acquire_page_inner(
             }
         }
     } else if plan.primary == PrimaryTransport::Cef {
+        if let Some(t) = trace.as_deref_mut() {
+            t.set_strategy("cef");
+        }
         match render_cef_checked(
             &ctx.cef,
             url_str,
@@ -813,6 +827,12 @@ async fn acquire_page_inner(
     } else {
         client.transport_name()
     };
+    if let Some(t) = trace.as_deref_mut() {
+        t.set_strategy(network_strategy);
+        if fallback_used {
+            t.escalated = true;
+        }
+    }
     let mut current_url = stale_entry
         .as_ref()
         .map(|e| e.final_url.clone())
@@ -962,6 +982,10 @@ async fn acquire_page_inner(
                                 fallback_used = true;
                                 used_http1_fallback = true;
                                 network_strategy = h1_strategy;
+                                if let Some(t) = trace.as_deref_mut() {
+                                    t.set_strategy(h1_strategy);
+                                    t.escalated = true;
+                                }
                                 h1_resp
                             }
                             Err(h1_err) => {
@@ -982,6 +1006,21 @@ async fn acquire_page_inner(
                                     crate::log::debug!(
                                         "HTTP/1.1 fallback failed after primary network error url={current_url} error={h1_err}",
                                     );
+                                }
+                                if matches!(plan.escalation, EscalationBackend::Cef)
+                                    || (matches!(plan.escalation, EscalationBackend::Cdp)
+                                        && cdp_renderer.is_some())
+                                {
+                                    if let Some(t) = trace.as_deref_mut() {
+                                        t.escalated = true;
+                                        t.set_strategy(
+                                            if matches!(plan.escalation, EscalationBackend::Cdp) {
+                                                "cdp"
+                                            } else {
+                                                "cef"
+                                            },
+                                        );
+                                    }
                                 }
                                 if let Some(escalated) = try_network_error_browser_escalation(
                                     ctx,
@@ -1693,6 +1732,10 @@ async fn acquire_page_inner(
             let mut escalation_failure: Option<(&'static str, String)> = None;
             match plan.escalation {
                 EscalationBackend::Cef => {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.escalated = true;
+                        t.set_strategy("cef");
+                    }
                     match try_cef_escalation(
                         ctx,
                         &site_key,
@@ -1721,6 +1764,10 @@ async fn acquire_page_inner(
                 }
                 EscalationBackend::Cdp => {
                     if let Some(cdp) = cdp_renderer.as_deref() {
+                        if let Some(t) = trace.as_deref_mut() {
+                            t.escalated = true;
+                            t.set_strategy("cdp");
+                        }
                         match try_cdp_escalation(
                             ctx,
                             cdp,
@@ -1808,6 +1855,10 @@ async fn acquire_page_inner(
             };
             match plan.escalation {
                 EscalationBackend::Cef => {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.escalated = true;
+                        t.set_strategy("cef");
+                    }
                     match try_cef_escalation(
                         ctx,
                         &site_key,
@@ -1827,6 +1878,10 @@ async fn acquire_page_inner(
                 }
                 EscalationBackend::Cdp => {
                     if let Some(cdp) = cdp_renderer.as_deref() {
+                        if let Some(t) = trace {
+                            t.escalated = true;
+                            t.set_strategy("cdp");
+                        }
                         match try_cdp_escalation(
                             ctx,
                             cdp,

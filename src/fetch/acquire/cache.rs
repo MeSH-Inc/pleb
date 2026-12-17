@@ -878,6 +878,7 @@ mod tests {
                 expected_sha256: None,
                 mode: AcquisitionMode::Standard,
             },
+            None,
         )
         .await
         .unwrap();

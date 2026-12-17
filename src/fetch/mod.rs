@@ -737,6 +737,18 @@ pub struct FetchedNavigationDocument {
     pub(crate) raw_bytes: usize,
 }
 
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FetchAttemptTrace {
+    pub(crate) strategy: Option<String>,
+    pub(crate) escalated: bool,
+}
+
+impl FetchAttemptTrace {
+    pub(crate) fn set_strategy(&mut self, strategy: impl Into<String>) {
+        self.strategy = Some(strategy.into());
+    }
+}
+
 /// Shared acquisition entry point for multi-page exploration (`crawl`/`map`).
 /// Shares canonical acquisition, RFC 9111 anonymous page caching, PDF worker
 /// supervision, and structured-data projection with `fetch_document`, while
@@ -753,7 +765,7 @@ pub async fn fetch_document_with_links(
     );
     let start = Instant::now();
 
-    let result = fetch_navigated_with_links(ctx, url, options, start, collect_links).await;
+    let result = fetch_navigated_with_links(ctx, url, options, start, collect_links, None).await;
     if ctx.is_authenticated() {
         result.map_err(sanitize_authenticated_error)
     } else {
@@ -1319,13 +1331,15 @@ pub async fn fetch_target(
         offset: options.extract.offset > 0,
     };
 
+    let mut trace = FetchAttemptTrace::default();
     let result = match target {
         FetchTarget::Navigate(ref url) => {
-            fetch_navigated_with_links(ctx, url, options, start, false).await
+            fetch_navigated_with_links(ctx, url, options, start, false, Some(&mut trace)).await
         }
         FetchTarget::AttachCdp {
             ref expected_origin,
         } => {
+            trace.set_strategy("cdp_attach");
             if ctx.is_authenticated() {
                 return Err(FetchError::CdpUnavailable(
                     "--no-navigate cannot be combined with --storage-state or --cookie-header"
@@ -1358,6 +1372,11 @@ pub async fn fetch_target(
             );
         }
         Err(err) => {
+            let timing_ms = start.elapsed().as_millis() as u64;
+            let requested_url = match &target {
+                FetchTarget::Navigate(url) => Some(url.as_str()),
+                FetchTarget::AttachCdp { expected_origin } => expected_origin.as_deref(),
+            };
             crate::stats::record_for_context(
                 ctx,
                 crate::stats::StatsEvent::Fetch {
@@ -1365,16 +1384,24 @@ pub async fn fetch_target(
                     ok: false,
                     raw: false,
                     staged: false,
-                    strategy: None,
+                    strategy: trace.strategy.clone(),
                     cached: false,
-                    escalated: false,
+                    escalated: trace.escalated,
                     outcome: None,
                     error_kind: Some(crate::stats::fetch_error_kind(err).to_string()),
                     raw_bytes: 0,
                     output_bytes: 0,
-                    timing_ms: start.elapsed().as_millis() as u64,
+                    timing_ms,
                     surgical,
                 },
+            );
+            crate::stats::record_fetch_failure_for_context(
+                ctx,
+                err,
+                requested_url,
+                trace.strategy.as_deref(),
+                trace.escalated,
+                timing_ms,
             );
         }
     }
@@ -1468,6 +1495,7 @@ async fn fetch_navigated_with_links(
     options: &FetchOptions,
     start: Instant,
     collect_links: bool,
+    mut trace: Option<&mut FetchAttemptTrace>,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
     let has_browser_actions = options.has_browser_actions();
     if options.scroll_steps > MAX_SCROLL_STEPS {
@@ -1501,6 +1529,9 @@ async fn fetch_navigated_with_links(
     } else if has_browser_actions {
         match options.render {
             RenderMode::Cronet => {
+                if let Some(t) = trace.as_deref_mut() {
+                    t.set_strategy("cef");
+                }
                 return Err(FetchError::CefUnavailable(
                     "--scroll requires a browser renderer (--render cef, cdp, or auto)".to_string(),
                 ));
@@ -1513,6 +1544,9 @@ async fn fetch_navigated_with_links(
                 } else if cef_available {
                     RenderMode::Cef
                 } else {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.set_strategy("cef");
+                    }
                     if ctx.cef.is_available() {
                         if let Err(reason) = ctx.config.proxy.cef_proxy_arg() {
                             return Err(FetchError::CefUnavailable(reason));
@@ -1599,35 +1633,34 @@ async fn fetch_navigated_with_links(
         }
     }
 
-    let acquire = |render, reveal| {
-        acquire_page(
-            ctx,
-            AcquireRequest {
-                override_client: None,
-                parsed: &effective,
-                render_mode: render,
-                source_mode: effective_source_mode,
-                wait_for_selector: options.wait_for_selector.as_deref(),
-                respect_robots: options.respect_robots,
-                reveal,
-                scroll_steps: options.scroll_steps,
-                no_cache: options.no_cache
-                    || url::Url::parse(url)
-                        .is_ok_and(|u| crate::policy::page_cache::credential_query(&u)),
-                public_only: options.public_only,
-                authorized_origin: authorized_origin.as_ref(),
-                collect_links,
-                expected_sha256: options.expected_sha256.as_deref(),
-                mode: if static_first && render == RenderMode::Cronet {
-                    acquire::AcquisitionMode::StaticReveal
-                } else {
-                    acquire::AcquisitionMode::Standard
-                },
-            },
-        )
+    let build_request = |render, reveal| AcquireRequest {
+        override_client: None,
+        parsed: &effective,
+        render_mode: render,
+        source_mode: effective_source_mode,
+        wait_for_selector: options.wait_for_selector.as_deref(),
+        respect_robots: options.respect_robots,
+        reveal,
+        scroll_steps: options.scroll_steps,
+        no_cache: options.no_cache
+            || url::Url::parse(url).is_ok_and(|u| crate::policy::page_cache::credential_query(&u)),
+        public_only: options.public_only,
+        authorized_origin: authorized_origin.as_ref(),
+        collect_links,
+        expected_sha256: options.expected_sha256.as_deref(),
+        mode: if static_first && render == RenderMode::Cronet {
+            acquire::AcquisitionMode::StaticReveal
+        } else {
+            acquire::AcquisitionMode::Standard
+        },
     };
 
-    let result = acquire(effective_render, browser_reveal).await;
+    let result = acquire_page(
+        ctx,
+        build_request(effective_render, browser_reveal),
+        trace.as_deref_mut(),
+    )
+    .await;
     let page = if static_first {
         let candidate = match result {
             Ok(mut page) => {
@@ -1665,7 +1698,16 @@ async fn fetch_navigated_with_links(
                 } else {
                     RenderMode::Cef
                 };
-            let mut page = acquire(render, options.extract.reveal).await?;
+            if let Some(t) = trace.as_deref_mut() {
+                t.escalated = true;
+                t.set_strategy(if render == RenderMode::Cdp {
+                    "cdp"
+                } else {
+                    "cef"
+                });
+            }
+            let mut page =
+                acquire_page(ctx, build_request(render, options.extract.reveal), trace).await?;
             page.escalated = true;
             page
         }
@@ -2102,24 +2144,36 @@ pub async fn fetch_raw(
                 surgical: crate::stats::SurgicalFlags::default(),
             },
         ),
-        Err(err) => crate::stats::record_for_context(
-            ctx,
-            crate::stats::StatsEvent::Fetch {
-                surface: ctx.config.caller_surface,
-                ok: false,
-                raw: true,
-                staged: false,
-                strategy: None,
-                cached: false,
-                escalated: false,
-                outcome: None,
-                error_kind: Some(crate::stats::fetch_error_kind(err).to_string()),
-                raw_bytes: 0,
-                output_bytes: 0,
-                timing_ms: start.elapsed().as_millis() as u64,
-                surgical: crate::stats::SurgicalFlags::default(),
-            },
-        ),
+        Err(err) => {
+            let timing_ms = start.elapsed().as_millis() as u64;
+            let strat = transport_name.clone();
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::Fetch {
+                    surface: ctx.config.caller_surface,
+                    ok: false,
+                    raw: true,
+                    staged: false,
+                    strategy: strat.clone(),
+                    cached: false,
+                    escalated: false,
+                    outcome: None,
+                    error_kind: Some(crate::stats::fetch_error_kind(err).to_string()),
+                    raw_bytes: 0,
+                    output_bytes: 0,
+                    timing_ms,
+                    surgical: crate::stats::SurgicalFlags::default(),
+                },
+            );
+            crate::stats::record_fetch_failure_for_context(
+                ctx,
+                err,
+                Some(url),
+                strat.as_deref().or(Some("raw")),
+                false,
+                timing_ms,
+            );
+        }
     }
     if ctx.is_authenticated() {
         inner.map_err(sanitize_authenticated_error)
@@ -2247,24 +2301,36 @@ pub async fn fetch_staged_asset(
                 surgical: crate::stats::SurgicalFlags::default(),
             },
         ),
-        Err(err) => crate::stats::record_for_context(
-            ctx,
-            crate::stats::StatsEvent::Fetch {
-                surface: ctx.config.caller_surface,
-                ok: false,
-                raw: false,
-                staged: true,
-                strategy: None,
-                cached: false,
-                escalated: false,
-                outcome: None,
-                error_kind: Some(crate::stats::fetch_error_kind(err).to_string()),
-                raw_bytes: 0,
-                output_bytes: 0,
-                timing_ms: start.elapsed().as_millis() as u64,
-                surgical: crate::stats::SurgicalFlags::default(),
-            },
-        ),
+        Err(err) => {
+            let timing_ms = start.elapsed().as_millis() as u64;
+            let strat = transport_name.clone();
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::Fetch {
+                    surface: ctx.config.caller_surface,
+                    ok: false,
+                    raw: false,
+                    staged: true,
+                    strategy: strat.clone(),
+                    cached: false,
+                    escalated: false,
+                    outcome: None,
+                    error_kind: Some(crate::stats::fetch_error_kind(err).to_string()),
+                    raw_bytes: 0,
+                    output_bytes: 0,
+                    timing_ms,
+                    surgical: crate::stats::SurgicalFlags::default(),
+                },
+            );
+            crate::stats::record_fetch_failure_for_context(
+                ctx,
+                err,
+                Some(url),
+                strat.as_deref().or(Some("staged")),
+                false,
+                timing_ms,
+            );
+        }
     }
     if ctx.is_authenticated() {
         inner.map_err(sanitize_authenticated_error)

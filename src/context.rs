@@ -898,6 +898,7 @@ pub fn clear_state_dir(state_dir: &Path) -> Result<()> {
 
     crate::policy::page_cache::clear_page_cache(state_dir)?;
     crate::search::clear_search_state(state_dir)?;
+    crate::stats::clear_failure_log(state_dir)?;
     Ok(())
 }
 

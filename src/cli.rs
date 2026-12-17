@@ -491,7 +491,7 @@ pub enum Command {
         /// Include a per-day breakdown table
         #[arg(long)]
         daily: bool,
-        /// Limit output to one section (defaults to `all`, or `search` when `--provider` is set)
+        /// Limit output to one section (defaults to `all`, `search` with `--provider`, or `failures` with `--failures`/`--limit`)
         #[arg(long, value_enum)]
         section: Option<crate::stats::StatsSection>,
         /// Filter search breakdown to one concrete provider
@@ -500,6 +500,12 @@ pub enum Command {
         /// Refresh Tavily/Firecrawl credit balances from their usage endpoints before printing
         #[arg(long)]
         refresh: bool,
+        /// Show recent redacted failures from `failures.jsonl`
+        #[arg(long)]
+        failures: bool,
+        /// Maximum number of recent failures to display (1–200, default 25; implies `--failures`)
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
     },
     /// Print or install the canonical version-locked pleb agent skill
     Skill {
@@ -897,17 +903,26 @@ pub enum DaemonAction {
 
 #[derive(Subcommand)]
 pub enum SessionAction {
-    /// Stop daemon and clear caches, artifacts, and site/search state (preserves credentials, budgets, usage stats, and site-rules.json)
+    /// Stop daemon and clear caches, artifacts, failure log, and site/search state (preserves credentials, budgets, usage rollups, stats config, and site-rules.json)
     Clear,
 }
 
 #[derive(Subcommand)]
 pub enum StatsAction {
-    /// Clear all usage ledger history, or prune monthly files strictly before `YYYY-MM`
+    /// Clear usage ledger history, prune months strictly before `YYYY-MM`, or clear only the failure log
     Reset {
-        /// Only prune monthly rollup files strictly before this UTC month (`YYYY-MM`)
-        #[arg(long, value_name = "YYYY-MM")]
+        /// Only prune monthly rollup files and failure entries strictly before this UTC month (`YYYY-MM`)
+        #[arg(long, value_name = "YYYY-MM", conflicts_with = "failures")]
         before: Option<String>,
+        /// Clear only the recent-failure diagnostic log (`failures.jsonl`), keeping aggregate counters
+        #[arg(long, conflicts_with = "before")]
+        failures: bool,
+    },
+    /// View or update persistent usage-ledger settings (such as failure logging opt-out)
+    Config {
+        /// Set recent failure diagnostic log mode (`on` = origin+path without query/fragment, `host` = origin only, `off` = disabled)
+        #[arg(long, value_enum)]
+        failure_log: Option<crate::stats::FailureLogMode>,
     },
 }
 

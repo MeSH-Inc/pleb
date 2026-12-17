@@ -538,7 +538,7 @@ Declarations live in `<state_dir>/search-budgets.json`, which `pleb session clea
 
 ### Usage Ledger (`pleb stats`)
 
-`pleb` maintains a local, zero-telemetry daily usage ledger under `<state_dir>/stats/` (`0o700` directory, `0o600` files) using a shared-lock append journal (`journal.jsonl`) that compacts lazily into monthly daily-rollup files (`YYYY-MM.json`). The ledger never stores URLs, hostnames, search queries, or credentials, never writes during authenticated `--storage-state` / `--cookie-header` runs, and survives `pleb session clear` (docs/54).
+`pleb` maintains a local, zero-telemetry daily usage ledger under `<state_dir>/stats/` (`0o700` directory, `0o600` files) using a shared-lock append journal (`journal.jsonl`) that compacts lazily into monthly daily-rollup files (`YYYY-MM.json`). Aggregate rollups never store URLs, hostnames, search queries, or credentials, survive `pleb session clear`, and are never written during authenticated `--storage-state` / `--cookie-header` runs. Unauthenticated failures are also captured in a bounded, redacted ring buffer (`failures.jsonl`, max 200 entries; query/fragment/userinfo stripped by default, origin-only with `--failure-log host`, or disabled with `--failure-log off` / `PLEB_FAILURE_LOG=off`) that `pleb session clear` wipes (docs/54).
 
 ```bash
 pleb stats
@@ -546,11 +546,15 @@ pleb stats --since 7d --daily
 pleb stats --month 2026-12 --json
 pleb stats --section search --refresh
 pleb stats --provider exa
+pleb stats --failures --limit 25
+pleb stats config
+pleb stats config --failure-log off
+pleb stats reset --failures
 pleb stats reset --before 2026-11
 pleb stats reset
 ```
 
-`pleb stats` runs synchronously offline by default (`--refresh` polls Tavily/Firecrawl `/usage` first) and reports per-provider search requests, weighted credits, Exa `lite`/`auto` cost split, burn rate and projected days remaining against budgets, fetch cache hit rate, escalation rescue rate, raw-vs-delivered compression and estimated tokens saved, typed blocks/errors, crawl/map/extract/evidence counts, and point-in-time `<state_dir>` storage footprint.
+`pleb stats` runs synchronously offline by default (`--refresh` polls Tavily/Firecrawl `/usage` first) and reports per-provider search requests, weighted credits, Exa `lite`/`auto` cost split, burn rate and projected days remaining against budgets, fetch cache hit rate, escalation rescue rate, raw-vs-delivered compression and estimated tokens saved, fine-grained typed blocks/errors (`cef_unavailable`, `cdp_unavailable`, `http_401`/`403`/`404`, `network`, `redirect_blocked`, etc.), bounded recent redacted failures (`--failures`), crawl/map/extract/evidence counts, and point-in-time `<state_dir>` storage footprint.
 
 ### Credential Storage (`pleb auth`)
 
@@ -994,6 +998,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_CDP_URL`, `PLEB_CDP_TIMEOUT`, `PLEB_PREFER_CDP` | Default WebSocket CDP endpoint, render timeout (seconds), and `--render auto` CDP priority. |
 | `PLEB_ASKPASS` | Program run by `pleb auth setup --dialog` and `pleb auth set --dialog` instead of the platform dialog; receives the prompt as its only argument and prints the secret on stdout (empty output skips). |
 | `PLEB_EXA_SEARCH_TYPE` | Exa search type: `lite` (default; $4 per 1,000 requests, index only) or `auto` ($7). See docs/39. |
+| `PLEB_FAILURE_LOG` | Overrides persisted `stats/config.json` failure-log mode: `on` (origin+path without query/fragment, default), `host` (origin only), or `off` (disabled). |
 | `PLEB_NO_KEYCHAIN=1` | Disables macOS Keychain reads/writes (forces `credentials.json` under `--storage auto`; required for hermetic tests). |
 | `PLEB_CEF_RENDERER` | Explicit path to a `v6-meta` `pleb-renderer` binary (overrides `<state_dir>/cef` discovery). |
 | `PLEB_NO_HOME_CEF=1` | Disables fallback discovery of `~/.pleb/cef` (used in hermetic tests). |
@@ -1014,6 +1019,8 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `daemon.sock`, `daemon.lock`, `daemon.log` | private | Daemon stopped | Unified Unix-socket transport daemon IPC, lock, and logs |
 | `site-cache.json` | `0o600` | Yes | Learned transport strategies by origin and first path segment |
 | `search-state.json` | `0o600` | Yes | Search provider cooldowns, burst timestamps, and monthly request counts |
+| `stats/YYYY-MM.json`, `stats/journal.jsonl`, `stats/config.json` | `0o700` / `0o600` | **Preserved** | Zero-PII daily usage ledger rollups and persistent stats configuration (`pleb stats reset` clears rollups) |
+| `stats/failures.jsonl` | `0o600` | Yes | Bounded (200-entry) redacted recent-failure diagnostic log (`pleb stats --failures`; opt-out via `pleb stats config --failure-log off` or `PLEB_FAILURE_LOG=off`) |
 | `credentials.enc`, `credentials.json` | `0o600` | **Preserved** | Encrypted Keychain-backed vault (`credentials.enc`) and file-backed credentials (`credentials.json`); `vault-key` Keychain item is also preserved |
 | `site-rules.json` | user-managed | **Preserved** | Optional local host-routing overlay merged over bundled `data/site-rules.json` |
 | `cef/` | `0o700` | **Preserved** | Default install location for `pleb-renderer.app` / `pleb-renderer` |

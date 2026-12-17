@@ -15,13 +15,22 @@ use crate::context::{
 };
 use crate::search::state::{civil_from_days, days_from_civil};
 
-use super::model::{DailyBucket, JournalLine, MonthlyLedger, StatsEvent, LEDGER_SCHEMA_VERSION};
+use super::model::{
+    DailyBucket, EffectiveStatsConfig, FailureEntry, FailureLogConfigSource, FailureLogMode,
+    JournalLine, MonthlyLedger, StatsConfig, StatsEvent, LEDGER_SCHEMA_VERSION,
+    MAX_FAILURE_LOG_ENTRIES, STATS_CONFIG_SCHEMA_VERSION,
+};
 
 pub(crate) const STATS_DIR_NAME: &str = "stats";
 const LOCK_FILE_NAME: &str = "stats.lock";
 const JOURNAL_FILE_NAME: &str = "journal.jsonl";
+const CONFIG_FILE_NAME: &str = "config.json";
+const FAILURES_FILE_NAME: &str = "failures.jsonl";
+pub const FAILURE_LOG_ENV: &str = "PLEB_FAILURE_LOG";
 /// Compact the append journal once it reaches 64 KiB (~300–500 events).
 const COMPACT_THRESHOLD_BYTES: u64 = 64 * 1024;
+/// Opportunistically trim `failures.jsonl` once it grows past 40 KiB (~200–250 lines).
+const FAILURE_TRIM_THRESHOLD_BYTES: u64 = 40 * 1024;
 /// Bound recursion depth when walking `<state_dir>` for storage footprint.
 const MAX_STORAGE_WALK_DEPTH: usize = 8;
 
@@ -436,6 +445,276 @@ pub(crate) fn load_days(
     Ok(LoadedDays { days, ledger_since })
 }
 
+/// Reads `<state_dir>/stats/config.json` without creating any directories or files.
+/// Returns `(mode, file_present)` defaulting to `(FailureLogMode::On, false)`.
+fn read_persisted_config(state_dir: &Path) -> (FailureLogMode, bool) {
+    let path = stats_dir(state_dir).join(CONFIG_FILE_NAME);
+    let file = match open_private_read(&path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return (FailureLogMode::On, false),
+        Err(err) => {
+            crate::log::debug!("stats config read skipped ({}): {err}", path.display());
+            return (FailureLogMode::On, false);
+        }
+    };
+    match serde_json::from_reader::<_, StatsConfig>(BufReader::new(file)) {
+        Ok(cfg) if cfg.schema_version == STATS_CONFIG_SCHEMA_VERSION => (cfg.failure_log, true),
+        Ok(cfg) => {
+            crate::log::debug!(
+                "ignoring stats config {} with unsupported schema_version {}",
+                path.display(),
+                cfg.schema_version
+            );
+            (FailureLogMode::On, false)
+        }
+        Err(err) => {
+            crate::log::debug!(
+                "stats config {} contains corrupted JSON: {err}",
+                path.display()
+            );
+            (FailureLogMode::On, false)
+        }
+    }
+}
+
+/// Resolves the effective stats configuration from `PLEB_FAILURE_LOG`, `<state_dir>/stats/config.json`, or default.
+pub fn resolve_stats_config(state_dir: &Path) -> EffectiveStatsConfig {
+    let config_path = stats_dir(state_dir).join(CONFIG_FILE_NAME);
+    let (persisted, has_config) = read_persisted_config(state_dir);
+    let (failure_log, source) = match std::env::var(FAILURE_LOG_ENV) {
+        Ok(raw) if !raw.trim().is_empty() => match FailureLogMode::parse_env(&raw) {
+            Some(mode) => (mode, FailureLogConfigSource::Env),
+            None => {
+                crate::log::warn!(
+                    "ignoring {}={raw:?}; expected on, host, or off",
+                    FAILURE_LOG_ENV
+                );
+                if has_config {
+                    (persisted, FailureLogConfigSource::Config)
+                } else {
+                    (FailureLogMode::On, FailureLogConfigSource::Default)
+                }
+            }
+        },
+        _ => {
+            if has_config {
+                (persisted, FailureLogConfigSource::Config)
+            } else {
+                (FailureLogMode::On, FailureLogConfigSource::Default)
+            }
+        }
+    };
+    EffectiveStatsConfig {
+        failure_log,
+        source,
+        persisted_failure_log: persisted,
+        max_failure_entries: MAX_FAILURE_LOG_ENTRIES,
+        config_path: config_path.display().to_string(),
+    }
+}
+
+/// Persists `failure_log` mode into `<state_dir>/stats/config.json` (`0o600`, atomic write).
+pub fn set_failure_log_mode(
+    state_dir: &Path,
+    mode: FailureLogMode,
+) -> Result<EffectiveStatsConfig> {
+    let dir = stats_dir(state_dir);
+    ensure_private_dir(state_dir)?;
+    ensure_private_dir(&dir)?;
+    let _exclusive = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
+    let path = dir.join(CONFIG_FILE_NAME);
+    let cfg = StatsConfig {
+        schema_version: STATS_CONFIG_SCHEMA_VERSION,
+        failure_log: mode,
+    };
+    let encoded = serde_json::to_vec_pretty(&cfg)?;
+    write_private_file_atomic(&path, &encoded)?;
+    cleanup_abandoned_atomic_temps(&path);
+    Ok(resolve_stats_config(state_dir))
+}
+
+fn read_failure_entries(path: &Path) -> Result<Vec<FailureEntry>> {
+    let Some(file) = open_private_read(path)? else {
+        return Ok(Vec::new());
+    };
+    let reader = BufReader::new(file);
+    let mut entries = Vec::new();
+    for raw in reader.lines() {
+        let Ok(line) = raw else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<FailureEntry>(trimmed) {
+            Ok(parsed) => entries.push(parsed),
+            Err(err) => {
+                crate::log::warn!("skipping malformed stats failure line: {err}");
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn rewrite_failure_entries(dir: &Path, entries: &[FailureEntry]) -> Result<()> {
+    let path = dir.join(FAILURES_FILE_NAME);
+    if entries.is_empty() {
+        let _ = remove_private_state_entry(&path);
+        cleanup_abandoned_atomic_temps(&path);
+        return Ok(());
+    }
+    let mut buf = Vec::with_capacity(entries.len() * 192);
+    for entry in entries {
+        serde_json::to_writer(&mut buf, entry)?;
+        buf.push(b'\n');
+    }
+    write_private_file_atomic(&path, &buf)?;
+    cleanup_abandoned_atomic_temps(&path);
+    Ok(())
+}
+
+fn trim_failures_under_exclusive_lock(dir: &Path) -> Result<Vec<FailureEntry>> {
+    let path = dir.join(FAILURES_FILE_NAME);
+    let mut entries = read_failure_entries(&path)?;
+    if entries.len() > MAX_FAILURE_LOG_ENTRIES {
+        let drop_count = entries.len() - MAX_FAILURE_LOG_ENTRIES;
+        entries.drain(..drop_count);
+        rewrite_failure_entries(dir, &entries)?;
+    }
+    Ok(entries)
+}
+
+fn trim_failures_nonblocking(dir: &Path) -> Result<bool> {
+    let Some(_exclusive) = try_acquire_private_lock(&dir.join(LOCK_FILE_NAME))? else {
+        return Ok(false);
+    };
+    let _ = trim_failures_under_exclusive_lock(dir)?;
+    Ok(true)
+}
+
+/// Appends one redacted failure entry to `<state_dir>/stats/failures.jsonl` under `LOCK_SH`.
+/// Opportunistically trims the ring buffer to `MAX_FAILURE_LOG_ENTRIES`.
+pub(crate) fn append_failure_entry(state_dir: &Path, entry: &FailureEntry) -> Result<()> {
+    let dir = stats_dir(state_dir);
+    ensure_private_dir(state_dir)?;
+    ensure_private_dir(&dir)?;
+
+    let mut payload = serde_json::to_vec(entry)?;
+    payload.push(b'\n');
+
+    let lock_path = dir.join(LOCK_FILE_NAME);
+    let failures_path = dir.join(FAILURES_FILE_NAME);
+    let file_len = {
+        let _shared = acquire_private_lock_shared(&lock_path)?;
+        let mut file = open_private_append(&failures_path)?;
+        file.write_all(&payload)?;
+        file.metadata().map(|m| m.len()).unwrap_or(0)
+    };
+
+    if file_len >= FAILURE_TRIM_THRESHOLD_BYTES {
+        let _ = trim_failures_nonblocking(&dir);
+    }
+    Ok(())
+}
+
+/// Loaded bounded failures plus window counts.
+pub(crate) struct LoadedFailures {
+    pub stored: usize,
+    pub total_in_window: usize,
+    pub entries: Vec<FailureEntry>,
+}
+
+/// Loads recent failures overlapping `[start_day, end_day]`, newest first, capped at `limit`.
+/// Trims `failures.jsonl` to `MAX_FAILURE_LOG_ENTRIES` if writable and oversized.
+pub(crate) fn load_failures(
+    state_dir: &Path,
+    start_day: Option<i64>,
+    end_day: i64,
+    limit: usize,
+) -> Result<LoadedFailures> {
+    let dir = stats_dir(state_dir);
+    let path = dir.join(FAILURES_FILE_NAME);
+    if !path.exists() {
+        return Ok(LoadedFailures {
+            stored: 0,
+            total_in_window: 0,
+            entries: Vec::new(),
+        });
+    }
+
+    let mut all = {
+        let _shared = acquire_private_lock_shared(&dir.join(LOCK_FILE_NAME)).ok();
+        read_failure_entries(&path)?
+    };
+    if all.len() > MAX_FAILURE_LOG_ENTRIES {
+        if let Ok(Some(_guard)) = try_acquire_private_lock(&dir.join(LOCK_FILE_NAME)) {
+            if let Ok(trimmed) = trim_failures_under_exclusive_lock(&dir) {
+                all = trimmed;
+            }
+        }
+        if all.len() > MAX_FAILURE_LOG_ENTRIES {
+            let drop_count = all.len() - MAX_FAILURE_LOG_ENTRIES;
+            all.drain(..drop_count);
+        }
+    }
+
+    let stored = all.len();
+    let mut filtered: Vec<FailureEntry> = all
+        .into_iter()
+        .filter(|entry| {
+            let day_num = utc_day_number(entry.ts);
+            if let Some(start) = start_day {
+                if day_num < start {
+                    return false;
+                }
+            }
+            day_num <= end_day
+        })
+        .collect();
+    let total_in_window = filtered.len();
+    filtered.reverse();
+    if filtered.len() > limit {
+        filtered.truncate(limit);
+    }
+    Ok(LoadedFailures {
+        stored,
+        total_in_window,
+        entries: filtered,
+    })
+}
+
+/// Counts entries currently stored in `failures.jsonl` without mutating `<state_dir>`.
+pub(crate) fn count_stored_failures(state_dir: &Path) -> usize {
+    let dir = stats_dir(state_dir);
+    let path = dir.join(FAILURES_FILE_NAME);
+    if !path.exists() {
+        return 0;
+    }
+    let _shared = acquire_private_lock_shared(&dir.join(LOCK_FILE_NAME)).ok();
+    read_failure_entries(&path)
+        .map(|v| v.len().min(MAX_FAILURE_LOG_ENTRIES))
+        .unwrap_or(0)
+}
+
+/// Clears `<state_dir>/stats/failures.jsonl` while preserving monthly ledgers and `config.json`.
+/// Called by `pleb session clear` and `pleb stats reset --failures`.
+pub fn clear_failure_log(state_dir: &Path) -> Result<bool> {
+    let dir = stats_dir(state_dir);
+    let path = dir.join(FAILURES_FILE_NAME);
+    if std::fs::symlink_metadata(&path).is_err() {
+        return Ok(false);
+    }
+    ensure_private_dir(&dir)?;
+    let _exclusive = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
+    let existed = std::fs::symlink_metadata(&path).is_ok();
+    if existed {
+        remove_private_state_entry(&path)?;
+    }
+    cleanup_abandoned_atomic_temps(&path);
+    Ok(existed)
+}
+
 /// Summary returned by `pleb stats reset`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResetOutcome {
@@ -444,6 +723,13 @@ pub struct ResetOutcome {
     pub before: Option<String>,
     pub months_removed: Vec<String>,
     pub journal_cleared: bool,
+    pub failures_cleared: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub failures_pruned: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Validates a user-supplied `YYYY-MM` month argument, returning the normalized `YYYY-MM` key.
@@ -456,8 +742,26 @@ pub fn validate_month_arg(raw: &str) -> std::result::Result<String, String> {
     Ok(format_utc_month(y, m))
 }
 
-/// Removes all ledger history (`before == None`) or prunes monthly files strictly before `YYYY-MM`.
-pub fn reset_stats(state_dir: &Path, before: Option<&str>) -> Result<ResetOutcome> {
+/// Removes all ledger history (`before == None`), prunes monthly files and failure entries
+/// strictly before `YYYY-MM`, or clears only `failures.jsonl` when `failures_only == true`.
+/// Always preserves `<state_dir>/stats/config.json`.
+pub fn reset_stats(
+    state_dir: &Path,
+    before: Option<&str>,
+    failures_only: bool,
+) -> Result<ResetOutcome> {
+    if failures_only {
+        let failures_cleared = clear_failure_log(state_dir)?;
+        return Ok(ResetOutcome {
+            cleared_all: false,
+            before: None,
+            months_removed: Vec::new(),
+            journal_cleared: false,
+            failures_cleared,
+            failures_pruned: 0,
+        });
+    }
+
     let cutoff = match before {
         Some(raw) => Some(validate_month_arg(raw).map_err(|msg| anyhow::anyhow!(msg))?),
         None => None,
@@ -470,6 +774,8 @@ pub fn reset_stats(state_dir: &Path, before: Option<&str>) -> Result<ResetOutcom
             before: cutoff,
             months_removed: Vec::new(),
             journal_cleared: false,
+            failures_cleared: false,
+            failures_pruned: 0,
         });
     }
 
@@ -484,6 +790,12 @@ pub fn reset_stats(state_dir: &Path, before: Option<&str>) -> Result<ResetOutcom
             if journal_cleared {
                 remove_private_state_entry(&journal_path)?;
             }
+            let failures_path = dir.join(FAILURES_FILE_NAME);
+            let failures_cleared = std::fs::symlink_metadata(&failures_path).is_ok();
+            if failures_cleared {
+                remove_private_state_entry(&failures_path)?;
+            }
+            cleanup_abandoned_atomic_temps(&failures_path);
             for month in &months_removed {
                 let path = dir.join(format!("{month}.json"));
                 remove_private_state_entry(&path)?;
@@ -494,6 +806,8 @@ pub fn reset_stats(state_dir: &Path, before: Option<&str>) -> Result<ResetOutcom
                 before: None,
                 months_removed,
                 journal_cleared,
+                failures_cleared,
+                failures_pruned: 0,
             })
         }
         Some(before_month) => {
@@ -509,11 +823,30 @@ pub fn reset_stats(state_dir: &Path, before: Option<&str>) -> Result<ResetOutcom
                     months_removed.push(month);
                 }
             }
+            let mut failures_pruned = 0usize;
+            if let Some((y, m)) = parse_month_key(&before_month) {
+                let cutoff_day = days_from_civil(y, m, 1);
+                let failures_path = dir.join(FAILURES_FILE_NAME);
+                if failures_path.exists() {
+                    let entries = read_failure_entries(&failures_path)?;
+                    let original_len = entries.len();
+                    let kept: Vec<FailureEntry> = entries
+                        .into_iter()
+                        .filter(|e| utc_day_number(e.ts) >= cutoff_day)
+                        .collect();
+                    failures_pruned = original_len.saturating_sub(kept.len());
+                    if failures_pruned > 0 {
+                        rewrite_failure_entries(&dir, &kept)?;
+                    }
+                }
+            }
             Ok(ResetOutcome {
                 cleared_all: false,
                 before: Some(before_month),
                 months_removed,
                 journal_cleared: false,
+                failures_cleared: false,
+                failures_pruned,
             })
         }
     }
@@ -530,6 +863,8 @@ pub struct StorageFootprint {
     pub data_bytes: u64,
     pub stats_bytes: u64,
     pub stats_months: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub failure_log_entries: usize,
     pub other_bytes: u64,
     pub total_bytes: u64,
 }
@@ -600,6 +935,7 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
     let data_bytes = dir_size_bounded(&state_dir.join("data"), 0);
     let stats_bytes = dir_size_bounded(&stats_dir(state_dir), 0);
     let stats_months = list_month_keys(state_dir).len();
+    let failure_log_entries = count_stored_failures(state_dir);
 
     let mut other_bytes = 0u64;
     if let Ok(entries) = std::fs::read_dir(state_dir) {
@@ -640,6 +976,7 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
         data_bytes,
         stats_bytes,
         stats_months,
+        failure_log_entries,
         other_bytes,
         total_bytes,
     }

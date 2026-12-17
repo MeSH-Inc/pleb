@@ -9,12 +9,14 @@ use crate::search::state::{civil_from_days, days_from_civil};
 use crate::search::{self, BudgetStatus};
 
 use super::model::{
-    CrawlDayStats, DailyBucket, EvidenceDayStats, ExtractDayStats, FetchDayStats, MapDayStats,
-    ProviderDayStats, SearchQueryStats,
+    CrawlDayStats, DailyBucket, EffectiveStatsConfig, EvidenceDayStats, ExtractDayStats,
+    FailureEntry, FailureLogConfigSource, FailureLogMode, FetchDayStats, MapDayStats,
+    ProviderDayStats, SearchQueryStats, DEFAULT_FAILURE_LOG_LIMIT,
 };
 use super::storage::{
     compute_storage_footprint, format_utc_date, format_utc_month, last_day_of_month, load_days,
-    now_epoch_secs, parse_date_key, parse_month_key, utc_day_number, StorageFootprint,
+    load_failures, now_epoch_secs, parse_date_key, parse_month_key, resolve_stats_config,
+    utc_day_number, StorageFootprint, FAILURE_LOG_ENV,
 };
 
 /// Section selector for `pleb stats --section`.
@@ -28,6 +30,7 @@ pub enum StatsSection {
     Crawl,
     Evidence,
     Storage,
+    Failures,
 }
 
 /// Time window requested by `pleb stats`.
@@ -122,6 +125,8 @@ pub struct StatsQuery {
     pub daily: bool,
     pub section: StatsSection,
     pub provider: Option<String>,
+    pub include_failures: bool,
+    pub failure_limit: Option<usize>,
 }
 
 /// Window metadata included in every report.
@@ -215,6 +220,18 @@ pub struct DailySummaryRow {
     pub evidence_ops: u64,
 }
 
+/// Bounded recent-failure diagnostic section included when `--failures` or `--section failures` is requested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FailureLogReport {
+    pub mode: FailureLogMode,
+    pub source: FailureLogConfigSource,
+    pub max_entries: usize,
+    pub stored: usize,
+    pub total_in_window: usize,
+    pub limit: usize,
+    pub entries: Vec<FailureEntry>,
+}
+
 /// Full structured output of `pleb stats --json`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StatsReport {
@@ -232,6 +249,8 @@ pub struct StatsReport {
     pub evidence: Option<EvidenceDayStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageFootprint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failures: Option<FailureLogReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daily: Option<Vec<DailySummaryRow>>,
 }
@@ -340,6 +359,8 @@ pub fn query_stats_at(state_dir: &Path, query: &StatsQuery, now_secs: u64) -> Re
     let include_crawl = matches!(query.section, StatsSection::All | StatsSection::Crawl);
     let include_evidence = matches!(query.section, StatsSection::All | StatsSection::Evidence);
     let include_storage = matches!(query.section, StatsSection::All | StatsSection::Storage);
+    let include_failures =
+        query.include_failures || matches!(query.section, StatsSection::Failures);
 
     let search = if include_search {
         Some(build_search_report(
@@ -391,6 +412,23 @@ pub fn query_stats_at(state_dir: &Path, query: &StatsQuery, now_secs: u64) -> Re
         None
     };
 
+    let failures = if include_failures {
+        let cfg = resolve_stats_config(state_dir);
+        let limit = query.failure_limit.unwrap_or(DEFAULT_FAILURE_LOG_LIMIT);
+        let loaded_failures = load_failures(state_dir, resolved_start, end_day, limit)?;
+        Some(FailureLogReport {
+            mode: cfg.failure_log,
+            source: cfg.source,
+            max_entries: cfg.max_failure_entries,
+            stored: loaded_failures.stored,
+            total_in_window: loaded_failures.total_in_window,
+            limit,
+            entries: loaded_failures.entries,
+        })
+    } else {
+        None
+    };
+
     Ok(StatsReport {
         state_dir: state_dir.display().to_string(),
         window,
@@ -400,6 +438,7 @@ pub fn query_stats_at(state_dir: &Path, query: &StatsQuery, now_secs: u64) -> Re
         crawl,
         evidence,
         storage,
+        failures,
         daily: query.daily.then_some(daily_rows),
     })
 }
@@ -659,6 +698,24 @@ pub fn format_stats_report(report: &StatsReport) -> String {
                 if p.usage.paced_ms > 0 {
                     extras.push(format!("paced: {}ms", p.usage.paced_ms));
                 }
+                if !p.usage.errors.is_empty() {
+                    let mut errs: Vec<(&String, u64)> = p
+                        .usage
+                        .errors
+                        .iter()
+                        .filter(|(k, _)| !matches!(k.as_str(), "rate_limited" | "quota_exhausted"))
+                        .map(|(k, &v)| (k, v))
+                        .collect();
+                    errs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                    if !errs.is_empty() {
+                        let summary = errs
+                            .iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        extras.push(format!("errors: {summary}"));
+                    }
+                }
                 if let Some(month_reqs) = p.current_month_requests {
                     if p.usage.requests == 0 {
                         extras.push(format!(
@@ -755,12 +812,21 @@ pub fn format_stats_report(report: &StatsReport) -> String {
                 let _ = writeln!(out, "  Avg latency: {}", tiers.join(" | "));
             }
             if !f.strategies.is_empty() {
-                let mut pairs: Vec<(&String, u64)> =
-                    f.strategies.iter().map(|(k, v)| (k, v.count)).collect();
+                let mut pairs: Vec<(&String, u64, u64)> = f
+                    .strategies
+                    .iter()
+                    .map(|(k, v)| (k, v.count, v.failed))
+                    .collect();
                 pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
                 let line = pairs
                     .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
+                    .map(|(k, count, failed)| {
+                        if *failed > 0 {
+                            format!("{k}={count} ({failed} err)")
+                        } else {
+                            format!("{k}={count}")
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 let _ = writeln!(out, "  Strategies: {line}");
@@ -799,6 +865,17 @@ pub fn format_stats_report(report: &StatsReport) -> String {
                     format_bytes(ext.stats.output_bytes),
                     format_count(ext.estimated_tokens_saved)
                 );
+                if !ext.stats.errors.is_empty() {
+                    let mut pairs: Vec<(&String, u64)> =
+                        ext.stats.errors.iter().map(|(k, &v)| (k, v)).collect();
+                    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                    let line = pairs
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = writeln!(out, "  Extract errors: {line}");
+                }
             }
         }
     }
@@ -855,9 +932,14 @@ pub fn format_stats_report(report: &StatsReport) -> String {
 
     if let Some(ref storage) = report.storage {
         let _ = writeln!(out, "\nStorage ({})", report.state_dir);
+        let failure_note = if storage.failure_log_entries > 0 {
+            format!(", {} recent failure(s)", storage.failure_log_entries)
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "  Total: {} | page-cache {} ({} entries) | evidence {} | artifacts {} | cef-cache {} | data {} | stats {} ({} month file(s))",
+            "  Total: {} | page-cache {} ({} entries) | evidence {} | artifacts {} | cef-cache {} | data {} | stats {} ({} month file(s){failure_note})",
             format_bytes(storage.total_bytes),
             format_bytes(storage.page_cache_bytes),
             storage.page_cache_entries,
@@ -868,6 +950,79 @@ pub fn format_stats_report(report: &StatsReport) -> String {
             format_bytes(storage.stats_bytes),
             storage.stats_months,
         );
+        if storage.failure_log_entries > 0 && report.failures.is_none() {
+            let _ = writeln!(
+                out,
+                "  Inspect recent failures with `pleb stats --failures` (configure via `pleb stats config --failure-log off|host|on`)."
+            );
+        }
+    }
+
+    if let Some(ref fl) = report.failures {
+        let _ = writeln!(
+            out,
+            "\nRecent Failures (mode: {} [{}], {} in window, {}/{} stored)",
+            fl.mode.as_str(),
+            fl.source.as_str(),
+            fl.total_in_window,
+            fl.stored,
+            fl.max_entries,
+        );
+        if fl.entries.is_empty() {
+            if fl.mode == FailureLogMode::Off {
+                let _ = writeln!(
+                    out,
+                    "  Failure logging is disabled (enable via `pleb stats config --failure-log on` or unset {FAILURE_LOG_ENV})."
+                );
+            } else {
+                let _ = writeln!(out, "  No recorded failures in this window.");
+            }
+        } else {
+            for entry in &fl.entries {
+                let ts = format_utc_timestamp(entry.ts);
+                let mut meta = Vec::new();
+                if let Some(code) = entry.status {
+                    meta.push(format!("HTTP {code}"));
+                }
+                if let Some(ref strat) = entry.strategy {
+                    meta.push(strat.clone());
+                }
+                if entry.escalated {
+                    meta.push("escalated".to_string());
+                }
+                if entry.timing_ms > 0 {
+                    meta.push(format!("{}ms", entry.timing_ms));
+                }
+                let meta_str = if meta.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", meta.join(", "))
+                };
+                let target_str = entry
+                    .target
+                    .as_deref()
+                    .map(|t| format!(" {t}"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "  {ts}  {:<7} {:<22}{meta_str}{target_str}",
+                    entry.op.as_str(),
+                    entry.kind
+                );
+                if let Some(ref detail) = entry.detail {
+                    let _ = writeln!(out, "    {detail}");
+                }
+            }
+            if fl.total_in_window > fl.entries.len() {
+                let _ = writeln!(
+                    out,
+                    "  ... showing {} of {} failures in window (pass --limit <N> up to {}).",
+                    fl.entries.len(),
+                    fl.total_in_window,
+                    fl.max_entries
+                );
+            }
+        }
     }
 
     if let Some(ref daily) = report.daily {
@@ -902,5 +1057,37 @@ pub fn format_stats_report(report: &StatsReport) -> String {
         }
     }
 
+    out
+}
+
+fn format_utc_timestamp(epoch_secs: u64) -> String {
+    let day = utc_day_number(epoch_secs);
+    let (year, month, mday) = civil_from_days(day);
+    let rem = epoch_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    format!("{year:04}-{month:02}-{mday:02} {hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Formats [`EffectiveStatsConfig`] as concise plain text for `pleb stats config`.
+pub fn format_stats_config(cfg: &EffectiveStatsConfig) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "failure_log: {} (source: {})",
+        cfg.failure_log.as_str(),
+        cfg.source.as_str()
+    );
+    if cfg.source == FailureLogConfigSource::Env && cfg.persisted_failure_log != cfg.failure_log {
+        let _ = writeln!(
+            out,
+            "persisted_failure_log: {} (overridden by {FAILURE_LOG_ENV})",
+            cfg.persisted_failure_log.as_str()
+        );
+    }
+    let _ = writeln!(out, "max_failure_entries: {}", cfg.max_failure_entries);
+    let _ = writeln!(out, "config_path: {}", cfg.config_path);
     out
 }

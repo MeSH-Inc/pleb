@@ -11,22 +11,28 @@ pub mod storage;
 
 use std::path::Path;
 
-use crate::context::RuntimeContext;
+use crate::context::{CallerSurface, RuntimeContext};
 use crate::fetch::{ContentOutcome, FetchError};
 use crate::transport::{transport_error_kind, TransportErrorKind};
 
 pub use model::{
-    CrawlDayStats, DailyBucket, EvidenceDayStats, EvidenceOpKind, ExaVariant, ExtractDayStats,
+    CrawlDayStats, DailyBucket, EffectiveStatsConfig, EvidenceDayStats, EvidenceOpKind, ExaVariant,
+    ExtractDayStats, FailureEntry, FailureLogConfigSource, FailureLogMode, FailureOp,
     FetchDayStats, FetchOutcomeKind, FetchTierLatency, LatencyBuckets, MapDayStats, MonthlyLedger,
     ProviderCallOutcome, ProviderDayStats, SearchDayStats, SearchModeKind, SearchQueryStats,
-    StatsEvent, StrategyStats, SurgicalCounts, SurgicalFlags, TimingBucket,
+    StatsConfig, StatsEvent, StrategyStats, SurgicalCounts, SurgicalFlags, TimingBucket,
+    DEFAULT_FAILURE_LOG_LIMIT, MAX_FAILURE_LOG_ENTRIES,
 };
 pub use report::{
-    format_bytes, format_stats_report, query_stats, query_stats_at, CrawlAndMapReport,
-    DailySummaryRow, ExtractReport, FetchReport, ProviderReport, SearchReport, StatsQuery,
-    StatsReport, StatsSection, StatsWindow, WindowSummary,
+    format_bytes, format_stats_config, format_stats_report, query_stats, query_stats_at,
+    CrawlAndMapReport, DailySummaryRow, ExtractReport, FailureLogReport, FetchReport,
+    ProviderReport, SearchReport, StatsQuery, StatsReport, StatsSection, StatsWindow,
+    WindowSummary,
 };
-pub use storage::{reset_stats, validate_month_arg, ResetOutcome, StorageFootprint};
+pub use storage::{
+    clear_failure_log, reset_stats, resolve_stats_config, set_failure_log_mode, validate_month_arg,
+    ResetOutcome, StorageFootprint, FAILURE_LOG_ENV,
+};
 
 /// Best-effort append of one usage event to `<state_dir>/stats/journal.jsonl`.
 /// Never panics and never returns an error to callers.
@@ -66,6 +72,9 @@ pub(crate) fn fetch_error_kind(err: &FetchError) -> &'static str {
         FetchError::Challenge { block_reason, .. } => block_reason.as_str(),
         FetchError::RobotsDisallowed { .. } => "robots_disallowed",
         FetchError::HttpError { status, .. } => match *status {
+            401 => "http_401",
+            403 => "http_403",
+            404 => "http_404",
             429 => "rate_limited",
             400..=499 => "http_4xx",
             _ => "http_5xx",
@@ -73,14 +82,33 @@ pub(crate) fn fetch_error_kind(err: &FetchError) -> &'static str {
         FetchError::UnsupportedContentType { .. } => "unsupported_content",
         FetchError::ResponseTooLarge { .. } => "response_too_large",
         FetchError::DigestMismatch { .. } => "digest_mismatch",
-        FetchError::CefUnavailable(_) | FetchError::CdpUnavailable(_) => "renderer_unavailable",
+        FetchError::CefUnavailable(_) => "cef_unavailable",
+        FetchError::CdpUnavailable(_) => "cdp_unavailable",
         FetchError::InvalidInput(_) | FetchError::InvalidUrl(_) => "invalid_input",
         FetchError::Timeout { .. } => "timeout",
         FetchError::Transport(inner) => match transport_error_kind(inner) {
             Some(TransportErrorKind::Timeout) => "timeout",
+            Some(TransportErrorKind::LoadError) => "load_error",
+            Some(TransportErrorKind::InvalidSelector) => "invalid_selector",
             Some(TransportErrorKind::ResponseTooLarge) => "response_too_large",
-            _ => "transport",
+            Some(TransportErrorKind::Canceled) => "canceled",
+            Some(TransportErrorKind::ProtocolMismatch) => "protocol_mismatch",
+            Some(TransportErrorKind::RedirectBlocked) => "redirect_blocked",
+            Some(TransportErrorKind::PublicCaptureDisallowed) => "public_capture_disallowed",
+            Some(TransportErrorKind::ChallengeBlocked) => "challenge",
+            Some(TransportErrorKind::Network) => "network",
+            None => "transport",
         },
+    }
+}
+
+/// Extracts a structured HTTP status code from `FetchError`, when present.
+pub(crate) fn fetch_error_status(err: &FetchError) -> Option<u16> {
+    match err {
+        FetchError::Blocked { status, .. }
+        | FetchError::Challenge { status, .. }
+        | FetchError::HttpError { status, .. } => Some(*status),
+        _ => None,
     }
 }
 
@@ -91,6 +119,329 @@ pub(crate) fn provider_failure_outcome(status: Option<u16>) -> ProviderCallOutco
         Some(402 | 432 | 433) => ProviderCallOutcome::QuotaExhausted,
         _ => ProviderCallOutcome::Failed,
     }
+}
+
+/// Classifies a search provider HTTP failure into a bounded, non-PII ledger error tag.
+pub(crate) fn provider_error_kind(status: Option<u16>) -> &'static str {
+    match status {
+        Some(429) => "rate_limited",
+        Some(402 | 432 | 433) => "quota_exhausted",
+        Some(401) => "http_401",
+        Some(403) => "http_403",
+        Some(400..=499) => "http_4xx",
+        Some(500..=599) => "http_5xx",
+        Some(_) => "http_error",
+        None => "transport",
+    }
+}
+
+const MAX_FAILURE_TARGET_CHARS: usize = 240;
+const MAX_FAILURE_DETAIL_CHARS: usize = 180;
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed = prefix.trim_end();
+        format!("{trimmed}...")
+    } else {
+        prefix
+    }
+}
+
+fn collapse_single_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(256));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Redacts a URL according to `mode`:
+/// - `FailureLogMode::Off`: `None`
+/// - `FailureLogMode::Host`: `scheme://host[:port]` (strips path, query, fragment, userinfo)
+/// - `FailureLogMode::On`: `scheme://host[:port]/path` (strips query, fragment, userinfo)
+pub(crate) fn sanitize_failure_target(raw: &str, mode: FailureLogMode) -> Option<String> {
+    let sanitized = match mode {
+        FailureLogMode::Off => return None,
+        FailureLogMode::Host => match url::Url::parse(raw) {
+            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+                let origin = parsed.origin().ascii_serialization();
+                if origin == "null" {
+                    "redacted-origin".to_string()
+                } else {
+                    origin
+                }
+            }
+            _ => "redacted-origin".to_string(),
+        },
+        FailureLogMode::On => crate::fetch::diagnostic_path(raw),
+    };
+    let clean = collapse_single_line(&sanitized);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&clean, MAX_FAILURE_TARGET_CHARS))
+    }
+}
+
+fn redact_url_token(token: &str, mode: FailureLogMode) -> String {
+    let start_trim = token
+        .find(|c: char| !matches!(c, '(' | '[' | '{' | '\'' | '"' | '<'))
+        .unwrap_or(token.len());
+    let end_trim = token
+        .rfind(|c: char| !matches!(c, ')' | ']' | '}' | ',' | ';' | '\'' | '"' | '>' | '.'))
+        .map(|i| i + token[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(start_trim);
+    if start_trim >= end_trim {
+        return token.to_string();
+    }
+    let prefix = &token[..start_trim];
+    let core = &token[start_trim..end_trim];
+    let suffix = &token[end_trim..];
+    if !core.contains("://") {
+        return token.to_string();
+    }
+    let replaced = match url::Url::parse(core) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+            sanitize_failure_target(core, mode).unwrap_or_else(|| "redacted-origin".to_string())
+        }
+        Ok(parsed) => match parsed.host_str() {
+            Some(host) => match parsed.port() {
+                Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                None => format!("{}://{host}", parsed.scheme()),
+            },
+            None => format!("{}://redacted", parsed.scheme()),
+        },
+        Err(_) => "redacted-url".to_string(),
+    };
+    format!("{prefix}{replaced}{suffix}")
+}
+
+/// Collapses whitespace, scrubs embedded URLs/credentials/query strings, and bounds length.
+pub(crate) fn sanitize_failure_detail(raw: &str, mode: FailureLogMode) -> Option<String> {
+    if mode == FailureLogMode::Off {
+        return None;
+    }
+    let single = collapse_single_line(raw);
+    if single.is_empty() {
+        return None;
+    }
+    let scrubbed = if single.contains("://") {
+        single
+            .split(' ')
+            .map(|tok| {
+                if tok.contains("://") {
+                    redact_url_token(tok, mode)
+                } else {
+                    tok.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        single
+    };
+    let trimmed = scrubbed.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(trimmed, MAX_FAILURE_DETAIL_CHARS))
+    }
+}
+
+fn fetch_error_target_url<'a>(err: &'a FetchError, requested: Option<&'a str>) -> Option<&'a str> {
+    match err {
+        FetchError::RobotsDisallowed { url, .. }
+        | FetchError::Blocked { url, .. }
+        | FetchError::Challenge { url, .. }
+        | FetchError::HttpError { url, .. }
+        | FetchError::UnsupportedContentType { url, .. }
+        | FetchError::Timeout { url, .. }
+        | FetchError::ResponseTooLarge { url, .. } => Some(url.as_str()),
+        FetchError::InvalidUrl(_) => None,
+        _ => requested,
+    }
+}
+
+fn fetch_error_detail(err: &FetchError, mode: FailureLogMode) -> Option<String> {
+    match err {
+        FetchError::Blocked { detail, .. } => sanitize_failure_detail(detail, mode),
+        FetchError::Challenge { reason, .. } => sanitize_failure_detail(reason, mode),
+        FetchError::HttpError { .. } | FetchError::RobotsDisallowed { .. } => None,
+        FetchError::UnsupportedContentType {
+            content_type,
+            reason,
+            ..
+        } => {
+            let raw = match content_type.as_deref() {
+                Some(ct) => format!("{ct} ({reason})"),
+                None => reason.to_string(),
+            };
+            sanitize_failure_detail(&raw, mode)
+        }
+        FetchError::ResponseTooLarge { limit_bytes, .. } => {
+            Some(format!("exceeded {limit_bytes} byte limit"))
+        }
+        FetchError::DigestMismatch { .. } => Some("representation SHA-256 mismatch".to_string()),
+        FetchError::CefUnavailable(msg) | FetchError::CdpUnavailable(msg) => {
+            sanitize_failure_detail(msg, mode)
+        }
+        FetchError::InvalidUrl(_) => Some("invalid URL".to_string()),
+        FetchError::InvalidInput(msg) => sanitize_failure_detail(msg, mode),
+        FetchError::Timeout { detail, .. } => sanitize_failure_detail(detail, mode),
+        FetchError::Transport(inner) => sanitize_failure_detail(&inner.to_string(), mode),
+    }
+}
+
+/// Deterministic append of one failure record (used by unit tests and internal helpers).
+pub fn record_failure_entry(state_dir: &Path, entry: FailureEntry) {
+    if let Err(err) = storage::append_failure_entry(state_dir, &entry) {
+        crate::log::debug!("failure log write skipped: {err}");
+    }
+}
+
+/// Best-effort redacted fetch failure log write; strictly skipped for authenticated contexts
+/// and when `failure_log == off`.
+pub(crate) fn record_fetch_failure_for_context(
+    ctx: &RuntimeContext,
+    err: &FetchError,
+    requested_url: Option<&str>,
+    strategy: Option<&str>,
+    escalated: bool,
+    timing_ms: u64,
+) {
+    if ctx.is_authenticated() {
+        return;
+    }
+    let cfg = storage::resolve_stats_config(&ctx.config.state_dir);
+    if cfg.failure_log == FailureLogMode::Off {
+        return;
+    }
+    let target = fetch_error_target_url(err, requested_url)
+        .and_then(|raw| sanitize_failure_target(raw, cfg.failure_log));
+    let entry = FailureEntry {
+        ts: storage::now_epoch_secs(),
+        surface: ctx.config.caller_surface,
+        op: FailureOp::Fetch,
+        kind: fetch_error_kind(err).to_string(),
+        status: fetch_error_status(err),
+        strategy: strategy.map(str::to_string),
+        escalated,
+        timing_ms,
+        target,
+        detail: fetch_error_detail(err, cfg.failure_log),
+    };
+    record_failure_entry(&ctx.config.state_dir, entry);
+}
+
+/// Best-effort redacted search provider failure log write; never records search queries or raw upstream bodies.
+pub(crate) fn record_search_failure_for_context(
+    ctx: &RuntimeContext,
+    provider: &str,
+    status: Option<u16>,
+    timing_ms: u64,
+) {
+    if ctx.is_authenticated() {
+        return;
+    }
+    let cfg = storage::resolve_stats_config(&ctx.config.state_dir);
+    if cfg.failure_log == FailureLogMode::Off {
+        return;
+    }
+    let kind = provider_error_kind(status);
+    let detail = match status {
+        Some(429) => Some("HTTP 429 rate limited".to_string()),
+        Some(402 | 432 | 433) => Some(format!("HTTP {} quota exhausted", status.unwrap_or(402))),
+        Some(code) => Some(format!("HTTP {code} provider error")),
+        None => Some("provider transport error".to_string()),
+    };
+    let entry = FailureEntry {
+        ts: storage::now_epoch_secs(),
+        surface: ctx.config.caller_surface,
+        op: FailureOp::Search,
+        kind: kind.to_string(),
+        status,
+        strategy: Some(provider.to_string()),
+        escalated: false,
+        timing_ms,
+        target: Some(format!("provider:{provider}")),
+        detail,
+    };
+    record_failure_entry(&ctx.config.state_dir, entry);
+}
+
+/// Best-effort redacted offline extract failure log write (never logs local filesystem paths).
+pub fn record_extract_failure(
+    state_dir: &Path,
+    surface: CallerSurface,
+    kind: &str,
+    url: Option<&str>,
+    detail: &str,
+    timing_ms: u64,
+) {
+    let cfg = storage::resolve_stats_config(state_dir);
+    if cfg.failure_log == FailureLogMode::Off {
+        return;
+    }
+    let target = url.and_then(|raw| sanitize_failure_target(raw, cfg.failure_log));
+    let entry = FailureEntry {
+        ts: storage::now_epoch_secs(),
+        surface,
+        op: FailureOp::Extract,
+        kind: kind.to_string(),
+        status: None,
+        strategy: None,
+        escalated: false,
+        timing_ms,
+        target,
+        detail: sanitize_failure_detail(detail, cfg.failure_log),
+    };
+    record_failure_entry(state_dir, entry);
+}
+
+/// Best-effort redacted crawl/map run failure log write.
+pub(crate) fn record_traversal_failure_for_context(
+    ctx: &RuntimeContext,
+    op: FailureOp,
+    start_url: &str,
+    kind: &str,
+    err: &anyhow::Error,
+    timing_ms: u64,
+) {
+    if ctx.is_authenticated() {
+        return;
+    }
+    let cfg = storage::resolve_stats_config(&ctx.config.state_dir);
+    if cfg.failure_log == FailureLogMode::Off {
+        return;
+    }
+    let target = sanitize_failure_target(start_url, cfg.failure_log);
+    let entry = FailureEntry {
+        ts: storage::now_epoch_secs(),
+        surface: ctx.config.caller_surface,
+        op,
+        kind: kind.to_string(),
+        status: None,
+        strategy: None,
+        escalated: false,
+        timing_ms,
+        target,
+        detail: sanitize_failure_detail(&err.to_string(), cfg.failure_log),
+    };
+    record_failure_entry(&ctx.config.state_dir, entry);
 }
 
 #[cfg(test)]
@@ -132,6 +483,7 @@ mod tests {
             StatsEvent::SearchProvider {
                 provider: "tavily".into(),
                 outcome: ProviderCallOutcome::Succeeded,
+                error_kind: None,
                 credits: 2,
                 exa_variant: None,
                 paced_ms: 0,
@@ -145,6 +497,7 @@ mod tests {
             StatsEvent::SearchProvider {
                 provider: "exa".into(),
                 outcome: ProviderCallOutcome::Succeeded,
+                error_kind: None,
                 credits: 1,
                 exa_variant: Some(ExaVariant::Lite),
                 paced_ms: 0,
@@ -157,6 +510,7 @@ mod tests {
             StatsEvent::SearchProvider {
                 provider: "exa".into(),
                 outcome: ProviderCallOutcome::Succeeded,
+                error_kind: None,
                 credits: 1,
                 exa_variant: Some(ExaVariant::Auto),
                 paced_ms: 0,
@@ -240,14 +594,14 @@ mod tests {
         assert_eq!(nov.fetch.as_ref().unwrap().stats.total, 0);
 
         // Prune before 2026-12 removes 2026-11.json while preserving 2026-12.json.
-        let pruned = reset_stats(&dir, Some("2026-12")).unwrap();
+        let pruned = reset_stats(&dir, Some("2026-12"), false).unwrap();
         assert!(!pruned.cleared_all);
         assert_eq!(pruned.months_removed, vec!["2026-11".to_string()]);
         assert!(!dir.join("stats/2026-11.json").exists());
         assert!(dir.join("stats/2026-12.json").is_file());
 
         // Full reset removes remaining history.
-        let cleared = reset_stats(&dir, None).unwrap();
+        let cleared = reset_stats(&dir, None, false).unwrap();
         assert!(cleared.cleared_all);
         assert_eq!(cleared.months_removed, vec!["2026-12".to_string()]);
         assert!(!dir.join("stats/2026-12.json").exists());
@@ -307,6 +661,7 @@ mod tests {
                             StatsEvent::SearchProvider {
                                 provider: "brave".into(),
                                 outcome: ProviderCallOutcome::Succeeded,
+                                error_kind: None,
                                 credits: 1,
                                 exa_variant: None,
                                 paced_ms: 0,
@@ -375,5 +730,317 @@ mod tests {
             StatsWindow::parse_month("2026-12").unwrap(),
             StatsWindow::Month(2026, 12)
         );
+    }
+
+    #[test]
+    fn classifies_typed_fetch_and_provider_errors_without_string_sniffing() {
+        use crate::policy::BlockReason;
+        use crate::transport::TransportError;
+
+        assert_eq!(
+            fetch_error_kind(&FetchError::CefUnavailable("missing".into())),
+            "cef_unavailable"
+        );
+        assert_eq!(
+            fetch_error_kind(&FetchError::CdpUnavailable("no url".into())),
+            "cdp_unavailable"
+        );
+        assert_eq!(
+            fetch_error_kind(&FetchError::HttpError {
+                url: "https://example.org/a".into(),
+                status: 401
+            }),
+            "http_401"
+        );
+        assert_eq!(
+            fetch_error_kind(&FetchError::HttpError {
+                url: "https://example.org/a".into(),
+                status: 403
+            }),
+            "http_403"
+        );
+        assert_eq!(
+            fetch_error_kind(&FetchError::HttpError {
+                url: "https://example.org/a".into(),
+                status: 404
+            }),
+            "http_404"
+        );
+        assert_eq!(
+            fetch_error_kind(&FetchError::HttpError {
+                url: "https://example.org/a".into(),
+                status: 429
+            }),
+            "rate_limited"
+        );
+        assert_eq!(
+            fetch_error_kind(&FetchError::HttpError {
+                url: "https://example.org/a".into(),
+                status: 418
+            }),
+            "http_4xx"
+        );
+        assert_eq!(
+            fetch_error_kind(&FetchError::HttpError {
+                url: "https://example.org/a".into(),
+                status: 502
+            }),
+            "http_5xx"
+        );
+        assert_eq!(
+            fetch_error_kind(&FetchError::Blocked {
+                url: "https://example.org".into(),
+                status: 403,
+                reason: BlockReason::EdgeWafBlock,
+                detail: "blocked".into(),
+            }),
+            "edge_waf_block"
+        );
+        for (kind, expected) in [
+            (TransportErrorKind::Timeout, "timeout"),
+            (TransportErrorKind::LoadError, "load_error"),
+            (TransportErrorKind::InvalidSelector, "invalid_selector"),
+            (TransportErrorKind::ResponseTooLarge, "response_too_large"),
+            (TransportErrorKind::Canceled, "canceled"),
+            (TransportErrorKind::ProtocolMismatch, "protocol_mismatch"),
+            (TransportErrorKind::RedirectBlocked, "redirect_blocked"),
+            (
+                TransportErrorKind::PublicCaptureDisallowed,
+                "public_capture_disallowed",
+            ),
+            (TransportErrorKind::ChallengeBlocked, "challenge"),
+            (TransportErrorKind::Network, "network"),
+        ] {
+            let err = FetchError::Transport(anyhow::Error::new(TransportError::new(kind, "msg")));
+            assert_eq!(fetch_error_kind(&err), expected);
+        }
+        assert_eq!(
+            fetch_error_kind(&FetchError::Transport(anyhow::anyhow!("opaque"))),
+            "transport"
+        );
+
+        assert_eq!(provider_error_kind(Some(429)), "rate_limited");
+        assert_eq!(provider_error_kind(Some(402)), "quota_exhausted");
+        assert_eq!(provider_error_kind(Some(401)), "http_401");
+        assert_eq!(provider_error_kind(Some(403)), "http_403");
+        assert_eq!(provider_error_kind(Some(422)), "http_4xx");
+        assert_eq!(provider_error_kind(Some(503)), "http_5xx");
+        assert_eq!(provider_error_kind(None), "transport");
+    }
+
+    #[test]
+    fn failure_redaction_strips_secrets_queries_fragments_and_paths_in_host_mode() {
+        let secret_url = "https://alice:hunter2@example.org:8443/private/doc?api_key=xyz#section";
+        assert_eq!(
+            sanitize_failure_target(secret_url, FailureLogMode::On).as_deref(),
+            Some("https://example.org:8443/private/doc")
+        );
+        assert_eq!(
+            sanitize_failure_target(secret_url, FailureLogMode::Host).as_deref(),
+            Some("https://example.org:8443")
+        );
+        assert_eq!(
+            sanitize_failure_target(secret_url, FailureLogMode::Off),
+            None
+        );
+        assert_eq!(
+            sanitize_failure_target("not a url?secret=1", FailureLogMode::On).as_deref(),
+            Some("redacted-origin")
+        );
+
+        let detail = "redirected to https://bob:pw@cdn.example.net/v1/item?token=secret123#frag\nand ws://user:pass@127.0.0.1:9222/devtools/page/abc?k=v failed";
+        let scrubbed_on = sanitize_failure_detail(detail, FailureLogMode::On).unwrap();
+        assert!(!scrubbed_on.contains("hunter2"));
+        assert!(!scrubbed_on.contains("bob:pw"));
+        assert!(!scrubbed_on.contains("secret123"));
+        assert!(!scrubbed_on.contains("#frag"));
+        assert!(!scrubbed_on.contains("user:pass"));
+        assert!(!scrubbed_on.contains("/devtools/page/abc"));
+        assert!(!scrubbed_on.contains('\n'));
+        assert!(scrubbed_on.contains("https://cdn.example.net/v1/item"));
+        assert!(scrubbed_on.contains("ws://127.0.0.1:9222"));
+
+        let scrubbed_host = sanitize_failure_detail(detail, FailureLogMode::Host).unwrap();
+        assert!(!scrubbed_host.contains("/v1/item"));
+        assert!(scrubbed_host.contains("https://cdn.example.net"));
+    }
+
+    #[test]
+    fn failure_ring_buffer_caps_prunes_resets_and_honors_config_persistence() {
+        let dir = temp_state_dir("failures");
+        let nov = epoch(2026, 11, 20, 10);
+        let dec = epoch(2026, 12, 16, 10);
+
+        // Seed 230 failures across Nov and Dec; ring buffer must cap at MAX_FAILURE_LOG_ENTRIES.
+        for i in 0..230u64 {
+            let ts = if i < 10 { nov + i } else { dec + i };
+            record_failure_entry(
+                &dir,
+                FailureEntry {
+                    ts,
+                    surface: CallerSurface::Cli,
+                    op: FailureOp::Fetch,
+                    kind: "http_404".into(),
+                    status: Some(404),
+                    strategy: Some("cronet".into()),
+                    escalated: false,
+                    timing_ms: 42,
+                    target: Some(format!("https://example.org/p/{i}")),
+                    detail: Some(format!("entry-{i}")),
+                },
+            );
+        }
+
+        // Also seed one aggregate event and persisted config (`host` mode).
+        record_event_at(
+            &dir,
+            StatsEvent::Fetch {
+                surface: CallerSurface::Cli,
+                ok: false,
+                raw: false,
+                staged: false,
+                strategy: Some("cef".into()),
+                cached: false,
+                escalated: true,
+                outcome: None,
+                error_kind: Some("timeout".into()),
+                raw_bytes: 0,
+                output_bytes: 0,
+                timing_ms: 5_000,
+                surgical: SurgicalFlags::default(),
+            },
+            dec,
+        );
+        record_event_at(
+            &dir,
+            StatsEvent::Fetch {
+                surface: CallerSurface::Cli,
+                ok: true,
+                raw: false,
+                staged: false,
+                strategy: Some("cef".into()),
+                cached: false,
+                escalated: true,
+                outcome: Some(FetchOutcomeKind::Complete),
+                error_kind: None,
+                raw_bytes: 20_000,
+                output_bytes: 4_000,
+                timing_ms: 1_500,
+                surgical: SurgicalFlags::default(),
+            },
+            dec + 10,
+        );
+        let cfg = set_failure_log_mode(&dir, FailureLogMode::Host).unwrap();
+        assert_eq!(cfg.persisted_failure_log, FailureLogMode::Host);
+
+        let report = query_stats_at(
+            &dir,
+            &StatsQuery {
+                window: StatsWindow::All,
+                include_failures: true,
+                failure_limit: Some(10),
+                ..StatsQuery::default()
+            },
+            dec + 3_600,
+        )
+        .unwrap();
+
+        // Escalation rescue rate must account for failed escalations (1 ok / 2 escalated = 50%).
+        let fetch = report.fetch.as_ref().unwrap();
+        assert_eq!(fetch.stats.escalated, 2);
+        assert_eq!(fetch.stats.escalated_succeeded, 1);
+        assert_eq!(fetch.escalation_rescue_rate_pct, Some(50.0));
+        assert_eq!(fetch.stats.strategies["cef"].count, 2);
+        assert_eq!(fetch.stats.strategies["cef"].failed, 1);
+
+        // Ring buffer trimmed to <= 200 and newest-first order preserved.
+        let fl = report.failures.as_ref().unwrap();
+        assert_eq!(fl.stored, MAX_FAILURE_LOG_ENTRIES);
+        assert_eq!(fl.entries.len(), 10);
+        assert_eq!(
+            fl.entries[0].target.as_deref(),
+            Some("https://example.org/p/229")
+        );
+        assert_eq!(
+            fl.entries[9].target.as_deref(),
+            Some("https://example.org/p/220")
+        );
+
+        // `reset --failures` clears only failures.jsonl while keeping rollups & config.json.
+        let cleared_only = reset_stats(&dir, None, true).unwrap();
+        assert!(cleared_only.failures_cleared);
+        assert!(!cleared_only.cleared_all);
+        assert!(dir.join("stats/config.json").is_file());
+        assert_eq!(
+            resolve_stats_config(&dir).persisted_failure_log,
+            FailureLogMode::Host
+        );
+        let after_only = query_stats_at(
+            &dir,
+            &StatsQuery {
+                window: StatsWindow::All,
+                include_failures: true,
+                ..StatsQuery::default()
+            },
+            dec + 3_600,
+        )
+        .unwrap();
+        assert_eq!(after_only.fetch.as_ref().unwrap().stats.total, 2);
+        assert_eq!(after_only.failures.as_ref().unwrap().stored, 0);
+
+        // Re-seed one Nov + one Dec failure and verify `--before 2026-12` prunes Nov failure only.
+        record_failure_entry(
+            &dir,
+            FailureEntry {
+                ts: nov,
+                surface: CallerSurface::Cli,
+                op: FailureOp::Fetch,
+                kind: "http_404".into(),
+                status: Some(404),
+                strategy: None,
+                escalated: false,
+                timing_ms: 10,
+                target: Some("https://example.org/old".into()),
+                detail: None,
+            },
+        );
+        record_failure_entry(
+            &dir,
+            FailureEntry {
+                ts: dec,
+                surface: CallerSurface::Cli,
+                op: FailureOp::Fetch,
+                kind: "http_403".into(),
+                status: Some(403),
+                strategy: None,
+                escalated: false,
+                timing_ms: 10,
+                target: Some("https://example.org/new".into()),
+                detail: None,
+            },
+        );
+        let pruned = reset_stats(&dir, Some("2026-12"), false).unwrap();
+        assert_eq!(pruned.failures_pruned, 1);
+        let after_prune = query_stats_at(
+            &dir,
+            &StatsQuery {
+                window: StatsWindow::All,
+                include_failures: true,
+                ..StatsQuery::default()
+            },
+            dec + 3_600,
+        )
+        .unwrap();
+        let kept = &after_prune.failures.as_ref().unwrap().entries;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].target.as_deref(), Some("https://example.org/new"));
+
+        // Full reset preserves config.json while clearing rollups and failures.jsonl.
+        let full = reset_stats(&dir, None, false).unwrap();
+        assert!(full.cleared_all);
+        assert!(full.failures_cleared);
+        assert!(dir.join("stats/config.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

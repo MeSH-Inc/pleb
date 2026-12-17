@@ -880,7 +880,7 @@ Manage local browser/network session state
 Usage: pleb session [OPTIONS] <COMMAND>
 
 Commands:
-  clear  Stop daemon and clear caches, artifacts, and site/search state (preserves credentials, budgets, usage stats, and site-rules.json)
+  clear  Stop daemon and clear caches, artifacts, failure log, and site/search state (preserves credentials, budgets, usage rollups, stats config, and site-rules.json)
   help   Print this message or the help of the given subcommand(s)
 
 Options:
@@ -983,8 +983,9 @@ Show local usage ledger stats (search credits, fetch efficiency, errors, and dis
 Usage: pleb stats [OPTIONS] [COMMAND]
 
 Commands:
-  reset  Clear all usage ledger history, or prune monthly files strictly before `YYYY-MM`
-  help   Print this message or the help of the given subcommand(s)
+  reset   Clear usage ledger history, prune months strictly before `YYYY-MM`, or clear only the failure log
+  config  View or update persistent usage-ledger settings (such as failure logging opt-out)
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
       --since <WINDOW>
@@ -997,9 +998,9 @@ Options:
           Include a per-day breakdown table
 
       --section <SECTION>
-          Limit output to one section (defaults to `all`, or `search` when `--provider` is set)
+          Limit output to one section (defaults to `all`, `search` with `--provider`, or `failures` with `--failures`/`--limit`)
           
-          [possible values: all, search, fetch, crawl, evidence, storage]
+          [possible values: all, search, fetch, crawl, evidence, storage, failures]
 
       --provider <PROVIDER>
           Filter search breakdown to one concrete provider
@@ -1008,6 +1009,12 @@ Options:
 
       --refresh
           Refresh Tavily/Firecrawl credit balances from their usage endpoints before printing
+
+      --failures
+          Show recent redacted failures from `failures.jsonl`
+
+      --limit <N>
+          Maximum number of recent failures to display (1–200, default 25; implies `--failures`)
 
   -h, --help
           Print help (see a summary with '-h')

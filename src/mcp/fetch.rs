@@ -1125,17 +1125,30 @@ pub(super) async fn call_extract(
     } {
         Ok(res) => res,
         Err(fetch::OfflineExtractError::UnsupportedContent(error)) => {
+            let timing_ms = start.elapsed().as_millis() as u64;
+            let kind = "unsupported_content";
             crate::stats::record_for_context(
                 ctx,
                 crate::stats::StatsEvent::Extract {
                     surface: crate::context::CallerSurface::Mcp,
                     ok: false,
                     pdf: input_is_pdf,
+                    error_kind: Some(kind.to_string()),
                     raw_bytes: raw_byte_len,
                     output_bytes: 0,
-                    timing_ms: start.elapsed().as_millis() as u64,
+                    timing_ms,
                 },
             );
+            if !ctx.is_authenticated() {
+                crate::stats::record_extract_failure(
+                    &ctx.config.state_dir,
+                    crate::context::CallerSurface::Mcp,
+                    kind,
+                    plan.url.as_ref().map(url::Url::as_str),
+                    &error,
+                    timing_ms,
+                );
+            }
             return Ok(tool_error(
                 structured,
                 json!({
@@ -1146,17 +1159,34 @@ pub(super) async fn call_extract(
             ));
         }
         Err(fetch::OfflineExtractError::Extract(err)) => {
+            let timing_ms = start.elapsed().as_millis() as u64;
+            let kind = if input_is_pdf {
+                "pdf_extract_error"
+            } else {
+                "extract_error"
+            };
             crate::stats::record_for_context(
                 ctx,
                 crate::stats::StatsEvent::Extract {
                     surface: crate::context::CallerSurface::Mcp,
                     ok: false,
                     pdf: input_is_pdf,
+                    error_kind: Some(kind.to_string()),
                     raw_bytes: raw_byte_len,
                     output_bytes: 0,
-                    timing_ms: start.elapsed().as_millis() as u64,
+                    timing_ms,
                 },
             );
+            if !ctx.is_authenticated() {
+                crate::stats::record_extract_failure(
+                    &ctx.config.state_dir,
+                    crate::context::CallerSurface::Mcp,
+                    kind,
+                    plan.url.as_ref().map(url::Url::as_str),
+                    &err.to_string(),
+                    timing_ms,
+                );
+            }
             return Ok(tool_error(
                 structured,
                 json!({
@@ -1179,6 +1209,7 @@ pub(super) async fn call_extract(
             surface: crate::context::CallerSurface::Mcp,
             ok: true,
             pdf: input_is_pdf || content_type.to_ascii_lowercase().contains("pdf"),
+            error_kind: None,
             raw_bytes: raw_byte_len,
             output_bytes: doc.content.len() as u64,
             timing_ms: start.elapsed().as_millis() as u64,
