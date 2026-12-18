@@ -123,6 +123,8 @@ pub(crate) struct ExtractOutput<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) focus_section: Option<&'a str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) focus_support: Option<&'a pleb::extract::FocusSupport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) find_result: Option<&'a pleb::extract::FindResult>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub(crate) resources: &'a [pleb::extract::ResourceDescriptor],
@@ -499,7 +501,13 @@ pub(crate) fn bounded_jsonl(
                         original.next_offset,
                         original.find_result.as_ref().map(|f| f.expanded),
                     )?;
-                    let fixed_len = bytes.len() - orig_mutable;
+                    // A shortened row loses the entire support object and its comma.
+                    let support_len = if let Some(support) = &original.focus_support {
+                        r#","focus_support":"#.len() + json_len(support)?
+                    } else {
+                        0
+                    };
+                    let fixed_len = bytes.len() - orig_mutable - support_len;
                     let projected_find_expanded = original.find_result.as_ref().map(|_| false);
 
                     let probe_len = |mid: usize| -> std::io::Result<usize> {
@@ -1119,6 +1127,7 @@ mod tests {
             warning: None,
             focus_outcome: None,
             focus_section: None,
+            focus_support: None,
             claim_conflict: None,
             find_result: None,
             content: Some(content),
@@ -1159,6 +1168,28 @@ mod tests {
         assert_eq!(val["ok"], true);
         assert_eq!(val["truncated"], true);
         assert_eq!(val["url"], "https://example.org/docs/page");
+    }
+
+    #[test]
+    fn sufficiency_jsonl_cut_drops_support_and_fits_exactly() {
+        let doc = pleb::extract::extract_document(
+            "<main><h1>Library</h1><p>Book renewals are limited to 7 items.</p></main>",
+            &"https://example.org/".parse().unwrap(),
+            Some("text/html"),
+            &pleb::extract::ExtractOptions {
+                focus: Some("How many books can I renew?".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut row = sample_batch_success(format!("{}{}", doc.content, "x".repeat(3000)));
+        assert!(doc.focus_support.is_some());
+        row.focus_support = doc.focus_support;
+        let record =
+            bounded_jsonl(0, &BatchItemResult::Success(Box::new(row)), 1100, true).unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert!(record.len() <= 1100 && page["truncated"] == true && page["content"].is_string());
+        assert!(page.get("focus_support").is_none());
     }
 
     #[test]

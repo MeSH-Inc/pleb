@@ -133,7 +133,7 @@ def judge(case, order, pages, urls, cap):
     return errors
 
 
-def run(binary, cases=CASES, values=(14, 28), retry=None):
+def run(binary, cases=CASES, values=(14, 28), retry=None, grade=judge, caps=(800, 4000, 12000)):
     counter = TokenCounter()
     if counter.name != "tiktoken:o200k_base":
         raise ValueError("requires cached o200k_base")
@@ -150,7 +150,7 @@ def run(binary, cases=CASES, values=(14, 28), retry=None):
                 hits = [dict(url=url, title="Bookings", content="Policy") for url in urls]
                 server.routes[key] = dict(status=200, content_type="application/json",
                                           body=json.dumps(dict(results=hits)).encode())
-                for cap in (800, 4000, 12000):
+                for cap in caps:
                     for tool in ("pleb_search", "pleb_fetch"):
                         job = Journey(server, call, counter)
                         search = tool == "pleb_search"
@@ -161,7 +161,7 @@ def run(binary, cases=CASES, values=(14, 28), retry=None):
                         expected = paths + ([key] if search else [])
                         if sorted(server.requests[job.start:]) != sorted(expected) or meta.get("omitted_results"):
                             raise ValueError("unexpected provider query, missing page or repeated source request")
-                        errors = judge(case, order, pages, urls, cap)
+                        errors = grade(case, order, pages, urls, cap)
                         initial = errors
                         if errors and retry:
                             raw = job.invoke("pleb_fetch", urls=[p["url"] for p in pages],
@@ -170,7 +170,7 @@ def run(binary, cases=CASES, values=(14, 28), retry=None):
                             expected.extend(paths)
                             if sorted(server.requests[job.start:]) != sorted(expected) or meta.get("omitted_results"):
                                 raise ValueError("unexpected retry traffic or omissions")
-                            errors = judge(case, order, pages, urls, cap)
+                            errors = grade(case, order, pages, urls, cap)
                         yield job.row(tool, case.name, not errors, cap=cap, order=order, first_errors=initial, errors=errors)
 
 

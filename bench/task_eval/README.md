@@ -172,6 +172,19 @@ uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/
 
 Report answerable cases separately from the negative cases listed in `controls`. Each scenario runs through the two MCP paths, two source orders and three byte caps used above. Check the original passages, exceptions, source identities, provider query, traffic and reciprocal byte spans. Different conditions must keep both passages without a conflict. In the controls an unrelated rule or unsupported disagreement fails the check. The retry experiment knows when the passive question failed and asks the earlier successful active question using both URLs. Run it on each driver and count all turns, including that retry.
 
+## Evidence sufficiency
+
+Keep the driver from the baseline build before rebuilding. Run the same judge on both binaries.
+
+```bash
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/sufficiency.py --driver "$BASE_DRIVER" > support-before.json
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/sufficiency.py --driver "$DRIVER" --require-all > support-after.json
+```
+
+Each scenario runs once per combination of two URL orders, two per-source caps (800 and 4,000 bytes) and two starting points (ordered fetch or scoped search). The loopback provider must receive the unchanged question and each publisher must receive exactly one request. Both paths check final URLs, SHA-256, visible text, UTF-8 clause witnesses and both halves of any peer warning. The exceptions tests distinguish attached qualifications from unrelated ones. A true disagreement about an unrequested measurement is a failure. Asking for that measurement directly must restore the warning.
+
+`passed` grades the whole contract. `supported` counts only complete answer cases. Partial and unresolved scenarios test calibration and never add answers. For a driver predating `focus_support`, report missing assessments separately. Remove only the `assessment` error to compare passage and conflict quality. Keep permutations separate from distinct questions. Use `journey_cost.summarize` on the complete stratum for costs per answer. Report other traffic separately. Timings measure the local MCP call with a warm driver and fixture provider. Tokens cover the request and reply without model reasoning.
+
 ## Comparing sources under one budget
 
 ```bash

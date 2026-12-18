@@ -1178,6 +1178,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                     );
                                     s.content_bytes = 0;
                                     s.truncated = true;
+                                    s.focus_support = None;
                                     s.next_offset = None;
                                     if let Some(ref mut find) = s.find_result {
                                         find.expanded = false;
@@ -1424,6 +1425,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     timing_ms,
                     focus_outcome: doc.focus_outcome,
                     focus_section: doc.focus_section.as_deref(),
+                    focus_support: doc.focus_support.as_ref().filter(|_| !metadata_only),
                     find_result: doc.find_result.as_ref(),
                     warning: doc.warning.as_deref(),
                     resources: &doc.resources,
@@ -1915,6 +1917,7 @@ mod tests {
             warning: None,
             focus_outcome: None,
             focus_section: None,
+            focus_support: None,
             claim_conflict: None,
             find_result: None,
             content: Some(content),
@@ -2137,6 +2140,7 @@ mod tests {
             warning: None,
             focus_outcome: None,
             focus_section: None,
+            focus_support: None,
             find_result: None,
             resources: vec![ResourceDescriptor {
                 identifier: "r_deadbeef".into(),

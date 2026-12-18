@@ -91,7 +91,7 @@ fn mail_word(word: &str) -> bool {
     matches!(word.trim_end_matches('s'), "email" | "message" | "mail")
 }
 
-fn duration(word: &str) -> bool {
+pub(in crate::extract) fn duration(word: &str) -> bool {
     matches!(
         word.trim_end_matches('s'),
         "second" | "minute" | "hour" | "day" | "week" | "month" | "year"
@@ -275,14 +275,27 @@ impl Request {
                 return true;
             }
         }
+        let object_matches = |object: &str| {
+            object.split_whitespace().all(|word| self.topic(word))
+                && (self.measure != Measure::Count
+                    || self
+                        .topics
+                        .iter()
+                        .take_while(|term| term.as_str() != "under")
+                        .all(|term| {
+                            object
+                                .split_whitespace()
+                                .any(|w| singular(w) == singular(term))
+                        }))
+        };
         if let Some((event, object)) = phrase
             .split_once(" of ")
             .or_else(|| phrase.split_once(" for "))
         {
-            return self.noun(event) && object.split_whitespace().all(|word| self.topic(word));
+            return self.noun(event) && object_matches(object);
         }
         if let Some((object, event)) = phrase.rsplit_once(' ') {
-            return self.noun(event) && object.split_whitespace().all(|word| self.topic(word));
+            return self.noun(event) && object_matches(object);
         }
         // Hiring can also refer to a person. Require the source to
         // explicitly name the rented object before applying this alias.
@@ -428,6 +441,41 @@ impl Request {
             matched = true;
         }
         matched
+    }
+
+    // The selected excerpt can omit the FAQ supplying a bare rule's object.
+    // Reuse the original unique-prompt check, never infer it from the query.
+    pub(in crate::extract) fn implicit_rule<'a>(&self, content: &'a str) -> Option<&'a str> {
+        let (_, mut sections) = super::split_sections(content);
+        let mut scores = vec![0.; sections.len()];
+        self.promote(content, &mut sections, &mut scores);
+        sections.into_iter().find_map(|s| s.measured)
+    }
+
+    // A direct verb can specify the clock without a nominalized subject.
+    // Require the whole object, including any actor, so bicycle owners who
+    // rent a locker cannot establish the rental period of a bicycle.
+    pub(in crate::extract) fn direct_duration(&self, subject: &str, unit: &str) -> bool {
+        if self.measure != Measure::Duration || !duration(unit) {
+            return false;
+        }
+        let Some(clause) = subject
+            .strip_suffix(" for")
+            .or_else(|| subject.strip_suffix(" are due after"))
+            .or_else(|| subject.strip_suffix(" is due after"))
+        else {
+            return false;
+        };
+        let terms = scoring_terms(clause);
+        let Some((verb, noun)) = action(&terms, clause) else {
+            return false;
+        };
+        noun == self.noun
+            && self.topics.len() + 1 == terms.len()
+            && terms
+                .iter()
+                .filter(|w| *w != verb)
+                .all(|word| self.topic(word))
     }
 
     pub(super) fn terms(&self) -> impl Iterator<Item = &str> {

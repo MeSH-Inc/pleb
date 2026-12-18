@@ -630,6 +630,8 @@ pub struct FetchOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_section: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_support: Option<crate::extract::FocusSupport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub find_result: Option<crate::extract::FindResult>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<crate::extract::ResourceDescriptor>,
@@ -687,6 +689,7 @@ impl FetchOutput {
             timing_ms: start.elapsed().as_millis() as u64,
             focus_outcome: document.focus_outcome,
             focus_section: document.focus_section,
+            focus_support: document.focus_support.filter(|_| status_code == 200),
             find_result: document.find_result,
             warning: document.warning,
             resources: document.resources,

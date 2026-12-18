@@ -1,6 +1,8 @@
 //! English evidence in rendered Markdown. Use the existing Markdown parser for
 //! block boundaries. Only compare explicit statements with an intact heading
 //! path and an exact subject, action and scope after a small set of rewrites.
+pub(super) mod support;
+
 use super::{cmark, edition, focus, markdown};
 use pulldown_cmark::{Event, Parser, Tag};
 use serde::Serialize;
@@ -164,6 +166,7 @@ pub(crate) struct Assertion {
     pub(crate) key: Key,
     pub(crate) value: u64,
     pub(crate) span: [usize; 2],
+    exception: Option<[usize; 2]>,
 }
 
 // Assign each exception subtree to its nearest enclosing heading. The same
@@ -531,7 +534,16 @@ fn sentences(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 
 // A single complete statement per span. Never flatten nested examples,
 // quotes, code, strikethrough, tables or pasted link destinations into prose.
-pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Assertion)) {
+pub(crate) fn visit(content: &str, title: Option<&str>, emit: impl FnMut(Assertion)) {
+    visit_evidence(content, title, emit, |_, _, _| {});
+}
+
+fn visit_evidence(
+    content: &str,
+    title: Option<&str>,
+    mut emit: impl FnMut(Assertion),
+    mut prose: impl FnMut(&[Heading], &str, [usize; 2]),
+) {
     let body = edition::after_page_title(content, title).unwrap_or(content);
     let base = content.len() - body.len();
     let mut path = Vec::<Heading>::new();
@@ -569,9 +581,11 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
             .map(|(i, level, name)| (*i, *level, name.as_str())),
         body.len(),
     );
-    let mut blocks = blocks.into_iter().peekable();
+    // Offsets are evidence, never part of the comparison key. A heading
+    // alone (or a collapsed label) cannot stand in for the qualification.
+    let mut exceptions = Vec::new();
     let mut label = "";
-    while let Some((tag, range)) = blocks.next() {
+    for (index, (tag, range)) in blocks.iter().enumerate() {
         let raw = body[range.clone()].trim_end();
         let lead = std::mem::take(&mut label);
         if let Tag::Heading { .. } = tag {
@@ -581,6 +595,7 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
                 continue;
             };
             path.truncate(level as usize - 1);
+            exceptions.truncate(path.len());
             let name = focus::normalize_heading_label(heading);
             if name.is_empty() || path.len() + 1 != level as usize {
                 path.clear();
@@ -595,6 +610,11 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
                 );
                 component.qualifications.sort_unstable();
             }
+            exceptions.push(scopes.get(&range.start).and_then(|ranges| {
+                ranges
+                    .iter()
+                    .find_map(|range| support::headed_exception(body, base, range.clone(), &blocks))
+            }));
             path.push(component);
             let mut labels: Vec<_> = edition::title_markers(title.unwrap_or_default())
                 .into_iter()
@@ -634,9 +654,9 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
             label = raw;
             continue;
         }
-        let next = blocks.peek().and_then(|(tag, range)| {
+        let next = blocks.get(index + 1).and_then(|(tag, range)| {
             let raw = body[range.clone()].trim_end();
-            (matches!(tag, Tag::Paragraph) && caveat(raw)).then_some(raw)
+            (matches!(tag, Tag::Paragraph) && caveat(raw)).then_some((raw, base + range.start))
         });
         for sentence in sentences(raw) {
             let source = &raw[sentence.clone()];
@@ -662,6 +682,8 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
                 .join(" ")
                 .replace('’', "'")
                 .to_lowercase();
+            let span = [offset + sentence.start, offset + sentence.end];
+            prose(&section, &lower, span);
             let (clause, guard) = scope(&lower);
             let Some((kind, subject, predicate, value)) = relation(clause) else {
                 continue;
@@ -689,13 +711,17 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
                         "provided that ",
                     ],
                 )
-                .then_some(rest)
+                .then_some((rest, offset + raw.len() - rest.len()))
             };
-            if let Some(extra) = following {
-                if let Some(exception) = Qualification::explicit(extra) {
+            let mut exception = exceptions.iter().rev().copied().flatten().next();
+            if let Some((extra, start)) = following {
+                if let Some(explicit) = Qualification::explicit(extra) {
+                    if support::substantive(extra) {
+                        exception = Some([start, start + extra.len()]);
+                    }
                     // Qualify only this sentence, never its siblings or descendants.
                     let local = &mut Rc::make_mut(&mut statement_section)[section.len() - 1];
-                    local.qualifications.push(exception);
+                    local.qualifications.push(explicit);
                     local.qualifications.sort_unstable();
                 } else {
                     context.push_str(extra);
@@ -710,7 +736,8 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
                     kind,
                 },
                 value,
-                span: [offset + sentence.start, offset + sentence.end],
+                span,
+                exception,
             });
         }
     }

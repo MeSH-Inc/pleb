@@ -29,17 +29,26 @@ struct Witness {
     index: usize,
     span: [usize; 2],
     value: u64,
+    relevant: bool,
 }
 
 /// Group identical assertions by final URL. A source that supplies competing
 /// values for one key cannot unambiguously witness either side of a dispute.
 pub(crate) fn compare<'a>(
     query: Option<&str>,
-    pages: impl Iterator<Item = (usize, &'a str, &'a str, Option<&'a str>)>,
+    pages: impl Iterator<
+        Item = (
+            usize,
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+            Option<&'a crate::extract::FocusSupport>,
+        ),
+    >,
 ) -> HashMap<usize, ClaimConflict> {
     let mut groups = HashMap::<Key, HashMap<usize, Vec<Witness>>>::new();
     let mut sources = HashMap::new();
-    for (index, url, content, title) in pages {
+    for (index, url, content, title, support) in pages {
         let Ok(url) = url::Url::parse(url) else {
             continue;
         };
@@ -52,6 +61,7 @@ pub(crate) fn compare<'a>(
                 index,
                 span: fact.span,
                 value: fact.value,
+                relevant: support.is_none_or(|s| s.supports_claim(fact.span)),
             });
         });
     }
@@ -66,7 +76,9 @@ pub(crate) fn compare<'a>(
         let eligible = group
             .values()
             .filter(|rows| rows.iter().all(|r| r.value == rows[0].value))
-            .flatten();
+            .flatten()
+            // Never filter before testing same-source ambiguity above.
+            .filter(|w| w.relevant);
         // Input order, not worker completion order or hash iteration, breaks ties.
         let order = |w: &&Witness| (w.index, w.span);
         let Some(first) = eligible.clone().min_by_key(order) else {
@@ -119,10 +131,20 @@ pub(crate) fn compare<'a>(
 mod tests {
     use super::*;
 
+    fn scoped<'a>(
+        query: Option<&str>,
+        pages: impl Iterator<Item = (usize, &'a str, &'a str, Option<&'a str>)>,
+    ) -> HashMap<usize, ClaimConflict> {
+        super::compare(
+            query,
+            pages.map(|(i, url, body, title)| (i, url, body, title, None)),
+        )
+    }
+
     fn compare<'a>(
         pages: impl Iterator<Item = (usize, &'a str, &'a str, Option<&'a str>)>,
     ) -> HashMap<usize, ClaimConflict> {
-        super::compare(None, pages)
+        scoped(None, pages)
     }
 
     #[test]
@@ -140,7 +162,7 @@ mod tests {
             ("reserved", "lockers"),
         ] {
             for rows in [pages, [pages[1], pages[0]]] {
-                let flags = super::compare(Some(query), rows.into_iter());
+                let flags = scoped(Some(query), rows.into_iter());
                 for (i, page) in [a, b].into_iter().enumerate() {
                     let [start, end] = flags[&i].span;
                     assert!(page[start..end].contains(expected), "{query}: {flags:?}");
@@ -159,7 +181,7 @@ mod tests {
             (0, "https://a.example/x", a, None),
             (1, "https://b.example/x", b, None),
         ];
-        let flags = super::compare(Some(query), pages.into_iter());
+        let flags = scoped(Some(query), pages.into_iter());
         assert_eq!(flags[&0].span[0], a.rfind("Rooms").unwrap());
         assert_eq!(flags[&1].span[0], b.rfind("Rooms").unwrap());
     }
@@ -173,7 +195,7 @@ mod tests {
             (1, "https://b.example/x", b, None),
         ];
         let query = "When do guest passes expire and which users are exempt?";
-        let flags = super::compare(Some(query), pages.into_iter());
+        let flags = scoped(Some(query), pages.into_iter());
         assert_eq!(flags[&0].span[0], a.find("Guest").unwrap());
         assert_eq!(flags[&1].span[0], b.find("Guest").unwrap());
     }

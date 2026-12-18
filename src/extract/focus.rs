@@ -559,7 +559,7 @@ pub(super) fn focused_projection(
     focused_projection_with_source(content, query, max_bytes, is_markdown, false)
 }
 
-fn interrogative(query: &str) -> bool {
+pub(super) fn interrogative(query: &str) -> bool {
     query.split_whitespace().next().is_some_and(|word| {
         matches!(
             word.to_ascii_lowercase().as_str(),
@@ -1122,6 +1122,7 @@ pub(super) fn focused_projection_with_source(
     } else {
         HashMap::new()
     };
+    let mut qualified = HashSet::new();
     let top_term_count = section_terms[top].len();
     let top_score = scores[top];
     let mut covered_terms = BTreeSet::new();
@@ -1237,7 +1238,17 @@ pub(super) fn focused_projection_with_source(
         if accepted {
             // Reserve the whole qualifying subtree ahead of optional hits and
             // the collapsed-sections marker, even with intervening siblings.
-            if let Some(ranges) = exceptions.get(&idx) {
+            // A sibling "Exceptions" heading can be owned by the article.
+            // Include the same ancestor qualifications used by comparison.
+            let mut owner = Some(idx);
+            while let Some(i) = owner {
+                owner = selection.metadata[i].parent;
+                let Some(ranges) = exceptions.get(&i) else {
+                    continue;
+                };
+                if !qualified.insert(i) {
+                    continue;
+                }
                 for range in ranges {
                     let group: Vec<_> = range.clone().collect();
                     if !selection.try_add(&group, None, max_bytes) && selection.show_marker {
@@ -1343,7 +1354,7 @@ pub(super) fn focused_projection_with_source(
     // A retry for joint definitions may have replaced the original selection.
     let lost_exception = exceptions.iter().any(|(&owner, ranges)| {
         selection.selected[owner]
-            && scores[owner] > 0.0
+            && (scores[owner] > 0.0 || qualified.contains(&owner))
             && ranges.iter().any(|r| {
                 r.clone()
                     .any(|i| !selection.selected[i] || overrides.contains_key(&i))
