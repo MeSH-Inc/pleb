@@ -3,30 +3,92 @@
 use super::{interrogative, light_stem, question_clauses, scoring_terms, SectionBlock};
 use crate::extract::claims;
 
-// A closed set of event nouns. Removing arbitrary suffixes would conflate
-// unrelated words and expanding every synonym would change literal queries.
-fn action(word: &str) -> Option<&'static str> {
-    Some(match word {
-        "renew" => "renewal",
-        "rent" => "rental",
-        "reserve" => "reservation",
-        "extend" => "extension",
-        "submit" => "submission",
-        "withdraw" => "withdrawal",
-        "approve" => "approval",
-        "remove" => "removal",
-        "apply" => "application",
-        "cancel" => "cancellation",
-        "deliver" => "delivery",
-        "register" => "registration",
-        "reimburse" => "reimbursement",
-        "ship" => "shipment",
-        "store" => "storage",
-        "pay" => "payment",
-        "publish" => "publication",
-        "delete" => "deletion",
-        _ => return None,
-    })
+// Only normalize recognized actions in measured questions. Keeping their
+// forms together lets us distinguish the action from a noun object such
+// as "loan" in "how long can a loan be extended?".
+const ACTIONS: &[(&str, &[&str])] = &[
+    ("renewal", &["renew", "renewed", "renewing"]),
+    (
+        "rental",
+        &["rent", "rented", "renting", "hire", "hired", "hiring"],
+    ),
+    ("reservation", &["reserve", "reserved", "reserving"]),
+    ("extension", &["extend", "extended", "extending"]),
+    ("submission", &["submit", "submitted", "submitting"]),
+    ("withdrawal", &["withdraw", "withdrawn", "withdrawing"]),
+    ("approval", &["approve", "approved", "approving"]),
+    ("removal", &["remove", "removed", "removing"]),
+    ("application", &["apply", "applied", "applying"]),
+    (
+        "cancellation",
+        &["cancel", "canceled", "cancelled", "canceling", "cancelling"],
+    ),
+    ("delivery", &["deliver", "delivered", "delivering"]),
+    ("registration", &["register", "registered", "registering"]),
+    ("reimbursement", &["reimburse", "reimbursed", "reimbursing"]),
+    ("shipment", &["ship", "shipped", "shipping"]),
+    ("storage", &["store", "stored", "storing"]),
+    ("payment", &["pay", "paid", "paying"]),
+    ("publication", &["publish", "published", "publishing"]),
+    ("deletion", &["delete", "deleted", "deleting"]),
+    (
+        "loan",
+        &["borrow", "borrowed", "borrowing", "keep", "kept", "keeping"],
+    ),
+    ("outgoing", &["send", "sent", "sending"]),
+];
+
+fn action<'a>(terms: &'a [String], clause: &str) -> Option<(&'a String, &'static str)> {
+    // Particles are stopwords during ordinary ranking. Check adjacency
+    // before they are dropped. "Hand out" must never mean "hand in".
+    let phrasal = clause
+        .split_whitespace()
+        .zip(clause.split_whitespace().skip(1))
+        .find_map(|(verb, next)| {
+            let noun = match (verb, next.trim_end_matches(['?', '？', '.'])) {
+                ("check" | "checked" | "checking", "out") => "loan",
+                ("hand" | "handed" | "handing" | "turn" | "turned" | "turning", "in") => {
+                    "submission"
+                }
+                _ => return None,
+            };
+            Some((verb, noun))
+        });
+    let mut verbs = terms.iter().filter_map(|word| {
+        if let Some((_, noun)) = phrasal.filter(|(verb, _)| word == verb) {
+            return Some((word, noun));
+        }
+        ACTIONS
+            .iter()
+            .find(|(_, forms)| forms.contains(&word.as_str()))
+            .map(|(event, _)| (word, *event))
+    });
+    if let Some(first) = verbs.next() {
+        return verbs.next().is_none().then_some(first);
+    }
+    let mut nouns = terms.iter().filter_map(|word| {
+        let stem = singular(word);
+        ACTIONS
+            .iter()
+            .find(|(event, _)| *event == stem)
+            .map(|(event, _)| (word, *event))
+    });
+    let first = nouns.next()?;
+    nouns.next().is_none().then_some(first)
+}
+
+// Nouns may differ in number. Applying the verb stemmer to them
+// would also conflate a "booking" with a "book".
+fn singular(word: &str) -> std::borrow::Cow<'_, str> {
+    if word.ends_with('s') {
+        light_stem(word).into_cow()
+    } else {
+        word.into()
+    }
+}
+
+fn mail_word(word: &str) -> bool {
+    matches!(word.trim_end_matches('s'), "email" | "message" | "mail")
 }
 
 fn duration(word: &str) -> bool {
@@ -36,6 +98,7 @@ fn duration(word: &str) -> bool {
     )
 }
 
+#[derive(PartialEq)]
 enum Measure {
     Duration,
     Count,
@@ -46,8 +109,16 @@ impl Measure {
     // The numerator determines the answer type. "How many books per
     // week" asks for a count even though a time unit appears later.
     fn requested(clause: &str) -> Option<Self> {
-        if clause.starts_with("how long ") {
+        if clause.starts_with("how long ")
+            || clause.starts_with("how soon ")
+            || clause.starts_with("how quickly ")
+        {
             return Some(Self::Duration);
+        }
+        if clause.starts_with("what is the limit ")
+            || clause.starts_with("what is the maximum number ")
+        {
+            return Some(Self::Count);
         }
         let unit = clause
             .strip_prefix("how many ")?
@@ -84,22 +155,45 @@ impl Request {
         }
         let (first, second) = question_clauses(query).unwrap_or((query, ""));
         let mut candidates = [first, second].into_iter().filter_map(|clause| {
-            let measure = Measure::requested(&clause.trim_start().to_ascii_lowercase())?;
+            let lower = clause.trim_start().to_ascii_lowercase();
+            let measure = Measure::requested(&lower)?;
             let terms = scoring_terms(clause);
-            let mut verbs = terms.iter().filter_map(|w| Some((w, action(w)?)));
-            let (verb, noun) = verbs.next()?;
-            if verbs.next().is_some() {
-                return None;
-            }
+            let (verb, noun) = action(&terms, &lower)?;
             let topics: Vec<_> = terms
                 .iter()
                 .filter(|term| {
                     *term != verb
-                        && !matches!(term.as_str(), "many" | "long" | "each" | "per" | "every")
+                        && !matches!(
+                            term.as_str(),
+                            "many"
+                                | "long"
+                                | "soon"
+                                | "quickly"
+                                | "each"
+                                | "per"
+                                | "every"
+                                | "allowed"
+                                | "permitted"
+                                | "limit"
+                                | "maximum"
+                                | "number"
+                        )
                         && !duration(term)
                 })
                 .cloned()
                 .collect();
+            // "Keep" alone does not imply a loan, and sending files need
+            // not mean mail. Require an appropriate object or measure.
+            if matches!(
+                verb.as_str(),
+                "keep" | "keeping" | "kept" | "hire" | "hired" | "hiring"
+            ) && measure != Measure::Duration
+            {
+                return None;
+            }
+            if noun == "outgoing" && !topics.iter().any(|s| mail_word(s)) {
+                return None;
+            }
             (!topics.is_empty()).then(|| Self {
                 verb: verb.clone(),
                 noun,
@@ -112,14 +206,31 @@ impl Request {
     }
 
     fn topic(&self, word: &str) -> bool {
-        let stem = light_stem(word).into_cow();
-        self.topics
-            .iter()
-            .any(|term| light_stem(term).into_cow() == stem)
+        let stem = singular(word);
+        self.topics.iter().any(|term| singular(term) == stem)
+    }
+
+    // A loose keyword hit in background prose must not establish the
+    // subject of an otherwise unrelated rule before semantic ranking.
+    pub(super) fn subject_filter(
+        &self,
+        index: &super::QueryTermIndex<'_>,
+    ) -> impl Fn(usize, &str) -> bool + '_ {
+        let mut nouns = vec![None; index.weights.len()];
+        for topic in &self.topics {
+            if let Some(id) = index.lookup(topic) {
+                nouns[id] = Some(singular(topic));
+            }
+        }
+        move |id, word| {
+            nouns[id]
+                .as_ref()
+                .is_none_or(|noun| *noun == singular(word))
+        }
     }
 
     fn noun(&self, word: &str) -> bool {
-        light_stem(word).into_cow() == self.noun
+        singular(word) == self.noun
     }
 
     pub(in crate::extract) fn matches<'a>(
@@ -151,6 +262,19 @@ impl Request {
             return false;
         };
         let phrase = phrase.strip_prefix("the ").unwrap_or(phrase);
+        if self.noun == "outgoing" {
+            return phrase.strip_prefix("outgoing ").is_some_and(mail_word);
+        }
+        // A byte unit can qualify a file submission without a redundant
+        // "file" in the question. Do not accept arbitrary file categories.
+        if let [unit] = &self.topics[..] {
+            if self.noun == "submission"
+                && matches!(unit.as_str(), "byte" | "bytes" | "kb" | "mb" | "gb")
+                && matches!(phrase, "file submissions" | "file submission")
+            {
+                return true;
+            }
+        }
         if let Some((event, object)) = phrase
             .split_once(" of ")
             .or_else(|| phrase.split_once(" for "))
@@ -160,7 +284,9 @@ impl Request {
         if let Some((object, event)) = phrase.rsplit_once(' ') {
             return self.noun(event) && object.split_whitespace().all(|word| self.topic(word));
         }
-        if !self.noun(phrase) {
+        // Hiring can also refer to a person. Require the source to
+        // explicitly name the rented object before applying this alias.
+        if matches!(self.verb.as_str(), "hire" | "hired" | "hiring") || !self.noun(phrase) {
             return false;
         }
         if self.topics.len() == 1 && self.topic(unit) {
@@ -180,6 +306,8 @@ impl Request {
                             *w,
                             "terms"
                                 | "rules"
+                                | "other"
+                                | "policies"
                                 | "policy"
                                 | "limits"
                                 | "conditions"
@@ -200,11 +328,11 @@ impl Request {
                         && sibling_prompt
                         && matches!(
                             head,
-                            "access"
+                            "library"
+                                | "access"
                                 | "guide"
                                 | "handbook"
                                 | "information"
-                                | "policies"
                                 | "services"
                         ));
             }
@@ -212,19 +340,47 @@ impl Request {
         sibling_prompt
     }
 
-    fn prompt(&self, section: &SectionBlock<'_>) -> bool {
-        if !super::question_only(&section.heading, &section.body, None) {
-            return false;
+    // Only a single question about this action may supply a missing
+    // subject. Never combine an action in one FAQ with an object in another.
+    fn prompt(&self, sections: &[SectionBlock<'_>]) -> bool {
+        let mut found = false;
+        for section in sections.iter().rev().take_while(|s| s.level > 1) {
+            if section.level != 2 || !super::question_only(&section.heading, &section.body, None) {
+                continue;
+            }
+            let label = super::normalize_heading_label(&section.heading);
+            let body = super::markdown_visible_text_cow(&section.body);
+            for question in [label.as_str(), body.as_ref()] {
+                for q in question
+                    .split_inclusive(['?', '？'])
+                    .filter(|s| s.ends_with(['?', '？']))
+                {
+                    let q = q.trim().trim_start_matches(['-', '*', '+']).trim();
+                    let q = q
+                        .split_once(':')
+                        .filter(|(prefix, _)| {
+                            prefix.eq_ignore_ascii_case("q")
+                                || prefix.eq_ignore_ascii_case("question")
+                        })
+                        .map_or(q, |(_, tail)| tail.trim());
+                    let Some(other) = Self::new(q) else {
+                        continue;
+                    };
+                    if other.noun != self.noun {
+                        continue;
+                    }
+                    if found
+                        || other.measure != self.measure
+                        || other.topics.len() != self.topics.len()
+                        || !other.topics.iter().all(|word| self.topic(word))
+                    {
+                        return false;
+                    }
+                    found = true;
+                }
+            }
         }
-        let mut action = false;
-        let mut topic = false;
-        for text in [&section.heading, &section.body] {
-            super::for_each_term_span(&super::markdown_visible_text_cow(text), |_, _, word| {
-                action |= word == self.verb;
-                topic |= self.topic(word);
-            });
-        }
-        action && topic
+        found
     }
 
     // Use the same parsed statements for selection and conflict priority.
@@ -244,7 +400,8 @@ impl Request {
             return false;
         }
         let mut matched = false;
-        let mut previous = None;
+        let mut implicit = None;
+        let mut competing = false;
         let bonus = scores.iter().copied().fold(0., f64::max) + 1.;
         claims::visit(content, None, |fact| {
             let [start, end] = fact.span;
@@ -253,24 +410,23 @@ impl Request {
             if sections[i].measured.is_some() {
                 return;
             }
-            // A neutral section immediately answering a matching FAQ on
-            // the same page can inherit the question's object.
-            if previous.is_none_or(|(index, _)| index != i) {
-                let prompt = sections[i].level == 2
-                    && i > 0
-                    && sections[i - 1].level == 2
-                    && self.prompt(&sections[i - 1]);
-                previous = Some((i, prompt));
-            }
-            if fact
-                .key
-                .answers(self, previous.is_some_and(|(_, prompt)| prompt))
-            {
+            if fact.key.answers(self, false) {
                 scores[i] = scores[i].max(bonus);
                 sections[i].measured = Some(&content[start..end]);
                 matched = true;
+            } else if sections[i].level == 2 && fact.key.answers(self, true) {
+                // Defer until we have seen every candidate. First occurrence
+                // and proximity cannot resolve two plausible subjects.
+                competing |= implicit.replace((i, &content[start..end])).is_some();
             }
         });
+        if let Some((i, text)) =
+            implicit.filter(|(i, _)| !matched && !competing && self.prompt(&sections[..*i]))
+        {
+            scores[i] = scores[i].max(bonus);
+            sections[i].measured = Some(text);
+            matched = true;
+        }
         matched
     }
 
@@ -287,6 +443,80 @@ mod tests {
     const QUERY: &str = "How many books can I renew and who is exempt?";
     const RULE: &str = "Renewals are limited to 7 items.";
     const SCOPE: &str = "Except for library volunteers.";
+
+    #[test]
+    fn semantic_vocabulary_normalizes_actions_without_expanding_literal_requests() {
+        for query in [
+            "How many books can be renewed?",
+            "What is the limit for renewing books?",
+            "How many book renewals are allowed?",
+            "Who is exempt and how many books can be renewed?",
+        ] {
+            let request = Request::new(query).unwrap();
+            let applies = |subject| request.matches(subject, "item", std::iter::empty(), false);
+            assert!(applies("book renewals limited to"), "{query}");
+            assert!(!applies("booking renewals limited to"));
+            assert!(!applies("membership renewals limited to"));
+        }
+        assert!(Request::new("How many books can be renewed or reserved?").is_none());
+        assert!(Request::new(r#"How many books can be "renewed"?"#).is_none());
+        assert!(Request::new("How many files can I send?").is_none());
+        assert!(Request::new("How long can I check the book?").is_none());
+        for verb in ["keep", "borrow", "check out"] {
+            let request = Request::new(&format!("How long can I {verb} a book?")).unwrap();
+            let applies = |subject| request.matches(subject, "day", std::iter::empty(), false);
+            assert!(applies("book loans last"));
+            assert!(!applies("book loan records expire in"));
+            assert!(!applies("equipment loans last"));
+        }
+        let email = Request::new("How many emails can be sent per hour?").unwrap();
+        let applies = |subject| email.matches(subject, "item per hour", std::iter::empty(), false);
+        assert!(applies("outgoing mail limited to"));
+        assert!(!applies("incoming mail limited to"));
+        assert!(!applies("outgoing mail receipts limited to"));
+    }
+
+    #[test]
+    fn semantic_vocabulary_keeps_direction_and_explicit_rental_objects() {
+        for verb in ["hand in", "turn in"] {
+            let request = Request::new(&format!("How many files can I {verb}?")).unwrap();
+            assert!(request.matches("submissions limited to", "file", std::iter::empty(), false));
+            assert!(!request.matches(
+                "submissions limited to",
+                "request",
+                std::iter::empty(),
+                false
+            ));
+        }
+        assert!(Request::new("How many files can I hand out?").is_none());
+        assert!(Request::new("How many files can I turn off?").is_none());
+        let request = Request::new("How long can a van be hired?").unwrap();
+        let applies = |subject| request.matches(subject, "day", ["guide"].into_iter(), true);
+        assert!(applies("van rentals last"));
+        assert!(!applies("rentals last"));
+        assert!(!applies("van driver rentals last"));
+    }
+
+    #[test]
+    fn semantic_vocabulary_binds_one_missing_subject_to_one_compatible_question() {
+        let question = "How many books may I renew and who is exempt?";
+        let ask = "How many books can be renewed and who is exempt?";
+        let faq = format!("## Questions\n\n{question}");
+        let other = "## Membership\n\nMembership renewals are limited to 72 months.";
+        let terms = format!("## Terms\n\nA booking was withdrawn.\n\n{RULE}\n\n{SCOPE}");
+        let contains_rule = |body: &str| {
+            let doc = format!("# Library access\n\n{body}\n\n{terms}");
+            focused_projection(&doc, ask, 800, true).is_some_and(|(out, _)| out.contains(RULE))
+        };
+        assert!(contains_rule(&format!("{faq}\n\n{other}")));
+        assert!(!contains_rule(&faq.replace("books", "cards")));
+        assert!(!contains_rule(&format!("{faq}\n\n# New article")));
+        assert!(!contains_rule(&format!("{faq}\n\n## Details\n\n{RULE}")));
+        assert!(!contains_rule(&format!(
+            "{faq}\n\n{}",
+            faq.replace("books", "cards")
+        )));
+    }
 
     #[test]
     fn semantic_vocabulary_respects_subject_and_measurement() {

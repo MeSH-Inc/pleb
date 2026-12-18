@@ -160,6 +160,18 @@ uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/
 
 The core question asks how many books can be renewed and who is exempt. Two sources give different limits using the noun “renewals”. Tests include earlier and later membership rules, competing measurements, similar subjects, changed qualifiers, independent questions and other action nouns. The two membership-only cases are negative controls. A wrong rule or conflict fails them. No answer is credited for those cases. The separate retry diagnostic reuses the returned URLs and asks about “renewals” after a failed first call. Compare it only with the `plain` rows on the candidate.
 
+### Broader semantic phrasing
+
+Save the loopback driver from `c2a9ec2` and the candidate driver. Run the same candidate harness against both. For the passive library question, the publisher's FAQ stays in active voice.
+
+```bash
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/phrasing.py --driver "$BASE_DRIVER" > phrasing-before.json
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/phrasing.py --driver "$DRIVER" --require-all > phrasing-after.json
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/phrasing.py --driver "$BASE_DRIVER" --retry --require-all > passive-retry.json
+```
+
+Report answerable cases separately from the negative cases listed in `controls`. Each scenario runs through the two MCP paths, two source orders and three byte caps used above. Check the original passages, exceptions, source identities, provider query, traffic and reciprocal byte spans. Different conditions must keep both passages without a conflict. In the controls an unrelated rule or unsupported disagreement fails the check. The retry experiment knows when the passive question failed and asks the earlier successful active question using both URLs. Run it on each driver and count all turns, including that retry.
+
 ## Comparing sources under one budget
 
 ```bash

@@ -840,6 +840,7 @@ pub(super) fn focused_projection_with_source(
         })
         .collect();
     let index = QueryTermIndex::new(&query_terms);
+    let request = vocabulary::Request::new(query);
     let (mut scores, section_terms) = bm25_scores_with_terms(
         sections
             .iter()
@@ -847,11 +848,11 @@ pub(super) fn focused_projection_with_source(
             .map(|(s, heading)| (heading.as_str(), s.body.as_ref())),
         &index,
         true,
+        request.as_ref(),
     );
     // Give verified rules a chance to compete before literal pruning.
     // The original query still controls anchors, editions and omissions.
-    let measured = vocabulary::Request::new(query)
-        .filter(|request| request.promote(content, &mut sections, &mut scores));
+    let measured = request.filter(|request| request.promote(content, &mut sections, &mut scores));
     let SectionAnchors {
         anchored,
         phrase_hits,
@@ -5824,7 +5825,7 @@ const HEADING_BOOST: f64 = 1.6;
 
 fn bm25_block_scores(blocks: &[String], query_terms: &[String]) -> Vec<f64> {
     let index = QueryTermIndex::new(query_terms);
-    bm25_scores_with_terms(blocks.iter().map(|s| ("", s.as_str())), &index, false).0
+    bm25_scores_with_terms(blocks.iter().map(|s| ("", s.as_str())), &index, false, None).0
 }
 
 // Store only observed (document, query term) pairs. Sorting each sparse row
@@ -5833,7 +5834,9 @@ fn bm25_scores_with_terms<'a>(
     documents: impl Iterator<Item = (&'a str, &'a str)>,
     index: &QueryTermIndex<'_>,
     collect_terms: bool,
+    request: Option<&vocabulary::Request>,
 ) -> (Vec<f64>, Vec<Vec<usize>>) {
+    let filter = request.map(|r| r.subject_filter(index));
     let mut df = vec![0; index.weights.len()];
     let mut rows = Vec::new();
     let mut total = 0;
@@ -5844,6 +5847,9 @@ fn bm25_scores_with_terms<'a>(
             for_each_term_span(text, |_, _, term| {
                 len += 1;
                 if let Some(id) = index.lookup(term) {
+                    if filter.as_ref().is_some_and(|include| !include(id, term)) {
+                        return;
+                    }
                     let (freq, boost) = counts.entry(id).or_insert_with(|| {
                         df[id] += 1;
                         (0, false)
@@ -5903,6 +5909,7 @@ fn sparse_scores_scale_with_actual_matches() {
             .map(|(s, heading)| (heading.as_str(), s.body.as_ref())),
         &index,
         true,
+        None,
     );
     assert_eq!(boosted[49999], scores[49999] * 1.6);
     assert_eq!(term_sets[49999], vec![4999]);
