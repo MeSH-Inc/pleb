@@ -238,6 +238,45 @@ mod tests {
     }
 
     #[test]
+    fn scoped_claims_use_only_exceptions_under_the_same_rule() {
+        for (child, related) in [
+            ("### Exceptions", true),
+            ("### Exceptions:\n\n- ", true),
+            (
+                "### History\n\nRevised.\n\n### Exemption\n\n#### Guests",
+                true,
+            ),
+            ("## Parking\n\n### Exceptions", false),
+        ] {
+            for same in [true, false] {
+                let page = |days, group| {
+                    let separator = if child.ends_with("- ") { "" } else { "\n\n" };
+                    format!("# Rooms\n\n## Expiry\n\nReservations expire after {days} days.\n\n{child}{separator}Except for {group} bookings.")
+                };
+                let a = page(14, "weekday");
+                let b = page(28, if same { "weekday" } else { "weekend" });
+                let flags = compare(
+                    [
+                        (0, "https://a.example/p", a.as_str(), None),
+                        (1, "https://b.example/p", b.as_str(), None),
+                    ]
+                    .into_iter(),
+                );
+                assert_eq!(
+                    flags.len(),
+                    if same || !related { 2 } else { 0 },
+                    "{a} vs {b}"
+                );
+                if let Some(flag) = flags.get(&0) {
+                    let [lo, hi] = flag.span;
+                    assert_eq!(&a[lo..hi], "Reservations expire after 14 days.");
+                    assert_eq!(flag.span, flags[&1].peer_span);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scoped_claims_preserve_qualifiers_and_original_bytes() {
         for (a, b, conflict) in [
             (

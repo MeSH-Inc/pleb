@@ -555,6 +555,40 @@ pub(super) fn focused_projection(
     focused_projection_with_source(content, query, max_bytes, is_markdown, false)
 }
 
+// A repeated question followed only by a pointer is navigational. Never
+// demote a real answer after the question, or an explicit literal lookup.
+fn question_echo(section: &SectionBlock<'_>, query: &str) -> bool {
+    let body = section.body.trim();
+    if body.len() > 2048 || (!body.contains(['?', '？']) && !section.heading.contains(['?', '？']))
+    {
+        return false;
+    }
+    let prompt = query.trim().trim_end_matches(['?', '？']).trim_end();
+    let pointer = |tail: &str| {
+        if tail.len() > 96 {
+            return false;
+        }
+        let text = tail.trim().trim_end_matches('.').to_ascii_lowercase();
+        matches!(text.as_str(), "" | "read more")
+            || (matches!(
+                text.split_whitespace().next(),
+                Some("read" | "see" | "consult")
+            ) && text.ends_with(" below")
+                && text.chars().all(|c| c.is_alphabetic() || c.is_whitespace()))
+    };
+    let body = markdown_visible_text_cow(body);
+    if let Some((question, tail)) = body.split_once(['?', '？']) {
+        return question.trim_end().eq_ignore_ascii_case(prompt) && pointer(tail);
+    }
+    let label = normalize_heading_label(&section.heading);
+    label.ends_with(['?', '？'])
+        && label
+            .trim_end_matches(['?', '？'])
+            .trim_end()
+            .eq_ignore_ascii_case(prompt)
+        && pointer(&body)
+}
+
 pub(super) fn focused_projection_with_source(
     content: &str,
     query: &str,
@@ -614,9 +648,9 @@ pub(super) fn focused_projection_with_source(
     let (quoted_literals, all_literals) = extract_query_literals(query);
     // An FAQ can repeat the reader's question verbatim in a preface.
     // Keep the answer sections eligible unless the user quoted the question.
-    let question_text = query.trim_end().ends_with(['?', '？'])
-        && query_terms.len() > 1
-        && quoted_literals.is_empty();
+    let unquoted = query_terms.len() > 1 && quoted_literals.is_empty();
+    let has_echo = unquoted && sections.iter().any(|s| question_echo(s, query));
+    let question_text = unquoted && (has_echo || query.trim_end().ends_with(['?', '？']));
     let phrase = priority_phrase(query).filter(|_| !question_text);
     // Score exact preamble hits alongside the headings before dropping context.
     let exact_intro =
@@ -673,6 +707,18 @@ pub(super) fn focused_projection_with_source(
         is_markdown,
         defined_refs,
     );
+    if has_echo
+        && !anchored
+        && sections.iter().enumerate().any(|(i, s)| {
+            scores[i] > 0.0 && !question_echo(s, query) && first_hit(&s.body, &index).is_some()
+        })
+    {
+        for (s, score) in sections.iter().zip(&mut scores) {
+            if question_echo(s, query) {
+                *score = 0.0;
+            }
+        }
+    }
     // HTML listings before the first heading would otherwise be discarded
     // whenever a later heading mentions the same identifier.
     if is_markdown
@@ -710,7 +756,7 @@ pub(super) fn focused_projection_with_source(
         preamble.as_ref()
     };
     let mut selection = FocusSelection::new(&sections, preamble, toc_budget);
-    let question = !anchored && query.contains(['?', '？']);
+    let question = !anchored && (has_echo || query.contains(['?', '？']));
     let rank_by_cost = index.weights.len() > 1
         && quoted_literals.is_empty()
         && !phrase_hits.as_ref().is_some_and(|hits| hits.any)
@@ -899,6 +945,17 @@ pub(super) fn focused_projection_with_source(
             selection.try_add(&[first], None, max_bytes / 3);
         }
     }
+    let exceptions = if is_markdown && quoted_literals.is_empty() {
+        super::claims::exception_ranges(
+            sections
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i, s.level, selection.metadata[i].label.as_str())),
+            sections.len(),
+        )
+    } else {
+        HashMap::new()
+    };
     let top_term_count = section_terms[top].len();
     let top_score = scores[top];
     let mut covered_terms = BTreeSet::new();
@@ -960,8 +1017,12 @@ pub(super) fn focused_projection_with_source(
             }
             let mut did_add = selection.try_add(added, None, max_bytes);
             // Do not let the optional collapsed-section cue crowd out a
-            // matching preamble or the section that explains it.
-            if !did_add && exact_intro && selection.show_marker && !selection.omitted.is_empty() {
+            // matching preamble or a rule with its own exception section.
+            if !did_add
+                && (exact_intro || exceptions.contains_key(&idx))
+                && selection.show_marker
+                && !selection.omitted.is_empty()
+            {
                 selection.show_marker = false;
                 did_add = selection.try_add(added, None, max_bytes);
             }
@@ -1005,6 +1066,19 @@ pub(super) fn focused_projection_with_source(
             did_add
         };
         if accepted {
+            // Reserve the whole qualifying subtree ahead of optional hits and
+            // the collapsed-sections marker, even with intervening siblings.
+            if let Some(ranges) = exceptions.get(&idx) {
+                for range in ranges {
+                    let group: Vec<_> = range.clone().collect();
+                    if !selection.try_add(&group, None, max_bytes) && selection.show_marker {
+                        selection.show_marker = false;
+                        if !selection.try_add(&group, None, max_bytes) {
+                            selection.show_marker = true;
+                        }
+                    }
+                }
+            }
             if !anchored {
                 covered_terms.extend(section_terms[idx].iter().copied());
             }
@@ -1097,26 +1171,15 @@ pub(super) fn focused_projection_with_source(
         return Some((truncate_for_mode(&prefix, max_bytes, is_markdown).0, true));
     }
 
-    // An immediately subordinate exception qualifies its parent's claim
-    // even when the heading and body share no terms with the question.
-    let mut lost_exception = false;
-    if is_markdown && quoted_literals.is_empty() {
-        for (i, child) in sections.iter().enumerate().skip(1) {
-            if selection.selected[i - 1]
-                && scores[i - 1] > 0.0
-                && !selection.selected[i]
-                && child.level > sections[i - 1].level
-                && matches!(
-                    normalize_heading_label(&child.heading)
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "exception" | "exceptions" | "exclusions" | "exemptions"
-                )
-            {
-                lost_exception |= !selection.try_add(&[i], None, max_bytes);
-            }
-        }
-    }
+    // A retry for joint definitions may have replaced the original selection.
+    let lost_exception = exceptions.iter().any(|(&owner, ranges)| {
+        selection.selected[owner]
+            && scores[owner] > 0.0
+            && ranges.iter().any(|r| {
+                r.clone()
+                    .any(|i| !selection.selected[i] || overrides.contains_key(&i))
+            })
+    });
 
     // Preserve the source layout when selection kept the entire document.
     if selection.selected.iter().all(|&selected| selected)
@@ -1198,7 +1261,7 @@ fn rank_indices(scores: &[f64]) -> Vec<usize> {
 }
 
 const PART_SEPARATOR: &str = "\n\n";
-const COLLAPSED_PREFIX: &str = "<!-- Collapsed sections: ";
+pub(super) const COLLAPSED_PREFIX: &str = "<!-- Collapsed sections: ";
 const COLLAPSED_SUFFIX: &str = " -->";
 
 struct FocusSection {
@@ -6936,6 +6999,51 @@ fn qualifiers_are_reserved_together_only_if_the_entire_group_fits() {
         !result.contains("A new approach") && !result.contains("Usually in spring"),
         "{result}"
     );
+}
+
+#[test]
+fn question_echo_defers_to_rules_and_their_own_exception_subtrees() {
+    let question = "How long do invitation links last?";
+    let intro = format!("# Invitation links\n\n## Help desk\n\n{question} See below.");
+    let rule = "## Validity\n\nInvitation links expire after 21 days.";
+    let rest = "## Parking\n\n### Exceptions\n\nNo permit needed.";
+    for heading in ["Exceptions:", "Exemption", "Exceptions for alumni"] {
+        let doc = format!("{intro}\n\n{rule}\n\n### History\n\nRevised in May.\n\n### {heading}\n\n#### Guests\n\nAlumni are exempt.\n\n### Exemptions\n\nStaff are exempt.\n\n{rest}");
+        for q in [question, question.trim_end_matches('?')] {
+            let (answer, _) = focused_projection(&doc, q, 800, true).unwrap();
+            let text = answer.split(COLLAPSED_PREFIX).next().unwrap();
+            for expected in ["21 days.", "Alumni are exempt.", "Staff are exempt."] {
+                assert!(text.contains(expected), "{q}: {text}");
+            }
+            assert!(!text.contains("No permit needed."), "{text}");
+        }
+    }
+    let doc = format!("{intro}\n\n{rule}\n\n### Exceptions\n\nAlumni are exempt.");
+    let (answer, _) = focused_projection(&doc, question, 128, true).unwrap();
+    assert!(
+        answer.contains("21 days.") && answer.contains("Alumni are exempt."),
+        "{answer}"
+    );
+    for echo in [
+        format!("## {question}"),
+        format!("## {question}\n\nConsult the terms below."),
+        format!("## FAQ\n\n**{question}** See below."),
+        format!("## FAQ\n\n{question} [See below](#expiry)."),
+    ] {
+        let doc = format!(
+            "# Invitation links\n\n{echo}\n\n{rule}\n\n### Exceptions\n\nAlumni are exempt."
+        );
+        let (answer, _) = focused_projection(&doc, question, 128, true).unwrap();
+        assert!(
+            answer.contains("21 days.") && answer.contains("Alumni are exempt."),
+            "{answer}"
+        );
+    }
+    let answered = format!(
+        "## Help desk\n\n{question} They last 21 days.\n\n## Other\n\nOld invitation links."
+    );
+    let (answer, _) = focused_projection(&answered, question, 800, true).unwrap();
+    assert!(answer.contains("They last 21 days."), "{answer}");
 }
 
 #[test]

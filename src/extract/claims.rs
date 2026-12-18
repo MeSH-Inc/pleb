@@ -30,6 +30,46 @@ pub(crate) struct Assertion {
     pub(crate) span: [usize; 2],
 }
 
+// Assign each exception subtree to its nearest enclosing heading. The same
+// ownership governs what we display and which claims share the same scope.
+// Positions can be section indices (projection) or byte offsets (comparison).
+pub(super) fn exception_ranges<'a>(
+    headings: impl Iterator<Item = (usize, u8, &'a str)>,
+    end: usize,
+) -> std::collections::HashMap<usize, Vec<Range<usize>>> {
+    let mut stack = Vec::<(u8, usize, Option<usize>)>::new();
+    let mut ranges = std::collections::HashMap::<usize, Vec<_>>::new();
+    for (start, level, label) in headings.chain(std::iter::once((end, 0, ""))) {
+        while let Some(&(prior, offset, owner)) = stack.last() {
+            if prior < level {
+                break;
+            }
+            stack.pop();
+            if let Some(parent) = owner {
+                ranges.entry(parent).or_default().push(offset..start);
+            }
+        }
+        let owner = stack.last().and_then(|&(_, parent, _)| {
+            let label = label.trim_end_matches(':').to_ascii_lowercase();
+            let noun = label
+                .split_once(" for ")
+                .map_or(label.as_str(), |(word, _)| word);
+            matches!(
+                noun,
+                "exception"
+                    | "exceptions"
+                    | "exclusion"
+                    | "exclusions"
+                    | "exemption"
+                    | "exemptions"
+            )
+            .then_some(parent)
+        });
+        stack.push((level, start, owner));
+    }
+    ranges
+}
+
 fn starts(text: &str, cues: &[&str]) -> bool {
     text.len() <= 256
         && !text.contains('\n')
@@ -358,7 +398,7 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
     let base = content.len() - body.len();
     let mut path = Vec::<String>::new();
     let mut section: Rc<[String]> = Rc::default();
-    let mut blocks = Parser::new_ext(body, cmark::options())
+    let blocks = Parser::new_ext(body, cmark::options())
         .into_offset_iter()
         .filter_map({
             let mut depth = 0usize;
@@ -374,7 +414,24 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
                 _ => None,
             }
         })
-        .peekable();
+        .collect::<Vec<_>>();
+    let headings = blocks
+        .iter()
+        .filter_map(|(tag, range)| {
+            if !matches!(tag, Tag::Heading { .. }) {
+                return None;
+            }
+            let (level, _, name) = markdown::split_atx_heading(body[range.clone()].trim_end())?;
+            Some((range.start, level, focus::normalize_heading_label(name)))
+        })
+        .collect::<Vec<_>>();
+    let scopes = exception_ranges(
+        headings
+            .iter()
+            .map(|(i, level, name)| (*i, *level, name.as_str())),
+        body.len(),
+    );
+    let mut blocks = blocks.into_iter().peekable();
     let mut label = "";
     while let Some((tag, range)) = blocks.next() {
         let raw = body[range.clone()].trim_end();
@@ -397,6 +454,15 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
                 labels.push(edition::normalize(title.unwrap_or_default()).to_lowercase());
             }
             labels.extend_from_slice(&path);
+            if let Some(qualifiers) = scopes.get(&range.start) {
+                for scope in qualifiers {
+                    let text = body[scope.clone()]
+                        .split(focus::COLLAPSED_PREFIX)
+                        .next()
+                        .unwrap_or_default();
+                    labels.push(text.trim_end().to_lowercase());
+                }
+            }
             section = Rc::from(labels);
             continue;
         }
