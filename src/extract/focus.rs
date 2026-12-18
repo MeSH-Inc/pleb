@@ -576,16 +576,50 @@ fn question_echo(section: &SectionBlock<'_>, query: &str) -> bool {
             ) && text.ends_with(" below")
                 && text.chars().all(|c| c.is_alphabetic() || c.is_whitespace()))
     };
+    let matches_prompt = |text: &str| {
+        let question = text
+            .split_once(':')
+            .and_then(|(label, rest)| {
+                (label.eq_ignore_ascii_case("q") || label.eq_ignore_ascii_case("question"))
+                    .then_some(rest.trim_start())
+            })
+            .unwrap_or(text);
+        question.trim_end().eq_ignore_ascii_case(prompt)
+    };
     let body = markdown_visible_text_cow(body);
-    if let Some((question, tail)) = body.split_once(['?', '？']) {
-        return question.trim_end().eq_ignore_ascii_case(prompt) && pointer(tail);
+    if body.contains(['?', '？']) {
+        // Only a list made entirely of questions is navigation. Keep the
+        // whole block if even one item supplies an answer or a condition.
+        let mut found = false;
+        for line in body.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            let Some((question, tail)) = line.split_once(['?', '？']) else {
+                // The link to an answer can occupy its own paragraph. A
+                // substantive follow-up is evidence and keeps the section.
+                if found && pointer(line) {
+                    continue;
+                }
+                return false;
+            };
+            if !pointer(tail) {
+                return false;
+            }
+            let question = question
+                .split_once(' ')
+                .and_then(|(marker, rest)| {
+                    (matches!(marker, "-" | "*" | "+")
+                        || marker
+                            .strip_suffix(['.', ')'])
+                            .is_some_and(|n| n.parse::<u32>().is_ok()))
+                    .then_some(rest.trim_start())
+                })
+                .unwrap_or(question);
+            found |= matches_prompt(question);
+        }
+        return found;
     }
     let label = normalize_heading_label(&section.heading);
     label.ends_with(['?', '？'])
-        && label
-            .trim_end_matches(['?', '？'])
-            .trim_end()
-            .eq_ignore_ascii_case(prompt)
+        && matches_prompt(label.trim_end_matches(['?', '？']))
         && pointer(&body)
 }
 
@@ -7039,11 +7073,35 @@ fn question_echo_defers_to_rules_and_their_own_exception_subtrees() {
             "{answer}"
         );
     }
-    let answered = format!(
-        "## Help desk\n\n{question} They last 21 days.\n\n## Other\n\nOld invitation links."
-    );
-    let (answer, _) = focused_projection(&answered, question, 800, true).unwrap();
-    assert!(answer.contains("They last 21 days."), "{answer}");
+    for next in [
+        "See below.",
+        "[See below](#expiry).",
+        "See the policy below.",
+        "They last 48 hours for guests.",
+    ] {
+        let doc = format!("# Invitation links\n\n## Help desk\n\n{question}\n\n{next}\n\n{rule}\n\n### Exceptions\n\nAlumni are exempt.");
+        let (answer, _) = focused_projection(&doc, question, 800, true).unwrap();
+        if next.starts_with("They") {
+            assert!(answer.contains(next), "{answer}");
+        } else {
+            assert!(
+                answer.contains("21 days.") && answer.contains("Alumni are exempt."),
+                "{answer}"
+            );
+        }
+    }
+    for prefix in ["", "Q: ", "**Q:** ", "Question: ", "1. ", "- "] {
+        let question_block = format!("## FAQ\n\n{prefix}{question}");
+        let doc = format!("# Invitation links\n\n{question_block}\n\n{rule}\n\n### Special cases\n\nAlumni are exempt.");
+        let (answer, _) = focused_projection(&doc, question, 128, true).unwrap();
+        assert!(
+            answer.contains("21 days.") && answer.contains("Alumni are exempt."),
+            "{answer}"
+        );
+        let answered = format!("{question_block} A: They last 48 hours for guests.\n\n## Other\n\nOld invitation links.");
+        let (answer, _) = focused_projection(&answered, question, 800, true).unwrap();
+        assert!(answer.contains("48 hours for guests."), "{answer}");
+    }
 }
 
 #[test]

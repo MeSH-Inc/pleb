@@ -51,12 +51,14 @@ pub(super) fn exception_ranges<'a>(
         }
         let owner = stack.last().and_then(|&(_, parent, _)| {
             let label = label.trim_end_matches(':').to_ascii_lowercase();
-            let noun = label
-                .split_once(" for ")
-                .map_or(label.as_str(), |(word, _)| word);
+            let noun = [" for ", " — ", " – "]
+                .iter()
+                .find_map(|sep| label.split_once(sep).map(|(name, _)| name))
+                .unwrap_or(&label);
             matches!(
                 noun,
-                "exception"
+                "special cases"
+                    | "exception"
                     | "exceptions"
                     | "exclusion"
                     | "exclusions"
@@ -448,21 +450,42 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
                 path.clear();
                 continue;
             }
-            path.push(edition::normalize(&name).to_lowercase());
-            let mut labels = edition::title_markers(title.unwrap_or_default());
-            if base != 0 {
-                labels.push(edition::normalize(title.unwrap_or_default()).to_lowercase());
-            }
-            labels.extend_from_slice(&path);
+            // Conditions on a parent also qualify rules under its children.
+            // Preserve scope-bearing heading suffixes, but ignore presentation
+            // differences such as a trailing colon, emphasis or a bullet.
+            let mut component = edition::normalize(&name).to_lowercase();
             if let Some(qualifiers) = scopes.get(&range.start) {
                 for scope in qualifiers {
                     let text = body[scope.clone()]
                         .split(focus::COLLAPSED_PREFIX)
                         .next()
                         .unwrap_or_default();
-                    labels.push(text.trim_end().to_lowercase());
+                    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                        component.push('\n');
+                        if let Some((level, _, heading)) = markdown::split_atx_heading(line) {
+                            component.extend(std::iter::repeat_n('#', level.into()));
+                            component.push_str(
+                                &focus::normalize_heading_label(heading)
+                                    .trim_end_matches(':')
+                                    .to_lowercase(),
+                            );
+                        } else {
+                            let prose = line
+                                .strip_prefix("- ")
+                                .or_else(|| line.strip_prefix("* "))
+                                .unwrap_or(line);
+                            component
+                                .push_str(&focus::markdown_visible_text_cow(prose).to_lowercase());
+                        }
+                    }
                 }
             }
+            path.push(component);
+            let mut labels = edition::title_markers(title.unwrap_or_default());
+            if base != 0 {
+                labels.push(edition::normalize(title.unwrap_or_default()).to_lowercase());
+            }
+            labels.extend_from_slice(&path);
             section = Rc::from(labels);
             continue;
         }

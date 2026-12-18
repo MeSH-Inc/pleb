@@ -238,6 +238,33 @@ mod tests {
     }
 
     #[test]
+    fn scoped_claims_preserve_visible_parent_conditions_across_format_changes() {
+        for heading in ["## Exceptions", "### Exceptions"] {
+            let page = |days, suffix| {
+                format!("# Rooms\n\n## Expiry\n\nReservations expire after {days} days.\n\n{heading}{suffix}")
+            };
+            let a = page(14, "\n\nExcept for all weekday bookings.");
+            for (suffix, expected) in [
+                (":\n\nExcept for all weekday bookings.", 2),
+                ("\n\nExcept for **all** weekday bookings.", 2),
+                ("\n\n- Except for all weekday bookings.", 2),
+                ("\n\nExcept for all weekend bookings.", 0),
+                (" for trainees\n\nExcept for all weekday bookings.", 0),
+            ] {
+                let b = page(28, suffix);
+                let flags = compare(
+                    [
+                        (0, "https://a.example/p", a.as_str(), None),
+                        (1, "https://b.example/p", b.as_str(), None),
+                    ]
+                    .into_iter(),
+                );
+                assert_eq!(flags.len(), expected, "{a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
     fn scoped_claims_use_only_exceptions_under_the_same_rule() {
         for (child, related) in [
             ("### Exceptions", true),
