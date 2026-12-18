@@ -1,4 +1,4 @@
-"""Date-labelled editions and peer disagreements in both input orders, using loopback only."""
+"""Date-labelled editions in both input orders, using loopback only."""
 import argparse
 from dataclasses import dataclass
 import hashlib
@@ -35,19 +35,10 @@ CASES = (
          ("Refund window — April 2024 edition", OLD), ("Refund window — 2025-04 edition", NEW), "date"),
     Case("annual", "Refund window 2025 edition",
          ("Refund window — 2024 edition", OLD + " See the 2025 edition."), ("Refund window — 2025 edition", NEW), "date"),
-    Case("same_edition", "Refund window 2025-04-01", (APRIL, OLD), (APRIL, NEW), "quantity"),
+    # Controls: the same edition, in one or two date formats, is never a mismatch.
+    Case("same_edition", "Refund window 2025-04-01", (APRIL, OLD), (APRIL, NEW)),
     Case("cross_format", "Refund window 2025-04-01",
-         ("Refund window — 1 April 2025 edition", OLD), (APRIL, NEW), "quantity", GUIDES),
-    Case("publishers", TOPIC, (TOPIC, OLD), (TOPIC, NEW), "quantity",
-         ("Refund window | 2025-04-01 | Publisher A", "Refund window | 1 April 2025 | Publisher B")),
-    Case("access", "Guest access", ("Guest access", "Guests are allowed to export reports."),
-         ("Guest access", "Guests are not allowed to export reports."), "polarity"),
-    Case("agree", TOPIC, (APRIL, OLD), (APRIL, OLD)),
-    Case("units", TOPIC, (APRIL, OLD), (APRIL, "Claims expire in 14 hours. Excludes gift cards.")),
-    Case("scope", TOPIC, (APRIL, "International claims expire in 30 days."),
-         (APRIL, "Domestic claims expire in 14 days.")),
-    Case("other_edition", TOPIC, (APRIL, OLD), ("Refund window — 2024-04-01 edition", NEW)),
-    Case("title_only", TOPIC, (TOPIC, OLD), (TOPIC, NEW), titles=("Refund window | 2024-04-01", "Refund window | 2025-04-01")),
+         ("Refund window — 1 April 2025 edition", OLD), (APRIL, NEW), titles=GUIDES),
 )
 
 
@@ -79,8 +70,7 @@ def judge(case, pages, server):
         indexes = [i for i, p in enumerate(pages) if p.get("url") == url]
         if len(indexes) != 1:
             return False
-        index = indexes[0]
-        p = pages[index]
+        p = pages[indexes[0]]
         if ((title and p.get("title") != title)
                 or p.get("final_url", url) != url or p.get("status_code") != 200 or p.get("truncated")
                 or p.get("content_outcome") != "complete"
@@ -89,22 +79,6 @@ def judge(case, pages, server):
             return False
         outcome = "edition_conflict" if case.kind == "date" and key == "81" else "ranked"
         if p.get("focus_outcome") != outcome:
-            return False
-        conflict = ({"kind": case.kind, "peer_index": 1-index}
-                    if case.kind in ("quantity", "polarity") else None)
-        actual = p.get("claim_conflict")
-        if actual and ("span" in actual or "peer_span" in actual):
-            if not conflict:
-                return False
-            facts = {"/manual/81": case.left[1], "/manual/13": case.right[1]}
-            for item, field in ((p, "span"), (pages[1-index], "peer_span")):
-                statement = facts[item["url"].removeprefix(server.base_url)].split(". ", 1)[0].rstrip(".") + "."
-                body = item["content"].encode()
-                start = body.find(statement.encode())
-                if start < 0 or actual.get(field) != [start, start + len(statement.encode())]:
-                    return False
-            actual = {key: val for key, val in actual.items() if key not in ("span", "peer_span")}
-        if actual != conflict:
             return False
     return True
 
@@ -137,13 +111,7 @@ def check(binary, server, home, counter, case, reverse, mode):
     if mode == "map":
         passed = result["urls"] == [site + "/13"] and not result.get("focus_tie")
     else:
-        pages = result["pages"] if mode == "crawl" else result
-        # The crawl seed occupies position zero in cross-references.
-        if mode == "crawl":
-            pages = pages[1:]
-            for p in pages:
-                if "claim_conflict" in p:
-                    p["claim_conflict"]["peer_index"] -= 1
+        pages = result["pages"][1:] if mode == "crawl" else result
         passed = judge(case, pages, server)
     return dict(case=case.name, kind=case.kind or "control", reverse=reverse, mode=mode,
                 tokens=tokens, requests=count, passed=passed and tokens <= 2000)

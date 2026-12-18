@@ -7,8 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 
-import dated_claims as dates
-import peer_claims as peers
+import dated_editions as dates
 from evaluate import FixtureHTTPServer, TokenCounter, compact_json, pleb_environment
 
 
@@ -77,19 +76,11 @@ def validate(case, mode, server, meta, pages):
     if mode == "crawl":
         if meta.get("failed_pages") or not pages or pages[0]["url"] != server.base_url + "/manual":
             return False
-    if isinstance(case, peers.Pair):
-        return peers.judge(case, pages, server, int(mode == "crawl"))
-    if mode == "crawl":
-        pages = [dict(p) for p in pages[1:]]
-        for p in pages:
-            if "claim_conflict" in p:
-                p["claim_conflict"] = dict(p["claim_conflict"], peer_index=p["claim_conflict"]["peer_index"]-1)
-    return dates.judge(case, pages, server)
+    return dates.judge(case, pages[1:] if mode == "crawl" else pages, server)
 
 
 def arguments(server, case, mode, reverse):
     root = server.base_url + "/manual"
-    focus = case.query if isinstance(case, dates.Case) else "Report policy"
     if mode == "batch":
         urls = [root + "/81", root + "/13"]
         name, args = "pleb_fetch", dict(urls=urls[::-1] if reverse else urls, max_bytes=1200)
@@ -97,7 +88,7 @@ def arguments(server, case, mode, reverse):
         name, args = "pleb_map", dict(url=root, limit=1, max_attempts=1, no_sitemap=True)
     else:
         name, args = "pleb_crawl", dict(url=root, max_pages=3, max_attempts=3, depth=1)
-    return name, dict(args, focus=focus)
+    return name, dict(args, focus=case.query)
 
 
 def check(call, counter, server, case, mode, reverse, compact):
@@ -136,32 +127,31 @@ def run(binary, baseline):
     fingerprint = sha256(Path(binary).read_bytes()).hexdigest()
     rows, boundaries = [], {}
     with FixtureHTTPServer([]) as server, driver(binary) as call:
-        for panel, cases in [(dates, dates.CASES), (peers, peers.PAIRS)]:
-            for case in cases:
-                for reverse in (False, True):
-                    panel.install(server, case, reverse)
-                    for mode in ["batch", "crawl"] + (["map"] if case.kind == "date" else []):
-                        full, meta, pages = check(call, counter, server, case, mode, reverse, False)
-                        row = dict(case=case.name, panel=panel.__name__, reverse=reverse, mode=mode, full=full)
-                        if not baseline:
-                            small, other, bodies = check(call, counter, server, case, mode, reverse, True)
-                            for field in ("focus_tie", "stop_reason", "truncated", "pages_attempted", "failed_pages",
-                                          "document_leaves", "seed_url", "urls"):
-                                if meta.get(field) != other.get(field):
+        for case in dates.CASES:
+            for reverse in (False, True):
+                dates.install(server, case, reverse)
+                for mode in ["batch", "crawl"] + (["map"] if case.kind == "date" else []):
+                    full, meta, pages = check(call, counter, server, case, mode, reverse, False)
+                    row = dict(case=case.name, panel=dates.__name__, reverse=reverse, mode=mode, full=full)
+                    if not baseline:
+                        small, other, bodies = check(call, counter, server, case, mode, reverse, True)
+                        for field in ("focus_tie", "stop_reason", "truncated", "pages_attempted", "failed_pages",
+                                      "document_leaves", "seed_url", "urls"):
+                            if meta.get(field) != other.get(field):
+                                raise AssertionError((case.name, mode, field))
+                        for left, right in zip(pages, bodies, strict=True):
+                            for field in ("url", "content", "acquired_sha256", "focus_outcome", "focus_section",
+                                          "title", "status_code", "depth", "content_outcome"):
+                                if left.get(field) != right.get(field):
                                     raise AssertionError((case.name, mode, field))
-                            for left, right in zip(pages, bodies, strict=True):
-                                for field in ("url", "content", "acquired_sha256", "focus_outcome", "focus_section",
-                                              "claim_conflict", "title", "status_code", "depth", "content_outcome"):
-                                    if left.get(field) != right.get(field):
-                                        raise AssertionError((case.name, mode, field))
-                                if left.get("warning") and left["warning"] != right.get("warning"):
-                                    raise AssertionError("lost warning")
-                                if right.get("focus_outcome") == "edition_conflict" and not right.get("warning"):
-                                    raise AssertionError("lost edition warning")
-                            if mode not in boundaries and (mode == "map" or any(p.get("claim_conflict") for p in pages)):
-                                boundaries[mode] = check_boundary(call, counter, server, case, mode, reverse, small["tokens"])
-                            row["compact"] = small
-                        rows.append(row)
+                            if left.get("warning") and left["warning"] != right.get("warning"):
+                                raise AssertionError("lost warning")
+                            if right.get("focus_outcome") == "edition_conflict" and not right.get("warning"):
+                                raise AssertionError("lost edition warning")
+                        if mode not in boundaries:
+                            boundaries[mode] = check_boundary(call, counter, server, case, mode, reverse, small["tokens"])
+                        row["compact"] = small
+                    rows.append(row)
     if fingerprint != sha256(Path(binary).read_bytes()).hexdigest():
         raise RuntimeError("driver changed during test")
     if not baseline and set(boundaries) != {"batch", "crawl", "map"}:

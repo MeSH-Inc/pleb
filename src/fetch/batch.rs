@@ -48,8 +48,6 @@ pub struct BatchItemSuccess {
     pub focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_section: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub claim_conflict: Option<super::ClaimConflict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub find_result: Option<crate::extract::FindResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,7 +206,6 @@ impl BatchItemResult {
                 content_bytes: out.content_bytes,
                 focus_outcome: out.focus_outcome,
                 focus_section: out.focus_section,
-                claim_conflict: None,
                 find_result: out.find_result,
                 warning: out.warning,
                 content: (!metadata_only).then_some(out.content),
@@ -464,25 +461,10 @@ pub async fn fetch_batch_requests<F>(
 where
     F: FnMut(usize, &BatchItemResult),
 {
-    let compare = !ctx.is_authenticated();
-    let requests: Vec<_> = requests.into_iter().collect();
-    // Per-item queries may ask different questions. Only a shared focus can
-    // prioritize one disagreement for the entire batch.
-    let shared = requests
-        .first()
-        .and_then(|r| r.fetch.extract.focus.as_deref())
-        .filter(|&q| {
-            compare
-                && requests.len() > 1
-                && requests
-                    .iter()
-                    .all(|r| r.fetch.extract.focus.as_deref() == Some(q))
-        })
-        .map(str::to_owned);
     let mut collected = Vec::new();
     run_batch(
         ctx,
-        BatchRequestSource::List(requests.into_iter()),
+        BatchRequestSource::from_requests(requests),
         concurrency,
         |index, item, _| {
             on_complete(index, &item);
@@ -492,31 +474,6 @@ where
     )
     .await
     .expect("infallible request source and completion sink");
-    if compare && collected.len() > 1 {
-        let flags = super::claims::compare(
-            shared.as_deref(),
-            collected.iter().filter_map(|(index, result)| {
-                let BatchItemResult::Success(page) = result else {
-                    return None;
-                };
-                (page.status_code == 200
-                    && page.content_outcome == ContentOutcome::Complete
-                    && !page.truncated
-                    && page.focus_outcome == Some(crate::extract::FocusOutcome::Ranked))
-                .then_some((
-                    *index,
-                    page.final_url.as_str(),
-                    page.content.as_deref()?,
-                    page.title.as_deref(),
-                ))
-            }),
-        );
-        for (index, item) in &mut collected {
-            if let (Some(&flag), BatchItemResult::Success(page)) = (flags.get(index), item) {
-                page.claim_conflict = Some(flag);
-            }
-        }
-    }
     collected
 }
 
@@ -684,7 +641,6 @@ mod tests {
             warning: None,
             focus_outcome: None,
             focus_section: None,
-            claim_conflict: None,
             find_result: Some(FindResult {
                 digest: Some("0".repeat(64)),
                 checked_scope: "clean".to_string(),

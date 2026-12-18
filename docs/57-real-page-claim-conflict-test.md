@@ -2,7 +2,7 @@
 
 Date: 2026-12-18 · Revision: `ac3f068`.
 
-This record tests cross-source conflict flags on real page pairs, with cases written by agents that never saw the code. It is the test named in the freeze section of [AGENTS.md](../AGENTS.md). The keep, narrow or delete decision is open (§6).
+This record tests cross-source conflict flags on real page pairs, with cases written by agents that never saw the code. It is the test the freeze in `AGENTS.md` asked for. The owner then deleted the comparison (§6). File references below describe the code as it stood at `9276140`.
 
 ## 1. Method
 
@@ -37,8 +37,8 @@ Each cell gives pairs with both pages eligible for comparison · pairs with both
 
 Two conditions stop real pages before any comparison.
 
-- **Eligibility.** A batch compares only pages whose focused reply is `ranked`, complete and not `truncated` ([batch.rs](../src/fetch/batch.rs)). A focused reply is marked `truncated` whenever a section that matches the query is left out or excerpted ([focus.rs](../src/extract/focus.rs)). At the default cap 41 of 72 pages were eligible and both pages were eligible in 15 of 36 pairs. At 1,600 bytes 9 of 72 pages were eligible.
-- **Exact keys.** Two statements are compared only when their heading path, subject and predicate are identical after a small set of rewrites ([claims.rs](../src/extract/claims.rs)). Only paragraphs and one-line list items are read, and a sentence with a link, colon, semicolon or double quote is skipped. A quantity must be a sentence with exactly one integer, followed by a space and a unit from a fixed list (days, hours, bytes, MB, percent and similar).
+- **Eligibility.** A batch compares only pages whose focused reply is `ranked`, complete and not `truncated` (`src/fetch/batch.rs`). A focused reply is marked `truncated` whenever a section that matches the query is left out or excerpted ([focus.rs](../src/extract/focus.rs)). At the default cap 41 of 72 pages were eligible and both pages were eligible in 15 of 36 pairs. At 1,600 bytes 9 of 72 pages were eligible.
+- **Exact keys.** Two statements are compared only when their heading path, subject and predicate are identical after a small set of rewrites (`src/extract/claims.rs`). Only paragraphs and one-line list items are read, and a sentence with a link, colon, semicolon or double quote is skipped. A quantity must be a sentence with exactly one integer, followed by a space and a unit from a fixed list (days, hours, bytes, MB, percent and similar).
 
 The disagreements people wrote down do not have that shape:
 
@@ -56,7 +56,7 @@ A measurement build, with the comparison unchanged and its counts printed, shows
 - **It aligned one pair.** Two pages shared a key in a single pair, an archived and a current copy of the same court page. The five shared statements were unchanged sentences with equal values. The sentence that changed was not parsed.
 - **It rarely parses the disputed statement.** In the isolated run 14 of 15 disagreements were eligible. 3 of their 28 statements parsed as a claim, and in no pair did both.
 
-The repository's own panel ([peer_claims.py](../bench/task_eval/peer_claims.py)) passes because its sentences were written in the supported shapes.
+The repository's own panel (`bench/task_eval/peer_claims.py`) passed because its sentences were written in the supported shapes.
 
 ## 4. Side findings on extraction
 
@@ -76,6 +76,16 @@ A fifth statement was present but joined from several lines, which this harness'
 - Only the batch `fetch` path ran. Crawl and MCP call the same comparison.
 - Cases, snapshots and scripts are local under the ignored `research/ablation/` directory because the snapshots are third-party pages.
 
-## 6. Open decision
+## 6. Decision
 
-On real page pairs the flag did nothing: it found no disagreement and raised no false alarm. `claim_conflict` was added after `v1.0.0-rc.8` and has not been in a tagged release. The measurements support deleting the cross-source comparison ([src/fetch/claims.rs](../src/fetch/claims.rs), its call sites and the `claim_conflict` field). The exception and scope helpers in `src/extract/claims.rs` that focus rendering uses are a separate question. The freeze stays in force until the owner decides.
+On real page pairs the flag did nothing: it found no disagreement and raised no false alarm. `claim_conflict` was added after `v1.0.0-rc.8` and was never in a tagged release.
+
+The owner decided on 2026-12-18 to delete it. The removal covers `src/fetch/claims.rs`, the statement parser in `src/extract/claims.rs`, the call sites in batch fetch and crawl, the `claim_conflict` field in CLI and MCP output and in the schema, the `peer_claims.py` panel and the conflict cases of the dated panel. Pleb no longer compares statements between sources.
+
+Three things stay:
+
+- The exception and scope cues that focused rendering uses, now in [exceptions.rs](../src/extract/exceptions.rs). They keep an exception with the rule it qualifies.
+- Edition matching ([edition.rs](../src/extract/edition.rs)) and the `edition_conflict` outcome, which this test did not cover.
+- The date cases of the dated panel, now [dated_editions.py](../bench/task_eval/dated_editions.py).
+
+The freeze section in `AGENTS.md` ended with this decision and was removed. The extraction defects in §4 are separate and still open.

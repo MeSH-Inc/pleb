@@ -1,9 +1,9 @@
 pub mod charset;
-pub(crate) mod claims;
 mod cmark;
 pub mod data;
 pub mod dom;
 pub(crate) mod edition;
+mod exceptions;
 pub mod feed;
 pub mod focus;
 mod html_markdown;

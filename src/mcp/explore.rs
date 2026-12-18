@@ -297,16 +297,7 @@ pub(super) fn format_mcp_crawl_output(
             truncated |= cut.shortened || page.truncated;
             let url = wire_url(&page.url);
             let ordinal = index + 1;
-            let conflict = page.claim_conflict.filter(|flag| {
-                !cut.shortened
-                    && cuts
-                        .get(flag.peer_index)
-                        .is_some_and(|peer| !peer.shortened)
-            });
             let _ = write!(text, "\n\n---\n## [{ordinal}/{total}] {url}");
-            if let Some(flag) = conflict {
-                let _ = write!(text, "\n{}", flag.cue());
-            }
             if headers {
                 if let Some(title) = &page.title {
                     let _ = write!(text, "\nTitle: {}", clamp_meta_field(title, 200));
@@ -345,7 +336,6 @@ pub(super) fn format_mcp_crawl_output(
                     "content_bytes": bytes, "acquired_sha256": page.acquired_sha256,
                 });
                 set_optional(&mut entry, "focus_outcome", page.focus_outcome);
-                set_optional(&mut entry, "claim_conflict", conflict);
                 set_optional(&mut entry, "focus_section", page.focus_section.as_ref());
                 if headers {
                     set_optional(&mut entry, "requested_url", page.requested_url.as_ref());

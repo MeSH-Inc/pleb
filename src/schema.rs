@@ -728,16 +728,7 @@ fn output_definitions() -> Value {
     fetch_body_required["content"] = string.clone();
     let mut batch_success_required = fetch_required.clone();
     batch_success_required["ok"] = json!({"const": true});
-    let claim_span = json!({"type": "array", "minItems": 2, "maxItems": 2, "items": count});
-    let claim_conflict = object(
-        json!({
-            "peer_index": count, "kind": {"enum": ["quantity", "polarity", "condition"]},
-            "span": claim_span, "peer_span": claim_span,
-        }),
-        json!({}),
-    );
     let mut batch_success_optional = fetch_optional.clone();
-    batch_success_optional["claim_conflict"] = claim_conflict.clone();
     batch_success_optional["content"] = string.clone();
     let mut batch_failure_required = error_required.clone();
     batch_failure_required["url"] = string.clone();
@@ -823,8 +814,6 @@ fn output_definitions() -> Value {
     mcp_fetch_required["cached"] = boolean.clone();
     let mut mcp_fetch_optional = mcp_document_optional.clone();
     mcp_fetch_optional["representation_url"] = string.clone();
-    let mut mcp_success_optional = mcp_fetch_optional.clone();
-    mcp_success_optional["claim_conflict"] = claim_conflict.clone();
     let mut mcp_success_required = mcp_fetch_required.clone();
     mcp_success_required["index"] = count.clone();
     mcp_success_required["ok"] = json!({"const": true});
@@ -876,7 +865,7 @@ fn output_definitions() -> Value {
     mcp_map_optional["sitemap_incomplete"] = boolean.clone();
     mcp_map_optional["wire_omitted_urls"] = positive_count.clone();
 
-    let mut compact_optional = mcp_success_optional.clone();
+    let mut compact_optional = mcp_fetch_optional.clone();
     compact_optional
         .as_object_mut()
         .unwrap()
@@ -926,13 +915,13 @@ fn output_definitions() -> Value {
         "McpCompactFailure": object(batch_failure_required.clone(),error_optional.clone()),
         "McpCompactCrawl": object(compact_crawl,compact_crawl_optional),
         "McpCompactPage": object(compact_page,compact_page_optional),
-        "McpFetch": object(mcp_fetch_required, mcp_fetch_optional),
+        "McpFetch": object(mcp_fetch_required, mcp_fetch_optional.clone()),
         "McpFetchBatch": object(json!({
             "mode": {"const": "batch"}, "count": positive_count, "succeeded": count, "failed": count,
             "truncated": boolean, "items": nonempty_array(reference("McpFetchItem")),
         }), json!({})),
         "McpFetchItem": {"oneOf": [reference("McpFetchSuccess"), reference("McpFetchFailure")]},
-        "McpFetchSuccess": object(mcp_success_required, mcp_success_optional),
+        "McpFetchSuccess": object(mcp_success_required, mcp_fetch_optional),
         "McpFetchFailure": object(mcp_failure_required, error_optional.clone()),
         "McpExtract": object(mcp_extract_required, mcp_extract_optional),
         "McpSearchRead": object(json!({
@@ -949,7 +938,7 @@ fn output_definitions() -> Value {
             "acquired_sha256": digest,
         }), json!({
             "requested_url": string, "title": string, "alias_urls": nonempty_strings,
-            "omitted_urls": positive_count, "claim_conflict": claim_conflict,
+            "omitted_urls": positive_count,
             "focus_outcome": focus_outcome, "focus_section": focus_section,
         })),
         "McpMap": object(mcp_map_required, mcp_map_optional),
@@ -1016,7 +1005,7 @@ fn output_definitions() -> Value {
             "requested_url": string, "representation_url": string, "alias_urls": nonempty_strings,
             "content_type": string, "cached": cached, "next_offset": count, "warning": string,
             "focus_outcome": focus_outcome,
-            "focus_section": focus_section, "claim_conflict": claim_conflict,
+            "focus_section": focus_section,
         })),
         "CrawlFailure": object(json!({"url": string, "depth": count, "error": string, "kind": string}), json!({})),
         "DiscoveredDocumentLeaf": object(json!({

@@ -586,7 +586,7 @@ fn interrogative(query: &str) -> bool {
     })
 }
 
-pub(super) fn question_clauses(query: &str) -> Option<(&str, &str)> {
+fn question_clauses(query: &str) -> Option<(&str, &str)> {
     if query.contains('"') {
         return None;
     }
@@ -1094,7 +1094,7 @@ pub(super) fn focused_projection_with_source(
         }
     }
     let exceptions = if is_markdown && quoted_literals.is_empty() {
-        super::claims::exception_ranges(
+        super::exceptions::exception_ranges(
             sections
                 .iter()
                 .enumerate()
@@ -1423,7 +1423,7 @@ fn rank_indices(scores: &[f64]) -> Vec<usize> {
 }
 
 const PART_SEPARATOR: &str = "\n\n";
-pub(super) const COLLAPSED_PREFIX: &str = "<!-- Collapsed sections: ";
+const COLLAPSED_PREFIX: &str = "<!-- Collapsed sections: ";
 const COLLAPSED_SUFFIX: &str = " -->";
 
 struct FocusSection {
@@ -4911,8 +4911,8 @@ fn compress_blocks(
     if let Some(&winner) = ranked.first().filter(|&&i| scores[i] > 0.) {
         let previous = winner
             .checked_sub(1)
-            .filter(|&i| super::claims::scope_label(&blocks[i]));
-        let next = (winner + 1 < blocks.len() && super::claims::caveat(&blocks[winner + 1]))
+            .filter(|&i| super::exceptions::scope_label(&blocks[i]));
+        let next = (winner + 1 < blocks.len() && super::exceptions::caveat(&blocks[winner + 1]))
             .then_some(winner + 1);
         if previous.is_some() || next.is_some() {
             let first = previous.unwrap_or(winner);
@@ -5447,7 +5447,7 @@ fn light_stem(term: &str) -> Stemmed<'_> {
 
 // In mixed queries score identifiers only through bounded literal matches.
 // BM25 also indexes components of longer identifiers in the source.
-pub(crate) fn scoring_terms(query: &str) -> Vec<String> {
+pub(super) fn scoring_terms(query: &str) -> Vec<String> {
     let raw = if let Some(p) = priority_phrase(query)
         .filter(|p| p.contains(' ') && p.split_whitespace().any(atomic_identifier))
     {

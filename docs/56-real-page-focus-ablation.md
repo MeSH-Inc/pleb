@@ -64,4 +64,4 @@ The owner decided on 2026-12-18 to remove the question lexicon and the `focus_su
 
 After the removal the panel scores 45, 62, 81 and 86, the same as the repair alone.
 
-Cross-source conflict flags (`claim_conflict`) have no real-page evidence either way. That code stays frozen until a test on page pairs is recorded.
+Cross-source conflict flags (`claim_conflict`) were tested on real page pairs and then deleted the same day. See [57](57-real-page-claim-conflict-test.md).

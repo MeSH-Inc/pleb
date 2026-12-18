@@ -206,8 +206,6 @@ pub struct CrawlPage {
     pub focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_section: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub claim_conflict: Option<fetch::ClaimConflict>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -906,28 +904,7 @@ async fn crawl_inner(
     let remaining_frontier = current_wave.ordered.len().max(next_wave_remaining);
     collected.sort_by_key(|(page_depth, seq, _)| (*page_depth, *seq));
     failed.sort_by_key(|(page_depth, seq, _)| (*page_depth, *seq));
-    let mut pages: Vec<CrawlPage> = collected.into_iter().map(|(_, _, page)| page).collect();
-    if !ctx.is_authenticated() && policy.focus.active() && pages.len() > 1 {
-        let flags = fetch::claims::compare(
-            options.focus.as_deref(),
-            pages.iter().enumerate().filter_map(|(i, page)| {
-                (page.status_code == 200
-                    && page.content_outcome == ContentOutcome::Complete
-                    && !page.truncated
-                    && page.focus_outcome == Some(extract::FocusOutcome::Ranked))
-                .then_some((
-                    i,
-                    page.url.as_str(),
-                    page.content.as_str(),
-                    page.title.as_deref(),
-                ))
-            }),
-        );
-        for (index, flag) in flags {
-            let page = &mut pages[index];
-            page.claim_conflict = Some(flag);
-        }
-    }
+    let pages: Vec<CrawlPage> = collected.into_iter().map(|(_, _, page)| page).collect();
     let failed_pages: Vec<CrawlFailure> = failed.into_iter().map(|(_, _, f)| f).collect();
     let stop_reason = if output_budget_reached {
         TraversalStopReason::OutputBudgetReached
@@ -1074,7 +1051,6 @@ async fn fetch_and_extract_page(
             warning: out.warning,
             focus_outcome: out.focus_outcome,
             focus_section: out.focus_section,
-            claim_conflict: None,
         },
         links: nav.discovered_links_with_titles,
         redirected_leaf,
@@ -1290,9 +1266,6 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
         }
         if !page.alias_urls.is_empty() {
             body.push_str(&format!("> Aliases: {}\n\n", page.alias_urls.join(", ")));
-        }
-        if let Some(flag) = page.claim_conflict {
-            body.push_str(&format!("> {}\n\n", flag.cue()));
         }
         if let Some(warning) = &page.warning {
             body.push_str(&format!("> Warning: {warning}\n\n"));

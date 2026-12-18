@@ -31,7 +31,6 @@ class Case:
     exception: str = EXCEPTION
     extra: str = ""
     heading: str = "Appeals"
-    conflicts: bool = True
 
 
 CASES = (
@@ -55,10 +54,10 @@ CASES = (
          "Visitor badges expire after {} days.", "Except for guests attending a residency."),
     Case("competing"),
     Case("opposite_order"),
-    Case("different_scope", conflicts=False),
+    Case("different_scope"),
     Case("inline"),
-    Case("inline_scope", conflicts=False),
-    Case("swapped_owners", conflicts=False),
+    Case("inline_scope"),
+    Case("swapped_owners"),
 )
 
 
@@ -100,7 +99,7 @@ def source(case, days):
 
 def judge(case, order, pages, urls, cap):
     errors = []
-    for i, (days, page, url) in enumerate(zip(order, pages, urls, strict=True)):
+    for days, page, url in zip(order, pages, urls, strict=True):
         original, required = source(case, days)
         text = page["content"].partition("<!-- Collapsed sections:")[0]
         if not (page["url"] == page.get("final_url", url) == url and page["status_code"] == 200
@@ -111,19 +110,6 @@ def judge(case, order, pages, urls, cap):
             errors.append(f"{days}:source")
         if any(term not in normalize_for_evidence(text) for term in required):
             errors.append(f"{days}:passage")
-        flag = page.get("claim_conflict")
-        if not case.conflicts:
-            if flag is not None:
-                errors.append(f"{days}:spurious")
-            continue
-        if not flag or flag.get("peer_index") != 1-i or flag.get("kind") != "quantity":
-            errors.append(f"{days}:conflict")
-            continue
-        for j, key in ((i, "span"), (1-i, "peer_span")):
-            rule = case.rule.format(order[j]).encode()
-            start = pages[j]["content"].encode().find(rule)
-            if start < 0 or flag[key] != [start, start + len(rule)]:
-                errors.append(f"{days}:{key}")
     return errors
 
 

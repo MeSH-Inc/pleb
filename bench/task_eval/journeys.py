@@ -7,7 +7,7 @@ import time
 import urllib.parse
 
 import comparison
-import dated_claims
+import dated_editions
 import discovery
 import editions
 from evaluate import FixtureHTTPServer, TASKS_PATH, TokenCounter, compact_json, score_batch_result
@@ -37,9 +37,9 @@ def controls(server):
             case = editions.install(server, name, False)
             question, judge = case.question, editions.judge
         else:
-            case = next(c for c in dated_claims.CASES if c.name == name)
-            dated_claims.install(server, case, False)
-            question, judge = case.query, dated_claims.judge
+            case = next(c for c in dated_editions.CASES if c.name == name)
+            dated_editions.install(server, case, False)
+            question, judge = case.query, dated_editions.judge
         query = urllib.parse.quote(f"site:{server.base_url.removeprefix('http://')}/manual {question}", safe="")
         results = [dict(url=f"{server.base_url}/manual/{key}", title=question, content="Current policy")
                    for key in ("81", "13")]
@@ -205,7 +205,7 @@ def boundaries(server, new):
 
 
 def identity(binary):
-    modules = (discovery, editions, dated_claims, mcp_density)
+    modules = (discovery, editions, dated_editions, mcp_density)
     files = [Path(__file__), *(Path(m.__file__) for m in modules)]
     return dict(**comparison.identity(binary),
                 journeys_sha256=hashlib.sha256(b"".join(f.read_bytes() for f in files)).hexdigest())

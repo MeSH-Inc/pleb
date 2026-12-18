@@ -1,7 +1,6 @@
 //! Compare explicit calendar labels without interpreting publication metadata,
 //! relative dates or locale-dependent numeric dates. Preserve source bytes.
 use crate::search::providers::{calendar_date, english_month};
-use std::borrow::Cow;
 use std::ops::Range;
 
 // Only explicit vN[.N...] labels. Years, dates and ordinary decimals have
@@ -59,20 +58,11 @@ pub(crate) fn inventory_version(label: &str) -> Option<(&str, Vec<u32>)> {
 /// HTML conversion can prepend the document title as another level-one
 /// heading. Recognize that exact prefix only when immediately followed by
 /// the article heading. Never skip an introduction to reach a later section.
-pub(crate) fn after_page_title<'a>(text: &'a str, title: Option<&str>) -> Option<&'a str> {
+pub(super) fn after_page_title<'a>(text: &'a str, title: Option<&str>) -> Option<&'a str> {
     let (first, tail) = text.split_once('\n')?;
     let body = tail.trim_start();
     (body.starts_with("# ") && first.strip_prefix("# ")? == super::escape_md_link_brackets(title?))
         .then_some(body)
-}
-
-// A title such as “Returns | 2024-04-01 | Publisher” may be deduplicated
-// against a plain “Returns” heading. Preserve the edition for peer grouping.
-pub(crate) fn title_markers(title: &str) -> Vec<String> {
-    versions(title)
-        .map(str::to_ascii_lowercase)
-        .chain(dates(title).map(|(_, date)| date))
-        .collect()
 }
 
 fn digits(text: &str, len: usize) -> Option<u32> {
@@ -152,24 +142,6 @@ pub(super) fn dates(text: &str) -> impl Iterator<Item = (Range<usize>, String)> 
     })
 }
 
-pub(crate) fn normalize(text: &str) -> Cow<'_, str> {
-    let mut output = String::new();
-    let mut start = 0;
-    for (span, key) in dates(text) {
-        if text[span.clone()] != key {
-            output.push_str(&text[start..span.start]);
-            output.push_str(&key);
-            start = span.end;
-        }
-    }
-    if start == 0 {
-        Cow::Borrowed(text)
-    } else {
-        output.push_str(&text[start..]);
-        Cow::Owned(output)
-    }
-}
-
 pub(super) fn unique_date(text: &str) -> Option<String> {
     let mut labels = dates(text);
     let (_, first) = labels.next()?;
@@ -202,11 +174,15 @@ mod tests {
     #[test]
     fn dates_validate_the_calendar_and_keep_their_precision() {
         for (text, expected) in [
-            ("Référence (Feb 29, 2024)", "Référence (2024-02-29)"),
-            ("April 1, 2025 or 1 APR 2025?", "2025-04-01 or 2025-04-01?"),
-            ("April 2025 edition", "2025-04 edition"),
+            ("Référence (Feb 29, 2024)", vec!["2024-02-29"]),
+            (
+                "April 1, 2025 or 1 APR 2025?",
+                vec!["2025-04-01", "2025-04-01"],
+            ),
+            ("April 2025 edition", vec!["2025-04"]),
         ] {
-            assert_eq!(normalize(text), expected);
+            let keys: Vec<_> = dates(text).map(|(_, key)| key).collect();
+            assert_eq!(keys, expected, "{text}");
         }
         assert_eq!(unique_date("2025 edition").as_deref(), Some("2025"));
         assert_eq!(unique_date("edition: 2025").as_deref(), Some("2025"));

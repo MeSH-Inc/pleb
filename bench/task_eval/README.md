@@ -117,7 +117,7 @@ uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/
 uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/provider_order.py --driver "$DRIVER" > coverage.json
 ```
 
-The earlier focus, mixed-source, discovery and peer panels motivate the following starting calls. Each MCP journey must deliver its evidence inside 2,000 reply tokens.
+The earlier focus, mixed-source and discovery panels motivate the following starting calls. Each MCP journey must deliver its evidence inside 2,000 reply tokens.
 
 | Starting information | Baseline | Cases | What must survive |
 |---|---|---:|---|
@@ -128,7 +128,7 @@ The earlier focus, mixed-source, discovery and peer panels motivate the followin
 
 Only the final group changes in the candidate. Supply `read_bytes` to `pleb_search` using the same query, provider, scope, destination count and per-page cap. The original four questions run once per starting condition. The two additional search questions were held out from tuning. The aggregate describes the mix of starting conditions, including questions reused with different initial knowledge.
 
-Separate controls reverse the provider hits on two indistinguishable copies, put a stale lead first, request a historical edition and require disclosure of same-edition disagreement or an unavailable edition. These allow two reads in both arms. Both returned bodies must remain attributable. Never treat the first matching text as proof of authority. Further probes check duplicate links to a fragment, scoped HTTP and HTML redirects and an undersized reply cap. Controls, reruns and correct refusals never increase the number of answered questions.
+Separate controls reverse the provider hits on two indistinguishable copies, put a stale lead first, request a historical edition, and require both same-edition pages to be returned or an unavailable edition to be flagged. These allow two reads in both arms. Both returned bodies must remain attributable. Never treat the first matching text as proof of authority. Further probes check duplicate links to a fragment, scoped HTTP and HTML redirects and an undersized reply cap. Controls, reruns and correct refusals never increase the number of answered questions.
 
 The separate `provider_order.py` sensitivity check reverses the provider payload for all six questions. It compares one result with every eligible result, holding the total passage allocation at 1,600 bytes. Here `supported` measures whether the intended source survived. A single unscoped result may be a copy. Count both orderings as checks of one question, and do not add them to the journey total.
 
@@ -144,7 +144,7 @@ uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/
 uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/answer_ranking.py --driver "$BASE_DRIVER" --retry-near --require-all > retry.json
 ```
 
-The original cases are `near`, `mixed_layout` and `reordered`. Each case runs through focused batch fetch and scoped search with publisher reads, in both orders at 800, 4,000 and 12,000 bytes per source. Treat these as repeat checks of one scenario. The judge requires the original query, one GET per source, matching final URLs and digests, complete ranked excerpts, both rules and their conditions, and exact reciprocal UTF-8 spans for the requested disagreement. Different scopes must remain unflagged. The total reply budget is 2,000 tokens per journey.
+The original cases are `near`, `mixed_layout` and `reordered`. Each case runs through focused batch fetch and scoped search with publisher reads, in both orders at 800, 4,000 and 12,000 bytes per source. Treat these as repeat checks of one scenario. The judge requires the original query, one GET per source, matching final URLs and digests, complete ranked excerpts, and both rules with their conditions. The total reply budget is 2,000 tokens per journey.
 
 The separate `--retry-near` run measures the previous workaround on the original near-FAQ case only. After a failed first reply, it issues one batch over the returned URLs with the shorter deadline question. Count both exchanges. This diagnostic knows when the first reply failed and does not estimate an agent’s ability to detect an omission. Compare those rows with the one-call `near` rows by tool, order and cap.
 
@@ -227,27 +227,16 @@ The same ten scenarios run in both link orders under 2,000 output tokens, includ
 
 Report the eight answerable scenarios separately from two controls. When both archived pages mention an unavailable edition, both must flag the version conflict. When two pages print the same edition with different rules, both must survive for comparison. Neither control earns credit for a single answer. These cases measure what a bounded reader can observe. The harness makes no claim about independent publishers or real-world freshness.
 
-## Dated editions and peer claims
+## Dated editions
 
 ```bash
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/dated_claims.py --pleb-bin "$BASE" --baseline
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/dated_claims.py --pleb-bin "$CANDIDATE"
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/dated_editions.py --pleb-bin "$BASE" --baseline
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/dated_editions.py --pleb-bin "$CANDIDATE"
 ```
 
-Five dated policies, four disagreements and five inverse controls run in both input orders on loopback. Each batch reads two pages. A depth-one crawl reads the seed and both children. A separate one-slot map checks the five date labels without fetching a child. The inputs include a stale policy published on the requested date, an earlier edition explicitly requested by the reader, generic document titles above dated headings and edition dates visible only in the titles.
+Five dated policies and two same-edition controls run in both input orders on loopback. Each batch reads two pages. A depth-one crawl reads the seed and both children. A separate one-slot map checks the five date labels without fetching a child. The inputs include a stale policy published on the requested date, an earlier edition explicitly requested by the reader and generic document titles above dated headings.
 
-The judge requires each rule and its exception under the right heading and final URL with complete acquisition and matching digest. A disagreement requires reciprocal, correctly typed peer references. Controls cover equivalent claims, different units, different conditions and different editions. Every response must fit 2,000 output tokens including stderr. Request counts include robots and the seed when applicable. These controlled pairs do not measure real-world authority or arbitrary semantic contradictions.
-
-## Paraphrases, conditions and deeper claims
-
-```bash
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/peer_claims.py --pleb-bin "$BASE" --baseline
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/peer_claims.py --pleb-bin "$CANDIDATE"
-```
-
-Run 30 pairs in both orders through focused fetch and crawl on loopback. Six pairs change the wording, eight change a rule or its conditions and four put the statements after over 12 KB of background text. Twelve controls cover equivalent language, unrelated actions, separate scopes, code and incompatible measurements. Wording and condition cases put the claim first to isolate them from document depth.
-
-A positive check requires both exact sentences, the right type, reciprocal peer indices and byte ranges in both delivered bodies, plus matching source URLs, digests and complete acquisition. Controls require both passages with no flag. The `flags` count records detection separately from evidence verification. Each run uses at most 2,000 output tokens with stderr included and exactly two GETs for a batch or four for a crawl. These fixtures exercise a limited set of English forms. They do not establish correctness across arbitrary paraphrases or publisher authority.
+The judge requires each rule and its exception under the right heading and final URL with complete acquisition and matching digest. The stale page of a dated pair must report `edition_conflict` and every other page `ranked`. Every response must fit 2,000 output tokens including stderr. Request counts include robots and the seed when applicable. These controlled pairs do not measure real-world authority.
 
 ## Compact MCP replies
 
@@ -258,6 +247,6 @@ DRIVER=$(~/.local/bin/cargo test --features cronet --locked --test mcp_density -
 uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/mcp_density.py --driver "$DRIVER" > mcp-density.json
 ```
 
-The driver runs isolated `serve_io` sessions over the negotiated structured protocol. It allows the local test origin for batch and crawl calls. Public MCP acquisition rules stay in force in the shipped binary. The benchmark replays the dated and peer-claim panels in both orders for 88 batch, 88 crawl and 10 map pairs. Use `--baseline` to run just the standard arm.
+The driver runs isolated `serve_io` sessions over the negotiated structured protocol. It allows the local test origin for batch and crawl calls. Public MCP acquisition rules stay in force in the shipped binary. The benchmark replays the dated panel in both orders for 14 batch, 14 crawl and 10 map pairs. Use `--baseline` to run just the standard arm.
 
-Each arm must pass the source and claim judges. Compare decoded passages, digests, warnings, focus decisions, conflict byte ranges, traversal stops, selected URLs and request counts. Count each complete JSON-RPC response line including its ID and newline. Exclude the test harness prefix, initialization and tool listings. Compact calls use `max_tokens=2000` and `reserve_tokens=500`. Separate probes check each mode one token below the size measured in Python. The paired gate requires at least 30% fewer total tokens across the 186 replies. Individual gains depend on how much of each reply consists of passage text.
+Each arm must pass the source judge. Compare decoded passages, digests, warnings, focus decisions, traversal stops, selected URLs and request counts. Count each complete JSON-RPC response line including its ID and newline. Exclude the test harness prefix, initialization and tool listings. Compact calls use `max_tokens=2000` and `reserve_tokens=500`. Separate probes check each mode one token below the size measured in Python. The paired gate requires at least 30% fewer total tokens across the 38 replies. Individual gains depend on how much of each reply consists of passage text.

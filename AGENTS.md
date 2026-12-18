@@ -2,16 +2,6 @@
 
 pleb (Cargo crate `pleb`, binary `pleb`, by Memory Sync Hub LLC) is a solo-owned, greenfield Rust + C/Objective-C CLI providing local, zero-telemetry web acquisition and search for AI agents.
 
-## Claim-Comparison Freeze (owner decision, 2026-12-18)
-
-The question lexicon and the `focus_support` verdict were removed on 2026-12-18. They changed no outcome on real pages (`docs/56-real-page-focus-ablation.md`).
-
-The remaining claim-comparison code stays frozen until the owner decides its fate: `src/extract/claims.rs` and `src/fetch/claims.rs`. On 36 real page pairs `claim_conflict` never fired (`docs/57-real-page-claim-conflict-test.md`).
-
-- Do not add word lists, phrase cues or question patterns to it, new `bench/task_eval` panels for it, or public fields that report its conclusions.
-- Allowed: crash fixes, custody fixes and removing a false certification, each with a fixture.
-- The freeze ends when the owner decides to keep, narrow or delete it. Delete this section then.
-
 ## Git Flow and Host Binary Sync
 
 - Work directly on linear `main` (`git rebase`, zero merge commits). Temporary worker worktree branches (`swarm/*`) must fast-forward onto `main` and be deleted upon wave completion.

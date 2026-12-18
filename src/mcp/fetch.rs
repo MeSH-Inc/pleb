@@ -641,7 +641,6 @@ pub(super) fn preflight_mcp_batch<'a>(
                     warning: None,
                     focus_outcome: None,
                     focus_section: None,
-                    claim_conflict: None,
                     find_result: None,
                     content: None,
                     resources: Vec::new(),
@@ -794,17 +793,6 @@ pub(super) fn fit_mcp_batch_output(
             let mut machine = metadata.get(index).cloned();
             match item {
                 BatchItemResult::Success(item) => {
-                    let conflict = item.claim_conflict.filter(|flag| {
-                        // Keep the flag only if both full excerpts survive the wire cap.
-                        [index, flag.peer_index].into_iter().all(|i| {
-                            bodies.get(i).copied().flatten().is_some_and(|s| {
-                                s.len() <= cap.min(items[i].1.unwrap_or(usize::MAX))
-                            })
-                        })
-                    });
-                    if let Some(entry) = &mut machine {
-                        set_optional(entry, "claim_conflict", conflict);
-                    }
                     let cut = body.map(|raw| {
                         if let Some(ends) = item.feed_ends.as_deref() {
                             cut_feed_body(
@@ -839,9 +827,6 @@ pub(super) fn fit_mcp_batch_output(
                         "\n\n---\n## [{ordinal}/{total}] {}",
                         wire_url(&item.url)
                     );
-                    if let Some(flag) = conflict {
-                        let _ = write!(text, "\n{}", flag.cue());
-                    }
                     if headers {
                         if let Some(title) = &item.title {
                             let _ = write!(text, "\nTitle: {}", clamp_meta_field(title, 200));
@@ -1659,7 +1644,6 @@ mod tests {
             warning: None,
             focus_outcome: None,
             focus_section: None,
-            claim_conflict: None,
             find_result: Some(FindResult {
                 digest: Some("a".repeat(64)),
                 checked_scope: "clean".into(),
@@ -1677,41 +1661,6 @@ mod tests {
             sections: Vec::new(),
             ui_gates: Vec::new(),
         }))
-    }
-
-    #[test]
-    fn mcp_wire_cut_hides_both_conflict_pointers() {
-        let req_id = json!(1);
-        let budget = WireBudget {
-            id: &req_id,
-            structured: true,
-        };
-        let items = [0, 1]
-            .into_iter()
-            .map(|index| {
-                let mut item = sample_find_batch_item("x".repeat(256), false);
-                let BatchItemResult::Success(page) = &mut item else {
-                    unreachable!()
-                };
-                page.find_result = None;
-                page.claim_conflict = Some(crate::fetch::ClaimConflict {
-                    peer_index: 1 - index,
-                    kind: crate::fetch::ClaimKind::Condition,
-                    span: [110, 160],
-                    peer_span: [110, 160],
-                });
-                (item, (index == 1).then_some(64))
-            })
-            .collect();
-        let result = format_mcp_batch_output(budget, items, true).unwrap();
-        let pages = result["structuredContent"]["items"].as_array().unwrap();
-        assert_eq!(pages.len(), 2);
-        assert_eq!(pages[1]["truncated"], true);
-        assert!(pages.iter().all(|p| p.get("claim_conflict").is_none()));
-        assert!(!result["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Possible claim conflict"));
     }
 
     #[test]
@@ -1824,7 +1773,6 @@ mod tests {
                 warning: None,
                 focus_outcome: None,
                 focus_section: None,
-                claim_conflict: None,
                 find_result: None,
                 content: Some(doc.content.clone()),
                 resources: Vec::new(),
