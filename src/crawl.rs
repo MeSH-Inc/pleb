@@ -908,18 +908,21 @@ async fn crawl_inner(
     failed.sort_by_key(|(page_depth, seq, _)| (*page_depth, *seq));
     let mut pages: Vec<CrawlPage> = collected.into_iter().map(|(_, _, page)| page).collect();
     if !ctx.is_authenticated() && policy.focus.active() && pages.len() > 1 {
-        let flags = fetch::claims::compare(pages.iter().enumerate().filter_map(|(i, page)| {
-            (page.status_code == 200
-                && page.content_outcome == ContentOutcome::Complete
-                && !page.truncated
-                && page.focus_outcome == Some(extract::FocusOutcome::Ranked))
-            .then_some((
-                i,
-                page.url.as_str(),
-                page.content.as_str(),
-                page.title.as_deref(),
-            ))
-        }));
+        let flags = fetch::claims::compare(
+            options.focus.as_deref(),
+            pages.iter().enumerate().filter_map(|(i, page)| {
+                (page.status_code == 200
+                    && page.content_outcome == ContentOutcome::Complete
+                    && !page.truncated
+                    && page.focus_outcome == Some(extract::FocusOutcome::Ranked))
+                .then_some((
+                    i,
+                    page.url.as_str(),
+                    page.content.as_str(),
+                    page.title.as_deref(),
+                ))
+            }),
+        );
         for (index, flag) in flags {
             let page = &mut pages[index];
             page.claim_conflict = Some(flag);

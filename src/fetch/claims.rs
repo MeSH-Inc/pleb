@@ -3,6 +3,7 @@
 pub use crate::extract::claims::ClaimKind;
 use crate::extract::claims::{visit, Key};
 use serde::Serialize;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -33,6 +34,7 @@ struct Witness {
 /// Group identical assertions by final URL. A source that supplies competing
 /// values for one key cannot unambiguously witness either side of a dispute.
 pub(crate) fn compare<'a>(
+    query: Option<&str>,
     pages: impl Iterator<Item = (usize, &'a str, &'a str, Option<&'a str>)>,
 ) -> HashMap<usize, ClaimConflict> {
     let mut groups = HashMap::<Key, HashMap<usize, Vec<Witness>>>::new();
@@ -53,7 +55,10 @@ pub(crate) fn compare<'a>(
             });
         });
     }
-    let mut flags = HashMap::<usize, ClaimConflict>::new();
+    let query = query.unwrap_or_default();
+    let terms = crate::extract::focus::scoring_terms(query);
+    let rank_claim = crate::extract::claims::ranker(query, &terms);
+    let mut pairs = HashMap::new();
     for (key, group) in groups {
         if group.len() < 2 {
             continue;
@@ -74,6 +79,7 @@ pub(crate) fn compare<'a>(
         else {
             continue;
         };
+        let relevance = Reverse(rank_claim(&key));
         for w in eligible {
             let peer = if w.value == first.value { other } else { first };
             let flag = ClaimConflict {
@@ -82,23 +88,95 @@ pub(crate) fn compare<'a>(
                 span: w.span,
                 peer_span: peer.span,
             };
-            let position = |f: &ClaimConflict| (f.span, f.peer_index, f.peer_span);
-            flags
-                .entry(w.index)
-                .and_modify(|current| {
-                    if position(&flag) < position(current) {
-                        *current = flag;
-                    }
-                })
-                .or_insert(flag);
+            // Break ties by the same ordered pair on both sides. Picking
+            // each page's first span independently can point at two issues.
+            let left = (w.index, w.span);
+            let right = (peer.index, peer.span);
+            let rank = (relevance, left.min(right), left.max(right));
+            let best = pairs.entry((w.index, peer.index)).or_insert((rank, flag));
+            if rank < best.0 {
+                *best = (rank, flag);
+            }
+        }
+    }
+    // A page can disagree with several different peers. For equally
+    // relevant pairs preserve its earliest disputed statement.
+    let mut flags = HashMap::new();
+    for ((index, peer), ((relevance, _, _), flag)) in pairs {
+        let rank = (relevance, flag.span, peer, flag.peer_span);
+        let best = flags.entry(index).or_insert((rank, flag));
+        if rank < best.0 {
+            *best = (rank, flag);
         }
     }
     flags
+        .into_iter()
+        .map(|(index, (_, flag))| (index, flag))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compare<'a>(
+        pages: impl Iterator<Item = (usize, &'a str, &'a str, Option<&'a str>)>,
+    ) -> HashMap<usize, ClaimConflict> {
+        super::compare(None, pages)
+    }
+
+    #[test]
+    fn scoped_claims_rank_a_shared_dispute_even_with_opposite_paragraph_order() {
+        let a = "# Access\n\nReserved lockers expire after 72 days.\n\nReserved rooms expire after 14 days.";
+        let b = "# Access\n\nReserved rooms expire after 28 days.\n\nReserved lockers expire after 96 days.";
+        let pages = [
+            (0, "https://a.example/x", a, None),
+            (1, "https://b.example/x", b, None),
+        ];
+        for (query, expected) in [
+            ("When do reserved rooms expire?", "rooms"),
+            ("lockers", "lockers"),
+            ("When does a room expire?", "rooms"),
+            ("reserved", "lockers"),
+        ] {
+            for rows in [pages, [pages[1], pages[0]]] {
+                let flags = super::compare(Some(query), rows.into_iter());
+                for (i, page) in [a, b].into_iter().enumerate() {
+                    let [start, end] = flags[&i].span;
+                    assert!(page[start..end].contains(expected), "{query}: {flags:?}");
+                    assert_eq!(flags[&i].span, flags[&(1 - i)].peer_span);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_claims_use_heading_context_to_break_statement_ties() {
+        let a = "# Policies\n\n## Rome\n\nRooms expire after 72 days.\n\n## Paris\n\nRooms expire after 7 days.";
+        let b = "# Policies\n\n## Rome\n\nRooms expire after 96 days.\n\n## Paris\n\nRooms expire after 12 days.";
+        let query = "When do rooms expire in Paris?";
+        let pages = [
+            (0, "https://a.example/x", a, None),
+            (1, "https://b.example/x", b, None),
+        ];
+        let flags = super::compare(Some(query), pages.into_iter());
+        assert_eq!(flags[&0].span[0], a.rfind("Rooms").unwrap());
+        assert_eq!(flags[&1].span[0], b.rfind("Rooms").unwrap());
+    }
+
+    #[test]
+    fn scoped_claims_rank_the_primary_question_ahead_of_scattered_words() {
+        let a = "# Access\n\nExempt users receive guest passes within 72 hours.\n\nGuest passes expire after 7 days.";
+        let b = "# Access\n\nExempt users receive guest passes within 96 hours.\n\nGuest passes expire after 12 days.";
+        let pages = [
+            (0, "https://a.example/x", a, None),
+            (1, "https://b.example/x", b, None),
+        ];
+        let query = "When do guest passes expire and which users are exempt?";
+        let flags = super::compare(Some(query), pages.into_iter());
+        assert_eq!(flags[&0].span[0], a.find("Guest").unwrap());
+        assert_eq!(flags[&1].span[0], b.find("Guest").unwrap());
+    }
 
     #[test]
     fn compare_only_distinct_peers_and_keep_indexes_across_completion_orders() {
@@ -235,6 +313,92 @@ mod tests {
         );
         let other = (1, "https://b.example/p", alias.2, None);
         assert!(compare([alias, other, a].into_iter()).is_empty());
+    }
+
+    #[test]
+    fn scoped_claims_match_explicit_exceptions_only_on_their_owner() {
+        let header = "# Rooms\n\n## Expiry\n\nRésumé. ";
+        let a = "Bookings expire after 14 days.";
+        let b = "Bookings expire after 28 days.";
+        let check = |left: &str, right: &str, conflict| {
+            let first = format!("{header}{a}{left}");
+            let second = format!("{header}{b}{right}");
+            let flags = compare(
+                [
+                    (0, "https://a.example/x", first.as_str(), None),
+                    (1, "https://b.example/x", second.as_str(), None),
+                ]
+                .into_iter(),
+            );
+            assert_eq!(
+                flags.len(),
+                if conflict { 2 } else { 0 },
+                "{first} vs {second}"
+            );
+            if conflict {
+                for (i, rule) in [a, b].iter().enumerate() {
+                    assert_eq!(flags[&i].peer_index, 1 - i);
+                    assert_eq!(flags[&i].span, [header.len(), header.len() + rule.len()]);
+                    assert_eq!(flags[&i].span, flags[&(1 - i)].peer_span);
+                }
+            }
+        };
+        check(" Excludes transfers.", " Excludes gift cards.", true);
+        check(
+            " Excludes all weekday bookings.",
+            " Excludes all weekend bookings.",
+            false,
+        );
+        check(
+            " Excludes all weekday bookings.",
+            "\n\nExcludes all weekday bookings.",
+            true,
+        );
+        let adjacent = "\n\nExcept for all weekday bookings.";
+        let inline = " Except for all weekday bookings.";
+        let headed = "\n\n### Exceptions\n\nExcept for **all** weekday bookings.";
+        for layout in [adjacent, inline, headed] {
+            check(layout, headed, true);
+            check(layout, inline, true);
+            check(layout, " Except for all weekend bookings.", false);
+            check(
+                layout,
+                "\n\n### Exceptions for staff\n\nExcept for all weekday bookings.",
+                false,
+            );
+            check(
+                layout,
+                "\n\n### Exceptions\n\n#### Staff\n\nExcept for all weekday bookings.",
+                false,
+            );
+            check(
+                layout,
+                "\n\nOther terms apply.\n\nExcept for all weekday bookings.",
+                false,
+            );
+            check(
+                layout,
+                "\n\n## Exceptions\n\nExcept for all weekday bookings.",
+                false,
+            );
+        }
+        check(
+            "\n\nOnly for weekday bookings.",
+            "\n\n### Exceptions\n\nOnly for weekday bookings.",
+            false,
+        );
+        let staff = "\n\n### Exceptions for staff\n\nWeekend bookings.";
+        let guests = "\n\n### Exceptions for guests\n\nWeekday bookings.";
+        let ordered = format!("{staff}{guests}");
+        check(&ordered, &format!("{guests}{staff}"), true);
+        check(
+            &ordered,
+            &format!("{guests}{staff}")
+                .replace("guests", "STAFF")
+                .replace("staff", "guests"),
+            false,
+        );
+        check(&ordered, &format!("{staff}{staff}{guests}"), false);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use super::{cmark, edition, focus, markdown};
 use pulldown_cmark::{Event, Parser, Tag};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -15,13 +16,123 @@ pub enum ClaimKind {
     Condition,
 }
 
+// Sibling qualifications are unordered. Each subtree stays intact, including
+// its heading, so moving a condition to another group changes the key.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum Qualification {
+    Except(String),
+    Section(String),
+}
+
+impl Qualification {
+    fn subtree(text: &str, owner: u8) -> Self {
+        let text = text
+            .split(focus::COLLAPSED_PREFIX)
+            .next()
+            .unwrap_or_default();
+        let lines = text.lines().map(str::trim).filter(|s| !s.is_empty());
+        let mut normalized = String::new();
+        let mut plain_wrapper = false;
+        for (i, line) in lines.enumerate() {
+            if i > 0 {
+                normalized.push('\n');
+            }
+            if let Some((level, _, heading)) = markdown::split_atx_heading(line) {
+                let name = focus::normalize_heading_label(heading);
+                let name = name.trim_end_matches(':').to_lowercase();
+                plain_wrapper = i == 0
+                    && level == owner + 1
+                    && matches!(name.as_str(), "exception" | "exceptions");
+                normalized.extend(std::iter::repeat_n('#', level.into()));
+                normalized.push_str(&name);
+            } else {
+                let line = line
+                    .strip_prefix("- ")
+                    .or_else(|| line.strip_prefix("* "))
+                    .unwrap_or(line);
+                normalized.push_str(&focus::markdown_visible_text_cow(line).to_lowercase());
+            }
+        }
+        // A generic wrapper adds no scope to a single self-contained
+        // "Except ..." clause. "Only for ..." can mean the opposite under
+        // such a heading and must keep its original attachment.
+        if plain_wrapper {
+            if let Some((_, clause)) = normalized.split_once('\n') {
+                if let Some(exception) = Self::explicit(clause) {
+                    return exception;
+                }
+            }
+        }
+        Self::Section(normalized)
+    }
+
+    fn explicit(text: &str) -> Option<Self> {
+        starts(text, &["except ", "except:", "excludes "])
+            .then(|| Self::Except(focus::markdown_visible_text_cow(text).to_lowercase()))
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Heading {
+    name: String,
+    qualifications: Vec<Qualification>,
+}
+
+impl Heading {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            qualifications: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Hash, PartialEq, Eq)]
 pub(crate) struct Key {
-    section: Rc<[String]>,
+    section: Rc<[Heading]>,
     context: String,
     subject: String,
     predicate: String,
     pub(crate) kind: ClaimKind,
+}
+
+// Rank only eligible conflicts. Both witnesses share this key. Prefer a
+// complete first question over scattered terms, then use the full query
+// and finally the headings to distinguish otherwise identical statements.
+pub(crate) fn ranker<'a>(
+    query: &str,
+    terms: &'a [String],
+) -> impl Fn(&Key) -> (bool, usize, usize) + 'a {
+    let index = focus::QueryTermIndex::new(terms);
+    let mut primary = HashSet::new();
+    if let Some((first, _)) = focus::question_clauses(query) {
+        focus::for_each_term_span(first, |_, _, word| {
+            if let Some(id) = index.lookup(word) {
+                primary.insert(id);
+            }
+        });
+    }
+    move |key| {
+        if terms.is_empty() {
+            return (false, 0, 0);
+        }
+        let mut hits = HashSet::new();
+        let count = |text: &str, hits: &mut HashSet<usize>| {
+            focus::for_each_term_span(text, |_, _, word| {
+                if let Some(id) = index.lookup(word) {
+                    hits.insert(id);
+                }
+            });
+        };
+        count(&key.subject, &mut hits);
+        count(&key.predicate, &mut hits);
+        let complete = primary.len() >= 2 && primary.is_subset(&hits);
+        let statement = hits.len();
+        for heading in &key.section[..] {
+            count(&heading.name, &mut hits);
+        }
+        (complete, statement, hits.len())
+    }
 }
 
 pub(crate) struct Assertion {
@@ -398,8 +509,8 @@ fn sentences(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Assertion)) {
     let body = edition::after_page_title(content, title).unwrap_or(content);
     let base = content.len() - body.len();
-    let mut path = Vec::<String>::new();
-    let mut section: Rc<[String]> = Rc::default();
+    let mut path = Vec::<Heading>::new();
+    let mut section: Rc<[Heading]> = Rc::default();
     let blocks = Parser::new_ext(body, cmark::options())
         .into_offset_iter()
         .filter_map({
@@ -450,40 +561,24 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
                 path.clear();
                 continue;
             }
-            // Conditions on a parent also qualify rules under its children.
-            // Preserve scope-bearing heading suffixes, but ignore presentation
-            // differences such as a trailing colon, emphasis or a bullet.
-            let mut component = edition::normalize(&name).to_lowercase();
+            let mut component = Heading::new(edition::normalize(&name).to_lowercase());
             if let Some(qualifiers) = scopes.get(&range.start) {
-                for scope in qualifiers {
-                    let text = body[scope.clone()]
-                        .split(focus::COLLAPSED_PREFIX)
-                        .next()
-                        .unwrap_or_default();
-                    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                        component.push('\n');
-                        if let Some((level, _, heading)) = markdown::split_atx_heading(line) {
-                            component.extend(std::iter::repeat_n('#', level.into()));
-                            component.push_str(
-                                &focus::normalize_heading_label(heading)
-                                    .trim_end_matches(':')
-                                    .to_lowercase(),
-                            );
-                        } else {
-                            let prose = line
-                                .strip_prefix("- ")
-                                .or_else(|| line.strip_prefix("* "))
-                                .unwrap_or(line);
-                            component
-                                .push_str(&focus::markdown_visible_text_cow(prose).to_lowercase());
-                        }
-                    }
-                }
+                component.qualifications.extend(
+                    qualifiers
+                        .iter()
+                        .map(|scope| Qualification::subtree(&body[scope.clone()], level)),
+                );
+                component.qualifications.sort_unstable();
             }
             path.push(component);
-            let mut labels = edition::title_markers(title.unwrap_or_default());
+            let mut labels: Vec<_> = edition::title_markers(title.unwrap_or_default())
+                .into_iter()
+                .map(Heading::new)
+                .collect();
             if base != 0 {
-                labels.push(edition::normalize(title.unwrap_or_default()).to_lowercase());
+                labels.push(Heading::new(
+                    edition::normalize(title.unwrap_or_default()).to_lowercase(),
+                ));
             }
             labels.extend_from_slice(&path);
             section = Rc::from(labels);
@@ -548,25 +643,42 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
             };
             let mut context = format!("{lead}\n{guard}\n");
             let rest = raw[sentence.end..].trim_start();
-            if rest.is_empty() {
-                if let Some(extra) = next {
+            let mut statement_section = section.clone();
+            let following = if rest.is_empty() {
+                next
+            } else {
+                // An explicit condition qualifies this sentence. Separate
+                // exclusion notices ("Excludes transfers.") can still
+                // leave the main rule applicable to the same audience.
+                starts(
+                    rest,
+                    &[
+                        "except ",
+                        "except:",
+                        "excludes all ",
+                        "excludes any ",
+                        "only for ",
+                        "only if ",
+                        "only when ",
+                        "unless ",
+                        "provided that ",
+                    ],
+                )
+                .then_some(rest)
+            };
+            if let Some(extra) = following {
+                if let Some(exception) = Qualification::explicit(extra) {
+                    // Qualify only this sentence, never its siblings or descendants.
+                    let local = &mut Rc::make_mut(&mut statement_section)[section.len() - 1];
+                    local.qualifications.push(exception);
+                    local.qualifications.sort_unstable();
+                } else {
                     context.push_str(extra);
                 }
-            } else if starts(
-                rest,
-                &[
-                    "only for ",
-                    "only if ",
-                    "only when ",
-                    "unless ",
-                    "provided that ",
-                ],
-            ) {
-                context.push_str(rest);
             }
             emit(Assertion {
                 key: Key {
-                    section: section.clone(),
+                    section: statement_section,
                     context,
                     subject,
                     predicate,

@@ -555,15 +555,57 @@ pub(super) fn focused_projection(
     focused_projection_with_source(content, query, max_bytes, is_markdown, false)
 }
 
-// A repeated question followed only by a pointer is navigational. Never
-// demote a real answer after the question, or an explicit literal lookup.
-fn question_echo(section: &SectionBlock<'_>, query: &str) -> bool {
-    let body = section.body.trim();
-    if body.len() > 2048 || (!body.contains(['?', '？']) && !section.heading.contains(['?', '？']))
-    {
+fn interrogative(query: &str) -> bool {
+    query.split_whitespace().next().is_some_and(|word| {
+        matches!(
+            word.to_ascii_lowercase().as_str(),
+            "who"
+                | "what"
+                | "when"
+                | "where"
+                | "which"
+                | "why"
+                | "how"
+                | "can"
+                | "could"
+                | "will"
+                | "would"
+                | "may"
+                | "must"
+                | "should"
+                | "is"
+                | "are"
+                | "was"
+                | "were"
+                | "do"
+                | "does"
+                | "did"
+                | "has"
+                | "have"
+        )
+    })
+}
+
+pub(super) fn question_clauses(query: &str) -> Option<(&str, &str)> {
+    if query.contains('"') {
+        return None;
+    }
+    let split = query.to_ascii_lowercase().find(" and ")?;
+    let (first, second) = (&query[..split], &query[split + 5..]);
+    (interrogative(first)
+        && interrogative(second)
+        && !second.to_ascii_lowercase().contains(" and "))
+    .then_some((first, second))
+}
+
+// Only a question or a list of questions, optionally followed by a pointer.
+// For a keyword lookup require an exact prompt. For a natural question the
+// caller checks for shared terms in independent prose instead.
+fn question_only(heading: &str, body: &str, exact: Option<&str>) -> bool {
+    let body = body.trim();
+    if body.len() > 2048 || (!body.contains(['?', '？']) && !heading.contains(['?', '？'])) {
         return false;
     }
-    let prompt = query.trim().trim_end_matches(['?', '？']).trim_end();
     let pointer = |tail: &str| {
         if tail.len() > 96 {
             return false;
@@ -584,7 +626,8 @@ fn question_echo(section: &SectionBlock<'_>, query: &str) -> bool {
                     .then_some(rest.trim_start())
             })
             .unwrap_or(text);
-        question.trim_end().eq_ignore_ascii_case(prompt)
+        !question.is_empty()
+            && exact.is_none_or(|prompt| question.trim_end().eq_ignore_ascii_case(prompt.trim()))
     };
     let body = markdown_visible_text_cow(body);
     if body.contains(['?', '？']) {
@@ -613,14 +656,78 @@ fn question_echo(section: &SectionBlock<'_>, query: &str) -> bool {
                     .then_some(rest.trim_start())
                 })
                 .unwrap_or(question);
+            if question.contains(". ") || question.contains("! ") {
+                return false;
+            }
             found |= matches_prompt(question);
         }
         return found;
     }
-    let label = normalize_heading_label(&section.heading);
+    let label = normalize_heading_label(heading);
     label.ends_with(['?', '？'])
         && matches_prompt(label.trim_end_matches(['?', '？']))
         && pointer(&body)
+}
+
+// A question cannot supply coverage for a fact it asks about. Before
+// ranking by cost or pruning weaker hits, find the query terms actually
+// supported by another passage. The entire query still scores the remaining
+// sections, including an independently answered second clause in either order.
+fn prefer_answers<'a>(
+    parts: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    query: &str,
+    index: &QueryTermIndex<'_>,
+    scores: &mut [f64],
+) {
+    let prompt = query.trim().trim_end_matches(['?', '？', '.']);
+    let exact = (!query.ends_with(['?', '？']) && !interrogative(query)).then_some(prompt);
+    let prompts: Vec<_> = parts
+        .clone()
+        .zip(scores.iter())
+        .map(|((heading, body), score)| *score > 0. && question_only(heading, body, exact))
+        .collect();
+    if !prompts.contains(&true) {
+        return;
+    }
+
+    let mut supported = vec![false; index.weights.len()];
+    for (i, (_, body)) in parts.clone().enumerate() {
+        if prompts[i] || scores[i] == 0. {
+            continue;
+        }
+        for line in body
+            .lines()
+            .filter(|s| !s.trim_end().ends_with(['?', '？']))
+        {
+            for_each_term_span(&markdown_visible_text_cow(line), |_, _, term| {
+                if let Some(id) = index.lookup(term) {
+                    supported[id] = true;
+                }
+            });
+        }
+    }
+    if !supported.contains(&true) {
+        return;
+    }
+    for (i, (heading, body)) in parts.enumerate() {
+        if !prompts[i] {
+            continue;
+        }
+        let mut first = None;
+        let mut shared = false;
+        for text in [heading, body] {
+            for_each_term_span(&markdown_visible_text_cow(text), |_, _, term| {
+                if let Some(id) = index.lookup(term).filter(|&id| supported[id]) {
+                    shared |= *first.get_or_insert(id) != id;
+                }
+            });
+        }
+        // A generic shared word alone does not justify dropping a different
+        // question. Retain the original behavior for verbatim repetitions.
+        if shared || question_only(heading, body, Some(prompt)) {
+            scores[i] = 0.;
+        }
+    }
 }
 
 pub(super) fn focused_projection_with_source(
@@ -683,8 +790,11 @@ pub(super) fn focused_projection_with_source(
     // An FAQ can repeat the reader's question verbatim in a preface.
     // Keep the answer sections eligible unless the user quoted the question.
     let unquoted = query_terms.len() > 1 && quoted_literals.is_empty();
-    let has_echo = unquoted && sections.iter().any(|s| question_echo(s, query));
-    let question_text = unquoted && (has_echo || query.trim_end().ends_with(['?', '？']));
+    let question_text = unquoted
+        && (query.trim_end().ends_with(['?', '？'])
+            || sections
+                .iter()
+                .any(|s| question_only(&s.heading, &s.body, Some(query))));
     let phrase = priority_phrase(query).filter(|_| !question_text);
     // Score exact preamble hits alongside the headings before dropping context.
     let exact_intro =
@@ -734,6 +844,7 @@ pub(super) fn focused_projection_with_source(
         &sections,
         &heading_labels,
         &mut scores,
+        query,
         phrase.as_deref(),
         &quoted_literals,
         &all_literals,
@@ -741,17 +852,19 @@ pub(super) fn focused_projection_with_source(
         is_markdown,
         defined_refs,
     );
-    if has_echo
-        && !anchored
-        && sections.iter().enumerate().any(|(i, s)| {
-            scores[i] > 0.0 && !question_echo(s, query) && first_hit(&s.body, &index).is_some()
-        })
+    // An omitted question mark must not change an already anchored lookup.
+    if !anchored
+        && (question_text || unquoted && interrogative(query))
+        && content.contains(['?', '？'])
     {
-        for (s, score) in sections.iter().zip(&mut scores) {
-            if question_echo(s, query) {
-                *score = 0.0;
-            }
-        }
+        prefer_answers(
+            sections
+                .iter()
+                .map(|s| (s.heading.as_ref(), s.body.as_ref())),
+            query,
+            &index,
+            &mut scores,
+        );
     }
     // HTML listings before the first heading would otherwise be discarded
     // whenever a later heading mentions the same identifier.
@@ -790,7 +903,7 @@ pub(super) fn focused_projection_with_source(
         preamble.as_ref()
     };
     let mut selection = FocusSelection::new(&sections, preamble, toc_budget);
-    let question = !anchored && (has_echo || query.contains(['?', '？']));
+    let question = !anchored && (question_text || query.contains(['?', '？']));
     let rank_by_cost = index.weights.len() > 1
         && quoted_literals.is_empty()
         && !phrase_hits.as_ref().is_some_and(|hits| hits.any)
@@ -1214,6 +1327,20 @@ pub(super) fn focused_projection_with_source(
                     .any(|i| !selection.selected[i] || overrides.contains_key(&i))
             })
     });
+
+    // A deep match can include its immediate parent but lose the empty
+    // article heading above it to anchor pruning. Restore that context
+    // with leftover bytes, without displacing a match or its exceptions.
+    if anchored
+        && sections[first].level == 1
+        && empty_parent(first)
+        && !selection.selected[first]
+        && top > first
+        && sections[top].level > 2
+        && sections[first + 1..=top].iter().all(|s| s.level > 1)
+    {
+        selection.try_add(&[first], None, max_bytes);
+    }
 
     // Preserve the source layout when selection kept the entire document.
     if selection.selected.iter().all(|&selected| selected)
@@ -2189,6 +2316,66 @@ struct SectionAnchors {
     named: Vec<bool>,
 }
 
+// A version can constrain just one of two questions. Keep the anchor and
+// allow an independently answered sibling under the same parent. Never
+// borrow a rule from a different edition, another branch, or an FAQ prompt.
+fn independent_answer(
+    sections: &[SectionBlock<'_>],
+    query: &str,
+    version: &str,
+    heading_hits: &[bool],
+) -> Option<usize> {
+    let (first, second) = question_clauses(query)?;
+    let independent = match (versions(first).next(), versions(second).next()) {
+        (None, Some(_)) => first,
+        (Some(_), None) => second,
+        _ => return None,
+    };
+    let mut anchors = heading_hits.iter().enumerate().filter(|(_, h)| **h);
+    let (anchor, _) = anchors.next()?;
+    let level = sections[anchor].level;
+    if level < 2
+        || anchors.next().is_some()
+        || sections.iter().any(|s| {
+            versions(&s.heading)
+                .chain(versions(&s.body))
+                .any(|v| !v.eq_ignore_ascii_case(version))
+                || super::edition::dates(&s.heading).next().is_some()
+        })
+    {
+        return None;
+    }
+    let terms = scoring_terms(independent);
+    let index = QueryTermIndex::new(&terms);
+    if index.weights.len() < 2 {
+        return None;
+    }
+    let parent = sections[..anchor].iter().rposition(|s| s.level < level)?;
+    let siblings = sections
+        .iter()
+        .enumerate()
+        .skip(parent + 1)
+        .take_while(|(_, s)| s.level >= level)
+        .filter(|(i, s)| *i != anchor && s.level == level);
+    let mut hits = HashSet::new();
+    let mut answers = siblings.filter(|(_, s)| {
+        s.body.lines().any(|line| {
+            if line.contains(['?', '？']) {
+                return false;
+            }
+            hits.clear();
+            for_each_term_span(&markdown_visible_text_cow(line), |_, _, term| {
+                if let Some(id) = index.lookup(term) {
+                    hits.insert(id);
+                }
+            });
+            hits.len() == index.weights.len()
+        })
+    });
+    let (answer, _) = answers.next()?;
+    answers.next().is_none().then_some(answer)
+}
+
 // Prioritize contiguous phrase / literal matches and prune unanchored background
 // sections in one shared scan per pattern (reusing hits across both phases).
 #[allow(clippy::too_many_arguments)]
@@ -2196,6 +2383,7 @@ fn prioritize_and_prune_sections(
     sections: &[SectionBlock<'_>],
     heading_labels: &[String],
     scores: &mut [f64],
+    query: &str,
     phrase: Option<&str>,
     quoted_literals: &[String],
     all_literals: &[String],
@@ -2257,6 +2445,21 @@ fn prioritize_and_prune_sections(
     }
     if anchored {
         keep_matching_heading_descendants(sections, &heading_hits, scores, &mut keep);
+        if quoted_literals.is_empty()
+            && all_literals.len() == 1
+            && numbered_version(&all_literals[0])
+        {
+            if let Some(answer) =
+                independent_answer(sections, query, &all_literals[0], &heading_hits)
+            {
+                keep[answer] = true;
+                for (i, section) in sections.iter().enumerate() {
+                    if !heading_hits[i] && question_only(&section.heading, &section.body, None) {
+                        keep[i] = false;
+                    }
+                }
+            }
+        }
         for (score, &k) in scores.iter_mut().zip(&keep) {
             if !k {
                 *score = 0.;
@@ -4546,6 +4749,19 @@ fn compress_blocks(
     );
 
     if markdown
+        && query_terms.len() > 1
+        && literals.is_empty()
+        && (query.ends_with(['?', '？']) || interrogative(query))
+        && body.contains(['?', '？'])
+    {
+        prefer_answers(
+            blocks.iter().map(|s| ("", s.as_str())),
+            query,
+            &QueryTermIndex::new(query_terms),
+            &mut scores,
+        );
+    }
+    if markdown
         && !heading.is_empty()
         && literals.is_empty()
         && query_terms
@@ -5230,7 +5446,7 @@ fn light_stem(term: &str) -> Stemmed<'_> {
 
 // In mixed queries score identifiers only through bounded literal matches.
 // BM25 also indexes components of longer identifiers in the source.
-pub(super) fn scoring_terms(query: &str) -> Vec<String> {
+pub(crate) fn scoring_terms(query: &str) -> Vec<String> {
     let raw = if let Some(p) = priority_phrase(query)
         .filter(|p| p.contains(' ') && p.split_whitespace().any(atomic_identifier))
     {
@@ -7033,6 +7249,81 @@ fn qualifiers_are_reserved_together_only_if_the_entire_group_fits() {
         !result.contains("A new approach") && !result.contains("Usually in spring"),
         "{result}"
     );
+}
+
+#[test]
+fn answer_aware_ranking_respects_independent_version_constraints() {
+    let question = "When do reserved rooms expire and what changed under v6.2?";
+    let current = "## Changes under v6.2\n\nNew bookings can use a sponsor.";
+    let rule = "Reserved rooms expire after 14 days.";
+    let read = |prefix: &str, query: &str| {
+        let doc = format!("# Rooms\n\n{prefix}\n\n{rule}\n\n{current}");
+        let (text, _) = focused_projection(&doc, query, 800, true).unwrap();
+        assert!(text.contains(current), "{text}");
+        text.contains(rule)
+    };
+    let nested = format!("# Reserved rooms\n\n## Guidelines\n\n### Expiry\n\n{rule}\n\n#{current}");
+    let (text, _) = focused_projection(&nested, question, 800, true).unwrap();
+    assert!(
+        text.starts_with("# Reserved rooms\n\n## Guidelines")
+            && text.contains(current)
+            && text.contains(rule),
+        "{text}"
+    );
+    assert!(read("## Expiry", question));
+    assert!(read(
+        "## Expiry",
+        "What changed under v6.2 and when do reserved rooms expire?"
+    ));
+    assert!(!read("## Expiry v6.1", question));
+    assert!(!read("## Expiry\n\nEdition v6.1", question));
+    assert!(!read("## Historical\n\n### Expiry", question));
+    assert!(!read(
+        "## Expiry",
+        "When do reserved rooms expire under v6.2?"
+    ));
+    assert!(!read(
+        "## Expiry",
+        r#"When do reserved rooms expire and what changed under "v6.2"?"#
+    ));
+}
+
+#[test]
+fn answer_aware_ranking_preserves_each_requested_clause_and_direct_answers() {
+    let question = "When do reserved rooms expire and how can I appeal?";
+    let prompt = "How do reserved rooms expire and how can I appeal?";
+    let lead = "A confirmed reservation remains on the calendar. ".repeat(9);
+    let rule = "Reserved rooms expire after 14 days.";
+    let caveat = "Except for rooms reserved by apprentices.";
+    let appeal = "Send a signed appeal to the steward.";
+    let doc = format!("# Reserved rooms\n\n## Help\n\n{prompt}\n\n## Expiry\n\n{lead}\n\n{rule}\n\n{caveat}\n\n## Appeals\n\n{appeal}");
+    for query in [
+        question,
+        "How can I appeal and when do reserved rooms expire?",
+        "WHEN DO RESERVED ROOMS EXPIRE AND HOW CAN I APPEAL",
+        "How can I appeal and when do reserved rooms expire.",
+    ] {
+        let (text, truncated) = focused_projection(&doc, query, 800, true).unwrap();
+        assert!(!truncated && text.len() <= 800, "{text}");
+        for fact in [rule, caveat, appeal] {
+            assert!(text.contains(fact), "{text}");
+        }
+    }
+    let literal = format!(r#""{prompt}""#);
+    assert!(focused_projection(&doc, &literal, 800, true)
+        .unwrap()
+        .0
+        .contains(prompt));
+    for separator in [" ", "\n\n"] {
+        let inline = format!("# Rooms\n\n## Help\n\n{prompt}{separator}Staff hosts need no renewal.\n\n## Policy\n\n{rule}");
+        let (text, _) = focused_projection(&inline, question, 800, true).unwrap();
+        assert!(text.contains("Staff hosts need no renewal."), "{text}");
+    }
+    let unanswered = format!("## Questions\n\n{prompt}\n\n## Other\n\nUnrelated text.");
+    assert!(focused_projection(&unanswered, question, 800, true)
+        .unwrap()
+        .0
+        .contains(prompt));
 }
 
 #[test]

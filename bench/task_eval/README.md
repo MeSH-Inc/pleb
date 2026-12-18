@@ -134,6 +134,20 @@ The separate `provider_order.py` sensitivity check reverses the provider payload
 
 Time covers the MCP driver calls, including setup of an isolated server session per call. Counts include complete JSON-RPC requests and responses with newlines. The search fixture counts provider calls separately from origin GETs and has zero credits. These are local tool exchanges. The measurement excludes model latency, hidden conversation costs and live ranking quality. Raw acquisition and local citation replay, exact absence certification and fallback recovery retain their own checks.
 
+### Answer-aware ranking
+
+Save the loopback driver at each revision. Use the same copy of `answer_ranking.py` and the warmed tokenizer cache for both runs.
+
+```bash
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/answer_ranking.py --driver "$BASE_DRIVER" > before.json
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/answer_ranking.py --driver "$DRIVER" --require-all > after.json
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/answer_ranking.py --driver "$BASE_DRIVER" --retry-near --require-all > retry.json
+```
+
+The original cases are `near`, `mixed_layout` and `reordered`. Each case runs through focused batch fetch and scoped search with publisher reads, in both orders at 800, 4,000 and 12,000 bytes per source. Treat these as repeat checks of one scenario. The judge requires the original query, one GET per source, matching final URLs and digests, complete ranked excerpts, both rules and their conditions, and exact reciprocal UTF-8 spans for the requested disagreement. Different scopes must remain unflagged. The total reply budget is 2,000 tokens per journey.
+
+The separate `--retry-near` run measures the previous workaround on the original near-FAQ case only. After a failed first reply, it issues one batch over the returned URLs with the shorter deadline question. Count both exchanges. This diagnostic knows when the first reply failed and does not estimate an agent’s ability to detect an omission. Compare those rows with the one-call `near` rows by tool, order and cap.
+
 ## Comparing sources under one budget
 
 ```bash
