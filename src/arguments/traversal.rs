@@ -38,7 +38,7 @@ pub struct CrawlArguments {
     #[arg(long)]
     #[serde(default)]
     pub path_filter: Option<NonblankString>,
-    /// BM25 query per page.
+    /// Rank links by query and focus each page.
     #[arg(long)]
     #[serde(default)]
     pub focus: Option<NonblankString>,
@@ -122,6 +122,10 @@ pub struct MapArguments {
     #[arg(long)]
     #[serde(default)]
     pub path_filter: Option<NonblankString>,
+    /// Rank destinations by link label and URL path before applying the limit.
+    #[arg(long)]
+    #[serde(default)]
+    pub focus: Option<NonblankString>,
     /// Page attempts.
     #[arg(long, default_value_t)]
     #[serde(default)]
@@ -153,6 +157,7 @@ impl MapArguments {
                 use_sitemap: !self.no_sitemap,
                 respect_robots: self.robots.is_respected(),
                 path_filter: self.path_filter.map(NonblankString::into_string),
+                focus: self.focus.map(NonblankString::into_string),
                 max_attempts: bounded_u32(self.max_attempts.get()),
                 no_cache: self.no_cache,
                 ..MapOptions::default()

@@ -45,14 +45,17 @@ const MAX_SEARCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderSuccess {
     pub results: Vec<SearchResult>,
+    /// Candidates excluded before the provider's local result limit.
+    pub site_drops: usize,
     /// Remaining credits reported by the response itself (Brave headers).
     pub observed_budget: Option<BudgetSnapshot>,
 }
 
 impl ProviderSuccess {
-    fn new(results: Vec<SearchResult>) -> Self {
+    pub(super) fn new(results: Vec<SearchResult>) -> Self {
         Self {
             results,
+            site_drops: 0,
             observed_budget: None,
         }
     }
@@ -365,13 +368,13 @@ pub(crate) async fn execute_json_provider(
             .await
         }
         ConcreteProvider::Searxng => {
-            search_searxng(
+            return search_searxng(
                 client,
                 timeout,
                 secret,
                 &effective_query,
                 limit,
-                options.freshness,
+                options,
                 now_secs,
             )
             .await
@@ -430,6 +433,7 @@ async fn search_brave(
         .map_err(|err| parse_failure(ConcreteProvider::Brave, err))?;
     Ok(ProviderSuccess {
         results,
+        site_drops: 0,
         observed_budget,
     })
 }
@@ -742,16 +746,18 @@ async fn search_searxng(
     base_url: &str,
     effective_query: &str,
     limit: usize,
-    freshness: Option<Freshness>,
+    options: &SearchOptions,
     now_secs: u64,
-) -> Result<Vec<SearchResult>, ProviderFailure> {
-    let url = build_searxng_search_url(base_url, effective_query, freshness);
+) -> Result<ProviderSuccess, ProviderFailure> {
+    let url = build_searxng_search_url(base_url, effective_query, options.freshness);
     let req = client
         .get(&url)
         .timeout(timeout)
         .header("Accept", "application/json");
     let (body, _) = execute_provider_request(ConcreteProvider::Searxng, req, now_secs).await?;
-    parse_searxng_json(&body, limit).map_err(|err| parse_failure(ConcreteProvider::Searxng, err))
+    let site = super::site_constraint(effective_query, options.site.as_deref());
+    parse_searxng_json(&body, limit, site.as_deref())
+        .map_err(|err| parse_failure(ConcreteProvider::Searxng, err))
 }
 
 pub(crate) async fn search_ddg(
@@ -1245,8 +1251,11 @@ struct SearxngResult {
     published_date: Option<String>,
 }
 
-pub(crate) fn parse_searxng_json(json_str: &str, max: usize) -> Result<Vec<SearchResult>> {
+fn parse_searxng_json(json_str: &str, max: usize, site: Option<&str>) -> Result<ProviderSuccess> {
     let payload: SearxngPayload = serde_json::from_str(json_str)?;
+    // SearXNG returns a whole page regardless of the requested result count.
+    // Spend the local cap on in-scope hits without issuing another request.
+    let mut dropped = 0;
     let results = payload
         .results
         .into_iter()
@@ -1254,6 +1263,10 @@ pub(crate) fn parse_searxng_json(json_str: &str, max: usize) -> Result<Vec<Searc
             let title = clean_html_text(&r.title);
             let url = r.url.trim().to_string();
             if title.is_empty() || url.is_empty() {
+                return None;
+            }
+            if site.is_some_and(|scope| !super::result_matches_site(&url, scope)) {
+                dropped += 1;
                 return None;
             }
             Some(SearchResult {
@@ -1267,7 +1280,14 @@ pub(crate) fn parse_searxng_json(json_str: &str, max: usize) -> Result<Vec<Searc
         })
         .take(max)
         .collect();
-    Ok(results)
+    if let Some(site) = site {
+        super::warn_site_drops(site, dropped);
+    }
+    Ok(ProviderSuccess {
+        results,
+        site_drops: dropped,
+        observed_budget: None,
+    })
 }
 
 pub(crate) fn clean_html_text(input: &str) -> String {

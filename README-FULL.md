@@ -607,6 +607,12 @@ pleb auth export | gh secret set PLEB_CREDENTIALS  # pipe straight into a secret
 
 ## Crawl and Map
 
+**Find a primary source.** Start with `pleb search -n 3 "question"`. Add `--site docs.example.org/api` when you know the publisher and path. SearXNG applies that filter before counting results from its returned page. Check the selected page’s final URL, edition and supporting passage before citing. If two links look identical, read both and compare the edition printed on each page.
+
+For a known site, try `pleb map https://docs.example.org --focus "submit_job v5.1" -n 3 --max-attempts 1`, then fetch the best candidate. To read the seed and one linked page directly, use `pleb crawl https://docs.example.org --focus "submit_job v5.1" --depth 1 --max-pages 2 --max-attempts 2`. MCP accepts `focus` on both `pleb_map` and `pleb_crawl`.
+
+A focused map ranks destinations by distinct query terms in link labels and URL paths. It excludes the seed from the result slots. Sitemap URLs can use labels from the seed. Ranking is limited to links discovered and sitemaps already read under the traversal limits. Use `--no-sitemap` to follow the page’s links directly. Ordinary maps retain their lexical output order. A focused crawl prioritizes matching links at each depth, then uses the same query to select passages on each fetched page. A rank alone establishes neither authority nor freshness.
+
 Both `pleb crawl` and `pleb map` respect `robots.txt` by default (pass `--robots ignore` to override; when `robots.txt` enforcement is active, `pleb` follows RFC 9309 strictly: `2xx` parses up to `512 KiB`, `4xx` except `429` allows, and `429`/`5xx`/network errors fail closed without poisoning the cache) and share unified origin/path/leaf discovery, canonical alias deduplication, anonymous `<state_dir>/page-cache/` reuse, explicit pre-dispatch attempt budgets, and deterministic `stop_reason` reporting:
 
 - **`pleb crawl`**: Performs breadth-first crawling over same-origin links using bounded concurrency (`4` workers anonymous, serial when authenticated), polite per-origin spacing (`100ms` default, or `robots.txt` `Crawl-delay` when present), post-redirect origin tracking, canonical alias deduplication (`alias_urls`), and deterministic output ordering. Caps `--depth` at `5` (default `2`), `--max-pages` at `50` (default `10`), `--max-attempts` at `200`, per-page extracted content at `10,000` bytes, and plain output at `100,000` bytes. Supports `--focus <QUERY>` (per-page BM25 section projection), `--max-output-bytes <BYTES>` (aggregate output cap), `--no-cache`, and `--include-leaves` (opt-in fetching of discovered PDF/JSON/NDJSON/CSV/TSV/feed leaves; default records them in `document_leaves` without downloading). Seed URL errors propagate loudly (non-zero exit), while broken child links are recorded in `failed_pages`.
@@ -934,7 +940,7 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 | `-n`, `--max-pages` | `max_pages` | integer `1..=50` | `10` | Page count. |
 | `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Extraction scope. |
 | `--path-filter` | `path_filter` | string | — | Path prefix. |
-| `--focus` | `focus` | string | — | BM25 query per page. |
+| `--focus` | `focus` | string | — | Rank links by query and focus each page. |
 | `--max-attempts` | `max_attempts` | integer `1..=200` | — | Page attempts. Counts the seed, failures and skips; defaults to the larger of twice `max_pages` and `max_pages` plus 4. |
 | `--max-output-bytes` | `max_output_bytes` | integer `>= 1` | — | Total body bytes. |
 | `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
@@ -954,6 +960,7 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 | `-n`, `--limit` | `limit` | integer `1..=5000` | `100` | URL count. |
 | `--no-sitemap` | `no_sitemap` | boolean | — | Skip sitemap.xml. |
 | `--path-filter` | `path_filter` | string | — | Path prefix. |
+| `--focus` | `focus` | string | — | Rank destinations by link label and URL path before applying the limit. |
 | `--max-attempts` | `max_attempts` | integer `1..=200` | `20` | Page attempts. |
 | `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
 | `--robots` | `robots` | `respect`, `ignore` | `respect` | robots.txt policy. |

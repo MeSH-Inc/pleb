@@ -151,3 +151,18 @@ The gate compares bytes, MIME type, URLs, digest, local provenance, integrity fl
 and the reviewed passage. It also requires four unavailable sources to leave no file.
 The changing CSV’s first edition says 14 cm. Keep running the original research
 journey separately to test recovery to the second edition (17 cm).
+
+## Discovering a source from a question
+
+Run the same local fixture panel on both binaries. The baseline omits the new map flag. Each run starts four questions in both link orders, with a fresh state directory per strategy. A case passes only when the first candidate yields the expected final URL, a complete HTTP 200 acquisition, the fixture digest, and the requested edition’s entire passage within 2,000 output tokens. The judge rejects a copy on another path, stale editions, snippets alone and missing exceptions.
+
+```bash
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/discovery.py --pleb-bin "$BASE" --baseline
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/discovery.py --pleb-bin "$CANDIDATE"
+```
+
+- **Search** uses a pinned local SearXNG fixture and asks for one result, then fetches it. Two questions supply the publisher’s path with `--site`. On those responses the first hit is a copy outside the requested path. The other two start with only a question and an accurate first search hit. No live provider is contacted.
+- **Map** starts with a known manual index, one page attempt and one destination. Two cases include a sitemap. Both the ordinary and focused maps must be followed by a fetch to earn credit. The ordinary map is a control for order sensitivity.
+- **Crawl** starts on the same index and can read one child at depth one. The first two calls for map and crawl are typically robots.txt and the seed. The server counts actual HTTP GETs, including robots and sitemap requests. Provider requests are reported separately.
+
+Token costs include stdout and stderr of all workflow calls, even for misses. A separate stats read checks provider counts and credits against the fixture server after the workflow. Sum all costs including failures and divide by the number of supported cases. A zero-credit unmetered fixture cannot estimate a paid provider’s cost or ranking quality. The four tasks test routing and evidence delivery. General authority detection remains unmeasured. When replaying an existing binary, compare the same case, order, input hash and tokenizer. Candidate runs fail if any search, focused map or focused crawl misses.

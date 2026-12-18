@@ -683,19 +683,30 @@ impl ParsedHtml {
                     let priority = if parent == LinkPriority::Normal && element.child_elements().any(|n| matches!(n.value(), Node::Element(e) if e.name()=="img" && has_class_token(e,"logo"))) {
                         LinkPriority::Chrome
                     } else { parent };
-                    if let Some(&index) = seen.get(&norm) {
-                        links[index].2 = links[index].2.min(priority);
-                    } else {
-                        seen.insert(norm, links.len());
-                        let raw_label = element.text().collect::<String>();
-                        let label = super::normalize_navigation_title(&raw_label)
+                    let label = || {
+                        let text = element.text().collect::<String>();
+                        super::normalize_navigation_title(&text)
                             .or_else(|| {
                                 el.attr("title").and_then(super::normalize_navigation_title)
                             })
                             .or_else(|| {
                                 el.attr("aria-label")
                                     .and_then(super::normalize_navigation_title)
-                            });
+                            })
+                    };
+                    if let Some(&index) = seen.get(&norm) {
+                        // Promote the label with its landmark. A generic menu
+                        // label must not mask the later in-article description.
+                        let (_, current, best) = &mut links[index];
+                        if priority < *best || current.is_none() {
+                            if let Some(title) = label() {
+                                *current = Some(title);
+                            }
+                        }
+                        *best = (*best).min(priority);
+                    } else {
+                        seen.insert(norm, links.len());
+                        let label = label();
                         links.push((resolved, label, priority));
                     }
                 }

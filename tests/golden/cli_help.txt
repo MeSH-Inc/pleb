@@ -642,7 +642,7 @@ Options:
           Path prefix
 
       --focus <FOCUS>
-          BM25 query per page
+          Rank links by query and focus each page
 
       --max-attempts <MAX_ATTEMPTS>
           Page attempts.
@@ -766,6 +766,9 @@ Options:
 
       --path-filter <PATH_FILTER>
           Path prefix
+
+      --focus <FOCUS>
+          Rank destinations by link label and URL path before applying the limit
 
       --max-attempts <MAX_ATTEMPTS>
           Page attempts

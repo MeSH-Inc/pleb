@@ -4800,7 +4800,7 @@ fn is_english_stopword(term: &str) -> bool {
     ENGLISH_STOPWORDS.binary_search(&term).is_ok()
 }
 
-fn filter_query_stopwords(query: &str, terms: Vec<String>) -> Vec<String> {
+pub(crate) fn filter_query_stopwords(query: &str, terms: Vec<String>) -> Vec<String> {
     if terms.len() <= 1 || !terms.iter().any(|t| !is_english_stopword(t)) {
         return terms;
     }

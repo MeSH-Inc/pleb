@@ -75,6 +75,10 @@ pleb auth init-web-bot-auth --agent https://bot.example.com
 pleb crawl https://docs.example.com --depth 2 --max-pages 10
 ```
 
+**Find a primary source.** Start with `pleb search -n 3 "question"`. Add `--site docs.example.org/api` when you know the publisher and path. SearXNG applies that filter before counting results from its returned page. Check the selected page’s final URL, edition and supporting passage before citing. If two links look identical, read both and compare the edition printed on each page.
+
+For a known site, try `pleb map https://docs.example.org --focus "submit_job v5.1" -n 3 --max-attempts 1`, then fetch the best candidate. To read the seed and one linked page directly, use `pleb crawl https://docs.example.org --focus "submit_job v5.1" --depth 1 --max-pages 2 --max-attempts 2`. MCP accepts `focus` on both `pleb_map` and `pleb_crawl`.
+
 OpenAPI 3.x and Swagger 2.0 JSON render as operation sections with parameters, request bodies, response schemas, and an index. Use `--section "GET /pets"` to read one operation.
 
 Use `pleb schema [operation]` to print the Draft 2020-12 contracts for MCP inputs, CLI JSON and JSONL outputs, and errors offline.
@@ -128,7 +132,7 @@ Replace the sample snapshot IDs with IDs from capture, import, or list. Run `ple
 
 The recorded corpus benchmark (`cargo run --release --example corpus_benchmark`) covered `49` contracts. Across its `43` extractable fixtures, pleb reduced payload size by `70.2%` (`48,578` → `14,480` bytes) at `53.6 us` mean release latency (`20.11 MiB/s`). The benchmark also correctly classified all `6` challenge, login, and JavaScript-shell fixtures. [Benchmark example](examples/corpus_benchmark.rs)
 
-The full corpus evaluation covers `182` contracts (`175` on-disk fixtures and `7` inline scorecard cases). Detected login and cookie walls stop with exit code `2` and no browser retry. [Fallback recovery checks](bench/task_eval/README.md#fallback-recovery) cover partially loaded pages and static controls. Active CAPTCHA and bot challenges fail fast with exit code `2`, a typed `block_reason`, and zero evasion scripts. [Corpus evaluation](tests/corpus_evaluation.rs) · [Benchmark methodology](README-FULL.md#benchmarks) · [Comparison with alternatives](README-FULL.md#comparison-with-alternatives)
+The full corpus evaluation covers `183` contracts (`176` on-disk fixtures and `7` inline scorecard cases). Detected login and cookie walls stop with exit code `2` and no browser retry. [Fallback recovery checks](bench/task_eval/README.md#fallback-recovery) cover partially loaded pages and static controls. Active CAPTCHA and bot challenges fail fast with exit code `2`, a typed `block_reason`, and zero evasion scripts. [Corpus evaluation](tests/corpus_evaluation.rs) · [Benchmark methodology](README-FULL.md#benchmarks) · [Comparison with alternatives](README-FULL.md#comparison-with-alternatives)
 
 ## Documentation
 

@@ -259,6 +259,12 @@ These apply to every subcommand, before or after its name.
 
 ### `pleb crawl` and `pleb map`
 
+**Find a primary source.** Start with `pleb search -n 3 "question"`. Add `--site docs.example.org/api` when you know the publisher and path. SearXNG applies that filter before counting results from its returned page. Check the selected page’s final URL, edition and supporting passage before citing. If two links look identical, read both and compare the edition printed on each page.
+
+For a known site, try `pleb map https://docs.example.org --focus "submit_job v5.1" -n 3 --max-attempts 1`, then fetch the best candidate. To read the seed and one linked page directly, use `pleb crawl https://docs.example.org --focus "submit_job v5.1" --depth 1 --max-pages 2 --max-attempts 2`. MCP accepts `focus` on both `pleb_map` and `pleb_crawl`.
+
+A focused map ranks destinations by distinct query terms in link labels and URL paths. It excludes the seed from the result slots. Sitemap URLs can use labels from the seed. Ranking is limited to links discovered and sitemaps already read under the traversal limits. Use `--no-sitemap` to follow the page’s links directly. Ordinary maps retain their lexical output order. A focused crawl prioritizes matching links at each depth, then uses the same query to select passages on each fetched page. A rank alone establishes neither authority nor freshness.
+
 `pleb crawl <URL>` respects `robots.txt` and `Crawl-delay` by default, caps per-page content at `10,000` bytes and plain output at `100,000` bytes, shares the anonymous `page-cache/` with `map` and `fetch`, deduplicates redirected aliases into `alias_urls`, records PDF/JSON/NDJSON/CSV/TSV/feed links in `document_leaves` without downloading them unless `--include-leaves` is set, and reports `stop_reason` and typed `failed_pages`. It exits non-zero if the seed URL fails; authenticated crawls serialize requests and bind strictly to the validated seed origin.
 
 <!-- pleb:reference crawl -->
@@ -269,7 +275,7 @@ These apply to every subcommand, before or after its name.
 | `-n`, `--max-pages` | `max_pages` | integer `1..=50` | `10` | Page count. |
 | `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Extraction scope. |
 | `--path-filter` | `path_filter` | string | — | Path prefix. |
-| `--focus` | `focus` | string | — | BM25 query per page. |
+| `--focus` | `focus` | string | — | Rank links by query and focus each page. |
 | `--max-attempts` | `max_attempts` | integer `1..=200` | — | Page attempts. Counts the seed, failures and skips; defaults to the larger of twice `max_pages` and `max_pages` plus 4. |
 | `--max-output-bytes` | `max_output_bytes` | integer `>= 1` | — | Total body bytes. |
 | `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
@@ -289,6 +295,7 @@ These apply to every subcommand, before or after its name.
 | `-n`, `--limit` | `limit` | integer `1..=5000` | `100` | URL count. |
 | `--no-sitemap` | `no_sitemap` | boolean | — | Skip sitemap.xml. |
 | `--path-filter` | `path_filter` | string | — | Path prefix. |
+| `--focus` | `focus` | string | — | Rank destinations by link label and URL path before applying the limit. |
 | `--max-attempts` | `max_attempts` | integer `1..=200` | `20` | Page attempts. |
 | `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
 | `--robots` | `robots` | `respect`, `ignore` | `respect` | robots.txt policy. |

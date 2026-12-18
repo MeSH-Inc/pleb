@@ -278,7 +278,7 @@
           },
           "focus": {
             "default": null,
-            "description": "BM25 query per page.",
+            "description": "Rank links by query and focus each page.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -10267,6 +10267,16 @@
         "additionalProperties": false,
         "description": "Map site URLs.",
         "properties": {
+          "focus": {
+            "default": null,
+            "description": "Rank destinations by link label and URL path before applying the limit.",
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "limit": {
             "default": 100,
             "description": "URL count.",

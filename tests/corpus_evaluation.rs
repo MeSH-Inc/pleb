@@ -35,6 +35,8 @@ struct FixtureSpec {
     expected_title: Option<String>,
     expected_markdown_alternate: Option<String>,
     #[serde(default)]
+    expected_navigation_titles: Vec<(String, String)>,
+    #[serde(default)]
     exact_passthrough: bool,
     #[serde(default)]
     variants: Vec<VariantSpec>,
@@ -548,6 +550,25 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
     out.cls_exact = cls_ok;
 
     let page_url = Url::parse(spec.final_url.as_deref().unwrap_or(&spec.url)).expect("valid url");
+    if !spec.expected_navigation_titles.is_empty() {
+        let links = parsed
+            .get_or_insert_with(|| ParsedHtml::parse(&body_str))
+            .links_with_titles(&page_url);
+        for (url, label) in &spec.expected_navigation_titles {
+            out.expected_total += 1;
+            let mut labels = links
+                .iter()
+                .filter(|(u, _)| u.as_str() == url)
+                .map(|(_, t)| t.as_ref());
+            if labels.next() == Some(Some(label)) && labels.next().is_none() {
+                out.expected_hits += 1;
+            } else {
+                out.failures.push(format!(
+                    "expected one link to {url} titled {label:?}, got {links:?}"
+                ));
+            }
+        }
+    }
     if let Some(exp_alt) = &spec.expected_markdown_alternate {
         let parsed_ref = parsed.get_or_insert_with(|| ParsedHtml::parse(&body_str));
         let got = parsed_ref.markdown_alternate_url(&page_url);

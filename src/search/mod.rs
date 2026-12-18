@@ -547,6 +547,14 @@ pub fn result_matches_site(url: &str, site: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+fn warn_site_drops(site: &str, dropped: usize) {
+    if dropped > 0 {
+        crate::log::warn!(
+            "dropped {dropped} search result(s) outside site:{site} that the provider returned anyway"
+        );
+    }
+}
+
 pub fn build_effective_query(query: &str, site: Option<&str>) -> String {
     match site.and_then(normalize_site) {
         Some(domain) => format!("site:{domain} {}", query.trim()),
@@ -1180,12 +1188,7 @@ pub async fn search_with_endpoints(
         response
             .results
             .retain(|result| result_matches_site(&result.url, &site));
-        let dropped = before - response.results.len();
-        if dropped > 0 {
-            crate::log::warn!(
-                "dropped {dropped} search result(s) outside site:{site} that the provider returned anyway"
-            );
-        }
+        warn_site_drops(&site, before - response.results.len());
     }
     let (deduped, collapsed) =
         deduplicate_sanitized_search_results(response.results, count, options.extra_snippets);
@@ -1311,6 +1314,7 @@ async fn search_explicit(
         Ok(ProviderSuccess {
             results,
             observed_budget,
+            ..
         }) => {
             record_outcome(
                 &ctx.config.state_dir,
@@ -1497,6 +1501,7 @@ async fn search_auto(
             Ok(ProviderSuccess {
                 results,
                 observed_budget,
+                site_drops,
             }) => {
                 record_outcome(
                     &ctx.config.state_dir,
@@ -1520,7 +1525,9 @@ async fn search_auto(
                         timing_ms: call_ms,
                     },
                 );
-                if results.is_empty() && continues_past_empty(provider) {
+                // Applying a site filter earlier must not cause a new metered
+                // fallback when the free provider did return candidates.
+                if results.is_empty() && site_drops == 0 && continues_past_empty(provider) {
                     // A self-hosted or scraped index can answer 200 with nothing when its
                     // upstream engines are blocked; a keyed provider may still find results.
                     attempts.push(ProviderAttempt::Empty { provider });
@@ -1805,6 +1812,7 @@ async fn search_federated(
                 Ok(ProviderSuccess {
                     mut results,
                     observed_budget,
+                    ..
                 }) => {
                     let cost = budget::estimated_cost(provider, sub_limit, options);
                     sanitize_search_results(&mut results);
@@ -2567,10 +2575,7 @@ async fn execute_concrete_provider(
             options.freshness,
         )
         .await
-        .map(|results| ProviderSuccess {
-            results,
-            observed_budget: None,
-        })?
+        .map(ProviderSuccess::new)?
     } else {
         let client = ctx.http_client().map_err(|err| ProviderFailure {
             status: None,

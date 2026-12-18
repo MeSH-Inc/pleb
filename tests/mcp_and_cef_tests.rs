@@ -1290,6 +1290,12 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
                           <a href=\"/broken-child\">Broken Child</a>\
                           </main></body></html>",
                     ),
+                    "/focus-index" => ok_resp(
+                        "text/html; charset=utf-8",
+                        br#"<main><h1>Guide index</h1><p>Choose a topic for further information.</p>
+                           <p><a href="/broken-child">Older release</a></p>
+                           <p><a href="/long-guide">Burst recovery</a></p></main>"#,
+                    ),
                     "/long-guide" => ok_resp("text/html; charset=utf-8", guide_srv.as_bytes()),
                     "/spec.pdf" => ok_resp("application/pdf", &pdf_srv),
                     "/metrics.csv" => ok_resp(
@@ -1517,6 +1523,43 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
     assert!(mcp_map_text.contains("/metrics.csv"));
     assert!(mcp_map_text.contains("## Failed Pages"));
     assert!(mcp_map_text.contains("/broken-child (kind=http_error"));
+
+    // A one-destination budget must reach the relevant link even when
+    // a dead link appears first. Only the crawl should fetch the child.
+    for (id, name, mut arguments, evidence) in [
+        (
+            404,
+            "pleb_map",
+            json!({"no_sitemap": true, "max_attempts": 1, "limit": 1}),
+            "/long-guide",
+        ),
+        (
+            405,
+            "pleb_crawl",
+            json!({"depth": 1, "max_attempts": 2, "max_pages": 2}),
+            "BURST-RECOVERY-TOKEN=5512",
+        ),
+    ] {
+        arguments["url"] = json!(format!("{base}/focus-index"));
+        arguments["focus"] = json!("burst recovery");
+        arguments["robots"] = json!("ignore");
+        let response = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(evidence), "{name}: {text}");
+        assert!(
+            !text.contains("/broken-child (kind=http_error"),
+            "{name}: {text}"
+        );
+    }
 
     server.abort();
     drop(writer);

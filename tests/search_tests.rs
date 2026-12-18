@@ -2263,6 +2263,60 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
 }
 
 #[tokio::test]
+async fn searxng_filters_the_returned_page_before_counting_and_preserves_routing() {
+    let _lock = ENV_LOCK.lock().await;
+    let state = TempStateDir::new();
+    let (base, requests, server) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"results":[
+            {"title":"Mirror","url":"https://docs.example/api-copy/foo","content":"a"},
+            {"title":"Reference","url":"https://docs.example/api/foo","content":"b"},
+            {"title":"Second","url":"https://docs.example/api/bar","content":"c"}
+        ]}"#,
+        )
+    })
+    .await;
+    let (paid, paid_calls, paid_server) =
+        spawn_mock_server(|_, _| MockHttpResponse::json(200, r#"{"organic":[]}"#)).await;
+    let _env = EnvGuard::new(&[("SEARXNG_URL", &base), ("SERPER_API_KEY", "s-key")]);
+    let ctx = test_ctx(state.path().to_path_buf());
+    let endpoints = ProviderEndpoints {
+        serper_url: format!("{paid}/search"),
+        ddg_url: format!("{paid}/html/"),
+        ..Default::default()
+    };
+    let mut options = SearchOptions {
+        limit: SearchLimit::new(1).unwrap(),
+        provider: SearchProvider::Searxng,
+        ..Default::default()
+    };
+    for (q, site, title) in [
+        ("foo", None, "Mirror"),
+        ("site:docs.example/api foo", None, "Reference"),
+        ("foo", Some("docs.example/api"), "Reference"),
+    ] {
+        options.site = site.map(str::to_owned);
+        let response = search_with_endpoints(&ctx, q, &options, &endpoints)
+            .await
+            .unwrap();
+        assert_eq!(response.results.len(), 1);
+        assert_eq!(response.results[0].title, title);
+    }
+    options.provider = SearchProvider::Auto;
+    options.site = Some("docs.example/absent".into());
+    let empty = search_with_endpoints(&ctx, "\"foo\"", &options, &endpoints)
+        .await
+        .unwrap();
+    assert!(empty.results.is_empty());
+    assert_eq!(empty.provider, "searxng");
+    assert_eq!(requests.lock().unwrap().len(), 4);
+    assert!(paid_calls.lock().unwrap().is_empty());
+    server.abort();
+    paid_server.abort();
+}
+
+#[tokio::test]
 async fn auto_continues_past_an_empty_free_provider_but_not_an_empty_metered_one() {
     let _lock = ENV_LOCK.lock().await;
     let state_guard = TempStateDir::new();

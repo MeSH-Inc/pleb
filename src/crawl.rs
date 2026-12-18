@@ -1,7 +1,8 @@
 use anyhow::Result;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::Read;
 use std::pin::Pin;
@@ -263,7 +264,52 @@ enum CrawlAttempt {
     },
 }
 
+// Rank only material supplied by the link. A matching label or path
+// identifies a candidate, never evidence of the destination's contents.
+#[derive(Default)]
+struct LinkFocus {
+    terms: HashSet<String>,
+}
+
+impl LinkFocus {
+    fn new(query: Option<&str>) -> Self {
+        use extract::focus::{filter_query_stopwords, tokenize_query_terms};
+        let Some(query) = query else {
+            return Self::default();
+        };
+        let terms = filter_query_stopwords(query, tokenize_query_terms(query));
+        Self {
+            terms: terms.into_iter().collect(),
+        }
+    }
+
+    fn active(&self) -> bool {
+        !self.terms.is_empty()
+    }
+
+    fn rank(&self, url: &Url, label: Option<&str>) -> Reverse<usize> {
+        if !self.active() {
+            return Reverse(0);
+        }
+        let mut hits = HashSet::new();
+        let mut record = |_: usize, _: usize, term: &str| {
+            if let Some(word) = self.terms.get(term) {
+                hits.insert(word);
+            }
+        };
+        if let Some(label) = label {
+            extract::focus::for_each_term_span(label, &mut record);
+        }
+        let path = extract::url::percent_decode(url.path()).unwrap_or_else(|_| url.path().into());
+        for part in path.split('/') {
+            extract::focus::for_each_term_span(part, &mut record);
+        }
+        Reverse(hits.len())
+    }
+}
+
 struct DiscoveryPolicy<'a> {
+    focus: LinkFocus,
     origin: String,
     authorized_seed_origin: Option<&'a CanonicalOrigin>,
     path_filter: Option<&'a str>,
@@ -595,6 +641,7 @@ async fn crawl_inner(
     visited.insert(seed_final_norm.clone());
 
     let policy = DiscoveryPolicy {
+        focus: LinkFocus::new(options.focus.as_deref()),
         origin: origin.clone(),
         authorized_seed_origin: authorized_seed_origin.as_ref(),
         path_filter: options.path_filter.as_deref(),
@@ -651,7 +698,7 @@ async fn crawl_inner(
         && attempts_used < max_attempts
         && !current_wave.ordered.is_empty()
     {
-        // Stable across parents, preserving discovery order within each landmark class.
+        // Stable across parents. Break equal relevance by landmark, then discovery order.
         visited.extend(current_wave.positions.drain().map(|(norm, _)| norm));
         let enqueue_next_depth = depth < options.max_depth;
         let mut reserved_slots = collected.len();
@@ -960,14 +1007,16 @@ async fn fetch_and_extract_page(
 }
 
 // Only the next depth is mutable. Keep the original sequence on promotion.
+type LinkRank = (Reverse<usize>, LinkPriority);
+
 #[derive(Default)]
 struct PendingWave {
-    positions: HashMap<String, (LinkPriority, usize)>,
-    ordered: std::collections::BTreeMap<(LinkPriority, usize), (String, String)>,
+    positions: HashMap<String, (LinkRank, usize)>,
+    ordered: BTreeMap<(LinkRank, usize), (String, String)>,
     sequence: usize,
 }
 impl PendingWave {
-    fn offer(&mut self, norm: String, url: String, priority: LinkPriority, full: bool) -> bool {
+    fn offer(&mut self, norm: String, url: String, priority: LinkRank, full: bool) -> bool {
         if let Some(key) = self.positions.get_mut(&norm) {
             if priority < key.0 {
                 let entry = self.ordered.remove(key).unwrap();
@@ -1022,7 +1071,7 @@ fn enqueue_discovered_links(
                         url: link.to_string(),
                         parent_url: parent_url.to_string(),
                         kind,
-                        title,
+                        title: title.clone(),
                         depth: child_depth,
                     },
                 );
@@ -1040,7 +1089,8 @@ fn enqueue_discovered_links(
         if full && !queue.positions.contains_key(&norm) {
             *hit_discovery_limit = true;
         }
-        if queue.offer(norm, link.into(), priority, full) && !full {
+        let rank = (policy.focus.rank(&link, title.as_deref()), priority);
+        if queue.offer(norm, link.into(), rank, full) && !full {
             *urls_discovered += 1;
         }
     }
@@ -1213,6 +1263,7 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub struct MapOptions {
+    pub focus: Option<String>,
     pub limit: u32,
     pub use_sitemap: bool,
     pub respect_robots: bool,
@@ -1225,6 +1276,7 @@ pub struct MapOptions {
 impl Default for MapOptions {
     fn default() -> Self {
         Self {
+            focus: None,
             limit: MapUrlCount::DEFAULT as u32,
             use_sitemap: true,
             respect_robots: true,
@@ -1374,7 +1426,7 @@ async fn map_inner(
         });
     }
 
-    let mut discovered: Vec<String> = Vec::new();
+    let mut discovered: Vec<RankedUrl> = Vec::new();
     let mut listed_urls = HashSet::new();
     let mut queued_or_expanded = HashSet::new();
     let mut leaves = LeafInventory::new(limit);
@@ -1474,6 +1526,7 @@ async fn map_inner(
     }
 
     let policy = DiscoveryPolicy {
+        focus: LinkFocus::new(options.focus.as_deref()),
         origin: origin.clone(),
         authorized_seed_origin: authorized_seed_origin.as_ref(),
         path_filter: options.path_filter.as_deref(),
@@ -1486,8 +1539,9 @@ async fn map_inner(
     )
     .await;
 
-    if !listed_urls.is_empty() && policy.allows_path(&seed_base_url) {
-        discovered.push(seed_base_url.to_string());
+    // A focused map spends its result slots on destinations, not the seed.
+    if !policy.focus.active() && !listed_urls.is_empty() && policy.allows_path(&seed_base_url) {
+        discovered.push((Reverse(0), seed_base_url.to_string()));
     }
     let mut sitemap_total_matching = None;
     let mut discovery = SitemapDiscovery::default();
@@ -1501,6 +1555,7 @@ async fn map_inner(
             &options,
             limit.saturating_sub(discovered.len()),
             &listed_urls,
+            &seed_links,
             &mut leaves,
         )
         .await;
@@ -1511,10 +1566,10 @@ async fn map_inner(
             sitemap_total_matching = Some(sitemap_result.matches.len());
         }
         discovery = sitemap_result;
-        for url in std::mem::take(&mut discovery.page_urls) {
+        for ((rank, _), url) in std::mem::take(&mut discovery.page_urls) {
             let norm = normalize_url(&url);
             if listed_urls.insert(norm) {
-                discovered.push(url);
+                discovered.push((rank, url));
                 from_sitemap += 1;
                 if discovered.len() >= limit {
                     break;
@@ -1638,7 +1693,14 @@ async fn map_inner(
         );
     }
 
-    discovered.sort();
+    // URLs added by later parents can outrank earlier ones. Preserve
+    // discovery order on ties, and lexical order for ordinary maps.
+    if policy.focus.active() {
+        discovered.sort_by_key(|(rank, _)| *rank);
+    } else {
+        discovered.sort();
+    }
+    let discovered: Vec<_> = discovered.into_iter().map(|(_, url)| url).collect();
 
     let stop_reason = if discovered.len() >= limit {
         TraversalStopReason::ResultLimitReached
@@ -1678,9 +1740,11 @@ async fn map_inner(
     })
 }
 
+type RankedUrl = (Reverse<usize>, String);
+
 #[allow(clippy::too_many_arguments)]
 fn admit_map_links(
-    links: fetch::NavigationLinks,
+    mut links: fetch::NavigationLinks,
     parent_url: &str,
     parent_depth: u32,
     limit: usize,
@@ -1688,10 +1752,13 @@ fn admit_map_links(
     listed_urls: &mut HashSet<String>,
     queued_or_expanded: &mut HashSet<String>,
     leaves: &mut LeafInventory,
-    discovered: &mut Vec<String>,
+    discovered: &mut Vec<RankedUrl>,
     queue: &mut VecDeque<(String, u32)>,
 ) {
     let child_depth = parent_depth.saturating_add(1);
+    if policy.focus.active() {
+        links.sort_by_cached_key(|(url, title, _)| policy.focus.rank(url, title.as_deref()));
+    }
     for (mut link, title, _) in links {
         link.set_fragment(None);
         match policy.classify_candidate(&link) {
@@ -1710,7 +1777,7 @@ fn admit_map_links(
             }
             CandidateKind::Page(norm) => {
                 if discovered.len() < limit && listed_urls.insert(norm.clone()) {
-                    discovered.push(link.to_string());
+                    discovered.push((policy.focus.rank(&link, title.as_deref()), link.to_string()));
                 }
                 if listed_urls.contains(&norm) && queued_or_expanded.insert(norm) {
                     queue.push_back((link.to_string(), child_depth));
@@ -1720,14 +1787,14 @@ fn admit_map_links(
     }
 }
 
-fn remove_discovered_url(discovered: &mut Vec<String>, target: &str) {
-    if let Some(pos) = discovered.iter().position(|u| u == target) {
+fn remove_discovered_url(discovered: &mut Vec<RankedUrl>, target: &str) {
+    if let Some(pos) = discovered.iter().position(|(_, u)| u == target) {
         discovered.remove(pos);
     }
 }
 
-fn replace_discovered_url(discovered: &mut [String], target: &str, replacement: String) {
-    if let Some(slot) = discovered.iter_mut().find(|u| u.as_str() == target) {
+fn replace_discovered_url(discovered: &mut [RankedUrl], target: &str, replacement: String) {
+    if let Some((_, slot)) = discovered.iter_mut().find(|(_, u)| u == target) {
         *slot = replacement;
     }
 }
@@ -1949,7 +2016,7 @@ struct SitemapDiscovery {
     prefixes: PrefixBuckets,
     incomplete: bool,
     matches: HashSet<String>,
-    page_urls: Vec<String>,
+    page_urls: BTreeMap<(Reverse<usize>, usize), String>,
     sitemaps_fetched: usize,
 }
 
@@ -1973,12 +2040,29 @@ impl SitemapDiscovery {
         self.page_urls.len() < limit && (self.page_urls.is_empty() || self.incomplete)
     }
 
-    fn record_page(&mut self, url: Url, norm: String, limit: usize, filter: Option<&str>) {
+    fn record_page(
+        &mut self,
+        url: Url,
+        norm: String,
+        limit: usize,
+        filter: Option<&str>,
+        rank: Reverse<usize>,
+    ) {
         // Count through the current XML, even after filling the output.
         if self.matches.insert(norm) {
             record_prefix(&mut self.prefixes, &url, filter);
-            if self.page_urls.len() < limit {
-                self.page_urls.push(url.into());
+            // Keep only the best K originals while counting the entire XML.
+            let key = (rank, self.matches.len());
+            if self.page_urls.len() < limit
+                || self
+                    .page_urls
+                    .last_key_value()
+                    .is_some_and(|(last, _)| key < *last)
+            {
+                self.page_urls.insert(key, url.into());
+                if self.page_urls.len() > limit {
+                    self.page_urls.pop_last();
+                }
             }
         }
     }
@@ -1999,6 +2083,7 @@ fn is_safe_sitemap_url(
     policy.allows_origin(target) || crate::policy::is_safe_alternate_url(base_url, target)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_sitemap(
     ctx: &RuntimeContext,
     base_url: &Url,
@@ -2006,12 +2091,21 @@ async fn fetch_sitemap(
     options: &MapOptions,
     limit: usize,
     listed_urls: &HashSet<String>,
+    seed_links: &fetch::NavigationLinks,
     leaves: &mut LeafInventory,
 ) -> SitemapDiscovery {
     if policy.origin == "null" || limit == 0 {
         return SitemapDiscovery::default();
     }
 
+    let mut labels = HashMap::new();
+    if policy.focus.active() {
+        for (url, title, _) in seed_links {
+            if let Some(title) = title {
+                labels.insert(normalize_crawl_url(url), title.as_str());
+            }
+        }
+    }
     let mut queue = VecDeque::new();
     let mut visited_sitemaps: HashSet<String> = HashSet::new();
     let mut result = SitemapDiscovery::default();
@@ -2109,7 +2203,15 @@ async fn fetch_sitemap(
                         }
                         CandidateKind::Page(norm) => {
                             if !listed_urls.contains(&norm) {
-                                result.record_page(parsed_url, norm, limit, policy.path_filter);
+                                let rank =
+                                    policy.focus.rank(&parsed_url, labels.get(&norm).copied());
+                                result.record_page(
+                                    parsed_url,
+                                    norm,
+                                    limit,
+                                    policy.path_filter,
+                                    rank,
+                                );
                             }
                         }
                     }
@@ -2411,9 +2513,15 @@ mod tests {
         };
         let filter = Some("/docs/");
         let url = Url::parse("https://example.org/docs/a/").unwrap();
-        discovery.record_page(url.clone(), normalize_crawl_url(&url), 2, filter);
+        discovery.record_page(
+            url.clone(),
+            normalize_crawl_url(&url),
+            2,
+            filter,
+            Reverse(0),
+        );
         assert!(discovery.needs_html(2));
-        let mut urls = discovery.page_urls.clone();
+        let mut urls: Vec<_> = discovery.page_urls.values().cloned().collect();
         urls.push("https://example.org/docs/models/foo".into());
         let counts = discovery.combined_prefixes(&urls, filter);
         assert_eq!(counts.len(), 2);
@@ -2527,11 +2635,104 @@ mod tests {
     }
 
     #[test]
+    fn focused_links_use_distinct_label_and_path_terms_only() {
+        let focus = LinkFocus::new(Some("What is the refund window for v3.2?"));
+        let score = |url, label| focus.rank(&Url::parse(url).unwrap(), Some(label)).0;
+        assert_eq!(
+            score(
+                "https://refund.example/other?window=v3.2#refund",
+                "What is the"
+            ),
+            0
+        );
+        let repeated = score("https://example.org/refund", "Refund refund refund");
+        assert_eq!(repeated, 1);
+        let older = score("https://example.org/v3.1", "Refund window");
+        assert!(older > repeated);
+        assert!(score("https://example.org/v3.2/refund%20window", "Details") > older);
+    }
+
+    #[test]
+    fn focused_sitemap_keeps_the_best_bounded_prefix_and_counts_every_match() {
+        let focus = LinkFocus::new(Some("worker queue"));
+        let mut discovery = SitemapDiscovery::default();
+        for path in [
+            "a",
+            "queue",
+            "worker",
+            "worker/queue",
+            "worker/queue",
+            "other",
+        ] {
+            let url = Url::parse(&format!("https://example.org/{path}")).unwrap();
+            let rank = focus.rank(&url, None);
+            discovery.record_page(url.clone(), normalize_crawl_url(&url), 2, None, rank);
+            assert!(discovery.page_urls.len() <= 2);
+        }
+        assert_eq!(discovery.matches.len(), 5);
+        assert_eq!(
+            discovery.page_urls.into_values().collect::<Vec<_>>(),
+            [
+                "https://example.org/worker/queue",
+                "https://example.org/queue"
+            ]
+        );
+    }
+
+    #[test]
+    fn focused_crawl_promotes_a_later_parent_without_widening_scope() {
+        let base = Url::parse("https://example.org/").unwrap();
+        let policy = DiscoveryPolicy {
+            focus: LinkFocus::new(Some("rotate signing keys")),
+            origin: get_origin(&base),
+            authorized_seed_origin: None,
+            path_filter: Some("/docs/"),
+        };
+        let mut wave = PendingWave::default();
+        let mut discovered = 0;
+        let mut capped = false;
+        let mut leaves = LeafInventory::new(1);
+        for (path, label) in [
+            ("/docs/x", "Start"),
+            ("/docs/y", "Signing keys"),
+            ("/docs/x#part", "Rotate signing keys"),
+            ("https://other.example/docs/rotate", "Rotate signing keys"),
+            ("/other", "Rotate signing keys"),
+        ] {
+            enqueue_discovered_links(
+                vec![(
+                    base.join(path).unwrap(),
+                    Some(label.to_owned()),
+                    LinkPriority::Content,
+                )],
+                base.as_str(),
+                0,
+                true,
+                false,
+                &policy,
+                1,
+                &HashSet::new(),
+                &mut leaves,
+                &mut wave,
+                &mut discovered,
+                &mut capped,
+            );
+        }
+        assert!(capped);
+        assert_eq!(discovered, 1);
+        assert_eq!(
+            wave.ordered.into_values().next().unwrap().0,
+            "https://example.org/docs/x"
+        );
+    }
+
+    #[test]
     fn cross_parent_promotion_and_eviction_at_capacity() {
         use LinkPriority::*;
         let mut wave = PendingWave::default();
         let base = Url::parse("https://example.org/").unwrap();
         let policy = DiscoveryPolicy {
+            focus: LinkFocus::default(),
             origin: get_origin(&base),
             authorized_seed_origin: None,
             path_filter: None,
@@ -2567,7 +2768,7 @@ mod tests {
         assert_eq!(
             wave.ordered
                 .into_iter()
-                .map(|((priority, _), (url, _))| (priority, url))
+                .map(|(((_, priority), _), (url, _))| (priority, url))
                 .collect::<Vec<_>>(),
             [
                 (Content, base.join("/guide").unwrap().to_string()),
@@ -2582,6 +2783,7 @@ mod tests {
         let auth = CanonicalOrigin::from_url(&base).unwrap();
         for pin in [None, Some(&auth)] {
             let policy = DiscoveryPolicy {
+                focus: LinkFocus::default(),
                 origin: get_origin(&base),
                 authorized_seed_origin: pin,
                 path_filter: None,
@@ -2621,7 +2823,7 @@ mod tests {
         for n in (0..250).chain(0..5) {
             let url = Url::parse(&format!("https://example.org/docs/{n}")).unwrap();
             let norm = normalize_crawl_url(&url);
-            discovery.record_page(url, norm, 100, None);
+            discovery.record_page(url, norm, 100, None, Reverse(0));
         }
         assert_eq!(discovery.page_urls.len(), 100);
         assert_eq!(discovery.matches.len(), 250);
@@ -2645,6 +2847,7 @@ mod tests {
     #[test]
     fn filtered_map_uses_fragment_free_links_and_rejects_failed_sitemaps() {
         let policy = DiscoveryPolicy {
+            focus: LinkFocus::default(),
             origin: "https://example.org".into(),
             authorized_seed_origin: None,
             path_filter: Some("/docs/"),
@@ -2668,8 +2871,11 @@ mod tests {
             &mut discovered,
             &mut queue,
         );
-        assert_eq!(discovered, ["https://example.org/docs/a"]);
-        assert_eq!(queue.pop_front(), Some((discovered[0].clone(), 1)));
+        assert_eq!(
+            discovered,
+            [(Reverse(0), "https://example.org/docs/a".to_string())]
+        );
+        assert_eq!(queue.pop_front(), Some((discovered[0].1.clone(), 1)));
         assert!(queue.is_empty());
         assert!(parse_sitemap_response(404, b"<urlset/>", None).is_none());
         assert!(parse_sitemap_response(200, b"<html/>", None).is_none());

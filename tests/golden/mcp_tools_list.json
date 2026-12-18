@@ -371,7 +371,7 @@
           "type": "integer"
         },
         "focus": {
-          "description": "BM25 query per page.",
+          "description": "Rank links by query and focus each page.",
           "pattern": "\\S",
           "type": "string"
         },
@@ -448,6 +448,11 @@
     "description": "Map site URLs.",
     "inputSchema": {
       "properties": {
+        "focus": {
+          "description": "Rank destinations by link label and URL path before applying the limit.",
+          "pattern": "\\S",
+          "type": "string"
+        },
         "limit": {
           "default": 100,
           "description": "URL count.",
