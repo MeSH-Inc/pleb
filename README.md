@@ -75,9 +75,11 @@ pleb auth init-web-bot-auth --agent https://bot.example.com
 pleb crawl https://docs.example.com --depth 2 --max-pages 10
 ```
 
-**Find a primary source.** Start with `pleb search -n 3 "question"`. Add `--site docs.example.org/api` when you know the publisher and path. SearXNG applies that filter before counting results from its returned page. Check the selected page’s final URL, edition and supporting passage before citing. If two links look identical, read both and compare the edition printed on each page.
+**Find a primary source.** Start with `pleb search -n 3 "question"`. Add `--site docs.example.org/api` when you know the publisher and path. SearXNG applies that filter before counting results from its returned page. Check the selected page’s final URL, edition and supporting passage before citing.
 
-For a known site, try `pleb map https://docs.example.org --focus "submit_job v5.1" -n 3 --max-attempts 1`, then fetch the best candidate. To read the seed and one linked page directly, use `pleb crawl https://docs.example.org --focus "submit_job v5.1" --depth 1 --max-pages 2 --max-attempts 2`. MCP accepts `focus` on both `pleb_map` and `pleb_crawl`.
+For a known site, try `pleb map https://docs.example.org --focus "submit_job v5.1" -n 3 --max-attempts 1`, then inspect the leading candidates. To read the seed and one linked page directly, use `pleb crawl https://docs.example.org --focus "submit_job v5.1" --depth 1 --max-pages 2 --max-attempts 2`. MCP accepts `focus` on both `pleb_map` and `pleb_crawl`.
+
+**When editions compete**, start with `pleb map URL --focus 'Refund window v3.2' -n 2 --max-attempts 1 --json`. If `focus_tie` reports two candidates, fetch both with the same focus. A one-call alternative is `pleb crawl URL --focus 'Refund window v3.2' --depth 1 --max-pages 3 --max-attempts 3 --json`. Check each page’s heading, rule and exceptions together. If the same edition gives conflicting answers, preserve both sources and report the conflict.
 
 OpenAPI 3.x and Swagger 2.0 JSON render as operation sections with parameters, request bodies, response schemas, and an index. Use `--section "GET /pets"` to read one operation.
 
@@ -92,6 +94,8 @@ If a section is truncated before the passage you need, try a distinctive literal
 A raw download can contain a login page. Before importing it as evidence, check the parsed response and compare the file's SHA-256 with the acquisition digest. A local import records the bytes you supplied, without independently authenticating their remote origin.
 
 `content_outcome` describes acquisition. On focused reads `focus_outcome` describes retrieval. `ranked` means relevant content was selected, `no_match` can return a prefix, and `missing_literal` warns that a requested identifier, version or double-quoted phrase was absent from the excerpt. Verify the passage before citing it.
+
+For a query naming one numbered version such as `v3.2`, `edition_conflict` warns when the excerpt mentions it but the page title or leading level-one Markdown heading names a different version. A cross-reference can cause this. Check the source before applying the rule. Pleb does not infer which edition is current.
 
 **Compare sources under one budget.** Run `pleb fetch URL1 URL2 --focus 'method version error' --max-bytes 1600 --jsonl`. The cap applies to each URL. Count the whole response, including metadata, and reserve room for one follow-up. Keep the claim and its exception tied to the same source and method.
 
@@ -132,7 +136,7 @@ Replace the sample snapshot IDs with IDs from capture, import, or list. Run `ple
 
 The recorded corpus benchmark (`cargo run --release --example corpus_benchmark`) covered `49` contracts. Across its `43` extractable fixtures, pleb reduced payload size by `70.2%` (`48,578` → `14,480` bytes) at `53.6 us` mean release latency (`20.11 MiB/s`). The benchmark also correctly classified all `6` challenge, login, and JavaScript-shell fixtures. [Benchmark example](examples/corpus_benchmark.rs)
 
-The full corpus evaluation covers `183` contracts (`176` on-disk fixtures and `7` inline scorecard cases). Detected login and cookie walls stop with exit code `2` and no browser retry. [Fallback recovery checks](bench/task_eval/README.md#fallback-recovery) cover partially loaded pages and static controls. Active CAPTCHA and bot challenges fail fast with exit code `2`, a typed `block_reason`, and zero evasion scripts. [Corpus evaluation](tests/corpus_evaluation.rs) · [Benchmark methodology](README-FULL.md#benchmarks) · [Comparison with alternatives](README-FULL.md#comparison-with-alternatives)
+The full corpus evaluation covers `184` contracts (`177` on-disk fixtures and `7` inline scorecard cases). Detected login and cookie walls stop with exit code `2` and no browser retry. [Fallback recovery checks](bench/task_eval/README.md#fallback-recovery) cover partially loaded pages and static controls. Active CAPTCHA and bot challenges fail fast with exit code `2`, a typed `block_reason`, and zero evasion scripts. [Corpus evaluation](tests/corpus_evaluation.rs) · [Benchmark methodology](README-FULL.md#benchmarks) · [Comparison with alternatives](README-FULL.md#comparison-with-alternatives)
 
 ## Documentation
 

@@ -458,6 +458,8 @@ A raw download can contain a login page. Before importing it as evidence, check 
 
 `content_outcome` describes acquisition. On focused reads `focus_outcome` describes retrieval. `ranked` means relevant content was selected, `no_match` can return a prefix, and `missing_literal` warns that a requested identifier, version or double-quoted phrase was absent from the excerpt. Verify the passage before citing it.
 
+For a query naming one numbered version such as `v3.2`, `edition_conflict` warns when the excerpt mentions it but the page title or leading level-one Markdown heading names a different version. A cross-reference can cause this. Check the source before applying the rule. Pleb does not infer which edition is current.
+
 **Compare sources under one budget.** Run `pleb fetch URL1 URL2 --focus 'method version error' --max-bytes 1600 --jsonl`. The cap applies to each URL. Count the whole response, including metadata, and reserve room for one follow-up. Keep the claim and its exception tied to the same source and method.
 
 For a public Markdown excerpt with `missing_literal`, `focus_section` can identify a unique heading for an omitted literal. Copy the selector exactly, including leading zeros. Reopen that row with `pleb fetch URL --section '#5' --expect-sha256 DIGEST --max-bytes 1800 --json`, substituting its selector and `acquired_sha256`. Keep the same scope and verify the final URL, section match and passage before citing. MCP takes per-item `focus` and `max_bytes` in `requests`, then a separate single-URL call with `sections` and `expected_sha256`. The hint triggers no requests. A missing hint does not establish absence.
@@ -607,11 +609,17 @@ pleb auth export | gh secret set PLEB_CREDENTIALS  # pipe straight into a secret
 
 ## Crawl and Map
 
-**Find a primary source.** Start with `pleb search -n 3 "question"`. Add `--site docs.example.org/api` when you know the publisher and path. SearXNG applies that filter before counting results from its returned page. Check the selected page’s final URL, edition and supporting passage before citing. If two links look identical, read both and compare the edition printed on each page.
+**Find a primary source.** Start with `pleb search -n 3 "question"`. Add `--site docs.example.org/api` when you know the publisher and path. SearXNG applies that filter before counting results from its returned page. Check the selected page’s final URL, edition and supporting passage before citing.
 
-For a known site, try `pleb map https://docs.example.org --focus "submit_job v5.1" -n 3 --max-attempts 1`, then fetch the best candidate. To read the seed and one linked page directly, use `pleb crawl https://docs.example.org --focus "submit_job v5.1" --depth 1 --max-pages 2 --max-attempts 2`. MCP accepts `focus` on both `pleb_map` and `pleb_crawl`.
+For a known site, try `pleb map https://docs.example.org --focus "submit_job v5.1" -n 3 --max-attempts 1`, then inspect the leading candidates. To read the seed and one linked page directly, use `pleb crawl https://docs.example.org --focus "submit_job v5.1" --depth 1 --max-pages 2 --max-attempts 2`. MCP accepts `focus` on both `pleb_map` and `pleb_crawl`.
+
+**When editions compete**, start with `pleb map URL --focus 'Refund window v3.2' -n 2 --max-attempts 1 --json`. If `focus_tie` reports two candidates, fetch both with the same focus. A one-call alternative is `pleb crawl URL --focus 'Refund window v3.2' --depth 1 --max-pages 3 --max-attempts 3 --json`. Check each page’s heading, rule and exceptions together. If the same edition gives conflicting answers, preserve both sources and report the conflict.
 
 A focused map ranks destinations by distinct query terms in link labels and URL paths. It excludes the seed from the result slots. Sitemap URLs can use labels from the seed. Ranking is limited to links discovered and sitemaps already read under the traversal limits. Use `--no-sitemap` to follow the page’s links directly. Ordinary maps retain their lexical output order. A focused crawl prioritizes matching links at each depth, then uses the same query to select passages on each fetched page. A rank alone establishes neither authority nor freshness.
+
+CLI JSON and MCP structured results include `focus_tie` when distinct destinations share the best observed link score. `candidates` counts tied links before the result cutoff, even with `-n 1`. `matched_terms` can be zero. Crawl reports the first tied level it processes in `depth`. A tie changes neither traversal limits nor request counts. If the count exceeds your budget, narrow the query or leave the edition unresolved. Link order and unvisited links cannot establish authority.
+
+When an HTML link’s `aria-label` or `title` expands its complete visible text, discovery can use the longer label. Numbered versions such as `v3.2` count as one term. The conflict check recognizes explicit `v` or `V` followed by dot-separated integers. It skips comparisons requesting multiple versions and makes no date or freshness inference. `missing_literal` and `no_match` take precedence. Check the displayed version even when no warning appears.
 
 Both `pleb crawl` and `pleb map` respect `robots.txt` by default (pass `--robots ignore` to override; when `robots.txt` enforcement is active, `pleb` follows RFC 9309 strictly: `2xx` parses up to `512 KiB`, `4xx` except `429` allows, and `429`/`5xx`/network errors fail closed without poisoning the cache) and share unified origin/path/leaf discovery, canonical alias deduplication, anonymous `<state_dir>/page-cache/` reuse, explicit pre-dispatch attempt budgets, and deterministic `stop_reason` reporting:
 

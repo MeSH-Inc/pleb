@@ -1290,6 +1290,20 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
                           <a href=\"/broken-child\">Broken Child</a>\
                           </main></body></html>",
                     ),
+                    "/docs/start" => ok_resp(
+                        "text/html",
+                        br#"<main><h1>Manual</h1><p><a href="/docs/editions">All policies</a></p></main>"#,
+                    ),
+                    "/docs/editions" => ok_resp(
+                        "text/html",
+                        br#"<main><h1>Manual</h1><p>Choose a policy.</p>
+                           <p><a href="/docs/81">Refund window</a></p>
+                           <p><a href="/docs/81#notes">Refund window</a></p>
+                           <p><a href="/docs/13">Refund window</a></p>
+                           <p><a href="/outside">Refund window v3.2</a></p></main>"#,
+                    ),
+                    "/docs/81" => ok_resp("text/html", b"<h1>Refund window v3.1</h1><p>Claims expire in 30 days. See v3.2 for the new rules.</p>"),
+                    "/docs/13" => ok_resp("text/html", b"<h1>Refund window v3.2</h1><p>Claims expire in 14 days. Excludes gift cards.</p>"),
                     "/focus-index" => ok_resp(
                         "text/html; charset=utf-8",
                         br#"<main><h1>Guide index</h1><p>Choose a topic for further information.</p>
@@ -1555,11 +1569,86 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
         assert_eq!(response["result"]["isError"], false, "{response}");
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains(evidence), "{name}: {text}");
+        assert!(!text.contains("tied for the best focus score"));
         assert!(
             !text.contains("/broken-child (kind=http_error"),
             "{name}: {text}"
         );
     }
+
+    let init = send_rpc(
+        &mut writer,
+        &mut reader,
+        &initialize_request(406, "2025-06-18"),
+    )
+    .await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    for (id, name, mut arguments) in [
+        (
+            407,
+            "pleb_map",
+            json!({"no_sitemap": true, "max_attempts": 1, "limit": 1}),
+        ),
+        (
+            408,
+            "pleb_crawl",
+            json!({"depth": 1, "max_attempts": 3, "max_pages": 3}),
+        ),
+    ] {
+        arguments["url"] = json!(format!("{base}/docs/editions"));
+        arguments["path_filter"] = json!("/docs/");
+        arguments["focus"] = json!("Refund window v3.2");
+        arguments["robots"] = json!("ignore");
+        let response = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        )
+        .await;
+        let result = &response["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("2 destinations tied"), "{response}");
+        let data = &result["structuredContent"];
+        assert_eq!(data["focus_tie"]["candidates"], 2, "{response}");
+        assert_eq!(data["focus_tie"]["matched_terms"], 2);
+        if name == "pleb_map" {
+            assert_eq!(data["urls"].as_array().unwrap().len(), 1);
+            assert_eq!(data["pages_attempted"], 1);
+        } else {
+            assert_eq!(data["focus_tie"]["depth"], 1);
+            assert_eq!(
+                data["pages"][1]["focus_outcome"], "edition_conflict",
+                "{response}"
+            );
+            assert_eq!(data["pages"][2]["focus_outcome"], "ranked");
+            assert!(text.contains("14 days. Excludes gift cards."));
+            assert!(text.contains("different version"));
+        }
+    }
+
+    // One earlier index URL must not crowd the second edition out of a two-slot list.
+    let nested = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0", "id": 409, "method": "tools/call",
+            "params": {"name": "pleb_map", "arguments": {
+                "url": format!("{base}/docs/start"), "path_filter": "/docs/",
+                "focus": "Refund window v3.2", "no_sitemap": true, "robots": "ignore",
+                "limit": 2, "max_attempts": 2
+            }}
+        }),
+    )
+    .await;
+    let data = &nested["result"]["structuredContent"];
+    assert_eq!(data["focus_tie"]["candidates"], 2, "{nested}");
+    assert_eq!(
+        data["urls"],
+        json!([format!("{base}/docs/81"), format!("{base}/docs/13")])
+    );
 
     server.abort();
     drop(writer);

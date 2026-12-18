@@ -1829,17 +1829,51 @@ fn extract_query_literals(query: &str) -> (Vec<String>, Vec<String>) {
                 let token = word
                     .trim_matches(['`', ',', ';', ':', '(', ')', '[', ']', '?', '!'])
                     .trim_end_matches('.');
-                if atomic_identifier(token)
-                    || token
-                        .strip_prefix('v')
-                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-                {
+                if atomic_identifier(token) || numbered_version(token) {
                     push_literal(token, false);
                 }
             }
         }
     }
     (quoted_phrases, literals)
+}
+
+// Only explicit vN[.N...] labels. Years, dates and ordinary decimals have
+// other meanings. Never infer an edition from a URL or the highest number.
+fn numbered_version(token: &str) -> bool {
+    token.strip_prefix(['v', 'V']).is_some_and(|version| {
+        version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn versions(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | '-' | '+'))
+        .map(|s| s.trim_end_matches('.'))
+        .filter(|s| numbered_version(s))
+}
+
+// A changelog or link to the new edition can make a stale page rank.
+// Check the original page heading even if focus removed it from the excerpt.
+fn conflicting_edition(query: &str, title: Option<&str>, markdown: Option<&str>) -> bool {
+    let mut requested = versions(query);
+    let Some(target) = requested.next() else {
+        return false;
+    };
+    if requested.any(|other| !target.eq_ignore_ascii_case(other)) {
+        return false;
+    }
+    let conflicts = |label: &str| {
+        let mut labels = versions(label).peekable();
+        labels.peek().is_some() && !labels.any(|v| target.eq_ignore_ascii_case(v))
+    };
+    title.is_some_and(conflicts)
+        || markdown.is_some_and(|text| {
+            heading_boundaries(text).next().is_some_and(|heading| {
+                heading.level == 1 && conflicts(&normalize_heading_label(&heading.label))
+            })
+        })
 }
 
 struct SectionPatternHits {
@@ -2155,6 +2189,18 @@ pub(super) fn annotate_with_whole_doc(
     };
     literals = missing_in(excerpt, &literals);
     if literals.is_empty() {
+        if conflicting_edition(
+            query,
+            doc.title.as_deref(),
+            is_markdown.then_some(pre_projection.unwrap_or(&doc.content)),
+        ) {
+            doc.focus_outcome = Some(FocusOutcome::EditionConflict);
+            let warning = "The page title or first heading names a different version. Check which edition the passage applies to before citing.";
+            doc.warning = Some(match doc.warning.take() {
+                Some(prev) => format!("{prev} {warning}"),
+                None => warning.to_owned(),
+            });
+        }
         return;
     }
     doc.focus_outcome = Some(FocusOutcome::MissingLiteral);
@@ -3885,7 +3931,7 @@ fn literal_span_in(text: &str, folded: &str, ascii: bool, phrase: &str) -> Optio
         }
         let before = &text[..start];
         let after = &text[end..];
-        let dotted_neighbor = phrase.contains('.')
+        let dotted_neighbor = (phrase.contains('.') || numbered_version(phrase))
             && ((phrase.starts_with(|c: char| c.is_ascii_digit()) && before.ends_with(['-', '+']))
                 || (check_left
                     && before
@@ -5016,6 +5062,11 @@ fn emit_identifier_tokens(
         );
     }
 
+    // A version is one anchor. Giving v3.1 partial credit for v3.2 would
+    // put a known different edition ahead of a link with no edition label.
+    if identifier.contains('.') && numbered_version(identifier) {
+        return;
+    }
     // Keep dotted components intact even when all of their numeric parts
     // are too short to index independently.
     if identifier.contains('.') && identifier.contains(['/', '=', ':']) {
@@ -6260,6 +6311,66 @@ fn collapsed_headings_are_not_literal_evidence() {
         false,
     );
     assert_eq!(doc.focus_outcome, Some(super::FocusOutcome::MissingLiteral));
+}
+
+#[test]
+fn edition_conflicts_use_the_original_title_or_heading_not_a_body_cross_reference() {
+    use super::{ExtractOptions, ExtractedDocument, FocusOutcome::*};
+    let check = |query: &str, title, source: &str, excerpt: &str| {
+        let mut doc = ExtractedDocument::plain(title, excerpt.to_owned(), false);
+        annotate_with_whole_doc(
+            &mut doc,
+            &ExtractOptions {
+                focus: Some(query.into()),
+                ..Default::default()
+            },
+            false,
+            Some(source),
+            true,
+            true,
+        );
+        if doc.focus_outcome == Some(EditionConflict) {
+            assert!(doc
+                .warning
+                .as_deref()
+                .unwrap()
+                .contains("different version"));
+        }
+        doc.focus_outcome.unwrap()
+    };
+    let stale = "# Refund window **v3.1**\n\n30 days. See v3.2 for the new rules.";
+    assert_eq!(
+        check("refund V3.2?", None, stale, "See v3.2 for the new rules."),
+        EditionConflict
+    );
+    assert_eq!(
+        check(
+            "refund v3.2",
+            Some("Billing v3.1".into()),
+            "See v3.2",
+            "See v3.2"
+        ),
+        EditionConflict
+    );
+    assert_eq!(check("refund v3.2", None, stale, "30 days"), MissingLiteral);
+    assert_eq!(check("refund v3", None, stale, stale), MissingLiteral);
+    assert_eq!(
+        check("refund v3.2", None, "# v3.2\n\nOld v3.1 rules", "v3.2"),
+        Ranked
+    );
+    assert_eq!(
+        check("refund v3.2", None, "# [Refund](/v3.1)\n\nv3.2", "v3.2"),
+        Ranked
+    );
+    assert_eq!(
+        check("refund v3.2", None, "# Refund 2023\n\nv3.2", "v3.2"),
+        Ranked
+    );
+    assert_eq!(check("v3.1 vs v3.2", None, stale, stale), Ranked);
+    assert_eq!(
+        check("refund v3.2", None, "# v3.1 and v3.2", "v3.2"),
+        Ranked
+    );
 }
 
 #[test]

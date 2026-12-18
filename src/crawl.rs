@@ -219,6 +219,8 @@ pub struct CrawlFailure {
 #[derive(Debug, Clone, Serialize)]
 pub struct CrawlResult {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_tie: Option<FocusTie>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path_filter_hint: Option<String>,
     pub pages: Vec<CrawlPage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,6 +246,39 @@ pub struct CrawlResult {
 
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
+}
+
+/// Distinct destinations sharing the best observed link score before tie breaks.
+/// Maps report the overall tie, crawls the first tied breadth-first level.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct FocusTie {
+    pub candidates: usize,
+    pub matched_terms: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+}
+
+impl FocusTie {
+    fn observe(&mut self, Reverse(score): Reverse<usize>) {
+        if score > self.matched_terms {
+            self.matched_terms = score;
+            self.candidates = 0;
+        }
+        if score == self.matched_terms {
+            self.candidates += 1;
+        }
+    }
+
+    fn report(self) -> Option<Self> {
+        (self.candidates > 1).then_some(self)
+    }
+
+    pub(crate) fn cue(self) -> String {
+        let depth = self
+            .depth
+            .map_or_else(String::new, |d| format!(" at depth {d}"));
+        format!("{} destinations tied for the best focus score{depth}. Compare their editions and passages before citing.", self.candidates)
+    }
 }
 
 struct FetchedCrawlPage {
@@ -490,6 +525,7 @@ fn empty_crawl_result(
     start: Instant,
 ) -> CrawlResult {
     CrawlResult {
+        focus_tie: None,
         path_filter_hint: None,
         pages: Vec::new(),
         seed_final_origin: None,
@@ -691,6 +727,7 @@ async fn crawl_inner(
     let mut next_dispatch_at = tokio::time::Instant::now() + polite_spacing;
     let mut depth: u32 = 1;
     let mut next_wave_remaining: usize = 0;
+    let mut focus_tie = None;
 
     while depth <= options.max_depth
         && collected.len() < max_pages
@@ -699,6 +736,19 @@ async fn crawl_inner(
         && !current_wave.ordered.is_empty()
     {
         // Stable across parents. Break equal relevance by landmark, then discovery order.
+        if policy.focus.active() && focus_tie.is_none() {
+            let mut best = FocusTie {
+                depth: Some(depth),
+                ..Default::default()
+            };
+            for &((rank, _), _) in current_wave.ordered.keys() {
+                if rank.0 < best.matched_terms {
+                    break;
+                }
+                best.observe(rank);
+            }
+            focus_tie = best.report();
+        }
         visited.extend(current_wave.positions.drain().map(|(norm, _)| norm));
         let enqueue_next_depth = depth < options.max_depth;
         let mut reserved_slots = collected.len();
@@ -869,6 +919,7 @@ async fn crawl_inner(
     };
 
     Ok(CrawlResult {
+        focus_tie,
         path_filter_hint: options
             .path_filter
             .as_deref()
@@ -1194,6 +1245,10 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
         out.push_str(hint);
         out.push('\n');
     }
+    if let Some(tie) = result.focus_tie {
+        out.push_str(&tie.cue());
+        out.push('\n');
+    }
     const REPORT_LIMIT: usize = 100_000;
     const OMISSION_RESERVE: usize = 256;
     out.truncate(extract::floor_char_boundary(
@@ -1327,6 +1382,8 @@ pub struct PrefixCount {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MapResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_tie: Option<FocusTie>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prefix_counts: Vec<PrefixCount>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1409,6 +1466,7 @@ async fn map_inner(
 
     if limit == 0 {
         return Ok(MapResult {
+            focus_tie: None,
             prefix_counts: Vec::new(),
             path_filter_hint: None,
             urls: Vec::new(),
@@ -1590,6 +1648,7 @@ async fn map_inner(
             &mut queued_or_expanded,
             &mut leaves,
             &mut discovered,
+            &mut discovery.overflow,
             &mut queue,
         );
     }
@@ -1689,17 +1748,34 @@ async fn map_inner(
             &mut queued_or_expanded,
             &mut leaves,
             &mut discovered,
+            &mut discovery.overflow,
             &mut queue,
         );
     }
 
     // URLs added by later parents can outrank earlier ones. Preserve
     // discovery order on ties, and lexical order for ordinary maps.
-    if policy.focus.active() {
+    let focus_tie = if policy.focus.active() {
         discovered.sort_by_key(|(rank, _)| *rank);
+        // Add the final list only after failures and redirect aliases have
+        // been removed. The overflow holds scores, never extra URLs.
+        for &(rank, _) in &discovered {
+            discovery.overflow.observe(rank);
+        }
+        if discovered.len() > limit {
+            discovered.truncate(limit);
+            if from_sitemap > 0 {
+                from_sitemap = discovered
+                    .iter()
+                    .filter(|(_, url)| discovery.matches.contains(&normalize_url(url)))
+                    .count();
+            }
+        }
+        discovery.overflow.report()
     } else {
         discovered.sort();
-    }
+        None
+    };
     let discovered: Vec<_> = discovered.into_iter().map(|(_, url)| url).collect();
 
     let stop_reason = if discovered.len() >= limit {
@@ -1719,6 +1795,7 @@ async fn map_inner(
         ctx.is_authenticated(),
     );
     Ok(MapResult {
+        focus_tie,
         prefix_counts: if stop_reason != TraversalStopReason::FrontierExhausted {
             discovery.combined_prefixes(&discovered, policy.path_filter)
         } else {
@@ -1753,12 +1830,18 @@ fn admit_map_links(
     queued_or_expanded: &mut HashSet<String>,
     leaves: &mut LeafInventory,
     discovered: &mut Vec<RankedUrl>,
+    overflow: &mut FocusTie,
     queue: &mut VecDeque<(String, u32)>,
 ) {
     let child_depth = parent_depth.saturating_add(1);
-    if policy.focus.active() {
+    // Let this parent's best K compete with earlier destinations. A weak
+    // index link must not displace one of two stronger, tied children.
+    let admission_limit = if policy.focus.active() {
         links.sort_by_cached_key(|(url, title, _)| policy.focus.rank(url, title.as_deref()));
-    }
+        discovered.len().saturating_add(limit)
+    } else {
+        limit
+    };
     for (mut link, title, _) in links {
         link.set_fragment(None);
         match policy.classify_candidate(&link) {
@@ -1776,10 +1859,20 @@ fn admit_map_links(
                 );
             }
             CandidateKind::Page(norm) => {
-                if discovered.len() < limit && listed_urls.insert(norm.clone()) {
-                    discovered.push((policy.focus.rank(&link, title.as_deref()), link.to_string()));
+                if !listed_urls.contains(&norm) {
+                    let rank = policy.focus.rank(&link, title.as_deref());
+                    if discovered.len() >= admission_limit {
+                        // Navigation links are distinct per parent. Once full,
+                        // the traversal visits no further parents.
+                        if policy.focus.active() {
+                            overflow.observe(rank);
+                        }
+                        continue;
+                    }
+                    listed_urls.insert(norm.clone());
+                    discovered.push((rank, link.to_string()));
                 }
-                if listed_urls.contains(&norm) && queued_or_expanded.insert(norm) {
+                if queued_or_expanded.insert(norm) {
                     queue.push_back((link.to_string(), child_depth));
                 }
             }
@@ -1984,6 +2077,10 @@ pub fn format_map_output(result: &MapResult, host: &str) -> String {
         out.push('\n');
         out.push_str(&cue);
     }
+    if let Some(tie) = result.focus_tie {
+        out.push('\n');
+        out.push_str(&tie.cue());
+    }
     out.push_str("\n\n");
 
     for url in &result.urls {
@@ -2013,6 +2110,7 @@ enum ParsedSitemap {
 
 #[derive(Default)]
 struct SitemapDiscovery {
+    overflow: FocusTie,
     prefixes: PrefixBuckets,
     incomplete: bool,
     matches: HashSet<String>,
@@ -2061,8 +2159,11 @@ impl SitemapDiscovery {
             {
                 self.page_urls.insert(key, url.into());
                 if self.page_urls.len() > limit {
-                    self.page_urls.pop_last();
+                    let ((evicted, _), _) = self.page_urls.pop_last().unwrap();
+                    self.overflow.observe(evicted);
                 }
+            } else {
+                self.overflow.observe(rank);
             }
         }
     }
@@ -2648,7 +2749,9 @@ mod tests {
         let repeated = score("https://example.org/refund", "Refund refund refund");
         assert_eq!(repeated, 1);
         let older = score("https://example.org/v3.1", "Refund window");
-        assert!(older > repeated);
+        assert_eq!(older, score("https://example.org/13", "Refund window"));
+        assert_eq!(older, 2);
+        assert_eq!(score("https://example.org/v3.20", "Refund window"), older);
         assert!(score("https://example.org/v3.2/refund%20window", "Details") > older);
     }
 
@@ -2869,6 +2972,7 @@ mod tests {
             &mut HashSet::new(),
             &mut LeafInventory::new(100),
             &mut discovered,
+            &mut FocusTie::default(),
             &mut queue,
         );
         assert_eq!(

@@ -934,6 +934,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         error: "404".into(),
     };
     let crawl = serialized(CrawlResult {
+        focus_tie: None,
         path_filter_hint: None,
         seed_final_origin: Some("https://example.com".into()),
         pages: vec![CrawlPage {
@@ -987,6 +988,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             prefix: "/docs/".into(),
             count: 3,
         }],
+        focus_tie: None,
         path_filter_hint: None,
         urls: vec![FINAL_URL.into()],
         timing_ms: 3,

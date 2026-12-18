@@ -296,6 +296,8 @@ pub struct FeedBoundary {
 #[serde(rename_all = "snake_case")]
 pub enum FocusOutcome {
     Ranked,
+    /// The excerpt mentions the requested version but a title names a different one.
+    EditionConflict,
     MissingLiteral,
     NoMatch,
 }

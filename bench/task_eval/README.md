@@ -166,3 +166,14 @@ uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/
 - **Crawl** starts on the same index and can read one child at depth one. The first two calls for map and crawl are typically robots.txt and the seed. The server counts actual HTTP GETs, including robots and sitemap requests. Provider requests are reported separately.
 
 Token costs include stdout and stderr of all workflow calls, even for misses. A separate stats read checks provider counts and credits against the fixture server after the workflow. Sum all costs including failures and divide by the number of supported cases. A zero-credit unmetered fixture cannot estimate a paid provider’s cost or ranking quality. The four tasks test routing and evidence delivery. General authority detection remains unmeasured. When replaying an existing binary, compare the same case, order, input hash and tokenizer. Candidate runs fail if any search, focused map or focused crawl misses.
+
+## Ambiguous sources and editions
+
+```bash
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/editions.py --pleb-bin "$BASE" --baseline
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/editions.py --pleb-bin "$CANDIDATE"
+```
+
+The same ten scenarios run in both link orders under 2,000 output tokens, including stderr. The one-slot map checks for either the correct distinguishable link or an explicit tie. It never reads the child and earns no passage credit. The two-slot map reader fetches both links only when the map reports a tie. The crawl can read the seed and two children. The reader accepts a single `ranked` page. The independent judge requires the intended final URL, complete status, byte digest, edition, rule and exception.
+
+Report the eight answerable scenarios separately from two controls. When both archived pages mention an unavailable edition, both must flag the version conflict. When two pages print the same edition with different rules, both must survive for comparison. Neither control earns credit for a single answer. These cases measure what a bounded reader can observe. The harness makes no claim about independent publishers or real-world freshness.

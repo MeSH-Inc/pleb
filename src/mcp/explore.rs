@@ -194,6 +194,9 @@ pub(super) fn format_mcp_crawl_output(
         if result.remaining_frontier > 0 {
             let _ = write!(text, " | Remaining-Frontier: {}", result.remaining_frontier);
         }
+        if let Some(tie) = result.focus_tie {
+            let _ = write!(text, "\n{}", tie.cue());
+        }
         if let Some(hint) = &result.path_filter_hint {
             let _ = write!(text, "\n{}", clamp_meta_field(hint, 512));
         }
@@ -246,6 +249,8 @@ pub(super) fn format_mcp_crawl_output(
                     "url": page.url, "status_code": page.status_code, "depth": page.depth,
                     "content_bytes": bytes, "acquired_sha256": page.acquired_sha256,
                 });
+                set_optional(&mut entry, "focus_outcome", page.focus_outcome);
+                set_optional(&mut entry, "focus_section", page.focus_section.as_ref());
                 if headers {
                     set_optional(&mut entry, "requested_url", page.requested_url.as_ref());
                     set_optional(&mut entry, "title", page.title.as_ref());
@@ -288,6 +293,7 @@ pub(super) fn format_mcp_crawl_output(
                 "pages_attempted": result.pages_attempted, "truncated": truncated, "pages": retained,
                 "document_leaves": &result.document_leaves[..leaves], "failed_pages": &result.failed_pages[..failures],
             });
+            set_optional(&mut metadata, "focus_tie", result.focus_tie);
             set_optional(&mut metadata, "seed_final_origin", seed_origin.as_ref());
             set_optional(&mut metadata,"path_filter_hint",result.path_filter_hint.as_deref().map(|s|clamp_meta_field(s,512)));
             set_omission(&mut metadata, "traversal_omitted_leaves", result.omitted_document_leaves);
@@ -345,6 +351,10 @@ pub(super) fn format_structured_map(
             "truncated": result.stop_reason != crawl::TraversalStopReason::FrontierExhausted
                 || urls < total || leaves < total_leaves || failures < total_failures || result.omitted_document_leaves > 0,
         });
+        if let Some(tie) = result.focus_tie {
+            let _ = write!(text, "\n{}", tie.cue());
+            metadata["focus_tie"] = json!(tie);
+        }
         if result.sitemap_incomplete {
             metadata["sitemap_incomplete"] = json!(true);
         }
@@ -431,6 +441,9 @@ pub(super) fn format_mcp_map_output(
         result.stop_reason.as_str(),
         result.timing_ms
     );
+    if let Some(tie) = result.focus_tie {
+        summary.push_str(&format!("\n{}", tie.cue()));
+    }
     if let Some(cue) = result.sitemap_cue() {
         summary.push_str(&format!("\n{cue}"));
     }

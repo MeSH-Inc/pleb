@@ -670,7 +670,8 @@ fn output_definitions() -> Value {
     let error_optional = json!({"block_reason": reference("BlockReason")});
 
     let focus_section = json!({"type": "string", "pattern": "^#0*[1-9][0-9]*$"});
-    let focus_outcome = json!({"enum": ["ranked", "missing_literal", "no_match"]});
+    let focus_outcome =
+        json!({"enum": ["ranked", "edition_conflict", "missing_literal", "no_match"]});
     let discovery = json!({
         "author": string,
         "published_date": string,
@@ -707,7 +708,15 @@ fn output_definitions() -> Value {
     let mut extract_optional = discovery;
     extract_optional["url"] = string.clone();
     extract_optional["content"] = string.clone();
+    let focus_tie = object(
+        json!({
+            "candidates": {"type": "integer", "minimum": 2},
+            "matched_terms": count,
+        }),
+        json!({"depth": positive_count}),
+    );
     let traversal_optional = json!({
+        "focus_tie": focus_tie,
         "document_leaves": nonempty_array(reference("DiscoveredDocumentLeaf")),
         "failed_pages": nonempty_array(reference("CrawlFailure")),
         "omitted_document_leaves": positive_count, "sitemaps_fetched": positive_count,
@@ -805,6 +814,7 @@ fn output_definitions() -> Value {
         "failed_pages": array(reference("CrawlFailure")),
     });
     let mcp_traversal_optional = json!({
+        "focus_tie": focus_tie,
         "seed_final_origin": string, "traversal_omitted_leaves": positive_count,
         "wire_omitted_leaves": positive_count, "wire_omitted_failures": positive_count,
     });
@@ -847,6 +857,7 @@ fn output_definitions() -> Value {
         }), json!({
             "requested_url": string, "title": string, "alias_urls": nonempty_strings,
             "omitted_urls": positive_count,
+            "focus_outcome": focus_outcome, "focus_section": focus_section,
         })),
         "McpMap": object(mcp_map_required, mcp_map_optional),
     });

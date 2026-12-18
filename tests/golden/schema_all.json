@@ -433,6 +433,7 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
+                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -509,6 +510,27 @@
                   },
                   "minItems": 1,
                   "type": "array"
+                },
+                "focus_tie": {
+                  "properties": {
+                    "candidates": {
+                      "minimum": 2,
+                      "type": "integer"
+                    },
+                    "depth": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "matched_terms": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "candidates",
+                    "matched_terms"
+                  ],
+                  "type": "object"
                 },
                 "omitted_document_leaves": {
                   "minimum": 1,
@@ -685,6 +707,27 @@
                   },
                   "type": "array"
                 },
+                "focus_tie": {
+                  "properties": {
+                    "candidates": {
+                      "minimum": 2,
+                      "type": "integer"
+                    },
+                    "depth": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "matched_terms": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "candidates",
+                    "matched_terms"
+                  ],
+                  "type": "object"
+                },
                 "pages": {
                   "items": {
                     "$ref": "#/$defs/McpCrawlPage"
@@ -763,6 +806,18 @@
                 "depth": {
                   "minimum": 0,
                   "type": "integer"
+                },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "edition_conflict",
+                    "missing_literal",
+                    "no_match"
+                  ]
+                },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "omitted_urls": {
                   "minimum": 1,
@@ -5523,6 +5578,7 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
+                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -5892,6 +5948,7 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
+                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -8038,6 +8095,7 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
+                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -8414,6 +8472,7 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
+                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -8843,6 +8902,7 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
+                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -9250,6 +9310,7 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
+                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -9714,6 +9775,7 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
+                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -9983,6 +10045,7 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
+                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -10409,6 +10472,27 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "focus_tie": {
+                  "properties": {
+                    "candidates": {
+                      "minimum": 2,
+                      "type": "integer"
+                    },
+                    "depth": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "matched_terms": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "candidates",
+                    "matched_terms"
+                  ],
+                  "type": "object"
+                },
                 "from_sitemap": {
                   "minimum": 0,
                   "type": "integer"
@@ -10566,6 +10650,27 @@
                     "$ref": "#/$defs/CrawlFailure"
                   },
                   "type": "array"
+                },
+                "focus_tie": {
+                  "properties": {
+                    "candidates": {
+                      "minimum": 2,
+                      "type": "integer"
+                    },
+                    "depth": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "matched_terms": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "candidates",
+                    "matched_terms"
+                  ],
+                  "type": "object"
                 },
                 "from_sitemap": {
                   "minimum": 0,

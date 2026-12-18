@@ -685,14 +685,21 @@ impl ParsedHtml {
                     } else { parent };
                     let label = || {
                         let text = element.text().collect::<String>();
-                        super::normalize_navigation_title(&text)
-                            .or_else(|| {
-                                el.attr("title").and_then(super::normalize_navigation_title)
+                        let visible = super::normalize_navigation_title(&text);
+                        // A publisher can distinguish identical links by edition in
+                        // the accessible name or tooltip. Only accept an expansion
+                        // retaining the whole visible label, never a replacement.
+                        [el.attr("aria-label"), el.attr("title")]
+                            .into_iter()
+                            .flatten()
+                            .filter_map(super::normalize_navigation_title)
+                            .find(|extra| {
+                                visible.as_ref().is_none_or(|label| {
+                                    extra.len() > label.len()
+                                        && super::focus::literal_span(extra, label).is_some()
+                                })
                             })
-                            .or_else(|| {
-                                el.attr("aria-label")
-                                    .and_then(super::normalize_navigation_title)
-                            })
+                            .or(visible)
                     };
                     if let Some(&index) = seen.get(&norm) {
                         // Promote the label with its landmark. A generic menu
