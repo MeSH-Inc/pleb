@@ -698,15 +698,6 @@ fn output_definitions() -> Value {
     });
     let error_optional = json!({"block_reason": reference("BlockReason")});
 
-    let claim_span = json!({"type": "array", "minItems": 2, "maxItems": 2, "items": count});
-    let focus_support = object(
-        json!({
-            "status": {"enum": ["supported", "partial", "unresolved"]},
-            "spans": {"type":"array", "minItems":1, "maxItems":2,
-                "items":{"anyOf":[claim_span, {"type":"null"}]}},
-        }),
-        json!({}),
-    );
     let focus_section = json!({"type": "string", "pattern": "^#0*[1-9][0-9]*$"});
     let focus_outcome =
         json!({"enum": ["ranked", "edition_conflict", "missing_literal", "no_match"]});
@@ -721,7 +712,7 @@ fn output_definitions() -> Value {
         "ui_gates": nonempty_array(reference("UiGateDescriptor")),
         "next_offset": count, "warning": string,
         "focus_outcome": focus_outcome,
-        "focus_section": focus_section, "focus_support": focus_support,
+        "focus_section": focus_section,
         "find_result": reference("FindResult"),
     });
     let fetch_required = json!({
@@ -737,6 +728,7 @@ fn output_definitions() -> Value {
     fetch_body_required["content"] = string.clone();
     let mut batch_success_required = fetch_required.clone();
     batch_success_required["ok"] = json!({"const": true});
+    let claim_span = json!({"type": "array", "minItems": 2, "maxItems": 2, "items": count});
     let claim_conflict = object(
         json!({
             "peer_index": count, "kind": {"enum": ["quantity", "polarity", "condition"]},
@@ -818,7 +810,7 @@ fn output_definitions() -> Value {
         "sections": extract_optional["sections"],
         "next_offset": positive_count, "warning": string,
         "focus_outcome": focus_outcome,
-        "focus_section": focus_section, "focus_support": focus_support,
+        "focus_section": focus_section,
         "find_result": reference("FindResult"),
         "omitted_resources": positive_count,
         "omitted_ui_gates": positive_count, "omitted_headers": positive_count,
@@ -958,7 +950,7 @@ fn output_definitions() -> Value {
         }), json!({
             "requested_url": string, "title": string, "alias_urls": nonempty_strings,
             "omitted_urls": positive_count, "claim_conflict": claim_conflict,
-            "focus_outcome": focus_outcome, "focus_section": focus_section, "focus_support": focus_support,
+            "focus_outcome": focus_outcome, "focus_section": focus_section,
         })),
         "McpMap": object(mcp_map_required, mcp_map_optional),
     });
@@ -1024,7 +1016,7 @@ fn output_definitions() -> Value {
             "requested_url": string, "representation_url": string, "alias_urls": nonempty_strings,
             "content_type": string, "cached": cached, "next_offset": count, "warning": string,
             "focus_outcome": focus_outcome,
-            "focus_section": focus_section, "focus_support": focus_support, "claim_conflict": claim_conflict,
+            "focus_section": focus_section, "claim_conflict": claim_conflict,
         })),
         "CrawlFailure": object(json!({"url": string, "depth": count, "error": string, "kind": string}), json!({})),
         "DiscoveredDocumentLeaf": object(json!({

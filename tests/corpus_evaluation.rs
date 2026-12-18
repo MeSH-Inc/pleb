@@ -54,7 +54,6 @@ struct VariantSpec {
     section: Option<String>,
     focus: Option<String>,
     expected_warning: Option<String>,
-    expected_focus_support: Option<String>,
     #[serde(default)]
     outline: bool,
     #[serde(default = "default_true")]
@@ -621,8 +620,7 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             )
             .expect("extract_document_parsed")
         };
-        if v.max_mcp_bytes.is_some() || v.expected_focus_support.is_some() {
-            let limit = v.max_mcp_bytes.unwrap_or(usize::MAX);
+        if let Some(limit) = v.max_mcp_bytes {
             let request = serde_json::json!({
                 "jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{
                     "name":"pleb_extract", "arguments":{
@@ -637,15 +635,6 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
                 .unwrap()
                 .block_on(common::mcp_fixture_call(request, false));
             let result = &reply["result"];
-            if let Some(expected) = &v.expected_focus_support {
-                let actual = &result["structuredContent"]["focus_support"]["status"];
-                if actual.as_str() != Some(expected.as_str()) {
-                    out.failures.push(format!(
-                        "{}: expected focus support {expected}, got {actual}",
-                        v.name
-                    ));
-                }
-            }
             let bytes = serde_json::to_vec(&reply).unwrap().len() + 1;
             if bytes > limit
                 || result["content"][0]["text"].as_str() != Some(doc.content.as_str())

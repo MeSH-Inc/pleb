@@ -1,10 +1,7 @@
 //! English evidence in rendered Markdown. Use the existing Markdown parser for
 //! block boundaries. Only compare explicit statements with an intact heading
 //! path and an exact subject, action and scope after a small set of rewrites.
-pub(super) mod support;
-
 use super::{cmark, edition, focus, markdown};
-use focus::vocabulary::location_restriction;
 use pulldown_cmark::{Event, Parser, Tag};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -99,34 +96,13 @@ pub(crate) struct Key {
     pub(crate) kind: ClaimKind,
 }
 
-impl Key {
-    pub(super) fn answers(
-        &self,
-        request: &focus::vocabulary::Request,
-        sibling_prompt: bool,
-    ) -> bool {
-        self.kind == ClaimKind::Quantity
-            && request.matches_rule(
-                &self.subject,
-                &self.predicate,
-                &self.context,
-                self.section
-                    .iter()
-                    .rev()
-                    .map(|heading| heading.name.as_str()),
-                sibling_prompt,
-            )
-    }
-}
-
 // Rank only eligible conflicts. Both witnesses share this key. Prefer a
 // complete first question over scattered terms, then use the full query
 // and finally the headings to distinguish otherwise identical statements.
 pub(crate) fn ranker<'a>(
     query: &str,
     terms: &'a [String],
-) -> impl Fn(&Key) -> (bool, bool, usize, usize) + 'a {
-    let measured = focus::vocabulary::Request::new(query);
+) -> impl Fn(&Key) -> (bool, usize, usize) + 'a {
     let index = focus::QueryTermIndex::new(terms);
     let mut primary = HashSet::new();
     if let Some((first, _)) = focus::question_clauses(query) {
@@ -138,7 +114,7 @@ pub(crate) fn ranker<'a>(
     }
     move |key| {
         if terms.is_empty() {
-            return (false, false, 0, 0);
+            return (false, 0, 0);
         }
         let mut hits = HashSet::new();
         let count = |text: &str, hits: &mut HashSet<usize>| {
@@ -155,12 +131,7 @@ pub(crate) fn ranker<'a>(
         for heading in &key.section[..] {
             count(&heading.name, &mut hits);
         }
-        (
-            measured.as_ref().is_some_and(|r| key.answers(r, false)),
-            complete,
-            statement,
-            hits.len(),
-        )
+        (complete, statement, hits.len())
     }
 }
 
@@ -168,7 +139,6 @@ pub(crate) struct Assertion {
     pub(crate) key: Key,
     pub(crate) value: u64,
     pub(crate) span: [usize; 2],
-    exception: Option<[usize; 2]>,
 }
 
 // Assign each exception subtree to its nearest enclosing heading. The same
@@ -223,29 +193,27 @@ fn starts(text: &str, cues: &[&str]) -> bool {
 }
 
 pub(super) fn scope_label(text: &str) -> bool {
-    location_restriction(text)
-        || (text.ends_with(':') && starts(text, &["for ", "if ", "when ", "unless ", "only "]))
+    (text.ends_with(':') && starts(text, &["for ", "if ", "when ", "unless ", "only "]))
         || (starts(text, &["for "]) && text.to_ascii_lowercase().ends_with(" only."))
         || edition::declared_version(text).is_some()
 }
 
 pub(super) fn caveat(text: &str) -> bool {
-    location_restriction(text)
-        || starts(
-            text,
-            &[
-                "except ",
-                "except:",
-                "exception:",
-                "excludes ",
-                "unless ",
-                "only if ",
-                "only when ",
-                "only for ",
-                "provided that ",
-                "this does not apply ",
-            ],
-        )
+    starts(
+        text,
+        &[
+            "except ",
+            "except:",
+            "exception:",
+            "excludes ",
+            "unless ",
+            "only if ",
+            "only when ",
+            "only for ",
+            "provided that ",
+            "this does not apply ",
+        ],
+    )
 }
 
 // The scope must agree, including which way a gate points. "Only if" is
@@ -538,16 +506,7 @@ fn sentences(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 
 // A single complete statement per span. Never flatten nested examples,
 // quotes, code, strikethrough, tables or pasted link destinations into prose.
-pub(crate) fn visit(content: &str, title: Option<&str>, emit: impl FnMut(Assertion)) {
-    visit_evidence(content, title, emit, |_, _, _| {});
-}
-
-fn visit_evidence(
-    content: &str,
-    title: Option<&str>,
-    mut emit: impl FnMut(Assertion),
-    mut prose: impl FnMut(&[Heading], &str, [usize; 2]),
-) {
+pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Assertion)) {
     let body = edition::after_page_title(content, title).unwrap_or(content);
     let base = content.len() - body.len();
     let mut path = Vec::<Heading>::new();
@@ -585,11 +544,9 @@ fn visit_evidence(
             .map(|(i, level, name)| (*i, *level, name.as_str())),
         body.len(),
     );
-    // Offsets are evidence, never part of the comparison key. A heading
-    // alone (or a collapsed label) cannot stand in for the qualification.
-    let mut exceptions = Vec::new();
+    let mut blocks = blocks.into_iter().peekable();
     let mut label = "";
-    for (index, (tag, range)) in blocks.iter().enumerate() {
+    while let Some((tag, range)) = blocks.next() {
         let raw = body[range.clone()].trim_end();
         let lead = std::mem::take(&mut label);
         if let Tag::Heading { .. } = tag {
@@ -599,7 +556,6 @@ fn visit_evidence(
                 continue;
             };
             path.truncate(level as usize - 1);
-            exceptions.truncate(path.len());
             let name = focus::normalize_heading_label(heading);
             if name.is_empty() || path.len() + 1 != level as usize {
                 path.clear();
@@ -614,11 +570,6 @@ fn visit_evidence(
                 );
                 component.qualifications.sort_unstable();
             }
-            exceptions.push(scopes.get(&range.start).and_then(|ranges| {
-                ranges
-                    .iter()
-                    .find_map(|range| support::headed_exception(body, base, range.clone(), &blocks))
-            }));
             path.push(component);
             let mut labels: Vec<_> = edition::title_markers(title.unwrap_or_default())
                 .into_iter()
@@ -656,14 +607,11 @@ fn visit_evidence(
         };
         if scope_label(raw) {
             label = raw;
-            // A location restriction may itself assert a permission or ban.
-            if !location_restriction(raw) {
-                continue;
-            }
+            continue;
         }
-        let next = blocks.get(index + 1).and_then(|(tag, range)| {
+        let next = blocks.peek().and_then(|(tag, range)| {
             let raw = body[range.clone()].trim_end();
-            (matches!(tag, Tag::Paragraph) && caveat(raw)).then_some((raw, base + range.start))
+            (matches!(tag, Tag::Paragraph) && caveat(raw)).then_some(raw)
         });
         for sentence in sentences(raw) {
             let source = &raw[sentence.clone()];
@@ -689,8 +637,6 @@ fn visit_evidence(
                 .join(" ")
                 .replace('’', "'")
                 .to_lowercase();
-            let span = [offset + sentence.start, offset + sentence.end];
-            prose(&section, &lower, span);
             let (clause, guard) = scope(&lower);
             let Some((kind, subject, predicate, value)) = relation(clause) else {
                 continue;
@@ -704,32 +650,27 @@ fn visit_evidence(
                 // An explicit condition qualifies this sentence. Separate
                 // exclusion notices ("Excludes transfers.") can still
                 // leave the main rule applicable to the same audience.
-                (location_restriction(rest)
-                    || starts(
-                        rest,
-                        &[
-                            "except ",
-                            "except:",
-                            "excludes all ",
-                            "excludes any ",
-                            "only for ",
-                            "only if ",
-                            "only when ",
-                            "unless ",
-                            "provided that ",
-                        ],
-                    ))
-                .then_some((rest, offset + raw.len() - rest.len()))
+                starts(
+                    rest,
+                    &[
+                        "except ",
+                        "except:",
+                        "excludes all ",
+                        "excludes any ",
+                        "only for ",
+                        "only if ",
+                        "only when ",
+                        "unless ",
+                        "provided that ",
+                    ],
+                )
+                .then_some(rest)
             };
-            let mut exception = exceptions.iter().rev().copied().flatten().next();
-            if let Some((extra, start)) = following {
-                if let Some(explicit) = Qualification::explicit(extra) {
-                    if support::substantive(extra) {
-                        exception = Some([start, start + extra.len()]);
-                    }
+            if let Some(extra) = following {
+                if let Some(exception) = Qualification::explicit(extra) {
                     // Qualify only this sentence, never its siblings or descendants.
                     let local = &mut Rc::make_mut(&mut statement_section)[section.len() - 1];
-                    local.qualifications.push(explicit);
+                    local.qualifications.push(exception);
                     local.qualifications.sort_unstable();
                 } else {
                     context.push_str(extra);
@@ -744,8 +685,7 @@ fn visit_evidence(
                     kind,
                 },
                 value,
-                span,
-                exception,
+                span: [offset + sentence.start, offset + sentence.end],
             });
         }
     }

@@ -605,43 +605,6 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
-                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -1140,43 +1103,6 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
-                },
                 "next_offset": {
                   "minimum": 1,
                   "type": "integer"
@@ -1418,43 +1344,6 @@
                 "focus_section": {
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
-                },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
                 },
                 "omitted_urls": {
                   "minimum": 1,
@@ -6500,43 +6389,6 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
-                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -6955,43 +6807,6 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
-                },
                 "next_offset": {
                   "minimum": 1,
                   "type": "integer"
@@ -7091,43 +6906,6 @@
                 "focus_section": {
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
-                },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
                 },
                 "next_offset": {
                   "minimum": 1,
@@ -9439,43 +9217,6 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
-                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -9852,43 +9593,6 @@
                 "focus_section": {
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
-                },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
                 },
                 "next_offset": {
                   "minimum": 0,
@@ -10360,43 +10064,6 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
-                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -10804,43 +10471,6 @@
                 "focus_section": {
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
-                },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
                 },
                 "next_offset": {
                   "minimum": 0,
@@ -11443,43 +11073,6 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
-                },
                 "next_offset": {
                   "minimum": 1,
                   "type": "integer"
@@ -11632,43 +11225,6 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
-                },
                 "next_offset": {
                   "minimum": 1,
                   "type": "integer"
@@ -11794,43 +11350,6 @@
                 "focus_section": {
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
-                },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
                 },
                 "next_offset": {
                   "minimum": 1,
@@ -12141,43 +11660,6 @@
                 "focus_section": {
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
-                },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
                 },
                 "index": {
                   "minimum": 0,
@@ -13571,43 +13053,6 @@
                 "focus_section": {
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
-                },
-                "focus_support": {
-                  "properties": {
-                    "spans": {
-                      "items": {
-                        "anyOf": [
-                          {
-                            "items": {
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "maxItems": 2,
-                            "minItems": 2,
-                            "type": "array"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "maxItems": 2,
-                      "minItems": 1,
-                      "type": "array"
-                    },
-                    "status": {
-                      "enum": [
-                        "supported",
-                        "partial",
-                        "unresolved"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "spans",
-                    "status"
-                  ],
-                  "type": "object"
                 },
                 "next_offset": {
                   "minimum": 1,

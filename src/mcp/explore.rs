@@ -347,9 +347,6 @@ pub(super) fn format_mcp_crawl_output(
                 set_optional(&mut entry, "focus_outcome", page.focus_outcome);
                 set_optional(&mut entry, "claim_conflict", conflict);
                 set_optional(&mut entry, "focus_section", page.focus_section.as_ref());
-                if !cut.shortened {
-                    set_optional(&mut entry, "focus_support", page.focus_support.as_ref());
-                }
                 if headers {
                     set_optional(&mut entry, "requested_url", page.requested_url.as_ref());
                     set_optional(&mut entry, "title", page.title.as_ref());

@@ -134,9 +134,6 @@ pub(super) async fn call_fetch(
                 let mut metadata = serde_json::to_value(fetch::FetchMetadataOutput::from(&res))
                     .expect("fetch metadata is serializable");
                 metadata["cached"] = json!(res.cached);
-                if !metadata_only {
-                    set_optional(&mut metadata, "focus_support", res.focus_support.as_ref());
-                }
                 set_optional(&mut metadata, "next_offset", next_offset);
                 if compact {
                     return super::compact::document(
@@ -644,7 +641,6 @@ pub(super) fn preflight_mcp_batch<'a>(
                     warning: None,
                     focus_outcome: None,
                     focus_section: None,
-                    focus_support: None,
                     claim_conflict: None,
                     find_result: None,
                     content: None,
@@ -873,9 +869,6 @@ pub(super) fn fit_mcp_batch_output(
                         machine["content_bytes"] = json!(bytes);
                         machine["truncated"] = json!(item_truncated);
                         set_optional(machine, "next_offset", next_offset);
-                        if !shortened {
-                            set_optional(machine, "focus_support", item.focus_support.as_ref());
-                        }
                         if shortened {
                             if let Some(find) = machine
                                 .get_mut("find_result")
@@ -1282,9 +1275,6 @@ pub(super) async fn call_extract(
         set_optional(&mut metadata, "warning", doc.warning.as_ref());
         set_optional(&mut metadata, "focus_outcome", doc.focus_outcome);
         set_optional(&mut metadata, "focus_section", doc.focus_section.as_ref());
-        if !metadata_only {
-            set_optional(&mut metadata, "focus_support", doc.focus_support.as_ref());
-        }
         set_optional(&mut metadata, "find_result", doc.find_result.as_ref());
         if !doc.section_matches.is_empty() {
             metadata["sections"] = json!(doc.section_matches);
@@ -1669,7 +1659,6 @@ mod tests {
             warning: None,
             focus_outcome: None,
             focus_section: None,
-            focus_support: None,
             claim_conflict: None,
             find_result: Some(FindResult {
                 digest: Some("a".repeat(64)),
@@ -1705,18 +1694,6 @@ mod tests {
                     unreachable!()
                 };
                 page.find_result = None;
-                let doc = crate::extract::extract_document(
-                    "<main><h1>Library</h1><p>Book renewals are limited to 7 items.</p></main>",
-                    &"https://example.org/".parse().unwrap(),
-                    Some("text/html"),
-                    &crate::extract::ExtractOptions {
-                        focus: Some("How many books can I renew?".into()),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                page.content = Some(format!("{}{}", doc.content, "x".repeat(256)));
-                page.focus_support = doc.focus_support;
                 page.claim_conflict = Some(crate::fetch::ClaimConflict {
                     peer_index: 1 - index,
                     kind: crate::fetch::ClaimKind::Condition,
@@ -1730,8 +1707,6 @@ mod tests {
         let pages = result["structuredContent"]["items"].as_array().unwrap();
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[1]["truncated"], true);
-        assert_eq!(pages[0]["focus_support"]["status"], "supported");
-        assert!(pages[1].get("focus_support").is_none());
         assert!(pages.iter().all(|p| p.get("claim_conflict").is_none()));
         assert!(!result["content"][0]["text"]
             .as_str()
@@ -1849,7 +1824,6 @@ mod tests {
                 warning: None,
                 focus_outcome: None,
                 focus_section: None,
-                focus_support: None,
                 claim_conflict: None,
                 find_result: None,
                 content: Some(doc.content.clone()),

@@ -48,8 +48,6 @@ pub struct BatchItemSuccess {
     pub focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_section: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus_support: Option<crate::extract::FocusSupport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim_conflict: Option<super::ClaimConflict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,7 +153,6 @@ impl BatchItemSuccess {
         self.sections = sections;
         self.content_bytes = content_bytes;
         self.truncated = true;
-        self.focus_support = None;
         self.next_offset = next_offset;
         if let Some(ref mut find) = self.find_result {
             find.expanded = false;
@@ -211,7 +208,6 @@ impl BatchItemResult {
                 content_bytes: out.content_bytes,
                 focus_outcome: out.focus_outcome,
                 focus_section: out.focus_section,
-                focus_support: out.focus_support.filter(|_| !metadata_only),
                 claim_conflict: None,
                 find_result: out.find_result,
                 warning: out.warning,
@@ -512,7 +508,6 @@ where
                     page.final_url.as_str(),
                     page.content.as_deref()?,
                     page.title.as_deref(),
-                    page.focus_support.as_ref(),
                 ))
             }),
         );
@@ -689,7 +684,6 @@ mod tests {
             warning: None,
             focus_outcome: None,
             focus_section: None,
-            focus_support: None,
             claim_conflict: None,
             find_result: Some(FindResult {
                 digest: Some("0".repeat(64)),
@@ -771,7 +765,6 @@ mod tests {
             warning: None,
             focus_outcome: None,
             focus_section: None,
-            focus_support: None,
             find_result: None,
             resources: Vec::new(),
             sections: Vec::new(),

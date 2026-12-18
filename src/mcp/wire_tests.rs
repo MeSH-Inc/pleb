@@ -54,7 +54,6 @@ fn batch_item(url: &str, body: &str, metadata_only: bool) -> BatchItemResult {
             warning: None,
             focus_outcome: None,
             focus_section: None,
-            focus_support: None,
             find_result: None,
             representation_url: None,
             feed_ends: None,
@@ -277,7 +276,6 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
             warning: None,
             focus_outcome: None,
             focus_section: None,
-            focus_support: None,
             claim_conflict: None,
         })
         .collect();

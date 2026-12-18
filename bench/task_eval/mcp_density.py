@@ -150,7 +150,7 @@ def run(binary, baseline):
                                 if meta.get(field) != other.get(field):
                                     raise AssertionError((case.name, mode, field))
                             for left, right in zip(pages, bodies, strict=True):
-                                for field in ("url", "content", "acquired_sha256", "focus_outcome", "focus_section", "focus_support",
+                                for field in ("url", "content", "acquired_sha256", "focus_outcome", "focus_section",
                                               "claim_conflict", "title", "status_code", "depth", "content_outcome"):
                                     if left.get(field) != right.get(field):
                                         raise AssertionError((case.name, mode, field))

@@ -2,7 +2,7 @@
 
 Date: 2026-12-18 · Revisions: `982859d` (rc.8), `aa9f2c8`, `6fcc78f`, and the repair that lands with this record.
 
-This record tests the post-rc.8 answer-matching work against questions and pages that its authors never saw. It is the ablation named in the freeze section of [AGENTS.md](../AGENTS.md). The keep, narrow or delete decision for the layer is still open.
+This record tests the post-rc.8 answer-matching work against questions and pages that its authors never saw. It is the ablation named in the freeze section of [AGENTS.md](../AGENTS.md). The owner then removed the question lexicon and the `focus_support` verdict (§5).
 
 ## 1. Method
 
@@ -58,6 +58,10 @@ The repair keeps the strongest BM25 section first for questions too. Only a requ
 - The panel is no longer blind for focus ranking. Use a new one for the next claim.
 - The panel, snapshots and scripts are local under the ignored `research/ablation/` directory because the snapshots are third-party pages. Rebuild a panel from the method above to repeat the test.
 
-## 5. Open decision
+## 5. Decision
 
-The measurements support removing the question lexicon and the `focus_support` verdict: neither changed a real-page outcome. Cross-source conflict flags have no real-page evidence either way. The freeze stays in force until the owner decides.
+The owner decided on 2026-12-18 to remove the question lexicon and the `focus_support` verdict, since neither changed a real-page outcome. The removal reverts `c2a9ec2`, `49caccf`, `30de3f8` and `6fcc78f`: `src/extract/focus/vocabulary.rs` and its `context` module, `src/extract/claims/support.rs`, the `focus_support` output field, five corpus fixtures and four `bench/task_eval` panels (`vocabulary.py`, `phrasing.py`, `sufficiency.py`, `context_questions.py`). `focus_support` was never in a tagged release. The ranking repair in §3 stays.
+
+After the removal the panel scores 45, 62, 81 and 86, the same as the repair alone.
+
+Cross-source conflict flags (`claim_conflict`) have no real-page evidence either way. That code stays frozen until a test on page pairs is recorded.

@@ -148,54 +148,6 @@ The original cases are `near`, `mixed_layout` and `reordered`. Each case runs th
 
 The separate `--retry-near` run measures the previous workaround on the original near-FAQ case only. After a failed first reply, it issues one batch over the returned URLs with the shorter deadline question. Count both exchanges. This diagnostic knows when the first reply failed and does not estimate an agent’s ability to detect an omission. Compare those rows with the one-call `near` rows by tool, order and cap.
 
-### Action and noun matching
-
-Use the two saved drivers with this checkout. The baseline for this panel is `d9b02cc`. The three commands exercise the same URL, source integrity, scope, conflict, byte-span, traffic and reply budget checks as answer-aware ranking.
-
-```bash
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/vocabulary.py --driver "$BASE_DRIVER" > vocabulary-before.json
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/vocabulary.py --driver "$DRIVER" --require-all > vocabulary-after.json
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/vocabulary.py --driver "$BASE_DRIVER" --retry --require-all > vocabulary-retry.json
-```
-
-The core question asks how many books can be renewed and who is exempt. Two sources give different limits using the noun “renewals”. Tests include earlier and later membership rules, competing measurements, similar subjects, changed qualifiers, independent questions and other action nouns. The two membership-only cases are negative controls. A wrong rule or conflict fails them. No answer is credited for those cases. The separate retry diagnostic reuses the returned URLs and asks about “renewals” after a failed first call. Compare it only with the `plain` rows on the candidate.
-
-### Broader semantic phrasing
-
-Save the loopback driver from `c2a9ec2` and the candidate driver. Run the same candidate harness against both. For the passive library question, the publisher's FAQ stays in active voice.
-
-```bash
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/phrasing.py --driver "$BASE_DRIVER" > phrasing-before.json
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/phrasing.py --driver "$DRIVER" --require-all > phrasing-after.json
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/phrasing.py --driver "$BASE_DRIVER" --retry --require-all > passive-retry.json
-```
-
-Report answerable cases separately from the negative cases listed in `controls`. Each scenario runs through the two MCP paths, two source orders and three byte caps used above. Check the original passages, exceptions, source identities, provider query, traffic and reciprocal byte spans. Different conditions must keep both passages without a conflict. In the controls an unrelated rule or unsupported disagreement fails the check. The retry experiment knows when the passive question failed and asks the earlier successful active question using both URLs. Run it on each driver and count all turns, including that retry.
-
-## Evidence sufficiency
-
-Keep the driver from the baseline build before rebuilding. Run the same judge on both binaries.
-
-```bash
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/sufficiency.py --driver "$BASE_DRIVER" > support-before.json
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/sufficiency.py --driver "$DRIVER" --require-all > support-after.json
-```
-
-Each scenario runs once per combination of two URL orders, two per-source caps (800 and 4,000 bytes) and two starting points (ordered fetch or scoped search). The loopback provider must receive the unchanged question and each publisher must receive exactly one request. Both paths check final URLs, SHA-256, visible text, UTF-8 clause witnesses and both halves of any peer warning. The exceptions tests distinguish attached qualifications from unrelated ones. A true disagreement about an unrequested measurement is a failure. Asking for that measurement directly must restore the warning.
-
-`passed` grades the whole contract. `supported` counts only complete answer cases. Partial and unresolved scenarios test calibration and never add answers. For a driver predating `focus_support`, report missing assessments separately. Remove only the `assessment` error to compare passage and conflict quality. Keep permutations separate from distinct questions. Use `journey_cost.summarize` on the complete stratum for costs per answer. Report other traffic separately. Timings measure the local MCP call with a warm driver and fixture provider. Tokens cover the request and reply without model reasoning.
-
-## Context-dependent durations
-
-Run the paired evidence checks on the preserved driver and the candidate.
-
-```bash
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/context_questions.py --driver "$BASE_DRIVER" > context-before.json
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/context_questions.py --driver "$DRIVER" --require-all > context-after.json
-```
-
-The same pages disagree about both a reservation and a pending hold, or about a loan and use on the premises. Reversing the question must switch both witnesses. Reordering pages or sections must preserve their meaning. A missing exception keeps the rule and yields partial support. An unrelated duration stays readable without a peer warning. The suite uses the sufficiency judge and the same two paths, orders and byte caps. Count distinct scenarios separately from the eight runs per scenario. Report exact support, passage and peer checks separately so adding an assessment cannot mask lost evidence.
-
 ## Comparing sources under one budget
 
 ```bash

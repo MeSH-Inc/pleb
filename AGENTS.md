@@ -2,13 +2,15 @@
 
 pleb (Cargo crate `pleb`, binary `pleb`, by Memory Sync Hub LLC) is a solo-owned, greenfield Rust + C/Objective-C CLI providing local, zero-telemetry web acquisition and search for AI agents.
 
-## Answer-Matching Freeze (owner decision, 2026-12-18)
+## Claim-Comparison Freeze (owner decision, 2026-12-18)
 
-The English answer-matching layer is frozen: `src/extract/focus/vocabulary.rs`, `src/extract/focus/vocabulary/`, `src/extract/claims.rs`, `src/extract/claims/` and `src/fetch/claims.rs`.
+The question lexicon and the `focus_support` verdict were removed on 2026-12-18. They changed no outcome on real pages (`docs/56-real-page-focus-ablation.md`).
 
-- Do not add word lists, phrase cues or question patterns to it, new `bench/task_eval` panels for it, or public fields that report its conclusions (`focus_support`, `claim_conflict`).
+The remaining claim-comparison code is still frozen because it has no real-page evidence yet: `src/extract/claims.rs` and `src/fetch/claims.rs`.
+
+- Do not add word lists, phrase cues or question patterns to it, new `bench/task_eval` panels for it, or public fields that report its conclusions.
 - Allowed: crash fixes, custody fixes and removing a false certification, each with a fixture.
-- The real-page ablation is recorded in `docs/56-real-page-focus-ablation.md`. The freeze ends when the owner decides to keep, narrow or delete the layer. Delete this section then.
+- The freeze ends when a real-page test of `claim_conflict` on page pairs with independently written cases is recorded and the owner decides to keep, narrow or delete it. Delete this section then.
 
 ## Git Flow and Host Binary Sync
 

@@ -206,8 +206,6 @@ pub struct CrawlPage {
     pub focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_section: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus_support: Option<crate::extract::FocusSupport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim_conflict: Option<fetch::ClaimConflict>,
 }
@@ -922,7 +920,6 @@ async fn crawl_inner(
                     page.url.as_str(),
                     page.content.as_str(),
                     page.title.as_deref(),
-                    page.focus_support.as_ref(),
                 ))
             }),
         );
@@ -987,7 +984,6 @@ fn fit_crawl_page(page: &mut CrawlPage, format: OutputFormat, budget: usize) {
     page.content_bytes = content.len();
     page.content = content;
     page.truncated = true;
-    page.focus_support = None;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1078,7 +1074,6 @@ async fn fetch_and_extract_page(
             warning: out.warning,
             focus_outcome: out.focus_outcome,
             focus_section: out.focus_section,
-            focus_support: out.focus_support,
             claim_conflict: None,
         },
         links: nav.discovered_links_with_titles,

@@ -1,6 +1,5 @@
 pub mod charset;
 pub(crate) mod claims;
-pub use claims::support::{FocusSupport, SupportStatus};
 mod cmark;
 pub mod data;
 pub mod dom;
@@ -406,7 +405,6 @@ pub struct ExtractedDocument {
     pub focus_outcome: Option<FocusOutcome>,
     /// Exact heading selector for a literal omitted from a focused excerpt.
     pub focus_section: Option<String>,
-    pub focus_support: Option<crate::extract::FocusSupport>,
     #[doc(hidden)]
     pub whole_doc_focus_absent: Option<WholeDocFocusSnapshot>,
     pub find_result: Option<FindResult>,
@@ -503,7 +501,6 @@ impl ExtractedDocument {
             return;
         }
         self.focus_section = None;
-        self.focus_support = None;
         if let Some(snapshot) = self.whole_doc_focus_absent.take() {
             let regenerated = focus::format_missing_literal_warning(
                 &snapshot.missing_from_excerpt,
@@ -1855,17 +1852,6 @@ fn finalize_document(
         !source_truncated,
         is_markdown,
     );
-    if is_markdown && !doc.truncated && !source_truncated && doc.completeness.is_empty() {
-        doc.focus_support = options.focus.as_deref().and_then(|query| {
-            claims::support::assess(
-                query,
-                &doc.content,
-                doc.title.as_deref(),
-                pre_projection.as_deref(),
-                doc.focus_outcome == Some(FocusOutcome::Ranked),
-            )
-        });
-    }
     if let (Some(matched), [selector]) = (single, options.sections.as_slice()) {
         let bytes = if matched {
             doc.slice_origin.source_bytes
