@@ -96,13 +96,33 @@ pub(crate) struct Key {
     pub(crate) kind: ClaimKind,
 }
 
+impl Key {
+    pub(super) fn answers(
+        &self,
+        request: &focus::vocabulary::Request,
+        sibling_prompt: bool,
+    ) -> bool {
+        self.kind == ClaimKind::Quantity
+            && request.matches(
+                &self.subject,
+                &self.predicate,
+                self.section
+                    .iter()
+                    .rev()
+                    .map(|heading| heading.name.as_str()),
+                sibling_prompt,
+            )
+    }
+}
+
 // Rank only eligible conflicts. Both witnesses share this key. Prefer a
 // complete first question over scattered terms, then use the full query
 // and finally the headings to distinguish otherwise identical statements.
 pub(crate) fn ranker<'a>(
     query: &str,
     terms: &'a [String],
-) -> impl Fn(&Key) -> (bool, usize, usize) + 'a {
+) -> impl Fn(&Key) -> (bool, bool, usize, usize) + 'a {
+    let measured = focus::vocabulary::Request::new(query);
     let index = focus::QueryTermIndex::new(terms);
     let mut primary = HashSet::new();
     if let Some((first, _)) = focus::question_clauses(query) {
@@ -114,7 +134,7 @@ pub(crate) fn ranker<'a>(
     }
     move |key| {
         if terms.is_empty() {
-            return (false, 0, 0);
+            return (false, false, 0, 0);
         }
         let mut hits = HashSet::new();
         let count = |text: &str, hits: &mut HashSet<usize>| {
@@ -131,7 +151,12 @@ pub(crate) fn ranker<'a>(
         for heading in &key.section[..] {
             count(&heading.name, &mut hits);
         }
-        (complete, statement, hits.len())
+        (
+            measured.as_ref().is_some_and(|r| key.answers(r, false)),
+            complete,
+            statement,
+            hits.len(),
+        )
     }
 }
 

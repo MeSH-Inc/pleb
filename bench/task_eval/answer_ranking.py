@@ -32,6 +32,10 @@ class Case:
     extra: str = ""
     heading: str = "Appeals"
     conflicts: bool = True
+    forbidden: tuple = ()
+
+    def source(self, value):
+        return source(self, value)
 
 
 CASES = (
@@ -101,7 +105,7 @@ def source(case, days):
 def judge(case, order, pages, urls, cap):
     errors = []
     for i, (days, page, url) in enumerate(zip(order, pages, urls, strict=True)):
-        original, required = source(case, days)
+        original, required = case.source(days)
         text = page["content"].partition("<!-- Collapsed sections:")[0]
         if not (page["url"] == page.get("final_url", url) == url and page["status_code"] == 200
                 and page.get("content_outcome") == "complete" and page.get("focus_outcome") == "ranked"
@@ -111,6 +115,8 @@ def judge(case, order, pages, urls, cap):
             errors.append(f"{days}:source")
         if any(term not in normalize_for_evidence(text) for term in required):
             errors.append(f"{days}:passage")
+        if any(term in normalize_for_evidence(text) for term in case.forbidden):
+            errors.append(f"{days}:distractor")
         flag = page.get("claim_conflict")
         if not case.conflicts:
             if flag is not None:
@@ -127,20 +133,19 @@ def judge(case, order, pages, urls, cap):
     return errors
 
 
-def run(binary, retry_near=False):
+def run(binary, cases=CASES, values=(14, 28), retry=None):
     counter = TokenCounter()
     if counter.name != "tiktoken:o200k_base":
         raise ValueError("requires cached o200k_base")
     with FixtureHTTPServer([]) as server, driver(binary, searxng_url=server.base_url) as call:
         site = server.base_url + "/manual"
-        for case in CASES:
-            if retry_near and case.name != "near":
-                continue
-            for days in (14, 28):
-                server.routes[f"/manual/{days}"] = dict(status=200, content_type="text/html", body=source(case, days)[0])
+        paths = [f"/manual/{n}" for n in values]
+        for case in cases:
+            for days in values:
+                server.routes[f"/manual/{days}"] = dict(status=200, content_type="text/html", body=case.source(days)[0])
             query = urllib.parse.quote("site:" + site.removeprefix("http://") + " " + case.query, safe="")
             key = f"/search?format=json&q={query}&pageno=1"
-            for order in ((14, 28), (28, 14)):
+            for order in (values, values[::-1]):
                 urls = [f"{site}/{day}" for day in order]
                 hits = [dict(url=url, title="Bookings", content="Policy") for url in urls]
                 server.routes[key] = dict(status=200, content_type="application/json",
@@ -153,16 +158,16 @@ def run(binary, retry_near=False):
                                 if search else dict(urls=urls, focus=case.query, max_bytes=cap))
                         raw = job.invoke(tool, **args)
                         meta, pages = decode(raw, "batch", True)
-                        expected = ["/manual/14", "/manual/28"] + ([key] if search else [])
+                        expected = paths + ([key] if search else [])
                         if sorted(server.requests[job.start:]) != sorted(expected) or meta.get("omitted_results"):
                             raise ValueError("unexpected provider query, missing page or repeated source request")
                         errors = judge(case, order, pages, urls, cap)
                         initial = errors
-                        if errors and retry_near:
+                        if errors and retry:
                             raw = job.invoke("pleb_fetch", urls=[p["url"] for p in pages],
-                                             focus="When do reserved rooms expire?", max_bytes=cap)
+                                             focus=retry, max_bytes=cap)
                             meta, pages = decode(raw, "batch", True)
-                            expected.extend(["/manual/14", "/manual/28"])
+                            expected.extend(paths)
                             if sorted(server.requests[job.start:]) != sorted(expected) or meta.get("omitted_results"):
                                 raise ValueError("unexpected retry traffic or omissions")
                             errors = judge(case, order, pages, urls, cap)
@@ -176,7 +181,8 @@ if __name__ == "__main__":
     parser.add_argument("--retry-near", action="store_true",
                         help="Run only the original near-FAQ case with a focused batch retry on failure")
     args = parser.parse_args()
-    rows = list(run(args.driver, args.retry_near))
+    cases = [c for c in CASES if c.name == "near"] if args.retry_near else CASES
+    rows = list(run(args.driver, cases, retry="When do reserved rooms expire?" if args.retry_near else None))
     print(json.dumps(dict(driver_sha256=hashlib.sha256(args.driver.read_bytes()).hexdigest(),
                           suite_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), rows=rows)))
     if args.require_all and not all(r["supported"] for r in rows):

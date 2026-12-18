@@ -1,3 +1,5 @@
+pub(super) mod vocabulary;
+
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -27,6 +29,8 @@ const MAX_SECTIONS_CUE_LIST_BYTES: usize = 420;
 const MAX_SECTION_CUE_LABEL_BYTES: usize = 80;
 
 struct SectionBlock<'a> {
+    start: usize,
+    measured: Option<&'a str>,
     heading: Cow<'a, str>,
     level: u8,
     body: Cow<'a, str>,
@@ -678,6 +682,7 @@ fn prefer_answers<'a>(
     query: &str,
     index: &QueryTermIndex<'_>,
     scores: &mut [f64],
+    measured: Option<&vocabulary::Request>,
 ) {
     let prompt = query.trim().trim_end_matches(['?', '？', '.']);
     let exact = (!query.ends_with(['?', '？']) && !interrogative(query)).then_some(prompt);
@@ -691,6 +696,11 @@ fn prefer_answers<'a>(
     }
 
     let mut supported = vec![false; index.weights.len()];
+    if let Some(request) = measured {
+        for id in request.terms().filter_map(|word| index.lookup(word)) {
+            supported[id] = true;
+        }
+    }
     for (i, (_, body)) in parts.clone().enumerate() {
         if prompts[i] || scores[i] == 0. {
             continue;
@@ -759,7 +769,7 @@ pub(super) fn focused_projection_with_source(
         .flatten();
     let defined_refs = defined_refs.as_ref();
     let no_sections = sections.is_empty();
-    let compress = |body: &str, budget, heading: &str| {
+    let compress = |body: &str, budget, heading: &str, measured: Option<&str>| {
         compress_blocks(
             body,
             &query_terms,
@@ -775,10 +785,11 @@ pub(super) fn focused_projection_with_source(
                 TimestampMode::Disabled
             },
             defined_refs,
+            measured,
         )
     };
     if sections.is_empty() {
-        let candidate = compress(content, max_bytes, "")?;
+        let candidate = compress(content, max_bytes, "", None)?;
         if candidate.trim() == content.trim() && fits_safely(content, max_bytes, is_markdown) {
             return Some((content.to_owned(), false));
         }
@@ -810,6 +821,8 @@ pub(super) fn focused_projection_with_source(
         sections.insert(
             0,
             SectionBlock {
+                start: 0,
+                measured: None,
                 heading: Cow::Borrowed(""),
                 level: 1,
                 body: Cow::Borrowed(&preamble),
@@ -835,6 +848,10 @@ pub(super) fn focused_projection_with_source(
         &index,
         true,
     );
+    // Give verified rules a chance to compete before literal pruning.
+    // The original query still controls anchors, editions and omissions.
+    let measured = vocabulary::Request::new(query)
+        .filter(|request| request.promote(content, &mut sections, &mut scores));
     let SectionAnchors {
         anchored,
         phrase_hits,
@@ -864,6 +881,7 @@ pub(super) fn focused_projection_with_source(
             query,
             &index,
             &mut scores,
+            measured.as_ref(),
         );
     }
     // HTML listings before the first heading would otherwise be discarded
@@ -885,7 +903,7 @@ pub(super) fn focused_projection_with_source(
         }
     }
     if !scores.iter().any(|&score| score > 0.0) {
-        return compress(&preamble, max_bytes, "")
+        return compress(&preamble, max_bytes, "", None)
             .map(|text| (truncate_for_mode(&text, max_bytes, is_markdown).0, true));
     }
 
@@ -1121,7 +1139,7 @@ pub(super) fn focused_projection_with_source(
                 let selected = if body.len() <= room {
                     Some(body.to_string())
                 } else {
-                    compress(body, room, "")
+                    compress(body, room, "", sections[idx].measured)
                 };
                 if let Some(text) = selected.filter(|s| {
                     !s.is_empty()
@@ -1191,9 +1209,12 @@ pub(super) fn focused_projection_with_source(
                     did_add = selection.try_add(indices, None, max_bytes);
                 }
                 if !did_add && room > 0 && (idx != top || room >= needed) {
-                    if let Some(compressed) =
-                        compress(&sections[idx].body, room, &sections[idx].heading)
-                    {
+                    if let Some(compressed) = compress(
+                        &sections[idx].body,
+                        room,
+                        &sections[idx].heading,
+                        sections[idx].measured,
+                    ) {
                         if !compressed.is_empty()
                             && (idx == top || meaningful_excerpt(&compressed))
                             && compressed.len() < sections[idx].body.len()
@@ -1308,7 +1329,7 @@ pub(super) fn focused_projection_with_source(
                 true,
             ));
         }
-        if let Some(body) = compress(&section.body, budget, &section.heading) {
+        if let Some(body) = compress(&section.body, budget, &section.heading, section.measured) {
             prefix.push_str(&body);
         } else if prefix.is_empty() {
             prefix.push_str(&section.heading);
@@ -2358,19 +2379,23 @@ fn independent_answer(
         .take_while(|(_, s)| s.level >= level)
         .filter(|(i, s)| *i != anchor && s.level == level);
     let mut hits = HashSet::new();
+    // Only the version-free question can supply the independent rule.
+    // Keep the same unique-sibling and competing-edition checks.
+    let measured = vocabulary::Request::new(independent).is_some();
     let mut answers = siblings.filter(|(_, s)| {
-        s.body.lines().any(|line| {
-            if line.contains(['?', '？']) {
-                return false;
-            }
-            hits.clear();
-            for_each_term_span(&markdown_visible_text_cow(line), |_, _, term| {
-                if let Some(id) = index.lookup(term) {
-                    hits.insert(id);
+        (measured && s.measured.is_some())
+            || s.body.lines().any(|line| {
+                if line.contains(['?', '？']) {
+                    return false;
                 }
-            });
-            hits.len() == index.weights.len()
-        })
+                hits.clear();
+                for_each_term_span(&markdown_visible_text_cow(line), |_, _, term| {
+                    if let Some(id) = index.lookup(term) {
+                        hits.insert(id);
+                    }
+                });
+                hits.len() == index.weights.len()
+            })
     });
     let (answer, _) = answers.next()?;
     answers.next().is_none().then_some(answer)
@@ -4734,6 +4759,7 @@ fn compress_blocks(
     heading: &str,
     timestamps: TimestampMode,
     defined_refs: Option<&HashSet<String>>,
+    measured: Option<&str>,
 ) -> Option<String> {
     let ranges = split_subblock_ranges(body, timestamps, markdown);
     let mut blocks = subblock_text(body, &ranges);
@@ -4759,6 +4785,7 @@ fn compress_blocks(
             query,
             &QueryTermIndex::new(query_terms),
             &mut scores,
+            None,
         );
     }
     if markdown
@@ -4774,6 +4801,14 @@ fn compress_blocks(
         }) {
             prioritize_listing(body, &ranges, &mut scores, start, max_bytes);
         }
+    }
+    // When the whole section does not fit, reserve the block with the
+    // original verified statement. Existing caveat and truncation rules apply.
+    if let Some(i) = measured
+        .filter(|_| literals.is_empty())
+        .and_then(|text| blocks.iter().position(|b| b.contains(text)))
+    {
+        scores[i] = scores.iter().copied().fold(0., f64::max) + 1.;
     }
     // Reserve the strongest match before
     // allocating space to a definition or signature at the start.
@@ -5043,6 +5078,8 @@ fn split_sections(markdown: &str) -> (Cow<'_, str>, Vec<SectionBlock<'_>>) {
             heading.source
         };
         sections.push(SectionBlock {
+            start: heading.start,
+            measured: None,
             heading: display,
             level: heading.level,
             body: section_text(&markdown[heading.end..end], heading.comment_open),
@@ -5851,6 +5888,8 @@ fn sparse_scores_scale_with_actual_matches() {
     let sections: Vec<_> = blocks
         .iter()
         .map(|heading| SectionBlock {
+            start: 0,
+            measured: None,
             heading: Cow::Borrowed(heading),
             level: 1,
             body: Cow::Borrowed(""),

@@ -148,6 +148,18 @@ The original cases are `near`, `mixed_layout` and `reordered`. Each case runs th
 
 The separate `--retry-near` run measures the previous workaround on the original near-FAQ case only. After a failed first reply, it issues one batch over the returned URLs with the shorter deadline question. Count both exchanges. This diagnostic knows when the first reply failed and does not estimate an agent’s ability to detect an omission. Compare those rows with the one-call `near` rows by tool, order and cap.
 
+### Action and noun matching
+
+Use the two saved drivers with this checkout. The baseline for this panel is `d9b02cc`. The three commands exercise the same URL, source integrity, scope, conflict, byte-span, traffic and reply budget checks as answer-aware ranking.
+
+```bash
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/vocabulary.py --driver "$BASE_DRIVER" > vocabulary-before.json
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/vocabulary.py --driver "$DRIVER" --require-all > vocabulary-after.json
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/vocabulary.py --driver "$BASE_DRIVER" --retry --require-all > vocabulary-retry.json
+```
+
+The core question asks how many books can be renewed and who is exempt. Two sources give different limits using the noun “renewals”. Tests include earlier and later membership rules, competing measurements, similar subjects, changed qualifiers, independent questions and other action nouns. The two membership-only cases are negative controls. A wrong rule or conflict fails them. No answer is credited for those cases. The separate retry diagnostic reuses the returned URLs and asks about “renewals” after a failed first call. Compare it only with the `plain` rows on the candidate.
+
 ## Comparing sources under one budget
 
 ```bash
