@@ -277,13 +277,20 @@ async fn call_tool(
     if let plan::OutputMode::Compact { limit } = output {
         compact::preflight(budget, limit).await?;
     }
-    let structured_only = matches!(&call, ToolCall::Map(_) | ToolCall::Search(_));
+    let structured_only = matches!(
+        &call,
+        ToolCall::Map(_)
+            | ToolCall::Search {
+                read_bytes: None,
+                ..
+            }
+    );
     let mut result = match call {
         ToolCall::Fetch(plan) => call_fetch(ctx, budget, plan, compact).await,
         ToolCall::Extract { input, plan } => {
             call_extract(ctx, budget.structured, input, plan, compact).await
         }
-        ToolCall::Search(plan) => call_search(ctx, budget, plan).await,
+        ToolCall::Search { plan, read_bytes } => call_search(ctx, budget, plan, read_bytes).await,
         ToolCall::Crawl(plan) => call_crawl(ctx, budget, plan, compact).await,
         ToolCall::Map(plan) => call_map(ctx, budget, plan).await,
         ToolCall::Status => match build_mcp_status(ctx).await {

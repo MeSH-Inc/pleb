@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 use super::fetch::{cut_body, set_omission, set_optional};
 use super::{
@@ -13,18 +14,42 @@ use crate::fetch::{ContentOutcome, FetchError};
 use crate::search;
 
 pub(super) async fn call_search(
-    ctx: &RuntimeContext,
+    ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     plan: SearchPlan,
+    read_bytes: Option<usize>,
 ) -> std::result::Result<Value, RpcError> {
     let SearchPlan {
         query,
-        options: opts,
+        options: mut opts,
         urls_only,
     } = plan;
     let limit = opts.limit.as_usize();
+    let site = search::site_constraint(&query, opts.site.as_deref());
+    if read_bytes.is_some() {
+        crate::fetch::public_egress(ctx)?;
+        let inline = query
+            .split_whitespace()
+            .filter(|token| {
+                token
+                    .get(..5)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("site:"))
+            })
+            .count();
+        if inline + usize::from(opts.site.is_some()) > 1
+            || ((inline > 0 || opts.site.is_some()) && site.is_none())
+        {
+            return Err(RpcError::invalid_params(
+                "read_bytes needs a single unambiguous site constraint",
+            ));
+        }
+        opts.read_results = true;
+    }
     match search::search(ctx, &query, &opts).await {
-        Ok(response) => format_mcp_search(budget, response, urls_only, limit),
+        Ok(response) => match read_bytes {
+            Some(bytes) => read_search_results(ctx, budget, response, query, site, bytes).await,
+            None => format_mcp_search(budget, response, urls_only, limit),
+        },
         Err(err) => Ok(tool_error(
             budget.structured,
             json!({
@@ -34,6 +59,67 @@ pub(super) async fn call_search(
             }),
         )),
     }
+}
+
+// Fetch the bounded candidate set together. Ranking alone cannot rule
+// out an equally relevant peer, a cross-reference or a stale edition.
+async fn read_search_results(
+    ctx: &Arc<RuntimeContext>,
+    budget: WireBudget<'_>,
+    response: search::SearchResponse,
+    query: String,
+    site: Option<String>,
+    bytes: usize,
+) -> Result<Value, RpcError> {
+    use crate::fetch::{self, BatchItemResult, FetchOptions, PublicFetchRequest};
+    let options = FetchOptions {
+        extract: crate::extract::ExtractOptions {
+            focus: Some(query),
+            max_bytes: Some(bytes),
+            ..Default::default()
+        },
+        // Do not substitute a mirror for a publisher. An old cached redirect
+        // was not checked against this request's site constraint.
+        source: crate::policy::SourceMode::Literal,
+        no_cache: site.is_some(),
+        search_site: site,
+        ..Default::default()
+    };
+    let mut requests = Vec::new();
+    for hit in &response.results {
+        match PublicFetchRequest::new(ctx, &hit.url, options.clone(), false) {
+            Ok(request) => requests.push(request),
+            Err(
+                fetch::PublicRequestError::InvalidUrl { .. }
+                | fetch::PublicRequestError::Userinfo { .. }
+                | fetch::PublicRequestError::PrivateHost { .. },
+            ) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let omitted = response.results.len() - requests.len();
+    let mut items = Vec::new();
+    if !requests.is_empty() {
+        super::fetch::preflight_mcp_batch(budget, requests.iter().map(PublicFetchRequest::url))?;
+        let mut results = fetch::fetch_public_batch(Arc::clone(ctx), requests, 4, |_, _| {}).await;
+        results.sort_by_key(|(index, _)| *index);
+        for (_, mut item) in results {
+            if let BatchItemResult::Success(row) = &mut item {
+                row.next_offset = None;
+                row.slice_origin = Default::default();
+            }
+            items.push((item, Some(bytes)));
+        }
+    }
+    let mut result = super::compact::batch(items);
+    let meta = &mut result["structuredContent"];
+    meta["provider"] = json!(response.provider);
+    if !response.providers_used.is_empty() {
+        meta["providers_used"] = json!(response.providers_used);
+    }
+    set_omission(meta, "omitted_results", omitted);
+    set_omission(meta, "collapsed_duplicates", response.collapsed_duplicates);
+    Ok(result)
 }
 
 pub(super) fn format_mcp_search(

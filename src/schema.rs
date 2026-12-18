@@ -140,7 +140,9 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
             json!({"oneOf": [reference("McpFetch"), reference("McpFetchBatch"),reference("McpCompactFetch"),reference("McpCompactBatch")]})
         }
         Extract => json!({"oneOf":[reference("McpExtract"),reference("McpCompactExtract")]}),
-        Search => json!({"oneOf": [reference("McpSearch"), reference("McpSearchUrls")]}),
+        Search => {
+            json!({"oneOf": [reference("McpSearch"), reference("McpSearchUrls"), reference("McpSearchRead")]})
+        }
         Crawl => json!({"oneOf":[reference("McpCrawl"),reference("McpCompactCrawl")]}),
         Map => reference("McpMap"),
         Status => reference("McpStatusJson"),
@@ -233,6 +235,7 @@ const CORE_SEARCH_PROPERTIES: &[&str] = &[
     "max_tokens",
     "reserve_tokens",
     "query",
+    "read_bytes",
     "limit",
     "mode",
     "freshness",
@@ -932,6 +935,10 @@ fn output_definitions() -> Value {
         "McpFetchSuccess": object(mcp_success_required, mcp_success_optional),
         "McpFetchFailure": object(mcp_failure_required, error_optional.clone()),
         "McpExtract": object(mcp_extract_required, mcp_extract_optional),
+        "McpSearchRead": object(json!({
+            "provider":string, "compact":{"const":true}, "truncated":boolean,
+            "items":array(json!({"oneOf":[reference("McpCompactSuccess"),reference("McpCompactFailure")]})),
+        }),json!({"omitted_results": count, "collapsed_duplicates": count, "providers_used": strings})),
         "McpSearch": object(json!({
             "provider": string, "results": array(reference("SearchResult")),
         }), mcp_search_optional),

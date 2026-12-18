@@ -370,7 +370,7 @@
         "description": "Crawl same-origin pages.",
         "properties": {
           "compact": {
-            "description": "Less prose.\n\nRequires structured output. Each passage appears once.",
+            "description": "Concise.\n\nRequires structured output. Each passage appears once.",
             "type": [
               "boolean",
               "null"
@@ -400,7 +400,7 @@
           },
           "max_attempts": {
             "default": null,
-            "description": "Page attempts.\n\nCounts the seed, failures and skips; defaults to the larger of twice `max_pages` and\n`max_pages` plus 4.",
+            "description": "Attempts.\n\nCounts the seed, failures and skips; defaults to the larger of twice `max_pages` and\n`max_pages` plus 4.",
             "maximum": 200,
             "minimum": 1,
             "type": [
@@ -425,7 +425,7 @@
             "type": "integer"
           },
           "max_tokens": {
-            "description": "o200k cap.\n\nCounts the full JSON-RPC reply and enables compact mode.",
+            "description": "o200k.\n\nCounts the full JSON-RPC reply and enables compact mode.",
             "minimum": 128,
             "type": [
               "integer",
@@ -434,7 +434,7 @@
           },
           "no_cache": {
             "default": false,
-            "description": "Skip cache.",
+            "description": "Refresh.",
             "type": "boolean"
           },
           "path_filter": {
@@ -448,7 +448,7 @@
             ]
           },
           "reserve_tokens": {
-            "description": "Hold back.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
+            "description": "Reserve.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
             "minimum": 0,
             "type": [
               "integer",
@@ -457,7 +457,7 @@
           },
           "robots": {
             "default": "respect",
-            "description": "robots.txt policy.\n\n`respect` also honors the crawl delay.",
+            "description": "Robots policy.\n\n`respect` also honors the crawl delay.",
             "enum": [
               "respect",
               "ignore"
@@ -6142,7 +6142,7 @@
         "properties": {
           "artifact_path": {
             "default": null,
-            "description": "File in `<state_dir>/artifacts`.",
+            "description": "Staged file.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -6151,7 +6151,7 @@
             ]
           },
           "compact": {
-            "description": "Less prose.\n\nRequires structured output. Each passage appears once.",
+            "description": "Concise.\n\nRequires structured output. Each passage appears once.",
             "type": [
               "boolean",
               "null"
@@ -6177,7 +6177,7 @@
           },
           "find": {
             "default": null,
-            "description": "Literal lookup.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
+            "description": "Literal.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -6215,7 +6215,7 @@
             ]
           },
           "max_tokens": {
-            "description": "o200k cap.\n\nCounts the full JSON-RPC reply and enables compact mode.",
+            "description": "o200k.\n\nCounts the full JSON-RPC reply and enables compact mode.",
             "minimum": 128,
             "type": [
               "integer",
@@ -6239,17 +6239,17 @@
           },
           "offset": {
             "default": 0,
-            "description": "Start byte from `Next-Offset`.",
+            "description": "Next-Offset.",
             "minimum": 0,
             "type": "integer"
           },
           "outline": {
             "default": false,
-            "description": "List headings.\n\nLists each heading with the size of its subtree instead of the body.",
+            "description": "Headings.\n\nLists each heading with the size of its subtree instead of the body.",
             "type": "boolean"
           },
           "reserve_tokens": {
-            "description": "Hold back.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
+            "description": "Reserve.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
             "minimum": 0,
             "type": [
               "integer",
@@ -6320,7 +6320,7 @@
           },
           "sections": {
             "default": [],
-            "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
+            "description": "Heading/#N.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
             "items": {
               "minLength": 1,
               "pattern": "\\S",
@@ -8377,7 +8377,7 @@
         ],
         "properties": {
           "compact": {
-            "description": "Less prose.\n\nRequires structured output. Each passage appears once.",
+            "description": "Concise.\n\nRequires structured output. Each passage appears once.",
             "type": [
               "boolean",
               "null"
@@ -8396,7 +8396,7 @@
           },
           "find": {
             "default": null,
-            "description": "Literal lookup.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
+            "description": "Literal.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -8434,7 +8434,7 @@
             ]
           },
           "max_tokens": {
-            "description": "o200k cap.\n\nCounts the full JSON-RPC reply and enables compact mode.",
+            "description": "o200k.\n\nCounts the full JSON-RPC reply and enables compact mode.",
             "minimum": 128,
             "type": [
               "integer",
@@ -8448,7 +8448,7 @@
           },
           "no_cache": {
             "default": false,
-            "description": "Skip cache.",
+            "description": "Refresh.",
             "type": "boolean"
           },
           "no_images": {
@@ -8474,7 +8474,7 @@
           },
           "outline": {
             "default": false,
-            "description": "List headings.\n\nLists each heading with the size of its subtree instead of the body.",
+            "description": "Headings.\n\nLists each heading with the size of its subtree instead of the body.",
             "type": "boolean"
           },
           "render": {
@@ -8801,7 +8801,7 @@
                 },
                 "find": {
                   "default": null,
-                  "description": "Literal lookup.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
+                  "description": "Literal.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
                   "minLength": 1,
                   "pattern": "\\S",
                   "type": [
@@ -8835,7 +8835,7 @@
                 },
                 "outline": {
                   "default": false,
-                  "description": "List headings.\n\nLists each heading with the size of its subtree instead of the body.",
+                  "description": "Headings.\n\nLists each heading with the size of its subtree instead of the body.",
                   "type": "boolean"
                 },
                 "resource_kinds": {
@@ -8857,7 +8857,7 @@
                 },
                 "sections": {
                   "default": [],
-                  "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
+                  "description": "Heading/#N.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
                   "items": {
                     "minLength": 1,
                     "pattern": "\\S",
@@ -8883,7 +8883,7 @@
             "type": "array"
           },
           "reserve_tokens": {
-            "description": "Hold back.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
+            "description": "Reserve.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
             "minimum": 0,
             "type": [
               "integer",
@@ -8947,7 +8947,7 @@
           },
           "robots": {
             "default": "ignore",
-            "description": "robots.txt policy.",
+            "description": "Robots policy.",
             "enum": [
               "respect",
               "ignore"
@@ -8973,7 +8973,7 @@
           },
           "sections": {
             "default": [],
-            "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
+            "description": "Heading/#N.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
             "items": {
               "minLength": 1,
               "pattern": "\\S",
@@ -12039,7 +12039,7 @@
         "description": "Map site URLs.",
         "properties": {
           "compact": {
-            "description": "Less prose.\n\nRequires structured output. Each passage appears once.",
+            "description": "Concise.\n\nRequires structured output. Each passage appears once.",
             "type": [
               "boolean",
               "null"
@@ -12064,13 +12064,13 @@
           },
           "max_attempts": {
             "default": 20,
-            "description": "Page attempts.",
+            "description": "Attempts.",
             "maximum": 200,
             "minimum": 1,
             "type": "integer"
           },
           "max_tokens": {
-            "description": "o200k cap.\n\nCounts the full JSON-RPC reply and enables compact mode.",
+            "description": "o200k.\n\nCounts the full JSON-RPC reply and enables compact mode.",
             "minimum": 128,
             "type": [
               "integer",
@@ -12079,7 +12079,7 @@
           },
           "no_cache": {
             "default": false,
-            "description": "Skip cache.",
+            "description": "Refresh.",
             "type": "boolean"
           },
           "no_sitemap": {
@@ -12098,7 +12098,7 @@
             ]
           },
           "reserve_tokens": {
-            "description": "Hold back.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
+            "description": "Reserve.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
             "minimum": 0,
             "type": [
               "integer",
@@ -12107,7 +12107,7 @@
           },
           "robots": {
             "default": "respect",
-            "description": "robots.txt policy.",
+            "description": "Robots policy.",
             "enum": [
               "respect",
               "ignore"
@@ -12630,7 +12630,7 @@
             ]
           },
           "compact": {
-            "description": "Less prose.\n\nRequires structured output. Each passage appears once.",
+            "description": "Concise.\n\nRequires structured output. Each passage appears once.",
             "type": [
               "boolean",
               "null"
@@ -12664,7 +12664,7 @@
             "type": "integer"
           },
           "max_tokens": {
-            "description": "o200k cap.\n\nCounts the full JSON-RPC reply and enables compact mode.",
+            "description": "o200k.\n\nCounts the full JSON-RPC reply and enables compact mode.",
             "minimum": 128,
             "type": [
               "integer",
@@ -12703,8 +12703,17 @@
             "pattern": "\\S",
             "type": "string"
           },
+          "read_bytes": {
+            "description": "Focused bytes per hit.\n\nPublic pages only. Up to ten hits. Implies compact output.",
+            "maximum": 12000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "reserve_tokens": {
-            "description": "Hold back.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
+            "description": "Reserve.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
             "minimum": 0,
             "type": [
               "integer",
@@ -12821,6 +12830,306 @@
         },
         "mcp_structured": {
           "$defs": {
+            "BlockReason": {
+              "enum": [
+                "cloudflare_challenge",
+                "bot_challenge",
+                "edge_waf_block",
+                "origin_forbidden",
+                "login_wall",
+                "cookie_wall",
+                "rate_limited"
+              ]
+            },
+            "ContentOutcome": {
+              "enum": [
+                "complete",
+                "incomplete_shell",
+                "image_only_document"
+              ]
+            },
+            "FindMatch": {
+              "properties": {
+                "section": {
+                  "type": "string"
+                },
+                "snippet": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "snippet"
+              ],
+              "type": "object"
+            },
+            "FindResult": {
+              "properties": {
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "checked_scope": {
+                  "type": "string"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "digest": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "expanded": {
+                  "type": "boolean"
+                },
+                "matches": {
+                  "items": {
+                    "$ref": "#/$defs/FindMatch"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "checked_scope",
+                "complete",
+                "expanded",
+                "total_matches"
+              ],
+              "type": "object"
+            },
+            "McpCompactFailure": {
+              "properties": {
+                "block_reason": {
+                  "$ref": "#/$defs/BlockReason"
+                },
+                "error": {
+                  "type": "string"
+                },
+                "exit_code": {
+                  "maximum": 255,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "kind": {
+                  "enum": [
+                    "auth_error",
+                    "blocked",
+                    "budget_exceeded",
+                    "cdp_unavailable",
+                    "cef_unavailable",
+                    "challenge",
+                    "context_error",
+                    "crawl_error",
+                    "daemon_error",
+                    "dialog_unavailable",
+                    "digest_mismatch",
+                    "evidence_access_denied",
+                    "evidence_error",
+                    "extract_error",
+                    "hook_error",
+                    "http_error",
+                    "incomplete_document",
+                    "integrity_mismatch",
+                    "interrupted",
+                    "invalid_citation",
+                    "invalid_input",
+                    "invalid_url",
+                    "io_error",
+                    "map_error",
+                    "mcp_error",
+                    "not_found",
+                    "response_too_large",
+                    "robots_disallowed",
+                    "runtime_error",
+                    "search_error",
+                    "serialization_error",
+                    "session_error",
+                    "setup_error",
+                    "skill_error",
+                    "status_error",
+                    "timeout",
+                    "transport",
+                    "unsupported_content_type",
+                    "unsupported_schema_version",
+                    "wire_limit"
+                  ],
+                  "type": "string"
+                },
+                "ok": {
+                  "const": false
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "error",
+                "exit_code",
+                "kind",
+                "ok",
+                "url"
+              ],
+              "type": "object"
+            },
+            "McpCompactSuccess": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "author": {
+                  "type": "string"
+                },
+                "cached": {
+                  "const": true
+                },
+                "claim_conflict": {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "quantity",
+                        "polarity",
+                        "condition"
+                      ]
+                    },
+                    "peer_index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "peer_span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "peer_index",
+                    "peer_span",
+                    "span"
+                  ],
+                  "type": "object"
+                },
+                "content_outcome": {
+                  "$ref": "#/$defs/ContentOutcome"
+                },
+                "content_type": {
+                  "type": "string"
+                },
+                "escalated": {
+                  "const": true
+                },
+                "final_url": {
+                  "type": "string"
+                },
+                "find_result": {
+                  "$ref": "#/$defs/FindResult"
+                },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "edition_conflict",
+                    "missing_literal",
+                    "no_match"
+                  ]
+                },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "next_offset": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "ok": {
+                  "const": true
+                },
+                "omitted_headers": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_resources": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_ui_gates": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "published_date": {
+                  "type": "string"
+                },
+                "representation_url": {
+                  "type": "string"
+                },
+                "resources": {
+                  "items": {
+                    "$ref": "#/$defs/ResourceDescriptor"
+                  },
+                  "type": "array"
+                },
+                "sections": {
+                  "items": {
+                    "$ref": "#/$defs/SectionMatch"
+                  },
+                  "maxItems": 16,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "sections_cue": {
+                  "type": "string"
+                },
+                "status_code": {
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "ui_gates": {
+                  "items": {
+                    "$ref": "#/$defs/UiGateDescriptor"
+                  },
+                  "type": "array"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "warning": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "acquired_sha256",
+                "content_outcome",
+                "ok",
+                "status_code",
+                "truncated",
+                "url"
+              ],
+              "type": "object"
+            },
             "McpSearch": {
               "properties": {
                 "collapsed_duplicates": {
@@ -12866,6 +13175,53 @@
               "required": [
                 "provider",
                 "results"
+              ],
+              "type": "object"
+            },
+            "McpSearchRead": {
+              "properties": {
+                "collapsed_duplicates": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "compact": {
+                  "const": true
+                },
+                "items": {
+                  "items": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/McpCompactSuccess"
+                      },
+                      {
+                        "$ref": "#/$defs/McpCompactFailure"
+                      }
+                    ]
+                  },
+                  "type": "array"
+                },
+                "omitted_results": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "type": "string"
+                },
+                "providers_used": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "truncated": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "compact",
+                "items",
+                "provider",
+                "truncated"
               ],
               "type": "object"
             },
@@ -12917,6 +13273,67 @@
               ],
               "type": "object"
             },
+            "ResourceDescriptor": {
+              "properties": {
+                "byte_count": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "content_type": {
+                  "type": "string"
+                },
+                "dimensions": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "identifier": {
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "diagram",
+                    "image",
+                    "transcript",
+                    "document",
+                    "dataset",
+                    "schema"
+                  ]
+                },
+                "label": {
+                  "type": "string"
+                },
+                "mime_hint": {
+                  "type": "string"
+                },
+                "salience": {
+                  "enum": [
+                    "high",
+                    "medium"
+                  ]
+                },
+                "section_heading": {
+                  "type": "string"
+                },
+                "staged_path": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "identifier",
+                "kind",
+                "salience",
+                "url"
+              ],
+              "type": "object"
+            },
             "SearchResult": {
               "properties": {
                 "alternate_urls": {
@@ -12952,6 +13369,98 @@
                 "url"
               ],
               "type": "object"
+            },
+            "SectionMatch": {
+              "properties": {
+                "content_bytes": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "matched": {
+                  "type": "boolean"
+                },
+                "selector": {
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "type": "string"
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "warning": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "content_bytes",
+                "matched",
+                "selector",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "UiGateDescriptor": {
+              "properties": {
+                "active_label": {
+                  "type": "string"
+                },
+                "capped": {
+                  "const": true
+                },
+                "gated_count": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "identifier": {
+                  "type": "string"
+                },
+                "in_dom_labels": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "kind": {
+                  "enum": [
+                    "tablist",
+                    "disclosure",
+                    "pagination",
+                    "switch",
+                    "modal_overlay",
+                    "visual_canvas"
+                  ]
+                },
+                "presence": {
+                  "enum": [
+                    "in_dom",
+                    "unmounted",
+                    "mixed",
+                    "opaque"
+                  ]
+                },
+                "section_heading": {
+                  "type": "string"
+                },
+                "unmounted_labels": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "untrusted_content": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "gated_count",
+                "identifier",
+                "kind",
+                "presence",
+                "untrusted_content"
+              ],
+              "type": "object"
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -12961,6 +13470,9 @@
             },
             {
               "$ref": "#/$defs/McpSearchUrls"
+            },
+            {
+              "$ref": "#/$defs/McpSearchRead"
             }
           ]
         }

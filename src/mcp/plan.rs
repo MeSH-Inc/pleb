@@ -32,7 +32,10 @@ pub enum ToolCall {
         input: ExtractInputArguments,
         plan: ExtractPlan,
     },
-    Search(SearchPlan),
+    Search {
+        plan: SearchPlan,
+        read_bytes: Option<usize>,
+    },
     Crawl(CrawlPlan),
     Map(MapPlan),
     Status,
@@ -117,7 +120,9 @@ pub(super) fn plan_with_output(
             arguments,
             crate::schema::mcp_input_property_keys_for_profile(operation, profile),
         )?;
-        let output = parse_group::<OutputArguments>(arguments)?.validate()?;
+        let output_args = parse_group::<OutputArguments>(arguments)?;
+        let compact = output_args.compact;
+        let mut output = output_args.validate()?;
         let call = match operation {
             Fetch => ToolCall::Fetch(FetchToolArguments::validate(arguments, context)?),
             Extract => {
@@ -134,7 +139,27 @@ pub(super) fn plan_with_output(
                 }
                 ToolCall::Extract { input, plan }
             }
-            Search => ToolCall::Search(parse_group::<SearchArguments>(arguments)?.plan()),
+            Search => {
+                let plan = parse_group::<SearchArguments>(arguments)?.plan();
+                let read_bytes = parse_group::<SearchRead>(arguments)?
+                    .read_bytes
+                    .map(Bounded::as_usize);
+                if read_bytes.is_some() {
+                    if plan.urls_only
+                        || compact == Some(false)
+                        || plan.options.limit.as_usize() > MAX_MCP_BATCH_URLS
+                    {
+                        return Err(ArgumentError::rule(
+                            "{0} requires compact output, no urls_only and limit <= 10",
+                            [Parameter::named("read_bytes")],
+                        ));
+                    }
+                    if matches!(output, OutputMode::Full) {
+                        output = OutputMode::Compact { limit: None };
+                    }
+                }
+                ToolCall::Search { plan, read_bytes }
+            }
             Crawl => ToolCall::Crawl(parse_group::<CrawlArguments>(arguments)?.plan()),
             Map => ToolCall::Map(parse_group::<MapArguments>(arguments)?.plan()),
             Status => ToolCall::Status,
@@ -153,15 +178,15 @@ pub(super) enum OutputMode {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct OutputArguments {
-    /// Less prose.
+    /// Concise.
     ///
     /// Requires structured output. Each passage appears once.
     compact: Option<bool>,
-    /// o200k cap.
+    /// o200k.
     ///
     /// Counts the full JSON-RPC reply and enables compact mode.
     max_tokens: Option<Bounded<128, { u64::MAX }>>,
-    /// Hold back.
+    /// Reserve.
     ///
     /// Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128.
     reserve_tokens: Option<Bounded<0, { u64::MAX }>>,
@@ -233,6 +258,14 @@ pub struct ExtractToolArguments {
     pub extract: ExtractArguments,
 }
 
+#[derive(Deserialize, JsonSchema)]
+pub struct SearchRead {
+    /// Focused bytes per hit.
+    ///
+    /// Public pages only. Up to ten hits. Implies compact output.
+    pub read_bytes: Option<Bounded<1, 12000>>,
+}
+
 /// Web search.
 #[derive(JsonSchema)]
 pub struct SearchToolArguments {
@@ -240,6 +273,8 @@ pub struct SearchToolArguments {
     pub output: OutputArguments,
     #[schemars(flatten)]
     pub search: SearchArguments,
+    #[schemars(flatten)]
+    pub read: SearchRead,
 }
 
 /// Crawl same-origin pages.
@@ -644,6 +679,6 @@ fn check_public_options(options: &FetchOptions) -> std::result::Result<(), Argum
 pub struct ExtractInputArguments {
     /// Inline text, at most 1.5 MiB.
     pub content: Option<String>,
-    /// File in `<state_dir>/artifacts`.
+    /// Staged file.
     pub artifact_path: Option<NonblankString>,
 }

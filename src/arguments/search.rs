@@ -83,6 +83,7 @@ impl SearchArguments {
                 freshness: self.freshness,
                 site: self.site.map(NonblankString::into_string),
                 extra_snippets: self.extra_snippets,
+                read_results: false,
                 budget: self.budget,
             },
             urls_only: self.urls_only,

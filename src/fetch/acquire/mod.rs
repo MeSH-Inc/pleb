@@ -52,6 +52,7 @@ use crate::transport::{
 pub(super) enum AcquisitionMode<'a> {
     Standard,
     StaticReveal,
+    ScopedSearch(&'a str),
     PublicEvidenceCapture { robots_client: &'a TransportClient },
 }
 
@@ -59,6 +60,18 @@ impl AcquisitionMode<'_> {
     pub(super) fn is_public_capture(self) -> bool {
         matches!(self, Self::PublicEvidenceCapture { .. })
     }
+}
+
+fn ensure_search_site(raw: &str, site: &str) -> Result<(), FetchError> {
+    if !crate::search::in_read_scope(raw, site) {
+        return Err(FetchError::Transport(anyhow::Error::new(
+            crate::transport::TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                "destination outside requested search site",
+            ),
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn ensure_public_only_url(url: &url::Url) -> std::result::Result<(), FetchError> {
@@ -505,6 +518,10 @@ async fn acquire_page_inner(
     } = *req;
     let evidence_capture = mode.is_public_capture();
     let static_probe = matches!(mode, AcquisitionMode::StaticReveal);
+    let site = match mode {
+        AcquisitionMode::ScopedSearch(site) => Some(site),
+        _ => None,
+    };
     // Only the selected representation must match. An incomplete static page
     // may still need browser rendering, but must never seed or renew the cache.
     let probe_pin = expected_sha256.filter(|_| static_probe);
@@ -855,6 +872,11 @@ async fn acquire_page_inner(
         const MAX_META_REFRESH_HOPS: usize = 3;
         let mut hop = 0usize;
         loop {
+            // Check the next hop before issuing any request. Includes HTML
+            // refreshes as well as HTTP redirects and the initial destination.
+            if let Some(site) = site {
+                ensure_search_site(&current_url, site)?;
+            }
             let remaining_now = http_deadline.saturating_duration_since(Instant::now());
             if remaining_now.is_zero() {
                 return Err(FetchError::Timeout {
@@ -890,7 +912,7 @@ async fn acquire_page_inner(
                 stateless_anonymous: cache_eligible,
                 public_only,
                 force_http1: used_http1_fallback,
-                disable_redirects: send_validators,
+                disable_redirects: send_validators || site.is_some(),
                 pdf_max_body_bytes,
                 if_none_match: send_validators
                     .then(|| stale_entry.as_ref().and_then(|e| e.etag.clone()))
@@ -1049,6 +1071,9 @@ async fn acquire_page_inner(
             };
             let status = resp.status;
             let final_url = resp.final_url.clone();
+            if let Some(site) = site {
+                ensure_search_site(&final_url, site)?;
+            }
             let mut content_type = resp.content_type.clone();
             let link_header = resp.link_header.clone();
             let location_header = resp.location_header.clone();
@@ -1058,7 +1083,8 @@ async fn acquire_page_inner(
             cache_evidence.merge_hop(&previous_network_evidence);
             previous_network_evidence = cache_evidence.clone();
 
-            if send_validators && matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if (send_validators || site.is_some()) && matches!(status, 301 | 302 | 303 | 307 | 308)
+            {
                 if let Some(loc) = location_header.as_deref() {
                     let cur_parsed = url::Url::parse(&current_url).ok();
                     let target = cur_parsed
@@ -1073,7 +1099,11 @@ async fn acquire_page_inner(
                             ),
                         )));
                     };
-                    if !crate::policy::is_safe_redirect_url(parsed, &target)
+                    if let Some(site) = site {
+                        ensure_search_site(target.as_str(), site)?;
+                    }
+                    if previous_network_evidence.redirect_urls.len() >= 10
+                        || !crate::policy::is_safe_redirect_url(parsed, &target)
                         || (public_only && ensure_public_only_url(&target).is_err())
                     {
                         return Err(FetchError::Transport(anyhow::Error::new(

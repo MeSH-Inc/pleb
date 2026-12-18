@@ -188,7 +188,20 @@ def boundaries(server, new):
     if (not reply["isError"] or reply["structuredContent"].get("kind") != "token_budget"
             or j.tokens > 128 or reply["content"]):
         raise ValueError("partial evidence returned on budget failure")
-    return ["location", "refresh", "token_budget"]
+    # The same SearXNG payload includes a second distinct peer after
+    # a fragment alias. Spending both slots on the first URL hides a conflict.
+    for name, query, judge in controls(server):
+        if name != "same_edition":
+            continue
+        route = next(v for k, v in server.routes.items() if k.startswith("/search?"))
+        hits = json.loads(route["body"])["results"]
+        for first, second in (hits, hits[::-1]):
+            alias = dict(first, url=first["url"] + "#terms")
+            route["body"] = json.dumps(dict(results=[first, alias, second])).encode()
+            pages = new().search(query, True, 2, True)
+            if [p["url"] for p in pages] != [first["url"], second["url"]] or not judge(pages):
+                raise ValueError("duplicate displaced a disagreeing peer")
+    return ["location", "refresh", "token_budget", "fragment_alias", "fragment_alias_reverse"]
 
 
 def identity(binary):

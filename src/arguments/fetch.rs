@@ -49,10 +49,10 @@ pub struct AcquisitionArguments {
     /// raw-source rewrites and negotiation.
     #[arg(long, value_enum, default_value_t)]
     pub source: SourceMode,
-    /// robots.txt policy.
+    /// Robots policy.
     #[arg(long, value_enum, default_value_t = AcquisitionArguments::default().robots)]
     pub robots: RobotsPolicy,
-    /// Skip cache.
+    /// Refresh.
     #[arg(long)]
     pub no_cache: bool,
     /// Expected SHA-256.
@@ -239,6 +239,7 @@ impl FetchArguments {
                 scroll_steps: browser.scroll.as_usize(),
                 no_cache: acquisition.no_cache,
                 public_only: false,
+                search_site: None,
                 expected_sha256: acquisition.expected_sha256,
             },
             metadata_only,

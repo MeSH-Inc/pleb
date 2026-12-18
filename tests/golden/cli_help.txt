@@ -215,7 +215,7 @@ Options:
           Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
 
       --outline
-          List headings.
+          Headings.
           
           Lists each heading with the size of its subtree instead of the body.
 
@@ -245,13 +245,13 @@ Options:
           [possible values: auto, negotiate, literal]
 
       --robots <ROBOTS>
-          robots.txt policy
+          Robots policy
           
           [default: ignore]
           [possible values: respect, ignore]
 
       --no-cache
-          Skip cache
+          Refresh
 
       --expect-sha256 <SHA256>
           Expected SHA-256.
@@ -377,7 +377,7 @@ Options:
           [possible values: none, manifest]
 
       --offset <OFFSET>
-          Start byte from `Next-Offset`
+          Next-Offset
           
           [default: 0]
 
@@ -426,7 +426,7 @@ Options:
           Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
 
       --outline
-          List headings.
+          Headings.
           
           Lists each heading with the size of its subtree instead of the body.
 
@@ -645,7 +645,7 @@ Options:
           Rank links and passages
 
       --max-attempts <MAX_ATTEMPTS>
-          Page attempts.
+          Attempts.
           
           Counts the seed, failures and skips; defaults to the larger of twice `max_pages` and `max_pages` plus 4.
 
@@ -653,7 +653,7 @@ Options:
           Total body bytes
 
       --no-cache
-          Skip cache
+          Refresh
 
       --include-leaves
           Fetch document leaves.
@@ -661,7 +661,7 @@ Options:
           Also fetches discovered PDF, JSON, NDJSON, CSV, TSV and feed documents; otherwise they are only inventoried.
 
       --robots <ROBOTS>
-          robots.txt policy.
+          Robots policy.
           
           `respect` also honors the crawl delay.
           
@@ -771,15 +771,15 @@ Options:
           Rank by label and path
 
       --max-attempts <MAX_ATTEMPTS>
-          Page attempts
+          Attempts
           
           [default: 20]
 
       --no-cache
-          Skip cache
+          Refresh
 
       --robots <ROBOTS>
-          robots.txt policy
+          Robots policy
           
           [default: respect]
           [possible values: respect, ignore]

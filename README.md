@@ -42,6 +42,8 @@ See [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-set
 
 `pleb mcp` exposes seven tools (`pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`) in a `tools/list` catalog under 12,288 bytes, or a compact three-tool surface (`pleb_fetch`, `pleb_search`, `pleb_status`) under 4,096 bytes with `pleb mcp --profile core`. All tools carry MCP annotations. `pleb_evidence` can modify or delete snapshots when granted write access.
 
+For a question that needs a source passage, `pleb_search` accepts `read_bytes` on structured MCP clients. Send `{"query":"refund window v3.2","site":"example.org/manual","limit":2,"read_bytes":1600}` to search and read up to two public pages in one call. Check each passage against its URL, digest and edition. Omit `read_bytes` for links and snippets.
+
 If your MCP client reads `structuredContent`, pass `"compact": true` on fetch, extract, crawl, map or search to skip repeated prose. For a 2,000-token budget with 500 saved for follow-up, pass `"max_tokens": 2000, "reserve_tokens": 500` instead. The resulting 1,500-token cap covers the entire JSON-RPC tool reply. See [compact MCP replies](README-FULL.md#compact-mcp-replies) for evidence fields and over-budget behavior.
 
 Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown on stderr. Use `--source literal` for live HTML and UI gates. CLI JSON errors include a recovery `hint`. An ordinary HTTP 429 can report `rate_limited`. Stop and respect the site's retry interval. Active verification pages report `bot_challenge` and receive no retry.

@@ -756,7 +756,7 @@ async fn search_searxng(
         .header("Accept", "application/json");
     let (body, _) = execute_provider_request(ConcreteProvider::Searxng, req, now_secs).await?;
     let site = super::site_constraint(effective_query, options.site.as_deref());
-    parse_searxng_json(&body, limit, site.as_deref())
+    parse_searxng_json(&body, limit, site.as_deref(), options.read_results)
         .map_err(|err| parse_failure(ConcreteProvider::Searxng, err))
 }
 
@@ -1254,11 +1254,17 @@ struct SearxngResult {
     published_date: Option<String>,
 }
 
-fn parse_searxng_json(json_str: &str, max: usize, site: Option<&str>) -> Result<ProviderSuccess> {
+fn parse_searxng_json(
+    json_str: &str,
+    max: usize,
+    site: Option<&str>,
+    read: bool,
+) -> Result<ProviderSuccess> {
     let payload: SearxngPayload = serde_json::from_str(json_str)?;
     // SearXNG returns a whole page regardless of the requested result count.
     // Spend the local cap on in-scope hits without issuing another request.
     let mut dropped = 0;
+    let mut destinations = std::collections::HashSet::new();
     let results = payload
         .results
         .into_iter()
@@ -1268,8 +1274,17 @@ fn parse_searxng_json(json_str: &str, max: usize, site: Option<&str>) -> Result<
             if title.is_empty() || url.is_empty() {
                 return None;
             }
-            if site.is_some_and(|scope| !super::result_matches_site(&url, scope)) {
+            if site.is_some_and(|scope| {
+                if read {
+                    !super::in_read_scope(&url, scope)
+                } else {
+                    !super::result_matches_site(&url, scope)
+                }
+            }) {
                 dropped += 1;
+                return None;
+            }
+            if read && !destinations.insert(super::read_destination(&url).to_owned()) {
                 return None;
             }
             Some(SearchResult {
@@ -1421,5 +1436,23 @@ fn published_dates_preserve_calendar_day_and_unrecognized_labels() {
         "Nov 12, 2026 update",
     ] {
         assert_eq!(normalize_published_date(Some(raw)).as_deref(), Some(raw));
+    }
+}
+
+#[test]
+fn dedup_destinations_before_spending_a_read_slot() {
+    let url = "https://example.org/manual/a?view=1";
+    for repeat in [url, "https://example.org/manual/a?view=1#policy"] {
+        let payload = serde_json::json!({"results": [
+            {"title":"Booking", "url":url, "content":"Studio policy."},
+            {"title":"Booking", "url":repeat, "content":"Studio policy."},
+            {"title":"Booking", "url":"https://example.org/manual/a?view=2", "content":"Studio policy."}
+        ]}).to_string();
+        let read = parse_searxng_json(&payload, 2, Some("example.org/manual"), true).unwrap();
+        assert_eq!(read.results.len(), 2);
+        assert_eq!(read.results[0].url, url);
+        assert_eq!(read.results[1].url, "https://example.org/manual/a?view=2");
+        let links = parse_searxng_json(&payload, 2, None, false).unwrap();
+        assert_eq!(links.results[1].url, repeat);
     }
 }

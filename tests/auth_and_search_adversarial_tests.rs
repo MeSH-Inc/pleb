@@ -444,6 +444,7 @@ async fn adversarial_concurrent_brave_burst_spills_over_atomically_to_tavily() {
         mode: SearchMode::Auto,
         freshness: None,
         site: None,
+        read_results: false,
         extra_snippets: false,
         budget: Default::default(),
     };
@@ -520,6 +521,7 @@ async fn adversarial_federated_partial_failure_dedup_and_deterministic_tie_break
         mode: SearchMode::Auto,
         freshness: None,
         site: None,
+        read_results: false,
         extra_snippets: true,
         budget: Default::default(),
     };

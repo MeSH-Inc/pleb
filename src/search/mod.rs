@@ -223,6 +223,8 @@ pub struct SearchOptions {
     pub freshness: Option<Freshness>,
     pub site: Option<String>,
     pub extra_snippets: bool,
+    /// Retain distinct destinations for a focused read despite similar snippets.
+    pub read_results: bool,
     /// Credit budget policy; `None` uses the policy saved with `pleb auth budget --policy`.
     pub budget: Option<BudgetPolicy>,
 }
@@ -501,7 +503,7 @@ pub fn normalize_site(raw: &str) -> Option<String> {
 }
 
 /// The site results must come from: `--site`, else a single `site:` operator in the query.
-fn site_constraint(query: &str, site: Option<&str>) -> Option<String> {
+pub(crate) fn site_constraint(query: &str, site: Option<&str>) -> Option<String> {
     if let Some(site) = site {
         return normalize_site(site);
     }
@@ -545,6 +547,31 @@ pub fn result_matches_site(url: &str, site: &str) -> bool {
     let path = parsed.path().trim_start_matches('/').to_ascii_lowercase();
     path.strip_prefix(&site_path)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+// The fragment is never sent to the publisher. Keep the original URL
+// on the first result for attribution and retain distinct query strings.
+fn read_destination(raw: &str) -> &str {
+    raw.split_once('#').map_or(raw, |(url, _)| url)
+}
+
+// Publisher reads fail closed on malformed targets, userinfo and a
+// different explicit port. Link-only search keeps its existing filter.
+pub(crate) fn in_read_scope(raw: &str, site: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    let host = site.split('/').next().unwrap_or_default();
+    let port_matches = host.split_once(':').is_none_or(|(_, port)| {
+        port.parse::<u16>()
+            .is_ok_and(|port| Some(port) == url.port_or_known_default())
+    });
+    port_matches
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && result_matches_site(raw, site)
 }
 
 fn warn_site_drops(site: &str, dropped: usize) {
@@ -1051,6 +1078,7 @@ pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider)
         freshness: None,
         site: None,
         extra_snippets: false,
+        read_results: false,
         budget: Some(BudgetPolicy::Ignore),
     };
     let response = search_explicit(
@@ -1080,6 +1108,7 @@ pub async fn search_with_endpoints(
     options: &SearchOptions,
     endpoints: &ProviderEndpoints,
 ) -> Result<SearchResponse> {
+    let read = options.read_results;
     let start = Instant::now();
     let count = options.limit.as_usize();
     let resolved;
@@ -1185,14 +1214,32 @@ pub async fn search_with_endpoints(
     };
     if let Some(site) = site_constraint(query, options.site.as_deref()) {
         let before = response.results.len();
-        response
-            .results
-            .retain(|result| result_matches_site(&result.url, &site));
+        response.results.retain(|result| {
+            if read {
+                in_read_scope(&result.url, &site)
+            } else {
+                result_matches_site(&result.url, &site)
+            }
+        });
         warn_site_drops(&site, before - response.results.len());
     }
-    let (deduped, collapsed) =
-        deduplicate_sanitized_search_results(response.results, count, options.extra_snippets);
-    response.results = deduped;
+    let collapsed = if read {
+        // Similar provider snippets can conceal a disagreement. Only collapse
+        // the same URL, preserving the first occurrence and provider order.
+        let mut seen = std::collections::HashSet::new();
+        let before = response.results.len();
+        response
+            .results
+            .retain(|r| seen.insert(read_destination(&r.url).to_owned()));
+        let duplicates = before - response.results.len();
+        response.results.truncate(count);
+        duplicates
+    } else {
+        let (deduped, duplicates) =
+            deduplicate_sanitized_search_results(response.results, count, options.extra_snippets);
+        response.results = deduped;
+        duplicates
+    };
     for result in &mut response.results {
         result.snippet = bounded_snippet(&result.snippet);
     }

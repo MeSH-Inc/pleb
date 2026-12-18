@@ -8,7 +8,17 @@ async fn replay() {
     use std::io::Write;
     for line in std::io::stdin().lines() {
         let call: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let reading = call["params"]["name"] == "pleb_search"
+            && call["params"]["arguments"].get("read_bytes").is_some();
         let reply = common::mcp_fixture_call(call, true).await;
+        if reading && reply["result"]["isError"] == false {
+            let catalog = contract_catalog(SchemaOperation::Search);
+            let schema = &catalog["outputs"]["mcp_structured"];
+            assert!(
+                schema_accepts_strict(schema, schema, &reply["result"]["structuredContent"]),
+                "{reply}"
+            );
+        }
         println!("MCP_REPLY {reply}");
         std::io::stdout().flush().unwrap();
     }
@@ -155,4 +165,25 @@ async fn compact_reports_wire_overflow_and_short_tool_errors() {
     for key in ["kind", "error", "hint"] {
         assert!(result["structuredContent"][key].is_string(), "{reply}");
     }
+}
+
+#[tokio::test]
+async fn search_read_rejects_invalid_budgets_and_conflicting_options_before_search() {
+    let request = |mut args: Value| {
+        args["query"] = json!("Report policy");
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+               "params":{"name":"pleb_search","arguments":args}})
+    };
+    for args in [
+        json!({"read_bytes":0}),
+        json!({"read_bytes":12001}),
+        json!({"read_bytes":1000,"limit":11}),
+        json!({"read_bytes":1000,"compact":false}),
+        json!({"read_bytes":1000,"urls_only":true}),
+    ] {
+        let reply = mcp_fixture_call(request(args), false).await;
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    let old = mcp_fixture_protocol(request(json!({"read_bytes":1000})), false, "2024-11-05").await;
+    assert_eq!(old["error"]["code"], -32602, "{old}");
 }

@@ -241,6 +241,8 @@ pub struct FetchOptions {
     pub scroll_steps: usize,
     pub no_cache: bool,
     pub public_only: bool,
+    /// Keep publisher reads inside the search host and path across redirects.
+    pub search_site: Option<String>,
     pub expected_sha256: Option<crate::arguments::Sha256Digest>,
 }
 
@@ -258,6 +260,7 @@ impl Default for FetchOptions {
             scroll_steps: 0,
             no_cache: false,
             public_only: false,
+            search_site: None,
             expected_sha256: None,
         }
     }
@@ -1681,7 +1684,9 @@ async fn fetch_navigated_with_links(
         authorized_origin: authorized_origin.as_ref(),
         collect_links,
         expected_sha256: options.expected_sha256.as_deref(),
-        mode: if static_first && render == RenderMode::Cronet {
+        mode: if let Some(site) = options.search_site.as_deref() {
+            acquire::AcquisitionMode::ScopedSearch(site)
+        } else if static_first && render == RenderMode::Cronet {
             acquire::AcquisitionMode::StaticReveal
         } else {
             acquire::AcquisitionMode::Standard

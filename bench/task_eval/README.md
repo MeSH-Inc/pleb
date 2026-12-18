@@ -114,6 +114,7 @@ Use the loopback driver from [MCP output density](#compact-mcp-replies) with a w
 ```bash
 uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/journeys.py --driver "$DRIVER" > baseline.json
 uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/journeys.py --driver "$DRIVER" --adaptive > candidate.json
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/provider_order.py --driver "$DRIVER" > coverage.json
 ```
 
 The earlier focus, mixed-source, discovery and peer panels motivate the following starting calls. Each MCP journey must deliver its evidence inside 2,000 reply tokens.
@@ -127,7 +128,9 @@ The earlier focus, mixed-source, discovery and peer panels motivate the followin
 
 Only the final group changes in the candidate. Supply `read_bytes` to `pleb_search` using the same query, provider, scope, destination count and per-page cap. The original four questions run once per starting condition. The two additional search questions were held out from tuning. The aggregate describes the mix of starting conditions, including questions reused with different initial knowledge.
 
-Separate controls reverse the provider hits on two indistinguishable copies, put a stale lead first, request a historical edition and require disclosure of same-edition disagreement or an unavailable edition. These allow two reads in both arms. Both returned bodies must remain attributable. Never treat the first matching text as proof of authority. Further probes check scoped HTTP and HTML redirects and an undersized reply cap. Controls, reruns and correct refusals never increase the number of answered questions.
+Separate controls reverse the provider hits on two indistinguishable copies, put a stale lead first, request a historical edition and require disclosure of same-edition disagreement or an unavailable edition. These allow two reads in both arms. Both returned bodies must remain attributable. Never treat the first matching text as proof of authority. Further probes check duplicate links to a fragment, scoped HTTP and HTML redirects and an undersized reply cap. Controls, reruns and correct refusals never increase the number of answered questions.
+
+The separate `provider_order.py` sensitivity check reverses the provider payload for all six questions. It compares one result with every eligible result, holding the total passage allocation at 1,600 bytes. Here `supported` measures whether the intended source survived. A single unscoped result may be a copy. Count both orderings as checks of one question, and do not add them to the journey total.
 
 Time covers the MCP driver calls, including setup of an isolated server session per call. Counts include complete JSON-RPC requests and responses with newlines. The search fixture counts provider calls separately from origin GETs and has zero credits. These are local tool exchanges. The measurement excludes model latency, hidden conversation costs and live ranking quality. Raw acquisition and local citation replay, exact absence certification and fallback recovery retain their own checks.
 
