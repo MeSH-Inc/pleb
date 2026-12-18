@@ -45,6 +45,11 @@ async fn spawn_mock_server() -> String {
                     .unwrap_or("/");
 
                 let response: Vec<u8> = match path {
+                    "/inventory/index" => http_response("200 OK","text/html",include_bytes!("corpus/frontier_map_inventory.html")),
+                    "/inventory/sitemap.xml" => {
+                        let urls = ["A", "B", "C"].map(|path| format!("<url><loc>http://{addr}/ref/{path}</loc></url>")).join("");
+                        http_response("200 OK","application/xml",format!("<urlset>{urls}</urlset>").as_bytes())
+                    }
                     "/page" => http_response(
                         "200 OK",
                         "text/html; charset=utf-8",
@@ -5910,4 +5915,41 @@ async fn wave2_discourse_raw_mirror_and_env_proxy_routing_cache_and_public_only_
 
     proxy_srv.abort();
     direct_srv.abort();
+}
+
+#[tokio::test]
+async fn limited_map_uses_article_labels_before_cutting_the_inventory() {
+    let base = spawn_mock_server().await;
+    let state = TempStateDir::new();
+    let ctx = projection_context(&state);
+    for use_sitemap in [false, true] {
+        for (focus, want) in [
+            (None, "C"),
+            (Some("Message format v2.9"), "B"),
+            (Some("Index"), "A"),
+        ] {
+            let result = map(
+                &ctx,
+                &format!("{base}/inventory/index"),
+                MapOptions {
+                    limit: 1,
+                    max_attempts: 1,
+                    path_filter: Some("/ref/".into()),
+                    use_sitemap,
+                    focus: focus.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result.urls,
+                [format!("{base}/ref/{want}")],
+                "{use_sitemap} {focus:?}"
+            );
+            assert_eq!(result.from_sitemap, usize::from(use_sitemap));
+            assert_eq!(result.pages_attempted, 1);
+            assert!(result.focus_tie.is_none());
+        }
+    }
 }

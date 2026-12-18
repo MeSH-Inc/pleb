@@ -6,8 +6,10 @@ from html import escape
 import json
 from pathlib import Path
 import subprocess
+import time
 import urllib.parse
 
+from journey_cost import input_tokens, summarize
 from evaluate import (FixtureHTTPServer, TokenCounter, isolated, json_object, pleb_environment,
                       normalize_for_evidence, run_identity)
 
@@ -99,13 +101,18 @@ def check(binary, server, home, case, mode, reverse, counter):
     install_routes(server, case, reverse)
     site = server.base_url + "/manual"
     start = len(server.requests)
-    tokens = 0
+    tokens = inputs = turns = 0
+    elapsed = 0.0
     env = dict(pleb_environment(), SEARXNG_URL=server.base_url)
 
     def call(*args):
-        nonlocal tokens
+        nonlocal tokens, inputs, turns, elapsed
+        turns += 1
+        inputs += input_tokens(counter, *args, "--json")
+        started = time.perf_counter()
         proc = subprocess.run([binary, "--state-dir", home, *args, "--json", "--no-daemon"],
                               env=env, capture_output=True, text=True, timeout=20)
+        elapsed += time.perf_counter() - started
         tokens += counter.count(proc.stdout) + counter.count(proc.stderr)
         if proc.returncode:
             raise ValueError(f"{mode} failed: {proc.stderr[:300]}")
@@ -149,13 +156,21 @@ def check(binary, server, home, case, mode, reverse, counter):
     if stats["total_provider_requests"] != searches:
         raise ValueError("provider ledger and server disagree")
     return dict(task=case.name, strategy=mode, reverse=reverse, tokens=tokens,
-                provider_calls=searches, provider_credits=stats["total_credits"], origin_requests=len(requests)-searches,
+                turns=turns, input_tokens=inputs, ms=round(elapsed * 1000, 1),
+                requests=len(requests), provider_calls=searches,
+                provider_credits=stats["total_credits"], origin_requests=len(requests)-searches,
                 selected=pages[0]["url"].removeprefix(server.base_url) if pages else None,
                 supported=bool(pages and supported_page(pages[0], case, server) and tokens <= 2000))
 
 
+def identity(binary):
+    digest = hashlib.sha256(Path(__file__).read_bytes())
+    digest.update(Path(__file__).with_name("journey_cost.py").read_bytes())
+    return {**run_identity(binary), "discovery_sha256": digest.hexdigest()}
+
+
 def run(binary, baseline):
-    before = run_identity(binary)
+    before = identity(binary)
     counter = TokenCounter()
     if counter.name != "tiktoken:o200k_base":
         raise ValueError("requires cached o200k_base")
@@ -167,9 +182,9 @@ def run(binary, baseline):
                 for mode in modes:
                     with isolated() as home:
                         rows.append(check(binary, server, home, case, mode, reverse, counter))
-    if before != run_identity(binary):
+    if before != identity(binary):
         raise ValueError("binary or harness changed during run")
-    return {**before, "discovery_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    return {**before, "journeys": summarize(rows),
             "tokenizer": counter.name, "budget": 2000, "rows": rows}
 
 
@@ -181,4 +196,4 @@ if __name__ == "__main__":
     report = run(args.pleb_bin, args.baseline)
     print(json.dumps(report, indent=2))
     if not args.baseline:
-        raise SystemExit(any(not r["supported"] for r in report["rows"] if r["strategy"] != "map"))
+        raise SystemExit(any(not r["supported"] for r in report["rows"]))

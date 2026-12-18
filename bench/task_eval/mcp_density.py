@@ -13,10 +13,13 @@ from evaluate import FixtureHTTPServer, TokenCounter, compact_json, pleb_environ
 
 
 @contextmanager
-def driver(binary):
+def driver(binary, *, searxng_url=None):
+    env = pleb_environment()
+    if searxng_url:
+        env["SEARXNG_URL"] = searxng_url
     with subprocess.Popen([binary, "--ignored", "--nocapture", "--test-threads=1", "replay"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                          env=pleb_environment()) as child:
+                          env=env) as child:
         def call(name, args):
             rpc = dict(jsonrpc="2.0", id=2, method="tools/call", params=dict(name=name, arguments=args))
             print(compact_json(rpc), file=child.stdin, flush=True)

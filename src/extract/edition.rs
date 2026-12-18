@@ -20,6 +20,21 @@ pub(super) fn versions(text: &str) -> impl Iterator<Item = &str> {
         .filter(|s| numbered_version(s))
 }
 
+/// A comparable trailing version on an otherwise identical inventory
+/// label. A URL path or a bare number is never a version declaration.
+pub(crate) fn inventory_version(label: &str) -> Option<(&str, Vec<u32>)> {
+    let (stem, token) = label.rsplit_once(char::is_whitespace)?;
+    if stem.is_empty() || !numbered_version(token) || versions(stem).next().is_some() {
+        return None;
+    }
+    let parts = token[1..]
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    Some((stem, parts))
+}
+
 /// HTML conversion can prepend the document title as another level-one
 /// heading. Recognize that exact prefix only when immediately followed by
 /// the article heading. Never skip an introduction to reach a later section.
@@ -143,6 +158,25 @@ pub(super) fn unique_date(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_version_requires_one_explicit_trailing_label() {
+        assert_eq!(
+            inventory_version("Queue V2.10"),
+            Some(("Queue", vec![2, 10]))
+        );
+        for text in [
+            "Queue 2025",
+            "Queue 1.2",
+            "Queue v2 to v3",
+            "Queue v4-beta",
+            "v3",
+            "Queue /v4",
+            "Queue v4294967296",
+        ] {
+            assert_eq!(inventory_version(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn dates_validate_the_calendar_and_keep_their_precision() {

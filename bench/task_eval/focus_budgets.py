@@ -49,6 +49,10 @@ def check(binary, url, task, query, cap, surface, digest):
         else:
             rc, item, shown, _ = run_pleb_mcp_fetch(binary, home, dict(
                 url=url, focus=query, max_bytes=cap, expected_sha256=digest))
+    return missing_evidence(url, task, cap, digest, rc, item, shown)
+
+
+def missing_evidence(url, task, cap, digest, rc, item, shown):
     content = item_evidence(item)
     if (rc or item.get("acquired_sha256") != digest or item.get("content_outcome") != "complete"
             or item.get("focus_outcome") != "ranked" or len(content.encode()) > cap

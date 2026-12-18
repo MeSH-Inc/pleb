@@ -1797,7 +1797,7 @@ async fn map_inner(
         }
         discovery.overflow.report()
     } else {
-        discovered.sort();
+        discovered.sort_by(|a, b| a.1.cmp(&b.1));
         None
     };
     let discovered: Vec<_> = discovered.into_iter().map(|(_, url)| url).collect();
@@ -1841,6 +1841,59 @@ async fn map_inner(
     })
 }
 
+// A limited, unfocused map is an inventory, not a relevance judgment.
+// Compare only eligible siblings. Prefer article links with informative
+// labels. Order explicit editions within a label family numerically and
+// use the canonical URL to break equally descriptive ties.
+fn inventory_ranks(
+    links: &fetch::NavigationLinks,
+    policy: &DiscoveryPolicy<'_>,
+    listed: &HashSet<String>,
+) -> HashMap<String, Reverse<usize>> {
+    let mut candidates = Vec::new();
+    let mut families = BTreeMap::new();
+    for (url, label, priority) in links {
+        let CandidateKind::Page(norm) = policy.classify_candidate(url) else {
+            continue;
+        };
+        if listed.contains(&norm) {
+            continue;
+        }
+        let label = label.as_deref().unwrap_or_default();
+        let words = label
+            .split_whitespace()
+            .filter(|s| s.chars().any(char::is_alphanumeric))
+            .take(6)
+            .count();
+        if let Some((stem, parts)) = extract::edition::inventory_version(label) {
+            families
+                .entry((*priority, stem))
+                .or_insert_with(Vec::new)
+                .push((Reverse(parts), candidates.len()));
+        }
+        candidates.push((*priority, Reverse(words), 0usize, norm));
+    }
+    // Compare positions within each family. A version number on a different
+    // subject must not win merely because the number is larger.
+    for versions in families.values_mut() {
+        versions.sort_unstable();
+        let mut tier = 0;
+        for (i, (parts, slot)) in versions.iter().enumerate() {
+            if i > 0 && versions[i - 1].0 != *parts {
+                tier += 1;
+            }
+            candidates[*slot].2 = tier;
+        }
+    }
+    candidates.sort_unstable();
+    let count = candidates.len();
+    candidates
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, _, _, url))| (url, Reverse(count - i)))
+        .collect()
+}
+
 type RankedUrl = (Reverse<usize>, String);
 
 #[allow(clippy::too_many_arguments)]
@@ -1864,6 +1917,18 @@ fn admit_map_links(
         links.sort_by_cached_key(|(url, title, _)| policy.focus.rank(url, title.as_deref()));
         discovered.len().saturating_add(limit)
     } else {
+        let slots = limit.saturating_sub(discovered.len());
+        if links.len() > slots {
+            let ranks = inventory_ranks(&links, policy, listed_urls);
+            if ranks.len() > slots {
+                links.sort_by_cached_key(|(url, _, _)| {
+                    ranks
+                        .get(&normalize_crawl_url(url))
+                        .copied()
+                        .unwrap_or(Reverse(0))
+                });
+            }
+        }
         limit
     };
     for (mut link, title, _) in links {
@@ -2223,6 +2288,8 @@ async fn fetch_sitemap(
         return SitemapDiscovery::default();
     }
 
+    let inventory =
+        (!policy.focus.active()).then(|| inventory_ranks(seed_links, policy, listed_urls));
     let mut labels = HashMap::new();
     if policy.focus.active() {
         for (url, title, _) in seed_links {
@@ -2328,8 +2395,12 @@ async fn fetch_sitemap(
                         }
                         CandidateKind::Page(norm) => {
                             if !listed_urls.contains(&norm) {
-                                let rank =
-                                    policy.focus.rank(&parsed_url, labels.get(&norm).copied());
+                                let rank = match &inventory {
+                                    Some(ranks) => ranks.get(&norm).copied().unwrap_or(Reverse(0)),
+                                    None => {
+                                        policy.focus.rank(&parsed_url, labels.get(&norm).copied())
+                                    }
+                                };
                                 result.record_page(
                                     parsed_url,
                                     norm,
@@ -2777,6 +2848,45 @@ mod tests {
         assert_eq!(older, 2);
         assert_eq!(score("https://example.org/v3.20", "Refund window"), older);
         assert!(score("https://example.org/v3.2/refund%20window", "Details") > older);
+    }
+
+    #[test]
+    fn inventory_ranks_versions_within_eligible_article_labels_only() {
+        let base = Url::parse("https://example.org/").unwrap();
+        let policy = DiscoveryPolicy {
+            focus: LinkFocus::new(None),
+            origin: get_origin(&base),
+            authorized_seed_origin: None,
+            path_filter: Some("/docs/"),
+        };
+        use LinkPriority::{Chrome, Content};
+        let mut links: fetch::NavigationLinks = [
+            ("docs/a", "Record format v1", Content),
+            ("docs/b", "Record format v2.10", Content),
+            ("docs/c", "Record format v2.9", Content),
+            ("docs/d", "Header format v99", Content),
+            ("docs/e", "Record format v3", Chrome),
+            ("docs/f", "Record format v4", Content),
+            ("outside", "Record format v5", Content),
+        ]
+        .into_iter()
+        .map(|(path, label, priority)| (base.join(path).unwrap(), Some(label.into()), priority))
+        .collect();
+        let listed = HashSet::from([base.join("docs/f").unwrap().to_string()]);
+        for _ in 0..2 {
+            let mut ranks: Vec<_> = inventory_ranks(&links, &policy, &listed)
+                .into_iter()
+                .collect();
+            ranks.sort_by_key(|(_, rank)| *rank);
+            assert_eq!(
+                ranks
+                    .iter()
+                    .map(|(url, _)| url.rsplit('/').next().unwrap())
+                    .collect::<Vec<_>>(),
+                ["b", "d", "c", "a", "e"]
+            );
+            links.reverse();
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ from evaluate import (FixtureHTTPServer, TASKS_PATH, TokenCounter, count_evidenc
                       isolated, item_evidence, run_identity, run_pleb, run_pleb_batch,
                       score_batch_result)
 from focus_budgets import mutex_evidence
+from journey_cost import input_tokens, summarize
 
 
 def candidate(items):
@@ -46,9 +47,10 @@ def check(binary, home, task, server, counter, budget, reserve, reverse):
     first_budget = budget - reserve
     cap = 3 * max(250, (first_budget - 90 * len(urls)) // len(urls))
     start = len(server.requests)
-    _, items, visible, ms = run_pleb_batch(
-        binary, home, urls[::-1] if reverse else urls,
-        ["--focus", task["query"], "--max-bytes", str(cap)])
+    ordered = urls[::-1] if reverse else urls
+    args = ["--focus", task["query"], "--max-bytes", str(cap)]
+    inputs = input_tokens(counter, "fetch", *ordered, *args, "--jsonl")
+    _, items, visible, ms = run_pleb_batch(binary, home, ordered, args)
     tokens = first_tokens = counter.count(visible)
     digests = {server.base_url + path: hashlib.sha256(server.routes[path]["body"]).hexdigest()
                for path in paths}
@@ -59,9 +61,10 @@ def check(binary, home, task, server, counter, budget, reserve, reverse):
     follow = {}
     combined = items
     if selected:
-        rc, response, shown, extra_ms = run_pleb(binary, home, selected["url"], [
-            "--section", selected["focus_section"], "--expect-sha256", selected["acquired_sha256"],
-            "--max-bytes", "1800"])
+        args = ["--section", selected["focus_section"], "--expect-sha256", selected["acquired_sha256"],
+                "--max-bytes", "1800"]
+        inputs += input_tokens(counter, "fetch", selected["url"], *args, "--json")
+        rc, response, shown, extra_ms = run_pleb(binary, home, selected["url"], args)
         tokens += counter.count(shown)
         visible += shown
         ms += extra_ms
@@ -78,6 +81,8 @@ def check(binary, home, task, server, counter, budget, reserve, reverse):
                  and first_tokens <= first_budget)
     return dict(task=task["id"], budget=budget, reserved=reserve, reverse=reverse,
                 requests=len(requests), single_attempt=single_attempt,
+                turns=1 + int(selected is not None), input_tokens=inputs,
+                origin_requests=len(requests), provider_calls=0, provider_credits=0,
                 first_tokens=first_tokens, tokens=tokens, ms=round(ms, 1),
                 reread=selected["url"].removeprefix(server.base_url) if selected else None,
                 selector=selected["focus_section"] if selected else None,
@@ -87,7 +92,8 @@ def check(binary, home, task, server, counter, budget, reserve, reverse):
 
 def identity(binary):
     digest = hashlib.sha256()
-    for file in [Path(__file__), Path(__file__).with_name("focus_budgets.py")]:
+    for file in [Path(__file__), Path(__file__).with_name("focus_budgets.py"),
+                 Path(__file__).with_name("journey_cost.py")]:
         digest.update(file.read_bytes())
     return {**run_identity(binary), "comparison_sha256": digest.hexdigest()}
 
@@ -107,7 +113,7 @@ def run(binary):
                         rows.append(check(binary, home, task, server, counter, budget, reserve, reverse))
     if identity(binary) != before:
         raise ValueError("binary or inputs changed during the run")
-    return {**before, "tokenizer": counter.name, "rows": rows}
+    return {**before, "tokenizer": counter.name, "journeys": summarize(rows), "rows": rows}
 
 
 if __name__ == "__main__":
@@ -115,4 +121,4 @@ if __name__ == "__main__":
     parser.add_argument("--pleb-bin", required=True)
     report = run(parser.parse_args().pleb_bin)
     print(json.dumps(report, indent=2))
-    raise SystemExit(any(not row["supported"] for row in report["rows"] if row["budget"] >= 2000))
+    raise SystemExit(any(not row["supported"] for row in report["rows"]))

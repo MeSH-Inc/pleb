@@ -99,6 +99,38 @@ python3 -B bench/task_eval/focus_budgets.py --pleb-bin ./target/release/pleb
 
 This check runs each original query and paraphrase on CLI and MCP at 3,200, 4,000, 5,000, 6,000 and 8,000 bytes. It pins the fixture digest and checks the returned evidence at every cap. The Rust case also checks that the stabilization version belongs to `clear_poison` and the panic condition belongs to `into_inner`. The command exits nonzero on any missing fact, wrong association, forbidden marker or invalid response. All 180 checks come from the same nine tasks. Use the paired gate below to measure the full response cost in tokens.
 
+## Journey costs
+
+The discovery and comparison reports include a `journeys` summary per strategy or budget. A turn is one sequential tool call. One batch or crawl can make multiple HTTP requests in a single turn. A map followed by a fetch and a batch followed by a pinned reread each take two turns. A one-call success must pass every evidence and budget check on the first reply.
+
+Each cost per success charges all attempts, including failures, and is null if none passed. The reports separate origin requests, provider requests and credits. Latencies are nearest-rank p50 and p95 across all attempts, summing CLI wall time per journey, including process startup. The local fixture setup, ledger audit, scoring, and model thinking time are excluded. These small local samples do not estimate live provider latency.
+
+`tokens` counts the replies under the existing output budgets. `input_tokens` counts each call’s command, URLs and options as a compact JSON argument list, including any follow-up selector and digest. `tool_tokens` adds both using o200k_base. This measures the exchange with the tool. No model runs here, so conversation history, system messages, reasoning and answer tokens are unmeasured.
+
+### Whole MCP journeys
+
+Use the loopback driver from [MCP output density](#compact-mcp-replies) with a warmed tokenizer cache. Run both arms on the same driver to isolate the behavior change. To compare two revisions, save the first driver before rebuilding and use the same benchmark checkout. The default arm works before the optional search reader was added.
+
+```bash
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/journeys.py --driver "$DRIVER" > baseline.json
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/journeys.py --driver "$DRIVER" --adaptive > candidate.json
+```
+
+The earlier focus, mixed-source, discovery and peer panels motivate the following starting calls. Each MCP journey must deliver its evidence inside 2,000 reply tokens.
+
+| Starting information | Baseline | Cases | What must survive |
+|---|---|---:|---|
+| URL and question | One focused read at 4,000 bytes | 9 | All required facts, relationships, source digest, and no injected instructions |
+| Known URLs | One ordered focused batch, 1,600 bytes per page | 2 | Per-source facts, digest, method and error binding, shell and challenge diagnoses |
+| Site and question | One focused depth-one crawl, seed and one child | 4 | Expected destination, digest, edition and whole passage |
+| Question, with or without a publisher constraint | Search then one focused public read | 6 | Publisher page, digest and whole passage, including exceptions |
+
+Only the final group changes in the candidate. Supply `read_bytes` to `pleb_search` using the same query, provider, scope, destination count and per-page cap. The original four questions run once per starting condition. The two additional search questions were held out from tuning. The aggregate describes the mix of starting conditions, including questions reused with different initial knowledge.
+
+Separate controls reverse the provider hits on two indistinguishable copies, put a stale lead first, request a historical edition and require disclosure of same-edition disagreement or an unavailable edition. These allow two reads in both arms. Both returned bodies must remain attributable. Never treat the first matching text as proof of authority. Further probes check scoped HTTP and HTML redirects and an undersized reply cap. Controls, reruns and correct refusals never increase the number of answered questions.
+
+Time covers the MCP driver calls, including setup of an isolated server session per call. Counts include complete JSON-RPC requests and responses with newlines. The search fixture counts provider calls separately from origin GETs and has zero credits. These are local tool exchanges. The measurement excludes model latency, hidden conversation costs and live ranking quality. Raw acquisition and local citation replay, exact absence certification and fallback recovery retain their own checks.
+
 ## Comparing sources under one budget
 
 ```bash
@@ -107,7 +139,7 @@ uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/
 
 Run this on both binaries with the same checkout. Each mixed batch runs in both input orders against local fixtures, with fresh state. The primary budget is 2,000 output tokens. A single pass uses the existing per-URL byte allocation at 1,200, 2,000 and 4,000 tokens. A second strategy reserves 800 of 2,000 tokens. It may reopen one complete source with a unique `focus_section` and its original digest. Selection uses only returned fields. Every response counts, even a failed reread. The CLI does not issue the follow-up automatically.
 
-The first path in each manifest entry owns the primary facts, independent of request order. The judge also checks each sibling’s evidence, the Rust version and error under their respective methods, the final URLs and fixture digests. The shell and challenge must retain their diagnoses with one GET each. `requests` counts actual GETs at the fixture server. Exit status is nonzero for failures at 2,000 or 4,000 tokens. The 1,200-token rows expose remaining gaps. These cases measure evidence delivered to a caller. They do not evaluate a reader’s final answer.
+The first path in each manifest entry owns the primary facts, independent of request order. The judge also checks each sibling’s evidence, the Rust version and error under their respective methods, the final URLs and fixture digests. The shell and challenge must retain their diagnoses with one GET each. `requests` counts actual GETs at the fixture server. Any missed row fails the run, including the 1,200-token single pass. A compact excerpt must keep each method’s facts under its own heading. Collapsed labels earn no credit. These cases measure evidence delivered to a caller. They do not evaluate a reader’s final answer.
 
 ## Fallback recovery
 
@@ -154,18 +186,18 @@ journey separately to test recovery to the second edition (17 cm).
 
 ## Discovering a source from a question
 
-Run the same local fixture panel on both binaries. The baseline omits the new map flag. Each run starts four questions in both link orders, with a fresh state directory per strategy. A case passes only when the first candidate yields the expected final URL, a complete HTTP 200 acquisition, the fixture digest, and the requested edition’s entire passage within 2,000 output tokens. The judge rejects a copy on another path, stale editions, snippets alone and missing exceptions.
+Run the same local fixture panel on both binaries. Use the same four strategies on both binaries. Reserve `--baseline` for binaries that predate focused maps. Each run starts four questions in both link orders, with a fresh state directory per strategy. A case passes only when the first candidate yields the expected final URL, a complete HTTP 200 acquisition, the fixture digest, and the requested edition’s entire passage within 2,000 output tokens. The judge rejects a copy on another path, stale editions, snippets alone and missing exceptions.
 
 ```bash
-uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/discovery.py --pleb-bin "$BASE" --baseline
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/discovery.py --pleb-bin "$BASE"
 uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/discovery.py --pleb-bin "$CANDIDATE"
 ```
 
 - **Search** uses a pinned local SearXNG fixture and asks for one result, then fetches it. Two questions supply the publisher’s path with `--site`. On those responses the first hit is a copy outside the requested path. The other two start with only a question and an accurate first search hit. No live provider is contacted.
-- **Map** starts with a known manual index, one page attempt and one destination. Two cases include a sitemap. Both the ordinary and focused maps must be followed by a fetch to earn credit. The ordinary map is a control for order sensitivity.
+- **Map** starts with a known manual index, one page attempt and one destination. Two cases include a sitemap. Both the ordinary and focused maps must be followed by a fetch to earn credit. The ordinary map never sees the question. Its result measures how reliably this inventory picks a useful destination across both input orders. It cannot distinguish two different questions about the same index.
 - **Crawl** starts on the same index and can read one child at depth one. The first two calls for map and crawl are typically robots.txt and the seed. The server counts actual HTTP GETs, including robots and sitemap requests. Provider requests are reported separately.
 
-Token costs include stdout and stderr of all workflow calls, even for misses. A separate stats read checks provider counts and credits against the fixture server after the workflow. Sum all costs including failures and divide by the number of supported cases. A zero-credit unmetered fixture cannot estimate a paid provider’s cost or ranking quality. The four tasks test routing and evidence delivery. General authority detection remains unmeasured. When replaying an existing binary, compare the same case, order, input hash and tokenizer. Candidate runs fail if any search, focused map or focused crawl misses.
+Token costs include stdout and stderr of all workflow calls, even for misses. A separate stats read checks provider counts and credits against the fixture server after the workflow. Sum all costs including failures and divide by the number of supported cases. A zero-credit unmetered fixture cannot estimate a paid provider’s cost or ranking quality. The four tasks test routing and evidence delivery. General authority detection remains unmeasured. When replaying an existing binary, compare the same case, order, input hash and tokenizer. The default run fails if any of the 32 workflows misses, including the ordinary map control.
 
 ## Ambiguous sources and editions
 

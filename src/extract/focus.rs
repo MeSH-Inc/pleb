@@ -758,6 +758,10 @@ pub(super) fn focused_projection_with_source(
             .or(meta.parent)
             .is_some_and(|p| named.get(p) == Some(&true))
     };
+    let matched_prose = |i: usize| {
+        !section_terms[i].is_empty()
+            && cmark::code_block_at(&cmark::code_block_ranges(&sections[i].body), 0).is_none()
+    };
     if !named.is_empty() {
         ranked.sort_by_cached_key(|&i| {
             let meta = &selection.metadata[i];
@@ -765,10 +769,7 @@ pub(super) fn focused_projection_with_source(
                 3
             } else if named[i] {
                 0
-            } else if named_child(meta)
-                && !section_terms[i].is_empty()
-                && cmark::code_block_at(&cmark::code_block_ranges(&sections[i].body), 0).is_none()
-            {
+            } else if named_child(meta) && matched_prose(i) {
                 1
             } else {
                 2
@@ -1003,6 +1004,45 @@ pub(super) fn focused_projection_with_source(
                 covered_terms.extend(section_terms[idx].iter().copied());
             }
             selected_hits += 1;
+        }
+    }
+
+    // A whole first definition can crowd out a second definition or the
+    // matching clause under it, even when a smaller budget recovered both.
+    // Retry with the named evidence together before conceding an omission.
+    if is_markdown && !named.is_empty() && !exact_intro && !sections.iter().any(page_heading) {
+        let group: Vec<_> = ranked
+            .iter()
+            .copied()
+            .filter(|&i| {
+                scores[i] > 0.0
+                    && (named[i]
+                        || (selection.metadata[i].breadcrumb.is_some_and(|p| named[p])
+                            && matched_prose(i)))
+            })
+            .collect();
+        if group
+            .iter()
+            .any(|&i| !selection.selected[i] || (!named[i] && overrides.contains_key(&i)))
+        {
+            if let Some((joint, excerpts)) = FocusSelection::joint_definitions(
+                &sections, &group, &named, preamble, toc_budget, max_bytes,
+            ) {
+                // An optional section can carry a requested identifier too.
+                // Compare visible evidence, excluding links and collapsed labels
+                // under the same rules used to report missing literals.
+                let missing =
+                    |plan: &FocusSelection, bodies: &HashMap<usize, String>, words: &[String]| {
+                        let (text, _) = plan.render(preamble, &sections, bodies, true);
+                        let visible = text.split(COLLAPSED_PREFIX).next().unwrap_or_default();
+                        missing_literals(visible, words, true, defined_refs)
+                    };
+                let lost = missing(&joint, &excerpts, &all_literals);
+                if lost.is_empty() || missing(&selection, &overrides, &lost) == lost {
+                    selection = joint;
+                    overrides = excerpts;
+                }
+            }
         }
     }
 
@@ -1260,6 +1300,73 @@ impl FocusSelection {
             label_budget: toc_budget
                 .saturating_sub(COLLAPSED_PREFIX.len() + COLLAPSED_SUFFIX.len()),
         }
+    }
+
+    // Reserve complete subordinate clauses and at least the opening block of
+    // each definition. Expand only at Markdown block boundaries. Never
+    // flatten two different parent scopes into a list of sibling methods.
+    fn joint_definitions(
+        sections: &[SectionBlock<'_>],
+        group: &[usize],
+        named: &[bool],
+        preamble: &str,
+        toc_budget: usize,
+        limit: usize,
+    ) -> Option<(Self, HashMap<usize, String>)> {
+        let mut definitions = group.iter().copied().filter(|&i| named[i]);
+        let first = definitions.next()?;
+        let level = sections[first].level;
+        let (mut lo, mut hi) = (first, first);
+        for i in definitions {
+            if sections[i].level != level {
+                return None;
+            }
+            lo = lo.min(i);
+            hi = hi.max(i);
+        }
+        if lo == hi || sections[lo..hi].iter().any(|s| s.level < level) {
+            return None;
+        }
+        let mut joint = Self::new(sections, preamble, toc_budget);
+        let mut excerpts = HashMap::new();
+        if joint.try_add(group, None, limit) {
+            return Some((joint, excerpts));
+        }
+        let mut openings = Vec::new();
+        for &i in group.iter().filter(|&&i| named[i]) {
+            let body = &sections[i].body;
+            let ranges = split_subblock_ranges(body, TimestampMode::Disabled, true);
+            if let Some(&(_, end)) = ranges.first() {
+                if end + TRAILING.len() < body.len() {
+                    joint.metadata[i].body_bytes = end + TRAILING.len();
+                    openings.push((i, ranges));
+                }
+            }
+        }
+        if !joint.try_add(group, None, limit) {
+            return None;
+        }
+        for (i, ranges) in openings {
+            let body = &sections[i].body;
+            let initial = joint.metadata[i].body_bytes;
+            let room = initial + limit.saturating_sub(joint.rendered_len());
+            let size = if body.len() <= room {
+                body.len()
+            } else {
+                let (_, end) = ranges
+                    .into_iter()
+                    .rev()
+                    .find(|&(_, end)| end + TRAILING.len() <= room)?;
+                let prefix = &body[..end];
+                let excerpt = format!("{prefix}{TRAILING}");
+                let size = excerpt.len();
+                excerpts.insert(i, excerpt);
+                size
+            };
+            joint.part_bytes += size - initial;
+            joint.metadata[i].body_bytes = size;
+        }
+        Some((joint, excerpts))
     }
 
     // Keep whole Markdown blocks. Fall back to the normal excerpt selection
@@ -2137,6 +2244,37 @@ pub(super) fn annotate(
     );
 }
 
+fn missing_literals(
+    target: &str,
+    words: &[String],
+    is_markdown: bool,
+    defined_refs: Option<&HashSet<String>>,
+) -> Vec<String> {
+    let visible: Cow<'_, str> = if is_markdown {
+        markdown_visible_text_cow_with_refs(target, defined_refs)
+    } else {
+        Cow::Borrowed(target)
+    };
+    let (vis_folded, vis_ascii) = fold_case_with_ascii(&visible);
+    let mut raw_folded: Option<(Cow<'_, str>, bool)> = None;
+    words
+        .iter()
+        .filter(|word| {
+            if literal_span_in(&visible, &vis_folded, vis_ascii, word).is_some() {
+                return false;
+            }
+            if is_markdown && is_raw_target_query(word) {
+                let (rf, ra) = raw_folded.get_or_insert_with(|| fold_case_with_ascii(target));
+                if literal_span_in(target, rf, *ra, word).is_some() {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
 pub(super) fn annotate_with_whole_doc(
     doc: &mut super::ExtractedDocument,
     options: &super::ExtractOptions,
@@ -2168,30 +2306,8 @@ pub(super) fn annotate_with_whole_doc(
     let defined_refs = is_markdown
         .then(|| collect_doc_ref_labels(pre_projection.unwrap_or(doc.content.as_str())))
         .flatten();
-    let missing_in = |target: &str, words: &[String]| -> Vec<String> {
-        let visible: Cow<'_, str> = if is_markdown {
-            markdown_visible_text_cow_with_refs(target, defined_refs.as_ref())
-        } else {
-            Cow::Borrowed(target)
-        };
-        let (vis_folded, vis_ascii) = fold_case_with_ascii(&visible);
-        let mut raw_folded: Option<(Cow<'_, str>, bool)> = None;
-        words
-            .iter()
-            .filter(|word| {
-                if literal_span_in(&visible, &vis_folded, vis_ascii, word).is_some() {
-                    return false;
-                }
-                if is_markdown && is_raw_target_query(word) {
-                    let (rf, ra) = raw_folded.get_or_insert_with(|| fold_case_with_ascii(target));
-                    if literal_span_in(target, rf, *ra, word).is_some() {
-                        return false;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect()
+    let missing_in = |target: &str, words: &[String]| {
+        missing_literals(target, words, is_markdown, defined_refs.as_ref())
     };
     if !literals.is_empty() {
         literals = missing_in(excerpt, &literals);
@@ -9614,5 +9730,77 @@ Top-level section mentioning flat_only_marker once.
     assert_eq!(
         flat.result.matches[0].section.as_deref(),
         Some("Flat Overview")
+    );
+}
+
+#[test]
+fn joint_definitions_require_a_shared_scope_and_complete_clauses() {
+    let doc = "# Disk\n\n## read_record\n\nReads a record.\n\n# Cache\n\n## take_record\n\nRemoves a record.";
+    let (_, sections) = split_sections(doc);
+    assert!(FocusSelection::joint_definitions(
+        &sections,
+        &[3, 1],
+        &[false, true, false, true],
+        "",
+        64,
+        512
+    )
+    .is_none());
+
+    let doc = format!("# Records\n\n## read_record\n\nSince v2.1.\n\n{}\n\n### Errors\n\nAn invalid cursor ends the transaction.\n\n## take_record\n\nRemove the record and take ownership.\n\n### Errors\n\nA missing record returns ownership to the caller.", "More about the storage format. ".repeat(10));
+    for cap in (350..=610).step_by(5) {
+        let (text, _) = focused_projection(
+            &doc,
+            "read_record v2.1 take_record missing record returns ownership",
+            cap,
+            true,
+        )
+        .unwrap();
+        let shown = text.split(COLLAPSED_PREFIX).next().unwrap();
+        assert!(text.len() <= cap);
+        assert!(
+            shown.contains("## read_record\n\nSince v2.1.")
+                && shown.contains(
+                    "### take_record > Errors\n\nA missing record returns ownership to the caller."
+                ),
+            "{cap}: {text}"
+        );
+    }
+}
+
+#[test]
+fn joint_definitions_do_not_trade_away_an_escaped_literal() {
+    let doc = r"# Storage operations
+
+Methods available on an open database handle.
+
+## read\_record()
+
+Since v2.1.
+
+Read a record without changing its owner.
+
+The archive\_tag field means the caller can continue to use the same transaction after inspecting the result. Keep the transaction open until the last outstanding read completes. A read operation observes a consistent database snapshot and callers may share this snapshot with other outstanding operations.
+
+### Errors
+
+An invalid cursor ends the transaction.
+
+## take\_record()
+
+Remove the record and take ownership.
+
+### Errors
+
+A missing record returns ownership to the caller.";
+    let query = "read_record v2.1 take_record missing record returns ownership archive_tag";
+    let (text, shortened) = focused_projection(doc, query, 545, true).unwrap();
+    assert!(shortened && text.len() <= 545);
+    assert!(
+        text.split(COLLAPSED_PREFIX)
+            .next()
+            .unwrap()
+            .contains(r"archive\_tag"),
+        "{text}"
     );
 }
