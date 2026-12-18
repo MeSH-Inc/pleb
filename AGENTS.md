@@ -8,7 +8,7 @@ The English answer-matching layer is frozen: `src/extract/focus/vocabulary.rs`, 
 
 - Do not add word lists, phrase cues or question patterns to it, new `bench/task_eval` panels for it, or public fields that report its conclusions (`focus_support`, `claim_conflict`).
 - Allowed: crash fixes, custody fixes and removing a false certification, each with a fixture.
-- The freeze ends when a real-page ablation with independently written questions is recorded and the owner decides to keep, narrow or delete the layer. Delete this section then.
+- The real-page ablation is recorded in `docs/56-real-page-focus-ablation.md`. The freeze ends when the owner decides to keep, narrow or delete the layer. Delete this section then.
 
 ## Git Flow and Host Binary Sync
 
