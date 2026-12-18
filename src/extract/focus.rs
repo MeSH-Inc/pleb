@@ -932,9 +932,10 @@ pub(super) fn focused_projection_with_source(
         // the original BM25 scores for the weak-tail and omission decisions.
         let mut utility = scores.clone();
         let grammar = all_literals.is_empty() && query_terms.iter().any(|s| grammar_term(s));
-        // Keep the strongest keyword hit first. Questions can lead with a
-        // compact definition, or with the requested formal grammar.
-        let keep = if question || grammar {
+        // Keep the strongest keyword hit first, for questions too. A long
+        // section is delivered as an excerpt, so its whole size is not its
+        // cost. Only a requested formal grammar may lead instead.
+        let keep = if grammar {
             None
         } else {
             let best = scores.iter().copied().fold(0., f64::max);
