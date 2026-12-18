@@ -136,10 +136,12 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
         All => unreachable!("all is a catalog selector"),
     };
     let structured = match operation {
-        Fetch => json!({"oneOf": [reference("McpFetch"), reference("McpFetchBatch")]}),
-        Extract => reference("McpExtract"),
+        Fetch => {
+            json!({"oneOf": [reference("McpFetch"), reference("McpFetchBatch"),reference("McpCompactFetch"),reference("McpCompactBatch")]})
+        }
+        Extract => json!({"oneOf":[reference("McpExtract"),reference("McpCompactExtract")]}),
         Search => json!({"oneOf": [reference("McpSearch"), reference("McpSearchUrls")]}),
-        Crawl => reference("McpCrawl"),
+        Crawl => json!({"oneOf":[reference("McpCrawl"),reference("McpCompactCrawl")]}),
         Map => reference("McpMap"),
         Status => reference("McpStatusJson"),
         Evidence => json!({"oneOf": [
@@ -213,6 +215,9 @@ const CORE_OPERATIONS: [SchemaOperation; 3] = [
     SchemaOperation::Status,
 ];
 const CORE_FETCH_PROPERTIES: &[&str] = &[
+    "compact",
+    "max_tokens",
+    "reserve_tokens",
     "url",
     "focus",
     "find",
@@ -223,7 +228,17 @@ const CORE_FETCH_PROPERTIES: &[&str] = &[
     "expected_sha256",
     "no_links",
 ];
-const CORE_SEARCH_PROPERTIES: &[&str] = &["query", "limit", "mode", "freshness", "site", "budget"];
+const CORE_SEARCH_PROPERTIES: &[&str] = &[
+    "compact",
+    "max_tokens",
+    "reserve_tokens",
+    "query",
+    "limit",
+    "mode",
+    "freshness",
+    "site",
+    "budget",
+];
 
 fn build_tool_annotations(operation: SchemaOperation) -> Value {
     // Fetch staging can evict artifacts. Extract only reads inputs and lists resources.
@@ -471,6 +486,17 @@ fn canonical_input(operation: SchemaOperation) -> Value {
             input["oneOf"] = evidence_action_constraints(input["properties"].as_object().unwrap());
         }
         _ => {}
+    }
+    if input["properties"].get("max_tokens").is_some() {
+        let rules = input
+            .as_object_mut()
+            .unwrap()
+            .entry("allOf")
+            .or_insert_with(|| json!([]));
+        rules.as_array_mut().unwrap().extend([
+            json!({"if":given("reserve_tokens"),"then":given("max_tokens")}),
+            json!({"if":given("max_tokens"),"then":{"not":when("compact",json!({"const":false}))}}),
+        ]);
     }
     input
 }
@@ -847,7 +873,56 @@ fn output_definitions() -> Value {
     mcp_map_optional["sitemap_incomplete"] = boolean.clone();
     mcp_map_optional["wire_omitted_urls"] = positive_count.clone();
 
+    let mut compact_optional = mcp_success_optional.clone();
+    compact_optional
+        .as_object_mut()
+        .unwrap()
+        .extend(mcp_discovery.as_object().unwrap().clone());
+    compact_optional["title"] = string.clone();
+    compact_optional["content_type"] = string.clone();
+    compact_optional["cached"] = cached.clone();
+    compact_optional["escalated"] = json!({"const":true});
+    compact_optional["final_url"] = string.clone();
+    compact_optional["sections_cue"] = string.clone();
+    let mut compact_success = json!({
+        "url": string, "status_code": status_code, "truncated": boolean,
+        "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
+    });
+    let mut compact_single = compact_success.clone();
+    compact_single["compact"] = json!({"const":true});
+    let mut compact_page = compact_success.clone();
+    compact_page["depth"] = count.clone();
+    let mut compact_page_optional = compact_optional.clone();
+    compact_page_optional["alias_urls"] = strings.clone();
+    compact_page_optional["requested_url"] = string.clone();
+    compact_success["ok"] = json!({"const":true});
+    let mut compact_extract = compact_optional.clone();
+    compact_extract["url"] = string.clone();
+    let mut compact_crawl_optional = mcp_crawl_optional.clone();
+    compact_crawl_optional["scope"] = json!({"enum":["article","full"]});
+    let mut compact_crawl = mcp_crawl_required.clone();
+    compact_crawl
+        .as_object_mut()
+        .unwrap()
+        .remove("pages_fetched");
+    compact_crawl["compact"] = json!({"const":true});
+    compact_crawl["pages"] = array(reference("McpCompactPage"));
+
     let mut structured = json!({
+        "McpCompactFetch": object(compact_single,compact_optional.clone()),
+        "McpCompactExtract": object(json!({
+            "compact":{"const":true},"truncated":boolean,"content_outcome":reference("ContentOutcome"),
+            "acquired_sha256":digest,
+        }),compact_extract),
+        "McpCompactBatch": object(json!({
+            "compact":{"const":true}, "truncated":boolean, "items": nonempty_array(json!({"oneOf":[
+                reference("McpCompactSuccess"),reference("McpCompactFailure")
+            ]})),
+        }),json!({})),
+        "McpCompactSuccess": object(compact_success,compact_optional),
+        "McpCompactFailure": object(batch_failure_required.clone(),error_optional.clone()),
+        "McpCompactCrawl": object(compact_crawl,compact_crawl_optional),
+        "McpCompactPage": object(compact_page,compact_page_optional),
         "McpFetch": object(mcp_fetch_required, mcp_fetch_optional),
         "McpFetchBatch": object(json!({
             "mode": {"const": "batch"}, "count": positive_count, "succeeded": count, "failed": count,
@@ -1032,11 +1107,18 @@ fn output_definitions() -> Value {
         unreachable!("structured schema definitions are an object");
     };
     let entries = definitions.as_object_mut().unwrap();
+    let mut mcp_error_kind = error_required["kind"].clone();
+    mcp_error_kind["enum"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("token_budget"));
+    let mut mcp_error_optional = error_optional.clone();
+    mcp_error_optional["required_tokens"] = positive_count;
     entries.insert(
         "McpToolError".into(),
         object(
-            json!({"kind":error_required["kind"],"error":string,"hint":string}),
-            error_optional.clone(),
+            json!({"kind":mcp_error_kind,"error":string,"hint":string}),
+            mcp_error_optional,
         ),
     );
     entries.extend(structured);

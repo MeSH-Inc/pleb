@@ -38,7 +38,7 @@ pub struct CrawlArguments {
     #[arg(long)]
     #[serde(default)]
     pub path_filter: Option<NonblankString>,
-    /// Rank links by query and focus each page.
+    /// Rank links and passages.
     #[arg(long)]
     #[serde(default)]
     pub focus: Option<NonblankString>,
@@ -53,7 +53,7 @@ pub struct CrawlArguments {
     #[arg(long)]
     #[serde(default)]
     pub max_output_bytes: Option<ByteCount>,
-    /// Skip the page cache.
+    /// Skip cache.
     #[arg(long)]
     #[serde(default)]
     pub no_cache: bool,
@@ -122,7 +122,7 @@ pub struct MapArguments {
     #[arg(long)]
     #[serde(default)]
     pub path_filter: Option<NonblankString>,
-    /// Rank destinations by link label and URL path before applying the limit.
+    /// Rank by label and path.
     #[arg(long)]
     #[serde(default)]
     pub focus: Option<NonblankString>,
@@ -130,7 +130,7 @@ pub struct MapArguments {
     #[arg(long, default_value_t)]
     #[serde(default)]
     pub max_attempts: MapAttempts,
-    /// Skip the page cache.
+    /// Skip cache.
     #[arg(long)]
     #[serde(default)]
     pub no_cache: bool,

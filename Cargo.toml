@@ -41,6 +41,7 @@ anyhow = "1.0"
 base64 = "0.22"
 bitflags = "2"
 thiserror = "2"
+tiktoken-rs = "0.12.1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 flate2 = "1.0"
 hayro-cmap = { version = "0.1", default-features = false }

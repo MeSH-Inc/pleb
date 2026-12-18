@@ -14,7 +14,7 @@ use crate::arguments::fetch::{
 use crate::arguments::search::{SearchArguments, SearchPlan};
 use crate::arguments::traversal::{CrawlArguments, CrawlPlan, MapArguments, MapPlan};
 use crate::arguments::{
-    is_absent, parse_group, reject_unknown_keys, remove_absent, ArgumentError, ByteCount,
+    is_absent, parse_group, reject_unknown_keys, remove_absent, ArgumentError, Bounded, ByteCount,
     ByteOffset, HttpUrl, NonblankString, Parameter, Sha256Digest, Surface, ValidationContext,
 };
 use crate::context::McpProfile;
@@ -79,6 +79,15 @@ pub fn plan_tool_call_for_profile(
     arguments: &serde_json::Map<String, Value>,
     context: &ValidationContext,
 ) -> std::result::Result<ToolCall, ToolCallError> {
+    plan_with_output(profile, name, arguments, context).map(|(call, _)| call)
+}
+
+pub(super) fn plan_with_output(
+    profile: McpProfile,
+    name: &str,
+    arguments: &serde_json::Map<String, Value>,
+    context: &ValidationContext,
+) -> Result<(ToolCall, OutputMode), ToolCallError> {
     use SchemaOperation::*;
     let (operation, surface) = match name {
         "pleb_fetch" => (Fetch, Surface::McpFetch),
@@ -96,7 +105,7 @@ pub fn plan_tool_call_for_profile(
             let evidence: EvidenceToolArguments =
                 parse_group(&normalized).map_err(invalid_evidence_arguments)?;
             evidence.validate_diff_operands()?;
-            return Ok(ToolCall::Evidence(Box::new(evidence)));
+            return Ok((ToolCall::Evidence(Box::new(evidence)), OutputMode::Full));
         }
         _ => return Err(ToolCallError::UnknownTool(name.to_owned())),
     };
@@ -108,7 +117,8 @@ pub fn plan_tool_call_for_profile(
             arguments,
             crate::schema::mcp_input_property_keys_for_profile(operation, profile),
         )?;
-        Ok(match operation {
+        let output = parse_group::<OutputArguments>(arguments)?.validate()?;
+        let call = match operation {
             Fetch => ToolCall::Fetch(FetchToolArguments::validate(arguments, context)?),
             Extract => {
                 let input: ExtractInputArguments = parse_group(arguments)?;
@@ -129,9 +139,72 @@ pub fn plan_tool_call_for_profile(
             Map => ToolCall::Map(parse_group::<MapArguments>(arguments)?.plan()),
             Status => ToolCall::Status,
             All | Evidence => unreachable!("evidence is planned before the shared rules"),
-        })
+        };
+        Ok((call, output))
     };
     plan().map_err(|error| ToolCallError::Arguments { surface, error })
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OutputMode {
+    Full,
+    Compact { limit: Option<usize> },
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct OutputArguments {
+    /// Less prose.
+    ///
+    /// Requires structured output. Each passage appears once.
+    compact: Option<bool>,
+    /// o200k cap.
+    ///
+    /// Counts the full JSON-RPC reply and enables compact mode.
+    max_tokens: Option<Bounded<128, { u64::MAX }>>,
+    /// Hold back.
+    ///
+    /// Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128.
+    reserve_tokens: Option<Bounded<0, { u64::MAX }>>,
+}
+
+impl OutputArguments {
+    fn validate(self) -> Result<OutputMode, ArgumentError> {
+        let Some(max) = self.max_tokens else {
+            if self.reserve_tokens.is_some() {
+                return Err(ArgumentError::rule(
+                    "{0} requires {1}",
+                    [
+                        Parameter::named("reserve_tokens"),
+                        Parameter::named("max_tokens"),
+                    ],
+                ));
+            }
+            return Ok(if self.compact.unwrap_or_default() {
+                OutputMode::Compact { limit: None }
+            } else {
+                OutputMode::Full
+            });
+        };
+        if self.compact == Some(false) {
+            return Err(ArgumentError::rule(
+                "{0} cannot be false with {1}",
+                [Parameter::named("compact"), Parameter::named("max_tokens")],
+            ));
+        }
+        let limit = max
+            .as_usize()
+            .saturating_sub(self.reserve_tokens.map_or(0, Bounded::as_usize));
+        if limit < 128 {
+            return Err(ArgumentError::rule(
+                "{0} minus {1} must leave at least 128 tokens",
+                [
+                    Parameter::named("max_tokens"),
+                    Parameter::named("reserve_tokens"),
+                ],
+            ));
+        }
+        Ok(OutputMode::Compact { limit: Some(limit) })
+    }
 }
 
 /// Fetch URLs. Use focus, find, or outline then sections.
@@ -139,6 +212,8 @@ pub fn plan_tool_call_for_profile(
 /// Pass exactly one of `url`, `urls` or `requests`; `url` may be omitted with `no_navigate`.
 #[derive(JsonSchema)]
 pub struct FetchToolArguments {
+    #[schemars(flatten)]
+    pub output: OutputArguments,
     #[schemars(flatten)]
     pub target: FetchTargetArguments,
     #[schemars(flatten)]
@@ -151,6 +226,8 @@ pub struct FetchToolArguments {
 #[derive(JsonSchema)]
 pub struct ExtractToolArguments {
     #[schemars(flatten)]
+    pub output: OutputArguments,
+    #[schemars(flatten)]
     pub input: ExtractInputArguments,
     #[schemars(flatten)]
     pub extract: ExtractArguments,
@@ -160,6 +237,8 @@ pub struct ExtractToolArguments {
 #[derive(JsonSchema)]
 pub struct SearchToolArguments {
     #[schemars(flatten)]
+    pub output: OutputArguments,
+    #[schemars(flatten)]
     pub search: SearchArguments,
 }
 
@@ -167,12 +246,16 @@ pub struct SearchToolArguments {
 #[derive(JsonSchema)]
 pub struct CrawlToolArguments {
     #[schemars(flatten)]
+    pub output: OutputArguments,
+    #[schemars(flatten)]
     pub crawl: CrawlArguments,
 }
 
 /// Map site URLs.
 #[derive(JsonSchema)]
 pub struct MapToolArguments {
+    #[schemars(flatten)]
+    pub output: OutputArguments,
     #[schemars(flatten)]
     pub map: MapArguments,
 }

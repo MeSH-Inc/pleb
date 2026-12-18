@@ -92,6 +92,7 @@ struct VariantSpec {
     expected_ui_gate_count: Option<usize>,
     minimum_output_bytes: Option<usize>,
     maximum_output_bytes: Option<usize>,
+    max_mcp_bytes: Option<usize>,
     expected_structure: Option<ExpectedStructure>,
 }
 
@@ -619,6 +620,35 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             )
             .expect("extract_document_parsed")
         };
+        if let Some(limit) = v.max_mcp_bytes {
+            let request = serde_json::json!({
+                "jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{
+                    "name":"pleb_extract", "arguments":{
+                        "content":body_str, "content_type":spec.content_type,
+                        "url":spec.url, "focus":v.focus, "compact":true
+                    }
+                }
+            });
+            let reply = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(common::mcp_fixture_call(request, false));
+            let result = &reply["result"];
+            let bytes = serde_json::to_vec(&reply).unwrap().len() + 1;
+            if bytes > limit
+                || result["content"][0]["text"].as_str() != Some(doc.content.as_str())
+                || result["structuredContent"]["acquired_sha256"]
+                    .as_str()
+                    .map(str::len)
+                    != Some(64)
+            {
+                out.failures.push(format!(
+                    "{}: compact MCP reply ({bytes} bytes, cap {limit}) lost body or digest: {}",
+                    v.name, reply["error"]
+                ));
+            }
+        }
         if let Some(warning) = &v.expected_warning {
             if !doc.warning.as_deref().is_some_and(|w| w.contains(warning)) {
                 out.failures.push(format!(

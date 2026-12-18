@@ -25,6 +25,7 @@ pub(super) async fn call_fetch(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     plan: FetchToolPlan,
+    compact: bool,
 ) -> std::result::Result<Value, RpcError> {
     let (url, plan) = match plan {
         FetchToolPlan::Document { url, plan } => (url, *plan),
@@ -72,6 +73,9 @@ pub(super) async fn call_fetch(
                     (item, ceiling)
                 })
                 .collect();
+            if compact {
+                return Ok(super::compact::batch(ordered));
+            }
             return format_mcp_batch_output(budget, ordered, format == OutputFormat::Markdown);
         }
     };
@@ -121,11 +125,27 @@ pub(super) async fn call_fetch(
     match fetch::fetch_target(ctx, target, &opts).await {
         Ok(res) => {
             let next_offset = visible_offset(res.next_offset, res.slice_origin, metadata_only);
+            let sections_cue = opts.extract.sections_cue(
+                res.pre_slice_sections.as_ref(),
+                &res.content,
+                Surface::McpFetch,
+            );
             let bounded = if budget.structured {
                 let mut metadata = serde_json::to_value(fetch::FetchMetadataOutput::from(&res))
                     .expect("fetch metadata is serializable");
                 metadata["cached"] = json!(res.cached);
                 set_optional(&mut metadata, "next_offset", next_offset);
+                if compact {
+                    return super::compact::document(
+                        metadata,
+                        if metadata_only {
+                            String::new()
+                        } else {
+                            res.content
+                        },
+                        sections_cue,
+                    );
+                }
                 Some(bound_document_metadata(metadata)?)
             } else {
                 None
@@ -158,11 +178,7 @@ pub(super) async fn call_fetch(
             if res.content_outcome != ContentOutcome::Complete {
                 lines.push(format!("Content-Outcome: {}", res.content_outcome.as_str()));
             }
-            if let Some(cue) = opts.extract.sections_cue(
-                res.pre_slice_sections.as_ref(),
-                &res.content,
-                Surface::McpFetch,
-            ) {
+            if let Some(cue) = sections_cue {
                 lines.push(cue);
             }
             append_discovery_cues(
@@ -259,7 +275,7 @@ fn serialized_json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.0)
 }
 
-fn serialized_envelope_len(id: &Value, result: &Value) -> usize {
+pub(super) fn serialized_envelope_len(id: &Value, result: &Value) -> usize {
     #[derive(serde::Serialize)]
     struct EnvelopeRef<'a> {
         jsonrpc: &'static str,
@@ -1046,6 +1062,7 @@ pub(super) async fn call_extract(
     structured: bool,
     input: ExtractInputArguments,
     plan: ExtractPlan,
+    compact: bool,
 ) -> std::result::Result<Value, RpcError> {
     let start = Instant::now();
     let parsed_url = plan.base_url();
@@ -1234,6 +1251,11 @@ pub(super) async fn call_extract(
     );
 
     let next_offset = visible_offset(doc.next_offset, doc.slice_origin, metadata_only);
+    let sections_cue = extract_opts.sections_cue(
+        doc.pre_slice_sections.as_ref(),
+        &doc.content,
+        Surface::McpExtract,
+    );
     let bounded = if structured {
         let mut metadata = json!({
             "content_type": content_type, "title": doc.title,
@@ -1256,6 +1278,17 @@ pub(super) async fn call_extract(
         set_optional(&mut metadata, "find_result", doc.find_result.as_ref());
         if !doc.section_matches.is_empty() {
             metadata["sections"] = json!(doc.section_matches);
+        }
+        if compact {
+            return super::compact::document(
+                metadata,
+                if metadata_only {
+                    String::new()
+                } else {
+                    doc.content
+                },
+                sections_cue,
+            );
         }
         Some(bound_document_metadata(metadata)?)
     } else {
@@ -1288,11 +1321,7 @@ pub(super) async fn call_extract(
     if content_outcome != ContentOutcome::Complete {
         lines.push(format!("Content-Outcome: {}", content_outcome.as_str()));
     }
-    if let Some(cue) = extract_opts.sections_cue(
-        doc.pre_slice_sections.as_ref(),
-        &doc.content,
-        Surface::McpExtract,
-    ) {
+    if let Some(cue) = sections_cue {
         lines.push(cue);
     }
     append_discovery_cues(
@@ -2016,7 +2045,7 @@ mod tests {
         else {
             unreachable!()
         };
-        let result = call_extract(&ctx, true, input, plan).await.unwrap();
+        let result = call_extract(&ctx, true, input, plan, false).await.unwrap();
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(
             text.contains("Café") && !text.contains("CafÃ©"),

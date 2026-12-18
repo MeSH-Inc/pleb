@@ -43,7 +43,7 @@ pub struct SelectionArguments {
         long_help = "Rank relevant sections with BM25 within --max-bytes (default 8,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section."
     )]
     pub focus: Option<NonblankString>,
-    /// Whole-doc phrase find.
+    /// Literal lookup.
     ///
     /// Exact case-insensitive phrase search across the complete extracted document,
     /// returning matched excerpts or certifying absence on complete acquisitions.
@@ -65,7 +65,7 @@ pub struct SelectionArguments {
     )]
     #[schemars(length(max = MAX_SECTION_SELECTORS))]
     pub sections: Vec<NonblankString>,
-    /// Inspect before sections.
+    /// List headings.
     ///
     /// Lists each heading with the size of its subtree instead of the body.
     #[arg(long)]
@@ -79,7 +79,7 @@ pub struct SelectionArguments {
         long_help = "Limit output bytes per URL. Plain single-URL fetch defaults to 32 KiB on stdout without a projection. Continue with --offset or disable this default with --scope full. Multi-URL plain and JSONL batches default to 32 KiB total on stdout."
     )]
     pub max_bytes: Option<ByteCount>,
-    /// Resource kinds to keep.
+    /// Asset kinds.
     #[arg(long = "resource-kind", value_name = "KIND", value_enum)]
     #[schemars(length(max = RESOURCE_KIND_COUNT))]
     pub resource_kinds: Vec<ResourceKind>,

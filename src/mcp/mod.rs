@@ -1,3 +1,4 @@
+mod compact;
 mod evidence;
 mod explore;
 mod fetch;
@@ -106,12 +107,16 @@ fn fit_diagnostic(mut message: String, envelope: impl Fn(&str) -> Value) -> Valu
     envelope(&message)
 }
 
+fn result_envelope(id: &Value, result: &Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"result":result})
+}
+
 async fn write_json_result<W: AsyncWrite + Unpin>(
     writer: &mut W,
     id: Value,
     result: Value,
 ) -> Result<()> {
-    let envelope = |result: &Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    let envelope = |result: &Value| result_envelope(&id, result);
     let mut response = envelope(&result);
     if result["isError"] == true && json_line_len(&response) > MAX_MCP_BATCH_RESPONSE_BYTES {
         let structured = result.get("structuredContent").is_some();
@@ -221,7 +226,7 @@ fn protocol_request(
                     "name": "pleb",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": instructions
+                "instructions": format!("{instructions} With structuredContent, compact=true pairs content[i] with items[i] or pages[i] and omits search/map prose. max_tokens caps the whole reply (o200k) and implies compact. Use reserve_tokens for follow-up.")
             }))
         }
         "tools/list" => {
@@ -234,7 +239,7 @@ fn protocol_request(
 fn plan_request(
     ctx: &RuntimeContext,
     params: Option<&Value>,
-) -> std::result::Result<ToolCall, RpcError> {
+) -> std::result::Result<(ToolCall, plan::OutputMode), RpcError> {
     let params_obj = params
         .and_then(Value::as_object)
         .ok_or_else(|| RpcError::invalid_params("tools/call requires an object params"))?;
@@ -253,7 +258,7 @@ fn plan_request(
             ))
         }
     };
-    plan_tool_call_for_profile(
+    plan::plan_with_output(
         ctx.config.mcp_profile,
         name,
         args,
@@ -266,14 +271,20 @@ async fn call_tool(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     call: ToolCall,
+    output: plan::OutputMode,
 ) -> std::result::Result<Value, RpcError> {
-    match call {
-        ToolCall::Fetch(plan) => call_fetch(ctx, budget, plan).await,
+    let compact = matches!(output, plan::OutputMode::Compact { .. });
+    if let plan::OutputMode::Compact { limit } = output {
+        compact::preflight(budget, limit).await?;
+    }
+    let structured_only = matches!(&call, ToolCall::Map(_) | ToolCall::Search(_));
+    let mut result = match call {
+        ToolCall::Fetch(plan) => call_fetch(ctx, budget, plan, compact).await,
         ToolCall::Extract { input, plan } => {
-            call_extract(ctx, budget.structured, input, plan).await
+            call_extract(ctx, budget.structured, input, plan, compact).await
         }
         ToolCall::Search(plan) => call_search(ctx, budget, plan).await,
-        ToolCall::Crawl(plan) => call_crawl(ctx, budget, plan).await,
+        ToolCall::Crawl(plan) => call_crawl(ctx, budget, plan, compact).await,
         ToolCall::Map(plan) => call_map(ctx, budget, plan).await,
         ToolCall::Status => match build_mcp_status(ctx).await {
             Ok(status) => format_mcp_status(budget, status),
@@ -289,7 +300,14 @@ async fn call_tool(
         ToolCall::Evidence(arguments) => Ok(call_evidence(ctx, budget, *arguments)
             .await
             .unwrap_or_else(|error| evidence_tool_error(budget, &error))),
+    }?;
+    if let plan::OutputMode::Compact { limit } = output {
+        if structured_only || result["isError"] == true {
+            result["content"] = json!([]);
+        }
+        return compact::fit(budget, result, limit).await;
     }
+    Ok(result)
 }
 
 pub(super) fn clamp_meta_field(raw: &str, max_chars: usize) -> String {
@@ -336,7 +354,7 @@ impl WireBudget<'_> {
     }
 
     pub(super) fn response_len(self, result: &Value) -> usize {
-        json_line_len(&json!({"jsonrpc": "2.0", "id": self.id, "result": result}))
+        fetch::serialized_envelope_len(self.id, result)
     }
 
     pub(super) fn fits(self, result: &Value) -> bool {

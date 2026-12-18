@@ -430,3 +430,38 @@ fn schema_accepts_inner(root: &Value, schema: &Value, value: &Value, strict_keys
         .as_f64()
         .is_none_or(|n| within(n, "minimum", "maximum"))
 }
+
+/// One negotiated full-profile session with a fresh state directory. Only
+/// integration fixtures can opt in to the loopback traversal policy.
+pub async fn mcp_fixture_call(call: Value, loopback: bool) -> Value {
+    mcp_fixture_protocol(call, loopback, "2025-06-18").await
+}
+
+pub async fn mcp_fixture_protocol(call: Value, loopback: bool, protocol: &str) -> Value {
+    use pleb::context::{RuntimeConfig, RuntimeContext};
+    let state = TempStateDir::new();
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_owned(),
+        allow_local_mcp_batch_for_tests: loopback,
+        use_daemon: false,
+        no_web_bot_auth: true,
+        pdf_worker_executable: Some(env!("CARGO_BIN_EXE_pleb").into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let (server_in, server_out) = tokio::io::split(server);
+    let (input, mut writer) = tokio::io::split(client);
+    let mut reader = tokio::io::BufReader::new(input);
+    let handle = tokio::spawn(pleb::mcp::serve_io(
+        std::sync::Arc::new(ctx),
+        tokio::io::BufReader::new(server_in),
+        server_out,
+    ));
+    send_rpc(&mut writer, &mut reader, &initialize_request(1, protocol)).await;
+    let reply = send_rpc(&mut writer, &mut reader, &call).await;
+    writer.shutdown().await.unwrap();
+    handle.await.unwrap().unwrap();
+    reply
+}

@@ -243,9 +243,14 @@
                 "transport",
                 "unsupported_content_type",
                 "unsupported_schema_version",
-                "wire_limit"
+                "wire_limit",
+                "token_budget"
               ],
               "type": "string"
+            },
+            "required_tokens": {
+              "minimum": 1,
+              "type": "integer"
             }
           },
           "required": [
@@ -267,8 +272,110 @@
         "$defs": {},
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "reserve_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "reserve_tokens"
+              ]
+            },
+            "then": {
+              "properties": {
+                "max_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "max_tokens"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "max_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "max_tokens"
+              ]
+            },
+            "then": {
+              "not": {
+                "properties": {
+                  "compact": {
+                    "allOf": [
+                      {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      },
+                      {
+                        "const": false
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "compact"
+                ]
+              }
+            }
+          }
+        ],
         "description": "Crawl same-origin pages.",
         "properties": {
+          "compact": {
+            "description": "Less prose.\n\nRequires structured output. Each passage appears once.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "depth": {
             "default": 2,
             "description": "Link depth.",
@@ -278,7 +385,7 @@
           },
           "focus": {
             "default": null,
-            "description": "Rank links by query and focus each page.",
+            "description": "Rank links and passages.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -317,9 +424,17 @@
             "minimum": 1,
             "type": "integer"
           },
+          "max_tokens": {
+            "description": "o200k cap.\n\nCounts the full JSON-RPC reply and enables compact mode.",
+            "minimum": 128,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "no_cache": {
             "default": false,
-            "description": "Skip the page cache.",
+            "description": "Skip cache.",
             "type": "boolean"
           },
           "path_filter": {
@@ -329,6 +444,14 @@
             "pattern": "\\S",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "reserve_tokens": {
+            "description": "Hold back.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -675,6 +798,13 @@
         },
         "mcp_structured": {
           "$defs": {
+            "ContentOutcome": {
+              "enum": [
+                "complete",
+                "incomplete_shell",
+                "image_only_document"
+              ]
+            },
             "CrawlFailure": {
               "properties": {
                 "depth": {
@@ -729,6 +859,322 @@
                 "depth",
                 "kind",
                 "parent_url",
+                "url"
+              ],
+              "type": "object"
+            },
+            "FindMatch": {
+              "properties": {
+                "section": {
+                  "type": "string"
+                },
+                "snippet": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "snippet"
+              ],
+              "type": "object"
+            },
+            "FindResult": {
+              "properties": {
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "checked_scope": {
+                  "type": "string"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "digest": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "expanded": {
+                  "type": "boolean"
+                },
+                "matches": {
+                  "items": {
+                    "$ref": "#/$defs/FindMatch"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "checked_scope",
+                "complete",
+                "expanded",
+                "total_matches"
+              ],
+              "type": "object"
+            },
+            "McpCompactCrawl": {
+              "properties": {
+                "compact": {
+                  "const": true
+                },
+                "document_leaves": {
+                  "items": {
+                    "$ref": "#/$defs/DiscoveredDocumentLeaf"
+                  },
+                  "type": "array"
+                },
+                "failed_pages": {
+                  "items": {
+                    "$ref": "#/$defs/CrawlFailure"
+                  },
+                  "type": "array"
+                },
+                "focus_tie": {
+                  "properties": {
+                    "candidates": {
+                      "minimum": 2,
+                      "type": "integer"
+                    },
+                    "depth": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "matched_terms": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "candidates",
+                    "matched_terms"
+                  ],
+                  "type": "object"
+                },
+                "pages": {
+                  "items": {
+                    "$ref": "#/$defs/McpCompactPage"
+                  },
+                  "type": "array"
+                },
+                "pages_attempted": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "path_filter_hint": {
+                  "type": "string"
+                },
+                "scope": {
+                  "enum": [
+                    "article",
+                    "full"
+                  ]
+                },
+                "seed_final_origin": {
+                  "type": "string"
+                },
+                "seed_url": {
+                  "type": "string"
+                },
+                "stop_reason": {
+                  "$ref": "#/$defs/TraversalStopReason"
+                },
+                "traversal_omitted_leaves": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "wire_omitted_failures": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "wire_omitted_leaves": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "wire_omitted_pages": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "compact",
+                "document_leaves",
+                "failed_pages",
+                "pages",
+                "pages_attempted",
+                "seed_url",
+                "stop_reason",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "McpCompactPage": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "alias_urls": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "author": {
+                  "type": "string"
+                },
+                "cached": {
+                  "const": true
+                },
+                "claim_conflict": {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "quantity",
+                        "polarity",
+                        "condition"
+                      ]
+                    },
+                    "peer_index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "peer_span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "peer_index",
+                    "peer_span",
+                    "span"
+                  ],
+                  "type": "object"
+                },
+                "content_outcome": {
+                  "$ref": "#/$defs/ContentOutcome"
+                },
+                "content_type": {
+                  "type": "string"
+                },
+                "depth": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "escalated": {
+                  "const": true
+                },
+                "final_url": {
+                  "type": "string"
+                },
+                "find_result": {
+                  "$ref": "#/$defs/FindResult"
+                },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "edition_conflict",
+                    "missing_literal",
+                    "no_match"
+                  ]
+                },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "next_offset": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_headers": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_resources": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_ui_gates": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "published_date": {
+                  "type": "string"
+                },
+                "representation_url": {
+                  "type": "string"
+                },
+                "requested_url": {
+                  "type": "string"
+                },
+                "resources": {
+                  "items": {
+                    "$ref": "#/$defs/ResourceDescriptor"
+                  },
+                  "type": "array"
+                },
+                "sections": {
+                  "items": {
+                    "$ref": "#/$defs/SectionMatch"
+                  },
+                  "maxItems": 16,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "sections_cue": {
+                  "type": "string"
+                },
+                "status_code": {
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "ui_gates": {
+                  "items": {
+                    "$ref": "#/$defs/UiGateDescriptor"
+                  },
+                  "type": "array"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "warning": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "acquired_sha256",
+                "content_outcome",
+                "depth",
+                "status_code",
+                "truncated",
                 "url"
               ],
               "type": "object"
@@ -927,6 +1373,96 @@
               ],
               "type": "object"
             },
+            "ResourceDescriptor": {
+              "properties": {
+                "byte_count": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "content_type": {
+                  "type": "string"
+                },
+                "dimensions": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "identifier": {
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "diagram",
+                    "image",
+                    "transcript",
+                    "document",
+                    "dataset",
+                    "schema"
+                  ]
+                },
+                "label": {
+                  "type": "string"
+                },
+                "mime_hint": {
+                  "type": "string"
+                },
+                "salience": {
+                  "enum": [
+                    "high",
+                    "medium"
+                  ]
+                },
+                "section_heading": {
+                  "type": "string"
+                },
+                "staged_path": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "identifier",
+                "kind",
+                "salience",
+                "url"
+              ],
+              "type": "object"
+            },
+            "SectionMatch": {
+              "properties": {
+                "content_bytes": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "matched": {
+                  "type": "boolean"
+                },
+                "selector": {
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "type": "string"
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "warning": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "content_bytes",
+                "matched",
+                "selector",
+                "truncated"
+              ],
+              "type": "object"
+            },
             "TraversalStopReason": {
               "enum": [
                 "frontier_exhausted",
@@ -935,10 +1471,80 @@
                 "discovery_limit_reached",
                 "output_budget_reached"
               ]
+            },
+            "UiGateDescriptor": {
+              "properties": {
+                "active_label": {
+                  "type": "string"
+                },
+                "capped": {
+                  "const": true
+                },
+                "gated_count": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "identifier": {
+                  "type": "string"
+                },
+                "in_dom_labels": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "kind": {
+                  "enum": [
+                    "tablist",
+                    "disclosure",
+                    "pagination",
+                    "switch",
+                    "modal_overlay",
+                    "visual_canvas"
+                  ]
+                },
+                "presence": {
+                  "enum": [
+                    "in_dom",
+                    "unmounted",
+                    "mixed",
+                    "opaque"
+                  ]
+                },
+                "section_heading": {
+                  "type": "string"
+                },
+                "unmounted_labels": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "untrusted_content": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "gated_count",
+                "identifier",
+                "kind",
+                "presence",
+                "untrusted_content"
+              ],
+              "type": "object"
             }
           },
-          "$ref": "#/$defs/McpCrawl",
-          "$schema": "https://json-schema.org/draft/2020-12/schema"
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/McpCrawl"
+            },
+            {
+              "$ref": "#/$defs/McpCompactCrawl"
+            }
+          ]
         }
       },
       "tool": "pleb_crawl"
@@ -5395,6 +6001,99 @@
                 }
               }
             }
+          },
+          {
+            "if": {
+              "properties": {
+                "reserve_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "reserve_tokens"
+              ]
+            },
+            "then": {
+              "properties": {
+                "max_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "max_tokens"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "max_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "max_tokens"
+              ]
+            },
+            "then": {
+              "not": {
+                "properties": {
+                  "compact": {
+                    "allOf": [
+                      {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      },
+                      {
+                        "const": false
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "compact"
+                ]
+              }
+            }
           }
         ],
         "description": "Extract offline.\n\nPass exactly one of `content` or `artifact_path`.",
@@ -5451,6 +6150,13 @@
               "null"
             ]
           },
+          "compact": {
+            "description": "Less prose.\n\nRequires structured output. Each passage appears once.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "content": {
             "default": null,
             "description": "Inline text, at most 1.5 MiB.",
@@ -5471,7 +6177,7 @@
           },
           "find": {
             "default": null,
-            "description": "Whole-doc phrase find.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
+            "description": "Literal lookup.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -5508,6 +6214,14 @@
               "null"
             ]
           },
+          "max_tokens": {
+            "description": "o200k cap.\n\nCounts the full JSON-RPC reply and enables compact mode.",
+            "minimum": 128,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "metadata_only": {
             "default": false,
             "description": "Omit body.",
@@ -5531,12 +6245,20 @@
           },
           "outline": {
             "default": false,
-            "description": "Inspect before sections.\n\nLists each heading with the size of its subtree instead of the body.",
+            "description": "List headings.\n\nLists each heading with the size of its subtree instead of the body.",
             "type": "boolean"
+          },
+          "reserve_tokens": {
+            "description": "Hold back.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "resource_kinds": {
             "default": [],
-            "description": "Resource kinds to keep.",
+            "description": "Asset kinds.",
             "items": {
               "enum": [
                 "diagram",
@@ -6003,6 +6725,154 @@
               ],
               "type": "object"
             },
+            "McpCompactExtract": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "author": {
+                  "type": "string"
+                },
+                "cached": {
+                  "const": true
+                },
+                "claim_conflict": {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "quantity",
+                        "polarity",
+                        "condition"
+                      ]
+                    },
+                    "peer_index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "peer_span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "peer_index",
+                    "peer_span",
+                    "span"
+                  ],
+                  "type": "object"
+                },
+                "compact": {
+                  "const": true
+                },
+                "content_outcome": {
+                  "$ref": "#/$defs/ContentOutcome"
+                },
+                "content_type": {
+                  "type": "string"
+                },
+                "escalated": {
+                  "const": true
+                },
+                "final_url": {
+                  "type": "string"
+                },
+                "find_result": {
+                  "$ref": "#/$defs/FindResult"
+                },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "edition_conflict",
+                    "missing_literal",
+                    "no_match"
+                  ]
+                },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "next_offset": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_headers": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_resources": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_ui_gates": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "published_date": {
+                  "type": "string"
+                },
+                "representation_url": {
+                  "type": "string"
+                },
+                "resources": {
+                  "items": {
+                    "$ref": "#/$defs/ResourceDescriptor"
+                  },
+                  "type": "array"
+                },
+                "sections": {
+                  "items": {
+                    "$ref": "#/$defs/SectionMatch"
+                  },
+                  "maxItems": 16,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "sections_cue": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "ui_gates": {
+                  "items": {
+                    "$ref": "#/$defs/UiGateDescriptor"
+                  },
+                  "type": "array"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "warning": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "acquired_sha256",
+                "compact",
+                "content_outcome",
+                "truncated"
+              ],
+              "type": "object"
+            },
             "McpExtract": {
               "properties": {
                 "acquired_sha256": {
@@ -6267,8 +7137,15 @@
               "type": "object"
             }
           },
-          "$ref": "#/$defs/McpExtract",
-          "$schema": "https://json-schema.org/draft/2020-12/schema"
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/McpExtract"
+            },
+            {
+              "$ref": "#/$defs/McpCompactExtract"
+            }
+          ]
         }
       },
       "tool": "pleb_extract"
@@ -6758,6 +7635,99 @@
                 "scroll": {
                   "const": 0
                 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "reserve_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "reserve_tokens"
+              ]
+            },
+            "then": {
+              "properties": {
+                "max_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "max_tokens"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "max_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "max_tokens"
+              ]
+            },
+            "then": {
+              "not": {
+                "properties": {
+                  "compact": {
+                    "allOf": [
+                      {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      },
+                      {
+                        "const": false
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "compact"
+                ]
               }
             }
           }
@@ -7406,6 +8376,13 @@
           }
         ],
         "properties": {
+          "compact": {
+            "description": "Less prose.\n\nRequires structured output. Each passage appears once.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "expected_sha256": {
             "default": null,
             "description": "Expected SHA-256.\n\nA different digest of the acquired representation fails with `digest_mismatch`.",
@@ -7419,7 +8396,7 @@
           },
           "find": {
             "default": null,
-            "description": "Whole-doc phrase find.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
+            "description": "Literal lookup.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -7456,6 +8433,14 @@
               "null"
             ]
           },
+          "max_tokens": {
+            "description": "o200k cap.\n\nCounts the full JSON-RPC reply and enables compact mode.",
+            "minimum": 128,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "metadata_only": {
             "default": false,
             "description": "Omit body.",
@@ -7463,7 +8448,7 @@
           },
           "no_cache": {
             "default": false,
-            "description": "Skip the page cache.",
+            "description": "Skip cache.",
             "type": "boolean"
           },
           "no_images": {
@@ -7489,7 +8474,7 @@
           },
           "outline": {
             "default": false,
-            "description": "Inspect before sections.\n\nLists each heading with the size of its subtree instead of the body.",
+            "description": "List headings.\n\nLists each heading with the size of its subtree instead of the body.",
             "type": "boolean"
           },
           "render": {
@@ -7816,7 +8801,7 @@
                 },
                 "find": {
                   "default": null,
-                  "description": "Whole-doc phrase find.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
+                  "description": "Literal lookup.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
                   "minLength": 1,
                   "pattern": "\\S",
                   "type": [
@@ -7850,12 +8835,12 @@
                 },
                 "outline": {
                   "default": false,
-                  "description": "Inspect before sections.\n\nLists each heading with the size of its subtree instead of the body.",
+                  "description": "List headings.\n\nLists each heading with the size of its subtree instead of the body.",
                   "type": "boolean"
                 },
                 "resource_kinds": {
                   "default": [],
-                  "description": "Resource kinds to keep.",
+                  "description": "Asset kinds.",
                   "items": {
                     "enum": [
                       "diagram",
@@ -7897,9 +8882,17 @@
             "minItems": 1,
             "type": "array"
           },
+          "reserve_tokens": {
+            "description": "Hold back.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "resource_kinds": {
             "default": [],
-            "description": "Resource kinds to keep.",
+            "description": "Asset kinds.",
             "items": {
               "enum": [
                 "diagram",
@@ -9894,6 +10887,420 @@
               ],
               "type": "object"
             },
+            "McpCompactBatch": {
+              "properties": {
+                "compact": {
+                  "const": true
+                },
+                "items": {
+                  "items": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/McpCompactSuccess"
+                      },
+                      {
+                        "$ref": "#/$defs/McpCompactFailure"
+                      }
+                    ]
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "truncated": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "compact",
+                "items",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "McpCompactFailure": {
+              "properties": {
+                "block_reason": {
+                  "$ref": "#/$defs/BlockReason"
+                },
+                "error": {
+                  "type": "string"
+                },
+                "exit_code": {
+                  "maximum": 255,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "kind": {
+                  "enum": [
+                    "auth_error",
+                    "blocked",
+                    "budget_exceeded",
+                    "cdp_unavailable",
+                    "cef_unavailable",
+                    "challenge",
+                    "context_error",
+                    "crawl_error",
+                    "daemon_error",
+                    "dialog_unavailable",
+                    "digest_mismatch",
+                    "evidence_access_denied",
+                    "evidence_error",
+                    "extract_error",
+                    "hook_error",
+                    "http_error",
+                    "incomplete_document",
+                    "integrity_mismatch",
+                    "interrupted",
+                    "invalid_citation",
+                    "invalid_input",
+                    "invalid_url",
+                    "io_error",
+                    "map_error",
+                    "mcp_error",
+                    "not_found",
+                    "response_too_large",
+                    "robots_disallowed",
+                    "runtime_error",
+                    "search_error",
+                    "serialization_error",
+                    "session_error",
+                    "setup_error",
+                    "skill_error",
+                    "status_error",
+                    "timeout",
+                    "transport",
+                    "unsupported_content_type",
+                    "unsupported_schema_version",
+                    "wire_limit"
+                  ],
+                  "type": "string"
+                },
+                "ok": {
+                  "const": false
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "error",
+                "exit_code",
+                "kind",
+                "ok",
+                "url"
+              ],
+              "type": "object"
+            },
+            "McpCompactFetch": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "author": {
+                  "type": "string"
+                },
+                "cached": {
+                  "const": true
+                },
+                "claim_conflict": {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "quantity",
+                        "polarity",
+                        "condition"
+                      ]
+                    },
+                    "peer_index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "peer_span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "peer_index",
+                    "peer_span",
+                    "span"
+                  ],
+                  "type": "object"
+                },
+                "compact": {
+                  "const": true
+                },
+                "content_outcome": {
+                  "$ref": "#/$defs/ContentOutcome"
+                },
+                "content_type": {
+                  "type": "string"
+                },
+                "escalated": {
+                  "const": true
+                },
+                "final_url": {
+                  "type": "string"
+                },
+                "find_result": {
+                  "$ref": "#/$defs/FindResult"
+                },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "edition_conflict",
+                    "missing_literal",
+                    "no_match"
+                  ]
+                },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "next_offset": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_headers": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_resources": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_ui_gates": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "published_date": {
+                  "type": "string"
+                },
+                "representation_url": {
+                  "type": "string"
+                },
+                "resources": {
+                  "items": {
+                    "$ref": "#/$defs/ResourceDescriptor"
+                  },
+                  "type": "array"
+                },
+                "sections": {
+                  "items": {
+                    "$ref": "#/$defs/SectionMatch"
+                  },
+                  "maxItems": 16,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "sections_cue": {
+                  "type": "string"
+                },
+                "status_code": {
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "ui_gates": {
+                  "items": {
+                    "$ref": "#/$defs/UiGateDescriptor"
+                  },
+                  "type": "array"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "warning": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "acquired_sha256",
+                "compact",
+                "content_outcome",
+                "status_code",
+                "truncated",
+                "url"
+              ],
+              "type": "object"
+            },
+            "McpCompactSuccess": {
+              "properties": {
+                "acquired_sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "author": {
+                  "type": "string"
+                },
+                "cached": {
+                  "const": true
+                },
+                "claim_conflict": {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "quantity",
+                        "polarity",
+                        "condition"
+                      ]
+                    },
+                    "peer_index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "peer_span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "peer_index",
+                    "peer_span",
+                    "span"
+                  ],
+                  "type": "object"
+                },
+                "content_outcome": {
+                  "$ref": "#/$defs/ContentOutcome"
+                },
+                "content_type": {
+                  "type": "string"
+                },
+                "escalated": {
+                  "const": true
+                },
+                "final_url": {
+                  "type": "string"
+                },
+                "find_result": {
+                  "$ref": "#/$defs/FindResult"
+                },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "edition_conflict",
+                    "missing_literal",
+                    "no_match"
+                  ]
+                },
+                "focus_section": {
+                  "pattern": "^#0*[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "next_offset": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "ok": {
+                  "const": true
+                },
+                "omitted_headers": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_resources": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "omitted_ui_gates": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "published_date": {
+                  "type": "string"
+                },
+                "representation_url": {
+                  "type": "string"
+                },
+                "resources": {
+                  "items": {
+                    "$ref": "#/$defs/ResourceDescriptor"
+                  },
+                  "type": "array"
+                },
+                "sections": {
+                  "items": {
+                    "$ref": "#/$defs/SectionMatch"
+                  },
+                  "maxItems": 16,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "sections_cue": {
+                  "type": "string"
+                },
+                "status_code": {
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "ui_gates": {
+                  "items": {
+                    "$ref": "#/$defs/UiGateDescriptor"
+                  },
+                  "type": "array"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "warning": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "acquired_sha256",
+                "content_outcome",
+                "ok",
+                "status_code",
+                "truncated",
+                "url"
+              ],
+              "type": "object"
+            },
             "McpFetch": {
               "properties": {
                 "acquired_sha256": {
@@ -10517,6 +11924,12 @@
             },
             {
               "$ref": "#/$defs/McpFetchBatch"
+            },
+            {
+              "$ref": "#/$defs/McpCompactFetch"
+            },
+            {
+              "$ref": "#/$defs/McpCompactBatch"
             }
           ]
         }
@@ -10528,11 +11941,113 @@
         "$defs": {},
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "reserve_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "reserve_tokens"
+              ]
+            },
+            "then": {
+              "properties": {
+                "max_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "max_tokens"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "max_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "max_tokens"
+              ]
+            },
+            "then": {
+              "not": {
+                "properties": {
+                  "compact": {
+                    "allOf": [
+                      {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      },
+                      {
+                        "const": false
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "compact"
+                ]
+              }
+            }
+          }
+        ],
         "description": "Map site URLs.",
         "properties": {
+          "compact": {
+            "description": "Less prose.\n\nRequires structured output. Each passage appears once.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "focus": {
             "default": null,
-            "description": "Rank destinations by link label and URL path before applying the limit.",
+            "description": "Rank by label and path.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -10554,9 +12069,17 @@
             "minimum": 1,
             "type": "integer"
           },
+          "max_tokens": {
+            "description": "o200k cap.\n\nCounts the full JSON-RPC reply and enables compact mode.",
+            "minimum": 128,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "no_cache": {
             "default": false,
-            "description": "Skip the page cache.",
+            "description": "Skip cache.",
             "type": "boolean"
           },
           "no_sitemap": {
@@ -10571,6 +12094,14 @@
             "pattern": "\\S",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "reserve_tokens": {
+            "description": "Hold back.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -10987,6 +12518,101 @@
         "$defs": {},
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "reserve_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "reserve_tokens"
+              ]
+            },
+            "then": {
+              "properties": {
+                "max_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "max_tokens"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "max_tokens": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "max_tokens"
+              ]
+            },
+            "then": {
+              "not": {
+                "properties": {
+                  "compact": {
+                    "allOf": [
+                      {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      },
+                      {
+                        "const": false
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "compact"
+                ]
+              }
+            }
+          }
+        ],
         "description": "Web search.",
         "properties": {
           "budget": {
@@ -11000,6 +12626,13 @@
             ],
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "compact": {
+            "description": "Less prose.\n\nRequires structured output. Each passage appears once.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -11029,6 +12662,14 @@
             "maximum": 20,
             "minimum": 1,
             "type": "integer"
+          },
+          "max_tokens": {
+            "description": "o200k cap.\n\nCounts the full JSON-RPC reply and enables compact mode.",
+            "minimum": 128,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "mode": {
             "default": "auto",
@@ -11061,6 +12702,14 @@
             "minLength": 1,
             "pattern": "\\S",
             "type": "string"
+          },
+          "reserve_tokens": {
+            "description": "Hold back.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "site": {
             "default": null,

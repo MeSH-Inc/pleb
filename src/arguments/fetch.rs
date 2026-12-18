@@ -52,7 +52,7 @@ pub struct AcquisitionArguments {
     /// robots.txt policy.
     #[arg(long, value_enum, default_value_t = AcquisitionArguments::default().robots)]
     pub robots: RobotsPolicy,
-    /// Skip the page cache.
+    /// Skip cache.
     #[arg(long)]
     pub no_cache: bool,
     /// Expected SHA-256.

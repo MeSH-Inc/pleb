@@ -3074,3 +3074,62 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
 
     session.close().await;
 }
+
+#[tokio::test]
+async fn compact_mcp_keeps_failed_batch_positions_and_discovery() {
+    use crate::common::{mcp_fixture_call, schema_accepts_strict};
+    use pleb::schema::{contract_catalog, SchemaOperation};
+    let origin = spawn_mcp_test_origin().await;
+    let url = format!("{origin}/doc");
+    let missing = format!("{origin}/unavailable");
+    for (tool, operation, args) in [
+        (
+            "pleb_fetch",
+            SchemaOperation::Fetch,
+            json!({"urls":[missing,url]}),
+        ),
+        (
+            "pleb_fetch",
+            SchemaOperation::Fetch,
+            json!({"url":format!("{origin}/diagram-page"),"resources":"manifest"}),
+        ),
+        (
+            "pleb_crawl",
+            SchemaOperation::Crawl,
+            json!({"url":url,"max_attempts":1,"max_pages":1,"scope":"article"}),
+        ),
+        (
+            "pleb_map",
+            SchemaOperation::Map,
+            json!({"url":url,"max_attempts":1}),
+        ),
+    ] {
+        let mut call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}});
+        call["params"]["arguments"]["compact"] = json!(true);
+        let reply = mcp_fixture_call(call, true).await;
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{reply}");
+        let meta = &result["structuredContent"];
+        let catalog = contract_catalog(operation);
+        let schema = &catalog["outputs"]["mcp_structured"];
+        assert!(schema_accepts_strict(schema, schema, meta), "{meta}");
+        match tool {
+            "pleb_fetch" if args.get("urls").is_some() => {
+                let items = &meta["items"];
+                assert_eq!(items[0]["ok"], false, "{reply}");
+                assert!(items[0]["kind"].is_string());
+                assert_eq!(items[0]["url"], missing);
+                assert_eq!(items[1]["url"], url);
+                assert_eq!(result["content"][0]["text"], "");
+                assert!(result["content"][1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Clean markdown"));
+            }
+            "pleb_fetch" => assert!(!meta["resources"].as_array().unwrap().is_empty(), "{reply}"),
+            "pleb_crawl" => assert_eq!(meta["scope"], "article"),
+            "pleb_map" => assert_eq!(result["content"], json!([])),
+            _ => unreachable!(),
+        }
+    }
+}

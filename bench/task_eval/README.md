@@ -199,3 +199,16 @@ uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/
 Run 30 pairs in both orders through focused fetch and crawl on loopback. Six pairs change the wording, eight change a rule or its conditions and four put the statements after over 12 KB of background text. Twelve controls cover equivalent language, unrelated actions, separate scopes, code and incompatible measurements. Wording and condition cases put the claim first to isolate them from document depth.
 
 A positive check requires both exact sentences, the right type, reciprocal peer indices and byte ranges in both delivered bodies, plus matching source URLs, digests and complete acquisition. Controls require both passages with no flag. The `flags` count records detection separately from evidence verification. Each run uses at most 2,000 output tokens with stderr included and exactly two GETs for a batch or four for a crawl. These fixtures exercise a limited set of English forms. They do not establish correctness across arbitrary paraphrases or publisher authority.
+
+## Compact MCP replies
+
+Build the loopback test driver and run the paired check with a prewarmed `o200k_base` cache.
+
+```bash
+DRIVER=$(~/.local/bin/cargo test --features cronet --locked --test mcp_density --no-run --message-format=json | jq -r 'select(.reason=="compiler-artifact" and .target.name=="mcp_density" and .executable!=null) | .executable')
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/mcp_density.py --driver "$DRIVER" > mcp-density.json
+```
+
+The driver runs isolated `serve_io` sessions over the negotiated structured protocol. It allows the local test origin for batch and crawl calls. Public MCP acquisition rules stay in force in the shipped binary. The benchmark replays the dated and peer-claim panels in both orders for 88 batch, 88 crawl and 10 map pairs. Use `--baseline` to run just the standard arm.
+
+Each arm must pass the source and claim judges. Compare decoded passages, digests, warnings, focus decisions, conflict byte ranges, traversal stops, selected URLs and request counts. Count each complete JSON-RPC response line including its ID and newline. Exclude the test harness prefix, initialization and tool listings. Compact calls use `max_tokens=2000` and `reserve_tokens=500`. Separate probes check each mode one token below the size measured in Python. The paired gate requires at least 30% fewer total tokens across the 186 replies. Individual gains depend on how much of each reply consists of passage text.

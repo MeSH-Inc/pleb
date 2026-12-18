@@ -9,6 +9,10 @@
     "description": "Fetch URLs. Use focus, find, or outline then sections.",
     "inputSchema": {
       "properties": {
+        "compact": {
+          "description": "Less prose.",
+          "type": "boolean"
+        },
         "expected_sha256": {
           "description": "Expected SHA-256.",
           "maxLength": 64,
@@ -17,7 +21,7 @@
           "type": "string"
         },
         "find": {
-          "description": "Whole-doc phrase find.",
+          "description": "Literal lookup.",
           "pattern": "\\S",
           "type": "string"
         },
@@ -41,12 +45,17 @@
           "minimum": 1,
           "type": "integer"
         },
+        "max_tokens": {
+          "description": "o200k cap.",
+          "minimum": 128,
+          "type": "integer"
+        },
         "metadata_only": {
           "description": "Omit body.",
           "type": "boolean"
         },
         "no_cache": {
-          "description": "Skip the page cache.",
+          "description": "Skip cache.",
           "type": "boolean"
         },
         "no_images": {
@@ -68,7 +77,7 @@
           "type": "integer"
         },
         "outline": {
-          "description": "Inspect before sections.",
+          "description": "List headings.",
           "type": "boolean"
         },
         "render": {
@@ -148,8 +157,13 @@
           "minItems": 1,
           "type": "array"
         },
+        "reserve_tokens": {
+          "description": "Hold back.",
+          "minimum": 0,
+          "type": "integer"
+        },
         "resource_kinds": {
-          "description": "Resource kinds to keep.",
+          "description": "Asset kinds.",
           "items": {
             "enum": [
               "diagram",
@@ -284,6 +298,10 @@
           ],
           "type": "string"
         },
+        "compact": {
+          "description": "Less prose.",
+          "type": "boolean"
+        },
         "extra_snippets": {
           "description": "Extra snippets.",
           "type": "boolean"
@@ -303,6 +321,11 @@
           "description": "Result count.",
           "maximum": 20,
           "minimum": 1,
+          "type": "integer"
+        },
+        "max_tokens": {
+          "description": "o200k cap.",
+          "minimum": 128,
           "type": "integer"
         },
         "mode": {
@@ -336,6 +359,11 @@
           "pattern": "\\S",
           "type": "string"
         },
+        "reserve_tokens": {
+          "description": "Hold back.",
+          "minimum": 0,
+          "type": "integer"
+        },
         "site": {
           "description": "Domain filter.",
           "pattern": "\\S",
@@ -363,6 +391,10 @@
     "description": "Crawl same-origin pages.",
     "inputSchema": {
       "properties": {
+        "compact": {
+          "description": "Less prose.",
+          "type": "boolean"
+        },
         "depth": {
           "default": 2,
           "description": "Link depth.",
@@ -371,7 +403,7 @@
           "type": "integer"
         },
         "focus": {
-          "description": "Rank links by query and focus each page.",
+          "description": "Rank links and passages.",
           "pattern": "\\S",
           "type": "string"
         },
@@ -397,14 +429,24 @@
           "minimum": 1,
           "type": "integer"
         },
+        "max_tokens": {
+          "description": "o200k cap.",
+          "minimum": 128,
+          "type": "integer"
+        },
         "no_cache": {
-          "description": "Skip the page cache.",
+          "description": "Skip cache.",
           "type": "boolean"
         },
         "path_filter": {
           "description": "Path prefix.",
           "pattern": "\\S",
           "type": "string"
+        },
+        "reserve_tokens": {
+          "description": "Hold back.",
+          "minimum": 0,
+          "type": "integer"
         },
         "robots": {
           "default": "respect",
@@ -448,8 +490,12 @@
     "description": "Map site URLs.",
     "inputSchema": {
       "properties": {
+        "compact": {
+          "description": "Less prose.",
+          "type": "boolean"
+        },
         "focus": {
-          "description": "Rank destinations by link label and URL path before applying the limit.",
+          "description": "Rank by label and path.",
           "pattern": "\\S",
           "type": "string"
         },
@@ -467,8 +513,13 @@
           "minimum": 1,
           "type": "integer"
         },
+        "max_tokens": {
+          "description": "o200k cap.",
+          "minimum": 128,
+          "type": "integer"
+        },
         "no_cache": {
-          "description": "Skip the page cache.",
+          "description": "Skip cache.",
           "type": "boolean"
         },
         "no_sitemap": {
@@ -479,6 +530,11 @@
           "description": "Path prefix.",
           "pattern": "\\S",
           "type": "string"
+        },
+        "reserve_tokens": {
+          "description": "Hold back.",
+          "minimum": 0,
+          "type": "integer"
         },
         "robots": {
           "default": "respect",
@@ -517,6 +573,10 @@
           "pattern": "\\S",
           "type": "string"
         },
+        "compact": {
+          "description": "Less prose.",
+          "type": "boolean"
+        },
         "content": {
           "description": "Inline text, at most 1.5 MiB.",
           "type": "string"
@@ -527,7 +587,7 @@
           "type": "string"
         },
         "find": {
-          "description": "Whole-doc phrase find.",
+          "description": "Literal lookup.",
           "pattern": "\\S",
           "type": "string"
         },
@@ -551,6 +611,11 @@
           "minimum": 1,
           "type": "integer"
         },
+        "max_tokens": {
+          "description": "o200k cap.",
+          "minimum": 128,
+          "type": "integer"
+        },
         "metadata_only": {
           "description": "Omit body.",
           "type": "boolean"
@@ -570,11 +635,16 @@
           "type": "integer"
         },
         "outline": {
-          "description": "Inspect before sections.",
+          "description": "List headings.",
           "type": "boolean"
         },
+        "reserve_tokens": {
+          "description": "Hold back.",
+          "minimum": 0,
+          "type": "integer"
+        },
         "resource_kinds": {
-          "description": "Resource kinds to keep.",
+          "description": "Asset kinds.",
           "items": {
             "enum": [
               "diagram",

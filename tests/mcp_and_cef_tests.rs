@@ -971,7 +971,7 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
     let addr = listener.local_addr().unwrap();
     let escaped_chunk = "\"\\🚀🚀🚀\n".repeat(7_000);
     let escaped_html = format!("<html><body><main><pre>{escaped_chunk}</pre></main></body></html>");
-    let inventory = large_discovery_document();
+    let inventory = large_discovery_document(false);
     let server = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -2227,7 +2227,7 @@ async fn negotiated_extract_bounds_large_resource_and_tool_metadata() {
     )
     .await;
 
-    let document = large_discovery_document();
+    let document = large_discovery_document(false);
     let response = send_rpc(&mut writer, &mut reader, &json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
         "params": {"name": "pleb_extract", "arguments": {
@@ -2251,17 +2251,46 @@ async fn negotiated_extract_bounds_large_resource_and_tool_metadata() {
     assert!(body.contains("Distinct body text."));
     assert!(!metadata.to_string().contains("Distinct body text."));
     assert!(metadata.get("content").is_none());
+    // A sections cue is sized with the inventory. Appending it after fitting
+    // the discovery list can overflow the structured metadata budget.
+    let inventory = large_discovery_document(true);
+    let compact = send_rpc(&mut writer, &mut reader, &json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "pleb_extract", "arguments": {
+            "url": "https://example.com/inventory", "content_type": "text/html", "content": inventory,
+            "max_bytes":512, "compact":true
+        }},
+    })).await;
+    let meta = &compact["result"]["structuredContent"];
+    assert!(meta["sections_cue"].is_string());
+    assert!(serde_json::to_vec(meta).unwrap().len() <= MAX_MCP_SINGLE_STRUCTURED_BYTES);
+    assert_eq!(
+        meta["omitted_resources"],
+        DISCOVERY_RESOURCE_COUNT - meta["resources"].as_array().unwrap().len()
+    );
+    assert!(compact["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Distinct body text."));
     drop(writer);
     mcp.await.unwrap();
 }
 
 const DISCOVERY_RESOURCE_COUNT: usize = 640;
 
-fn large_discovery_document() -> String {
+fn large_discovery_document(headings: bool) -> String {
     use std::fmt::Write as _;
     let mut document = String::from("<main><h1>Inventory</h1><p>Distinct body text.</p>");
     let resource_segment = "document".repeat(18);
     for index in 0..DISCOVERY_RESOURCE_COUNT {
+        if headings && index % 32 == 0 {
+            write!(
+                document,
+                "<h2>Appendix number {} and reading list in detail</h2>",
+                index / 32
+            )
+            .unwrap();
+        }
         write!(
             document,
             "<a href='/assets/{resource_segment}-{index}.pdf'>Reference {index}</a>"

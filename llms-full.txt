@@ -147,7 +147,10 @@ These apply to every subcommand, before or after its name.
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<URLS>...` | — | list of string | — | HTTP(S) URLs, or `-` to read newline-separated URLs from stdin; with `--no-navigate`, an optional expected origin. |
+| — | `compact` | boolean | — | Less prose. Requires structured output. Each passage appears once. |
+| — | `max_tokens` | integer `>= 128` | — | o200k cap. Counts the full JSON-RPC reply and enables compact mode. |
 | — | `requests` | list of objects, `1..=10` items | — | Per-URL public batch. |
+| — | `reserve_tokens` | integer | — | Hold back. Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128. |
 | — | `url` | HTTP(S) URL | — | HTTP(S) URL. |
 | — | `urls` | list of HTTP(S) URL, `1..=10` items | — | Public URL batch. |
 | `--referer` | — | string | — | Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers. |
@@ -171,16 +174,16 @@ These apply to every subcommand, before or after its name.
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
 | `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
-| `--find` | `find` | string | — | Whole-doc phrase find. Exact case-insensitive phrase search across the complete extracted document, returning matched excerpts or certifying absence on complete acquisitions. |
+| `--find` | `find` | string | — | Literal lookup. Exact case-insensitive phrase search across the complete extracted document, returning matched excerpts or certifying absence on complete acquisitions. |
 | `--section` | `sections` | list of string, at most `16` | — | Heading or #index. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
-| `--outline` | `outline` | boolean | — | Inspect before sections. Lists each heading with the size of its subtree instead of the body. |
+| `--outline` | `outline` | boolean | — | List headings. Lists each heading with the size of its subtree instead of the body. |
 | `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
-| `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Resource kinds to keep. |
+| `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Asset kinds. |
 | `--metadata-only` | `metadata_only` | boolean | — | Omit body. |
 | `--render` | `render` | `auto`, `cef`, `cdp`, `cronet` | `auto` | Transport. |
 | `--source` | `source` | `auto`, `negotiate`, `literal` | `auto` | Source. `negotiate` requests structured sources; `literal` disables host rewrites, forge raw-source rewrites and negotiation. |
 | `--robots` | `robots` | `respect`, `ignore` | `ignore` | robots.txt policy. |
-| `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
+| `--no-cache` | `no_cache` | boolean | — | Skip cache. |
 | `--expect-sha256` | `expected_sha256` | 64 hex digits | — | Expected SHA-256. A different digest of the acquired representation fails with `digest_mismatch`. |
 | `--stage-resources` | `stage_resources` | list of string | — | Stage assets. Copy IDs from the page's resource manifest or cue; small text resources are inlined. |
 | `--scroll` | `scroll` | integer `0..=20` | `0` | Scroll steps. |
@@ -218,7 +221,10 @@ These apply to every subcommand, before or after its name.
 | :--- | :--- | :--- | :--- | :--- |
 | `<INPUT>` | — | string | — | Input file path, or `-` to read stdin. |
 | — | `artifact_path` | string | — | File in `<state_dir>/artifacts`. |
+| — | `compact` | boolean | — | Less prose. Requires structured output. Each passage appears once. |
 | — | `content` | string | — | Inline text, at most 1.5 MiB. |
+| — | `max_tokens` | integer `>= 128` | — | o200k cap. Counts the full JSON-RPC reply and enables compact mode. |
+| — | `reserve_tokens` | integer | — | Hold back. Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128. |
 | `--expect-sha256` | — | 64 hex digits | — | Require this SHA-256 of the local bytes before extraction. |
 | `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
@@ -233,11 +239,11 @@ These apply to every subcommand, before or after its name.
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
 | `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
-| `--find` | `find` | string | — | Whole-doc phrase find. Exact case-insensitive phrase search across the complete extracted document, returning matched excerpts or certifying absence on complete acquisitions. |
+| `--find` | `find` | string | — | Literal lookup. Exact case-insensitive phrase search across the complete extracted document, returning matched excerpts or certifying absence on complete acquisitions. |
 | `--section` | `sections` | list of string, at most `16` | — | Heading or #index. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
-| `--outline` | `outline` | boolean | — | Inspect before sections. Lists each heading with the size of its subtree instead of the body. |
+| `--outline` | `outline` | boolean | — | List headings. Lists each heading with the size of its subtree instead of the body. |
 | `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
-| `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Resource kinds to keep. |
+| `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Asset kinds. |
 | `--metadata-only` | `metadata_only` | boolean | — | Omit body. |
 <!-- /pleb:reference -->
 
@@ -249,6 +255,9 @@ These apply to every subcommand, before or after its name.
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<QUERY>` | `query` | string | — | Search query. |
+| — | `compact` | boolean | — | Less prose. Requires structured output. Each passage appears once. |
+| — | `max_tokens` | integer `>= 128` | — | o200k cap. Counts the full JSON-RPC reply and enables compact mode. |
+| — | `reserve_tokens` | integer | — | Hold back. Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128. |
 | `-n`, `--limit` | `limit` | integer `1..=20` | `5` | Result count. |
 | `--provider` | `provider` | `auto`, `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `duckduckgo`, `federated` | `auto` | Search provider. |
 | `--mode` | `mode` | `auto`, `exact`, `semantic` | `auto` | Routing intent. |
@@ -285,14 +294,17 @@ Pleb shows the first disputed statement per result and keeps its original `focus
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<URL>` | `url` | HTTP(S) URL | — | Seed URL. |
+| — | `compact` | boolean | — | Less prose. Requires structured output. Each passage appears once. |
+| — | `max_tokens` | integer `>= 128` | — | o200k cap. Counts the full JSON-RPC reply and enables compact mode. |
+| — | `reserve_tokens` | integer | — | Hold back. Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128. |
 | `-d`, `--depth` | `depth` | integer `0..=5` | `2` | Link depth. |
 | `-n`, `--max-pages` | `max_pages` | integer `1..=50` | `10` | Page count. |
 | `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Extraction scope. |
 | `--path-filter` | `path_filter` | string | — | Path prefix. |
-| `--focus` | `focus` | string | — | Rank links by query and focus each page. |
+| `--focus` | `focus` | string | — | Rank links and passages. |
 | `--max-attempts` | `max_attempts` | integer `1..=200` | — | Page attempts. Counts the seed, failures and skips; defaults to the larger of twice `max_pages` and `max_pages` plus 4. |
 | `--max-output-bytes` | `max_output_bytes` | integer `>= 1` | — | Total body bytes. |
-| `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
+| `--no-cache` | `no_cache` | boolean | — | Skip cache. |
 | `--include-leaves` | `include_leaves` | boolean | — | Fetch document leaves. Also fetches discovered PDF, JSON, NDJSON, CSV, TSV and feed documents; otherwise they are only inventoried. |
 | `--robots` | `robots` | `respect`, `ignore` | `respect` | robots.txt policy. `respect` also honors the crawl delay. |
 | `--storage-state` | — | string | — | Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`. |
@@ -306,12 +318,15 @@ Pleb shows the first disputed statement per result and keeps its original `focus
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<URL>` | `url` | HTTP(S) URL | — | Seed URL. |
+| — | `compact` | boolean | — | Less prose. Requires structured output. Each passage appears once. |
+| — | `max_tokens` | integer `>= 128` | — | o200k cap. Counts the full JSON-RPC reply and enables compact mode. |
+| — | `reserve_tokens` | integer | — | Hold back. Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128. |
 | `-n`, `--limit` | `limit` | integer `1..=5000` | `100` | URL count. |
 | `--no-sitemap` | `no_sitemap` | boolean | — | Skip sitemap.xml. |
 | `--path-filter` | `path_filter` | string | — | Path prefix. |
-| `--focus` | `focus` | string | — | Rank destinations by link label and URL path before applying the limit. |
+| `--focus` | `focus` | string | — | Rank by label and path. |
 | `--max-attempts` | `max_attempts` | integer `1..=200` | `20` | Page attempts. |
-| `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
+| `--no-cache` | `no_cache` | boolean | — | Skip cache. |
 | `--robots` | `robots` | `respect`, `ignore` | `respect` | robots.txt policy. |
 <!-- /pleb:reference -->
 
@@ -443,7 +458,20 @@ Numeric `2` and string `"2"` differ. A cancelled call has no reply if cancellati
 
 Tools run serially. While one waits, pleb queues up to 32 ordinary requests totaling at most 8 MiB of input (4 MiB per line). Overflow returns JSON-RPC error `-32000` on the rejected ID without starting it. Closing stdin drains accepted work. A client that stops reading replies can stall the session once the output buffer fills.
 
-MCP sessions that negotiate version `2025-11-25` or `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. Document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Pass `pleb mcp --public-only` (or `PLEB_MCP_PUBLIC_ONLY=1`) to enforce DNS-pinned public-only egress on single-URL `pleb_fetch`. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
+MCP sessions that negotiate version `2025-11-25` or `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. By default, document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Pass `pleb mcp --public-only` (or `PLEB_MCP_PUBLIC_ONLY=1`) to enforce DNS-pinned public-only egress on single-URL `pleb_fetch`. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
+
+### Compact MCP replies
+
+Use these top-level arguments on `pleb_fetch`, `pleb_extract`, `pleb_crawl`, `pleb_map` or `pleb_search` after negotiating `2025-06-18` or `2025-11-25`. The core profile supports them on fetch and search. Leave them out for the standard text and structured formats. They do not apply to `pleb_status`, `pleb_evidence` or individual entries in `requests`.
+
+```json
+{"name":"pleb_fetch","arguments":{"urls":["https://example.org/a","https://example.org/b"],"focus":"return window","max_tokens":2000,"reserve_tokens":500}}
+```
+
+- `compact: true` keeps each document body once in `content[i].text`. Pair it with `structuredContent.items[i]` for batch fetch, `pages[i]` for crawl, or the root `structuredContent` for a single document. A failed batch item keeps its slot with empty text and `ok: false`. Check the row before using its text. Search, map and tool errors return `content: []` with data in `structuredContent`.
+- Keep the URL, `acquired_sha256`, focus and find outcomes, warnings, truncation flags and any `next_offset` together. Use `final_url` if present, otherwise `url`. A crawl reports `seed_final_origin` when the origin changed. Timings, strategy, redundant byte counts, empty discovery lists and false cache and escalation flags can be omitted on documents. A `claim_conflict` still names a zero-based `peer_index`. Its half-open `span` and `peer_span` index the UTF-8 bytes of the two decoded text bodies. Only `find_result.certified_absent: true` proves absence.
+- `max_tokens` implies compact mode. The example allows 1,500 tokens for this response and reserves 500 for later work. The reserve defaults to zero, requires a cap, and must leave at least 128 tokens. Counting uses the local `o200k_base` ordinary encoding of the serialized JSON-RPC response, including ID, escaping, metadata and newline. Client wrappers, input, tool definitions and subsequent calls are outside that count. Other tokenizers may differ.
+- The cap applies after the usual selection, byte and discovery limits. It never cuts a passage or drops a peer to meet a token target. When the reply cannot fit, check `isError` and `structuredContent.kind`. For `token_budget`, add the reserve to `required_tokens` for a retry with the same result. For `wire_limit` (256 KiB), request fewer sources or narrower passages. Pleb makes no automatic retry. Invalid parameters, including an ID too large to return a budget error, produce a JSON-RPC protocol error outside the cap.
 
 MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
 

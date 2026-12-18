@@ -215,7 +215,7 @@ Options:
           Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
 
       --outline
-          Inspect before sections.
+          List headings.
           
           Lists each heading with the size of its subtree instead of the body.
 
@@ -223,7 +223,7 @@ Options:
           Limit output bytes per URL. Plain single-URL fetch defaults to 32 KiB on stdout without a projection. Continue with --offset or disable this default with --scope full. Multi-URL plain and JSONL batches default to 32 KiB total on stdout.
 
       --resource-kind <KIND>
-          Resource kinds to keep
+          Asset kinds
           
           [possible values: diagram, image, transcript, document, dataset, schema]
 
@@ -251,7 +251,7 @@ Options:
           [possible values: respect, ignore]
 
       --no-cache
-          Skip the page cache
+          Skip cache
 
       --expect-sha256 <SHA256>
           Expected SHA-256.
@@ -426,7 +426,7 @@ Options:
           Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
 
       --outline
-          Inspect before sections.
+          List headings.
           
           Lists each heading with the size of its subtree instead of the body.
 
@@ -434,7 +434,7 @@ Options:
           Limit output bytes per URL. Plain single-URL fetch defaults to 32 KiB on stdout without a projection. Continue with --offset or disable this default with --scope full. Multi-URL plain and JSONL batches default to 32 KiB total on stdout.
 
       --resource-kind <KIND>
-          Resource kinds to keep
+          Asset kinds
           
           [possible values: diagram, image, transcript, document, dataset, schema]
 
@@ -642,7 +642,7 @@ Options:
           Path prefix
 
       --focus <FOCUS>
-          Rank links by query and focus each page
+          Rank links and passages
 
       --max-attempts <MAX_ATTEMPTS>
           Page attempts.
@@ -653,7 +653,7 @@ Options:
           Total body bytes
 
       --no-cache
-          Skip the page cache
+          Skip cache
 
       --include-leaves
           Fetch document leaves.
@@ -768,7 +768,7 @@ Options:
           Path prefix
 
       --focus <FOCUS>
-          Rank destinations by link label and URL path before applying the limit
+          Rank by label and path
 
       --max-attempts <MAX_ATTEMPTS>
           Page attempts
@@ -776,7 +776,7 @@ Options:
           [default: 20]
 
       --no-cache
-          Skip the page cache
+          Skip cache
 
       --robots <ROBOTS>
           robots.txt policy

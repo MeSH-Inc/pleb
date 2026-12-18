@@ -543,10 +543,12 @@ pub(super) async fn call_crawl(
     ctx: &RuntimeContext,
     budget: WireBudget<'_>,
     CrawlPlan { url, options }: CrawlPlan,
+    compact: bool,
 ) -> std::result::Result<Value, RpcError> {
     let request = PublicCrawlRequest::new(ctx, &url, options)?;
     let url = request.url().to_owned();
     match crawl::crawl_public(ctx, request).await {
+        Ok(result) if compact => Ok(super::compact::crawl(result, &url)),
         Ok(result) => format_mcp_crawl_output(budget, &result, &url),
         Err(err) => match err.downcast::<FetchError>() {
             Ok(fetch_err) => Ok(tool_error_from_fetch(budget.structured, &fetch_err)),
