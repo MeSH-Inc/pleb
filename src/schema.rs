@@ -699,9 +699,11 @@ fn output_definitions() -> Value {
     fetch_body_required["content"] = string.clone();
     let mut batch_success_required = fetch_required.clone();
     batch_success_required["ok"] = json!({"const": true});
+    let claim_span = json!({"type": "array", "minItems": 2, "maxItems": 2, "items": count});
     let claim_conflict = object(
         json!({
-            "peer_index": count, "kind": {"enum": ["quantity", "polarity"]},
+            "peer_index": count, "kind": {"enum": ["quantity", "polarity", "condition"]},
+            "span": claim_span, "peer_span": claim_span,
         }),
         json!({}),
     );

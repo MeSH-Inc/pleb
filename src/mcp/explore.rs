@@ -206,12 +206,17 @@ pub(super) fn format_mcp_crawl_output(
             || leaves < total_leaves
             || failures < total_failures
             || result.omitted_document_leaves > 0;
-        for (index, (page, cut)) in result.pages[..pages].iter().zip(cuts).enumerate() {
+        for (index, (page, cut)) in result.pages[..pages].iter().zip(&cuts).enumerate() {
             let bytes = cut.text.len();
             truncated |= cut.shortened || page.truncated;
             let url = wire_url(&page.url);
             let ordinal = index + 1;
-            let conflict = page.claim_conflict.filter(|flag| flag.peer_index < pages);
+            let conflict = page.claim_conflict.filter(|flag| {
+                !cut.shortened
+                    && cuts
+                        .get(flag.peer_index)
+                        .is_some_and(|peer| !peer.shortened)
+            });
             let _ = write!(text, "\n\n---\n## [{ordinal}/{total}] {url}");
             if let Some(flag) = conflict {
                 let _ = write!(text, "\n{}", flag.cue());

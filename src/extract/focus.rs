@@ -4442,6 +4442,29 @@ fn compress_blocks(
             });
         }
     }
+    // A scope label and its adjacent exception qualify the winning passage.
+    // Price the complete group before allocating bytes to weaker matches.
+    if let Some(&winner) = ranked.first().filter(|&&i| scores[i] > 0.) {
+        let previous = winner
+            .checked_sub(1)
+            .filter(|&i| super::claims::scope_label(&blocks[i]));
+        let next = (winner + 1 < blocks.len() && super::claims::caveat(&blocks[winner + 1]))
+            .then_some(winner + 1);
+        if previous.is_some() || next.is_some() {
+            let first = previous.unwrap_or(winner);
+            let last = next.unwrap_or(winner);
+            let span = &blocks[first..=last];
+            let tail = !heading.is_empty() && last + 1 < blocks.len();
+            let cost = span.iter().map(String::len).sum::<usize>()
+                + (last - first) * PART_SEPARATOR.len()
+                + usize::from(tail) * TRAILING.len();
+            if cost <= max_bytes {
+                ranked.retain(|&i| i < first || i > last);
+                ranked.splice(..0, first..=last);
+                scores[first..=last].fill(1.);
+            }
+        }
+    }
     let mut chosen = BTreeSet::new();
     let mut bytes = 0;
     let gap_bytes = "[...]\n\n".len();
@@ -6707,6 +6730,37 @@ fn focus_grammar_requires_a_matching_closed_fence() {
         body.find("~~~")
     );
     assert_eq!(grammar_start(body, &scoring_terms("abnf")), None);
+}
+
+#[test]
+fn qualifiers_are_reserved_together_only_if_the_entire_group_fits() {
+    let source = "# Guide\n\nBackground.\n\nFor members only:\n\nGuests may export reports.\n\nExcept when locked.\n\nMore on reports and guests and their other options.";
+    let query = "Can guests export reports?";
+    let render = |text: &str, n| {
+        focused_projection_with_source(text, query, n, true, false)
+            .unwrap()
+            .0
+    };
+    let tight = render(source, 94);
+    assert!(
+        tight.contains("For members only:\n\nGuests may export reports.\n\nExcept when locked."),
+        "{tight}"
+    );
+    for cap in [44, 58, 69] {
+        let result = render(source, cap);
+        assert!(
+            result.len() <= cap && result.contains("Guests may export reports."),
+            "{cap}: {result}"
+        );
+    }
+    let other = source
+        .replace("For members only:", "A new approach:")
+        .replace("Except when locked.", "Usually in spring.");
+    let result = render(&other, 94);
+    assert!(
+        !result.contains("A new approach") && !result.contains("Usually in spring"),
+        "{result}"
+    );
 }
 
 #[test]

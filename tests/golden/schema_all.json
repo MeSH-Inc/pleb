@@ -418,17 +418,38 @@
                     "kind": {
                       "enum": [
                         "quantity",
-                        "polarity"
+                        "polarity",
+                        "condition"
                       ]
                     },
                     "peer_index": {
                       "minimum": 0,
                       "type": "integer"
+                    },
+                    "peer_span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
                     }
                   },
                   "required": [
                     "kind",
-                    "peer_index"
+                    "peer_index",
+                    "peer_span",
+                    "span"
                   ],
                   "type": "object"
                 },
@@ -823,17 +844,38 @@
                     "kind": {
                       "enum": [
                         "quantity",
-                        "polarity"
+                        "polarity",
+                        "condition"
                       ]
                     },
                     "peer_index": {
                       "minimum": 0,
                       "type": "integer"
+                    },
+                    "peer_span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
                     }
                   },
                   "required": [
                     "kind",
-                    "peer_index"
+                    "peer_index",
+                    "peer_span",
+                    "span"
                   ],
                   "type": "object"
                 },
@@ -8106,17 +8148,38 @@
                     "kind": {
                       "enum": [
                         "quantity",
-                        "polarity"
+                        "polarity",
+                        "condition"
                       ]
                     },
                     "peer_index": {
                       "minimum": 0,
                       "type": "integer"
+                    },
+                    "peer_span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
                     }
                   },
                   "required": [
                     "kind",
-                    "peer_index"
+                    "peer_index",
+                    "peer_span",
+                    "span"
                   ],
                   "type": "object"
                 },
@@ -8932,17 +8995,38 @@
                     "kind": {
                       "enum": [
                         "quantity",
-                        "polarity"
+                        "polarity",
+                        "condition"
                       ]
                     },
                     "peer_index": {
                       "minimum": 0,
                       "type": "integer"
+                    },
+                    "peer_span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
                     }
                   },
                   "required": [
                     "kind",
-                    "peer_index"
+                    "peer_index",
+                    "peer_span",
+                    "span"
                   ],
                   "type": "object"
                 },
@@ -10097,17 +10181,38 @@
                     "kind": {
                       "enum": [
                         "quantity",
-                        "polarity"
+                        "polarity",
+                        "condition"
                       ]
                     },
                     "peer_index": {
                       "minimum": 0,
                       "type": "integer"
+                    },
+                    "peer_span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "span": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
                     }
                   },
                   "required": [
                     "kind",
-                    "peer_index"
+                    "peer_index",
+                    "peer_span",
+                    "span"
                   ],
                   "type": "object"
                 },

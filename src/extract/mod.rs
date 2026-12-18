@@ -1,4 +1,5 @@
 pub mod charset;
+pub(crate) mod claims;
 mod cmark;
 pub mod data;
 pub mod dom;

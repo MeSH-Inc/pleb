@@ -1,177 +1,96 @@
-//! Advisory comparison of peer sources. Never vote, resolve authority, change
-//! ranking, or merge text across pages. Only compare the first prose assertion
-//! under an identical printed heading path. Keep each page's own qualifications.
-use crate::extract::{edition, focus, markdown};
+//! Advisory comparisons across distinct sources, never votes on authority.
+//! Keep one deterministic witness per page, with both original text spans.
+pub use crate::extract::claims::ClaimKind;
+use crate::extract::claims::{visit, Key};
 use serde::Serialize;
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClaimKind {
-    Quantity,
-    Polarity,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ClaimConflict {
     pub peer_index: usize,
     pub kind: ClaimKind,
+    /// Half-open UTF-8 byte ranges in the two returned content strings.
+    pub span: [usize; 2],
+    pub peer_span: [usize; 2],
 }
 
 impl ClaimConflict {
     pub fn cue(self) -> String {
         let peer = self.peer_index + 1;
-        format!("Possible claim conflict with source #{peer}. Check both statements and their exceptions before citing.")
+        let [start, end] = self.span;
+        let [other, last] = self.peer_span;
+        format!("Possible claim conflict with source #{peer}. Compare bytes {start}..{end} here with {other}..{last} there and check both exceptions before citing.")
     }
 }
 
-#[derive(Debug, Hash, PartialEq, Eq)]
-struct Key {
-    title_markers: Vec<String>,
-    headings: Vec<String>,
-    before: String,
-    after: String,
-    kind: ClaimKind,
+#[derive(Clone, Copy)]
+struct Witness {
+    index: usize,
+    span: [usize; 2],
+    value: u64,
 }
 
-// Deliberately narrow. Numbers in dates, IDs, ranges and conditions with
-// multiple quantities must not become an inferred contradiction.
-fn assertion(content: &str, title: Option<&str>) -> Option<(Key, String)> {
-    let article = edition::after_page_title(content, title);
-    let mut lines = article
-        .unwrap_or(content)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .peekable();
-    let mut headings = Vec::new();
-    while let Some((level, _, label)) = lines.peek().and_then(|s| markdown::split_atx_heading(s)) {
-        if level as usize != headings.len() + 1 {
-            return None;
-        }
-        let label = focus::normalize_heading_label(label);
-        if label.is_empty() {
-            return None;
-        }
-        headings.push(edition::normalize(&label).to_lowercase());
-        lines.next();
-    }
-    if headings.is_empty() {
-        return None;
-    }
-    if article.is_some() {
-        headings.insert(0, edition::normalize(title?).to_lowercase());
-    }
-    let line = lines.next()?;
-    if !line.starts_with(char::is_alphabetic) {
-        return None;
-    }
-    let sentence = line
-        .split_once(". ")
-        .map_or(line, |(first, _)| first)
-        .trim_end_matches('.');
-    if sentence.contains(['[', ']', '`', '<', '>', '?', '|']) {
-        return None;
-    }
-    if sentence.len() > 2048 {
-        return None;
-    }
-    let lower = sentence.to_lowercase();
-    let words: Vec<_> = lower.split_whitespace().collect();
-    let key = |before: usize, after: usize, kind| Key {
-        title_markers: edition::title_markers(title.unwrap_or_default()),
-        headings,
-        before: words[..before].join(" "),
-        after: words[after..].join(" "),
-        kind,
-    };
-    if let Some(index) = words
-        .iter()
-        .position(|s| s.contains(|c: char| c.is_ascii_digit()))
-    {
-        let number = words[index];
-        let value = number.strip_suffix('%').unwrap_or(number);
-        if index == 0
-            || !value.bytes().all(|b| b.is_ascii_digit())
-            || words[index + 1..]
-                .iter()
-                .any(|s| s.contains(|c: char| c.is_ascii_digit()))
-        {
-            return None;
-        }
-        let mut k = key(index, index + 1, ClaimKind::Quantity);
-        if number.ends_with('%') {
-            k.after.insert(0, '%');
-        } else if !matches!(
-            words.get(index + 1).copied()?,
-            "days"
-                | "hours"
-                | "minutes"
-                | "seconds"
-                | "weeks"
-                | "months"
-                | "years"
-                | "bytes"
-                | "kb"
-                | "mb"
-                | "gb"
-                | "requests"
-                | "items"
-                | "files"
-                | "percent"
-        ) {
-            return None;
-        }
-        return Some((k, value.parse::<u64>().ok()?.to_string()));
-    }
-    let i = words
-        .iter()
-        .position(|s| matches!(*s, "is" | "are" | "may" | "can" | "must"))?;
-    let negated = words.get(i + 1) == Some(&"not");
-    let rest = i + 1 + usize::from(negated);
-    if i == 0 || rest >= words.len() || words[rest..].contains(&"not") {
-        return None;
-    }
-    Some((key(i + 1, rest, ClaimKind::Polarity), negated.to_string()))
-}
-
-/// One witness per row keeps the payload linear even for large batches.
-/// Indices are positions in the original response, including failed rows.
+/// Group identical assertions by final URL. A source that supplies competing
+/// values for one key cannot unambiguously witness either side of a dispute.
 pub(crate) fn compare<'a>(
     pages: impl Iterator<Item = (usize, &'a str, &'a str, Option<&'a str>)>,
 ) -> HashMap<usize, ClaimConflict> {
-    let mut groups = HashMap::<Key, Vec<_>>::new();
+    let mut groups = HashMap::<Key, HashMap<usize, Vec<Witness>>>::new();
+    let mut sources = HashMap::new();
     for (index, url, content, title) in pages {
-        if let Some((key, value)) = assertion(content, title) {
-            let Ok(url) = url::Url::parse(url) else {
-                continue;
-            };
-            let url = crate::extract::url::normalize_crawl_url(&url);
-            groups.entry(key).or_default().push((index, url, value));
-        }
+        let Ok(url) = url::Url::parse(url) else {
+            continue;
+        };
+        let source = *sources
+            .entry(crate::extract::url::normalize_crawl_url(&url))
+            .or_insert(index);
+        visit(content, title, |fact| {
+            let group = groups.entry(fact.key).or_default();
+            group.entry(source).or_default().push(Witness {
+                index,
+                span: fact.span,
+                value: fact.value,
+            });
+        });
     }
-    let mut flags = HashMap::new();
+    let mut flags = HashMap::<usize, ClaimConflict>::new();
     for (key, group) in groups {
-        // Concurrent fetch completion order is not presentation order.
-        let first = group.iter().min_by_key(|row| row.0).unwrap();
-        let Some(other) = group
-            .iter()
-            .filter(|(_, url, v)| *url != first.1 && *v != first.2)
-            .min_by_key(|row| row.0)
+        if group.len() < 2 {
+            continue;
+        }
+        let eligible = group
+            .values()
+            .filter(|rows| rows.iter().all(|r| r.value == rows[0].value))
+            .flatten();
+        // Input order, not worker completion order or hash iteration, breaks ties.
+        let order = |w: &&Witness| (w.index, w.span);
+        let Some(first) = eligible.clone().min_by_key(order) else {
+            continue;
+        };
+        let Some(other) = eligible
+            .clone()
+            .filter(|w| w.value != first.value)
+            .min_by_key(order)
         else {
             continue;
         };
-        for (index, url, value) in &group {
-            let peer = if *value == first.2 { other } else { first };
-            if *url != peer.1 {
-                flags.insert(
-                    *index,
-                    ClaimConflict {
-                        peer_index: peer.0,
-                        kind: key.kind,
-                    },
-                );
-            }
+        for w in eligible {
+            let peer = if w.value == first.value { other } else { first };
+            let flag = ClaimConflict {
+                peer_index: peer.index,
+                kind: key.kind,
+                span: w.span,
+                peer_span: peer.span,
+            };
+            let position = |f: &ClaimConflict| (f.span, f.peer_index, f.peer_span);
+            flags
+                .entry(w.index)
+                .and_modify(|current| {
+                    if position(&flag) < position(current) {
+                        *current = flag;
+                    }
+                })
+                .or_insert(flag);
         }
     }
     flags
@@ -247,6 +166,107 @@ mod tests {
                 compare([base, (1, "https://b.example/p", text, None)].into_iter()).is_empty(),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn spans_point_to_the_earliest_disputed_statement_with_its_own_peer() {
+        let a = (1, "https://a.example/p", "# Guide\n\n## Reports\n\nRésumé. Guests can export data. Reports expire after 90 days.", None);
+        let b = (
+            0,
+            "https://b.example/p",
+            "# Guide\n\n## Reports\n\nReports expire in 30 days.",
+            None,
+        );
+        let c = (
+            4,
+            "https://c.example/p",
+            "# Guide\n\n## Reports\n\nNote. Guests are not permitted to export data.",
+            None,
+        );
+        for rows in [[a, b, c], [b, c, a], [c, a, b]] {
+            let flags = compare(rows.into_iter());
+            let read = |text: &'static str, [i, j]: [usize; 2]| &text[i..j];
+            assert_eq!(flags[&1].peer_index, 4);
+            assert_eq!(read(a.2, flags[&1].span), "Guests can export data.");
+            assert_eq!(
+                read(c.2, flags[&1].peer_span),
+                "Guests are not permitted to export data."
+            );
+            assert_eq!(
+                read(a.2, flags[&0].peer_span),
+                "Reports expire after 90 days."
+            );
+            assert_eq!(flags[&0].kind, ClaimKind::Quantity);
+        }
+    }
+
+    #[test]
+    fn prose_boundaries_and_explicit_scope_prevent_spurious_comparisons() {
+        let a = (
+            0,
+            "https://a.example/p",
+            "# Guide\n\nMembers can export data.",
+            None,
+        );
+        for passage in [
+            "> Members cannot export data.",
+            "    Members cannot export data.",
+            "```\nMembers cannot export data.\n```",
+            "~~Members cannot export data.~~",
+            "Members cannot export data?",
+            "For trial accounts only:\n\nMembers cannot export data.",
+            "Members cannot export data.\n\nUnless a manager approves.",
+            "Members cannot export data unless a manager approves.",
+            "Members cannot export data if the plan is locked.",
+            "### Archived\n\nMembers cannot export data.",
+            "Members may export data.\n\nMembers cannot export data.",
+            "Members are not required to export data.",
+        ] {
+            let text = format!("# Guide\n\n{passage}");
+            let b = (1, "https://b.example/p", text.as_str(), None);
+            assert!(compare([a, b].into_iter()).is_empty(), "{passage}");
+        }
+        let alias = (
+            2,
+            "https://a.example/p#alt",
+            "# Guide\n\nMembers cannot export data.",
+            None,
+        );
+        let other = (1, "https://b.example/p", alias.2, None);
+        assert!(compare([alias, other, a].into_iter()).is_empty());
+    }
+
+    #[test]
+    fn permission_synonyms_and_thresholds_keep_units_and_operators() {
+        for (a, b, kind) in [
+            (
+                "Pets are permitted.",
+                "Pets are forbidden.",
+                ClaimKind::Polarity,
+            ),
+            (
+                "The offer expires after 1 day.",
+                "The offer expires in 3 days.",
+                ClaimKind::Quantity,
+            ),
+            (
+                "A receipt is required for orders over $30.",
+                "A receipt is required for orders over $75.",
+                ClaimKind::Condition,
+            ),
+        ] {
+            let first = format!("# Terms\n\n{a}");
+            let second = format!("# Terms\n\n{b}");
+            let flags = compare(
+                [
+                    (0, "https://a.example/p", first.as_str(), None),
+                    (1, "https://b.example/p", second.as_str(), None),
+                ]
+                .into_iter(),
+            );
+            assert_eq!(flags[&0].kind, kind);
+            assert_eq!(flags[&1].kind, kind);
         }
     }
 }

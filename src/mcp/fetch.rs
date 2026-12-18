@@ -779,10 +779,12 @@ pub(super) fn fit_mcp_batch_output(
             match item {
                 BatchItemResult::Success(item) => {
                     let conflict = item.claim_conflict.filter(|flag| {
-                        matches!(
-                            items.get(flag.peer_index),
-                            Some((BatchItemResult::Success(_), _))
-                        )
+                        // Keep the flag only if both full excerpts survive the wire cap.
+                        [index, flag.peer_index].into_iter().all(|i| {
+                            bodies.get(i).copied().flatten().is_some_and(|s| {
+                                s.len() <= cap.min(items[i].1.unwrap_or(usize::MAX))
+                            })
+                        })
                     });
                     if let Some(entry) = &mut machine {
                         set_optional(entry, "claim_conflict", conflict);
@@ -1646,6 +1648,41 @@ mod tests {
             sections: Vec::new(),
             ui_gates: Vec::new(),
         }))
+    }
+
+    #[test]
+    fn mcp_wire_cut_hides_both_conflict_pointers() {
+        let req_id = json!(1);
+        let budget = WireBudget {
+            id: &req_id,
+            structured: true,
+        };
+        let items = [0, 1]
+            .into_iter()
+            .map(|index| {
+                let mut item = sample_find_batch_item("x".repeat(256), false);
+                let BatchItemResult::Success(page) = &mut item else {
+                    unreachable!()
+                };
+                page.find_result = None;
+                page.claim_conflict = Some(crate::fetch::ClaimConflict {
+                    peer_index: 1 - index,
+                    kind: crate::fetch::ClaimKind::Condition,
+                    span: [110, 160],
+                    peer_span: [110, 160],
+                });
+                (item, (index == 1).then_some(64))
+            })
+            .collect();
+        let result = format_mcp_batch_output(budget, items, true).unwrap();
+        let pages = result["structuredContent"]["items"].as_array().unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[1]["truncated"], true);
+        assert!(pages.iter().all(|p| p.get("claim_conflict").is_none()));
+        assert!(!result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Possible claim conflict"));
     }
 
     #[test]

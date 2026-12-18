@@ -97,7 +97,7 @@ A raw download can contain a login page. Before importing it as evidence, check 
 
 For a query naming one version or date, `edition_conflict` warns when the page title or leading level-one Markdown heading names a different edition. Check the printed label and rule together. Publication metadata and references to another edition cannot establish which rules apply.
 
-**Check for disagreements.** Use `pleb fetch URL1 URL2 --focus 'Refund window 2025-04-01' --json` or a focused crawl. `claim_conflict` identifies a possible disagreement with another source. `peer_index` is the zero-based position in the returned list including failures in a batch or the seed in a crawl. Compare both passages, final URLs, digests and exceptions. Streaming `--jsonl` emits individual results without comparing peers. A missing flag does not imply agreement.
+**Check for disagreements.** Run `pleb fetch URL1 URL2 --focus 'Report policy' --json` or a focused crawl. A `claim_conflict` points to one possible disagreement. `peer_index` is the zero-based result position including failed batch requests or the crawl seed. `span` and `peer_span` are UTF-8 byte ranges `[start, end)` in the two returned bodies. Read both statements and their surrounding conditions before citing either source. Keep the final URLs and digests. Streaming `--jsonl` skips peer checks. A missing flag does not imply agreement.
 
 **Compare sources under one budget.** Run `pleb fetch URL1 URL2 --focus 'method version error' --max-bytes 1600 --jsonl`. The cap applies to each URL. Count the whole response, including metadata, and reserve room for one follow-up. Keep the claim and its exception tied to the same source and method.
 
@@ -138,7 +138,7 @@ Replace the sample snapshot IDs with IDs from capture, import, or list. Run `ple
 
 The recorded corpus benchmark (`cargo run --release --example corpus_benchmark`) covered `49` contracts. Across its `43` extractable fixtures, pleb reduced payload size by `70.2%` (`48,578` → `14,480` bytes) at `53.6 us` mean release latency (`20.11 MiB/s`). The benchmark also correctly classified all `6` challenge, login, and JavaScript-shell fixtures. [Benchmark example](examples/corpus_benchmark.rs)
 
-The full corpus evaluation covers `186` contracts (`179` on-disk fixtures and `7` inline scorecard cases). Detected login and cookie walls stop with exit code `2` and no browser retry. [Fallback recovery checks](bench/task_eval/README.md#fallback-recovery) cover partially loaded pages and static controls. Active CAPTCHA and bot challenges fail fast with exit code `2`, a typed `block_reason`, and zero evasion scripts. [Corpus evaluation](tests/corpus_evaluation.rs) · [Benchmark methodology](README-FULL.md#benchmarks) · [Comparison with alternatives](README-FULL.md#comparison-with-alternatives)
+The full corpus evaluation covers `187` contracts (`180` on-disk fixtures and `7` inline scorecard cases). Detected login and cookie walls stop with exit code `2` and no browser retry. [Fallback recovery checks](bench/task_eval/README.md#fallback-recovery) cover partially loaded pages and static controls. Active CAPTCHA and bot challenges fail fast with exit code `2`, a typed `block_reason`, and zero evasion scripts. [Corpus evaluation](tests/corpus_evaluation.rs) · [Benchmark methodology](README-FULL.md#benchmarks) · [Comparison with alternatives](README-FULL.md#comparison-with-alternatives)
 
 ## Documentation
 

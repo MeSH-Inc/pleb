@@ -1296,8 +1296,8 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
                         <p><a href="/peer/one">Refund window</a></p>
                         <p><a href="/peer/two">Refund window</a></p></main>"#,
                     ),
-                    "/peer/one" => ok_resp("text/html", b"<h1>Refund window 1 April 2025</h1><p>Claims expire in 14 days. Excludes gift cards.</p>"),
-                    "/peer/two" => ok_resp("text/html", b"<h1>Refund window 2025-04-01</h1><p>Claims expire in 30 days. Excludes transfers.</p>"),
+                    "/peer/one" => ok_resp("text/html", b"<h1>Refund window 1 April 2025</h1><p>Read our guide.</p><p>Claims expire after 14 days. Excludes gift cards.</p>"),
+                    "/peer/two" => ok_resp("text/html", b"<h1>Refund window 2025-04-01</h1><p>Please note. Claims expire in 30 days. Excludes transfers.</p>"),
                     "/docs/start" => ok_resp(
                         "text/html",
                         br#"<main><h1>Manual</h1><p><a href="/docs/editions">All policies</a></p></main>"#,
@@ -1684,10 +1684,28 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
         let result = &response["result"];
         let rows = &result["structuredContent"][field];
         assert!(rows[0].get("claim_conflict").is_none());
+        let span = |index| {
+            let (prefix, statement) = if index == 1 {
+                (
+                    "# Refund window 1 April 2025\n\nRead our guide.\n\n",
+                    "Claims expire after 14 days.",
+                )
+            } else {
+                (
+                    "# Refund window 2025-04-01\n\nPlease note. ",
+                    "Claims expire in 30 days.",
+                )
+            };
+            assert!(result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{prefix}{statement}")));
+            [prefix.len(), prefix.len() + statement.len()]
+        };
         for (index, peer) in [(1, 2), (2, 1)] {
             assert_eq!(
                 rows[index]["claim_conflict"],
-                json!({"peer_index": peer, "kind": "quantity"}),
+                json!({"peer_index": peer, "kind": "quantity", "span": span(index), "peer_span": span(peer)}),
                 "{response}"
             );
             assert_eq!(rows[index]["focus_outcome"], "ranked");

@@ -92,12 +92,24 @@ def judge(case, pages, server):
             return False
         conflict = ({"kind": case.kind, "peer_index": 1-index}
                     if case.kind in ("quantity", "polarity") else None)
-        if p.get("claim_conflict") != conflict:
+        actual = p.get("claim_conflict")
+        if actual and ("span" in actual or "peer_span" in actual):
+            if not conflict:
+                return False
+            facts = {"/manual/81": case.left[1], "/manual/13": case.right[1]}
+            for item, field in ((p, "span"), (pages[1-index], "peer_span")):
+                statement = facts[item["url"].removeprefix(server.base_url)].split(". ", 1)[0].rstrip(".") + "."
+                body = item["content"].encode()
+                start = body.find(statement.encode())
+                if start < 0 or actual.get(field) != [start, start + len(statement.encode())]:
+                    return False
+            actual = {key: val for key, val in actual.items() if key not in ("span", "peer_span")}
+        if actual != conflict:
             return False
     return True
 
 
-def check(binary, server, home, counter, case, reverse, mode):
+def read(binary, server, home, counter, query, reverse, mode):
     start = len(server.requests)
     site = server.base_url + "/manual"
     urls = [site + "/81", site + "/13"]
@@ -109,10 +121,19 @@ def check(binary, server, home, counter, case, reverse, mode):
         args = ["crawl", site, "--depth", "1", "--max-attempts", "3", "--max-pages", "3"]
     else:
         args = ["fetch", *urls, "--max-bytes", "1200"]
-    proc = subprocess.run([binary, "--state-dir", home, *args, "--focus", case.query, "--no-daemon", "--json"],
+    proc = subprocess.run([binary, "--state-dir", home, *args, "--focus", query, "--no-daemon", "--json"],
                           capture_output=True, text=True, env=pleb_environment(), check=True, timeout=30)
     result = json.loads(proc.stdout)
     tokens = counter.count(proc.stdout) + counter.count(proc.stderr)
+    count = len(server.requests) - start
+    if count != {"map": 2, "crawl": 4, "batch": 2}[mode]:
+        raise ValueError(f"unexpected GETs for {mode}: {server.requests[start:]}")
+    return result, tokens, count
+
+
+def check(binary, server, home, counter, case, reverse, mode):
+    result, tokens, count = read(binary, server, home, counter, case.query, reverse, mode)
+    site = server.base_url + "/manual"
     if mode == "map":
         passed = result["urls"] == [site + "/13"] and not result.get("focus_tie")
     else:
@@ -124,9 +145,6 @@ def check(binary, server, home, counter, case, reverse, mode):
                 if "claim_conflict" in p:
                     p["claim_conflict"]["peer_index"] -= 1
         passed = judge(case, pages, server)
-    count = len(server.requests) - start
-    if count != {"map": 2, "crawl": 4, "batch": 2}[mode]:
-        raise ValueError(f"unexpected GETs for {mode}: {server.requests[start:]}")
     return dict(case=case.name, kind=case.kind or "control", reverse=reverse, mode=mode,
                 tokens=tokens, requests=count, passed=passed and tokens <= 2000)
 

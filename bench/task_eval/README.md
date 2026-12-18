@@ -188,3 +188,14 @@ uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/
 Five dated policies, four disagreements and five inverse controls run in both input orders on loopback. Each batch reads two pages. A depth-one crawl reads the seed and both children. A separate one-slot map checks the five date labels without fetching a child. The inputs include a stale policy published on the requested date, an earlier edition explicitly requested by the reader, generic document titles above dated headings and edition dates visible only in the titles.
 
 The judge requires each rule and its exception under the right heading and final URL with complete acquisition and matching digest. A disagreement requires reciprocal, correctly typed peer references. Controls cover equivalent claims, different units, different conditions and different editions. Every response must fit 2,000 output tokens including stderr. Request counts include robots and the seed when applicable. These controlled pairs do not measure real-world authority or arbitrary semantic contradictions.
+
+## Paraphrases, conditions and deeper claims
+
+```bash
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/peer_claims.py --pleb-bin "$BASE" --baseline
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/peer_claims.py --pleb-bin "$CANDIDATE"
+```
+
+Run 30 pairs in both orders through focused fetch and crawl on loopback. Six pairs change the wording, eight change a rule or its conditions and four put the statements after over 12 KB of background text. Twelve controls cover equivalent language, unrelated actions, separate scopes, code and incompatible measurements. Wording and condition cases put the claim first to isolate them from document depth.
+
+A positive check requires both exact sentences, the right type, reciprocal peer indices and byte ranges in both delivered bodies, plus matching source URLs, digests and complete acquisition. Controls require both passages with no flag. The `flags` count records detection separately from evidence verification. Each run uses at most 2,000 output tokens with stderr included and exactly two GETs for a batch or four for a crawl. These fixtures exercise a limited set of English forms. They do not establish correctness across arbitrary paraphrases or publisher authority.
