@@ -1,0 +1,30 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/harbor/reference","content_type":"text/html","variants":[{"name":"cap_1600","focus":"How should a client move its worker pool to Harbor 3.2? Include the exact steps and options.","max_bytes":1600,"maximum_output_bytes":1600,"expected_substrings":["v3.2 drops implicit lease renewal","--lease-renew=explicit"]},{"name":"cap_2400","focus":"How should a client move its worker pool to Harbor 3.2? Include the exact steps and options.","max_bytes":2400,"maximum_output_bytes":2400,"expected_substrings":["v3.2 drops implicit lease renewal","--lease-renew=explicit"]},{"name":"cap_3200","focus":"How should a client move its worker pool to Harbor 3.2? Include the exact steps and options.","max_bytes":3200,"maximum_output_bytes":3200,"expected_substrings":["v3.2 drops implicit lease renewal","--lease-renew=explicit"]},{"name":"other_version","focus":"How should a client move its worker pool to Harbor 3.1? Include the exact steps and options.","max_bytes":2400,"maximum_output_bytes":2400,"expected_substrings":["Worker pools and leases"],"forbidden_substrings":["v3.2 drops implicit lease renewal"]}]} -->
+<main><h1>Harbor queue reference</h1>
+<h2>Quick start</h2>
+<p>Install the broker, create a queue and start one handler. The handler prints each job it receives.</p>
+<h2>Worker pools and leases</h2>
+<p>A worker pool is a named group of workers that share one queue and one lease table. Each worker in the pool asks the broker for a lease before it starts a job, and the pool keeps a count of the leases its workers hold.</p>
+<p>The pool size sets how many workers may hold a lease at once. A pool of eight workers can run eight jobs, and a ninth worker waits until one lease is returned. Raising the pool size does not raise the broker's own limit.</p>
+<p>When a worker stops answering, the pool marks its lease as stale after the lease window ends. Another worker in the same pool may then take the job. The first worker loses the lease even if it comes back later.</p>
+<p>Pools can be paused. A paused pool lets its workers finish the jobs they hold, but hands out no new lease. Resume the pool to let workers take jobs again. Pausing a pool never drops a job from the queue.</p>
+<p>Each pool reports its workers, held leases and waiting jobs once a minute. Use these counts to choose a pool size. A pool that always has waiting jobs and no idle worker is too small for its queue.</p>
+<p>A worker may belong to one pool only. To move a worker, stop it, change its pool name and start it again. The old pool releases the worker's lease at once and the new pool counts the worker from its first request.</p>
+<p>Workers in a pool do not share memory. They share the queue, the lease table and the pool settings. Change a pool setting on the broker and every worker in the pool reads it on its next lease request.</p>
+<p>A pool can serve more than one queue. List the queues in order and each worker takes a lease from the first queue that has a job. A worker that finds every queue empty sleeps for the idle interval of its pool.</p>
+<p>Give each pool a weight when several pools read one queue. The broker offers a new lease to the pools in proportion to their weights. A pool with no idle worker is skipped until one of its workers returns a lease.</p>
+<p>Draining a pool is the safe way to shut it down. The pool stops asking for leases, each worker finishes its job, and the pool reports itself empty. A worker that is killed during a drain keeps its lease until the window ends.</p>
+<p>A pool keeps a short history of its leases. For each lease it records the worker, the job, the start and the end. Read the history to see which worker held a job when a handler failed.</p>
+<p>Pool names are plain labels. Use one pool per kind of work so that a slow handler in one pool cannot hold the leases another pool needs. Two pools never share a lease, even on the same queue.</p>
+<p>When the broker restarts, every pool asks for its leases again. A worker that still holds a job reports it and the pool restores the lease. A job with no worker goes back to the front of its queue.</p>
+<p>Set a floor and a ceiling for a pool that scales by itself. The pool adds a worker when jobs wait longer than the target and removes an idle worker after the cool-down. It never goes below the floor.</p>
+<h2>Dead-letter handling</h2>
+<p>A job that fails five times moves to the dead-letter list. The list keeps the job body, the last error and the time of each attempt. Jobs stay on the list for fourteen days.</p>
+<p>Replay a job from the list to send it back to its queue with a fresh attempt count. Replaying does not change the job body. Delete a job from the list to remove it for good.</p>
+<p>Set an alert on the size of the list. A list that grows quickly usually means a handler is broken, not that the jobs are bad. Fix the handler before you replay the jobs.</p>
+<h2>Metrics and tracing</h2>
+<p>The broker exports counters for jobs accepted, started, finished and failed. Each counter carries the queue name as a label. Scrape the counters every thirty seconds.</p>
+<p>Latency is reported as a histogram of the time between accept and start. Watch the upper buckets. A slow rise there shows a backlog before the waiting count does.</p>
+<p>Trace headers pass through the broker unchanged. A handler can read the header from the job envelope and continue the trace in its own spans.</p>
+<h2>Upgrading to v3.2</h2>
+<p>v3.2 drops implicit lease renewal. Start each handler with <code>--lease-renew=explicit</code> and set <code>lease_window</code> to 45 seconds for every pool in the broker file. Without the flag a handler from an older release stops after its first job.</p>
+</main>

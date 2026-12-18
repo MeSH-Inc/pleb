@@ -5752,6 +5752,14 @@ impl<'a> QueryTermIndex<'a> {
             } else {
                 let idx = weights.len();
                 map.insert(key, idx);
+                // A question can name a release as "2.4" where the page labels
+                // it "v2.4". Another number or another version earns no credit.
+                if term.contains('.') {
+                    let label = format!("v{term}");
+                    if numbered_version(&label) {
+                        map.entry(Cow::Owned(label)).or_insert(idx);
+                    }
+                }
                 // The tokenizer also emits the parts. Prefer the literal header or flag.
                 weights.push(if term.contains(['-', '_', '.']) {
                     12
@@ -5782,6 +5790,34 @@ impl<'a> QueryTermIndex<'a> {
             }
         }
     }
+}
+
+#[test]
+fn bare_version_in_a_query_matches_only_its_own_label() {
+    let terms = ["pool".to_string(), "3.2".to_string()];
+    let index = QueryTermIndex::new(&terms);
+    let version = index.lookup("3.2");
+    assert_eq!(version, Some(1));
+    assert_eq!(index.lookup("v3.2"), version);
+    for other in [
+        "v3.1", "v3.20", "v13.2", "v3.2.1", "3.2.1", "v3", "3", "vpool",
+    ] {
+        assert_eq!(index.lookup(other), None, "{other}");
+    }
+
+    // An explicit label stays exact. A dotted name is not a version.
+    let terms = ["v3.2".to_string(), "node.js".to_string()];
+    let index = QueryTermIndex::new(&terms);
+    assert_eq!(index.lookup("v3.2"), Some(0));
+    for other in ["3.2", "vv3.2", "vnode.js"] {
+        assert_eq!(index.lookup(other), None, "{other}");
+    }
+
+    // Naming the release both ways counts it once.
+    let terms = ["3.2".to_string(), "v3.2".to_string()];
+    let index = QueryTermIndex::new(&terms);
+    assert_eq!(index.lookup("3.2"), index.lookup("v3.2"));
+    assert_eq!(index.weights.len(), 1);
 }
 
 const HEADING_BOOST: f64 = 1.6;
