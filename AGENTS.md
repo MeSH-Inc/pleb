@@ -6,11 +6,11 @@ pleb (Cargo crate `pleb`, binary `pleb`, by Memory Sync Hub LLC) is a solo-owned
 
 The question lexicon and the `focus_support` verdict were removed on 2026-12-18. They changed no outcome on real pages (`docs/56-real-page-focus-ablation.md`).
 
-The remaining claim-comparison code is still frozen because it has no real-page evidence yet: `src/extract/claims.rs` and `src/fetch/claims.rs`.
+The remaining claim-comparison code stays frozen until the owner decides its fate: `src/extract/claims.rs` and `src/fetch/claims.rs`. On 36 real page pairs `claim_conflict` never fired (`docs/57-real-page-claim-conflict-test.md`).
 
 - Do not add word lists, phrase cues or question patterns to it, new `bench/task_eval` panels for it, or public fields that report its conclusions.
 - Allowed: crash fixes, custody fixes and removing a false certification, each with a fixture.
-- The freeze ends when a real-page test of `claim_conflict` on page pairs with independently written cases is recorded and the owner decides to keep, narrow or delete it. Delete this section then.
+- The freeze ends when the owner decides to keep, narrow or delete it. Delete this section then.
 
 ## Git Flow and Host Binary Sync
 
