@@ -62,11 +62,28 @@ The repository's own panel (`bench/task_eval/peer_claims.py`) passed because its
 
 The labelled statement was missing from pleb's full extraction on 4 of 72 pages, each in a different pair. Those pairs could not be flagged whatever the matcher did.
 
-- **Title only.** A retailer's returns page and a city tourism page each returned only the title (43 and 56 bytes) with `content_outcome: complete` and no warning. The text is in ordinary paragraphs in the served HTML. A normal live fetch gave the same result.
-- **Collapsed panel.** On one government page the statement sits in an accordion panel that carries the `hidden` attribute until a reader opens it. The panel is dropped.
-- **Dropped list.** On another government page a bulleted list with the statement is absent from the extraction. The cause was not traced.
+- **Title only.** A retailer's returns page and a city tourism page each returned only the title (43 and 56 bytes) with `content_outcome: complete` and no warning. A normal live fetch gave the same result. These were defects, and both are fixed.
+  - The retailer serves its whole policy inside a `<noscript>` in an otherwise empty main landmark. Pleb dropped every `<noscript>`.
+  - The tourism page wraps its body text in a container with `role="contentinfo"` inside `<main>`. Pleb dropped it as a page footer.
+- **Collapsed panels.** On two government pages the statement sits in an accordion panel that carries the `hidden` attribute until a reader opens it. This is the documented default and not a defect. Pleb leaves collapsed panels out, lists each one in `ui_gates` with its label, and returns the text with `--reveal disclosures`. The first version of this section called one of the two a dropped list of unknown cause. The list is inside such a panel. The harness read only `content` and never looked at `ui_gates`.
 
 A fifth statement was present but joined from several lines, which this harness's text match did not recognize.
+
+### The two fixes
+
+Both run in [repair.rs](../src/extract/dom/repair.rs), before pruning, and only inside a visible main landmark.
+
+- A `contentinfo` role that shows at least 200 bytes and more than half of the landmark's visible text loses the role and is treated as an ordinary container. The role is still trusted at page level, on a `<footer>` element and on a smaller block inside the landmark.
+- A `<noscript>` fallback replaces its element when the landmark shows under 200 bytes of other text and the fallback shows at least 200. Detection of an unrendered script shell reads the page before this step and is unchanged.
+
+| Frozen page | Before | After |
+|---|---|---|
+| Retailer returns page | 43 bytes, 1 heading | 8,516 bytes, 15 headings |
+| City tourism page | 56 bytes, 1 heading | 22,377 bytes, 15 headings |
+| Government page, 11 collapsed panels | 4,174 bytes | 4,174 bytes (21,417 with `--reveal all`) |
+| Government page, 5 collapsed panels | 2,391 bytes | 2,391 bytes (15,512 with `--reveal all`) |
+
+Each fix has a fixture ([noscript](../tests/corpus/frontier_noscript_main_fallback.html), [footer role](../tests/corpus/frontier_contentinfo_inside_main.html)) that failed before the change, and unit tests for the cases that must stay out.
 
 ## 5. Limits
 
@@ -88,4 +105,4 @@ Three things stay:
 - Edition matching ([edition.rs](../src/extract/edition.rs)) and the `edition_conflict` outcome, which this test did not cover.
 - The date cases of the dated panel, now [dated_editions.py](../bench/task_eval/dated_editions.py).
 
-The freeze section in `AGENTS.md` ended with this decision and was removed. The extraction defects in §4 are separate and still open.
+The freeze section in `AGENTS.md` ended with this decision and was removed. The two extraction defects in §4 were fixed afterwards.

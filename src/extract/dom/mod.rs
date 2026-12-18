@@ -14,6 +14,7 @@ use super::{ExtractionScope, OutputFormat, RevealPolicy};
 mod media_and_tables;
 mod metrics;
 mod prune;
+mod repair;
 mod root;
 #[cfg(test)]
 mod tests;
@@ -754,6 +755,7 @@ impl ParsedHtml {
         RenderHints,
         HashSet<NodeId>,
     ) {
+        repair::repair_misplaced_content(doc);
         let mut plan = plan_disclosures_and_gates(doc, mode, reveal, format);
         let rescued_ids: HashSet<NodeId> = plan.rescued_panels.keys().copied().collect();
         let mut hints = RenderHints::default();

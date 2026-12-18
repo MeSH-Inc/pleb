@@ -1,0 +1,83 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://shop.example.com/help/returns","content_type":"text/html","variants":[{"name":"markdown_clean","expected_substrings":["## Standard return policy","You have 21 days from delivery to send an item back","Engraved items and opened earbuds cannot be returned","Refunds go back to the original payment method within 7 business days","Gift recipients receive store credit"],"forbidden_substrings":["Turn on JavaScript for live order tracking","Choose your country or region","How to read your order number","metrics.example.com"],"minimum_output_bytes":1200},{"name":"text_clean","format":"text","expected_substrings":["You have 21 days from delivery to send an item back","Refunds go back to the original payment method within 7 business days"],"forbidden_substrings":["Turn on JavaScript for live order tracking","How to read your order number"]}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Returns and refunds - Lumen Store Help</title>
+<noscript><link rel="stylesheet" href="/static/no-script.css"></noscript>
+<link rel="stylesheet" href="/static/help.css">
+</head>
+<body>
+<noscript>
+  <div class="js-notice">
+    <p>Turn on JavaScript for live order tracking, saved carts and faster checkout. Parts of this store, including the order status page and the trade-in estimator, do not work without it. The help pages can still be read.</p>
+  </div>
+  <img height="1" width="1" alt="" src="https://metrics.example.com/px?e=noscript">
+</noscript>
+<nav aria-label="Global">
+  <ul>
+    <li><a href="/">Lumen Store</a></li>
+    <li><a href="/lamps">Lamps</a></li>
+    <li><a href="/speakers">Speakers</a></li>
+    <li><a href="/earbuds">Earbuds</a></li>
+    <li><a href="/accessories">Accessories</a></li>
+    <li><a href="/support">Support</a></li>
+    <li><a href="/account/orders">Your orders</a></li>
+    <li><a href="/bag">Bag</a></li>
+  </ul>
+</nav>
+<div id="page">
+  <div role="main">
+    <noscript>
+      <div class="help-page">
+        <h1>Returns and refunds</h1>
+        <p class="intro">This page explains how to send back something bought from the Lumen Store website or a Lumen Store shop, and when the money comes back.</p>
+        <section id="policy">
+          <h2>Standard return policy</h2>
+          <p>You have 21 days from delivery to send an item back. The item needs its box, its charging cable and every accessory it shipped with. Start a return from the order page and print the prepaid label, or bring the item and the order number to any Lumen Store shop.</p>
+          <p>Items bought in a shop can be returned to a shop in the same country. They cannot be posted back.</p>
+        </section>
+        <section id="items">
+          <h2>Items that cannot be returned</h2>
+          <ul>
+            <li>Engraved items and opened earbuds cannot be returned unless they arrive faulty.</li>
+            <li>Gift cards and downloaded sound packs are final once delivered.</li>
+            <li>Clearance lamps marked "final sale" on the receipt.</li>
+          </ul>
+        </section>
+        <section id="refunds">
+          <h2>Refunds</h2>
+          <p>Refunds go back to the original payment method within 7 business days of the warehouse scanning the parcel. Bank transfers can take up to 10 business days. The original delivery charge is refunded only when the whole order comes back.</p>
+          <table>
+            <thead><tr><th>Paid with</th><th>Refund arrives</th></tr></thead>
+            <tbody>
+              <tr><td>Credit or debit card</td><td>3 to 7 business days</td></tr>
+              <tr><td>Bank transfer</td><td>Up to 10 business days</td></tr>
+              <tr><td>Store credit</td><td>Same day</td></tr>
+            </tbody>
+          </table>
+        </section>
+        <section id="gift">
+          <h2>Gift returns</h2>
+          <p>Gift recipients receive store credit for the price paid, sent by email as a code. The buyer is not told that the gift came back.</p>
+        </section>
+      </div>
+    </noscript>
+  </div>
+  <div id="help-overlay" hidden>
+    <h2>How to read your order number</h2>
+    <p>The order number starts with the letter L and has ten digits. It is printed above the barcode on the packing slip and in the subject line of the confirmation email.</p>
+  </div>
+</div>
+<footer>
+  <p>Choose your country or region to see local prices and delivery times.</p>
+  <ul>
+    <li><a href="/legal/privacy">Privacy</a></li>
+    <li><a href="/legal/terms">Terms of sale</a></li>
+    <li><a href="/sitemap">Site map</a></li>
+  </ul>
+  <p>Copyright Lumen Store. All rights reserved.</p>
+</footer>
+<script src="/static/help.bundle.js"></script>
+</body>
+</html>

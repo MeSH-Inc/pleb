@@ -124,6 +124,10 @@ impl Element {
         self.classes().any(|c| c == class)
     }
 
+    pub(crate) fn remove_attr(&mut self, name: &str) {
+        self.attrs.retain(|(existing, _)| existing.as_ref() != name);
+    }
+
     fn add_attr_if_missing(&mut self, name: &str, value: &str) {
         if !self
             .attrs
