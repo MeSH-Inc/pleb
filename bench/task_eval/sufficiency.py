@@ -114,7 +114,12 @@ def grade(case, order, pages, urls, cap):
         def span(phrase):
             if not phrase:
                 return None
-            start = visible.find(phrase.encode())
+            # Repeated exception text belongs to the requested rule, even
+            # when a different rule happens to use identical wording.
+            anchor = 0
+            if dispute and phrase != dispute and visible.count(phrase.encode()) > 1:
+                anchor = max(0, visible.find(dispute.encode()))
+            start = visible.find(phrase.encode(), anchor)
             if start < 0:
                 errors.append("passage")
             return [start, start + len(phrase.encode())]

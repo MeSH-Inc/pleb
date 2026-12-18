@@ -185,6 +185,17 @@ Each scenario runs once per combination of two URL orders, two per-source caps (
 
 `passed` grades the whole contract. `supported` counts only complete answer cases. Partial and unresolved scenarios test calibration and never add answers. For a driver predating `focus_support`, report missing assessments separately. Remove only the `assessment` error to compare passage and conflict quality. Keep permutations separate from distinct questions. Use `journey_cost.summarize` on the complete stratum for costs per answer. Report other traffic separately. Timings measure the local MCP call with a warm driver and fixture provider. Tokens cover the request and reply without model reasoning.
 
+## Context-dependent durations
+
+Run the paired evidence checks on the preserved driver and the candidate.
+
+```bash
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/context_questions.py --driver "$BASE_DRIVER" > context-before.json
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/context_questions.py --driver "$DRIVER" --require-all > context-after.json
+```
+
+The same pages disagree about both a reservation and a pending hold, or about a loan and use on the premises. Reversing the question must switch both witnesses. Reordering pages or sections must preserve their meaning. A missing exception keeps the rule and yields partial support. An unrelated duration stays readable without a peer warning. The suite uses the sufficiency judge and the same two paths, orders and byte caps. Count distinct scenarios separately from the eight runs per scenario. Report exact support, passage and peer checks separately so adding an assessment cannot mask lost evidence.
+
 ## Comparing sources under one budget
 
 ```bash

@@ -117,7 +117,10 @@ impl<'a> Fact<'a> {
             .trim()
             .trim_end_matches(['?', '？', '.'])
             .to_ascii_lowercase();
-        if lower.starts_with("when ") || lower.starts_with("how long ") && lower.ends_with(" last")
+        let request = Request::new(clause);
+        if !request.as_ref().is_some_and(Request::contextual)
+            && (lower.starts_with("when ")
+                || lower.starts_with("how long ") && lower.ends_with(" last"))
         {
             let scope = lower.split_once(" under ").filter(|(_, label)| {
                 edition::numbered_version(label) || edition::unique_date(label).is_some()
@@ -134,7 +137,7 @@ impl<'a> Fact<'a> {
                 return Self::Clock(terms);
             }
         }
-        if let Some(request) = Request::new(clause) {
+        if let Some(request) = request {
             return Self::Measured {
                 request,
                 implicit: None,
@@ -319,6 +322,95 @@ mod tests {
             .into_iter()
             .map(|span| span.map(|[start, end]| &body[start..end]))
             .collect()
+    }
+
+    #[test]
+    fn context_meaning_keeps_the_booking_and_confirmation_clocks_separate() {
+        let body = "# Desk rules\n\nDesk reservations expire after 10 minutes unless confirmed.\n\nDesk bookings last 4 hours.";
+        for (query, rule) in [
+            ("How long can I hold a desk?", "Desk bookings last 4 hours."),
+            (
+                "How long can I hold a desk before I pay?",
+                "Desk reservations expire after 10 minutes unless confirmed.",
+            ),
+            (
+                "How much time do I have to confirm my desk booking?",
+                "Desk reservations expire after 10 minutes unless confirmed.",
+            ),
+        ] {
+            assert_eq!(evidence(query, body, Supported), [Some(rule)]);
+        }
+        for query in [
+            "How long is a desk held?",
+            "How long does it take to reserve a desk?",
+            "How long can I hold a desk key?",
+        ] {
+            evidence(query, body, Unresolved);
+        }
+        let meeting = "# Rooms\n\nMeeting room reservations last 2 hours.";
+        evidence("How long may I hold a meeting room?", meeting, Supported);
+        evidence("How long may I hold a study room?", meeting, Unresolved);
+    }
+
+    #[test]
+    fn context_meaning_preserves_an_independent_permission_claim() {
+        let body = "# Tablets\n\nTablets cannot be taken home.\n\nTablet loans last 2 hours.";
+        let mut kinds = Vec::new();
+        crate::extract::claims::visit(body, None, |claim| kinds.push(claim.key.kind));
+        assert_eq!(kinds, [ClaimKind::Polarity, ClaimKind::Quantity]);
+        evidence("How long can I take a tablet home?", body, Unresolved);
+    }
+
+    #[test]
+    fn context_meaning_uses_restrictions_and_never_guesses_from_a_modifier() {
+        const HOME: &str = "How long can I take a tablet home?";
+        const LOCAL: &str = "How long can I use a tablet on site?";
+        for restriction in [
+            "For use in the library only.",
+            "Tablets cannot be taken home.",
+            "Devices must stay on site.",
+        ] {
+            for separator in [" ", "\n\n"] {
+                let body =
+                    format!("# Tablets\n\nTablet loans last 2 hours.{separator}{restriction}");
+                evidence(HOME, &body, Unresolved);
+                assert_eq!(
+                    evidence(LOCAL, &body, Supported),
+                    [Some("Tablet loans last 2 hours.")]
+                );
+            }
+        }
+        let body = "# Tablet loans\n\nLoans last 5 days.";
+        evidence(HOME, body, Supported);
+        for query in [
+            LOCAL,
+            "How long can I use a tablet?",
+            "How long can I take a tablet case home?",
+            "How long can I take a staff tablet home?",
+            "How long can I check a tablet at home?",
+        ] {
+            evidence(query, body, Unresolved);
+        }
+        for label in [
+            "No off-site use",
+            "Home and on-site rules",
+            "Accessories for tablets",
+            "Tablet case loans",
+        ] {
+            evidence(
+                HOME,
+                &format!("# {label}\n\nLoans last 5 days."),
+                Unresolved,
+            );
+        }
+        assert!(assess(
+            "How long can I take a \"tablet\" home?",
+            body,
+            None,
+            None,
+            true
+        )
+        .is_none());
     }
 
     #[test]

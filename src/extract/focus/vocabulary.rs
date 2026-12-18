@@ -1,5 +1,8 @@
 //! Relate an English action to the subject of a measured rule. This is
 //! retrieval evidence only. Never rewrite text or merge two assertion keys.
+mod context;
+pub(in crate::extract) use context::location_restriction;
+
 use super::{interrogative, light_stem, question_clauses, scoring_terms, SectionBlock};
 use crate::extract::claims;
 
@@ -146,6 +149,7 @@ pub(in crate::extract) struct Request {
     noun: &'static str,
     topics: Vec<String>,
     measure: Measure,
+    meaning: Option<context::Meaning>,
 }
 
 impl Request {
@@ -156,7 +160,16 @@ impl Request {
         let (first, second) = question_clauses(query).unwrap_or((query, ""));
         let mut candidates = [first, second].into_iter().filter_map(|clause| {
             let lower = clause.trim_start().to_ascii_lowercase();
-            let measure = Measure::requested(&lower)?;
+            let measure = Measure::requested(&lower);
+            if measure == Some(Measure::Duration)
+                || lower.starts_with("when ")
+                || lower.starts_with("how much time ")
+            {
+                if let Some(request) = context::Meaning::request(&lower) {
+                    return Some(request);
+                }
+            }
+            let measure = measure?;
             let terms = scoring_terms(clause);
             let (verb, noun) = action(&terms, &lower)?;
             let topics: Vec<_> = terms
@@ -199,10 +212,32 @@ impl Request {
                 noun,
                 topics,
                 measure,
+                meaning: None,
             })
         });
         let only = candidates.next()?;
         candidates.next().is_none().then_some(only)
+    }
+
+    pub(in crate::extract) fn contextual(&self) -> bool {
+        self.meaning.is_some()
+    }
+
+    pub(in crate::extract) fn matches_rule<'a>(
+        &self,
+        subject: &'a str,
+        predicate: &'a str,
+        scope: &'a str,
+        headings: impl Iterator<Item = &'a str>,
+        sibling_prompt: bool,
+    ) -> bool {
+        if let Some(meaning) = self.meaning {
+            let [object] = self.topics.as_slice() else {
+                return false;
+            };
+            return !sibling_prompt && meaning.matches(object, subject, predicate, scope, headings);
+        }
+        self.matches(subject, predicate, headings, sibling_prompt)
     }
 
     fn topic(&self, word: &str) -> bool {
@@ -383,6 +418,7 @@ impl Request {
                         continue;
                     }
                     if found
+                        || other.meaning != self.meaning
                         || other.measure != self.measure
                         || other.topics.len() != self.topics.len()
                         || !other.topics.iter().all(|word| self.topic(word))
@@ -406,10 +442,12 @@ impl Request {
         scores: &mut [f64],
     ) -> bool {
         let prefix = self.noun.trim_end_matches('y');
-        if !content.split(|c: char| !c.is_ascii_alphabetic()).any(|w| {
-            w.get(..prefix.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-        }) {
+        if !self.contextual()
+            && !content.split(|c: char| !c.is_ascii_alphabetic()).any(|w| {
+                w.get(..prefix.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+            })
+        {
             return false;
         }
         let mut matched = false;
@@ -456,7 +494,7 @@ impl Request {
     // Require the whole object, including any actor, so bicycle owners who
     // rent a locker cannot establish the rental period of a bicycle.
     pub(in crate::extract) fn direct_duration(&self, subject: &str, unit: &str) -> bool {
-        if self.measure != Measure::Duration || !duration(unit) {
+        if self.contextual() || self.measure != Measure::Duration || !duration(unit) {
             return false;
         }
         let Some(clause) = subject

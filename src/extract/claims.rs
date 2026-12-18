@@ -4,6 +4,7 @@
 pub(super) mod support;
 
 use super::{cmark, edition, focus, markdown};
+use focus::vocabulary::location_restriction;
 use pulldown_cmark::{Event, Parser, Tag};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -105,9 +106,10 @@ impl Key {
         sibling_prompt: bool,
     ) -> bool {
         self.kind == ClaimKind::Quantity
-            && request.matches(
+            && request.matches_rule(
                 &self.subject,
                 &self.predicate,
+                &self.context,
                 self.section
                     .iter()
                     .rev()
@@ -221,27 +223,29 @@ fn starts(text: &str, cues: &[&str]) -> bool {
 }
 
 pub(super) fn scope_label(text: &str) -> bool {
-    (text.ends_with(':') && starts(text, &["for ", "if ", "when ", "unless ", "only "]))
+    location_restriction(text)
+        || (text.ends_with(':') && starts(text, &["for ", "if ", "when ", "unless ", "only "]))
         || (starts(text, &["for "]) && text.to_ascii_lowercase().ends_with(" only."))
         || edition::declared_version(text).is_some()
 }
 
 pub(super) fn caveat(text: &str) -> bool {
-    starts(
-        text,
-        &[
-            "except ",
-            "except:",
-            "exception:",
-            "excludes ",
-            "unless ",
-            "only if ",
-            "only when ",
-            "only for ",
-            "provided that ",
-            "this does not apply ",
-        ],
-    )
+    location_restriction(text)
+        || starts(
+            text,
+            &[
+                "except ",
+                "except:",
+                "exception:",
+                "excludes ",
+                "unless ",
+                "only if ",
+                "only when ",
+                "only for ",
+                "provided that ",
+                "this does not apply ",
+            ],
+        )
 }
 
 // The scope must agree, including which way a gate points. "Only if" is
@@ -652,7 +656,10 @@ fn visit_evidence(
         };
         if scope_label(raw) {
             label = raw;
-            continue;
+            // A location restriction may itself assert a permission or ban.
+            if !location_restriction(raw) {
+                continue;
+            }
         }
         let next = blocks.get(index + 1).and_then(|(tag, range)| {
             let raw = body[range.clone()].trim_end();
@@ -697,20 +704,21 @@ fn visit_evidence(
                 // An explicit condition qualifies this sentence. Separate
                 // exclusion notices ("Excludes transfers.") can still
                 // leave the main rule applicable to the same audience.
-                starts(
-                    rest,
-                    &[
-                        "except ",
-                        "except:",
-                        "excludes all ",
-                        "excludes any ",
-                        "only for ",
-                        "only if ",
-                        "only when ",
-                        "unless ",
-                        "provided that ",
-                    ],
-                )
+                (location_restriction(rest)
+                    || starts(
+                        rest,
+                        &[
+                            "except ",
+                            "except:",
+                            "excludes all ",
+                            "excludes any ",
+                            "only for ",
+                            "only if ",
+                            "only when ",
+                            "unless ",
+                            "provided that ",
+                        ],
+                    ))
                 .then_some((rest, offset + raw.len() - rest.len()))
             };
             let mut exception = exceptions.iter().rev().copied().flatten().next();
