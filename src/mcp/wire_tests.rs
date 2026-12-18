@@ -276,6 +276,7 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
             warning: None,
             focus_outcome: None,
             focus_section: None,
+            claim_conflict: None,
         })
         .collect();
     let crawl = crawl::CrawlResult {

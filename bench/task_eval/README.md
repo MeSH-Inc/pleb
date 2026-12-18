@@ -177,3 +177,14 @@ uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/
 The same ten scenarios run in both link orders under 2,000 output tokens, including stderr. The one-slot map checks for either the correct distinguishable link or an explicit tie. It never reads the child and earns no passage credit. The two-slot map reader fetches both links only when the map reports a tie. The crawl can read the seed and two children. The reader accepts a single `ranked` page. The independent judge requires the intended final URL, complete status, byte digest, edition, rule and exception.
 
 Report the eight answerable scenarios separately from two controls. When both archived pages mention an unavailable edition, both must flag the version conflict. When two pages print the same edition with different rules, both must survive for comparison. Neither control earns credit for a single answer. These cases measure what a bounded reader can observe. The harness makes no claim about independent publishers or real-world freshness.
+
+## Dated editions and peer claims
+
+```bash
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/dated_claims.py --pleb-bin "$BASE" --baseline
+uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/dated_claims.py --pleb-bin "$CANDIDATE"
+```
+
+Five dated policies, four disagreements and five inverse controls run in both input orders on loopback. Each batch reads two pages. A depth-one crawl reads the seed and both children. A separate one-slot map checks the five date labels without fetching a child. The inputs include a stale policy published on the requested date, an earlier edition explicitly requested by the reader, generic document titles above dated headings and edition dates visible only in the titles.
+
+The judge requires each rule and its exception under the right heading and final URL with complete acquisition and matching digest. A disagreement requires reciprocal, correctly typed peer references. Controls cover equivalent claims, different units, different conditions and different editions. Every response must fit 2,000 output tokens including stderr. Request counts include robots and the seed when applicable. These controlled pairs do not measure real-world authority or arbitrary semantic contradictions.

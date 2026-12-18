@@ -1,5 +1,7 @@
 mod acquire;
 mod batch;
+pub(crate) mod claims;
+pub use claims::ClaimConflict;
 mod public;
 mod representation;
 pub(crate) mod resources;

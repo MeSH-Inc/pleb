@@ -413,6 +413,25 @@
                 "cached": {
                   "const": true
                 },
+                "claim_conflict": {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "quantity",
+                        "polarity"
+                      ]
+                    },
+                    "peer_index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "peer_index"
+                  ],
+                  "type": "object"
+                },
                 "content": {
                   "type": "string"
                 },
@@ -798,6 +817,25 @@
                   },
                   "minItems": 1,
                   "type": "array"
+                },
+                "claim_conflict": {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "quantity",
+                        "polarity"
+                      ]
+                    },
+                    "peer_index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "peer_index"
+                  ],
+                  "type": "object"
                 },
                 "content_bytes": {
                   "minimum": 0,
@@ -8063,6 +8101,25 @@
                 "cached": {
                   "const": true
                 },
+                "claim_conflict": {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "quantity",
+                        "polarity"
+                      ]
+                    },
+                    "peer_index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "peer_index"
+                  ],
+                  "type": "object"
+                },
                 "content": {
                   "type": "string"
                 },
@@ -8869,6 +8926,25 @@
                 },
                 "cached": {
                   "const": true
+                },
+                "claim_conflict": {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "quantity",
+                        "polarity"
+                      ]
+                    },
+                    "peer_index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "peer_index"
+                  ],
+                  "type": "object"
                 },
                 "content": {
                   "type": "string"
@@ -10015,6 +10091,25 @@
                 },
                 "cached": {
                   "type": "boolean"
+                },
+                "claim_conflict": {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "quantity",
+                        "polarity"
+                      ]
+                    },
+                    "peer_index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "peer_index"
+                  ],
+                  "type": "object"
                 },
                 "content_bytes": {
                   "minimum": 0,

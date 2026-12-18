@@ -625,6 +625,7 @@ pub(super) fn preflight_mcp_batch<'a>(
                     warning: None,
                     focus_outcome: None,
                     focus_section: None,
+                    claim_conflict: None,
                     find_result: None,
                     content: None,
                     resources: Vec::new(),
@@ -777,6 +778,15 @@ pub(super) fn fit_mcp_batch_output(
             let mut machine = metadata.get(index).cloned();
             match item {
                 BatchItemResult::Success(item) => {
+                    let conflict = item.claim_conflict.filter(|flag| {
+                        matches!(
+                            items.get(flag.peer_index),
+                            Some((BatchItemResult::Success(_), _))
+                        )
+                    });
+                    if let Some(entry) = &mut machine {
+                        set_optional(entry, "claim_conflict", conflict);
+                    }
                     let cut = body.map(|raw| {
                         if let Some(ends) = item.feed_ends.as_deref() {
                             cut_feed_body(
@@ -811,6 +821,9 @@ pub(super) fn fit_mcp_batch_output(
                         "\n\n---\n## [{ordinal}/{total}] {}",
                         wire_url(&item.url)
                     );
+                    if let Some(flag) = conflict {
+                        let _ = write!(text, "\n{}", flag.cue());
+                    }
                     if headers {
                         if let Some(title) = &item.title {
                             let _ = write!(text, "\nTitle: {}", clamp_meta_field(title, 200));
@@ -1615,6 +1628,7 @@ mod tests {
             warning: None,
             focus_outcome: None,
             focus_section: None,
+            claim_conflict: None,
             find_result: Some(FindResult {
                 digest: Some("a".repeat(64)),
                 checked_scope: "clean".into(),
@@ -1744,6 +1758,7 @@ mod tests {
                 warning: None,
                 focus_outcome: None,
                 focus_section: None,
+                claim_conflict: None,
                 find_result: None,
                 content: Some(doc.content.clone()),
                 resources: Vec::new(),

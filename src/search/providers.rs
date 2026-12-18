@@ -852,7 +852,7 @@ struct BraveWebBlock {
     results: Vec<BraveWebResult>,
 }
 
-pub(super) fn calendar_date(year: i64, month: u32, day: u32) -> bool {
+pub(crate) fn calendar_date(year: i64, month: u32, day: u32) -> bool {
     (1..=9999).contains(&year)
         && (1..=12).contains(&month)
         && (1..=31).contains(&day)
@@ -883,7 +883,7 @@ fn valid_rfc_time(time: &str, zone: &str) -> bool {
         && pair(&zone[3..], 60))
 }
 
-fn english_date(text: &str) -> Option<String> {
+pub(crate) fn english_month(month: &str) -> Option<u32> {
     const MONTHS: [&str; 12] = [
         "January",
         "February",
@@ -898,6 +898,13 @@ fn english_date(text: &str) -> Option<String> {
         "November",
         "December",
     ];
+    MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(month) || m[..3].eq_ignore_ascii_case(month))
+        .map(|index| index as u32 + 1)
+}
+
+fn english_date(text: &str) -> Option<String> {
     let mut parts = text.split_ascii_whitespace();
     let mut first = parts.next()?;
     if first.ends_with(',')
@@ -926,11 +933,7 @@ fn english_date(text: &str) -> Option<String> {
             return None;
         }
     }
-    let month = MONTHS
-        .iter()
-        .position(|m| m.eq_ignore_ascii_case(month) || m[..3].eq_ignore_ascii_case(month))?
-        as u32
-        + 1;
+    let month = english_month(month)?;
     let year = year.parse::<i64>().ok()?;
     let day = day.parse::<u32>().ok()?;
     if !calendar_date(year, month, day) {

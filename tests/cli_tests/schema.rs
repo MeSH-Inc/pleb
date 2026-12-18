@@ -958,6 +958,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             warning: None,
             focus_outcome: None,
             focus_section: None,
+            claim_conflict: None,
         }],
         scope: ExtractionScope::Clean,
         failed_pages: vec![failed_page.clone()],

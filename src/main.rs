@@ -1211,6 +1211,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                         eprintln_terminal_line(&format!("[{target}] {cue}"));
                                     }
                                 }
+                                if let Some(flag) = s.claim_conflict {
+                                    eprintln_terminal_line(&format!("[{target}] {}", flag.cue()));
+                                }
                                 if let Some(ref warning) = s.warning {
                                     eprintln_terminal_line(&format!(
                                         "warning [{target}]: {warning}"
@@ -1912,6 +1915,7 @@ mod tests {
             warning: None,
             focus_outcome: None,
             focus_section: None,
+            claim_conflict: None,
             find_result: None,
             content: Some(content),
             resources: vec![],

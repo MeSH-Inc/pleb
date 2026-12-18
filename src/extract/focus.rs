@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::cmark::{self, VisiblePiece as SearchPiece};
+use super::edition::{numbered_version, versions};
 use super::markdown::{
     is_empty_atx_heading, open_fence_at, open_fence_info_at, split_atx_heading,
     standalone_fence_lines, truncate_markdown_with_source,
@@ -1838,42 +1839,47 @@ fn extract_query_literals(query: &str) -> (Vec<String>, Vec<String>) {
     (quoted_phrases, literals)
 }
 
-// Only explicit vN[.N...] labels. Years, dates and ordinary decimals have
-// other meanings. Never infer an edition from a URL or the highest number.
-fn numbered_version(token: &str) -> bool {
-    token.strip_prefix(['v', 'V']).is_some_and(|version| {
-        version
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-    })
-}
-
-fn versions(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | '-' | '+'))
-        .map(|s| s.trim_end_matches('.'))
-        .filter(|s| numbered_version(s))
-}
-
 // A changelog or link to the new edition can make a stale page rank.
 // Check the original page heading even if focus removed it from the excerpt.
-fn conflicting_edition(query: &str, title: Option<&str>, markdown: Option<&str>) -> bool {
-    let mut requested = versions(query);
-    let Some(target) = requested.next() else {
-        return false;
-    };
-    if requested.any(|other| !target.eq_ignore_ascii_case(other)) {
-        return false;
+fn conflicting_edition(
+    query: &str,
+    title: Option<&str>,
+    markdown: Option<&str>,
+) -> Option<&'static str> {
+    let mut versions_in_query = versions(query);
+    let target = versions_in_query.next();
+    if target.is_some_and(|v| versions_in_query.any(|other| !v.eq_ignore_ascii_case(other))) {
+        return None;
     }
-    let conflicts = |label: &str| {
-        let mut labels = versions(label).peekable();
-        labels.peek().is_some() && !labels.any(|v| target.eq_ignore_ascii_case(v))
+    let date = super::edition::unique_date(query);
+    if target.is_none() && date.is_none() {
+        return None;
+    }
+    let conflict = |label: &str| {
+        if let Some(version) = target {
+            let mut labels = versions(label).peekable();
+            if labels.peek().is_some() && !labels.any(|v| version.eq_ignore_ascii_case(v)) {
+                return Some("different version");
+            }
+        }
+        if let Some(wanted) = &date {
+            if super::edition::unique_date(label)
+                .is_some_and(|printed| printed.len() == wanted.len() && printed != *wanted)
+            {
+                return Some("different edition date");
+            }
+        }
+        None
     };
-    title.is_some_and(conflicts)
-        || markdown.is_some_and(|text| {
-            heading_boundaries(text).next().is_some_and(|heading| {
-                heading.level == 1 && conflicts(&normalize_heading_label(&heading.label))
-            })
-        })
+    title.and_then(conflict).or_else(|| {
+        let text = markdown?;
+        let body = super::edition::after_page_title(text, title).unwrap_or(text);
+        let heading = heading_boundaries(body).next()?;
+        if heading.level != 1 {
+            return None;
+        }
+        conflict(&normalize_heading_label(&heading.label))
+    })
 }
 
 struct SectionPatternHits {
@@ -2149,7 +2155,7 @@ pub(super) fn annotate_with_whole_doc(
     }
     doc.focus_outcome = Some(FocusOutcome::Ranked);
     let (_, mut literals) = extract_query_literals(query);
-    if literals.is_empty() {
+    if literals.is_empty() && super::edition::unique_date(query).is_none() {
         return;
     }
     let excerpt = if is_markdown {
@@ -2187,18 +2193,20 @@ pub(super) fn annotate_with_whole_doc(
             .cloned()
             .collect()
     };
-    literals = missing_in(excerpt, &literals);
+    if !literals.is_empty() {
+        literals = missing_in(excerpt, &literals);
+    }
     if literals.is_empty() {
-        if conflicting_edition(
+        if let Some(reason) = conflicting_edition(
             query,
             doc.title.as_deref(),
             is_markdown.then_some(pre_projection.unwrap_or(&doc.content)),
         ) {
             doc.focus_outcome = Some(FocusOutcome::EditionConflict);
-            let warning = "The page title or first heading names a different version. Check which edition the passage applies to before citing.";
+            let warning = format!("The page title or first heading names a {reason}. Check which edition the passage applies to before citing.");
             doc.warning = Some(match doc.warning.take() {
                 Some(prev) => format!("{prev} {warning}"),
-                None => warning.to_owned(),
+                None => warning,
             });
         }
         return;
@@ -5019,16 +5027,46 @@ fn emit_lowercased(
 
 fn scan_term_spans(text: &str, query: bool, mut emit: impl FnMut(usize, usize, &str)) {
     let mut lower_buf = String::new();
+    // Canonical dates participate in ranking only. Preserve original byte
+    // spans for snippets and keep --find and quoted literals exact.
+    let mut offset = 0;
+    if text
+        .as_bytes()
+        .windows(4)
+        .any(|w| w.iter().all(u8::is_ascii_digit))
+    {
+        for (span, key) in super::edition::dates(text) {
+            scan_words(
+                &text[offset..span.start],
+                offset,
+                query,
+                &mut lower_buf,
+                &mut emit,
+            );
+            emit(span.start, span.end, &key);
+            offset = span.end;
+        }
+    }
+    scan_words(&text[offset..], offset, query, &mut lower_buf, &mut emit);
+}
+
+fn scan_words(
+    text: &str,
+    offset: usize,
+    query: bool,
+    lower_buf: &mut String,
+    emit: &mut impl FnMut(usize, usize, &str),
+) {
     let mut start = None;
     for (index, ch) in text.char_indices() {
         if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '+' | '=') {
             start.get_or_insert(index);
         } else if let Some(begin) = start.take() {
-            emit_identifier_tokens(&text[begin..index], begin, query, &mut lower_buf, &mut emit);
+            emit_identifier_tokens(&text[begin..index], offset + begin, query, lower_buf, emit);
         }
     }
     if let Some(begin) = start {
-        emit_identifier_tokens(&text[begin..], begin, query, &mut lower_buf, &mut emit);
+        emit_identifier_tokens(&text[begin..], offset + begin, query, lower_buf, emit);
     }
 }
 
@@ -6311,6 +6349,63 @@ fn collapsed_headings_are_not_literal_evidence() {
         false,
     );
     assert_eq!(doc.focus_outcome, Some(super::FocusOutcome::MissingLiteral));
+}
+
+#[test]
+fn title_prefix_does_not_hide_the_article_edition_or_promote_later_sections() {
+    let check = |text| conflicting_edition("2025-04-01", Some("Billing guide"), Some(text));
+    assert_eq!(
+        check("# Billing guide\n\n# 2024-04-01"),
+        Some("different edition date")
+    );
+    assert_eq!(
+        check("# Billing guide\n\nSee the archive.\n\n# 2024-04-01"),
+        None
+    );
+    assert_eq!(check("# Billing guide\n\n## 2024-04-01"), None);
+    assert_eq!(check("# Other policies\n\n# 2024-04-01"), None);
+}
+
+#[test]
+fn date_ranking_preserves_spelling_locations_and_calendar_precision() {
+    let text = "Résumé 1 April 2025 — fees";
+    let mut hits = vec![];
+    for_each_term_span(text, |start, end, key| {
+        if key == "2025-04-01" || key == "fees" {
+            hits.push(&text[start..end]);
+        }
+    });
+    assert_eq!(hits, ["1 April 2025", "fees"]);
+    assert_eq!(tokenize_query_terms("April 1, 2025"), ["2025-04-01"]);
+    assert!(literal_span(text, "2025-04-01").is_none());
+    assert_eq!(
+        conflicting_edition("April 2025 edition", Some("Fees 2025-04"), None),
+        None
+    );
+    assert_eq!(
+        conflicting_edition("April 2025 edition", Some("Fees 2025-05"), None),
+        Some("different edition date")
+    );
+    for query in [
+        "Compare 2025-04-01 and 2025-04-02",
+        "2025 edition",
+        "04/01/2025",
+        "2025-02-29",
+    ] {
+        assert_eq!(
+            conflicting_edition(query, Some("Fees 2024-04-01"), None),
+            None,
+            "{query}"
+        );
+    }
+    assert_eq!(
+        conflicting_edition(
+            "2025-04-01",
+            None,
+            Some("# [Fees](/2024-01-01)\n\nPublished 2024-01-01")
+        ),
+        None
+    );
 }
 
 #[test]

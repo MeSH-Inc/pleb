@@ -2,6 +2,7 @@ pub mod charset;
 mod cmark;
 pub mod data;
 pub mod dom;
+pub(crate) mod edition;
 pub mod feed;
 pub mod focus;
 mod html_markdown;
@@ -296,7 +297,7 @@ pub struct FeedBoundary {
 #[serde(rename_all = "snake_case")]
 pub enum FocusOutcome {
     Ranked,
-    /// The excerpt mentions the requested version but a title names a different one.
+    /// A title or leading heading names a different numbered or dated edition.
     EditionConflict,
     MissingLiteral,
     NoMatch,

@@ -1119,6 +1119,7 @@ mod tests {
             warning: None,
             focus_outcome: None,
             focus_section: None,
+            claim_conflict: None,
             find_result: None,
             content: Some(content),
             resources: Vec::new(),

@@ -1290,6 +1290,14 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
                           <a href=\"/broken-child\">Broken Child</a>\
                           </main></body></html>",
                     ),
+                    "/peer-index" => ok_resp(
+                        "text/html",
+                        br#"<main><h1>Billing</h1><p>Compare the policy manuals.</p>
+                        <p><a href="/peer/one">Refund window</a></p>
+                        <p><a href="/peer/two">Refund window</a></p></main>"#,
+                    ),
+                    "/peer/one" => ok_resp("text/html", b"<h1>Refund window 1 April 2025</h1><p>Claims expire in 14 days. Excludes gift cards.</p>"),
+                    "/peer/two" => ok_resp("text/html", b"<h1>Refund window 2025-04-01</h1><p>Claims expire in 30 days. Excludes transfers.</p>"),
                     "/docs/start" => ok_resp(
                         "text/html",
                         br#"<main><h1>Manual</h1><p><a href="/docs/editions">All policies</a></p></main>"#,
@@ -1649,6 +1657,47 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
         data["urls"],
         json!([format!("{base}/docs/81"), format!("{base}/docs/13")])
     );
+
+    // Peer positions include failures in batches and the seed in crawls.
+    for (name, mut arguments, field) in [
+        (
+            "pleb_fetch",
+            json!({"urls": [format!("{base}/broken-child"), format!("{base}/peer/one"), format!("{base}/peer/two")]}),
+            "items",
+        ),
+        (
+            "pleb_crawl",
+            json!({"url": format!("{base}/peer-index"), "depth": 1, "max_attempts": 3, "max_pages": 3, "robots": "ignore"}),
+            "pages",
+        ),
+    ] {
+        arguments["focus"] = json!("Refund window 2025-04-01");
+        let response = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0", "id": 410, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        )
+        .await;
+        let result = &response["result"];
+        let rows = &result["structuredContent"][field];
+        assert!(rows[0].get("claim_conflict").is_none());
+        for (index, peer) in [(1, 2), (2, 1)] {
+            assert_eq!(
+                rows[index]["claim_conflict"],
+                json!({"peer_index": peer, "kind": "quantity"}),
+                "{response}"
+            );
+            assert_eq!(rows[index]["focus_outcome"], "ranked");
+            assert_eq!(rows[index]["acquired_sha256"].as_str().unwrap().len(), 64);
+        }
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Possible claim conflict"));
+        assert!(text.contains("14 days. Excludes gift cards."));
+        assert!(text.contains("30 days. Excludes transfers."));
+    }
 
     server.abort();
     drop(writer);
