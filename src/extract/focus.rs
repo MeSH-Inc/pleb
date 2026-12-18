@@ -611,8 +611,13 @@ pub(super) fn focused_projection_with_source(
         return Some((text, truncated || content.len() > max_bytes));
     }
 
-    let phrase = priority_phrase(query);
     let (quoted_literals, all_literals) = extract_query_literals(query);
+    // An FAQ can repeat the reader's question verbatim in a preface.
+    // Keep the answer sections eligible unless the user quoted the question.
+    let question_text = query.trim_end().ends_with(['?', '？'])
+        && query_terms.len() > 1
+        && quoted_literals.is_empty();
+    let phrase = priority_phrase(query).filter(|_| !question_text);
     // Score exact preamble hits alongside the headings before dropping context.
     let exact_intro =
         phrase_span_for_mode_with_refs(&preamble, phrase.as_deref(), is_markdown, defined_refs)
@@ -1092,6 +1097,27 @@ pub(super) fn focused_projection_with_source(
         return Some((truncate_for_mode(&prefix, max_bytes, is_markdown).0, true));
     }
 
+    // An immediately subordinate exception qualifies its parent's claim
+    // even when the heading and body share no terms with the question.
+    let mut lost_exception = false;
+    if is_markdown && quoted_literals.is_empty() {
+        for (i, child) in sections.iter().enumerate().skip(1) {
+            if selection.selected[i - 1]
+                && scores[i - 1] > 0.0
+                && !selection.selected[i]
+                && child.level > sections[i - 1].level
+                && matches!(
+                    normalize_heading_label(&child.heading)
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "exception" | "exceptions" | "exclusions" | "exemptions"
+                )
+            {
+                lost_exception |= !selection.try_add(&[i], None, max_bytes);
+            }
+        }
+    }
+
     // Preserve the source layout when selection kept the entire document.
     if selection.selected.iter().all(|&selected| selected)
         && !omitted_preamble
@@ -1107,6 +1133,7 @@ pub(super) fn focused_projection_with_source(
     let (rendered, repaired) = selection.render(preamble, &sections, &overrides, is_markdown);
     if fits_safely(&rendered, max_bytes, is_markdown) {
         let truncated = repaired
+            || lost_exception
             || lost_preamble
             || scores.iter().enumerate().any(|(idx, &score)| {
                 score > 0.0
@@ -1985,7 +2012,14 @@ fn conflicting_edition(
         if heading.level != 1 {
             return None;
         }
-        conflict(&normalize_heading_label(&heading.label))
+        conflict(&normalize_heading_label(&heading.label)).or_else(|| {
+            let intro = body[heading.end..].trim_start_matches(['\n', '\r']);
+            let first = intro.split("\n\n").next()?;
+            if first.starts_with(char::is_whitespace) || first.contains('\n') {
+                return None;
+            }
+            super::edition::declared_version(first).and_then(conflict)
+        })
     })
 }
 
@@ -6488,6 +6522,31 @@ fn collapsed_headings_are_not_literal_evidence() {
         false,
     );
     assert_eq!(doc.focus_outcome, Some(super::FocusOutcome::MissingLiteral));
+}
+
+#[test]
+fn standalone_edition_is_not_a_reference_to_another_release() {
+    let check = |label: &str| {
+        conflicting_edition(
+            "Locker reservations v3.2",
+            None,
+            Some(&format!(
+                "# Locker reservations\n\n{label}\n\nSee v3.2 for current rules."
+            )),
+        )
+    };
+    for label in ["Edition v3.1", "Version: v3.1", "Applies to v3.1 only."] {
+        assert_eq!(check(label), Some("different version"), "{label}");
+    }
+    for label in [
+        "Edition v3.2",
+        "Updated from v3.1.",
+        "See v3.1.",
+        "Version v3.1 to v3.2",
+        "    Edition v3.1",
+    ] {
+        assert_eq!(check(label), None, "{label}");
+    }
 }
 
 #[test]

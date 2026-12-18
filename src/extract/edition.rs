@@ -20,6 +20,27 @@ pub(super) fn versions(text: &str) -> impl Iterator<Item = &str> {
         .filter(|s| numbered_version(s))
 }
 
+/// Only an explicit, self-contained edition declaration. A reference to
+/// the newer rules in ordinary prose cannot identify this page's edition.
+pub(super) fn declared_version(text: &str) -> Option<&str> {
+    let trimmed = text.trim().trim_end_matches('.');
+    let mut words = trimmed.split_whitespace();
+    let label = words.next()?.trim_end_matches(':');
+    let version = if label.eq_ignore_ascii_case("edition") || label.eq_ignore_ascii_case("version")
+    {
+        words.next()?
+    } else if label.eq_ignore_ascii_case("applies") && words.next()?.eq_ignore_ascii_case("to") {
+        let version = words.next()?;
+        if !words.next()?.eq_ignore_ascii_case("only") {
+            return None;
+        }
+        version
+    } else {
+        return None;
+    };
+    (words.next().is_none() && numbered_version(version)).then_some(version)
+}
+
 /// A comparable trailing version on an otherwise identical inventory
 /// label. A URL path or a bare number is never a version declaration.
 pub(crate) fn inventory_version(label: &str) -> Option<(&str, Vec<u32>)> {

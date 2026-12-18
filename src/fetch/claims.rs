@@ -238,6 +238,65 @@ mod tests {
     }
 
     #[test]
+    fn scoped_claims_preserve_qualifiers_and_original_bytes() {
+        for (a, b, conflict) in [
+            (
+                "For morning sessions only.\n\nMembers may book.",
+                "For night sessions only.\n\nMembers cannot book.",
+                false,
+            ),
+            (
+                "Edition v1.0\n\nMembers may book.",
+                "Edition v2.0\n\nMembers cannot book.",
+                false,
+            ),
+            (
+                "Reservations expire after 36 hours. Only for paid bookings.",
+                "Reservations expire after 12 hours. Only for free bookings.",
+                false,
+            ),
+            (
+                "Reservations expire after 36 hours. Only for paid bookings.",
+                "Reservations expire after 12 hours. Only for paid bookings.",
+                true,
+            ),
+            (
+                "Tier 2 members may book.",
+                "Tier 3 members cannot book.",
+                false,
+            ),
+            (
+                "Tier 2 members may book.",
+                "Tier 2 members cannot book.",
+                true,
+            ),
+            ("Members may book.", "Members can’t book.", true),
+            ("Members may book.", "Members **cannot** book.", true),
+            ("Members may book.", "Members ~~cannot~~ book.", false),
+        ] {
+            let first = format!("# Studio booking\n\n{a}");
+            let second = format!("# Studio booking\n\n{b}");
+            let flags = compare(
+                [
+                    (0, "https://a.example/p", first.as_str(), None),
+                    (1, "https://b.example/p", second.as_str(), None),
+                ]
+                .into_iter(),
+            );
+            assert_eq!(flags.len(), if conflict { 2 } else { 0 }, "{a} vs {b}");
+            if conflict {
+                assert_eq!(flags[&0].span, flags[&1].peer_span);
+                let [start, end] = flags[&1].span;
+                assert_eq!(
+                    &second[start..end],
+                    b.split_once(". ")
+                        .map_or(b, |(part, _)| &b[..part.len() + 1])
+                );
+            }
+        }
+    }
+
+    #[test]
     fn permission_synonyms_and_thresholds_keep_units_and_operators() {
         for (a, b, kind) in [
             (

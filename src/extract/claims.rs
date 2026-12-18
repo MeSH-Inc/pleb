@@ -40,7 +40,9 @@ fn starts(text: &str, cues: &[&str]) -> bool {
 }
 
 pub(super) fn scope_label(text: &str) -> bool {
-    text.ends_with(':') && starts(text, &["for ", "if ", "when ", "unless ", "only "])
+    (text.ends_with(':') && starts(text, &["for ", "if ", "when ", "unless ", "only "]))
+        || (starts(text, &["for "]) && text.to_ascii_lowercase().ends_with(" only."))
+        || edition::declared_version(text).is_some()
 }
 
 pub(super) fn caveat(text: &str) -> bool {
@@ -123,10 +125,15 @@ fn relation(text: &str) -> Option<Comparison> {
             u64::from(value),
         )
     };
-    if text.bytes().any(|c| c.is_ascii_digit()) {
+    let permission = permission(text);
+    // A number in the subject identifies the group. Keep it in the key
+    // instead of treating "Tier 2 members" as a numeric limit.
+    if text.bytes().any(|c| c.is_ascii_digit())
+        && permission.is_none_or(|(_, action, _)| action.bytes().any(|c| c.is_ascii_digit()))
+    {
         return quantity(text);
     }
-    if let Some((subject, action, allowed)) = permission(text) {
+    if let Some((subject, action, allowed)) = permission {
         if allowed {
             for (gate, relation, included) in [
                 (" only with ", "with", true),
@@ -426,25 +433,47 @@ pub(crate) fn visit(content: &str, title: Option<&str>, mut emit: impl FnMut(Ass
             let source = &raw[sentence.clone()];
             if source.len() > 2048
                 || !source.starts_with(char::is_alphabetic)
-                || source.contains(['[', ']', '`', '<', '>', '?', '|', '~', '*', ';', ':', '"'])
+                || source.contains(['[', ']', '`', '<', '>', '?', '|', '~', ';', ':', '"'])
             {
                 continue;
             }
-            let lower = source
+            let visible = if source.contains('*') {
+                let text = focus::markdown_visible_text_cow(source);
+                if text.contains('*') {
+                    continue;
+                }
+                text
+            } else {
+                std::borrow::Cow::Borrowed(source)
+            };
+            let lower = visible
                 .trim_end_matches('.')
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
+                .replace('’', "'")
                 .to_lowercase();
             let (clause, guard) = scope(&lower);
             let Some((kind, subject, predicate, value)) = relation(clause) else {
                 continue;
             };
             let mut context = format!("{lead}\n{guard}\n");
-            if sentence.end == raw.len() {
+            let rest = raw[sentence.end..].trim_start();
+            if rest.is_empty() {
                 if let Some(extra) = next {
                     context.push_str(extra);
                 }
+            } else if starts(
+                rest,
+                &[
+                    "only for ",
+                    "only if ",
+                    "only when ",
+                    "unless ",
+                    "provided that ",
+                ],
+            ) {
+                context.push_str(rest);
             }
             emit(Assertion {
                 key: Key {
