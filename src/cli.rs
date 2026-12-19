@@ -99,6 +99,9 @@ impl Parser for Cli {
             args.push(arg);
         }
         let mut matches = cmd.try_get_matches_from_mut(args)?;
+        let explicit_robots = matches.subcommand_matches("fetch").is_some_and(|sub| {
+            sub.value_source("robots") == Some(clap::parser::ValueSource::CommandLine)
+        });
         let cli = Self::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut cmd))?;
         if cli.global.json
             && matches!(&cli.command, Command::Fetch {command_line,..} if command_line.jsonl)
@@ -106,6 +109,22 @@ impl Parser for Cli {
             return Err(cmd.error(
                 clap::error::ErrorKind::ArgumentConflict,
                 "the argument '--json' cannot be used with '--jsonl'",
+            ));
+        }
+        if explicit_robots
+            && matches!(
+                &cli.command,
+                Command::Fetch {
+                    command_line,
+                    arguments,
+                    ..
+                } if command_line.save_evidence.is_some()
+                    && arguments.acquisition.robots == crate::policy::RobotsPolicy::Ignore
+            )
+        {
+            return Err(cmd.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--save-evidence enforces robots.txt (cannot use --robots ignore)",
             ));
         }
         Ok(cli)

@@ -813,11 +813,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         "--save-evidence requires anonymous HTTP capture (cannot use --render cef or --render cdp)",
                     ));
                 }
-                if !respect_robots {
-                    return Err(CliError::invalid_input(
-                        "--save-evidence enforces robots.txt (cannot use --robots ignore)",
-                    ));
-                }
                 if opts.source == pleb::policy::SourceMode::Literal {
                     return Err(CliError::invalid_input(
                         "--save-evidence requires default source acquisition (cannot use --source literal)",

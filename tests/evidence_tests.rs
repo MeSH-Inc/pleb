@@ -3826,6 +3826,25 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
         let out = plain_command(state).args(&bad_args).output().unwrap();
         assert!(!out.status.success(), "should reject {bad_args:?}");
     }
+    // Omitting `--robots` with `--save-evidence` passes CLI validation (robots is enforced automatically)
+    // and reaches collection lookup cleanly.
+    let missing_col = plain_command(state)
+        .args([
+            "fetch",
+            "--no-daemon",
+            "--save-evidence",
+            "does-not-exist",
+            "--json",
+            "https://example.com",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_col.status.success());
+    let missing_stderr = String::from_utf8_lossy(&missing_col.stderr);
+    assert!(
+        missing_stderr.contains("not_found") && !missing_stderr.contains("robots"),
+        "omitting --robots must not fail robots validation, got stderr: {missing_stderr}"
+    );
 
     server.abort();
 }
