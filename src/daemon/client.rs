@@ -295,6 +295,18 @@ pub fn record_startup_executable_identity() {
     let _ = STARTUP_EXE.get_or_init(capture_startup_exe);
 }
 
+/// Returns the symlink-preserving absolute invocation path of the running `pleb` executable
+/// (e.g. `/opt/homebrew/bin/pleb` instead of a versioned Cellar target), falling back to
+/// `std::env::current_exe()` when `argv[0]` does not resolve to the same binary.
+pub(crate) fn resolve_invocation_binary_path() -> anyhow::Result<PathBuf> {
+    if let Some(snap) = STARTUP_EXE.get_or_init(capture_startup_exe) {
+        if let Some(ref argv0) = snap.argv0_path {
+            return Ok(argv0.clone());
+        }
+    }
+    std::env::current_exe().context("failed to resolve current pleb executable")
+}
+
 fn snapshot_identity_status(
     snap: &StartupExeSnapshot,
     current_exe_now: Option<&Path>,

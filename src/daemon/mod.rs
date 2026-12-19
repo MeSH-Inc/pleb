@@ -12,7 +12,9 @@ pub use client::{
     record_startup_executable_identity, resolve_daemon_executable,
 };
 #[cfg(unix)]
-pub(crate) use client::{daemon_search_http, prepare_override_executable};
+pub(crate) use client::{
+    daemon_search_http, prepare_override_executable, resolve_invocation_binary_path,
+};
 pub use protocol::{
     lock_path, log_path, socket_path, storage_key, DaemonRequest, DaemonResponseHeader,
     DaemonStatus, BUILD_ID, LOCK_NAME, LOG_NAME, MAX_FRAME_BODY_BYTES, MAX_HEADER_LINE_BYTES,

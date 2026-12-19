@@ -537,7 +537,7 @@ pub enum Command {
         /// Claude Code MCP scope (user, local, or project)
         #[arg(long, value_enum, default_value_t = setup::ClaudeScope::User)]
         scope: setup::ClaudeScope,
-        /// Claude Code WebFetch hook mode (redirect, fallback, or none)
+        /// Claude Code WebFetch + WebSearch hook mode (redirect, fallback, or none)
         #[arg(
             long,
             value_enum,
@@ -546,6 +546,15 @@ pub enum Command {
             num_args = 0..=1
         )]
         hooks: setup::HookMode,
+        /// MCP tool profile to register (full: 7 tools, core: 3 tools)
+        #[arg(long, value_enum, default_value_t = McpProfile::Full)]
+        profile: McpProfile,
+        /// Register the MCP server with --public-only enabled
+        #[arg(long)]
+        public_only: bool,
+        /// Print a portable mcpServers JSON config snippet without modifying any host config
+        #[arg(long, conflicts_with_all = ["remove", "dry_run"])]
+        print_mcp_json: bool,
         /// Skip installing or updating the bundled SKILL.md
         #[arg(long)]
         skip_skill: bool,
@@ -801,6 +810,12 @@ pub enum EvidenceAction {
 pub enum HookAction {
     /// Claude Code WebFetch hook adapter (PreToolUse redirect or PostToolUseFailure fallback)
     ClaudeWebfetch {
+        /// Hook mode configured in Claude Code settings
+        #[arg(long, value_enum, default_value_t = setup::HookMode::Redirect)]
+        mode: setup::HookMode,
+    },
+    /// Claude Code WebSearch hook adapter (PreToolUse redirect or PostToolUseFailure fallback)
+    ClaudeWebsearch {
         /// Hook mode configured in Claude Code settings
         #[arg(long, value_enum, default_value_t = setup::HookMode::Redirect)]
         mode: setup::HookMode,

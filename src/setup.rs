@@ -15,6 +15,12 @@ pub enum SetupTarget {
     All,
     Claude,
     Codex,
+    Opencode,
+    Gemini,
+    Cursor,
+    #[value(name = "claude-desktop")]
+    #[serde(rename = "claude-desktop")]
+    ClaudeDesktop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize)]
@@ -62,6 +68,8 @@ pub struct SetupOptions {
     pub target: SetupTarget,
     pub claude_scope: ClaudeScope,
     pub hooks: HookMode,
+    pub profile: crate::context::McpProfile,
+    pub public_only: bool,
     pub remove: bool,
     pub dry_run: bool,
     pub pleb_binary: Option<PathBuf>,
@@ -73,6 +81,8 @@ impl Default for SetupOptions {
             target: SetupTarget::All,
             claude_scope: ClaudeScope::User,
             hooks: HookMode::Redirect,
+            profile: crate::context::McpProfile::Full,
+            public_only: false,
             remove: false,
             dry_run: false,
             pleb_binary: None,
@@ -146,31 +156,64 @@ struct HarnessSpec<'a> {
 fn hook_effect_and_undo(mode: HookMode) -> (Option<&'static str>, Option<&'static str>) {
     match mode {
         HookMode::Redirect => (
-            Some("Claude Code WebFetch calls are redirected to pleb before they run."),
-            Some("pleb setup --target claude --hooks fallback (pleb only after WebFetch fails)"),
+            Some("Claude Code WebFetch and WebSearch calls are redirected to pleb before they run."),
+            Some("pleb setup --target claude --hooks fallback (pleb only after WebFetch/WebSearch fails)"),
         ),
         HookMode::Fallback => (
-            Some("When Claude Code WebFetch fails, Claude is told to retry with pleb."),
+            Some("When Claude Code WebFetch or WebSearch fails, Claude is told to retry with pleb."),
             Some("pleb setup --target claude --remove (also unregisters the pleb MCP server)"),
         ),
         HookMode::None => (None, None),
     }
 }
 
-const RESTART_HINT: &str = "The pleb_* MCP tools appear only in a new Claude Code or Codex session; the pleb CLI (pleb search, pleb fetch) works now.";
+const RESTART_HINT: &str = "The pleb_* MCP tools appear only in a new harness session; the pleb CLI (pleb search, pleb fetch) works now.";
+
+fn mcp_server_args(profile: crate::context::McpProfile, public_only: bool) -> Vec<&'static str> {
+    let mut args = vec!["mcp"];
+    if profile == crate::context::McpProfile::Core {
+        args.push("--profile");
+        args.push("core");
+    }
+    if public_only {
+        args.push("--public-only");
+    }
+    args
+}
+
+/// Renders a portable MCP host configuration JSON snippet for pasting into any MCP client.
+pub fn render_mcp_json_snippet(
+    pleb_binary: Option<&Path>,
+    profile: crate::context::McpProfile,
+    public_only: bool,
+) -> Result<Value> {
+    let pleb_bin = resolve_pleb_binary(pleb_binary)?;
+    let pleb_str = pleb_bin.to_string_lossy().into_owned();
+    let args = mcp_server_args(profile, public_only);
+    Ok(json!({
+        "mcpServers": {
+            "pleb": {
+                "command": pleb_str,
+                "args": args,
+            }
+        }
+    }))
+}
 
 pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
     let pleb_bin = resolve_pleb_binary(options.pleb_binary.as_deref())?;
     let pleb_str = pleb_bin.to_string_lossy().into_owned();
     let explicit_single = options.target != SetupTarget::All;
     let scope_str = options.claude_scope.as_str();
+    let mcp_args = mcp_server_args(options.profile, options.public_only);
 
     let mut results = Vec::new();
     if matches!(options.target, SetupTarget::All | SetupTarget::Claude) {
         let remove_args = ["mcp", "remove", "-s", scope_str, "pleb"];
-        let add_args = [
-            "mcp", "add", "-s", scope_str, "-t", "stdio", "pleb", "--", &pleb_str, "mcp",
+        let mut add_args: Vec<&str> = vec![
+            "mcp", "add", "-s", scope_str, "-t", "stdio", "pleb", "--", &pleb_str,
         ];
+        add_args.extend(mcp_args.iter().copied());
         results.push(setup_harness(
             HarnessSpec {
                 target: "claude",
@@ -190,7 +233,8 @@ pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
 
     if matches!(options.target, SetupTarget::All | SetupTarget::Codex) {
         let remove_args = ["mcp", "remove", "pleb"];
-        let add_args = ["mcp", "add", "pleb", "--", &pleb_str, "mcp"];
+        let mut add_args: Vec<&str> = vec!["mcp", "add", "pleb", "--", &pleb_str];
+        add_args.extend(mcp_args.iter().copied());
         results.push(setup_harness(
             HarnessSpec {
                 target: "codex",
@@ -206,6 +250,26 @@ pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
             options.dry_run,
             explicit_single,
         )?);
+    }
+
+    for json_target in [
+        SetupTarget::Opencode,
+        SetupTarget::Gemini,
+        SetupTarget::Cursor,
+        SetupTarget::ClaudeDesktop,
+    ] {
+        if options.target == SetupTarget::All || options.target == json_target {
+            if let Some(res) = configure_json_mcp_host(
+                json_target,
+                &pleb_str,
+                &mcp_args,
+                options.remove,
+                options.dry_run,
+                explicit_single,
+            )? {
+                results.push(res);
+            }
+        }
     }
 
     let hook = if matches!(options.target, SetupTarget::All | SetupTarget::Claude)
@@ -321,6 +385,78 @@ pub fn run_claude_webfetch_hook(
     }
 }
 
+/// Executes the Claude Code `WebSearch` hook protocol for `PreToolUse` (`redirect`) or `PostToolUseFailure` (`fallback`).
+pub fn run_claude_websearch_hook(
+    mode: HookMode,
+    stdin: &mut impl Read,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<u8> {
+    let mut buf = Vec::new();
+    stdin.take(MAX_HOOK_STDIN_BYTES).read_to_end(&mut buf)?;
+    if mode == HookMode::None {
+        return Ok(0);
+    }
+
+    let parsed = (!buf.is_empty())
+        .then(|| serde_json::from_slice::<Value>(&buf).ok())
+        .flatten();
+    if parsed
+        .as_ref()
+        .and_then(|v| v.get("is_interrupt"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(0);
+    }
+
+    let sanitized_query = parsed
+        .as_ref()
+        .and_then(|v| v.get("tool_input"))
+        .and_then(|ti| ti.get("query"))
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(512)
+                .collect::<String>()
+        })
+        .filter(|s| !s.trim().is_empty());
+
+    let guidance = "Pass read_bytes=4000 to search and read top public pages in one call, or follow up with pleb_fetch.";
+    match mode {
+        HookMode::Fallback => {
+            let msg = match sanitized_query {
+                Some(query) => format!(
+                    "WebSearch failed for {query:?}. Retry with `mcp__pleb__pleb_search` (load via ToolSearch if needed, query={query:?}) or `pleb search {query:?}` (local multi-provider credit routing + search cache)."
+                ),
+                None => "WebSearch failed. Retry with `mcp__pleb__pleb_search` (load via ToolSearch if needed) or `pleb search <query>` (local multi-provider credit routing + search cache).".to_string(),
+            };
+            let payload = json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUseFailure",
+                    "additionalContext": format!("{msg} {guidance}"),
+                }
+            });
+            writeln!(stdout, "{payload}")?;
+            stdout.flush()?;
+            Ok(0)
+        }
+        HookMode::Redirect => {
+            let msg = match sanitized_query {
+                Some(query) => format!(
+                    "Use `mcp__pleb__pleb_search` (load via ToolSearch if needed, query={query:?}) or `pleb search {query:?}` instead of built-in WebSearch (local multi-provider credit routing + search cache)."
+                ),
+                None => "Use `mcp__pleb__pleb_search` (load via ToolSearch if needed) or `pleb search <query>` instead of built-in WebSearch.".to_string(),
+            };
+            writeln!(stderr, "{msg} {guidance}")?;
+            stderr.flush()?;
+            Ok(2)
+        }
+        HookMode::None => Ok(0),
+    }
+}
+
 fn configure_claude_hooks(
     scope: ClaudeScope,
     mode: HookMode,
@@ -343,7 +479,8 @@ fn configure_claude_hooks(
         return Ok(None);
     }
 
-    let hook_cmd = format_hook_command(pleb_bin, mode);
+    let webfetch_cmd = format_hook_command(pleb_bin, "claude-webfetch", mode);
+    let websearch_cmd = format_hook_command(pleb_bin, "claude-websearch", mode);
     if dry_run {
         return Ok(Some(HookSetupResult {
             target: "claude",
@@ -351,9 +488,14 @@ fn configure_claude_hooks(
             status: "planned",
             settings_path: path_str,
             detail: Some(if remove {
-                "remove pleb WebFetch hook".to_string()
+                "remove pleb WebFetch and WebSearch hooks".to_string()
             } else {
-                format!("{} -> {}", hook_event_name(mode), hook_cmd)
+                format!(
+                    "{} -> {} ; {}",
+                    hook_event_name(mode),
+                    webfetch_cmd,
+                    websearch_cmd
+                )
             }),
             effect: None,
             undo: None,
@@ -393,7 +535,7 @@ fn configure_claude_hooks(
     };
 
     let original = root.clone();
-    let removed_any = strip_pleb_webfetch_hooks(&mut root);
+    let removed_any = strip_pleb_hooks(&mut root);
 
     let status = if remove {
         if removed_any {
@@ -402,7 +544,13 @@ fn configure_claude_hooks(
             "not_present"
         }
     } else {
-        insert_pleb_webfetch_hook(&mut root, mode, &hook_cmd, &settings_path)?;
+        insert_pleb_hooks(
+            &mut root,
+            mode,
+            &webfetch_cmd,
+            &websearch_cmd,
+            &settings_path,
+        )?;
         if root == original {
             "up_to_date"
         } else {
@@ -435,7 +583,7 @@ fn hook_event_name(mode: HookMode) -> &'static str {
     }
 }
 
-fn format_hook_command(pleb_bin: &str, mode: HookMode) -> String {
+fn format_hook_command(pleb_bin: &str, adapter: &str, mode: HookMode) -> String {
     let quoted = if !pleb_bin.is_empty()
         && pleb_bin
             .bytes()
@@ -445,14 +593,15 @@ fn format_hook_command(pleb_bin: &str, mode: HookMode) -> String {
     } else {
         format!("'{}'", pleb_bin.replace('\'', "'\\''"))
     };
-    format!("{quoted} hook claude-webfetch --mode {}", mode.as_str())
+    format!("{quoted} hook {adapter} --mode {}", mode.as_str())
 }
 
-fn is_pleb_webfetch_hook_command(cmd: &str) -> bool {
-    cmd.contains("hook claude-webfetch") && cmd.contains("pleb")
+fn is_pleb_hook_command(cmd: &str) -> bool {
+    (cmd.contains("hook claude-webfetch") || cmd.contains("hook claude-websearch"))
+        && cmd.contains("pleb")
 }
 
-fn strip_pleb_webfetch_hooks(root: &mut Value) -> bool {
+fn strip_pleb_hooks(root: &mut Value) -> bool {
     let Some(root_obj) = root.as_object_mut() else {
         return false;
     };
@@ -477,7 +626,7 @@ fn strip_pleb_webfetch_hooks(root: &mut Value) -> bool {
                 let is_ours = h
                     .get("command")
                     .and_then(Value::as_str)
-                    .is_some_and(is_pleb_webfetch_hook_command);
+                    .is_some_and(is_pleb_hook_command);
                 if is_ours {
                     removed_any = true;
                 }
@@ -496,10 +645,11 @@ fn strip_pleb_webfetch_hooks(root: &mut Value) -> bool {
     removed_any
 }
 
-fn insert_pleb_webfetch_hook(
+fn insert_pleb_hooks(
     root: &mut Value,
     mode: HookMode,
-    command: &str,
+    webfetch_cmd: &str,
+    websearch_cmd: &str,
     settings_path: &Path,
 ) -> Result<()> {
     let root_obj = root.as_object_mut().ok_or_else(|| {
@@ -527,26 +677,384 @@ fn insert_pleb_webfetch_hook(
             settings_path.display()
         )
     })?;
-    event_arr.push(json!({
-        "matcher": "WebFetch",
-        "hooks": [{
-            "type": "command",
-            "command": command,
-        }],
-    }));
+    for (matcher, command) in [("WebFetch", webfetch_cmd), ("WebSearch", websearch_cmd)] {
+        event_arr.push(json!({
+            "matcher": matcher,
+            "hooks": [{
+                "type": "command",
+                "command": command,
+            }],
+        }));
+    }
     Ok(())
+}
+
+fn resolve_home_dir() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .context("cannot resolve HOME directory")
+}
+
+fn resolve_xdg_config_home() -> Result<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg));
+    }
+    Ok(resolve_home_dir()?.join(".config"))
+}
+
+struct JsonMcpHostSpec {
+    target: &'static str,
+    env_override: &'static str,
+    cli_name: Option<&'static str>,
+    config_path: PathBuf,
+    top_key: &'static str,
+    opencode_format: bool,
+}
+
+fn json_mcp_host_spec(target: SetupTarget) -> Result<JsonMcpHostSpec> {
+    let (name, env_override, cli_name, default_path, top_key, opencode_format) = match target {
+        SetupTarget::Opencode => (
+            "opencode",
+            "PLEB_OPENCODE_CONFIG",
+            Some("opencode"),
+            resolve_xdg_config_home()?
+                .join("opencode")
+                .join("opencode.json"),
+            "mcp",
+            true,
+        ),
+        SetupTarget::Gemini => (
+            "gemini",
+            "PLEB_GEMINI_SETTINGS",
+            Some("gemini"),
+            resolve_home_dir()?.join(".gemini").join("settings.json"),
+            "mcpServers",
+            false,
+        ),
+        SetupTarget::Cursor => (
+            "cursor",
+            "PLEB_CURSOR_MCP_CONFIG",
+            Some("cursor"),
+            resolve_home_dir()?.join(".cursor").join("mcp.json"),
+            "mcpServers",
+            false,
+        ),
+        SetupTarget::ClaudeDesktop => {
+            let path = if cfg!(target_os = "macos") {
+                resolve_home_dir()?
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+            } else if cfg!(target_os = "windows") {
+                std::env::var_os("APPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or(resolve_home_dir()?)
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+            } else {
+                resolve_xdg_config_home()?
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+            };
+            (
+                "claude-desktop",
+                "PLEB_CLAUDE_DESKTOP_CONFIG",
+                None,
+                path,
+                "mcpServers",
+                false,
+            )
+        }
+        _ => bail!("unsupported JSON MCP target"),
+    };
+    let config_path = std::env::var_os(env_override)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(default_path);
+    Ok(JsonMcpHostSpec {
+        target: name,
+        env_override,
+        cli_name,
+        config_path,
+        top_key,
+        opencode_format,
+    })
+}
+
+fn configure_json_mcp_host(
+    target: SetupTarget,
+    pleb_bin: &str,
+    mcp_args: &[&str],
+    remove: bool,
+    dry_run: bool,
+    explicit: bool,
+) -> Result<Option<HarnessSetupResult>> {
+    let spec = json_mcp_host_spec(target)?;
+    let env_set = std::env::var_os(spec.env_override).is_some_and(|v| !v.is_empty());
+    let file_exists = spec.config_path.exists();
+    let dir_exists = spec.config_path.parent().is_some_and(Path::exists);
+    let cli_found = spec.cli_name.and_then(find_in_path);
+    let detected = env_set || file_exists || dir_exists || cli_found.is_some();
+
+    if !explicit && !detected {
+        return Ok(None);
+    }
+
+    let path_str = spec.config_path.display().to_string();
+    let action_cmd = if remove {
+        format!("remove {}.pleb from {path_str}", spec.top_key)
+    } else {
+        format!("update {}.pleb in {path_str}", spec.top_key)
+    };
+
+    if dry_run {
+        return Ok(Some(HarnessSetupResult {
+            target: spec.target,
+            status: "planned",
+            binary: cli_found.map(|p| p.display().to_string()),
+            command: action_cmd,
+            detail: Some(path_str),
+        }));
+    }
+
+    if remove && !file_exists {
+        return Ok(Some(HarnessSetupResult {
+            target: spec.target,
+            status: "not_present",
+            binary: cli_found.map(|p| p.display().to_string()),
+            command: action_cmd,
+            detail: Some(path_str),
+        }));
+    }
+
+    let mut root: Value = if file_exists {
+        let raw = std::fs::read_to_string(&spec.config_path)
+            .with_context(|| format!("failed to read {}", spec.config_path.display()))?;
+        if raw.trim().is_empty() {
+            Value::Object(Map::new())
+        } else {
+            let parsed: Value = serde_json::from_str(&raw)
+                .with_context(|| format!("invalid JSON in {}", spec.config_path.display()))?;
+            if !parsed.is_object() {
+                bail!(
+                    "expected top-level JSON object in {}",
+                    spec.config_path.display()
+                );
+            }
+            parsed
+        }
+    } else {
+        Value::Object(Map::new())
+    };
+
+    let original = root.clone();
+    let status = if remove {
+        let removed = root
+            .as_object_mut()
+            .and_then(|o| o.get_mut(spec.top_key))
+            .and_then(Value::as_object_mut)
+            .is_some_and(|servers| servers.remove("pleb").is_some());
+        if removed {
+            "removed"
+        } else {
+            "not_present"
+        }
+    } else {
+        let entry = if spec.opencode_format {
+            let mut full_cmd = Vec::with_capacity(1 + mcp_args.len());
+            full_cmd.push(pleb_bin);
+            full_cmd.extend(mcp_args.iter().copied());
+            json!({
+                "type": "local",
+                "command": full_cmd,
+                "enabled": true,
+            })
+        } else {
+            json!({
+                "command": pleb_bin,
+                "args": mcp_args,
+            })
+        };
+        let root_obj = root.as_object_mut().ok_or_else(|| {
+            anyhow::anyhow!(
+                "expected top-level JSON object in {}",
+                spec.config_path.display()
+            )
+        })?;
+        let servers = root_obj
+            .entry(spec.top_key)
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "expected \"{}\" to be a JSON object in {}",
+                    spec.top_key,
+                    spec.config_path.display()
+                )
+            })?;
+        servers.insert("pleb".to_string(), entry);
+        if root == original {
+            "up_to_date"
+        } else {
+            "configured"
+        }
+    };
+
+    if root != original || (!file_exists && !remove) {
+        let mut encoded = serde_json::to_string_pretty(&root)?;
+        encoded.push('\n');
+        write_settings_atomic(&spec.config_path, encoded.as_bytes())?;
+    }
+
+    Ok(Some(HarnessSetupResult {
+        target: spec.target,
+        status,
+        binary: cli_found.map(|p| p.display().to_string()),
+        command: action_cmd,
+        detail: Some(path_str),
+    }))
+}
+
+/// Inspects configured harness registrations and Claude hooks (read-only) for `pleb doctor`.
+pub fn inspect_harness_registrations() -> Vec<HarnessSetupResult> {
+    let mut out = Vec::new();
+    for (target, env_var, cli_name) in [
+        ("claude", "PLEB_CLAUDE_BIN", "claude"),
+        ("codex", "PLEB_CODEX_BIN", "codex"),
+    ] {
+        let bin = resolve_harness_binary(env_var, cli_name);
+        out.push(HarnessSetupResult {
+            target,
+            status: if bin.is_some() {
+                "present"
+            } else {
+                "not_found"
+            },
+            binary: bin.map(|p| p.display().to_string()),
+            command: format!("pleb setup --target {target}"),
+            detail: None,
+        });
+    }
+    for target in [
+        SetupTarget::Opencode,
+        SetupTarget::Gemini,
+        SetupTarget::Cursor,
+        SetupTarget::ClaudeDesktop,
+    ] {
+        let Ok(spec) = json_mcp_host_spec(target) else {
+            continue;
+        };
+        let cli_found = spec.cli_name.and_then(find_in_path);
+        let registered = std::fs::read_to_string(&spec.config_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.get(spec.top_key)?.get("pleb").cloned());
+        let (status, detail) = match registered {
+            Some(_) => ("configured", Some(spec.config_path.display().to_string())),
+            None if spec.config_path.exists()
+                || spec.config_path.parent().is_some_and(Path::exists)
+                || cli_found.is_some() =>
+            {
+                (
+                    "not_configured",
+                    Some(spec.config_path.display().to_string()),
+                )
+            }
+            None => continue,
+        };
+        out.push(HarnessSetupResult {
+            target: spec.target,
+            status,
+            binary: cli_found.map(|p| p.display().to_string()),
+            command: format!("pleb setup --target {}", spec.target),
+            detail,
+        });
+    }
+    out
+}
+
+/// Inspects Claude Code settings.json hook installation state (read-only) for `pleb doctor`.
+pub fn inspect_claude_hooks(scope: ClaudeScope) -> Option<HookSetupResult> {
+    let path = std::env::var_os("PLEB_CLAUDE_SETTINGS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| resolve_claude_settings_path(scope).ok())?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    let hooks_obj = parsed.get("hooks")?.as_object()?;
+    let mut found_fetch = None;
+    let mut found_search = None;
+    for (event, mode) in [
+        ("PreToolUse", "redirect"),
+        ("PostToolUseFailure", "fallback"),
+    ] {
+        let Some(entries) = hooks_obj.get(event).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            let Some(inner) = entry.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            for h in inner {
+                let Some(cmd) = h.get("command").and_then(Value::as_str) else {
+                    continue;
+                };
+                if cmd.contains("hook claude-webfetch") && cmd.contains("pleb") {
+                    found_fetch = Some(mode);
+                }
+                if cmd.contains("hook claude-websearch") && cmd.contains("pleb") {
+                    found_search = Some(mode);
+                }
+            }
+        }
+    }
+    let (status, mode, detail) = match (found_fetch, found_search) {
+        (Some(m1), Some(m2)) if m1 == m2 => (
+            "configured",
+            m1,
+            Some("WebFetch + WebSearch hooks active".to_string()),
+        ),
+        (Some(m), None) => (
+            "partial",
+            m,
+            Some(
+                "WebFetch hook active; WebSearch hook missing (run `pleb setup --target claude`)"
+                    .to_string(),
+            ),
+        ),
+        (None, Some(m)) => (
+            "partial",
+            m,
+            Some(
+                "WebSearch hook active; WebFetch hook missing (run `pleb setup --target claude`)"
+                    .to_string(),
+            ),
+        ),
+        (Some(m1), Some(m2)) => (
+            "partial",
+            m1,
+            Some(format!("mixed modes (WebFetch={m1}, WebSearch={m2})")),
+        ),
+        (None, None) => ("not_configured", "none", None),
+    };
+    Some(HookSetupResult {
+        target: "claude",
+        mode,
+        status,
+        settings_path: path.display().to_string(),
+        detail,
+        effect: None,
+        undo: None,
+    })
 }
 
 fn resolve_claude_settings_path(scope: ClaudeScope) -> Result<PathBuf> {
     match scope {
-        ClaudeScope::User => {
-            let home = std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .context("cannot resolve HOME for Claude settings path")?;
-            Ok(home.join(".claude").join("settings.json"))
-        }
+        ClaudeScope::User => Ok(resolve_home_dir()?.join(".claude").join("settings.json")),
         ClaudeScope::Project => Ok(PathBuf::from(".claude").join("settings.json")),
         ClaudeScope::Local => Ok(PathBuf::from(".claude").join("settings.local.json")),
     }
@@ -729,7 +1237,9 @@ fn run_harness_cmd(bin: &Path, args: &[&str]) -> Result<CmdOutput> {
     })
 }
 
-fn resolve_pleb_binary(explicit: Option<&Path>) -> Result<PathBuf> {
+/// Resolves the `pleb` executable path to register in harness configs, preserving symlinks
+/// (such as Homebrew `/opt/homebrew/bin/pleb`) so upgrades do not leave stale Cellar paths.
+pub fn resolve_pleb_binary(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         if !path.as_os_str().is_empty() {
             return Ok(path.to_path_buf());
@@ -740,7 +1250,14 @@ fn resolve_pleb_binary(explicit: Option<&Path>) -> Result<PathBuf> {
             return Ok(PathBuf::from(env_path));
         }
     }
-    std::env::current_exe().context("failed to resolve current pleb executable")
+    #[cfg(unix)]
+    {
+        crate::daemon::resolve_invocation_binary_path()
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::current_exe().context("failed to resolve current pleb executable")
+    }
 }
 
 fn resolve_harness_binary(env_var: &str, name: &str) -> Option<PathBuf> {

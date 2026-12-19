@@ -296,15 +296,28 @@ fn try_run_sync(cli: Cli) -> MainDispatch {
             target,
             scope,
             hooks,
+            profile,
+            public_only,
+            print_mcp_json,
             skip_skill,
             force,
             remove,
             dry_run,
         } => MainDispatch::Done((|| {
+            if print_mcp_json {
+                let snippet = setup::render_mcp_json_snippet(None, profile, public_only)
+                    .map_err(|e| CliError::runtime("setup_error", e))?;
+                let rendered = serde_json::to_string_pretty(&snippet)
+                    .map_err(|e| CliError::runtime("serialization_error", e))?;
+                println!("{rendered}");
+                return Ok(ExitCode::SUCCESS);
+            }
             let opts = setup::SetupOptions {
                 target,
                 claude_scope: scope,
                 hooks,
+                profile,
+                public_only,
                 remove,
                 dry_run,
                 pleb_binary: None,
@@ -344,6 +357,15 @@ fn try_run_sync(cli: Cli) -> MainDispatch {
                 let mut stderr = std::io::stderr().lock();
                 let code =
                     setup::run_claude_webfetch_hook(mode, &mut stdin, &mut stdout, &mut stderr)
+                        .map_err(|e| CliError::runtime("hook_error", e))?;
+                Ok(ExitCode::from(code))
+            }
+            HookAction::ClaudeWebsearch { mode } => {
+                let mut stdin = std::io::stdin().lock();
+                let mut stdout = std::io::stdout().lock();
+                let mut stderr = std::io::stderr().lock();
+                let code =
+                    setup::run_claude_websearch_hook(mode, &mut stdin, &mut stdout, &mut stderr)
                         .map_err(|e| CliError::runtime("hook_error", e))?;
                 Ok(ExitCode::from(code))
             }

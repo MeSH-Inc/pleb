@@ -1143,10 +1143,15 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
         1
     );
     let pre_entries = after_redir["hooks"]["PreToolUse"].as_array().unwrap();
-    assert_eq!(pre_entries.len(), 2);
+    assert_eq!(pre_entries.len(), 3);
     assert_eq!(
         pre_entries[1]["hooks"][0]["command"],
         "/fake/bin/pleb hook claude-webfetch --mode redirect"
+    );
+    assert_eq!(pre_entries[2]["matcher"], "WebSearch");
+    assert_eq!(
+        pre_entries[2]["hooks"][0]["command"],
+        "/fake/bin/pleb hook claude-websearch --mode redirect"
     );
 
     // 1b. Human-readable setup output explains --hooks redirect effect and exact undo commands.
@@ -1241,10 +1246,15 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
     assert_eq!(after_fb["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
     let post_entries = after_fb["hooks"]["PostToolUseFailure"].as_array().unwrap();
-    assert_eq!(post_entries.len(), 2);
+    assert_eq!(post_entries.len(), 3);
     assert_eq!(
         post_entries[1]["hooks"][0]["command"],
         "/fake/bin/pleb hook claude-webfetch --mode fallback"
+    );
+    assert_eq!(post_entries[2]["matcher"], "WebSearch");
+    assert_eq!(
+        post_entries[2]["hooks"][0]["command"],
+        "/fake/bin/pleb hook claude-websearch --mode fallback"
     );
 
     // 4. `--remove` strips only pleb's hook and leaves unrelated settings/hooks intact.
@@ -1317,6 +1327,51 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     let redir_err = String::from_utf8_lossy(&redir_hook_out.stderr);
     assert!(redir_err.contains("pleb_fetch"));
     assert!(redir_err.contains("https://docs.example.com/b"));
+
+    // 5b. WebSearch hook adapter forwards tool_input.query in both fallback and redirect modes.
+    let mut ws_fb = Command::new(pleb_bin)
+        .args(["hook", "claude-websearch", "--mode", "fallback"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ws_fb
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"tool_name":"WebSearch","tool_input":{"query":"tokio select cancel safety"}}"#,
+        )
+        .await
+        .unwrap();
+    let ws_fb_out = ws_fb.wait_with_output().await.unwrap();
+    assert_eq!(ws_fb_out.status.code(), Some(0));
+    let ws_fb_json: Value = serde_json::from_slice(&ws_fb_out.stdout).unwrap();
+    let ws_ctx = ws_fb_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ws_ctx.contains("pleb_search") && ws_ctx.contains("tokio select cancel safety"));
+
+    let mut ws_redir = Command::new(pleb_bin)
+        .args(["hook", "claude-websearch", "--mode", "redirect"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ws_redir
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"tool_name":"WebSearch","tool_input":{"query":"rust async trait"}}"#)
+        .await
+        .unwrap();
+    let ws_redir_out = ws_redir.wait_with_output().await.unwrap();
+    assert_eq!(ws_redir_out.status.code(), Some(2));
+    assert!(ws_redir_out.stdout.is_empty());
+    let ws_redir_err = String::from_utf8_lossy(&ws_redir_out.stderr);
+    assert!(ws_redir_err.contains("pleb_search") && ws_redir_err.contains("rust async trait"));
 
     // 6. CLI `pleb auth init-web-bot-auth --json` emits public directory JSON without private key d.
     let wba_out = Command::new(pleb_bin)
@@ -3134,6 +3189,198 @@ async fn structured_mcp_keeps_failed_batch_positions_and_discovery() {
             }
             "pleb_map" => assert_eq!(result["content"], json!([])),
             _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn setup_supports_json_mcp_hosts_profile_public_only_snippet_and_symlink_binary() {
+    let work = TempStateDir::new();
+    let fake_home = work.path().join("home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let state_dir = work.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+
+    // 1. Symlink-preserving binary resolution + --print-mcp-json + --profile core --public-only.
+    let bin_dir = work.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let symlink_pleb = bin_dir.join("pleb");
+    std::os::unix::fs::symlink(pleb_bin, &symlink_pleb).unwrap();
+    let snippet_out = Command::new(&symlink_pleb)
+        .env("HOME", &fake_home)
+        .env_remove("PLEB_SETUP_BINARY")
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args([
+            "setup",
+            "--print-mcp-json",
+            "--profile",
+            "core",
+            "--public-only",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        snippet_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&snippet_out.stderr)
+    );
+    let snippet: Value = serde_json::from_slice(&snippet_out.stdout).unwrap();
+    assert_eq!(
+        snippet["mcpServers"]["pleb"]["command"],
+        symlink_pleb.display().to_string(),
+        "must preserve symlink path rather than dereferencing: {snippet}"
+    );
+    assert_eq!(
+        snippet["mcpServers"]["pleb"]["args"],
+        json!(["mcp", "--profile", "core", "--public-only"])
+    );
+
+    // 2. Native atomic JSON writers for opencode, gemini, cursor, claude-desktop preserve sibling keys.
+    let opencode_cfg = work.path().join("opencode/opencode.json");
+    let gemini_cfg = work.path().join("gemini/settings.json");
+    let cursor_cfg = work.path().join("cursor/mcp.json");
+    let desktop_cfg = work
+        .path()
+        .join("claude-desktop/claude_desktop_config.json");
+    for (p, seed) in [
+        (
+            &opencode_cfg,
+            json!({"$schema":"https://opencode.ai/config.json","mcp":{"other":{"type":"local","command":["foo"],"enabled":true}}}),
+        ),
+        (
+            &gemini_cfg,
+            json!({"theme":"dark","mcpServers":{"other":{"command":"bar","args":[]}}}),
+        ),
+        (
+            &cursor_cfg,
+            json!({"mcpServers":{"existing":{"command":"baz"}}}),
+        ),
+        (&desktop_cfg, json!({"globalShortcut":"Cmd+K"})),
+    ] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, serde_json::to_string_pretty(&seed).unwrap()).unwrap();
+    }
+
+    for (target, env_key, cfg_path, top_key) in [
+        ("opencode", "PLEB_OPENCODE_CONFIG", &opencode_cfg, "mcp"),
+        ("gemini", "PLEB_GEMINI_SETTINGS", &gemini_cfg, "mcpServers"),
+        (
+            "cursor",
+            "PLEB_CURSOR_MCP_CONFIG",
+            &cursor_cfg,
+            "mcpServers",
+        ),
+        (
+            "claude-desktop",
+            "PLEB_CLAUDE_DESKTOP_CONFIG",
+            &desktop_cfg,
+            "mcpServers",
+        ),
+    ] {
+        let out = Command::new(pleb_bin)
+            .env("HOME", &fake_home)
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env("PLEB_SETUP_BINARY", "/opt/homebrew/bin/pleb")
+            .env(env_key, cfg_path)
+            .args(["--state-dir"])
+            .arg(&state_dir)
+            .args([
+                "--json",
+                "setup",
+                "--target",
+                target,
+                "--profile",
+                "core",
+                "--public-only",
+                "--skip-skill",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "target {target} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["results"][0]["target"], target);
+        assert_eq!(parsed["results"][0]["status"], "configured");
+
+        let disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg_path).unwrap()).unwrap();
+        if target == "opencode" {
+            assert_eq!(disk["mcp"]["other"]["type"], "local");
+            assert_eq!(disk["mcp"]["pleb"]["type"], "local");
+            assert_eq!(disk["mcp"]["pleb"]["enabled"], true);
+            assert_eq!(
+                disk["mcp"]["pleb"]["command"],
+                json!([
+                    "/opt/homebrew/bin/pleb",
+                    "mcp",
+                    "--profile",
+                    "core",
+                    "--public-only"
+                ])
+            );
+        } else {
+            assert_eq!(disk[top_key]["pleb"]["command"], "/opt/homebrew/bin/pleb");
+            assert_eq!(
+                disk[top_key]["pleb"]["args"],
+                json!(["mcp", "--profile", "core", "--public-only"])
+            );
+        }
+
+        // Repeat is idempotent (up_to_date).
+        let again = Command::new(pleb_bin)
+            .env("HOME", &fake_home)
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env("PLEB_SETUP_BINARY", "/opt/homebrew/bin/pleb")
+            .env(env_key, cfg_path)
+            .args(["--state-dir"])
+            .arg(&state_dir)
+            .args([
+                "--json",
+                "setup",
+                "--target",
+                target,
+                "--profile",
+                "core",
+                "--public-only",
+                "--skip-skill",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(again.status.success());
+        let again_json: Value = serde_json::from_slice(&again.stdout).unwrap();
+        assert_eq!(again_json["results"][0]["status"], "up_to_date");
+
+        // --remove removes only pleb while keeping sibling servers and top-level keys.
+        let rem = Command::new(pleb_bin)
+            .env("HOME", &fake_home)
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env(env_key, cfg_path)
+            .args(["--state-dir"])
+            .arg(&state_dir)
+            .args(["--json", "setup", "--target", target, "--remove"])
+            .output()
+            .await
+            .unwrap();
+        assert!(rem.status.success());
+        let rem_json: Value = serde_json::from_slice(&rem.stdout).unwrap();
+        assert_eq!(rem_json["results"][0]["status"], "removed");
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg_path).unwrap()).unwrap();
+        assert!(after[top_key].get("pleb").is_none());
+        if target == "gemini" {
+            assert_eq!(after["theme"], "dark");
+            assert_eq!(after["mcpServers"]["other"]["command"], "bar");
         }
     }
 }

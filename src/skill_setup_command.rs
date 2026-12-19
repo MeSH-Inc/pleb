@@ -54,6 +54,15 @@ pub(crate) fn resolve_setup_skill_targets(
         setup::SetupTarget::All => resolve_skill_install_targets(None),
         setup::SetupTarget::Claude => Ok(vec![resolve_home_dir()?.join(".claude/skills/pleb")]),
         setup::SetupTarget::Codex => Ok(vec![resolve_codex_skill_target()?]),
+        setup::SetupTarget::Opencode => Ok(vec![
+            resolve_home_dir()?.join(".config/opencode/skills/pleb")
+        ]),
+        setup::SetupTarget::Gemini => {
+            Ok(vec![resolve_home_dir()?.join(".gemini/config/skills/pleb")])
+        }
+        setup::SetupTarget::Cursor | setup::SetupTarget::ClaudeDesktop => {
+            Ok(vec![resolve_home_dir()?.join(".agents/skills/pleb")])
+        }
     }
 }
 
@@ -82,7 +91,7 @@ pub(crate) fn print_setup_report(report: &setup::SetupReport, cef_probe: &Render
         }
         println!("{line}");
         if hook.mode == "redirect" && matches!(hook.status, "configured" | "planned") {
-            println!("    effect: PreToolUse redirects Claude Code WebFetch calls to pleb.");
+            println!("    effect: PreToolUse redirects Claude Code WebFetch and WebSearch calls to pleb.");
             println!("    undo: switch to fallback-only with `pleb setup --target claude --hooks fallback` or remove with `pleb setup --target claude --hooks redirect --remove`.");
         }
     }
