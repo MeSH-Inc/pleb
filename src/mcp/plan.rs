@@ -14,7 +14,7 @@ use crate::arguments::fetch::{
 use crate::arguments::search::{SearchArguments, SearchPlan};
 use crate::arguments::traversal::{CrawlArguments, CrawlPlan, MapArguments, MapPlan};
 use crate::arguments::{
-    is_absent, parse_group, reject_unknown_keys, remove_absent, ArgumentError, Bounded, ByteCount,
+    is_absent, parse_group, reject_unknown_keys, remove_absent, ArgumentError, ByteCount,
     ByteOffset, HttpUrl, NonblankString, Parameter, Sha256Digest, Surface, ValidationContext,
 };
 use crate::context::McpProfile;
@@ -32,10 +32,7 @@ pub enum ToolCall {
         input: ExtractInputArguments,
         plan: ExtractPlan,
     },
-    Search {
-        plan: SearchPlan,
-        read_bytes: Option<usize>,
-    },
+    Search(SearchPlan),
     Crawl(CrawlPlan),
     Map(MapPlan),
     Status,
@@ -127,21 +124,7 @@ pub fn plan_tool_call_for_profile(
                 }
                 ToolCall::Extract { input, plan }
             }
-            Search => {
-                let plan = parse_group::<SearchArguments>(arguments)?.plan();
-                let read_bytes = parse_group::<SearchRead>(arguments)?
-                    .read_bytes
-                    .map(Bounded::as_usize);
-                if read_bytes.is_some()
-                    && (plan.urls_only || plan.options.limit.as_usize() > MAX_MCP_BATCH_URLS)
-                {
-                    return Err(ArgumentError::rule(
-                        "{0} requires no urls_only and limit <= 10",
-                        [Parameter::named("read_bytes")],
-                    ));
-                }
-                ToolCall::Search { plan, read_bytes }
-            }
+            Search => ToolCall::Search(parse_group::<SearchArguments>(arguments)?.validate()?),
             Crawl => ToolCall::Crawl(parse_group::<CrawlArguments>(arguments)?.plan()),
             Map => ToolCall::Map(parse_group::<MapArguments>(arguments)?.plan()),
             Status => ToolCall::Status,
@@ -163,7 +146,7 @@ pub struct FetchToolArguments {
     pub fetch: FetchArguments,
 }
 
-/// Extract offline.
+/// Extract text, outline, or sections from local HTML, PDF, JSON, CSV, or feeds.
 ///
 /// Pass exactly one of `content` or `artifact_path`.
 #[derive(JsonSchema)]
@@ -174,31 +157,21 @@ pub struct ExtractToolArguments {
     pub extract: ExtractArguments,
 }
 
-#[derive(Deserialize, JsonSchema)]
-pub struct SearchRead {
-    /// Focused bytes per hit.
-    ///
-    /// Public pages only. Up to ten hits. Requires structured MCP (2025-06-18+).
-    pub read_bytes: Option<Bounded<1, 12000>>,
-}
-
-/// Web search.
+/// Web search. Use read_bytes or outline to read top public hits.
 #[derive(JsonSchema)]
 pub struct SearchToolArguments {
     #[schemars(flatten)]
     pub search: SearchArguments,
-    #[schemars(flatten)]
-    pub read: SearchRead,
 }
 
-/// Crawl same-origin pages.
+/// Crawl same-origin pages from a seed URL.
 #[derive(JsonSchema)]
 pub struct CrawlToolArguments {
     #[schemars(flatten)]
     pub crawl: CrawlArguments,
 }
 
-/// Map site URLs.
+/// Discover same-origin URLs via sitemaps and links.
 #[derive(JsonSchema)]
 pub struct MapToolArguments {
     #[schemars(flatten)]
@@ -219,7 +192,7 @@ pub enum EvidenceActionKind {
     Delete,
 }
 
-/// Manage evidence.
+/// Capture, read, search, or diff snapshots; see pleb_status for exposed collections.
 ///
 /// Collections grant MCP read or write access. Capture acquires a fresh public
 /// representation, while all other actions operate on local snapshots.

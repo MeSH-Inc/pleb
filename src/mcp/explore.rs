@@ -18,38 +18,26 @@ pub(super) async fn call_search(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     plan: SearchPlan,
-    read_bytes: Option<usize>,
 ) -> std::result::Result<Value, RpcError> {
     let SearchPlan {
         query,
-        options: mut opts,
+        options: opts,
         urls_only,
+        read,
     } = plan;
     let limit = opts.limit.as_usize();
-    let sites = search::site_constraints(&query, opts.site.as_deref());
-    if read_bytes.is_some() {
+    let sites = if read.is_some() {
         crate::fetch::public_egress(ctx)?;
-        let inline = query
-            .split_whitespace()
-            .filter(|raw| {
-                let token = raw.trim_matches(|c| c == '(' || c == ')');
-                token
-                    .get(..5)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("site:"))
-            })
-            .count();
-        if (inline > 0 && opts.site.is_some())
-            || ((inline > 0 || opts.site.is_some()) && sites.is_empty())
-        {
-            return Err(RpcError::invalid_params(
-                "read_bytes needs a single unambiguous site constraint",
-            ));
-        }
-        opts.read_results = true;
-    }
+        search::resolve_search_read_sites(&query, opts.site.as_deref())
+            .map_err(RpcError::invalid_params)?
+    } else {
+        Vec::new()
+    };
     match search::search(ctx, &query, &opts).await {
-        Ok(response) => match read_bytes {
-            Some(bytes) => read_search_results(ctx, budget, response, query, sites, bytes).await,
+        Ok(response) => match read {
+            Some(read_plan) => {
+                read_search_results(ctx, budget, response, &query, sites, &read_plan).await
+            }
             None => format_mcp_search(budget, response, urls_only, limit),
         },
         Err(err) => {
@@ -72,43 +60,20 @@ async fn read_search_results(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     response: search::SearchResponse,
-    query: String,
+    query: &str,
     sites: Vec<String>,
-    bytes: usize,
+    read_plan: &crate::arguments::search::SearchReadPlan,
 ) -> Result<Value, RpcError> {
-    use crate::fetch::{self, BatchItemResult, FetchOptions, PublicFetchRequest};
-    let options = FetchOptions {
-        extract: crate::extract::ExtractOptions {
-            focus: Some(query),
-            max_bytes: Some(bytes),
-            ..Default::default()
-        },
-        // Do not substitute a mirror for a publisher. An old cached redirect
-        // was not checked against this request's site constraint.
-        source: crate::policy::SourceMode::Literal,
-        no_cache: !sites.is_empty(),
-        search_site: sites,
-        ..Default::default()
-    };
-    let mut requests = Vec::new();
-    for hit in &response.results {
-        match PublicFetchRequest::new(ctx, &hit.url, options.clone(), false) {
-            Ok(request) => requests.push(request),
-            Err(
-                fetch::PublicRequestError::InvalidUrl { .. }
-                | fetch::PublicRequestError::Userinfo { .. }
-                | fetch::PublicRequestError::PrivateHost { .. },
-            ) => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-    let omitted = response.results.len() - requests.len();
+    use crate::fetch::{self, BatchItemResult};
+    let prepared =
+        fetch::prepare_search_read_requests(ctx, &response.results, query, sites, read_plan)?;
+    let omitted = prepared.omitted;
+    let bytes = prepared.max_bytes;
     let mut items = Vec::new();
-    if !requests.is_empty() {
-        super::fetch::preflight_mcp_batch(budget, requests.iter().map(PublicFetchRequest::url))?;
-        let mut results = fetch::fetch_public_batch(Arc::clone(ctx), requests, 4, |_, _| {}).await;
-        results.sort_by_key(|(index, _)| *index);
-        for (_, mut item) in results {
+    if !prepared.requests.is_empty() {
+        super::fetch::preflight_mcp_batch(budget, prepared.urls())?;
+        let fetched = fetch::execute_search_read_requests(Arc::clone(ctx), prepared).await;
+        for mut item in fetched {
             if let BatchItemResult::Success(row) = &mut item {
                 row.next_offset = None;
                 row.slice_origin = Default::default();
@@ -135,6 +100,9 @@ async fn read_search_results(
             "site_dropped_results".into(),
             json!(response.site_dropped_results),
         );
+    }
+    if !response.fallback_from.is_empty() {
+        extra.insert("fallback_from".into(), json!(response.fallback_from));
     }
     if response.cached {
         extra.insert("cached".into(), json!(true));

@@ -6,14 +6,17 @@ pub(crate) mod resources;
 
 pub(crate) use batch::select_feed_boundary;
 pub use batch::{
-    batch_exit_code, batch_stdin_requests, fetch_batch, fetch_batch_requests, fetch_batch_stream,
-    fetch_batch_stream_with_pending, parse_batch_stdin, BatchFetchOptions, BatchItemFailure,
-    BatchItemResult, BatchItemSuccess, BatchRequest, BatchRequestSource, BatchSummary,
+    batch_exit_code, batch_stdin_requests, execute_search_read_requests, fetch_batch,
+    fetch_batch_requests, fetch_batch_stream, fetch_batch_stream_with_pending, parse_batch_stdin,
+    prepare_search_read_requests, BatchFetchOptions, BatchItemFailure, BatchItemResult,
+    BatchItemSuccess, BatchRequest, BatchRequestSource, BatchSummary, PreparedSearchReadRequests,
+    SearchSnippetFallback,
 };
+pub(crate) use public::validate_public_runtime;
 pub use public::{
-    fetch_public_batch, fetch_public_document, PublicFetchRequest, PublicRequestError, PublicUrl,
+    fetch_public_batch, fetch_public_document, public_egress, PublicFetchRequest,
+    PublicRequestError, PublicUrl,
 };
-pub(crate) use public::{public_egress, validate_public_runtime};
 pub(crate) use representation::{acquire_for_collection, document_recipe};
 pub use representation::{
     acquire_public_representation_for_evidence, project_representation,

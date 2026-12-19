@@ -682,6 +682,7 @@ pub(super) fn format_mcp_batch_with_envelope(
             exit_code: 1,
             error: "final redirect URL exceeded MCP wire envelope budget".into(),
             block_reason: None,
+            search_snippet: None,
         });
     }
 }
@@ -902,6 +903,12 @@ pub(super) fn fit_mcp_batch_output(
                             if let Some(machine) = &mut machine {
                                 truncated |= error != item.error;
                                 machine["error"] = json!(error);
+                                if machine
+                                    .as_object_mut()
+                                    .is_some_and(|map| map.remove("search_snippet").is_some())
+                                {
+                                    truncated = true;
+                                }
                             }
                         }
                         paired_bodies.push(String::new());
@@ -914,6 +921,16 @@ pub(super) fn fit_mcp_batch_output(
                             item.kind,
                             item.exit_code
                         );
+                        if headers {
+                            if let Some(snippet) = &item.search_snippet {
+                                let _ = write!(
+                                    text,
+                                    "\nSearch-Title: {}\nSearch-Snippet: {}",
+                                    clamp_meta_field(&snippet.title, 200),
+                                    clamp_meta_field(&snippet.snippet, 400)
+                                );
+                            }
+                        }
                     }
                 }
             }

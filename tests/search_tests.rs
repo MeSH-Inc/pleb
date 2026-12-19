@@ -3272,3 +3272,198 @@ async fn multi_site_exclude_site_after_date_and_site_dropped_results_uncached() 
     exa_srv.abort();
     serper_srv.abort();
 }
+
+#[tokio::test]
+async fn search_read_derives_focus_uses_auto_source_unscoped_supports_outline_and_keeps_failed_snippets(
+) {
+    use pleb::arguments::search::{SearchArguments, SearchReadPlan, DEFAULT_SEARCH_OUTLINE_BYTES};
+    use pleb::fetch::{
+        execute_search_read_requests, prepare_search_read_requests, BatchItemResult,
+    };
+    use pleb::policy::SourceMode;
+
+    // 1. derive_read_focus strips search operators & dangling boolean joiners.
+    assert_eq!(
+        pleb::search::derive_read_focus("site:docs.rs tokio spawn"),
+        Some("tokio spawn".to_string())
+    );
+    assert_eq!(
+        pleb::search::derive_read_focus(
+            "(site:docs.rs OR site:rust-lang.org) async trait -site:old.rs after:2025-01-01"
+        ),
+        Some("async trait".to_string())
+    );
+    assert_eq!(pleb::search::derive_read_focus("site:docs.rs"), None);
+
+    // 2. SearchArguments validation rules across read_bytes / outline / focus / no_links.
+    let outline_args: SearchArguments =
+        serde_json::from_value(serde_json::json!({"query": "rust docs", "outline": true})).unwrap();
+    let outline_plan = outline_args.validate().unwrap();
+    assert_eq!(
+        outline_plan.read,
+        Some(SearchReadPlan {
+            max_bytes: DEFAULT_SEARCH_OUTLINE_BYTES,
+            focus: None,
+            outline: true,
+            no_links: false,
+        })
+    );
+    for bad in [
+        serde_json::json!({"query": "q", "focus": "topic"}),
+        serde_json::json!({"query": "q", "no_links": true}),
+        serde_json::json!({"query": "q", "outline": true, "focus": "topic"}),
+        serde_json::json!({"query": "q", "outline": true, "limit": 11}),
+        serde_json::json!({"query": "q", "outline": true, "urls_only": true}),
+    ] {
+        let args: SearchArguments = serde_json::from_value(bad.clone()).unwrap();
+        assert!(args.validate().is_err(), "should reject {bad}");
+    }
+
+    // 3. Unscoped search-and-read uses SourceMode::Auto + stripped default focus + no_links,
+    //    while scoped search-and-read enforces SourceMode::Literal + no_cache + multi-domain search_site.
+    let state = TempStateDir::new();
+    let ctx = test_ctx(state.path().to_path_buf());
+    let hits = vec![SearchResult {
+        title: "Tokio Docs".into(),
+        url: "https://docs.rs/tokio/latest/tokio/".into(),
+        snippet: "Async runtime for Rust".into(),
+        published_date: Some("2026-04-01".into()),
+        extra_snippets: vec!["Multi-threaded work-stealing scheduler.".into()],
+        alternate_urls: vec![],
+    }];
+
+    let unscoped = prepare_search_read_requests(
+        &ctx,
+        &hits,
+        "site:docs.rs tokio spawn",
+        Vec::new(),
+        &SearchReadPlan {
+            max_bytes: 3000,
+            focus: None,
+            outline: false,
+            no_links: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(unscoped.requests.len(), 1);
+    let unscoped_opts = unscoped.requests[0].options();
+    assert_eq!(unscoped_opts.source, SourceMode::Auto);
+    assert!(!unscoped_opts.no_cache);
+    assert!(unscoped_opts.search_site.is_empty());
+    assert_eq!(unscoped_opts.extract.focus.as_deref(), Some("tokio spawn"));
+    assert!(!unscoped_opts.extract.include_links);
+
+    let scoped = prepare_search_read_requests(
+        &ctx,
+        &hits,
+        "tokio runtime",
+        vec!["docs.rs".into(), "rust-lang.org".into()],
+        &SearchReadPlan {
+            max_bytes: 2000,
+            focus: Some("custom focus".into()),
+            outline: false,
+            no_links: false,
+        },
+    )
+    .unwrap();
+    let scoped_opts = scoped.requests[0].options();
+    assert_eq!(scoped_opts.source, SourceMode::Literal);
+    assert!(scoped_opts.no_cache);
+    assert_eq!(scoped_opts.search_site, vec!["docs.rs", "rust-lang.org"]);
+    assert_eq!(scoped_opts.extract.focus.as_deref(), Some("custom focus"));
+
+    // 4. Outline mode clears focus and sets outline=true with max_bytes.
+    let outlined = prepare_search_read_requests(
+        &ctx,
+        &hits,
+        "tokio runtime",
+        Vec::new(),
+        &SearchReadPlan {
+            max_bytes: 2000,
+            focus: None,
+            outline: true,
+            no_links: false,
+        },
+    )
+    .unwrap();
+    assert!(outlined.requests[0].options().extract.outline);
+    assert_eq!(outlined.requests[0].options().extract.focus, None);
+    assert_eq!(outlined.requests[0].options().extract.max_bytes, Some(2000));
+
+    // 5. Failed candidate fetches preserve paid SearchSnippetFallback metadata end-to-end.
+    let (mock_base, _, mock_srv) = spawn_mock_server(|req, _| {
+        if req.target.starts_with("/ok") {
+            MockHttpResponse::html(
+                200,
+                "<html><head><title>Guide</title></head><body><main><h1>Intro</h1><p>Tokio spawn executes tasks concurrently.</p><h2>Details</h2><p>More details here.</p></main></body></html>",
+            )
+        } else {
+            MockHttpResponse::html(403, "<html><body>Forbidden</body></html>")
+        }
+    })
+    .await;
+    let loop_ctx = std::sync::Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            use_daemon: false,
+            allow_local_mcp_batch_for_tests: true,
+            ..RuntimeConfig::default()
+        })
+        .unwrap(),
+    );
+    let live_hits = vec![
+        SearchResult {
+            title: "Guide".into(),
+            url: format!("{mock_base}/ok"),
+            snippet: "Guide snippet".into(),
+            published_date: None,
+            extra_snippets: vec![],
+            alternate_urls: vec![],
+        },
+        SearchResult {
+            title: "Blocked Article".into(),
+            url: format!("{mock_base}/blocked"),
+            snippet: "Paid snippet preserved on 403".into(),
+            published_date: Some("2026-04-02".into()),
+            extra_snippets: vec!["Extra paid context".into()],
+            alternate_urls: vec![],
+        },
+    ];
+    let prepared = prepare_search_read_requests(
+        &loop_ctx,
+        &live_hits,
+        "tokio spawn",
+        Vec::new(),
+        &SearchReadPlan {
+            max_bytes: 2000,
+            focus: None,
+            outline: true,
+            no_links: false,
+        },
+    )
+    .unwrap();
+    let items = execute_search_read_requests(std::sync::Arc::clone(&loop_ctx), prepared).await;
+    assert_eq!(items.len(), 2);
+    match &items[0] {
+        BatchItemResult::Success(ok) => {
+            let body = ok.content.as_deref().unwrap_or_default();
+            assert!(body.contains("Intro") && body.contains("Details"), "{body}");
+        }
+        BatchItemResult::Failure(err) => panic!("expected ok item, got: {err:?}"),
+    }
+    match &items[1] {
+        BatchItemResult::Failure(fail) => {
+            let fallback = fail
+                .search_snippet
+                .as_ref()
+                .expect("failed item must keep paid search_snippet fallback");
+            assert_eq!(fallback.title, "Blocked Article");
+            assert_eq!(fallback.snippet, "Paid snippet preserved on 403");
+            assert_eq!(fallback.published_date.as_deref(), Some("2026-04-02"));
+            assert_eq!(fallback.extra_snippets, vec!["Extra paid context"]);
+        }
+        BatchItemResult::Success(ok) => panic!("expected failure item, got: {ok:?}"),
+    }
+    mock_srv.abort();
+}

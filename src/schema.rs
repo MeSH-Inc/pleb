@@ -109,7 +109,13 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
             ],
         ),
         Extract => schema_entries(definitions, [("cli_json", reference("ExtractOutput"))]),
-        Search => schema_entries(definitions, [("cli_json", reference("SearchResponse"))]),
+        Search => schema_entries(
+            definitions,
+            [
+                ("cli_json", reference("SearchResponse")),
+                ("cli_read_json", reference("SearchReadOutput")),
+            ],
+        ),
         Crawl => schema_entries(definitions, [("cli_json", reference("CrawlResult"))]),
         Map => schema_entries(definitions, [("cli_json", reference("MapResult"))]),
         Status => schema_entries(
@@ -228,6 +234,9 @@ const CORE_FETCH_PROPERTIES: &[&str] = &[
 const CORE_SEARCH_PROPERTIES: &[&str] = &[
     "query",
     "read_bytes",
+    "focus",
+    "outline",
+    "no_links",
     "limit",
     "mode",
     "freshness",
@@ -324,7 +333,9 @@ fn mcp_core_tool_definitions() -> &'static [Value] {
                 SchemaOperation::Fetch => {
                     "Fetch a URL as clean Markdown. Use focus, find, or outline then sections."
                 }
-                SchemaOperation::Search => "Search the web and return ranked snippets.",
+                SchemaOperation::Search => {
+                    "Web search. Use read_bytes or outline to read top public hits."
+                }
                 SchemaOperation::Status => description_summary(schema),
                 _ => unreachable!(),
             };
@@ -410,7 +421,7 @@ fn typed_input(operation: SchemaOperation) -> &'static Value {
             Map => catalog_input_schema::<MapToolArguments>(),
             Evidence => catalog_input_schema::<EvidenceToolArguments>(),
             Status => json!({
-                "description": "Runtime status.",
+                "description": "Runtime status, search onboarding, and exposed evidence.",
                 "type": "object",
                 "properties": {}
             }),
@@ -476,6 +487,34 @@ fn canonical_input(operation: SchemaOperation) -> Value {
         SchemaOperation::Extract => {
             input["oneOf"] = json!([given("content"), given("artifact_path")]);
             input["allOf"] = json!(projection_constraints());
+        }
+        SchemaOperation::Search => {
+            let reading = json!({
+                "anyOf": [given("read_bytes"), when("outline", json!({"const": true}))]
+            });
+            input["allOf"] = json!([
+                {
+                    "if": reading.clone(),
+                    "then": {
+                        "properties": {
+                            "urls_only": {"const": false},
+                            "limit": {"maximum": crate::arguments::search::MAX_SEARCH_READ_LIMIT}
+                        }
+                    }
+                },
+                {
+                    "if": when("outline", json!({"const": true})),
+                    "then": {"not": given("focus")}
+                },
+                {
+                    "if": given("focus"),
+                    "then": given("read_bytes")
+                },
+                {
+                    "if": when("no_links", json!({"const": true})),
+                    "then": reading
+                }
+            ]);
         }
         SchemaOperation::Evidence => {
             input["$comment"] = json!(
@@ -845,6 +884,8 @@ fn output_definitions() -> Value {
     mcp_map_optional["sitemap_incomplete"] = boolean.clone();
     mcp_map_optional["wire_omitted_urls"] = positive_count.clone();
 
+    let mut batch_failure_optional = error_optional.clone();
+    batch_failure_optional["search_snippet"] = reference("SearchSnippetFallback");
     let mut structured = json!({
         "McpFetch": object(mcp_fetch_required, mcp_fetch_optional),
         "McpFetchBatch": object(json!({
@@ -852,7 +893,7 @@ fn output_definitions() -> Value {
         }), json!({})),
         "McpFetchItem": {"oneOf": [reference("McpFetchSuccess"), reference("McpFetchFailure")]},
         "McpFetchSuccess": object(mcp_success_required, mcp_success_optional),
-        "McpFetchFailure": object(batch_failure_required.clone(), error_optional.clone()),
+        "McpFetchFailure": object(batch_failure_required.clone(), batch_failure_optional.clone()),
         "McpExtract": object(mcp_extract_required, mcp_extract_optional),
         "McpSearchRead": object(json!({
             "provider": string, "truncated": boolean,
@@ -862,6 +903,7 @@ fn output_definitions() -> Value {
             "collapsed_duplicates": positive_count,
             "site_dropped_results": positive_count,
             "providers_used": nonempty_strings,
+            "fallback_from": nonempty_array(reference("FallbackEntry")),
             "cached": cached.clone(),
         })),
         "McpSearch": object(json!({
@@ -888,7 +930,25 @@ fn output_definitions() -> Value {
         "FetchMetadataOutput": fetch_metadata_output,
         "BatchItemResult": {"oneOf": [reference("BatchItemSuccess"), reference("BatchItemFailure")]},
         "BatchItemSuccess": object(batch_success_required, batch_success_optional),
-        "BatchItemFailure": object(batch_failure_required, error_optional.clone()),
+        "BatchItemFailure": object(batch_failure_required, batch_failure_optional),
+        "SearchSnippetFallback": object(json!({
+            "title": string, "snippet": string,
+        }), json!({
+            "published_date": string, "extra_snippets": nonempty_strings,
+        })),
+        "SearchReadOutput": object(json!({
+            "provider": string,
+            "items": array(reference("BatchItemResult")),
+        }), json!({
+            "providers_used": nonempty_strings,
+            "timing_ms": positive_count,
+            "paced_ms": positive_count,
+            "collapsed_duplicates": positive_count,
+            "site_dropped_results": positive_count,
+            "omitted_results": positive_count,
+            "fallback_from": nonempty_array(reference("FallbackEntry")),
+            "cached": cached.clone(),
+        })),
 
         "ErrorEnvelope": object(error_required.clone(), json!({"block_reason":reference("BlockReason"),"hint":string})),
         "BlockReason": {

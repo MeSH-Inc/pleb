@@ -1361,15 +1361,121 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 query,
                 options: opts,
                 urls_only,
-            } = arguments.plan();
-            let ctx =
-                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
+                read,
+            } = arguments
+                .validate()
+                .map_err(|e| CliError::invalid_argument(e, Surface::CliSearch))?;
+            let ctx = std::sync::Arc::new(
+                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?,
+            );
+            let sites = if read.is_some() {
+                fetch::public_egress(&ctx).map_err(|e| CliError::invalid_input(e.to_string()))?;
+                search::resolve_search_read_sites(&query, opts.site.as_deref())
+                    .map_err(CliError::invalid_input)?
+            } else {
+                Vec::new()
+            };
             let response = search::search(&ctx, &query, &opts).await.map_err(|e| {
                 CliError::runtime("search_error", e)
                     .with_hint(search::zero_key_search_hint(&ctx.config.state_dir))
             })?;
             let effective_limit = opts.limit.as_usize();
-            if urls_only {
+            if let Some(read_plan) = read {
+                let prepared = fetch::prepare_search_read_requests(
+                    &ctx,
+                    &response.results,
+                    &query,
+                    sites,
+                    &read_plan,
+                )
+                .map_err(|e| CliError::invalid_input(e.to_string()))?;
+                let omitted = prepared.omitted;
+                let items =
+                    fetch::execute_search_read_requests(std::sync::Arc::clone(&ctx), prepared)
+                        .await;
+                if json {
+                    print_json(&crate::cli_output::SearchReadCliOutput {
+                        provider: response.provider,
+                        providers_used: response.providers_used,
+                        items,
+                        timing_ms: response.timing_ms,
+                        paced_ms: response.paced_ms,
+                        collapsed_duplicates: response.collapsed_duplicates,
+                        site_dropped_results: response.site_dropped_results,
+                        omitted_results: omitted,
+                        fallback_from: response.fallback_from,
+                        cached: response.cached,
+                    })?;
+                } else {
+                    if !quiet {
+                        eprint_terminal_block(&format!(
+                            "{}\n\n",
+                            search::format_search_status_line(&response, effective_limit)
+                        ));
+                    }
+                    let total = items.len();
+                    if total == 0 {
+                        println_terminal("No readable public results found.");
+                    } else {
+                        for (idx, item) in items.iter().enumerate() {
+                            if idx > 0 {
+                                println_terminal("\n---");
+                            }
+                            match item {
+                                fetch::BatchItemResult::Success(row) => {
+                                    println_terminal(&format!(
+                                        "## [{}/{}] {}",
+                                        idx + 1,
+                                        total,
+                                        row.final_url
+                                    ));
+                                    if let Some(title) = row.title.as_deref() {
+                                        println_terminal(&format!("Title: {title}"));
+                                    }
+                                    println_terminal(&format!(
+                                        "Status: {} | Strategy: {} | Bytes: {} | SHA-256: {}",
+                                        row.status_code,
+                                        row.strategy,
+                                        row.content_bytes,
+                                        row.acquired_sha256
+                                    ));
+                                    if let Some(body) = row.content.as_deref() {
+                                        if !body.is_empty() {
+                                            println_terminal(&format!("\n{body}"));
+                                        }
+                                    }
+                                }
+                                fetch::BatchItemResult::Failure(fail) => {
+                                    println_terminal(&format!(
+                                        "## [{}/{}] {}",
+                                        idx + 1,
+                                        total,
+                                        fail.url
+                                    ));
+                                    println_terminal(&format!(
+                                        "Error: {} (kind={})",
+                                        fail.error, fail.kind
+                                    ));
+                                    if let Some(snippet) = &fail.search_snippet {
+                                        if !snippet.title.is_empty() {
+                                            println_terminal(&format!(
+                                                "Search-Title: {}",
+                                                snippet.title
+                                            ));
+                                        }
+                                        if !snippet.snippet.is_empty() {
+                                            println_terminal(&format!(
+                                                "Search-Snippet: {}",
+                                                snippet.snippet
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if urls_only {
                 if !quiet {
                     eprintln_terminal_line(&search::format_search_status_line(
                         &response,
@@ -2173,6 +2279,7 @@ mod tests {
             kind: "unsupported_content_type".into(),
             block_reason: None,
             exit_code: 1,
+            search_snippet: None,
         });
         let bytes = bounded_jsonl(511, &row, 64, true).unwrap();
         assert!(bytes.len() <= 64);

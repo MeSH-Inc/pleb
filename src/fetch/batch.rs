@@ -158,6 +158,29 @@ impl BatchItemSuccess {
     }
 }
 
+/// Search hit metadata preserved on a failed search-and-read item so paid search
+/// snippets are not lost when a target blocks, times out, or fails to fetch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchSnippetFallback {
+    pub title: String,
+    pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_snippets: Vec<String>,
+}
+
+impl SearchSnippetFallback {
+    pub fn from_search_result(hit: &crate::search::SearchResult) -> Self {
+        Self {
+            title: hit.title.clone(),
+            snippet: hit.snippet.clone(),
+            published_date: hit.published_date.clone(),
+            extra_snippets: hit.extra_snippets.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchItemFailure {
     pub url: String,
@@ -167,6 +190,8 @@ pub struct BatchItemFailure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_reason: Option<BlockReason>,
     pub exit_code: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_snippet: Option<SearchSnippetFallback>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -227,6 +252,7 @@ impl BatchItemResult {
                     kind: err.kind().to_string(),
                     block_reason: err.block_reason(),
                     exit_code: err.exit_code().clamp(1, 255) as u8,
+                    search_snippet: None,
                 })
             }
         }
@@ -551,6 +577,7 @@ async fn run_batch(
                     kind: "runtime_error".to_string(),
                     block_reason: None,
                     exit_code: 1,
+                    search_snippet: None,
                 }));
                 summary.record(&item);
                 if let Err(error) = on_complete(index, item, pending.len() + requests.buffered()) {
@@ -603,6 +630,108 @@ fn batch_host_key(ctx: &RuntimeContext, raw_url: &str, apply_rewrites: bool) -> 
         .host_str()
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "__invalid__".to_string())
+}
+
+/// Prepared public fetch requests paired with their search snippet fallbacks.
+pub struct PreparedSearchReadRequests {
+    pub requests: Vec<super::PublicFetchRequest>,
+    pub snippets: Vec<SearchSnippetFallback>,
+    pub omitted: usize,
+    pub max_bytes: usize,
+}
+
+impl PreparedSearchReadRequests {
+    pub fn urls(&self) -> impl Iterator<Item = &str> {
+        self.requests.iter().map(super::PublicFetchRequest::url)
+    }
+}
+
+/// Builds bounded public fetch requests for search-and-read hits.
+///
+/// Uses `SourceMode::Auto` (enabling `raw_source`, `markdown_mirror`, and `feed_rewrite`) when no
+/// site pin is active, and forces `SourceMode::Literal` + `no_cache` + redirect host enforcement
+/// only when `sites` is non-empty.
+pub fn prepare_search_read_requests(
+    ctx: &RuntimeContext,
+    hits: &[crate::search::SearchResult],
+    query: &str,
+    sites: Vec<String>,
+    read_plan: &crate::arguments::search::SearchReadPlan,
+) -> std::result::Result<PreparedSearchReadRequests, super::PublicRequestError> {
+    let focus = if read_plan.outline {
+        None
+    } else {
+        read_plan
+            .focus
+            .clone()
+            .or_else(|| crate::search::derive_read_focus(query))
+    };
+    let scoped = !sites.is_empty();
+    let options = FetchOptions {
+        extract: crate::extract::ExtractOptions {
+            focus,
+            outline: read_plan.outline,
+            max_bytes: Some(read_plan.max_bytes),
+            include_links: !read_plan.no_links,
+            ..Default::default()
+        },
+        source: if scoped {
+            crate::policy::SourceMode::Literal
+        } else {
+            crate::policy::SourceMode::Auto
+        },
+        no_cache: scoped,
+        search_site: sites,
+        ..Default::default()
+    };
+    let mut requests = Vec::with_capacity(hits.len());
+    let mut snippets = Vec::with_capacity(hits.len());
+    for hit in hits {
+        match super::PublicFetchRequest::new(ctx, &hit.url, options.clone(), false) {
+            Ok(request) => {
+                requests.push(request);
+                snippets.push(SearchSnippetFallback::from_search_result(hit));
+            }
+            Err(
+                super::PublicRequestError::InvalidUrl { .. }
+                | super::PublicRequestError::Userinfo { .. }
+                | super::PublicRequestError::PrivateHost { .. },
+            ) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let omitted = hits.len().saturating_sub(requests.len());
+    Ok(PreparedSearchReadRequests {
+        requests,
+        snippets,
+        omitted,
+        max_bytes: read_plan.max_bytes,
+    })
+}
+
+/// Executes prepared search-and-read requests concurrently and attaches preserved
+/// [`SearchSnippetFallback`] metadata to any failed fetch items.
+pub async fn execute_search_read_requests(
+    ctx: Arc<RuntimeContext>,
+    prepared: PreparedSearchReadRequests,
+) -> Vec<BatchItemResult> {
+    if prepared.requests.is_empty() {
+        return Vec::new();
+    }
+    let snippets = prepared.snippets;
+    let mut results = super::fetch_public_batch(ctx, prepared.requests, 4, |_, _| {}).await;
+    results.sort_by_key(|(index, _)| *index);
+    results
+        .into_iter()
+        .map(|(index, mut item)| {
+            if let BatchItemResult::Failure(fail) = &mut item {
+                if let Some(snippet) = snippets.get(index) {
+                    fail.search_snippet = Some(snippet.clone());
+                }
+            }
+            item
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -38,7 +38,7 @@ pub enum PublicRequestError {
     RuntimePolicyMismatch,
 }
 
-pub(crate) fn public_egress(ctx: &RuntimeContext) -> Result<bool, PublicRequestError> {
+pub fn public_egress(ctx: &RuntimeContext) -> Result<bool, PublicRequestError> {
     if ctx.is_authenticated() {
         return Err(PublicRequestError::AuthenticatedRuntime);
     }

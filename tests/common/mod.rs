@@ -386,6 +386,15 @@ fn schema_accepts_inner(root: &Value, schema: &Value, value: &Value, strict_keys
                             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                 }
                 "^cite:" => string.starts_with("cite:"),
+                r"^\d{4}-\d{2}-\d{2}$" => {
+                    let b = string.as_bytes();
+                    b.len() == 10
+                        && b[4] == b'-'
+                        && b[7] == b'-'
+                        && b[0..4].iter().all(u8::is_ascii_digit)
+                        && b[5..7].iter().all(u8::is_ascii_digit)
+                        && b[8..10].iter().all(u8::is_ascii_digit)
+                }
                 "^[a-z0-9][a-z0-9_-]{0,63}$" => {
                     string.parse::<pleb::evidence::CollectionName>().is_ok()
                 }

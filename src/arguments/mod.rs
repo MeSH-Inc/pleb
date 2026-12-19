@@ -61,6 +61,8 @@ pub enum Surface {
     CliFetch,
     /// `pleb extract` command-line flags; network actions point at `pleb fetch`.
     CliExtract,
+    /// `pleb search` command-line flags.
+    CliSearch,
     /// `pleb_fetch` MCP tool arguments.
     McpFetch,
     /// `pleb_extract` MCP tool arguments.
@@ -81,6 +83,7 @@ impl Surface {
         match self {
             Self::CliFetch => "fetch",
             Self::CliExtract => "extract",
+            Self::CliSearch => "search",
             Self::McpFetch => "pleb_fetch",
             Self::McpExtract => "pleb_extract",
             Self::McpSearch => "pleb_search",
@@ -92,7 +95,7 @@ impl Surface {
 
     /// Whether the reader passes command-line flags rather than MCP tool arguments.
     pub const fn is_command_line(self) -> bool {
-        matches!(self, Self::CliFetch | Self::CliExtract)
+        matches!(self, Self::CliFetch | Self::CliExtract | Self::CliSearch)
     }
 
     /// Spells parameter `name` (the snake_case field identifier), as `--max-bytes` or `'max_bytes'`.
@@ -116,7 +119,7 @@ impl Surface {
     /// Spells an action that needs network acquisition, which offline extraction cannot do.
     pub fn fetch_action(self, name: &str, value: &str) -> String {
         match self {
-            Self::CliExtract => format!(
+            Self::CliExtract | Self::CliSearch => format!(
                 "re-fetch with pleb fetch {}",
                 Self::CliFetch.setting(name, value)
             ),

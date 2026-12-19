@@ -364,7 +364,8 @@ pub fn format_ui_gates_cue_with_details(
                     crate::arguments::Surface::CliFetch => {
                         "escalate to browser or attach via --no-navigate"
                     }
-                    crate::arguments::Surface::CliExtract => {
+                    crate::arguments::Surface::CliExtract
+                    | crate::arguments::Surface::CliSearch => {
                         "escalate to browser or attach via pleb fetch --no-navigate"
                     }
                     crate::arguments::Surface::McpFetch => {

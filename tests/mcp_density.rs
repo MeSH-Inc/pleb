@@ -136,6 +136,11 @@ async fn search_read_rejects_invalid_budgets_and_conflicting_options_before_sear
         json!({"read_bytes":0}),
         json!({"read_bytes":12001}),
         json!({"read_bytes":1000,"limit":11}),
+        json!({"outline":true,"limit":11}),
+        json!({"outline":true,"urls_only":true}),
+        json!({"outline":true,"focus":"topic"}),
+        json!({"focus":"topic"}),
+        json!({"no_links":true}),
         json!({"read_bytes":1000,"compact":false}),
         json!({"read_bytes":1000,"urls_only":true}),
     ] {
@@ -144,4 +149,7 @@ async fn search_read_rejects_invalid_budgets_and_conflicting_options_before_sear
     }
     let old = mcp_fixture_protocol(request(json!({"read_bytes":1000})), false, "2024-11-05").await;
     assert_eq!(old["error"]["code"], -32602, "{old}");
+    let old_outline =
+        mcp_fixture_protocol(request(json!({"outline":true})), false, "2024-11-05").await;
+    assert_eq!(old_outline["error"]["code"], -32602, "{old_outline}");
 }

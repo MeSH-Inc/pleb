@@ -147,6 +147,36 @@ pub(crate) struct StatusJson {
     pub(crate) skills: Vec<SkillStatusEntry>,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+#[derive(Serialize)]
+pub(crate) struct SearchReadCliOutput {
+    pub(crate) provider: &'static str,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) providers_used: Vec<&'static str>,
+    pub(crate) items: Vec<BatchItemResult>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub(crate) timing_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub(crate) paced_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub(crate) collapsed_duplicates: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub(crate) site_dropped_results: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub(crate) omitted_results: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) fallback_from: Vec<pleb::search::FallbackEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cached: bool,
+}
+
 pub(crate) fn write_contract_catalog(
     mut writer: impl Write,
     operation: SchemaOperation,

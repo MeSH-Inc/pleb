@@ -775,6 +775,77 @@ pub(crate) fn build_filtered_query(
     out
 }
 
+/// Derives a clean extraction focus topic from a search query by stripping search-engine
+/// operators (`site:`, `-site:`, `after:`, `before:`, `filetype:`, `ext:`, `inurl:`, `intitle:`)
+/// and any dangling boolean joiners (`OR` / `AND`) left behind.
+pub fn derive_read_focus(query: &str) -> Option<String> {
+    const OPERATORS: &[&str] = &[
+        "site:",
+        "-site:",
+        "after:",
+        "before:",
+        "filetype:",
+        "ext:",
+        "inurl:",
+        "intitle:",
+    ];
+    let mut tokens: Vec<String> = Vec::new();
+    let mut stripped_any = false;
+    for raw in query.split_whitespace() {
+        let core = raw.trim_matches(|c| c == '(' || c == ')');
+        if core.is_empty() {
+            continue;
+        }
+        let lower = core.to_ascii_lowercase();
+        if OPERATORS.iter().any(|op| lower.starts_with(op)) {
+            stripped_any = true;
+            continue;
+        }
+        if stripped_any && matches!(core, "OR" | "AND") {
+            continue;
+        }
+        tokens.push(core.to_string());
+    }
+    // Drop leading/trailing dangling boolean operators if an operator preceded or followed them.
+    while tokens
+        .first()
+        .is_some_and(|t| matches!(t.as_str(), "OR" | "AND"))
+    {
+        tokens.remove(0);
+    }
+    while tokens
+        .last()
+        .is_some_and(|t| matches!(t.as_str(), "OR" | "AND"))
+    {
+        tokens.pop();
+    }
+    let joined = tokens.join(" ");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Resolves positive site constraints for search-and-read, rejecting contradictory or empty
+/// combinations of `--site` and inline `site:` operators.
+pub fn resolve_search_read_sites(
+    query: &str,
+    site: Option<&str>,
+) -> std::result::Result<Vec<String>, &'static str> {
+    let sites = site_constraints(query, site);
+    let inline = query
+        .split_whitespace()
+        .filter(|raw| {
+            let token = raw.trim_matches(|c| c == '(' || c == ')');
+            token
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("site:"))
+        })
+        .count();
+    if (inline > 0 && site.is_some()) || ((inline > 0 || site.is_some()) && sites.is_empty()) {
+        return Err("read_bytes/outline needs an unambiguous site constraint");
+    }
+    Ok(sites)
+}
+
 pub fn build_brave_search_url(
     query: &str,
     num_results: usize,

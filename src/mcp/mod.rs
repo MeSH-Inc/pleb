@@ -276,13 +276,13 @@ async fn call_tool(
         ToolCall::Extract { input, plan } => {
             call_extract(ctx, budget.structured, input, plan).await
         }
-        ToolCall::Search { plan, read_bytes } => {
-            if read_bytes.is_some() && !budget.structured {
+        ToolCall::Search(plan) => {
+            if plan.read.is_some() && !budget.structured {
                 return Err(RpcError::invalid_params(
-                    "read_bytes requires a structured MCP protocol (2025-06-18 or newer)",
+                    "read_bytes and outline require a structured MCP protocol (2025-06-18 or newer)",
                 ));
             }
-            call_search(ctx, budget, plan, read_bytes).await
+            call_search(ctx, budget, plan).await
         }
         ToolCall::Crawl(plan) => call_crawl(ctx, budget, plan).await,
         ToolCall::Map(plan) => call_map(ctx, budget, plan).await,
