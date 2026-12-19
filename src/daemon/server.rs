@@ -493,6 +493,7 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
         sock_path: sock_path.clone(),
     };
 
+    crate::daemon::record_startup_executable_identity();
     let started_at = Instant::now();
     let pool = Arc::new(SlotPool::default());
     let digest_buffer = Arc::new(DigestBuffer::default());
@@ -580,6 +581,7 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                                 served_c,
                                 notify_c,
                                 shutdown_tx_c,
+                                started_at,
                                 verbose,
                             )
                             .await
@@ -644,6 +646,7 @@ async fn handle_connection(
     requests_served: Arc<AtomicU64>,
     idle_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
+    started_at: Instant,
     verbose: bool,
 ) -> Result<()> {
     let cred = stream
@@ -747,7 +750,7 @@ async fn handle_connection(
             expected_build_id,
         } => {
             if is_version_mismatch(expected_protocol_version, expected_build_id.as_deref()) {
-                let hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+                let hdr = version_mismatch_header(&active_requests, started_at);
                 let _ = write_frame(&mut write_half, &hdr, &[]).await;
                 return Ok(());
             }
@@ -834,7 +837,7 @@ async fn handle_connection(
             expected_build_id,
         } => {
             if is_version_mismatch(expected_protocol_version, expected_build_id.as_deref()) {
-                let hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+                let hdr = version_mismatch_header(&active_requests, started_at);
                 let _ = write_frame(&mut write_half, &hdr, &[]).await;
                 return Ok(());
             }
@@ -1054,6 +1057,17 @@ fn is_version_mismatch(
 ) -> bool {
     expected_protocol_version.is_some_and(|v| v != PROTOCOL_VERSION)
         || expected_build_id.is_some_and(|id| id != BUILD_ID)
+}
+
+fn version_mismatch_header(
+    active_requests: &AtomicUsize,
+    started_at: Instant,
+) -> DaemonResponseHeader {
+    let mut hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+    hdr.active_requests = Some(active_requests.load(Ordering::Acquire));
+    hdr.uptime_secs = Some(started_at.elapsed().as_secs());
+    hdr.daemon_exe_current = Some(super::client::daemon_self_exe_is_current());
+    hdr
 }
 
 async fn wait_for_client_disconnect<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) {

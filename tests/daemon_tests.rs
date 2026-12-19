@@ -3122,3 +3122,368 @@ async fn cef_fetch_never_retries_truncated_daemon_header_truncated_body_or_post_
         );
     }
 }
+
+#[tokio::test]
+async fn live_distinct_binary_daemon_reuse_and_handoff_rules() {
+    let (base, _) = spawn_daemon_test_server().await;
+
+    // Case 1: Live, capability-compatible distinct binary that is busy or freshly started is
+    // reused via pinned build_id without sending rpc_shutdown (prevents dual-binary ping-pong).
+    {
+        let dir = TempStateDir::new();
+        let sock = socket_path(dir.path());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let saw_shutdown = Arc::new(AtomicUsize::new(0));
+        let saw_http = Arc::new(AtomicUsize::new(0));
+        let saw_shutdown_c = Arc::clone(&saw_shutdown);
+        let saw_http_c = Arc::clone(&saw_http);
+        let target_url = format!("{base}/fast-a");
+        let target_url_c = target_url.clone();
+
+        let mock = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                if val["op"] == "shutdown" {
+                    saw_shutdown_c.fetch_add(1, Ordering::AcqRel);
+                    let hdr = DaemonResponseHeader::ok_empty();
+                    let mut enc = serde_json::to_string(&hdr).unwrap();
+                    enc.push('\n');
+                    let _ = write_half.write_all(enc.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                    break;
+                }
+                let idx = saw_http_c.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    assert_eq!(val["expected_build_id"], BUILD_ID);
+                    let mut hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+                    hdr.build_id = "other-live-build".to_string();
+                    hdr.active_requests = Some(1);
+                    hdr.uptime_secs = Some(2);
+                    hdr.daemon_exe_current = Some(true);
+                    let mut enc = serde_json::to_string(&hdr).unwrap();
+                    enc.push('\n');
+                    let _ = write_half.write_all(enc.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                } else {
+                    assert_eq!(val["expected_build_id"], "other-live-build");
+                    let body = b"from-other-live";
+                    let mut hdr = DaemonResponseHeader::ok_empty();
+                    hdr.build_id = "other-live-build".to_string();
+                    hdr.status_code = Some(200);
+                    hdr.final_url = Some(target_url_c.clone());
+                    hdr.content_type = Some("text/plain".to_string());
+                    hdr.body_bytes = body.len();
+                    let mut enc = serde_json::to_string(&hdr).unwrap();
+                    enc.push('\n');
+                    let _ = write_half.write_all(enc.as_bytes()).await;
+                    let _ = write_half.write_all(body).await;
+                    let _ = write_half.flush().await;
+                }
+            }
+        });
+
+        let resp = daemon_http_get_with_executable(
+            dir.path(),
+            None,
+            Duration::from_secs(5),
+            1024 * 1024,
+            Duration::from_secs(5),
+            false,
+            &target_url,
+            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        )
+        .await
+        .expect("live compatible daemon should be reused without shutdown");
+        let _ = mock.await;
+        assert_eq!(resp.body, b"from-other-live");
+        assert_eq!(saw_shutdown.load(Ordering::Acquire), 0);
+        assert_eq!(saw_http.load(Ordering::Acquire), 2);
+    }
+
+    // Case 2: Replaced on-disk daemon (daemon_exe_current == Some(false)) still restarts
+    // immediately even when busy and freshly started (in-place upgrade invariant).
+    {
+        let dir = TempStateDir::new();
+        let sock = socket_path(dir.path());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let saw_shutdown = Arc::new(AtomicUsize::new(0));
+        let saw_shutdown_c = Arc::clone(&saw_shutdown);
+        let sock_c = sock.clone();
+
+        let mock = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                if val["op"] == "shutdown" {
+                    saw_shutdown_c.fetch_add(1, Ordering::AcqRel);
+                    let mut hdr = DaemonResponseHeader::ok_empty();
+                    hdr.build_id = "replaced-old-build".to_string();
+                    let mut enc = serde_json::to_string(&hdr).unwrap();
+                    enc.push('\n');
+                    let _ = write_half.write_all(enc.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                    drop(listener);
+                    let _ = std::fs::remove_file(&sock_c);
+                    break;
+                }
+                let mut hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+                hdr.build_id = "replaced-old-build".to_string();
+                hdr.active_requests = Some(3);
+                hdr.uptime_secs = Some(1);
+                hdr.daemon_exe_current = Some(false);
+                let mut enc = serde_json::to_string(&hdr).unwrap();
+                enc.push('\n');
+                let _ = write_half.write_all(enc.as_bytes()).await;
+                let _ = write_half.flush().await;
+            }
+        });
+
+        let resp = daemon_http_get_with_executable(
+            dir.path(),
+            None,
+            Duration::from_secs(5),
+            1024 * 1024,
+            Duration::from_secs(5),
+            false,
+            &format!("{base}/fast-a"),
+            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        )
+        .await
+        .expect("replaced on-disk daemon must restart and succeed");
+        let _ = mock.await;
+        assert_eq!(resp.body, b"alpha");
+        assert_eq!(saw_shutdown.load(Ordering::Acquire), 1);
+        let _ = daemon_stop(dir.path()).await;
+    }
+
+    // Case 3: Live distinct binary with incompatible capabilities (cronet mismatch) restarts
+    // even when busy and freshly started.
+    {
+        let dir = TempStateDir::new();
+        let sock = socket_path(dir.path());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let saw_shutdown = Arc::new(AtomicUsize::new(0));
+        let saw_shutdown_c = Arc::clone(&saw_shutdown);
+        let sock_c = sock.clone();
+
+        let mock = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                if val["op"] == "shutdown" {
+                    saw_shutdown_c.fetch_add(1, Ordering::AcqRel);
+                    let mut hdr = DaemonResponseHeader::ok_empty();
+                    hdr.build_id = "incompat-live-build".to_string();
+                    let mut enc = serde_json::to_string(&hdr).unwrap();
+                    enc.push('\n');
+                    let _ = write_half.write_all(enc.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                    drop(listener);
+                    let _ = std::fs::remove_file(&sock_c);
+                    break;
+                }
+                let mut hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+                hdr.build_id = "incompat-live-build".to_string();
+                hdr.cronet_enabled = Some(!cfg!(feature = "cronet"));
+                hdr.active_requests = Some(2);
+                hdr.uptime_secs = Some(1);
+                hdr.daemon_exe_current = Some(true);
+                let mut enc = serde_json::to_string(&hdr).unwrap();
+                enc.push('\n');
+                let _ = write_half.write_all(enc.as_bytes()).await;
+                let _ = write_half.flush().await;
+            }
+        });
+
+        let resp = daemon_http_get_with_executable(
+            dir.path(),
+            None,
+            Duration::from_secs(5),
+            1024 * 1024,
+            Duration::from_secs(5),
+            false,
+            &format!("{base}/fast-a"),
+            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        )
+        .await
+        .expect("incompatible live daemon must restart and succeed");
+        let _ = mock.await;
+        assert_eq!(resp.body, b"alpha");
+        assert_eq!(saw_shutdown.load(Ordering::Acquire), 1);
+        let _ = daemon_stop(dir.path()).await;
+    }
+
+    // Case 4: Idle live distinct binary past the 30s handoff grace performs a clean one-way
+    // handoff (restarts to current build without draining active requests).
+    {
+        let dir = TempStateDir::new();
+        let sock = socket_path(dir.path());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let saw_shutdown = Arc::new(AtomicUsize::new(0));
+        let saw_shutdown_c = Arc::clone(&saw_shutdown);
+        let sock_c = sock.clone();
+
+        let mock = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                if val["op"] == "shutdown" {
+                    saw_shutdown_c.fetch_add(1, Ordering::AcqRel);
+                    let mut hdr = DaemonResponseHeader::ok_empty();
+                    hdr.build_id = "idle-other-live".to_string();
+                    let mut enc = serde_json::to_string(&hdr).unwrap();
+                    enc.push('\n');
+                    let _ = write_half.write_all(enc.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                    drop(listener);
+                    let _ = std::fs::remove_file(&sock_c);
+                    break;
+                }
+                let mut hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+                hdr.build_id = "idle-other-live".to_string();
+                hdr.active_requests = Some(0);
+                hdr.uptime_secs = Some(60);
+                hdr.daemon_exe_current = Some(true);
+                let mut enc = serde_json::to_string(&hdr).unwrap();
+                enc.push('\n');
+                let _ = write_half.write_all(enc.as_bytes()).await;
+                let _ = write_half.flush().await;
+            }
+        });
+
+        let resp = daemon_http_get_with_executable(
+            dir.path(),
+            None,
+            Duration::from_secs(5),
+            1024 * 1024,
+            Duration::from_secs(5),
+            false,
+            &format!("{base}/fast-a"),
+            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        )
+        .await
+        .expect("idle past-grace live daemon should hand off cleanly");
+        let _ = mock.await;
+        assert_eq!(resp.body, b"alpha");
+        assert_eq!(saw_shutdown.load(Ordering::Acquire), 1);
+        let _ = daemon_stop(dir.path()).await;
+    }
+
+    // Case 5: If the live daemon exits right before our pinned retry, the client restores
+    // BUILD_ID and spawns its own daemon promptly without hitting the 8s connect timeout.
+    {
+        let dir = TempStateDir::new();
+        let sock = socket_path(dir.path());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let sock_c = sock.clone();
+
+        let mock = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let mut hdr = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+                hdr.build_id = "exiting-live-build".to_string();
+                hdr.active_requests = Some(1);
+                hdr.uptime_secs = Some(1);
+                hdr.daemon_exe_current = Some(true);
+                let mut enc = serde_json::to_string(&hdr).unwrap();
+                enc.push('\n');
+                let _ = write_half.write_all(enc.as_bytes()).await;
+                let _ = write_half.flush().await;
+            }
+            drop(listener);
+            let _ = std::fs::remove_file(&sock_c);
+        });
+
+        let started = Instant::now();
+        let resp = daemon_http_get_with_executable(
+            dir.path(),
+            None,
+            Duration::from_secs(5),
+            1024 * 1024,
+            Duration::from_secs(5),
+            false,
+            &format!("{base}/fast-a"),
+            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        )
+        .await
+        .expect("client must recover promptly if live daemon exits before pinned retry");
+        let _ = mock.await;
+        assert_eq!(resp.body, b"alpha");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "exiting live daemon fallback took too long: {:?}",
+            started.elapsed()
+        );
+        let _ = daemon_stop(dir.path()).await;
+    }
+
+    // Case 6: Live server populates active_requests, uptime_secs, and daemon_exe_current on
+    // pre-execution version_mismatch responses.
+    {
+        let dir = TempStateDir::new();
+        let dir_path = dir.path().to_path_buf();
+        let handle =
+            tokio::spawn(async move { run_daemon(dir_path, Duration::from_secs(5), false).await });
+        let _ = wait_for_ping(dir.path()).await;
+
+        let stream = tokio::net::UnixStream::connect(socket_path(dir.path()))
+            .await
+            .unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let raw_req = serde_json::json!({
+            "op": "http_get",
+            "url": format!("{base}/fast-a"),
+            "proxy": null,
+            "timeout_ms": 5000,
+            "max_body_bytes": 1024,
+            "expected_protocol_version": PROTOCOL_VERSION,
+            "expected_build_id": "synthetic-other-client"
+        });
+        let mut line = serde_json::to_string(&raw_req).unwrap();
+        line.push('\n');
+        write_half.write_all(line.as_bytes()).await.unwrap();
+        write_half.flush().await.unwrap();
+
+        let mut reader = BufReader::new(read_half);
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).await.unwrap();
+        let hdr: DaemonResponseHeader = serde_json::from_str(resp_line.trim()).unwrap();
+        assert!(!hdr.ok);
+        assert!(hdr.version_rejected_before_exec);
+        assert_eq!(hdr.build_id, BUILD_ID);
+        assert_eq!(hdr.active_requests, Some(0));
+        assert!(hdr.uptime_secs.is_some_and(|secs| secs < 30));
+        assert_eq!(hdr.daemon_exe_current, Some(true));
+
+        let _ = daemon_stop(dir.path()).await;
+        let _ = handle.await;
+    }
+}

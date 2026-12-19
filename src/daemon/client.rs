@@ -30,6 +30,9 @@ const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(8);
 const DAEMON_STOP_TIMEOUT: Duration = DRAIN_TIMEOUT.saturating_add(Duration::from_secs(3));
 const CLIENT_IO_GRACE: Duration = Duration::from_secs(5);
 const MAX_DAEMON_LOG_BYTES: u64 = 4 * 1024 * 1024;
+/// Minimum uptime before another live, distinct binary may preempt an idle
+/// capability-compatible daemon sharing the same state directory.
+const LIVE_DAEMON_HANDOFF_GRACE_SECS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileIdentity {
@@ -77,6 +80,27 @@ fn log_compat_daemon_reuse_once(target_build_id: &str) {
             "running pleb binary was replaced on disk (client build_id={}, daemon build_id={}); reusing capability-compatible daemon without restarting",
             BUILD_ID,
             target_build_id
+        );
+    }
+}
+
+fn log_live_daemon_reuse_once(
+    target_build_id: &str,
+    active_requests: Option<usize>,
+    uptime_secs: Option<u64>,
+) {
+    let mut last = LOGGED_COMPAT_DAEMON_BUILD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() != Some(target_build_id) {
+        *last = Some(target_build_id.to_string());
+        drop(last);
+        crate::log::debug!(
+            "reusing active capability-compatible daemon owned by another live pleb binary (client build_id={}, daemon build_id={}, active_requests={:?}, uptime_secs={:?})",
+            BUILD_ID,
+            target_build_id,
+            active_requests,
+            uptime_secs
         );
     }
 }
@@ -414,6 +438,44 @@ fn validate_daemon_executable_identity(
 
 fn exe_identity_status(override_exe: Option<&Path>) -> ExeIdentityStatus {
     validate_daemon_executable_identity(override_exe).0
+}
+
+/// Checks whether the current daemon process's own executable on disk is still
+/// unchanged since startup (ignoring client-side `PLEB_DAEMON_EXECUTABLE` overrides).
+pub(super) fn daemon_self_exe_is_current() -> bool {
+    let Some(snap) = STARTUP_EXE.get_or_init(capture_startup_exe).as_ref() else {
+        return false;
+    };
+    let current_exe_now = std::env::current_exe().ok();
+    let exe_id_now = stat_identity(&snap.exe_path);
+    let argv0_now = snap
+        .argv0_path
+        .as_ref()
+        .and_then(|p| stat_executable_identity(p));
+    snapshot_identity_status(
+        snap,
+        current_exe_now.as_deref(),
+        exe_id_now.as_ref(),
+        argv0_now.as_ref(),
+    ) == ExeIdentityStatus::Current
+}
+
+/// Returns `true` when two distinct, live binaries share one `state_dir` and the
+/// running daemon is capability-compatible and either actively serving requests
+/// or freshly started, so reusing it avoids dual-binary `rpc_shutdown` ping-pong
+/// and 5s drain aborts without ever blocking in-place upgrades (`daemon_exe_current == Some(false)`).
+fn should_reuse_live_compatible_daemon(
+    req: &DaemonRequest,
+    hdr: &DaemonResponseHeader,
+    pre_exec_mismatch: bool,
+) -> bool {
+    pre_exec_mismatch
+        && daemon_capabilities_compatible(req, hdr)
+        && hdr.daemon_exe_current == Some(true)
+        && (hdr.active_requests.unwrap_or(0) > 0
+            || hdr
+                .uptime_secs
+                .is_some_and(|uptime| uptime < LIVE_DAEMON_HANDOFF_GRACE_SECS))
 }
 
 fn daemon_protocol_mismatch_error(msg: impl Into<String>) -> anyhow::Error {
@@ -937,6 +999,53 @@ async fn send_daemon_rpc(
             )));
         }
 
+        if should_reuse_live_compatible_daemon(&req, &hdr, pre_exec_mismatch) {
+            let target_build_id = hdr.build_id.clone();
+            req.set_expected_build_id(Some(target_build_id.clone()));
+            log_live_daemon_reuse_once(&target_build_id, hdr.active_requests, hdr.uptime_secs);
+            match try_send_once(&sock, &req, io_timeout, max_body_bytes).await {
+                Ok((compat_hdr, compat_body)) => {
+                    if compat_hdr.protocol_version == PROTOCOL_VERSION
+                        && compat_hdr.build_id == target_build_id
+                    {
+                        return Ok((compat_hdr, compat_body));
+                    }
+                    if !compat_hdr.ok
+                        && compat_hdr.version_rejected_before_exec
+                        && compat_hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch)
+                        && compat_hdr.protocol_version == PROTOCOL_VERSION
+                        && compat_hdr.build_id == BUILD_ID
+                    {
+                        req.set_expected_build_id(Some(BUILD_ID.to_string()));
+                        let (own_hdr, own_body) =
+                            send_with_start_retry(&sock, &req, io_timeout, max_body_bytes).await?;
+                        if own_hdr.protocol_version == PROTOCOL_VERSION
+                            && own_hdr.build_id == BUILD_ID
+                        {
+                            return Ok((own_hdr, own_body));
+                        }
+                        return Err(daemon_protocol_mismatch_error(format!(
+                            "shared daemon changed build during handoff (got v{}/{}, expected v{}/{}); retry the request",
+                            own_hdr.protocol_version, own_hdr.build_id, PROTOCOL_VERSION, BUILD_ID
+                        )));
+                    }
+                    return Err(daemon_protocol_mismatch_error(format!(
+                        "shared daemon changed build during compatible reuse (got v{}/{}, expected v{}/{}); retry the request",
+                        compat_hdr.protocol_version,
+                        compat_hdr.build_id,
+                        PROTOCOL_VERSION,
+                        target_build_id
+                    )));
+                }
+                Err(err) if is_retryable_pre_response_error(&err) => {
+                    // The live daemon exited right before our pinned retry; restore our
+                    // own build_id and fall through to starting our own daemon cleanly.
+                    req.set_expected_build_id(Some(BUILD_ID.to_string()));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
         // Conditional shutdown: only stop the daemon if its build_id is still the stale one we
         // observed, so a concurrent upgrade by another client is never interrupted.
         let _ = daemon_stop_if_build(state_dir, &hdr.build_id).await;
@@ -1334,6 +1443,86 @@ mod challenge_tests {
         let mut diff_policy = DaemonResponseHeader::ok_empty();
         diff_policy.cef_policy_revision = Some("egress-v0".into());
         assert!(!daemon_capabilities_compatible(&cef_req, &diff_policy));
+    }
+
+    #[test]
+    fn live_compatible_daemon_reuse_prevents_dual_binary_ping_pong_without_blocking_upgrades() {
+        let http_req = DaemonRequest::HttpGet {
+            url: "https://example.com".into(),
+            proxy: None,
+            timeout_ms: 5_000,
+            max_body_bytes: 1024,
+            accept_markdown: false,
+            referer: None,
+            subresource_dest: None,
+            web_bot_auth: None,
+            disable_redirects: false,
+            if_none_match: None,
+            if_modified_since: None,
+            stateless_anonymous: false,
+            pdf_max_body_bytes: None,
+            expected_protocol_version: Some(PROTOCOL_VERSION),
+            expected_build_id: Some("client-build".into()),
+        };
+
+        let mut live_busy = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+        live_busy.build_id = "other-live-build".into();
+        live_busy.daemon_exe_current = Some(true);
+        live_busy.active_requests = Some(1);
+        live_busy.uptime_secs = Some(120);
+        assert!(should_reuse_live_compatible_daemon(
+            &http_req, &live_busy, true
+        ));
+        // Post-exec mismatches must never trigger reuse.
+        assert!(!should_reuse_live_compatible_daemon(
+            &http_req, &live_busy, false
+        ));
+
+        // Fresh idle live daemon (< grace window) is reused to stop sequential ping-pong.
+        let mut live_fresh_idle = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+        live_fresh_idle.build_id = "other-live-build".into();
+        live_fresh_idle.daemon_exe_current = Some(true);
+        live_fresh_idle.active_requests = Some(0);
+        live_fresh_idle.uptime_secs = Some(LIVE_DAEMON_HANDOFF_GRACE_SECS - 1);
+        assert!(should_reuse_live_compatible_daemon(
+            &http_req,
+            &live_fresh_idle,
+            true
+        ));
+
+        // Idle live daemon past the grace window allows a clean one-way handoff.
+        let mut live_idle_aged = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+        live_idle_aged.build_id = "other-live-build".into();
+        live_idle_aged.daemon_exe_current = Some(true);
+        live_idle_aged.active_requests = Some(0);
+        live_idle_aged.uptime_secs = Some(LIVE_DAEMON_HANDOFF_GRACE_SECS);
+        assert!(!should_reuse_live_compatible_daemon(
+            &http_req,
+            &live_idle_aged,
+            true
+        ));
+
+        // Replaced binary on disk (in-place upgrade) must restart even if busy or fresh.
+        let mut replaced = live_busy;
+        replaced.daemon_exe_current = Some(false);
+        replaced.uptime_secs = Some(1);
+        assert!(!should_reuse_live_compatible_daemon(
+            &http_req, &replaced, true
+        ));
+
+        // Legacy/mock daemons omitting daemon_exe_current keep existing restart behavior.
+        let mut legacy = DaemonResponseHeader::version_mismatch("daemon version mismatch");
+        legacy.build_id = "stale-build".into();
+        assert!(!should_reuse_live_compatible_daemon(
+            &http_req, &legacy, true
+        ));
+
+        // Incompatible capabilities (e.g. Cronet vs HTTP1) must never be reused.
+        let mut incompat = live_fresh_idle;
+        incompat.cronet_enabled = Some(!cfg!(feature = "cronet"));
+        assert!(!should_reuse_live_compatible_daemon(
+            &http_req, &incompat, true
+        ));
     }
 
     #[test]

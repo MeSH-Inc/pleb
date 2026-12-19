@@ -302,6 +302,10 @@ pub struct DaemonResponseHeader {
     pub pid: Option<u32>,
     #[serde(default)]
     pub active_requests: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_exe_current: Option<bool>,
     #[serde(default)]
     pub cronet_slots: Option<usize>,
     #[serde(default)]
@@ -364,6 +368,8 @@ impl DaemonResponseHeader {
             cronet_enabled: Some(cfg!(feature = "cronet")),
             pid: None,
             active_requests: None,
+            uptime_secs: None,
+            daemon_exe_current: None,
             cronet_slots: None,
             cef_renderers_alive: None,
             status_code: None,
