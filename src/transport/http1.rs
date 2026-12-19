@@ -1630,6 +1630,11 @@ fn parse_response_head(head_bytes: &[u8]) -> Result<(u16, bool, HeaderMap), Http
     let first_crlf = find_crlf(head_bytes).unwrap_or(head_bytes.len());
     let status_line = std::str::from_utf8(&head_bytes[..first_crlf])
         .map_err(|_| Http1Error::Protocol("non-UTF-8 HTTP status line".to_string()))?;
+    if status_line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err(Http1Error::Protocol(
+            "bare CR or LF in HTTP status line".to_string(),
+        ));
+    }
     let status = parse_status_code(status_line)
         .ok_or_else(|| Http1Error::Protocol("malformed HTTP status line".to_string()))?;
     let http11 = status_line.starts_with("HTTP/1.1 ");
@@ -1671,7 +1676,13 @@ fn parse_response_head(head_bytes: &[u8]) -> Result<(u16, bool, HeaderMap), Http
         let name = std::str::from_utf8(name_bytes)
             .expect("valid header name is ASCII")
             .to_ascii_lowercase();
-        let val_bytes = trim_http_ows(&line[colon + 1..]);
+        let raw_val = &line[colon + 1..];
+        if raw_val.iter().any(|&b| b == b'\r' || b == b'\n') {
+            return Err(Http1Error::Protocol(
+                "bare CR or LF in HTTP response header value".to_string(),
+            ));
+        }
+        let val_bytes = trim_http_ows(raw_val);
         headers.append_raw(name, val_bytes.to_vec());
     }
 
@@ -2126,16 +2137,109 @@ fn parse_chunk_size(line: &[u8]) -> Result<u64, Http1Error> {
         .map_err(|_| Http1Error::Protocol("overflow in HTTP chunk size".into()))
 }
 
-/// Fuzz/regression entry point exercising HTTP/1.1 head, chunk-size, and Content-Encoding parsing.
+/// Fuzz/regression helper exercising HTTP/1.1 head parsing, RFC 9112 framing selection
+/// invariants, bare CR/LF rejection, `Content-Encoding` parsing/decompression, and chunk sizing.
 #[doc(hidden)]
-pub fn fuzz_parse_http1_bytes(data: &[u8]) {
-    if let Ok((_, _, headers)) = parse_response_head(data) {
-        let _ = crate::transport::encoding::parse_content_encodings(&headers);
+pub fn fuzz_parse_http1_head_and_framing(data: &[u8]) {
+    let (head_bytes, body_bytes) = match find_crlf_crlf(data) {
+        Some(end) => (&data[..end], &data[end + 4..]),
+        None => (data, &[][..]),
+    };
+
+    if let Ok((status, http11, headers)) = parse_response_head(head_bytes) {
+        // Semantic oracle 1: accepted response header values must never retain bare CR or LF.
+        for (_, val) in headers.iter() {
+            assert!(
+                !val.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n'),
+                "accepted HTTP/1.1 header value retained bare CR/LF"
+            );
+        }
+
+        // Semantic oracle 2: HEAD responses always select BodyFraming::Empty.
+        let head_framing = determine_framing(Method::Head, status, &headers)
+            .expect("HEAD framing must always succeed");
+        assert!(matches!(head_framing, (BodyFraming::Empty, true)));
+
+        // Semantic oracle 3: GET framing invariants (1xx/204/304 empty, TE precedence over CL,
+        // CL conflict rejection, keep-alive disabled when TE+CL coexist).
+        let has_te = headers.contains_key("transfer-encoding");
+        let has_cl = headers.contains_key(header::CONTENT_LENGTH);
+        let is_bodyless = (100..200).contains(&status) || matches!(status, 204 | 304);
+        let get_framing = determine_framing(Method::Get, status, &headers);
+        let _ = connection_allows_keepalive(http11, &headers);
+
+        if is_bodyless {
+            assert!(matches!(get_framing, Ok((BodyFraming::Empty, true))));
+        } else if has_te {
+            let (framing, keep_alive) =
+                get_framing.expect("Transfer-Encoding framing must not fail");
+            assert!(
+                !matches!(framing, BodyFraming::ContentLength(_)),
+                "Transfer-Encoding must take precedence over Content-Length"
+            );
+            if has_cl {
+                assert!(
+                    !keep_alive,
+                    "keep-alive must be disabled when Transfer-Encoding and Content-Length coexist"
+                );
+            }
+        } else if let Ok((BodyFraming::ContentLength(n), keep_alive)) = &get_framing {
+            assert!(*keep_alive);
+            for val in headers.get_all(header::CONTENT_LENGTH) {
+                let s = val.to_str().expect("accepted Content-Length must be UTF-8");
+                for part in s.split(',').map(str::trim) {
+                    assert_eq!(
+                        part.parse::<u64>().ok(),
+                        Some(*n),
+                        "accepted conflicting Content-Length value"
+                    );
+                }
+            }
+        }
+
+        // Semantic oracle 4: explicit conflicting Content-Length injection is rejected;
+        // explicit Transfer-Encoding: chunked overrides Content-Length and disables keep-alive.
+        let mut conflicting = headers.clone();
+        conflicting.remove("transfer-encoding");
+        conflicting.remove(header::CONTENT_LENGTH);
+        conflicting.append_raw(header::CONTENT_LENGTH.to_string(), b"7".to_vec());
+        conflicting.append_raw(header::CONTENT_LENGTH.to_string(), b"9".to_vec());
+        assert!(
+            determine_framing(Method::Get, 200, &conflicting).is_err(),
+            "conflicting Content-Length headers must be rejected"
+        );
+
+        let mut te_cl = headers.clone();
+        te_cl.remove("transfer-encoding");
+        te_cl.remove(header::CONTENT_LENGTH);
+        te_cl.append_raw("transfer-encoding".to_string(), b"chunked".to_vec());
+        te_cl.append_raw(header::CONTENT_LENGTH.to_string(), b"42".to_vec());
+        assert!(
+            matches!(
+                determine_framing(Method::Get, 200, &te_cl),
+                Ok((BodyFraming::Chunked, false))
+            ),
+            "Transfer-Encoding: chunked must override Content-Length and disable keep-alive"
+        );
+
+        // Semantic oracle 5: Content-Encoding parsing + bounded streaming decode when body present.
+        if let Ok(Some(layers)) = crate::transport::encoding::parse_content_encodings(&headers) {
+            if !body_bytes.is_empty() {
+                crate::transport::encoding::fuzz_decode_layers(&layers, body_bytes);
+            }
+        }
     }
+
     for line in data.split(|&b| b == b'\n').take(32) {
         let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
         let _ = parse_chunk_size(trimmed);
     }
+}
+
+/// Fuzz/regression entry point exercising HTTP/1.1 head, framing, chunk-size, and Content-Encoding parsing.
+#[doc(hidden)]
+pub fn fuzz_parse_http1_bytes(data: &[u8]) {
+    fuzz_parse_http1_head_and_framing(data);
 }
 
 #[cfg(test)]
@@ -2306,6 +2410,23 @@ mod tests {
         let mut secret = HeaderValue::from_str("session=abc").unwrap();
         secret.set_sensitive(true);
         assert_eq!(format!("{secret:?}"), "Sensitive([REDACTED])");
+
+        // Reject bare CR or LF inside response status lines and header values (RFC 9112 §2.2).
+        assert!(parse_response_head(b"HTTP/1.1 200 OK\r\nX-Test: a\rb\r\n").is_err());
+        assert!(parse_response_head(b"HTTP/1.1 200 OK\r\nX-Test: a\nb\r\n").is_err());
+        assert!(parse_response_head(b"HTTP/1.1 200 OK\nX-Injected: 1\r\n").is_err());
+        assert!(parse_response_head(b"HTTP/1.1 200 OK\rX-Injected: 1\r\n").is_err());
+
+        // Transfer-Encoding: chunked overrides Content-Length and disables keep-alive.
+        let (status, _, te_headers) = parse_response_head(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert!(matches!(
+            determine_framing(Method::Get, status, &te_headers),
+            Ok((BodyFraming::Chunked, false))
+        ));
     }
 
     #[test]

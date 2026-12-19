@@ -35,10 +35,14 @@ done
 # Also unset PLEB_RELEASE_RPATH from Containerfile.linux-release so dev test binaries
 # retain the checkout libcronet.so rpath (package-release.sh sets PLEB_RELEASE_RPATH=1 explicitly).
 unset BRAVE_API_KEY TAVILY_API_KEY SERPER_API_KEY EXA_API_KEY FIRECRAWL_API_KEY SEARXNG_URL \
-      PLEB_CREDENTIALS PLEB_PROXY PLEB_CDP_URL PLEB_CEF_RENDERER \
+      PLEB_CREDENTIALS PLEB_PROXY PLEB_CDP_URL \
       PLEB_WEB_BOT_AUTH_JWK PLEB_WEB_BOT_AUTH_AGENT \
       PLEB_CDP_ACCESS_CLIENT_ID PLEB_CDP_ACCESS_CLIENT_SECRET PLEB_CDP_ACCESS_HOST \
       PLEB_RELEASE_RPATH || true
+
+if [[ "${PLEB_RUN_LIVE_CEF:-0}" != "1" ]]; then
+    unset PLEB_CEF_RENDERER || true
+fi
 
 export PLEB_NO_HOME_CEF=1
 export PLEB_NO_KEYCHAIN=1
@@ -76,6 +80,13 @@ fi
 
 cd "$REPO_ROOT"
 
+if [[ "${PLEB_RUN_LIVE_CEF:-0}" == "1" ]]; then
+    if [[ -z "${PLEB_CEF_RENDERER:-}" || ! -x "${PLEB_CEF_RENDERER}" ]]; then
+        echo "Error: PLEB_RUN_LIVE_CEF=1 requires PLEB_CEF_RENDERER to point to an executable staged renderer binary." >&2
+        exit 1
+    fi
+fi
+
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/pleb-ci-XXXXXX")"
 chmod 700 "$WORK_TMP"
 cleanup() {
@@ -109,9 +120,11 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features cronet --locked
 cargo clippy --all-targets --locked -- -D warnings
 cargo clippy --all-targets --features cronet --locked -- -D warnings
-if command -v cargo-deny >/dev/null 2>&1; then
-    cargo deny check
+if ! command -v cargo-deny >/dev/null 2>&1; then
+    echo "Error: cargo-deny is required for supply-chain verification but was not found in PATH." >&2
+    exit 1
 fi
+cargo deny check
 python3 scripts/generate-sbom.py --output "${WORK_TMP}/pleb.sbom.json"
 
 echo "--- :test_tube: Default pure-Rust HTTP/1.1 test suite"
@@ -121,10 +134,17 @@ echo "--- :test_tube: Cronet-enabled test suite + corpus ratchet"
 cargo test --features cronet --locked
 cargo test --features cronet --locked --test corpus_evaluation
 
-if [[ -n "${PLEB_MSRV:-}" ]] && command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q "^${PLEB_MSRV}"; then
-    echo "--- :rust: MSRV (${PLEB_MSRV}) check (default + cronet)"
-    cargo "+${PLEB_MSRV}" check --all-targets --locked
-    cargo "+${PLEB_MSRV}" check --all-targets --features cronet --locked
+MSRV_TOOLCHAIN="${PLEB_MSRV:-1.92.0}"
+if ! command -v rustup >/dev/null 2>&1; then
+    echo "Error: rustup is required for MSRV (${MSRV_TOOLCHAIN}) verification but was not found in PATH." >&2
+    exit 1
 fi
+if ! rustup toolchain list | grep -q "^${MSRV_TOOLCHAIN}"; then
+    echo "Error: Rust MSRV toolchain '${MSRV_TOOLCHAIN}' is required but not installed." >&2
+    exit 1
+fi
+echo "--- :rust: MSRV (${MSRV_TOOLCHAIN}) check (default + cronet)"
+cargo "+${MSRV_TOOLCHAIN}" check --all-targets --locked
+cargo "+${MSRV_TOOLCHAIN}" check --all-targets --features cronet --locked
 
 echo "--- :white_check_mark: Qualification passed for ${TARGET:-native}"

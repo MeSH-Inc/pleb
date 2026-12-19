@@ -596,23 +596,433 @@ async fn daemon_round_trips_structured_transport_error_kinds() {
     server.await.unwrap();
 }
 
-#[test]
-fn adversarial_zero_untyped_error_matches_in_transport_and_daemon() {
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dirs = [manifest.join("src/transport"), manifest.join("src/daemon")];
-    let forbidden = [
-        ".to_string().contains(",
-        ".to_string().starts_with(",
-        ".to_string().ends_with(",
-        ".message.contains(",
-        ".message.starts_with(",
-        "err.starts_with(",
-        "error.starts_with(",
-        "msg.starts_with(",
-    ];
+mod ast_error_gate {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use syn::visit::{self, Visit};
+    use syn::{Attribute, Expr, ExprMethodCall, ImplItem, Item, Stmt, TraitItem};
+
+    fn consume_cfg_meta(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
+        if meta.input.peek(syn::token::Paren) {
+            meta.parse_nested_meta(|nested| consume_cfg_meta(&nested))
+        } else if meta.input.peek(syn::Token![=]) {
+            let _ = meta.value()?.parse::<syn::Expr>()?;
+            Ok(())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn cfg_meta_is_test_only(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool> {
+        if meta.path.is_ident("test") {
+            return Ok(true);
+        }
+        if meta.path.is_ident("all") {
+            let mut has_test = false;
+            meta.parse_nested_meta(|nested| {
+                if cfg_meta_is_test_only(&nested)? {
+                    has_test = true;
+                }
+                Ok(())
+            })?;
+            return Ok(has_test);
+        }
+        // Never skip `not(test)` or `any(test, ...)` because both compile in non-test builds.
+        consume_cfg_meta(meta)?;
+        Ok(false)
+    }
+
+    fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
+        attrs.iter().any(|attr| {
+            if !attr.path().is_ident("cfg") {
+                return false;
+            }
+            let mut is_test_only = false;
+            let _ = attr.parse_nested_meta(|meta| {
+                if cfg_meta_is_test_only(&meta)? {
+                    is_test_only = true;
+                }
+                Ok(())
+            });
+            is_test_only
+        })
+    }
+
+    fn item_attrs(item: &Item) -> Option<&[Attribute]> {
+        match item {
+            Item::Const(i) => Some(&i.attrs),
+            Item::Enum(i) => Some(&i.attrs),
+            Item::ExternCrate(i) => Some(&i.attrs),
+            Item::Fn(i) => Some(&i.attrs),
+            Item::ForeignMod(i) => Some(&i.attrs),
+            Item::Impl(i) => Some(&i.attrs),
+            Item::Macro(i) => Some(&i.attrs),
+            Item::Mod(i) => Some(&i.attrs),
+            Item::Static(i) => Some(&i.attrs),
+            Item::Struct(i) => Some(&i.attrs),
+            Item::Trait(i) => Some(&i.attrs),
+            Item::TraitAlias(i) => Some(&i.attrs),
+            Item::Type(i) => Some(&i.attrs),
+            Item::Union(i) => Some(&i.attrs),
+            Item::Use(i) => Some(&i.attrs),
+            _ => None,
+        }
+    }
+
+    fn impl_item_attrs(item: &ImplItem) -> Option<&[Attribute]> {
+        match item {
+            ImplItem::Const(i) => Some(&i.attrs),
+            ImplItem::Fn(i) => Some(&i.attrs),
+            ImplItem::Type(i) => Some(&i.attrs),
+            ImplItem::Macro(i) => Some(&i.attrs),
+            _ => None,
+        }
+    }
+
+    fn trait_item_attrs(item: &TraitItem) -> Option<&[Attribute]> {
+        match item {
+            TraitItem::Const(i) => Some(&i.attrs),
+            TraitItem::Fn(i) => Some(&i.attrs),
+            TraitItem::Type(i) => Some(&i.attrs),
+            TraitItem::Macro(i) => Some(&i.attrs),
+            _ => None,
+        }
+    }
+
+    fn expr_attrs(expr: &Expr) -> Option<&[Attribute]> {
+        match expr {
+            Expr::Array(e) => Some(&e.attrs),
+            Expr::Assign(e) => Some(&e.attrs),
+            Expr::Async(e) => Some(&e.attrs),
+            Expr::Await(e) => Some(&e.attrs),
+            Expr::Binary(e) => Some(&e.attrs),
+            Expr::Block(e) => Some(&e.attrs),
+            Expr::Break(e) => Some(&e.attrs),
+            Expr::Call(e) => Some(&e.attrs),
+            Expr::Cast(e) => Some(&e.attrs),
+            Expr::Closure(e) => Some(&e.attrs),
+            Expr::Const(e) => Some(&e.attrs),
+            Expr::Continue(e) => Some(&e.attrs),
+            Expr::Field(e) => Some(&e.attrs),
+            Expr::ForLoop(e) => Some(&e.attrs),
+            Expr::Group(e) => Some(&e.attrs),
+            Expr::If(e) => Some(&e.attrs),
+            Expr::Index(e) => Some(&e.attrs),
+            Expr::Infer(e) => Some(&e.attrs),
+            Expr::Let(e) => Some(&e.attrs),
+            Expr::Lit(e) => Some(&e.attrs),
+            Expr::Loop(e) => Some(&e.attrs),
+            Expr::Macro(e) => Some(&e.attrs),
+            Expr::Match(e) => Some(&e.attrs),
+            Expr::MethodCall(e) => Some(&e.attrs),
+            Expr::Paren(e) => Some(&e.attrs),
+            Expr::Path(e) => Some(&e.attrs),
+            Expr::Range(e) => Some(&e.attrs),
+            Expr::RawAddr(e) => Some(&e.attrs),
+            Expr::Reference(e) => Some(&e.attrs),
+            Expr::Repeat(e) => Some(&e.attrs),
+            Expr::Return(e) => Some(&e.attrs),
+            Expr::Struct(e) => Some(&e.attrs),
+            Expr::Try(e) => Some(&e.attrs),
+            Expr::TryBlock(e) => Some(&e.attrs),
+            Expr::Tuple(e) => Some(&e.attrs),
+            Expr::Unary(e) => Some(&e.attrs),
+            Expr::Unsafe(e) => Some(&e.attrs),
+            Expr::While(e) => Some(&e.attrs),
+            Expr::Yield(e) => Some(&e.attrs),
+            _ => None,
+        }
+    }
+
+    fn peel_string_transforms(mut expr: &Expr) -> &Expr {
+        loop {
+            match expr {
+                Expr::Paren(p) => expr = &p.expr,
+                Expr::Group(g) => expr = &g.expr,
+                Expr::Reference(r) => expr = &r.expr,
+                Expr::MethodCall(mc)
+                    if matches!(
+                        mc.method.to_string().as_str(),
+                        "as_str"
+                            | "as_deref"
+                            | "trim"
+                            | "trim_start"
+                            | "trim_end"
+                            | "to_lowercase"
+                            | "to_ascii_lowercase"
+                            | "to_uppercase"
+                            | "to_ascii_uppercase"
+                    ) =>
+                {
+                    expr = &mc.receiver;
+                }
+                _ => return expr,
+            }
+        }
+    }
+
+    fn is_error_like_ident(name: &str) -> bool {
+        matches!(
+            name,
+            "err" | "error" | "msg" | "err_msg" | "error_msg" | "error_text"
+        )
+    }
+
+    fn classify_untyped_error_receiver(
+        expr: &Expr,
+        error_string_vars: &HashSet<String>,
+    ) -> Option<&'static str> {
+        match peel_string_transforms(expr) {
+            Expr::MethodCall(mc) if mc.method == "to_string" => Some(".to_string()"),
+            Expr::Field(field) => match &field.member {
+                syn::Member::Named(ident) if ident == "message" => Some(".message"),
+                _ => None,
+            },
+            Expr::Macro(m) if m.mac.path.is_ident("format") => Some("format!(...)"),
+            Expr::Path(p) => p.path.get_ident().and_then(|ident| {
+                let s = ident.to_string();
+                if is_error_like_ident(&s) {
+                    Some("error/msg variable")
+                } else if error_string_vars.contains(&s) {
+                    Some("error-derived local string")
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        }
+    }
+
+    fn is_error_string_init(expr: &Expr, error_string_vars: &HashSet<String>) -> bool {
+        match peel_string_transforms(expr) {
+            Expr::MethodCall(mc) if mc.method == "to_string" => {
+                matches!(
+                    peel_string_transforms(&mc.receiver),
+                    Expr::Path(p)
+                        if p.path
+                            .get_ident()
+                            .is_some_and(|id| {
+                                let name = id.to_string();
+                                is_error_like_ident(&name) || matches!(name.as_str(), "e" | "te")
+                            })
+                )
+            }
+            Expr::Field(field) => {
+                matches!(&field.member, syn::Member::Named(ident) if ident == "message")
+            }
+            Expr::Path(p) => p
+                .path
+                .get_ident()
+                .is_some_and(|id| error_string_vars.contains(&id.to_string())),
+            _ => false,
+        }
+    }
+
+    struct UntypedErrorMatchVisitor<'a> {
+        label: &'a str,
+        fn_stack: Vec<String>,
+        scope_vars: Vec<HashSet<String>>,
+        violations: Vec<String>,
+    }
+
+    impl<'a> UntypedErrorMatchVisitor<'a> {
+        fn new(label: &'a str) -> Self {
+            Self {
+                label,
+                fn_stack: Vec::new(),
+                scope_vars: vec![HashSet::new()],
+                violations: Vec::new(),
+            }
+        }
+
+        fn current_error_vars(&self) -> HashSet<String> {
+            let mut merged = HashSet::new();
+            for scope in &self.scope_vars {
+                merged.extend(scope.iter().cloned());
+            }
+            merged
+        }
+    }
+
+    impl<'ast> Visit<'ast> for UntypedErrorMatchVisitor<'_> {
+        fn visit_file(&mut self, file: &'ast syn::File) {
+            if has_cfg_test_attr(&file.attrs) {
+                return;
+            }
+            visit::visit_file(self, file);
+        }
+
+        fn visit_item(&mut self, item: &'ast Item) {
+            if item_attrs(item).is_some_and(has_cfg_test_attr) {
+                return;
+            }
+            if let Item::Fn(f) = item {
+                self.fn_stack.push(f.sig.ident.to_string());
+                self.scope_vars.push(HashSet::new());
+                visit::visit_item_fn(self, f);
+                self.scope_vars.pop();
+                self.fn_stack.pop();
+                return;
+            }
+            visit::visit_item(self, item);
+        }
+
+        fn visit_impl_item(&mut self, item: &'ast ImplItem) {
+            if impl_item_attrs(item).is_some_and(has_cfg_test_attr) {
+                return;
+            }
+            if let ImplItem::Fn(f) = item {
+                self.fn_stack.push(f.sig.ident.to_string());
+                self.scope_vars.push(HashSet::new());
+                visit::visit_impl_item_fn(self, f);
+                self.scope_vars.pop();
+                self.fn_stack.pop();
+                return;
+            }
+            visit::visit_impl_item(self, item);
+        }
+
+        fn visit_trait_item(&mut self, item: &'ast TraitItem) {
+            if trait_item_attrs(item).is_some_and(has_cfg_test_attr) {
+                return;
+            }
+            visit::visit_trait_item(self, item);
+        }
+
+        fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+            let attrs = match stmt {
+                Stmt::Local(l) => Some(l.attrs.as_slice()),
+                Stmt::Item(i) => item_attrs(i),
+                Stmt::Expr(e, _) => expr_attrs(e),
+                Stmt::Macro(m) => Some(m.attrs.as_slice()),
+            };
+            if attrs.is_some_and(has_cfg_test_attr) {
+                return;
+            }
+            if let Stmt::Local(local) = stmt {
+                if let Some(init) = &local.init {
+                    let current = self.current_error_vars();
+                    if is_error_string_init(&init.expr, &current) {
+                        if let syn::Pat::Ident(pat_ident) = &local.pat {
+                            if let Some(top) = self.scope_vars.last_mut() {
+                                top.insert(pat_ident.ident.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            visit::visit_stmt(self, stmt);
+        }
+
+        fn visit_block(&mut self, block: &'ast syn::Block) {
+            self.scope_vars.push(HashSet::new());
+            visit::visit_block(self, block);
+            self.scope_vars.pop();
+        }
+
+        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+            if has_cfg_test_attr(&arm.attrs) {
+                return;
+            }
+            visit::visit_arm(self, arm);
+        }
+
+        fn visit_expr(&mut self, expr: &'ast Expr) {
+            if expr_attrs(expr).is_some_and(has_cfg_test_attr) {
+                return;
+            }
+            visit::visit_expr(self, expr);
+        }
+
+        fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
+            if has_cfg_test_attr(&call.attrs) {
+                return;
+            }
+            let method = call.method.to_string();
+            if matches!(method.as_str(), "contains" | "starts_with" | "ends_with") {
+                let current = self.current_error_vars();
+                if let Some(kind) = classify_untyped_error_receiver(&call.receiver, &current) {
+                    let fn_ctx = self
+                        .fn_stack
+                        .last()
+                        .map(String::as_str)
+                        .unwrap_or("<top-level>");
+                    self.violations.push(format!(
+                        "{}: fn {fn_ctx}: untyped error string match `.{method}(...)` on {kind}",
+                        self.label
+                    ));
+                }
+            }
+            visit::visit_expr_method_call(self, call);
+        }
+    }
+
+    pub fn scan_source_str(label: &str, src: &str) -> Vec<String> {
+        let parsed = syn::parse_file(src)
+            .unwrap_or_else(|err| panic!("failed to parse Rust AST for {label}: {err}"));
+        let mut visitor = UntypedErrorMatchVisitor::new(label);
+        visitor.visit_file(&parsed);
+        visitor.violations
+    }
+
+    fn collect_out_of_line_cfg_test_mods(
+        file_path: &Path,
+        items: &[Item],
+        out_files: &mut HashSet<PathBuf>,
+        out_dirs: &mut HashSet<PathBuf>,
+    ) {
+        let parent = file_path.parent().unwrap_or_else(|| Path::new(""));
+        let stem = file_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let child_root = if matches!(stem, "mod" | "lib" | "main") {
+            parent.to_path_buf()
+        } else {
+            parent.join(stem)
+        };
+        for item in items {
+            let Item::Mod(m) = item else {
+                continue;
+            };
+            if let Some((_, inner)) = &m.content {
+                if !has_cfg_test_attr(&m.attrs) {
+                    collect_out_of_line_cfg_test_mods(file_path, inner, out_files, out_dirs);
+                }
+            } else if has_cfg_test_attr(&m.attrs) {
+                let mut explicit_path = None;
+                for attr in &m.attrs {
+                    if attr.path().is_ident("path") {
+                        if let Ok(syn::MetaNameValue {
+                            value:
+                                Expr::Lit(syn::ExprLit {
+                                    lit: syn::Lit::Str(lit),
+                                    ..
+                                }),
+                            ..
+                        }) = attr.meta.require_name_value()
+                        {
+                            explicit_path = Some(parent.join(lit.value()));
+                        }
+                    }
+                }
+                if let Some(p) = explicit_path {
+                    out_files.insert(p);
+                } else {
+                    let mod_name = m.ident.to_string();
+                    out_files.insert(child_root.join(format!("{mod_name}.rs")));
+                    let mod_dir = child_root.join(&mod_name);
+                    out_files.insert(mod_dir.join("mod.rs"));
+                    out_dirs.insert(mod_dir);
+                }
+            }
+        }
+    }
+
     fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
             if path.is_dir() {
                 collect_rs_files(&path, out);
             } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
@@ -620,31 +1030,487 @@ fn adversarial_zero_untyped_error_matches_in_transport_and_daemon() {
             }
         }
     }
-    let mut rs_files = Vec::new();
-    for dir in dirs {
-        collect_rs_files(&dir, &mut rs_files);
-    }
-    let mut violations = Vec::new();
-    for path in rs_files {
-        let src = std::fs::read_to_string(&path).unwrap();
-        let non_test = src.split("#[cfg(test)]").next().unwrap_or(&src);
-        for (idx, line) in non_test.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
+
+    pub fn scan_directories(dirs: &[PathBuf]) -> Vec<String> {
+        let mut rs_files = Vec::new();
+        for dir in dirs {
+            collect_rs_files(dir, &mut rs_files);
+        }
+
+        let mut cfg_test_files = HashSet::new();
+        let mut cfg_test_dirs = HashSet::new();
+        let mut parsed_files = Vec::with_capacity(rs_files.len());
+        for path in rs_files {
+            let src = std::fs::read_to_string(&path).unwrap();
+            let parsed = syn::parse_file(&src)
+                .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
+            collect_out_of_line_cfg_test_mods(
+                &path,
+                &parsed.items,
+                &mut cfg_test_files,
+                &mut cfg_test_dirs,
+            );
+            parsed_files.push((path, parsed));
+        }
+
+        let mut violations = Vec::new();
+        for (path, parsed) in parsed_files {
+            if cfg_test_files.contains(&path)
+                || cfg_test_dirs.iter().any(|dir| path.starts_with(dir))
+            {
                 continue;
             }
-            for pat in forbidden {
-                if trimmed.contains(pat) {
-                    violations.push(format!("{}:{}: {}", path.display(), idx + 1, trimmed));
-                }
-            }
+            let label = path.display().to_string();
+            let mut visitor = UntypedErrorMatchVisitor::new(&label);
+            visitor.visit_file(&parsed);
+            violations.extend(visitor.violations);
         }
+        violations
     }
+}
+
+#[test]
+fn adversarial_zero_untyped_error_matches_in_transport_and_daemon() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dirs = [
+        manifest.join("src/transport"),
+        manifest.join("src/daemon"),
+        manifest.join("src/fetch/acquire"),
+        manifest.join("src/mcp"),
+    ];
+    let violations = ast_error_gate::scan_directories(&dirs);
     assert!(
         violations.is_empty(),
-        "untyped_error_matches must be 0 in src/transport & src/daemon:\n{}",
+        "untyped_error_matches must be 0 across src/transport, src/daemon, src/fetch/acquire, and src/mcp:\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn ast_error_gate_catches_violations_after_inline_cfg_test_and_allows_test_only_items() {
+    // Positive fixture: production items AFTER an inline `#[cfg(test)]` helper/module MUST still
+    // be scanned (the old string splitter stopped at the first `#[cfg(test)]`).
+    let positive_fixture = r#"
+        #[cfg(test)]
+        mod inline_test_helper {
+            fn allowed_in_test(err: &anyhow::Error) -> bool {
+                err.to_string().contains("ignored inside cfg(test)")
+            }
+        }
+
+        #[cfg(test)]
+        fn inline_test_fn(msg: &str) -> bool {
+            msg.starts_with("allowed in test fn")
+        }
+
+        fn prod_after_inline_cfg_test(err: &anyhow::Error, te: &FakeErr, msg: &str) -> bool {
+            let a = err.to_string().contains("timed out");
+            let b = err
+                .to_string()
+                .to_ascii_lowercase()
+                .starts_with("timeout");
+            let c = te.message.ends_with("reset");
+            let d = msg.starts_with("403");
+            let captured = err.to_string();
+            let e = captured.contains("broken pipe");
+            a || b || c || d || e
+        }
+
+        #[cfg(not(test))]
+        fn prod_not_test(error: &str) -> bool {
+            error.starts_with("connection refused")
+        }
+
+        #[cfg(any(test, feature = "cronet"))]
+        fn prod_any_cfg(err: &anyhow::Error) -> bool {
+            err.to_string().ends_with("eof")
+        }
+    "#;
+    let positive_hits = ast_error_gate::scan_source_str("positive_fixture.rs", positive_fixture);
+    assert_eq!(
+        positive_hits.len(),
+        7,
+        "expected all 7 production violations after inline #[cfg(test)] to be caught, got:\n{}",
+        positive_hits.join("\n")
+    );
+    assert!(positive_hits
+        .iter()
+        .any(|v| v.contains("fn prod_after_inline_cfg_test") && v.contains(".contains(")));
+    assert!(positive_hits
+        .iter()
+        .any(|v| v.contains("fn prod_after_inline_cfg_test") && v.contains(".starts_with(")));
+    assert!(positive_hits
+        .iter()
+        .any(|v| v.contains("fn prod_after_inline_cfg_test") && v.contains(".message")));
+    assert!(positive_hits
+        .iter()
+        .any(|v| v.contains("fn prod_after_inline_cfg_test")
+            && v.contains("error-derived local string")));
+    assert!(positive_hits.iter().any(|v| v.contains("fn prod_not_test")));
+    assert!(positive_hits.iter().any(|v| v.contains("fn prod_any_cfg")));
+
+    // Negative fixture: test-only items (`#[cfg(test)]`, `#[cfg(all(unix, test))]`), comments,
+    // string literals, and typed downcasts after inline `#[cfg(test)]` must produce 0 violations.
+    let negative_fixture = r#"
+        #[cfg(test)]
+        fn helper_before_prod(err: &anyhow::Error) {
+            assert!(err.to_string().contains("allowed"));
+        }
+
+        #[cfg(all(unix, feature = "cronet", test))]
+        fn unix_test_only(err: &anyhow::Error) {
+            assert!(err.to_string().starts_with("allowed"));
+        }
+
+        fn clean_prod_after_cfg_test(err: &anyhow::Error, url: &str) -> bool {
+            // Comment mentioning err.to_string().contains("timeout") must be ignored.
+            let literal = ".to_string().contains(\"timeout\")";
+            let _ = literal;
+            url.starts_with("https://") && err.is::<std::io::Error>()
+        }
+    "#;
+    let negative_hits = ast_error_gate::scan_source_str("negative_fixture.rs", negative_fixture);
+    assert!(
+        negative_hits.is_empty(),
+        "expected 0 violations on clean negative fixture, got:\n{}",
+        negative_hits.join("\n")
+    );
+}
+
+#[test]
+fn behavioral_error_string_invariance_direct_path() {
+    use pleb::arguments::Surface;
+    use pleb::fetch::{fetch_error_advice, FetchError};
+    use pleb::transport::{
+        is_retryable_network_error, transport_error_kind, TransportError, TransportErrorKind,
+    };
+
+    let all_kinds = [
+        TransportErrorKind::Timeout,
+        TransportErrorKind::LoadError,
+        TransportErrorKind::InvalidSelector,
+        TransportErrorKind::ResponseTooLarge,
+        TransportErrorKind::Canceled,
+        TransportErrorKind::ProtocolMismatch,
+        TransportErrorKind::RedirectBlocked,
+        TransportErrorKind::PublicCaptureDisallowed,
+        TransportErrorKind::ChallengeBlocked,
+        TransportErrorKind::Network,
+    ];
+    let msg_a = "opaque-diagnostic-alpha-111";
+    let msg_b = "timed out: 403 captcha challenge blocked redirect protocol mismatch invalid selector response too large";
+
+    for kind in all_kinds {
+        for retryable in [false, true] {
+            let err_a =
+                anyhow::Error::new(TransportError::new(kind, msg_a).with_retryable(retryable));
+            let err_b =
+                anyhow::Error::new(TransportError::new(kind, msg_b).with_retryable(retryable));
+
+            assert_eq!(transport_error_kind(&err_a), Some(kind));
+            assert_eq!(transport_error_kind(&err_b), Some(kind));
+            assert_eq!(
+                is_retryable_network_error(&err_a),
+                is_retryable_network_error(&err_b),
+                "retryability drifted on message mutation for {kind:?} (retryable={retryable})"
+            );
+            assert_eq!(
+                is_retryable_network_error(&err_a),
+                kind == TransportErrorKind::Network && retryable
+            );
+
+            let fetch_a = FetchError::Transport(err_a);
+            let fetch_b = FetchError::Transport(err_b);
+            assert_eq!(
+                fetch_a.exit_code(),
+                fetch_b.exit_code(),
+                "CLI exit code drifted on message mutation for {kind:?}"
+            );
+            assert_eq!(
+                fetch_a.kind(),
+                fetch_b.kind(),
+                "JSON error kind drifted on message mutation for {kind:?}"
+            );
+            assert_eq!(
+                fetch_error_advice(&fetch_a, false, Surface::CliFetch),
+                fetch_error_advice(&fetch_b, false, Surface::CliFetch),
+                "CLI advice drifted on message mutation for {kind:?}"
+            );
+            assert_eq!(
+                fetch_error_advice(&fetch_a, false, Surface::McpFetch),
+                fetch_error_advice(&fetch_b, false, Surface::McpFetch),
+                "MCP advice drifted on message mutation for {kind:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn behavioral_error_string_invariance_daemon_rpc_cli_and_mcp() {
+    use pleb::arguments::Surface;
+    use pleb::fetch::{fetch_error_advice, FetchError};
+    use pleb::policy::BlockReason;
+    use pleb::transport::{is_retryable_network_error, transport_error_kind, TransportErrorKind};
+    use std::process::Stdio;
+    use std::sync::Mutex;
+
+    const MSG_A: &str = "opaque-daemon-diagnostic-alpha-42";
+    const MSG_B: &str = "timed out: 403 captcha challenge blocked redirect protocol mismatch invalid selector response too large";
+
+    fn build_daemon_err_header(
+        kind: TransportErrorKind,
+        msg: &str,
+        retryable: bool,
+    ) -> DaemonResponseHeader {
+        let limit = (kind == TransportErrorKind::ResponseTooLarge).then_some(4096);
+        let mut hdr = DaemonResponseHeader::err(msg, Some(kind), limit).with_retryable(retryable);
+        if kind == TransportErrorKind::ChallengeBlocked {
+            hdr.final_url = Some("http://127.0.0.1:9/invariance".to_string());
+            hdr.status_code = Some(403);
+            hdr.block_reason = Some(BlockReason::BotChallenge);
+        }
+        hdr
+    }
+
+    #[derive(Clone)]
+    struct ScriptedErr {
+        kind: TransportErrorKind,
+        msg: &'static str,
+        retryable: bool,
+    }
+
+    let dir = TempStateDir::new();
+    let sock = socket_path(dir.path());
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let scripted: Arc<Mutex<ScriptedErr>> = Arc::new(Mutex::new(ScriptedErr {
+        kind: TransportErrorKind::Network,
+        msg: MSG_A,
+        retryable: false,
+    }));
+    let scripted_srv = Arc::clone(&scripted);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let scripted_conn = Arc::clone(&scripted_srv);
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let hdr = if line.contains("\"Ping\"") {
+                    DaemonResponseHeader::ok_empty()
+                } else {
+                    let s = scripted_conn.lock().unwrap().clone();
+                    build_daemon_err_header(s.kind, s.msg, s.retryable)
+                };
+                let mut enc = serde_json::to_string(&hdr).unwrap();
+                enc.push('\n');
+                let _ = write_half.write_all(enc.as_bytes()).await;
+                let _ = write_half.flush().await;
+            });
+        }
+    });
+
+    // 1. Daemon RPC invariance across every TransportErrorKind variant.
+    let rpc_cases = [
+        (TransportErrorKind::Timeout, false),
+        (TransportErrorKind::LoadError, false),
+        (TransportErrorKind::InvalidSelector, false),
+        (TransportErrorKind::ResponseTooLarge, false),
+        (TransportErrorKind::Canceled, false),
+        (TransportErrorKind::ProtocolMismatch, false),
+        (TransportErrorKind::RedirectBlocked, false),
+        (TransportErrorKind::PublicCaptureDisallowed, false),
+        (TransportErrorKind::ChallengeBlocked, false),
+        (TransportErrorKind::Network, false),
+        (TransportErrorKind::Network, true),
+    ];
+
+    for (kind, retryable) in rpc_cases {
+        *scripted.lock().unwrap() = ScriptedErr {
+            kind,
+            msg: MSG_A,
+            retryable,
+        };
+        let err_a = daemon_http_get_with_executable(
+            dir.path(),
+            None,
+            Duration::from_secs(5),
+            1024 * 1024,
+            Duration::from_secs(5),
+            false,
+            "http://127.0.0.1:9/invariance",
+            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        )
+        .await
+        .unwrap_err();
+
+        *scripted.lock().unwrap() = ScriptedErr {
+            kind,
+            msg: MSG_B,
+            retryable,
+        };
+        let err_b = daemon_http_get_with_executable(
+            dir.path(),
+            None,
+            Duration::from_secs(5),
+            1024 * 1024,
+            Duration::from_secs(5),
+            false,
+            "http://127.0.0.1:9/invariance",
+            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(transport_error_kind(&err_a), Some(kind));
+        assert_eq!(transport_error_kind(&err_b), Some(kind));
+        assert_eq!(
+            is_retryable_network_error(&err_a),
+            is_retryable_network_error(&err_b),
+            "daemon retryability drifted on message mutation for {kind:?}"
+        );
+        let fetch_a = FetchError::Transport(err_a);
+        let fetch_b = FetchError::Transport(err_b);
+        assert_eq!(fetch_a.exit_code(), fetch_b.exit_code());
+        assert_eq!(fetch_a.kind(), fetch_b.kind());
+        assert_eq!(
+            fetch_error_advice(&fetch_a, false, Surface::CliFetch),
+            fetch_error_advice(&fetch_b, false, Surface::CliFetch)
+        );
+        assert_eq!(
+            fetch_error_advice(&fetch_a, false, Surface::McpFetch),
+            fetch_error_advice(&fetch_b, false, Surface::McpFetch)
+        );
+    }
+
+    // 2. End-to-end CLI (`pleb fetch --json`) + MCP (`pleb mcp` -> `pleb_fetch`) behavioral
+    //    invariance over daemon.sock when mutating diagnostic strings.
+    let e2e_kinds = [
+        TransportErrorKind::Timeout,
+        TransportErrorKind::Network,
+        TransportErrorKind::ResponseTooLarge,
+        TransportErrorKind::RedirectBlocked,
+        TransportErrorKind::ProtocolMismatch,
+        TransportErrorKind::InvalidSelector,
+        TransportErrorKind::ChallengeBlocked,
+    ];
+
+    let run_cli_fetch = |state_dir: PathBuf| async move {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .args([
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "fetch",
+                "--render",
+                "cronet",
+                "--no-cache",
+                "--json",
+                "http://127.0.0.1:9/invariance",
+            ])
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env("PLEB_DAEMON_EXECUTABLE", env!("CARGO_BIN_EXE_pleb"))
+            .output()
+            .await
+            .expect("spawn pleb fetch");
+        let code = out.status.code().expect("exit code");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let json: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap_or_else(|e| {
+            panic!(
+                "expected JSON CLI error on stderr, got {stderr:?} (stdout={:?}): {e}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        (
+            code,
+            json["kind"].as_str().unwrap_or("").to_string(),
+            json["block_reason"].clone(),
+            json["hint"].clone(),
+        )
+    };
+
+    let run_mcp_fetch = |state_dir: PathBuf| async move {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .args(["--state-dir", state_dir.to_str().unwrap(), "mcp"])
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env("PLEB_DAEMON_EXECUTABLE", env!("CARGO_BIN_EXE_pleb"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn pleb mcp");
+        let mut stdin = child.stdin.take().unwrap();
+        let reqs = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"invariance","version":"1"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pleb_fetch","arguments":{"url":"http://127.0.0.1:9/invariance","render":"cronet","no_cache":true}}}"#,
+            "\n"
+        );
+        stdin.write_all(reqs.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+        drop(stdin);
+
+        let out = child.wait_with_output().await.expect("wait pleb mcp");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let call_resp = stdout
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find(|v| v["id"] == 2)
+            .unwrap_or_else(|| panic!("missing MCP tools/call response in stdout: {stdout:?}"));
+        let result = &call_resp["result"];
+        assert_eq!(
+            result["isError"], true,
+            "expected MCP tool error: {call_resp}"
+        );
+        let sc = &result["structuredContent"];
+        (
+            sc["kind"].as_str().unwrap_or("").to_string(),
+            sc["block_reason"].clone(),
+            sc["hint"].clone(),
+        )
+    };
+
+    for kind in e2e_kinds {
+        *scripted.lock().unwrap() = ScriptedErr {
+            kind,
+            msg: MSG_A,
+            retryable: false,
+        };
+        let cli_a = run_cli_fetch(dir.path().to_path_buf()).await;
+        let mcp_a = run_mcp_fetch(dir.path().to_path_buf()).await;
+
+        *scripted.lock().unwrap() = ScriptedErr {
+            kind,
+            msg: MSG_B,
+            retryable: false,
+        };
+        let cli_b = run_cli_fetch(dir.path().to_path_buf()).await;
+        let mcp_b = run_mcp_fetch(dir.path().to_path_buf()).await;
+
+        assert_eq!(
+            cli_a, cli_b,
+            "CLI exit_code/kind/block_reason/hint drifted on daemon message mutation for {kind:?}"
+        );
+        assert_eq!(
+            mcp_a, mcp_b,
+            "MCP kind/block_reason/hint drifted on daemon message mutation for {kind:?}"
+        );
+        assert_eq!(
+            cli_a.1, mcp_a.0,
+            "CLI and MCP JSON error kind should match for {kind:?}"
+        );
+    }
+
+    server.abort();
 }
 
 async fn spawn_link_and_accept_server() -> String {

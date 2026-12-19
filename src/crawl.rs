@@ -2390,10 +2390,163 @@ fn decode_sitemap_body(body: &[u8], content_type: Option<&str>) -> Option<String
     }
 }
 
-/// Fuzz/regression entry point exercising XML sitemap parsing.
+/// Fuzz/regression entry point exercising XML sitemap parsing and sitemap URL admission
+/// (`DiscoveryPolicy::classify_candidate` + `is_safe_sitemap_url`, mirroring `fetch_sitemap`).
 #[doc(hidden)]
 pub fn fuzz_parse_sitemap(xml: &str) {
-    let _ = parse_sitemap_xml(xml);
+    let base_url = Url::parse("https://fuzz.example/").expect("valid static base URL");
+    let unfiltered = DiscoveryPolicy {
+        focus: LinkFocus::default(),
+        origin: "https://fuzz.example".to_string(),
+        authorized_seed_origin: None,
+        path_filter: None,
+    };
+    let filtered = DiscoveryPolicy {
+        focus: LinkFocus::default(),
+        origin: "https://fuzz.example".to_string(),
+        authorized_seed_origin: None,
+        path_filter: Some("/docs/"),
+    };
+
+    let Some(parsed) = parse_sitemap_xml(xml) else {
+        return;
+    };
+    match parsed {
+        ParsedSitemap::Index(children) => {
+            for child in children.into_iter().take(256) {
+                let Ok(target) = Url::parse(&child) else {
+                    continue;
+                };
+                let safe_same = is_safe_sitemap_url(&base_url, &target, &unfiltered, true);
+                let safe_alt = is_safe_sitemap_url(&base_url, &target, &unfiltered, false);
+                if safe_same {
+                    assert!(
+                        safe_alt,
+                        "same-origin safe sitemap URL must also be safe when alternate domains are allowed"
+                    );
+                    assert_eq!(target.scheme(), "https");
+                    assert_eq!(target.origin().ascii_serialization(), unfiltered.origin);
+                    assert!(target.username().is_empty() && target.password().is_none());
+                    let host = target.host_str().expect("https URL has host");
+                    assert!(!crate::policy::is_local_or_private_host(host));
+                }
+                if safe_alt {
+                    assert_eq!(target.scheme(), "https");
+                    assert!(target.username().is_empty() && target.password().is_none());
+                    let host = target.host_str().expect("https URL has host");
+                    assert!(!crate::policy::is_local_or_private_host(host));
+                }
+            }
+        }
+        ParsedSitemap::UrlSet(urls) => {
+            for raw_url in urls.into_iter().take(256) {
+                let Ok(mut parsed_url) = Url::parse(&raw_url) else {
+                    continue;
+                };
+                parsed_url.set_fragment(None);
+                let unfiltered_kind = unfiltered.classify_candidate(&parsed_url);
+                let filtered_kind = filtered.classify_candidate(&parsed_url);
+
+                match &unfiltered_kind {
+                    CandidateKind::Page(norm) => {
+                        assert!(matches!(parsed_url.scheme(), "http" | "https"));
+                        assert_eq!(parsed_url.origin().ascii_serialization(), unfiltered.origin);
+                        assert!(!norm.contains('#'));
+                        assert!(!is_static_skip_extension(&parsed_url));
+                    }
+                    CandidateKind::DocumentLeaf(norm, _) => {
+                        assert!(matches!(parsed_url.scheme(), "http" | "https"));
+                        assert_eq!(parsed_url.origin().ascii_serialization(), unfiltered.origin);
+                        assert!(!norm.contains('#'));
+                    }
+                    CandidateKind::Skip => {
+                        assert!(
+                            matches!(filtered_kind, CandidateKind::Skip),
+                            "path_filter must be strictly narrower than unfiltered admission"
+                        );
+                    }
+                }
+
+                if !matches!(filtered_kind, CandidateKind::Skip) {
+                    assert!(
+                        parsed_url.path().starts_with("/docs/"),
+                        "admitted filtered candidate escaped /docs/ path_filter: {}",
+                        parsed_url
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Fuzz/regression helper asserting sitemap URL admission rejects cross-origin, non-HTTP(S),
+/// credential-bearing, scheme-downgrade, and SSRF targets while admitting valid same-origin paths.
+#[doc(hidden)]
+pub fn fuzz_check_sitemap_url_admission(candidate: &str) {
+    let base_url = Url::parse("https://fuzz.example/").expect("valid static base URL");
+    let unfiltered = DiscoveryPolicy {
+        focus: LinkFocus::default(),
+        origin: "https://fuzz.example".to_string(),
+        authorized_seed_origin: None,
+        path_filter: None,
+    };
+    let filtered = DiscoveryPolicy {
+        focus: LinkFocus::default(),
+        origin: "https://fuzz.example".to_string(),
+        authorized_seed_origin: None,
+        path_filter: Some("/docs/"),
+    };
+
+    // Fixed adversarial invariants must always hold.
+    for blocked in [
+        "http://127.0.0.1/sitemap.xml",
+        "https://127.0.0.1/sitemap.xml",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://user:pass@fuzz.example/sitemap.xml",
+        "http://fuzz.example/sitemap.xml",
+        "https://evil.example/sitemap.xml",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+    ] {
+        if let Ok(u) = Url::parse(blocked) {
+            assert!(
+                !is_safe_sitemap_url(&base_url, &u, &unfiltered, true),
+                "sitemap index must reject unsafe URL: {blocked}"
+            );
+            assert!(
+                !is_safe_sitemap_url(&base_url, &u, &unfiltered, false),
+                "sitemap index (alt mode) must reject unsafe URL: {blocked}"
+            );
+            if u.origin().ascii_serialization() != unfiltered.origin {
+                assert!(
+                    matches!(unfiltered.classify_candidate(&u), CandidateKind::Skip),
+                    "urlset admission must reject cross-origin/non-http URL: {blocked}"
+                );
+            }
+        }
+    }
+
+    // Exercise arbitrary fuzzed candidate through both index safety and urlset admission.
+    if let Ok(mut u) = Url::parse(candidate) {
+        let safe_same = is_safe_sitemap_url(&base_url, &u, &unfiltered, true);
+        if safe_same {
+            assert_eq!(u.scheme(), "https");
+            assert_eq!(u.origin().ascii_serialization(), unfiltered.origin);
+            assert!(u.username().is_empty() && u.password().is_none());
+            assert!(!crate::policy::is_local_or_private_host(
+                u.host_str().unwrap_or("")
+            ));
+        }
+        u.set_fragment(None);
+        if !matches!(filtered.classify_candidate(&u), CandidateKind::Skip) {
+            assert_eq!(u.origin().ascii_serialization(), unfiltered.origin);
+            assert!(u.path().starts_with("/docs/"));
+            assert!(!matches!(
+                unfiltered.classify_candidate(&u),
+                CandidateKind::Skip
+            ));
+        }
+    }
 }
 
 // Validate the sitemap envelope and nesting without building a DOM tree.

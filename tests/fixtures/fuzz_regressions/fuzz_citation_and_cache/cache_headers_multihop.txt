@@ -1,0 +1,6 @@
+Set-Cookie: sid=1; Path=/
+Cache-Control: public, max-age=300
+
+Cache-Control: no-store
+Vary: *
+ETag: "v1"

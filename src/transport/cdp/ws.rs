@@ -539,6 +539,11 @@ impl<S> WsStream<S> {
                     return Ok(None);
                 }
                 let val = u16::from_be_bytes([buf[cursor], buf[cursor + 1]]);
+                if val < 126 {
+                    return Err(WsError::Protocol(
+                        "non-minimal 16-bit WebSocket payload length encoding".into(),
+                    ));
+                }
                 cursor += 2;
                 u64::from(val)
             }
@@ -553,6 +558,11 @@ impl<S> WsStream<S> {
                 if (val & (1u64 << 63)) != 0 {
                     return Err(WsError::Protocol(
                         "64-bit WebSocket payload length has MSB set".into(),
+                    ));
+                }
+                if val <= u64::from(u16::MAX) {
+                    return Err(WsError::Protocol(
+                        "non-minimal 64-bit WebSocket payload length encoding".into(),
                     ));
                 }
                 val
@@ -835,26 +845,183 @@ fn apply_mask(data: &mut [u8], mask: [u8; 4]) {
     }
 }
 
-/// Fuzz/regression entry point exercising WebSocket frame header decoding and masking.
+/// Fuzz/regression entry point exercising WebSocket frame header decoding, RFC 6455 §5.2
+/// minimal-length and §5.5 control-frame conformance invariants, and payload masking.
 #[doc(hidden)]
 pub fn fuzz_decode_ws_frame(data: &[u8], is_client: bool) {
+    const FUZZ_MAX_FRAME_SIZE: usize = 64 * 1024;
     let ws = WsStream::new(
         tokio::io::empty(),
         data.to_vec(),
         0,
         is_client,
-        64 * 1024,
-        64 * 1024,
+        FUZZ_MAX_FRAME_SIZE,
+        FUZZ_MAX_FRAME_SIZE,
     );
-    if let Ok(Some(hdr)) = ws.try_parse_frame_header() {
-        if let Some(mask) = hdr.mask {
-            let mut sample = data
-                .get(hdr.header_len..hdr.header_len.saturating_add(256).min(data.len()))
-                .unwrap_or(&[])
-                .to_vec();
-            apply_mask(&mut sample, mask);
+    match ws.try_parse_frame_header() {
+        Ok(Some(hdr)) => {
+            assert!(data.len() >= 2);
+            let b0 = data[0];
+            let b1 = data[1];
+            let len7 = b1 & 0x7F;
+            let masked = (b1 & 0x80) != 0;
+
+            assert_eq!(b0 & 0x70, 0, "accepted frame must have zero RSV bits");
+            assert!(
+                matches!(
+                    hdr.opcode,
+                    OP_CONTINUATION | OP_TEXT | OP_BINARY | OP_CLOSE | OP_PING | OP_PONG
+                ),
+                "accepted unsupported opcode 0x{:x}",
+                hdr.opcode
+            );
+            assert_eq!(
+                masked, !is_client,
+                "masking direction violated RFC 6455 §5.1"
+            );
+            assert_eq!(hdr.mask.is_some(), masked);
+            assert!(hdr.payload_len <= FUZZ_MAX_FRAME_SIZE);
+            assert!(hdr.header_len <= data.len());
+
+            // RFC 6455 §5.2: minimal-length encoding enforcement.
+            match len7 {
+                0..=125 => assert_eq!(hdr.payload_len, usize::from(len7)),
+                126 => assert!(
+                    (126..=usize::from(u16::MAX)).contains(&hdr.payload_len),
+                    "accepted non-minimal 16-bit length {}",
+                    hdr.payload_len
+                ),
+                127 => assert!(
+                    hdr.payload_len > usize::from(u16::MAX),
+                    "accepted non-minimal 64-bit length {}",
+                    hdr.payload_len
+                ),
+                _ => unreachable!(),
+            }
+
+            // RFC 6455 §5.5: control frames must never be fragmented or exceed 125 bytes.
+            if hdr.opcode >= 0x8 {
+                assert!(hdr.fin, "accepted fragmented WebSocket control frame");
+                assert!(
+                    hdr.payload_len <= MAX_CONTROL_PAYLOAD,
+                    "accepted control frame payload > 125 bytes: {}",
+                    hdr.payload_len
+                );
+                assert!(
+                    len7 <= 125,
+                    "accepted extended-length WebSocket control frame"
+                );
+            }
+
+            if let Some(mask) = hdr.mask {
+                let mut sample = data
+                    .get(hdr.header_len..hdr.header_len.saturating_add(256).min(data.len()))
+                    .unwrap_or(&[])
+                    .to_vec();
+                apply_mask(&mut sample, mask);
+            }
+        }
+        Ok(None) | Err(_) => {
+            // Explicitly assert non-minimal 16-bit/64-bit lengths never return Ok(Some(_))
+            // (already covered above) and that complete non-minimal headers fail with Protocol.
+            if data.len() >= 4 {
+                let b0 = data[0];
+                let b1 = data[1];
+                let rsv = b0 & 0x70;
+                let opcode = b0 & 0x0F;
+                let masked = (b1 & 0x80) != 0;
+                let len7 = b1 & 0x7F;
+                let valid_prefix = rsv == 0
+                    && matches!(
+                        opcode,
+                        OP_CONTINUATION | OP_TEXT | OP_BINARY | OP_CLOSE | OP_PING | OP_PONG
+                    )
+                    && masked == !is_client;
+                if valid_prefix && len7 == 126 {
+                    let ext = u16::from_be_bytes([data[2], data[3]]);
+                    if ext < 126 {
+                        assert!(
+                            matches!(ws.try_parse_frame_header(), Err(WsError::Protocol(_))),
+                            "non-minimal 16-bit length {ext} must be rejected as Protocol error"
+                        );
+                    }
+                } else if valid_prefix && len7 == 127 && data.len() >= 10 {
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(&data[2..10]);
+                    let ext = u64::from_be_bytes(raw);
+                    if (ext & (1u64 << 63)) != 0 || ext <= u64::from(u16::MAX) {
+                        assert!(
+                            matches!(ws.try_parse_frame_header(), Err(WsError::Protocol(_))),
+                            "invalid or non-minimal 64-bit length {ext} must be rejected as Protocol error"
+                        );
+                    }
+                }
+            }
         }
     }
+}
+
+/// Fuzz/regression entry point asserting WebSocket frame encode -> decode round-trip equality
+/// and control-frame length bounds for both client (masked) and server (unmasked) frames.
+#[doc(hidden)]
+pub fn fuzz_roundtrip_ws_frame(opcode_selector: u8, payload: &[u8], is_client: bool) {
+    const MAX_ROUNDTRIP_PAYLOAD: usize = 70 * 1024;
+    let payload = &payload[..payload.len().min(MAX_ROUNDTRIP_PAYLOAD)];
+    let opcode = match opcode_selector % 5 {
+        0 => OP_TEXT,
+        1 => OP_BINARY,
+        2 => OP_PING,
+        3 => OP_PONG,
+        _ => OP_CLOSE,
+    };
+
+    let mut encoder = WsStream::new(
+        tokio::io::empty(),
+        Vec::new(),
+        0,
+        is_client,
+        MAX_ROUNDTRIP_PAYLOAD + 1024,
+        MAX_ROUNDTRIP_PAYLOAD + 1024,
+    );
+    let queued = encoder.queue_frame(opcode, payload);
+    if opcode >= 0x8 && payload.len() > MAX_CONTROL_PAYLOAD {
+        assert!(
+            matches!(queued, Err(WsError::Protocol(_))),
+            "control frame > 125 bytes must be rejected on encode"
+        );
+        return;
+    }
+    queued.expect("valid frame must encode");
+
+    let wire = encoder.write_buf;
+    let decoder = WsStream::new(
+        tokio::io::empty(),
+        wire.clone(),
+        0,
+        !is_client,
+        MAX_ROUNDTRIP_PAYLOAD + 1024,
+        MAX_ROUNDTRIP_PAYLOAD + 1024,
+    );
+    let hdr = decoder
+        .try_parse_frame_header()
+        .expect("encoded frame header must decode cleanly")
+        .expect("complete encoded frame must produce header");
+
+    assert!(hdr.fin);
+    assert_eq!(hdr.opcode, opcode);
+    assert_eq!(hdr.payload_len, payload.len());
+    assert_eq!(hdr.mask.is_some(), is_client);
+    assert_eq!(hdr.header_len + hdr.payload_len, wire.len());
+
+    let mut decoded = wire[hdr.header_len..].to_vec();
+    if let Some(mask) = hdr.mask {
+        apply_mask(&mut decoded, mask);
+    }
+    assert_eq!(
+        decoded.as_slice(),
+        payload,
+        "WebSocket encode -> decode payload mismatch"
+    );
 }
 
 #[cfg(test)]
@@ -1332,5 +1499,66 @@ mod tests {
         assert!(matches!(err, WsError::Tls(_)), "got {err:?}");
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn rfc6455_minimal_length_enforcement_and_roundtrip_boundaries() {
+        // Non-minimal 16-bit encoding (< 126) must fail with WsError::Protocol.
+        for bad_16 in [0u16, 1, 5, 125] {
+            let mut frame = vec![0x81, 126];
+            frame.extend_from_slice(&bad_16.to_be_bytes());
+            let ws = WsStream::new(tokio::io::empty(), frame, 0, true, 64 * 1024, 64 * 1024);
+            assert!(
+                matches!(ws.try_parse_frame_header(), Err(WsError::Protocol(_))),
+                "16-bit extended length {bad_16} must be rejected"
+            );
+        }
+
+        // Minimal 16-bit encoding (126) must succeed.
+        let mut ok_16 = vec![0x81, 126];
+        ok_16.extend_from_slice(&126u16.to_be_bytes());
+        let ws_ok_16 = WsStream::new(tokio::io::empty(), ok_16, 0, true, 64 * 1024, 64 * 1024);
+        assert_eq!(
+            ws_ok_16
+                .try_parse_frame_header()
+                .unwrap()
+                .unwrap()
+                .payload_len,
+            126
+        );
+
+        // Non-minimal 64-bit encoding (<= 65535) must fail with WsError::Protocol.
+        for bad_64 in [0u64, 5, 125, 126, 65_535] {
+            let mut frame = vec![0x81, 127];
+            frame.extend_from_slice(&bad_64.to_be_bytes());
+            let ws = WsStream::new(tokio::io::empty(), frame, 0, true, 128 * 1024, 128 * 1024);
+            assert!(
+                matches!(ws.try_parse_frame_header(), Err(WsError::Protocol(_))),
+                "64-bit extended length {bad_64} must be rejected"
+            );
+        }
+
+        // Minimal 64-bit encoding (65536) must succeed.
+        let mut ok_64 = vec![0x81, 127];
+        ok_64.extend_from_slice(&65_536u64.to_be_bytes());
+        let ws_ok_64 = WsStream::new(tokio::io::empty(), ok_64, 0, true, 128 * 1024, 128 * 1024);
+        assert_eq!(
+            ws_ok_64
+                .try_parse_frame_header()
+                .unwrap()
+                .unwrap()
+                .payload_len,
+            65_536
+        );
+
+        // Encode -> decode round-trip across 7-bit, 16-bit, and 64-bit length boundaries.
+        for len in [0usize, 1, 125, 126, 127, 65_535, 65_536] {
+            let payload = vec![0x5Au8; len];
+            for is_client in [true, false] {
+                fuzz_roundtrip_ws_frame(0, &payload, is_client);
+                fuzz_roundtrip_ws_frame(1, &payload, is_client);
+                fuzz_roundtrip_ws_frame(2, &payload, is_client);
+            }
+        }
     }
 }

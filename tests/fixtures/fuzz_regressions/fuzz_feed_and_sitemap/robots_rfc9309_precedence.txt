@@ -1,0 +1,9 @@
+﻿User-agent: *
+Disallow: /docs/
+Allow: /docs/public/
+Disallow: /docs/public/secret$
+Disallow: /tie
+Allow: /tie
+Disallow: /*.pdf$
+Crawl-delay: 2
+Sitemap: https://fuzz.example/sitemap.xml

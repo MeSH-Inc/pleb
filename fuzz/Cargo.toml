@@ -22,6 +22,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_encoding"
+path = "fuzz_targets/fuzz_encoding.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_ws_frame"
 path = "fuzz_targets/fuzz_ws_frame.rs"
 test = false

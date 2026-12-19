@@ -313,6 +313,203 @@ pub(crate) async fn read_http1_body_bounded(
     Ok(current)
 }
 
+fn decode_streaming_chunked(
+    input: &[u8],
+    encoding: ContentEncoding,
+    limit: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    const CHUNK_PATTERN: [usize; 6] = [1, 1, 2, 7, 19, 64];
+    let mut decoder = StreamingDecoder::new(encoding, limit);
+    let mut offset = 0usize;
+    let mut step = 0usize;
+    while offset < input.len() {
+        let chunk_len = CHUNK_PATTERN[step % CHUNK_PATTERN.len()].min(input.len() - offset);
+        decoder.write_chunk(&input[offset..offset + chunk_len], limit)?;
+        offset += chunk_len;
+        step += 1;
+    }
+    decoder.finish(limit)
+}
+
+/// Internal fuzz/regression helper decoding stacked `Content-Encoding` layers with strict
+/// output caps and streaming-vs-single-shot equivalence assertions.
+pub(crate) fn fuzz_decode_layers(layers: &[ContentEncoding], input: &[u8]) {
+    const FUZZ_INPUT_CAP: usize = 128 * 1024;
+    const FUZZ_OUTPUT_LIMIT: usize = 64 * 1024;
+
+    if layers.is_empty() || layers.len() > MAX_CONTENT_ENCODING_LAYERS {
+        return;
+    }
+    let input = &input[..input.len().min(FUZZ_INPUT_CAP)];
+    let mut stack = layers.to_vec();
+    let outermost = stack.pop().expect("non-empty encoding layers");
+
+    let single = decode_single_layer(input, outermost, FUZZ_OUTPUT_LIMIT);
+    let streamed = decode_streaming_chunked(input, outermost, FUZZ_OUTPUT_LIMIT);
+
+    match (&single, &streamed) {
+        (Ok(a), Ok(b)) => {
+            assert!(
+                a.len() <= FUZZ_OUTPUT_LIMIT,
+                "single-shot decoder exceeded output cap: {} > {FUZZ_OUTPUT_LIMIT}",
+                a.len()
+            );
+            assert_eq!(
+                a, b,
+                "StreamingDecoder chunked output diverged from decode_single_layer"
+            );
+        }
+        (
+            Err(BodyReadError::TooLarge { limit_bytes: l1 }),
+            Err(BodyReadError::TooLarge { limit_bytes: l2 }),
+        ) => {
+            assert_eq!(*l1, FUZZ_OUTPUT_LIMIT);
+            assert_eq!(*l2, FUZZ_OUTPUT_LIMIT);
+        }
+        (Err(BodyReadError::Decode(_)), Err(BodyReadError::Decode(_))) => {}
+        (lhs, rhs) => {
+            panic!(
+                "StreamingDecoder outcome diverged from decode_single_layer for {outermost:?}: single={lhs:?}, streamed={rhs:?}"
+            );
+        }
+    }
+
+    if let Ok(mut current) = single {
+        while let Some(next_layer) = stack.pop() {
+            match decode_single_layer(&current, next_layer, FUZZ_OUTPUT_LIMIT) {
+                Ok(decoded) => {
+                    assert!(
+                        decoded.len() <= FUZZ_OUTPUT_LIMIT,
+                        "stacked decoder exceeded output cap: {} > {FUZZ_OUTPUT_LIMIT}",
+                        decoded.len()
+                    );
+                    current = decoded;
+                }
+                Err(BodyReadError::TooLarge { limit_bytes }) => {
+                    assert_eq!(limit_bytes, FUZZ_OUTPUT_LIMIT);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Fuzz/regression entry point exercising `StreamingDecoder`, `decode_single_layer`, and
+/// `parse_content_encodings` across `gzip`, `deflate`, `br`, and `zstd` with strict output
+/// and layer-depth bounds (W6b / prerequisite to W4).
+#[doc(hidden)]
+#[allow(dead_code)] // Re-exported from `src/transport/mod.rs` once Wave 1 `arch-cache` lands.
+pub fn fuzz_decode_encoding(data: &[u8]) {
+    use super::http1::header::HeaderValue;
+    use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+    use flate2::Compression;
+
+    const FUZZ_INPUT_CAP: usize = 128 * 1024;
+    let bounded = &data[..data.len().min(FUZZ_INPUT_CAP)];
+
+    // 1. Fuzz Content-Encoding header parsing + fail-closed checks for unsupported / stacked layers.
+    if let Some(hdr_line) = bounded.split(|&b| b == b'\n').next() {
+        let trimmed = hdr_line.strip_suffix(b"\r").unwrap_or(hdr_line);
+        if let Ok(val) = HeaderValue::from_bytes(trimmed) {
+            let mut headers = HeaderMap::new();
+            headers.append(CONTENT_ENCODING, val);
+            if let Ok(Some(layers)) = parse_content_encodings(&headers) {
+                assert!(
+                    layers.len() <= MAX_CONTENT_ENCODING_LAYERS,
+                    "parsed layer count exceeded MAX_CONTENT_ENCODING_LAYERS"
+                );
+            }
+        }
+    }
+    for unsupported in ["br", "zstd", "gzip, br", "deflate, zstd"] {
+        let mut headers = HeaderMap::new();
+        headers.append(CONTENT_ENCODING, HeaderValue::from_static(unsupported));
+        assert!(
+            matches!(
+                parse_content_encodings(&headers),
+                Err(BodyReadError::UnsupportedEncoding(_))
+            ),
+            "unsupported encoding {unsupported:?} must fail closed"
+        );
+    }
+    let mut too_many = HeaderMap::new();
+    too_many.append(
+        CONTENT_ENCODING,
+        HeaderValue::from_static("gzip, deflate, gzip, deflate, gzip"),
+    );
+    assert!(
+        matches!(
+            parse_content_encodings(&too_many),
+            Err(BodyReadError::Decode(_))
+        ),
+        "more than {MAX_CONTENT_ENCODING_LAYERS} stacked encoding layers must fail closed"
+    );
+
+    // 2. Fuzz raw untrusted bytes through gzip, deflate (zlib + raw), and stacked decoders.
+    fuzz_decode_layers(&[ContentEncoding::Gzip], bounded);
+    fuzz_decode_layers(&[ContentEncoding::Deflate], bounded);
+    fuzz_decode_layers(&[ContentEncoding::Gzip, ContentEncoding::Deflate], bounded);
+
+    // 3. Round-trip and exact limit-minus-one bomb enforcement on a bounded slice of `data`.
+    let sample = &bounded[..bounded.len().min(4096)];
+    let mut gz_enc = GzEncoder::new(Vec::new(), Compression::fast());
+    if gz_enc.write_all(sample).is_ok() {
+        if let Ok(gz_bytes) = gz_enc.finish() {
+            let decoded = decode_streaming_chunked(&gz_bytes, ContentEncoding::Gzip, sample.len())
+                .expect("valid gzip must round-trip at exact limit");
+            assert_eq!(decoded.as_slice(), sample);
+            if !sample.is_empty() {
+                let err =
+                    decode_streaming_chunked(&gz_bytes, ContentEncoding::Gzip, sample.len() - 1)
+                        .unwrap_err();
+                assert!(matches!(
+                    err,
+                    BodyReadError::TooLarge { limit_bytes } if limit_bytes == sample.len() - 1
+                ));
+            }
+        }
+    }
+
+    let mut zl_enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    if zl_enc.write_all(sample).is_ok() {
+        if let Ok(zl_bytes) = zl_enc.finish() {
+            let decoded =
+                decode_streaming_chunked(&zl_bytes, ContentEncoding::Deflate, sample.len())
+                    .expect("valid zlib deflate must round-trip at exact limit");
+            assert_eq!(decoded.as_slice(), sample);
+            if !sample.is_empty() {
+                let err =
+                    decode_streaming_chunked(&zl_bytes, ContentEncoding::Deflate, sample.len() - 1)
+                        .unwrap_err();
+                assert!(matches!(
+                    err,
+                    BodyReadError::TooLarge { limit_bytes } if limit_bytes == sample.len() - 1
+                ));
+            }
+        }
+    }
+
+    let mut raw_enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+    if raw_enc.write_all(sample).is_ok() {
+        if let Ok(raw_bytes) = raw_enc.finish() {
+            // Only assert raw-deflate round-trip when its first 2 bytes do not mimic a valid
+            // RFC 1950 zlib header (in which case StreamingDecoder intentionally sniffs zlib).
+            let sniffs_zlib =
+                raw_bytes.len() >= 2 && looks_like_zlib_header(raw_bytes[0], raw_bytes[1]);
+            if !sniffs_zlib {
+                let decoded =
+                    decode_streaming_chunked(&raw_bytes, ContentEncoding::Deflate, sample.len())
+                        .expect("valid raw deflate must round-trip at exact limit");
+                assert_eq!(decoded.as_slice(), sample);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::http1::header::HeaderValue;
@@ -422,5 +619,25 @@ mod tests {
             decode_single_layer(b"\xff\xff\xff\xff", ContentEncoding::Deflate, 64),
             Err(BodyReadError::Decode(_))
         ));
+    }
+
+    #[test]
+    fn fuzz_decode_encoding_replays_tracked_regression_seeds_and_bounds_bombs() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fuzz_regressions/fuzz_encoding");
+        let mut seeds: Vec<_> = std::fs::read_dir(&dir)
+            .expect("tracked fuzz_encoding regression seed directory must exist")
+            .map(|entry| entry.expect("dir entry").path())
+            .filter(|path| path.is_file())
+            .collect();
+        seeds.sort();
+        assert!(
+            !seeds.is_empty(),
+            "tracked fuzz_encoding regression seed directory must not be empty"
+        );
+        for seed in seeds {
+            let bytes = std::fs::read(&seed).expect("read regression seed");
+            fuzz_decode_encoding(&bytes);
+        }
     }
 }

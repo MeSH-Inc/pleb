@@ -1,8 +1,13 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use pleb::evidence::citation::{CitationHandle, CitationLocator, SnippetCitation};
+use pleb::evidence::citation::{
+    ByteSlice, CitationHandle, CitationLocator, CollectionName, SnapshotId, SnippetCitation,
+};
+use pleb::evidence::index::index_projection;
+use pleb::evidence::EvidenceError;
 use pleb::extract::focus::{extract_outline, focus_document};
+use pleb::fetch::ProjectionUnitsHint;
 use pleb::transport::HttpCacheEvidence;
 
 fn apply_fuzzed_headers(ev: &mut HttpCacheEvidence, raw: &str) {
@@ -43,7 +48,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = extract_outline(&text);
     let focused_a = focus_document(&text, "summary authentication", 4096, true);
     let focused_b = focus_document(&text, "summary authentication", 4096, true);
-    assert_eq!(focused_a.content, focused_b.content);
+    assert_eq!(focused_a, focused_b);
     let _ = focus_document(&text, "summary authentication", 4096, false);
 
     // Semantic oracle 3: multi-hop HTTP cache evidence merge must be monotone on
@@ -94,5 +99,103 @@ fuzz_target!(|data: &[u8]| {
     }
     if let (Some(prev_dl), Some(merged_dl)) = (before_deadline, hop2.max_chain_expires_at_unix) {
         assert!(merged_dl <= prev_dl);
+    }
+
+    // Semantic oracle 4: CitationHandle UTF-8 byte-slice resolution against PassageUnit ranges.
+    if let Ok(units) = index_projection(&text, &ProjectionUnitsHint::Markdown) {
+        let collection = CollectionName::parse("fuzz").expect("valid collection");
+        let snapshot_id = SnapshotId::parse("ev_0123456789abcdef").expect("valid snapshot");
+        for unit in units.iter().take(32) {
+            let unit_slice = text
+                .get(unit.byte_start..unit.byte_end)
+                .expect("indexed PassageUnit must span valid UTF-8 byte boundaries");
+            assert_eq!(
+                pleb::sha256_hex(unit_slice.as_bytes()),
+                unit.unit_sha256,
+                "PassageUnit SHA-256 mismatch for {}",
+                unit.locator
+            );
+
+            let locator = CitationLocator::parse(&unit.locator)
+                .expect("indexed PassageUnit locator must always parse");
+            let whole = CitationHandle {
+                collection: collection.clone(),
+                snapshot_id: snapshot_id.clone(),
+                locator,
+                slice: None,
+            };
+            let (resolved_range, resolved_unit) = whole
+                .resolve_range(&text, &units)
+                .expect("whole PassageUnit citation must resolve");
+            if locator != CitationLocator::Doc {
+                assert_eq!(resolved_range, unit.byte_start..unit.byte_end);
+                assert_eq!(
+                    resolved_unit.map(|u| u.locator.as_str()),
+                    Some(unit.locator.as_str())
+                );
+            }
+
+            // Valid UTF-8 sub-slice resolves identically before and after Display -> parse round-trip.
+            let char_bounds: Vec<usize> = unit_slice
+                .char_indices()
+                .map(|(idx, _)| idx)
+                .chain(std::iter::once(unit_slice.len()))
+                .collect();
+            if char_bounds.len() >= 2 {
+                let start = char_bounds[0];
+                let end = char_bounds[char_bounds.len() / 2].max(char_bounds[1]);
+                let sub = CitationHandle {
+                    collection: collection.clone(),
+                    snapshot_id: snapshot_id.clone(),
+                    locator,
+                    slice: Some(ByteSlice { start, end }),
+                };
+                let (sub_range, _) = sub
+                    .resolve_range(&text, &units)
+                    .expect("UTF-8-aligned byte slice within unit must resolve");
+                assert_eq!(sub_range, (resolved_range.start + start)..(resolved_range.start + end));
+                assert!(text.get(sub_range.clone()).is_some());
+
+                let reparsed = CitationHandle::parse(&sub.to_string())
+                    .expect("formatted sliced CitationHandle must re-parse");
+                let (reparsed_range, _) = reparsed
+                    .resolve_range(&text, &units)
+                    .expect("re-parsed sliced CitationHandle must resolve");
+                assert_eq!(reparsed_range, sub_range);
+            }
+
+            // Out-of-bounds byte slice must fail with InvalidCitation.
+            let oob = CitationHandle {
+                collection: collection.clone(),
+                snapshot_id: snapshot_id.clone(),
+                locator,
+                slice: Some(ByteSlice {
+                    start: 0,
+                    end: resolved_range.len().saturating_add(1),
+                }),
+            };
+            assert!(matches!(
+                oob.resolve_range(&text, &units),
+                Err(EvidenceError::InvalidCitation(_))
+            ));
+
+            // Splitting any multi-byte UTF-8 character inside the unit must fail with InvalidCitation.
+            if let Some((idx, ch)) = unit_slice.char_indices().find(|(_, ch)| ch.len_utf8() > 1) {
+                let mid = idx + 1;
+                let bad_utf8 = CitationHandle {
+                    collection: collection.clone(),
+                    snapshot_id: snapshot_id.clone(),
+                    locator,
+                    slice: Some(ByteSlice {
+                        start: mid,
+                        end: idx + ch.len_utf8(),
+                    }),
+                };
+                assert!(matches!(
+                    bad_utf8.resolve_range(&text, &units),
+                    Err(EvidenceError::InvalidCitation(_))
+                ));
+            }
+        }
     }
 });

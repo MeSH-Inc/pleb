@@ -474,3 +474,222 @@ fn semantic_oracle_find_certified_absent_and_concealed_html_non_leak() {
         }
     }
 }
+
+fn load_tracked_seed_files(target_name: &str) -> Vec<(String, Vec<u8>)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fuzz_regressions")
+        .join(target_name);
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|err| {
+            panic!(
+                "tracked fuzz regression directory {} must exist: {err}",
+                dir.display()
+            )
+        })
+        .map(|entry| entry.expect("read_dir entry").path())
+        .filter(|path| path.is_file())
+        .collect();
+    paths.sort();
+    assert!(
+        !paths.is_empty(),
+        "tracked fuzz regression directory {} must be non-empty",
+        dir.display()
+    );
+    paths
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+            assert!(
+                bytes.len() <= 32 * 1024,
+                "tracked regression seed {} exceeded 32 KiB size cap ({} bytes)",
+                path.display(),
+                bytes.len()
+            );
+            (name, bytes)
+        })
+        .collect()
+}
+
+fn assert_citation_utf8_resolution_oracle(text: &str) {
+    use pleb::evidence::citation::{ByteSlice, CollectionName, SnapshotId};
+    use pleb::evidence::index::index_projection;
+    use pleb::evidence::EvidenceError;
+    use pleb::fetch::ProjectionUnitsHint;
+
+    let Ok(units) = index_projection(text, &ProjectionUnitsHint::Markdown) else {
+        return;
+    };
+    let collection = CollectionName::parse("fuzz").expect("valid collection");
+    let snapshot_id = SnapshotId::parse("ev_0123456789abcdef").expect("valid snapshot");
+    for unit in units.iter().take(32) {
+        let unit_slice = text
+            .get(unit.byte_start..unit.byte_end)
+            .expect("PassageUnit range must lie on UTF-8 boundaries");
+        assert_eq!(
+            pleb::sha256_hex(unit_slice.as_bytes()),
+            unit.unit_sha256,
+            "PassageUnit sha256 mismatch for {}",
+            unit.locator
+        );
+
+        let locator = CitationLocator::parse(&unit.locator).expect("unit locator must parse");
+        let whole = CitationHandle {
+            collection: collection.clone(),
+            snapshot_id: snapshot_id.clone(),
+            locator,
+            slice: None,
+        };
+        let (resolved_range, resolved_unit) = whole
+            .resolve_range(text, &units)
+            .expect("whole PassageUnit citation must resolve");
+        if locator != CitationLocator::Doc {
+            assert_eq!(resolved_range, unit.byte_start..unit.byte_end);
+            assert_eq!(
+                resolved_unit.map(|u| u.locator.as_str()),
+                Some(unit.locator.as_str())
+            );
+        }
+
+        let char_bounds: Vec<usize> = unit_slice
+            .char_indices()
+            .map(|(idx, _)| idx)
+            .chain(std::iter::once(unit_slice.len()))
+            .collect();
+        if char_bounds.len() >= 2 {
+            let start = char_bounds[0];
+            let end = char_bounds[char_bounds.len() / 2].max(char_bounds[1]);
+            let sub = CitationHandle {
+                collection: collection.clone(),
+                snapshot_id: snapshot_id.clone(),
+                locator,
+                slice: Some(ByteSlice { start, end }),
+            };
+            let (sub_range, _) = sub
+                .resolve_range(text, &units)
+                .expect("valid UTF-8 sub-slice must resolve");
+            assert_eq!(
+                sub_range,
+                (resolved_range.start + start)..(resolved_range.start + end)
+            );
+            let reparsed = CitationHandle::parse(&sub.to_string()).expect("reparse sliced handle");
+            let (reparsed_range, _) = reparsed
+                .resolve_range(text, &units)
+                .expect("re-parsed sliced handle must resolve");
+            assert_eq!(reparsed_range, sub_range);
+        }
+
+        let oob = CitationHandle {
+            collection: collection.clone(),
+            snapshot_id: snapshot_id.clone(),
+            locator,
+            slice: Some(ByteSlice {
+                start: 0,
+                end: resolved_range.len().saturating_add(1),
+            }),
+        };
+        assert!(matches!(
+            oob.resolve_range(text, &units),
+            Err(EvidenceError::InvalidCitation(_))
+        ));
+
+        if let Some((idx, ch)) = unit_slice.char_indices().find(|(_, ch)| ch.len_utf8() > 1) {
+            let bad_utf8 = CitationHandle {
+                collection: collection.clone(),
+                snapshot_id: snapshot_id.clone(),
+                locator,
+                slice: Some(ByteSlice {
+                    start: idx + 1,
+                    end: idx + ch.len_utf8(),
+                }),
+            };
+            assert!(matches!(
+                bad_utf8.resolve_range(text, &units),
+                Err(EvidenceError::InvalidCitation(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn tracked_fuzz_regression_corpus_covers_every_target_and_passes_oracles() {
+    let url = Url::parse("https://fuzz.example/seed").unwrap();
+    let opts = ExtractOptions::default();
+
+    // 1. fuzz_http1_head
+    for (_, bytes) in load_tracked_seed_files("fuzz_http1_head") {
+        fuzz_parse_http1_bytes(&bytes);
+    }
+
+    // 2. fuzz_encoding (exercises StreamingDecoder + decode_single_layer + unsupported br/zstd)
+    for (_, bytes) in load_tracked_seed_files("fuzz_encoding") {
+        for enc in ["gzip", "deflate", "gzip, deflate", "br", "zstd"] {
+            let mut framed = Vec::with_capacity(64 + bytes.len());
+            framed.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Encoding: ");
+            framed.extend_from_slice(enc.as_bytes());
+            framed.extend_from_slice(b"\r\n\r\n");
+            framed.extend_from_slice(&bytes);
+            fuzz_parse_http1_bytes(&framed);
+        }
+    }
+
+    // 3. fuzz_ws_frame (RFC 6455 §5.2 minimal-length + §5.5 control-frame + round-trip)
+    for (_, bytes) in load_tracked_seed_files("fuzz_ws_frame") {
+        ws::fuzz_decode_ws_frame(&bytes, true);
+        ws::fuzz_decode_ws_frame(&bytes, false);
+        if let Some((&selector, payload)) = bytes.split_first() {
+            ws::fuzz_roundtrip_ws_frame(selector, payload, true);
+            ws::fuzz_roundtrip_ws_frame(selector, payload, false);
+        }
+    }
+
+    // 4. fuzz_html_extract
+    for (_, bytes) in load_tracked_seed_files("fuzz_html_extract") {
+        let _ = extract_document_bytes(&bytes, &url, Some("text/html; charset=utf-8"), &opts);
+        let lossy = String::from_utf8_lossy(&bytes);
+        let _ = classify_response(200, true, &lossy);
+    }
+
+    // 5. fuzz_feed_and_sitemap (feed + sitemap URL admission + RFC 9309 robots)
+    for (_, bytes) in load_tracked_seed_files("fuzz_feed_and_sitemap") {
+        let text = String::from_utf8_lossy(&bytes);
+        let _ = extract_feed(&text, &url, Some("application/rss+xml"), &opts);
+        let _ = extract_feed(&text, &url, Some("application/feed+json"), &opts);
+        pleb::crawl::fuzz_parse_sitemap(&text);
+        pleb::crawl::fuzz_check_sitemap_url_admission(text.trim());
+        robots::fuzz_parse_robots(&text);
+    }
+
+    // 6. fuzz_citation_and_cache (handles + outline/focus + PassageUnit UTF-8 byte-slice resolution)
+    for (_, bytes) in load_tracked_seed_files("fuzz_citation_and_cache") {
+        let text = String::from_utf8_lossy(&bytes);
+        let _ = CitationHandle::parse(text.trim());
+        let _ = SnippetCitation::parse(text.trim());
+        let _ = CitationLocator::parse(text.trim());
+        let _ = extract_outline(&text);
+        let a = focus_document(&text, "overview details", 2048, true);
+        let b = focus_document(&text, "overview details", 2048, true);
+        assert_eq!(a, b);
+        assert_citation_utf8_resolution_oracle(&text);
+    }
+
+    // 7. fuzz_pdf_worker
+    for (_, bytes) in load_tracked_seed_files("fuzz_pdf_worker") {
+        pleb::extract::pdf::fuzz_parse_pdf_bytes(&bytes);
+    }
+
+    // 8. fuzz_markdown_and_data
+    for (_, bytes) in load_tracked_seed_files("fuzz_markdown_and_data") {
+        let text = String::from_utf8_lossy(&bytes);
+        let _ = extract_document_bytes(&bytes, &url, Some("text/markdown; charset=utf-8"), &opts);
+        let _ = extract_structured_data(&text, DataFormat::Json, &opts);
+        let _ = extract_structured_data(&text, DataFormat::Csv, &opts);
+        let _ = extract_structured_data(&text, DataFormat::Ndjson, &opts);
+        let _ = pleb::extract::transcript::extract_transcript(&text, &opts);
+    }
+}

@@ -167,13 +167,90 @@ impl RobotsRules {
     }
 }
 
-/// Fuzz/regression entry point exercising RFC 9309 `robots.txt` parsing and wildcard matching.
+/// Fuzz/regression entry point exercising RFC 9309 `robots.txt` parsing, wildcard matching,
+/// longest-match specificity, `Allow`-over-`Disallow` tie-breaking, and specific-agent override.
 #[doc(hidden)]
 pub fn fuzz_parse_robots(body: &str) {
     let rules = RobotsRules::parse(body, AGENT_NAME);
-    let _ = rules.is_url_allowed("https://fuzz.example/");
-    let _ = rules.is_url_allowed("https://fuzz.example/docs/api/v1/items?page=2");
-    let _ = rules.is_url_allowed("https://fuzz.example/admin/secret.html");
+
+    // Semantic oracle 1: extracted sitemaps must be unique valid http/https URLs and
+    // Crawl-delay must remain bounded by MAX_CRAWL_DELAY_SECS.
+    let mut seen_sitemaps = HashSet::new();
+    for sitemap in &rules.sitemaps {
+        let parsed = url::Url::parse(sitemap).expect("recorded sitemap must be a valid URL");
+        assert!(
+            matches!(parsed.scheme(), "http" | "https"),
+            "recorded sitemap must use http or https: {sitemap}"
+        );
+        assert!(
+            seen_sitemaps.insert(sitemap.as_str()),
+            "recorded sitemaps must be deduplicated: {sitemap}"
+        );
+    }
+    if let Some(delay) = rules.crawl_delay {
+        assert!(
+            delay <= Duration::from_secs_f64(MAX_CRAWL_DELAY_SECS),
+            "crawl-delay exceeded cap: {delay:?}"
+        );
+    }
+
+    // Semantic oracle 2: deterministic matching + RFC 9309 §2.2.2 unreserved percent-encoding
+    // equivalence (`%41` == `A`, `%7e` == `~`).
+    for (a, b) in [
+        ("https://fuzz.example/", "https://fuzz.example/"),
+        (
+            "https://fuzz.example/docs/Alpha~1?page=2",
+            "https://fuzz.example/docs/%41lpha%7e1?page=2",
+        ),
+        (
+            "https://fuzz.example/admin/secret.html",
+            "https://fuzz.example/admin/secret%2ehtml",
+        ),
+    ] {
+        assert_eq!(
+            rules.is_url_allowed(a),
+            rules.is_url_allowed(b),
+            "RFC 9309 unreserved percent-encoding equivalence violated for {a} vs {b}"
+        );
+    }
+
+    // Semantic oracle 3: RFC 9309 longest-match, Allow-over-Disallow tie-breaking,
+    // wildcard/anchor precedence, and specific User-agent override driven by fuzzed segment.
+    let seg: String = body
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(16)
+        .collect();
+    let seg = if seg.is_empty() { "alpha" } else { &seg };
+
+    let specificity_doc =
+        format!("User-agent: *\nDisallow: /{seg}\nAllow: /{seg}/pub\nDisallow: /{seg}/pub/sec$\n");
+    let specificity_rules = RobotsRules::parse(&specificity_doc, AGENT_NAME);
+    assert!(!specificity_rules.is_url_allowed(&format!("https://fuzz.example/{seg}/private")));
+    assert!(specificity_rules.is_url_allowed(&format!("https://fuzz.example/{seg}/pub/open")));
+    assert!(!specificity_rules.is_url_allowed(&format!("https://fuzz.example/{seg}/pub/sec")));
+    assert!(specificity_rules.is_url_allowed(&format!("https://fuzz.example/{seg}/pub/sec/child")));
+
+    // Equal-length Allow vs Disallow must always resolve to Allow regardless of declaration order.
+    let tie_da = format!("User-agent: *\nDisallow: /{seg}/tie\nAllow: /{seg}/tie\n");
+    let tie_ad = format!("User-agent: *\nAllow: /{seg}/tie\nDisallow: /{seg}/tie\n");
+    let tie_url = format!("https://fuzz.example/{seg}/tie/page");
+    assert!(RobotsRules::parse(&tie_da, AGENT_NAME).is_url_allowed(&tie_url));
+    assert!(RobotsRules::parse(&tie_ad, AGENT_NAME).is_url_allowed(&tie_url));
+
+    // Wildcard Disallow beaten by a strictly longer Allow, plus specific `pleb` agent override.
+    let wildcard_doc =
+        format!("User-agent: *\nDisallow: /*/{seg}*\nAllow: /allowed-prefix/{seg}/public\n");
+    let wildcard_rules = RobotsRules::parse(&wildcard_doc, AGENT_NAME);
+    assert!(!wildcard_rules.is_url_allowed(&format!("https://fuzz.example/x/{seg}1")));
+    assert!(wildcard_rules.is_url_allowed(&format!(
+        "https://fuzz.example/allowed-prefix/{seg}/public/doc"
+    )));
+
+    let override_doc =
+        format!("User-agent: *\nDisallow: /\n\nUser-agent: {AGENT_NAME}\nAllow: /{seg}\n");
+    let override_rules = RobotsRules::parse(&override_doc, AGENT_NAME);
+    assert!(override_rules.is_url_allowed(&format!("https://fuzz.example/{seg}/item")));
 }
 
 struct CacheEntry {
