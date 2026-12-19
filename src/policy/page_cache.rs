@@ -1226,12 +1226,12 @@ pub fn page_cache_stats(state_dir: &Path) -> PageCacheStats {
     };
     let mut stats = PageCacheStats::default();
     for entry in rd.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("plebcache") {
+        let file_name = entry.file_name();
+        if Path::new(&file_name).extension().and_then(|e| e.to_str()) != Some("plebcache") {
             continue;
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if meta.is_file() {
+        if let Ok(meta) = entry.metadata() {
+            if !meta.file_type().is_symlink() && meta.is_file() {
                 stats.entries += 1;
                 stats.bytes = stats.bytes.saturating_add(meta.len());
             }
