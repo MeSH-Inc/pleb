@@ -15,6 +15,11 @@ const MAX_FORM_XOBJECT_DEPTH: usize = 8;
 const MAX_XY_CUT_DEPTH: usize = 4;
 const MAX_OUTLINE_WALK_NODES: usize = 1024;
 const MAX_NAME_TREE_DEPTH: usize = 16;
+const MAX_ANNOT_WALK_NODES: usize = 2048;
+const MAX_ACROFORM_WALK_NODES: usize = 2048;
+const MAX_FIELD_TREE_DEPTH: usize = 16;
+const MAX_ANNOT_STRING_BYTES: usize = 16 * 1024;
+const MAX_MULTI_SELECT_VALUES: usize = 64;
 
 /// Sentinel password guaranteed not to match empty-password encrypted PDFs so
 /// `Pdf::new_with_password` fails closed on every `/Encrypt` dictionary per Spec §5.2.
@@ -31,6 +36,32 @@ pub(super) struct OutlineNode {
     pub(super) title: String,
     pub(super) page_index: Option<usize>,
     pub(super) children: Vec<OutlineNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PdfAnnotationEntry {
+    pub(super) subtype: String,
+    pub(super) author: Option<String>,
+    pub(super) text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PdfFormFieldEntry {
+    pub(super) name: String,
+    pub(super) value: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct PageExtras {
+    pub(super) annotations: Vec<PdfAnnotationEntry>,
+    pub(super) form_fields: Vec<PdfFormFieldEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct DocumentExtras {
+    pub(super) per_page: HashMap<usize, PageExtras>,
+    pub(super) orphan_form_fields: Vec<PdfFormFieldEntry>,
+    pub(super) has_unresolved_annotations: bool,
 }
 
 pub(super) struct ReadOnlyPdf {
@@ -319,11 +350,153 @@ impl ReadOnlyPdf {
         Ok((text, title))
     }
 
-    pub(super) fn page_has_annotations(&self, page_idx: usize) -> bool {
-        self.pdf
-            .pages()
-            .get(page_idx)
-            .is_some_and(|page| page.raw().contains_key(b"Annots"))
+    pub(super) fn extract_document_extras(&self, pages_to_inspect: usize) -> DocumentExtras {
+        let xref = self.pdf.xref();
+        let mut extras = DocumentExtras::default();
+        let mut page_index_by_id: HashMap<ObjectIdentifier, usize> = HashMap::new();
+        for (idx, page) in self.pdf.pages().iter().take(pages_to_inspect).enumerate() {
+            if let Some(id) = page.raw().obj_id() {
+                page_index_by_id.insert(id, idx);
+            }
+        }
+
+        let mut seen_widget_ids: HashSet<ObjectIdentifier> = HashSet::new();
+        let mut emitted_fields: HashSet<(Option<usize>, String, String)> = HashSet::new();
+        let mut annot_budget = MAX_ANNOT_WALK_NODES;
+
+        for (page_idx, page) in self.pdf.pages().iter().take(pages_to_inspect).enumerate() {
+            if !page.raw().contains_key(b"Annots") {
+                continue;
+            }
+            let Some(annots) = page.raw().get::<Array<'_>>(b"Annots") else {
+                extras.has_unresolved_annotations = true;
+                continue;
+            };
+            let mut visited_page_annots: HashSet<ObjectIdentifier> = HashSet::new();
+            for item in annots.raw_iter() {
+                if annot_budget == 0 {
+                    extras.has_unresolved_annotations = true;
+                    break;
+                }
+                annot_budget -= 1;
+
+                let (dict_opt, obj_id) = match item {
+                    hayro_syntax::object::MaybeRef::Ref(r) => {
+                        let id = ObjectIdentifier::from(r);
+                        if !visited_page_annots.insert(id) {
+                            extras.has_unresolved_annotations = true;
+                            continue;
+                        }
+                        (xref.get::<Dict<'_>>(id), Some(id))
+                    }
+                    hayro_syntax::object::MaybeRef::NotRef(Object::Dict(d)) => {
+                        let id = d.obj_id();
+                        (Some(d), id)
+                    }
+                    _ => continue,
+                };
+                let Some(dict) = dict_opt else {
+                    extras.has_unresolved_annotations = true;
+                    continue;
+                };
+                let subtype = read_pdf_name(&dict, b"Subtype").unwrap_or_default();
+                if matches!(subtype.as_str(), "Link" | "Popup") {
+                    continue;
+                }
+                if subtype == "Widget" {
+                    if let Some(id) = obj_id {
+                        seen_widget_ids.insert(id);
+                    }
+                    let (field_opt, unresolved, parent_val_id) =
+                        extract_form_field(xref, &dict, obj_id, true);
+                    if let Some(pid) = parent_val_id {
+                        seen_widget_ids.insert(pid);
+                    }
+                    if unresolved {
+                        extras.has_unresolved_annotations = true;
+                    }
+                    if let Some(field) = field_opt {
+                        let dedup_key = (Some(page_idx), field.name.clone(), field.value.clone());
+                        if emitted_fields.insert(dedup_key) {
+                            extras
+                                .per_page
+                                .entry(page_idx)
+                                .or_default()
+                                .form_fields
+                                .push(field);
+                        }
+                    } else if dict.contains_key(b"AP") {
+                        extras.has_unresolved_annotations = true;
+                    }
+                    continue;
+                }
+
+                let text = read_pdf_text(&dict, b"Contents");
+                let author = read_pdf_text(&dict, b"T");
+                let is_text_markup = matches!(
+                    subtype.as_str(),
+                    "Text"
+                        | "FreeText"
+                        | "Highlight"
+                        | "Underline"
+                        | "Squiggly"
+                        | "StrikeOut"
+                        | "Caret"
+                        | "Note"
+                );
+                if let Some(text) = text {
+                    extras
+                        .per_page
+                        .entry(page_idx)
+                        .or_default()
+                        .annotations
+                        .push(PdfAnnotationEntry {
+                            subtype: if subtype.is_empty() {
+                                "Annotation".to_string()
+                            } else {
+                                subtype.clone()
+                            },
+                            author,
+                            text,
+                        });
+                    if !is_text_markup {
+                        extras.has_unresolved_annotations = true;
+                    }
+                } else if !is_text_markup || dict.contains_key(b"AP") {
+                    extras.has_unresolved_annotations = true;
+                }
+            }
+        }
+
+        // Second pass: walk catalog /AcroForm /Fields for fields not already emitted via /Annots.
+        if let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) {
+            if let Some(acro_form) = catalog.get::<Dict<'_>>(b"AcroForm") {
+                if let Some(fields) = acro_form.get::<Array<'_>>(b"Fields") {
+                    let mut visited_acro: HashSet<ObjectIdentifier> = HashSet::new();
+                    let mut ancestors_acro: HashSet<ObjectIdentifier> = HashSet::new();
+                    let mut budget = MAX_ACROFORM_WALK_NODES;
+                    walk_acroform_fields(
+                        xref,
+                        &fields,
+                        0,
+                        &page_index_by_id,
+                        &seen_widget_ids,
+                        &mut emitted_fields,
+                        &mut visited_acro,
+                        &mut ancestors_acro,
+                        &mut budget,
+                        &mut extras,
+                    );
+                } else if acro_form.contains_key(b"Fields") || acro_form.contains_key(b"XFA") {
+                    extras.has_unresolved_annotations = true;
+                }
+                if acro_form.contains_key(b"XFA") {
+                    extras.has_unresolved_annotations = true;
+                }
+            }
+        }
+
+        extras
     }
 
     pub(super) fn page_has_images(&self, page_idx: usize) -> bool {
@@ -343,6 +516,307 @@ impl ReadOnlyPdf {
             }
         }
         false
+    }
+}
+
+fn read_pdf_name(dict: &Dict<'_>, key: &[u8]) -> Option<String> {
+    let name = dict.get::<Name<'_>>(key)?;
+    let trimmed = name.as_str().trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn read_pdf_text(dict: &Dict<'_>, key: &[u8]) -> Option<String> {
+    let raw = dict.get::<hayro_syntax::object::String<'_>>(key)?;
+    decode_bounded_pdf_text(raw.as_ref())
+}
+
+fn decode_bounded_pdf_text(bytes: &[u8]) -> Option<String> {
+    let slice = if bytes.len() > MAX_ANNOT_STRING_BYTES {
+        &bytes[..MAX_ANNOT_STRING_BYTES]
+    } else {
+        bytes
+    };
+    let decoded = expand_ligatures(decode_pdf_text_string(slice));
+    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn resolve_field_name(
+    xref: &hayro_syntax::xref::XRef,
+    dict: &Dict<'_>,
+    start_id: Option<ObjectIdentifier>,
+) -> (String, bool) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut visited: HashSet<ObjectIdentifier> = HashSet::new();
+    if let Some(id) = start_id {
+        visited.insert(id);
+    }
+    if let Some(t) = read_pdf_text(dict, b"T") {
+        parts.push(t);
+    }
+    let mut cur_parent = dict.get_ref(b"Parent").map(ObjectIdentifier::from);
+    let mut depth = 0usize;
+    let mut hit_guard = false;
+    while let Some(pid) = cur_parent {
+        if depth >= MAX_FIELD_TREE_DEPTH || !visited.insert(pid) {
+            hit_guard = true;
+            break;
+        }
+        depth += 1;
+        let Some(parent_dict) = xref.get::<Dict<'_>>(pid) else {
+            break;
+        };
+        if let Some(t) = read_pdf_text(&parent_dict, b"T") {
+            parts.push(t);
+        }
+        cur_parent = parent_dict.get_ref(b"Parent").map(ObjectIdentifier::from);
+    }
+    if parts.is_empty() {
+        if let Some(tu) = read_pdf_text(dict, b"TU") {
+            return (tu, hit_guard);
+        }
+        return (String::new(), hit_guard);
+    }
+    parts.reverse();
+    (parts.join("."), hit_guard)
+}
+
+fn resolve_field_type(
+    xref: &hayro_syntax::xref::XRef,
+    dict: &Dict<'_>,
+    start_id: Option<ObjectIdentifier>,
+) -> (Option<String>, bool) {
+    if let Some(ft) = read_pdf_name(dict, b"FT") {
+        return (Some(ft), false);
+    }
+    let mut visited: HashSet<ObjectIdentifier> = HashSet::new();
+    if let Some(id) = start_id {
+        visited.insert(id);
+    }
+    let mut cur_parent = dict.get_ref(b"Parent").map(ObjectIdentifier::from);
+    let mut depth = 0usize;
+    while let Some(pid) = cur_parent {
+        if depth >= MAX_FIELD_TREE_DEPTH || !visited.insert(pid) {
+            return (None, true);
+        }
+        depth += 1;
+        let Some(parent_dict) = xref.get::<Dict<'_>>(pid) else {
+            break;
+        };
+        if let Some(ft) = read_pdf_name(&parent_dict, b"FT") {
+            return (Some(ft), false);
+        }
+        cur_parent = parent_dict.get_ref(b"Parent").map(ObjectIdentifier::from);
+    }
+    (None, false)
+}
+
+fn decode_value_object(obj: Object<'_>) -> (Option<String>, bool) {
+    match obj {
+        Object::String(s) => (decode_bounded_pdf_text(s.as_ref()), false),
+        Object::Name(n) => {
+            let s = n.as_str().trim();
+            ((!s.is_empty()).then(|| s.to_string()), false)
+        }
+        Object::Array(arr) => {
+            let mut vals = Vec::new();
+            let mut capped = false;
+            for item in arr.iter::<Object<'_>>() {
+                if vals.len() >= MAX_MULTI_SELECT_VALUES {
+                    capped = true;
+                    break;
+                }
+                match item {
+                    Object::String(s) => {
+                        if let Some(decoded) = decode_bounded_pdf_text(s.as_ref()) {
+                            vals.push(decoded);
+                        }
+                    }
+                    Object::Name(n) => {
+                        let s = n.as_str().trim();
+                        if !s.is_empty() {
+                            vals.push(s.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ((!vals.is_empty()).then(|| vals.join(", ")), capped)
+        }
+        Object::Dict(_) | Object::Stream(_) => (None, true),
+        _ => (None, false),
+    }
+}
+
+fn extract_form_field(
+    xref: &hayro_syntax::xref::XRef,
+    dict: &Dict<'_>,
+    obj_id: Option<ObjectIdentifier>,
+    allow_as_fallback: bool,
+) -> (Option<PdfFormFieldEntry>, bool, Option<ObjectIdentifier>) {
+    let (ft, ft_guard) = resolve_field_type(xref, dict, obj_id);
+    if ft.as_deref() == Some("Sig") {
+        return (None, true, None);
+    }
+    let (name, name_guard) = resolve_field_name(xref, dict, obj_id);
+    let mut unresolved = ft_guard || name_guard;
+    let mut parent_val_id = None;
+
+    // Look for /V on dict first, then walk /Parent chain.
+    let mut value: Option<String> = None;
+    if let Some(v_obj) = dict.get::<Object<'_>>(b"V") {
+        let (decoded, unres) = decode_value_object(v_obj);
+        unresolved |= unres;
+        value = decoded;
+    } else {
+        let mut visited: HashSet<ObjectIdentifier> = HashSet::new();
+        if let Some(id) = obj_id {
+            visited.insert(id);
+        }
+        let mut cur_parent = dict.get_ref(b"Parent").map(ObjectIdentifier::from);
+        let mut depth = 0usize;
+        while let Some(pid) = cur_parent {
+            if depth >= MAX_FIELD_TREE_DEPTH || !visited.insert(pid) {
+                unresolved = true;
+                break;
+            }
+            depth += 1;
+            let Some(parent_dict) = xref.get::<Dict<'_>>(pid) else {
+                break;
+            };
+            if let Some(v_obj) = parent_dict.get::<Object<'_>>(b"V") {
+                let (decoded, unres) = decode_value_object(v_obj);
+                unresolved |= unres;
+                if decoded.is_some() {
+                    parent_val_id = Some(pid);
+                    value = decoded;
+                }
+                break;
+            }
+            cur_parent = parent_dict.get_ref(b"Parent").map(ObjectIdentifier::from);
+        }
+    }
+
+    // Fall back to widget appearance state /AS (e.g. checkbox /Yes) when /V is absent.
+    if value.is_none() && allow_as_fallback {
+        if let Some(state) = read_pdf_name(dict, b"AS") {
+            if !state.eq_ignore_ascii_case("Off") {
+                value = Some(state);
+            }
+        }
+    }
+
+    let entry = value.map(|value| PdfFormFieldEntry { name, value });
+    (entry, unresolved, parent_val_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_acroform_fields(
+    xref: &hayro_syntax::xref::XRef,
+    fields: &Array<'_>,
+    depth: usize,
+    page_index_by_id: &HashMap<ObjectIdentifier, usize>,
+    seen_widget_ids: &HashSet<ObjectIdentifier>,
+    emitted_fields: &mut HashSet<(Option<usize>, String, String)>,
+    visited: &mut HashSet<ObjectIdentifier>,
+    ancestors: &mut HashSet<ObjectIdentifier>,
+    budget: &mut usize,
+    extras: &mut DocumentExtras,
+) {
+    if depth >= MAX_FIELD_TREE_DEPTH {
+        extras.has_unresolved_annotations = true;
+        return;
+    }
+    for item in fields.raw_iter() {
+        if *budget == 0 {
+            extras.has_unresolved_annotations = true;
+            return;
+        }
+        *budget -= 1;
+
+        let (dict_opt, obj_id) = match item {
+            hayro_syntax::object::MaybeRef::Ref(r) => {
+                let id = ObjectIdentifier::from(r);
+                if ancestors.contains(&id) {
+                    extras.has_unresolved_annotations = true;
+                    continue;
+                }
+                if !visited.insert(id) {
+                    continue;
+                }
+                (xref.get::<Dict<'_>>(id), Some(id))
+            }
+            hayro_syntax::object::MaybeRef::NotRef(Object::Dict(d)) => {
+                let id = d.obj_id();
+                (Some(d), id)
+            }
+            _ => continue,
+        };
+        let Some(dict) = dict_opt else {
+            extras.has_unresolved_annotations = true;
+            continue;
+        };
+
+        let kids = dict.get::<Array<'_>>(b"Kids");
+        let already_emitted_as_widget = obj_id.is_some_and(|id| seen_widget_ids.contains(&id));
+
+        if let Some(ref kids_arr) = kids {
+            if let Some(id) = obj_id {
+                ancestors.insert(id);
+            }
+            walk_acroform_fields(
+                xref,
+                kids_arr,
+                depth + 1,
+                page_index_by_id,
+                seen_widget_ids,
+                emitted_fields,
+                visited,
+                ancestors,
+                budget,
+                extras,
+            );
+            if let Some(id) = obj_id {
+                ancestors.remove(&id);
+            }
+        }
+
+        if already_emitted_as_widget {
+            continue;
+        }
+
+        // Emit fields with a value (terminal fields, or parent fields whose /Kids had no page widgets).
+        if kids.is_none() || dict.contains_key(b"V") {
+            let (field_opt, unresolved, _) =
+                extract_form_field(xref, &dict, obj_id, kids.is_none());
+            if unresolved {
+                extras.has_unresolved_annotations = true;
+            }
+            if let Some(field) = field_opt {
+                let page_idx = dict
+                    .get_ref(b"P")
+                    .map(ObjectIdentifier::from)
+                    .and_then(|pid| page_index_by_id.get(&pid).copied());
+                let dedup_key = (page_idx, field.name.clone(), field.value.clone());
+                let already_on_any_page = page_idx.is_none()
+                    && emitted_fields
+                        .iter()
+                        .any(|(_, n, v)| *n == field.name && *v == field.value);
+                if !already_on_any_page && emitted_fields.insert(dedup_key) {
+                    if let Some(idx) = page_idx {
+                        extras
+                            .per_page
+                            .entry(idx)
+                            .or_default()
+                            .form_fields
+                            .push(field);
+                    } else {
+                        extras.orphan_form_fields.push(field);
+                    }
+                }
+            }
+        }
     }
 }
 

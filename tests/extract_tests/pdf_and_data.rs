@@ -1248,18 +1248,26 @@ fn wave2_additive_json_distillation_envelopes_hoisting_epochs_html_and_inverses(
 #[test]
 fn native_pdf_search_leaves_inline_images_and_annotations_unresolved() {
     let state = TempStateDir::new();
-    for (extra, tag) in [
-        (" /Annots [6 0 R]", ""),
-        ("", "BI /W 1 /H 1 /BPC 8 /CS /RGB ID abc EI\n"),
+    for (extra, tag, query, expect_matches, expect_complete) in [
+        (" /Annots [6 0 R]", "", "Filed", 1u64, true),
+        (" /Annots [7 0 R]", "", "Unmentioned", 0u64, false),
+        (
+            "",
+            "BI /W 1 /H 1 /BPC 8 /CS /RGB ID abc EI\n",
+            "Filed",
+            0u64,
+            false,
+        ),
     ] {
         let stream = format!("BT /F1 12 Tf 72 720 Td (Some native text.) Tj ET\n{tag}");
-        let data=assemble_pdf(&[
+        let data = assemble_pdf(&[
            "<< /Type /Catalog /Pages 2 0 R >>".into(),
            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R{extra} >>"),
-           format!("<< /Length {} >>\nstream\n{stream}endstream",stream.len()),
+           format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
-           "<< /Type /Annot /Subtype /FreeText /Rect [20 40 80 90] /Contents (Filed) >>".into()
+           "<< /Type /Annot /Subtype /FreeText /Rect [20 40 80 90] /Contents (Filed) >>".into(),
+           "<< /Type /Annot /Subtype /Stamp /Rect [20 40 80 90] /Name /Approved >>".into(),
         ], None);
         let input = state.path().join("mixed.pdf");
         std::fs::write(&input, &data).unwrap();
@@ -1267,13 +1275,21 @@ fn native_pdf_search_leaves_inline_images_and_annotations_unresolved() {
             .env("PLEB_HOME", state.path())
             .env("PLEB_NO_HOME_CEF", "1")
             .env("PLEB_NO_KEYCHAIN", "1")
-            .args(["extract", "--json", "--find", "Filed"])
+            .args(["extract", "--json", "--find", query])
             .args(["--expect-sha256", &sha256_hex(&data)])
             .arg(&input)
             .output()
             .unwrap();
         assert!(result.status.success(), "{result:?}");
         let parsed: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            parsed["find_result"]["total_matches"], expect_matches,
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["find_result"]["complete"], expect_complete,
+            "{parsed}"
+        );
         assert_eq!(parsed["find_result"]["certified_absent"], false, "{parsed}");
     }
 }

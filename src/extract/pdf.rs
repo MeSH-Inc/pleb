@@ -849,6 +849,95 @@ fn render_outline_items(
     }
 }
 
+fn format_pdf_extras_block(
+    annotations: &[super::pdf_engine::PdfAnnotationEntry],
+    form_fields: &[super::pdf_engine::PdfFormFieldEntry],
+    is_md: bool,
+    orphan_section: bool,
+    strip_concealed: bool,
+) -> String {
+    let mut buf = String::new();
+    let sanitize = |raw: &str| {
+        let mut s = raw.to_string();
+        if strip_concealed {
+            super::strip_concealed_unicode(&mut s);
+        }
+        let s = super::sanitize_terminal_text(&s);
+        let collapsed: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let joined = collapsed.join(" ");
+        if is_md {
+            let escaped = super::escape_md_link_brackets(&joined);
+            if escaped.starts_with('#') {
+                format!("\\{escaped}")
+            } else {
+                escaped.into_owned()
+            }
+        } else {
+            joined
+        }
+    };
+
+    if !annotations.is_empty() {
+        let mut lines = Vec::new();
+        for annot in annotations {
+            let text = sanitize(&annot.text);
+            if text.is_empty() {
+                continue;
+            }
+            let author = annot
+                .author
+                .as_deref()
+                .map(sanitize)
+                .filter(|a| !a.is_empty());
+            match author {
+                Some(author) => lines.push(format!("- [{author}] {text}")),
+                None => lines.push(format!("- {text}")),
+            }
+        }
+        if !lines.is_empty() {
+            let heading = if is_md {
+                "### Annotations\n\n"
+            } else {
+                "[Annotations]\n"
+            };
+            buf.push_str(heading);
+            buf.push_str(&lines.join("\n"));
+        }
+    }
+
+    if !form_fields.is_empty() {
+        let mut lines = Vec::new();
+        for field in form_fields {
+            let val = sanitize(&field.value);
+            if val.is_empty() {
+                continue;
+            }
+            let name = sanitize(&field.name);
+            if name.is_empty() {
+                lines.push(format!("- {val}"));
+            } else if is_md {
+                lines.push(format!("- **{name}:** {val}"));
+            } else {
+                lines.push(format!("- {name}: {val}"));
+            }
+        }
+        if !lines.is_empty() {
+            if !buf.is_empty() {
+                buf.push_str("\n\n");
+            }
+            let heading = match (is_md, orphan_section) {
+                (true, true) => "## Form Fields\n\n",
+                (true, false) => "### Form Fields\n\n",
+                (false, _) => "[Form Fields]\n",
+            };
+            buf.push_str(heading);
+            buf.push_str(&lines.join("\n"));
+        }
+    }
+
+    buf
+}
+
 fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> PdfWorkerResponse {
     let doc = match super::pdf_engine::ReadOnlyPdf::from_bytes(pdf_bytes) {
         Ok(d) => d,
@@ -897,8 +986,10 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     let mut extracted_text_chars = 0usize;
     let mut failed_pages = 0usize;
     let mut has_unextracted_image_page = false;
-    let mut has_annotations = false;
     let mut page_starts = Vec::new();
+
+    let extras = doc.extract_document_extras(pages_to_inspect);
+    let has_unresolved_annotations = extras.has_unresolved_annotations;
 
     doc.learn_margins(pages_to_inspect);
     for page_idx in 0..pages_to_inspect {
@@ -916,21 +1007,45 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         if req.strip_concealed_unicode {
             super::strip_concealed_unicode(&mut page_text);
         }
-        let non_ws = page_text.chars().filter(|ch| !ch.is_whitespace()).count();
-        // A native layer does not cover images and annotations on the same page.
+        let page_extras_text = extras
+            .per_page
+            .get(&page_idx)
+            .map(|pe| {
+                format_pdf_extras_block(
+                    &pe.annotations,
+                    &pe.form_fields,
+                    is_md,
+                    false,
+                    req.strip_concealed_unicode,
+                )
+            })
+            .unwrap_or_default();
+        let trimmed = page_text.trim();
+        let non_ws = trimmed.chars().filter(|ch| !ch.is_whitespace()).count()
+            + page_extras_text
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .count();
+        // A native layer does not cover images or unresolved/appearance-only annotations.
         has_unextracted_image_page = has_unextracted_image_page || doc.page_has_images(page_idx);
-        has_annotations = has_annotations || doc.page_has_annotations(page_idx);
         if non_ws == 0 {
             continue;
         }
-        let trimmed = page_text.trim();
         extracted_text_chars = extracted_text_chars.saturating_add(non_ws);
 
-        let formatted_body = if is_md {
+        let mut formatted_body = if trimmed.is_empty() {
+            String::new()
+        } else if is_md {
             demote_nested_headings(trimmed)
         } else {
             trimmed.to_string()
         };
+        if !page_extras_text.is_empty() {
+            if !formatted_body.is_empty() {
+                formatted_body.push_str("\n\n");
+            }
+            formatted_body.push_str(&page_extras_text);
+        }
         let page_block = if is_md {
             format!("## Page {}\n\n{}\n\n", page_idx + 1, formatted_body)
         } else {
@@ -952,6 +1067,32 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             break;
         }
         out.push_str(&page_block);
+    }
+
+    if !truncated && !extras.orphan_form_fields.is_empty() {
+        let orphan_text = format_pdf_extras_block(
+            &[],
+            &extras.orphan_form_fields,
+            is_md,
+            true,
+            req.strip_concealed_unicode,
+        );
+        if !orphan_text.is_empty() {
+            let orphan_non_ws = orphan_text.chars().filter(|ch| !ch.is_whitespace()).count();
+            extracted_text_chars = extracted_text_chars.saturating_add(orphan_non_ws);
+            let block = format!("{orphan_text}\n\n");
+            if out.len().saturating_add(block.len()) > max_text_bytes {
+                let rem = max_text_bytes.saturating_sub(out.len());
+                if rem > 0 {
+                    let cut = floor_char_boundary(&block, rem);
+                    out.push_str(&block[..cut]);
+                }
+                truncated = true;
+                warning_kind = Some(PdfWarningKind::OutputTruncated);
+            } else {
+                out.push_str(&block);
+            }
+        }
     }
 
     if extracted_text_chars == 0 && failed_pages > 0 {
@@ -1000,7 +1141,9 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             page_count,
             extracted_text_chars,
             truncated,
-            has_incomplete_pages: failed_pages > 0 || has_unextracted_image_page || has_annotations,
+            has_incomplete_pages: failed_pages > 0
+                || has_unextracted_image_page
+                || has_unresolved_annotations,
             outcome: Some(outcome),
             warning_kind,
             page_starts,
@@ -1322,5 +1465,180 @@ mod tests {
             text_buf,
             "- Check callbacks[i](payload) and arr[0] (Page 1)\n"
         );
+    }
+
+    fn assemble_test_pdf(objects: &[String]) -> Vec<u8> {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn pdf_extracts_static_annotations_and_acroform_fields_with_dedup_and_safety_guards() {
+        let stream = "BT /F1 12 Tf 72 720 Td (Invoice summary.) Tj ET\n";
+        let pdf = assemble_test_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 9 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /Annots [6 0 R 7 0 R 8 0 R 10 0 R 11 0 R] >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{stream}endstream",
+                stream.len()
+            ),
+            // 6: FreeText note with author and UTF-16BE /Contents containing concealed bidi override (U+202E)
+            "<< /Type /Annot /Subtype /FreeText /Rect [20 40 80 90] /T (Reviewer) /Contents <FEFF0041007000700072006F007600650064202E00200066006F00720020007000610079006D0065006E0074> >>".into(),
+            // 7: Link annotation (must be skipped)
+            "<< /Type /Annot /Subtype /Link /Rect [10 10 50 20] /Contents (Ignored link text) >>".into(),
+            // 8: Popup annotation (must be skipped to avoid duplicating parent markup)
+            "<< /Type /Annot /Subtype /Popup /Parent 6 0 R /Contents (Approved for payment) >>".into(),
+            // 9: AcroForm referencing widget 10 (shared with /Annots) + parent field 12 + orphan field 13
+            "<< /Fields [10 0 R 12 0 R 13 0 R] >>".into(),
+            // 10: Widget Tx field with parent 12 (tests hierarchical name + dedup across /Annots & /AcroForm)
+            "<< /Type /Annot /Subtype /Widget /Parent 12 0 R /T (full_name) /FT /Tx /V (Ada Lovelace) >>".into(),
+            // 11: Checkbox Widget using /AS /Yes
+            "<< /Type /Annot /Subtype /Widget /T (agree_terms) /FT /Btn /AS /Yes >>".into(),
+            // 12: Parent group dict for field 10
+            "<< /T (applicant) /Kids [10 0 R] >>".into(),
+            // 13: Orphan AcroForm field not listed in page /Annots
+            "<< /FT /Ch /T (tier) /V [(Gold) (Priority)] >>".into(),
+        ]);
+
+        let md_req = PdfWorkerRequestHeader {
+            format: PdfWorkerFormat::Markdown,
+            max_pages: MAX_PDF_PAGES,
+            max_text_bytes: MAX_PDF_TEXT_BYTES,
+            strip_concealed_unicode: true,
+        };
+        let md_resp = extract_pdf_in_worker(&md_req, pdf.clone());
+        assert!(md_resp.meta.ok);
+        assert_eq!(md_resp.meta.outcome, Some(ContentOutcome::Complete));
+        assert!(
+            !md_resp.meta.has_incomplete_pages,
+            "pure text annotations & fields without /AP or images should stay complete"
+        );
+        assert!(
+            md_resp.content.contains("Invoice summary."),
+            "{}",
+            md_resp.content
+        );
+        assert!(
+            md_resp.content.contains("### Annotations"),
+            "{}",
+            md_resp.content
+        );
+        assert!(
+            md_resp
+                .content
+                .contains("- [Reviewer] Approved for payment"),
+            "concealed unicode should be stripped: {}",
+            md_resp.content
+        );
+        assert!(!md_resp.content.contains("Ignored link text"));
+        assert_eq!(
+            md_resp.content.matches("Approved for payment").count(),
+            1,
+            "popup must not duplicate parent markup text"
+        );
+        assert!(
+            md_resp.content.contains("### Form Fields"),
+            "{}",
+            md_resp.content
+        );
+        assert!(
+            md_resp
+                .content
+                .contains("- **applicant.full_name:** Ada Lovelace"),
+            "{}",
+            md_resp.content
+        );
+        assert_eq!(
+            md_resp.content.matches("Ada Lovelace").count(),
+            1,
+            "widget shared by /Annots and /AcroForm must emit once"
+        );
+        assert!(
+            md_resp.content.contains("- **agree_terms:** Yes"),
+            "{}",
+            md_resp.content
+        );
+        assert!(
+            md_resp
+                .content
+                .contains("## Form Fields\n\n- **tier:** Gold, Priority"),
+            "{}",
+            md_resp.content
+        );
+
+        // Text format renders bracketed headings.
+        let txt_req = PdfWorkerRequestHeader {
+            format: PdfWorkerFormat::Text,
+            ..md_req
+        };
+        let txt_resp = extract_pdf_in_worker(&txt_req, pdf);
+        assert!(txt_resp.content.contains("[Annotations]"));
+        assert!(txt_resp.content.contains("[Form Fields]"));
+        assert!(txt_resp
+            .content
+            .contains("- applicant.full_name: Ada Lovelace"));
+    }
+
+    #[test]
+    fn pdf_stamp_ap_and_cyclic_acroform_keep_certified_absent_false_without_looping() {
+        let stream = "BT /F1 12 Tf 72 720 Td (Base contract.) Tj ET\n";
+        let pdf = assemble_test_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 8 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /Annots [6 0 R 7 0 R] >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{stream}endstream",
+                stream.len()
+            ),
+            // 6: Opaque /Stamp annotation without text
+            "<< /Type /Annot /Subtype /Stamp /Rect [0 0 100 50] /Name /Confidential >>".into(),
+            // 7: Cyclic widget /Parent pointing to itself
+            "<< /Type /Annot /Subtype /Widget /Parent 7 0 R /T (loop_field) /FT /Tx /V (SafeValue) >>".into(),
+            // 8: Cyclic AcroForm /Fields pointing back to itself
+            "<< /Fields [9 0 R] >>".into(),
+            "<< /T (cycle) /Kids [9 0 R] >>".into(),
+        ]);
+
+        let req = PdfWorkerRequestHeader {
+            format: PdfWorkerFormat::Markdown,
+            max_pages: MAX_PDF_PAGES,
+            max_text_bytes: MAX_PDF_TEXT_BYTES,
+            strip_concealed_unicode: true,
+        };
+        let resp = extract_pdf_in_worker(&req, pdf);
+        assert!(resp.meta.ok);
+        assert!(resp.meta.has_incomplete_pages);
+        assert!(resp.content.contains("SafeValue"), "{}", resp.content);
+
+        let find_opts = ExtractOptions {
+            find: Some("UnmentionedClause".into()),
+            ..Default::default()
+        };
+        let finalized = finalize_pdf_worker_response(resp, &find_opts, false);
+        let fr = finalized.document.find_result.as_ref().unwrap();
+        assert!(!fr.complete && !fr.certified_absent);
     }
 }
