@@ -607,6 +607,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
                 print_cdp_status(&cdp_renderer);
                 print_daemon_status(&daemon_json);
+                let pdf_sandbox = pleb::extract::pdf::probe_pdf_worker_sandbox_status();
+                println!(
+                    "PDF sandbox: {} ({})",
+                    pdf_sandbox.posture.as_str(),
+                    pdf_sandbox.detail
+                );
                 println!("State dir: {}", config.state_dir.display());
                 println!(
                     "Page cache: {} entries ({} bytes)",

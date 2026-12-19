@@ -6,6 +6,7 @@ use pleb::auth;
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::daemon::{daemon_status_json, DaemonStatusJson};
 use pleb::evidence::{list_exposed_collections_readonly, ExposedEvidenceCollection};
+use pleb::extract::pdf::{probe_pdf_worker_sandbox_status, PdfSandboxPosture, PdfSandboxStatus};
 use pleb::search::{
     self, BudgetStanding, SearchOnboarding, SearchOnboardingState, SearchOptions,
     SearchProviderStatus,
@@ -64,6 +65,8 @@ pub(crate) struct DoctorReport {
     pub(crate) cef_renderer: RendererStatus,
     pub(crate) cdp_renderer: CdpStatusJson,
     pub(crate) daemon: DaemonStatusJson,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pdf_sandbox: Option<PdfSandboxStatus>,
     pub(crate) search_providers: BTreeMap<String, SearchProviderStatus>,
     pub(crate) search_onboarding: SearchOnboarding,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -277,6 +280,26 @@ pub(crate) async fn run_doctor(
         remediation: None,
     });
 
+    let pdf_sandbox = probe_pdf_worker_sandbox_status();
+    checks.push(DoctorCheck {
+        name: "pdf_sandbox",
+        status: if pdf_sandbox.posture.is_kernel_enforced() {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        summary: format!("{} ({})", pdf_sandbox.posture.as_str(), pdf_sandbox.detail),
+        remediation: match pdf_sandbox.posture {
+            PdfSandboxPosture::SeccompAllowlist | PdfSandboxPosture::Seatbelt => None,
+            PdfSandboxPosture::DegradedEnosys => Some(
+                "Kernel or container runtime disabled seccomp(2) (ENOSYS); run on a seccomp-enabled Linux kernel/container for full syscall allowlist isolation.".into(),
+            ),
+            PdfSandboxPosture::RlimitOnly => Some(
+                "PDF worker is running with Layer 1 POSIX rlimit containment only (no nested kernel MAC sandbox); see SECURITY.md §3.3.".into(),
+            ),
+        },
+    });
+
     // 5. Credentials vault, Keychain readability, CDP access, and search provider standing.
     let (search_providers, search_onboarding, cdp_renderer) =
         match auth::resolve_all_provider_results(&config.state_dir) {
@@ -457,6 +480,7 @@ pub(crate) async fn run_doctor(
         cef_renderer,
         cdp_renderer,
         daemon,
+        pdf_sandbox: Some(pdf_sandbox),
         search_providers,
         search_onboarding,
         evidence_collections,

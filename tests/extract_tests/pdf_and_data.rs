@@ -1293,3 +1293,849 @@ fn native_pdf_search_leaves_inline_images_and_annotations_unresolved() {
         assert_eq!(parsed["find_result"]["certified_absent"], false, "{parsed}");
     }
 }
+
+#[test]
+fn pdf_sandbox_linux_seccomp_bpf_allowlist_verifies_denied_x32_and_allowed_syscalls() {
+    use pleb::extract::pdf::{
+        classify_seccomp_install_errno, eval_linux_seccomp_allowlist_for_test, PdfSandboxPosture,
+        AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO_EPERM,
+        SECCOMP_RET_KILL_PROCESS, X32_SYSCALL_BIT,
+    };
+
+    // EINVAL (and all non-ENOSYS errnos) fail closed; only ENOSYS degrades honestly.
+    assert!(classify_seccomp_install_errno(libc::EINVAL).is_err());
+    assert!(classify_seccomp_install_errno(libc::EPERM).is_err());
+    assert_eq!(
+        classify_seccomp_install_errno(libc::ENOSYS).unwrap(),
+        PdfSandboxPosture::DegradedEnosys
+    );
+
+    // Wrong architecture is killed on both x86_64 and aarch64 filters.
+    assert_eq!(
+        eval_linux_seccomp_allowlist_for_test(AUDIT_ARCH_X86_64, 0x4000_0003, 1),
+        SECCOMP_RET_KILL_PROCESS
+    );
+    assert_eq!(
+        eval_linux_seccomp_allowlist_for_test(AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64, 1),
+        SECCOMP_RET_KILL_PROCESS
+    );
+
+    // x86_64 x32-bit syscalls (including x32 bit OR'd with allowed syscalls) are killed.
+    for nr in [1u32, 9, 12, 59, 62, 76, 231, 257, 425] {
+        assert_eq!(
+            eval_linux_seccomp_allowlist_for_test(
+                AUDIT_ARCH_X86_64,
+                AUDIT_ARCH_X86_64,
+                X32_SYSCALL_BIT | nr
+            ),
+            SECCOMP_RET_KILL_PROCESS,
+            "x86_64 x32 syscall 0x{:x} must be killed",
+            X32_SYSCALL_BIT | nr
+        );
+    }
+
+    // x86_64 denied syscalls (io_uring, path mutations, kill, openat, socket, execve, unknown) return EPERM.
+    for (name, nr) in [
+        ("open", 2u32),
+        ("socket", 41),
+        ("connect", 42),
+        ("clone", 56),
+        ("fork", 57),
+        ("execve", 59),
+        ("kill", 62),
+        ("truncate", 76),
+        ("rmdir", 84),
+        ("setxattr", 188),
+        ("lsetxattr", 189),
+        ("fsetxattr", 190),
+        ("openat", 257),
+        ("mknodat", 259),
+        ("fchownat", 260),
+        ("fchmodat", 268),
+        ("utimensat", 280),
+        ("execveat", 322),
+        ("io_uring_setup", 425),
+        ("io_uring_enter", 426),
+        ("io_uring_register", 427),
+        ("clone3", 435),
+        ("openat2", 437),
+        ("unknown_future", 999),
+    ] {
+        assert_eq!(
+            eval_linux_seccomp_allowlist_for_test(AUDIT_ARCH_X86_64, AUDIT_ARCH_X86_64, nr),
+            SECCOMP_RET_ERRNO_EPERM,
+            "x86_64 {name} ({nr}) must be denied with EPERM"
+        );
+    }
+    // x86_64 required post-stdin syscalls are allowed.
+    for (name, nr) in [
+        ("write", 1u32),
+        ("fstat", 5),
+        ("mmap", 9),
+        ("mprotect", 10),
+        ("munmap", 11),
+        ("brk", 12),
+        ("writev", 20),
+        ("mremap", 25),
+        ("madvise", 28),
+        ("futex", 202),
+        ("clock_gettime", 228),
+        ("exit_group", 231),
+        ("getrandom", 318),
+    ] {
+        assert_eq!(
+            eval_linux_seccomp_allowlist_for_test(AUDIT_ARCH_X86_64, AUDIT_ARCH_X86_64, nr),
+            SECCOMP_RET_ALLOW,
+            "x86_64 required syscall {name} ({nr}) must be allowed"
+        );
+    }
+
+    // aarch64 denied syscalls return EPERM; required syscalls are allowed.
+    for (name, nr) in [
+        ("setxattr", 5u32),
+        ("mknodat", 33),
+        ("truncate", 45),
+        ("fchmodat", 53),
+        ("fchownat", 54),
+        ("openat", 56),
+        ("utimensat", 88),
+        ("kill", 129),
+        ("socket", 198),
+        ("connect", 203),
+        ("clone", 220),
+        ("execve", 221),
+        ("io_uring_setup", 425),
+        ("io_uring_enter", 426),
+        ("openat2", 437),
+        ("unknown_future", 999),
+    ] {
+        assert_eq!(
+            eval_linux_seccomp_allowlist_for_test(AUDIT_ARCH_AARCH64, AUDIT_ARCH_AARCH64, nr),
+            SECCOMP_RET_ERRNO_EPERM,
+            "aarch64 {name} ({nr}) must be denied with EPERM"
+        );
+    }
+    for (name, nr) in [
+        ("write", 64u32),
+        ("writev", 66),
+        ("fstat", 80),
+        ("exit_group", 94),
+        ("futex", 98),
+        ("brk", 214),
+        ("munmap", 215),
+        ("mremap", 216),
+        ("mmap", 222),
+        ("mprotect", 226),
+        ("madvise", 233),
+        ("getrandom", 278),
+    ] {
+        assert_eq!(
+            eval_linux_seccomp_allowlist_for_test(AUDIT_ARCH_AARCH64, AUDIT_ARCH_AARCH64, nr),
+            SECCOMP_RET_ALLOW,
+            "aarch64 required syscall {name} ({nr}) must be allowed"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn resolve_true_binary_cstr() -> std::ffi::CString {
+    if std::path::Path::new("/usr/bin/true").exists() {
+        std::ffi::CString::new("/usr/bin/true").unwrap()
+    } else {
+        std::ffi::CString::new("/bin/true").unwrap()
+    }
+}
+
+#[cfg(unix)]
+fn try_posix_spawn_true(true_path: &std::ffi::CStr) -> Result<(), i32> {
+    let mut pid: libc::pid_t = 0;
+    let mut arg0 = true_path.to_bytes_with_nul().to_vec();
+    let argv: [*mut libc::c_char; 2] = [arg0.as_mut_ptr().cast(), std::ptr::null_mut()];
+    let envp: [*mut libc::c_char; 1] = [std::ptr::null_mut()];
+    let rc = unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            true_path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            argv.as_ptr(),
+            envp.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(rc);
+    }
+    let mut status: libc::c_int = 0;
+    unsafe {
+        let _ = libc::waitpid(pid, &mut status, 0);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn try_fork_noop() -> Result<(), i32> {
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+    }
+    if pid == 0 {
+        unsafe { libc::_exit(0) };
+    }
+    let mut status: libc::c_int = 0;
+    unsafe {
+        let _ = libc::waitpid(pid, &mut status, 0);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_fd1_and_exit(marker: &str) -> ! {
+    let line = format!("{marker}\n");
+    let bytes = line.as_bytes();
+    let mut written = 0;
+    while written < bytes.len() {
+        let n = unsafe { libc::write(1, bytes[written..].as_ptr().cast(), bytes.len() - written) };
+        if n <= 0 {
+            unsafe { libc::_exit(99) };
+        }
+        written += n as usize;
+    }
+    unsafe { libc::_exit(0) };
+}
+
+/// Child runner re-executed single-threaded (`--test-threads=1`) by the independent
+/// per-mechanism sandbox self-tests so kernel containment changes never affect the parent
+/// test harness process.
+#[cfg(unix)]
+#[test]
+fn pdf_sandbox_self_test_child_runner() {
+    let Ok(mode) = std::env::var("PLEB_TEST_PDF_SANDBOX_CHILD_MODE") else {
+        return;
+    };
+
+    match mode.as_str() {
+        "layer1_posix" => {
+            let temp_dir = std::env::var("PLEB_TEST_PDF_SANDBOX_DIR").unwrap();
+            let temp_dir_c = std::ffi::CString::new(temp_dir.as_str()).unwrap();
+            let true_path = resolve_true_binary_cstr();
+
+            // Pre-lockdown positive controls.
+            assert_eq!(unsafe { libc::chdir(temp_dir_c.as_ptr()) }, 0);
+            let cwd_before = std::env::current_dir().unwrap();
+            assert_ne!(cwd_before, std::path::Path::new("/"));
+
+            let fd_hosts = unsafe { libc::open(c"/etc/hosts".as_ptr(), libc::O_RDONLY) };
+            assert!(
+                fd_hosts >= 0,
+                "positive control open(/etc/hosts) must succeed"
+            );
+            unsafe { libc::close(fd_hosts) };
+
+            let sock_pre = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            assert!(sock_pre >= 0, "positive control socket() must succeed");
+            unsafe { libc::close(sock_pre) };
+
+            assert_eq!(
+                try_posix_spawn_true(&true_path),
+                Ok(()),
+                "positive control posix_spawn must succeed"
+            );
+            assert_eq!(
+                try_fork_noop(),
+                Ok(()),
+                "positive control fork must succeed"
+            );
+
+            // Open a canary FD > 2 to confirm Layer 1 closes inherited descriptors.
+            let mut pipe_fds = [0 as libc::c_int; 2];
+            assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+            let canary_fd = pipe_fds[0];
+            assert!(canary_fd > 2);
+            assert!(unsafe { libc::fcntl(canary_fd, libc::F_GETFD) } >= 0);
+
+            // Apply ONLY Layer 1 POSIX containment (no Seatbelt/seccomp).
+            pleb::extract::pdf::test_apply_posix_layer1_only()
+                .expect("Layer 1 POSIX containment must succeed");
+
+            // Post-lockdown negative assertions: exact Layer 1 kernel errnos (never conflating EPERM).
+            let mut cwd_buf = [0u8; 256];
+            let cwd_ptr = unsafe { libc::getcwd(cwd_buf.as_mut_ptr().cast(), cwd_buf.len()) };
+            assert!(!cwd_ptr.is_null(), "getcwd after chdir(/) must succeed");
+            let cwd_after = unsafe { std::ffi::CStr::from_ptr(cwd_ptr) }
+                .to_str()
+                .unwrap();
+            assert_eq!(cwd_after, "/", "Layer 1 must chdir to /");
+
+            assert_eq!(unsafe { libc::fcntl(0, libc::F_GETFD) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EBADF),
+                "Layer 1 must close stdin (fd 0)"
+            );
+            assert_eq!(unsafe { libc::fcntl(canary_fd, libc::F_GETFD) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EBADF),
+                "Layer 1 must close inherited FDs > 2"
+            );
+
+            for (name, res) in [
+                ("RLIMIT_CORE", libc::RLIMIT_CORE),
+                ("RLIMIT_FSIZE", libc::RLIMIT_FSIZE),
+                ("RLIMIT_NOFILE", libc::RLIMIT_NOFILE),
+                ("RLIMIT_NPROC", libc::RLIMIT_NPROC),
+            ] {
+                let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+                assert_eq!(unsafe { libc::getrlimit(res, &mut lim) }, 0, "{name}");
+                assert_eq!((lim.rlim_cur, lim.rlim_max), (0, 0), "{name} must be 0");
+            }
+
+            let fd_post = unsafe { libc::open(c"/etc/hosts".as_ptr(), libc::O_RDONLY) };
+            assert_eq!(fd_post, -1, "post-Layer-1 open must fail");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EMFILE),
+                "Layer 1 open must fail with EMFILE (not EPERM/EACCES)"
+            );
+
+            let sock_post = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            assert_eq!(sock_post, -1, "post-Layer-1 socket must fail");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EMFILE),
+                "Layer 1 socket must fail with EMFILE (not EPERM/EACCES)"
+            );
+
+            assert_eq!(
+                try_fork_noop(),
+                Err(libc::EAGAIN),
+                "Layer 1 fork must fail with EAGAIN"
+            );
+            assert_eq!(
+                try_posix_spawn_true(&true_path),
+                Err(libc::EAGAIN),
+                "Layer 1 posix_spawn must fail with EAGAIN"
+            );
+
+            write_fd1_and_exit("PLEB_SANDBOX_PROBE_OK:layer1_posix");
+        }
+        #[cfg(target_os = "macos")]
+        "macos_layer2_seatbelt" => {
+            use pleb::extract::pdf::{test_apply_macos_seatbelt_only, PdfSandboxPosture};
+
+            let temp_dir = std::env::var("PLEB_TEST_PDF_SANDBOX_DIR").unwrap();
+            let port: u16 = std::env::var("PLEB_TEST_PDF_SANDBOX_PORT")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let true_path = resolve_true_binary_cstr();
+            let pre_write = std::ffi::CString::new(format!("{temp_dir}/pre_sb.txt")).unwrap();
+            let post_write = std::ffi::CString::new(format!("{temp_dir}/post_sb.txt")).unwrap();
+
+            let connect_loopback = |port: u16| -> Result<(), i32> {
+                let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+                if s < 0 {
+                    return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+                }
+                let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                addr.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+                addr.sin_family = libc::AF_INET as libc::sa_family_t;
+                addr.sin_port = port.to_be();
+                addr.sin_addr = libc::in_addr {
+                    s_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+                };
+                let rc = unsafe {
+                    libc::connect(
+                        s,
+                        (&addr as *const libc::sockaddr_in).cast(),
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                };
+                let err = if rc == 0 {
+                    None
+                } else {
+                    Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+                };
+                unsafe { libc::close(s) };
+                match err {
+                    None => Ok(()),
+                    Some(e) => Err(e),
+                }
+            };
+
+            // Verify RLIMIT_NOFILE and RLIMIT_NPROC remain raised so Layer 2 MAC is tested independently.
+            let mut nofile_lim: libc::rlimit = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile_lim) },
+                0
+            );
+            assert!(nofile_lim.rlim_cur > 16, "RLIMIT_NOFILE must stay raised");
+
+            // Pre-Seatbelt positive controls.
+            let fd_hosts = unsafe { libc::open(c"/etc/hosts".as_ptr(), libc::O_RDONLY) };
+            assert!(
+                fd_hosts >= 0,
+                "positive control open(/etc/hosts) must succeed"
+            );
+            unsafe { libc::close(fd_hosts) };
+
+            let fd_write = unsafe {
+                libc::open(
+                    pre_write.as_ptr(),
+                    libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                    0o600,
+                )
+            };
+            assert!(fd_write >= 0, "positive control file create must succeed");
+            unsafe {
+                libc::close(fd_write);
+                libc::unlink(pre_write.as_ptr());
+            }
+
+            assert_eq!(
+                connect_loopback(port),
+                Ok(()),
+                "positive control loopback TCP connect must succeed"
+            );
+            assert_eq!(
+                try_posix_spawn_true(&true_path),
+                Ok(()),
+                "positive control posix_spawn must succeed"
+            );
+            assert_eq!(
+                try_fork_noop(),
+                Ok(()),
+                "positive control fork must succeed"
+            );
+
+            // Apply ONLY macOS Layer 2 Seatbelt MAC (RLIMIT_NOFILE & RLIMIT_NPROC stay raised!).
+            let posture =
+                test_apply_macos_seatbelt_only().expect("macOS Seatbelt call must not error");
+            assert_eq!(posture, PdfSandboxPosture::Seatbelt);
+
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile_lim) },
+                0
+            );
+            assert!(
+                nofile_lim.rlim_cur > 16,
+                "RLIMIT_NOFILE must remain raised during isolated Layer 2 MAC test"
+            );
+
+            // Post-Seatbelt negative assertions: exact MAC denial (EPERM/EACCES, NEVER EMFILE/EAGAIN).
+            let assert_mac_denied = |label: &str, err: i32| {
+                assert!(
+                    err == libc::EPERM || err == libc::EACCES,
+                    "{label}: expected MAC denial EPERM/EACCES, got errno {err} (must not conflate EMFILE={} or EAGAIN={})",
+                    libc::EMFILE,
+                    libc::EAGAIN
+                );
+            };
+
+            let fd_hosts_post = unsafe { libc::open(c"/etc/hosts".as_ptr(), libc::O_RDONLY) };
+            assert_eq!(fd_hosts_post, -1);
+            assert_mac_denied(
+                "open(/etc/hosts)",
+                std::io::Error::last_os_error().raw_os_error().unwrap(),
+            );
+
+            let fd_write_post = unsafe {
+                libc::open(
+                    post_write.as_ptr(),
+                    libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                    0o600,
+                )
+            };
+            assert_eq!(fd_write_post, -1);
+            assert_mac_denied(
+                "open(temp file O_CREAT)",
+                std::io::Error::last_os_error().raw_os_error().unwrap(),
+            );
+
+            let conn_err = connect_loopback(port)
+                .expect_err("outbound loopback TCP connect must be denied by Seatbelt MAC");
+            assert_mac_denied("connect(127.0.0.1)", conn_err);
+
+            let fork_err = try_fork_noop().expect_err("fork must be denied by Seatbelt MAC");
+            assert_mac_denied("fork", fork_err);
+
+            let spawn_err = try_posix_spawn_true(&true_path)
+                .expect_err("posix_spawn must be denied by Seatbelt MAC");
+            assert_mac_denied("posix_spawn", spawn_err);
+
+            write_fd1_and_exit("PLEB_SANDBOX_PROBE_OK:macos_layer2_seatbelt");
+        }
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        "linux_layer2_seccomp" => {
+            use pleb::extract::pdf::{test_apply_linux_seccomp_only, PdfSandboxPosture};
+
+            let temp_dir = std::env::var("PLEB_TEST_PDF_SANDBOX_DIR").unwrap();
+            let trunc_path = std::ffi::CString::new(format!("{temp_dir}/trunc.tmp")).unwrap();
+            std::fs::write(format!("{temp_dir}/trunc.tmp"), b"abc").unwrap();
+
+            // Pre-seccomp positive controls (RLIMIT_NOFILE raised).
+            let mut nofile_lim: libc::rlimit = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile_lim) },
+                0
+            );
+            assert!(nofile_lim.rlim_cur > 16);
+
+            let fd_pre =
+                unsafe { libc::openat(libc::AT_FDCWD, c"/etc/hosts".as_ptr(), libc::O_RDONLY) };
+            assert!(fd_pre >= 0, "positive control openat must succeed");
+            unsafe { libc::close(fd_pre) };
+
+            let sock_pre = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            assert!(sock_pre >= 0, "positive control socket must succeed");
+            unsafe { libc::close(sock_pre) };
+
+            assert_eq!(unsafe { libc::truncate(trunc_path.as_ptr(), 1) }, 0);
+            assert_eq!(unsafe { libc::kill(libc::getpid(), 0) }, 0);
+
+            let posture =
+                test_apply_linux_seccomp_only().expect("Linux seccomp install must not fail");
+            if posture == PdfSandboxPosture::DegradedEnosys {
+                write_fd1_and_exit("PLEB_SANDBOX_PROBE_OK:linux_layer2_enosys");
+            }
+            assert_eq!(posture, PdfSandboxPosture::SeccompAllowlist);
+
+            // Post-seccomp negative assertions (exact EPERM, never EMFILE).
+            let fd_post =
+                unsafe { libc::openat(libc::AT_FDCWD, c"/etc/hosts".as_ptr(), libc::O_RDONLY) };
+            assert_eq!(fd_post, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM),
+                "openat must return EPERM under seccomp allowlist"
+            );
+
+            let sock_post = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            assert_eq!(sock_post, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM),
+                "socket must return EPERM under seccomp allowlist"
+            );
+
+            let uring_rc = unsafe {
+                libc::syscall(
+                    libc::SYS_io_uring_setup,
+                    1u32,
+                    std::ptr::null_mut::<libc::c_void>(),
+                )
+            };
+            assert_eq!(uring_rc, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM),
+                "io_uring_setup must return EPERM under seccomp allowlist"
+            );
+
+            assert_eq!(unsafe { libc::truncate(trunc_path.as_ptr(), 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM),
+                "truncate must return EPERM under seccomp allowlist"
+            );
+
+            assert_eq!(unsafe { libc::kill(libc::getpid(), 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM),
+                "kill must return EPERM under seccomp allowlist"
+            );
+
+            let true_path = resolve_true_binary_cstr();
+            let mut arg0 = true_path.to_bytes_with_nul().to_vec();
+            let argv: [*mut libc::c_char; 2] = [arg0.as_mut_ptr().cast(), std::ptr::null_mut()];
+            let envp: [*mut libc::c_char; 1] = [std::ptr::null_mut()];
+            assert_eq!(
+                unsafe { libc::execve(true_path.as_ptr(), argv.as_ptr(), envp.as_ptr()) },
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM),
+                "execve must return EPERM under seccomp allowlist"
+            );
+
+            write_fd1_and_exit("PLEB_SANDBOX_PROBE_OK:linux_layer2_seccomp");
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "linux_x32_kill" => {
+            use pleb::extract::pdf::{
+                test_apply_linux_seccomp_only, PdfSandboxPosture, X32_SYSCALL_BIT,
+            };
+            let posture = test_apply_linux_seccomp_only().expect("seccomp install");
+            if posture == PdfSandboxPosture::DegradedEnosys {
+                write_fd1_and_exit("PLEB_SANDBOX_PROBE_OK:linux_x32_enosys");
+            }
+            let _ = unsafe { libc::syscall((X32_SYSCALL_BIT as libc::c_long) | libc::SYS_getpid) };
+            // Should be killed by SECCOMP_RET_KILL_PROCESS (SIGSYS) before reaching here.
+            unsafe { libc::_exit(42) };
+        }
+        other => panic!("unknown PLEB_TEST_PDF_SANDBOX_CHILD_MODE: {other}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pdf_sandbox_layer1_posix_containment_positive_and_negative_controls() {
+    let dir = TempStateDir::new();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pdf_and_data::pdf_sandbox_self_test_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("PLEB_TEST_PDF_SANDBOX_CHILD_MODE", "layer1_posix")
+        .env("PLEB_TEST_PDF_SANDBOX_DIR", dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PLEB_SANDBOX_PROBE_OK:layer1_posix"),
+        "Layer 1 self-test failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        out.status
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn pdf_sandbox_macos_layer2_seatbelt_mac_independent_of_rlimit_nofile() {
+    use pleb::extract::pdf::{probe_pdf_worker_sandbox_status, PdfSandboxPosture};
+
+    let status = probe_pdf_worker_sandbox_status();
+    if status.posture == PdfSandboxPosture::RlimitOnly {
+        // When the test harness itself runs inside an outer macOS Seatbelt / App Sandbox,
+        // nested `sandbox_init` is rejected by XNU; confirm probe reported degradation honestly.
+        assert!(!status.kernel_enforced && status.rlimits_enforced);
+        return;
+    }
+    assert_eq!(status.posture, PdfSandboxPosture::Seatbelt);
+    assert!(status.kernel_enforced && status.rlimits_enforced);
+
+    let dir = TempStateDir::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept_thread = std::thread::spawn(move || {
+        // Accept the single pre-lockdown positive-control connection cleanly.
+        let _ = listener.accept();
+    });
+
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pdf_and_data::pdf_sandbox_self_test_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("PLEB_TEST_PDF_SANDBOX_CHILD_MODE", "macos_layer2_seatbelt")
+        .env("PLEB_TEST_PDF_SANDBOX_DIR", dir.path())
+        .env("PLEB_TEST_PDF_SANDBOX_PORT", port.to_string())
+        .output()
+        .unwrap();
+    let _ = accept_thread.join();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("PLEB_SANDBOX_PROBE_OK:macos_layer2_seatbelt"),
+        "macOS Layer 2 Seatbelt MAC self-test failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        out.status
+    );
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn pdf_sandbox_linux_layer2_seccomp_allowlist_runtime_positive_and_negative_controls() {
+    use pleb::extract::pdf::{probe_pdf_worker_sandbox_status, PdfSandboxPosture};
+
+    let dir = TempStateDir::new();
+    let expected = probe_pdf_worker_sandbox_status();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pdf_and_data::pdf_sandbox_self_test_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("PLEB_TEST_PDF_SANDBOX_CHILD_MODE", "linux_layer2_seccomp")
+        .env("PLEB_TEST_PDF_SANDBOX_DIR", dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let expected_marker = if expected.posture == PdfSandboxPosture::DegradedEnosys {
+        "PLEB_SANDBOX_PROBE_OK:linux_layer2_enosys"
+    } else {
+        "PLEB_SANDBOX_PROBE_OK:linux_layer2_seccomp"
+    };
+    assert!(
+        out.status.success() && stdout.contains(expected_marker),
+        "Linux Layer 2 seccomp self-test failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        out.status
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    if expected.posture == PdfSandboxPosture::SeccompAllowlist {
+        use std::os::unix::process::ExitStatusExt;
+        let x32_out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pdf_and_data::pdf_sandbox_self_test_child_runner",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PLEB_TEST_PDF_SANDBOX_CHILD_MODE", "linux_x32_kill")
+            .output()
+            .unwrap();
+        assert_eq!(
+            x32_out.status.signal(),
+            Some(libc::SIGSYS),
+            "x32-bit syscall must be killed with SIGSYS: {:?}",
+            x32_out.status
+        );
+    }
+}
+
+#[tokio::test]
+async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_reports_posture() {
+    use pleb::extract::pdf::{extract_pdf_supervised, probe_pdf_worker_sandbox_status};
+
+    // Build a multi-page PDF exercising hayro-syntax, hypher hyphenation rejoining,
+    // an Identity-H Type0 CID font (pdf_cmaps), and >64 KiB stdout pipe output under full lockdown.
+    let mut objects: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        String::new(), // placeholder for /Pages
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        "<< /Type /Font /Subtype /Type0 /BaseFont /TestCID /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 6 0 R >>".into(),
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestCID /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>".into(),
+        concat!(
+            "<< /Length 228 >>\nstream\n",
+            "/CIDInit /ProcSet findresource begin\n",
+            "12 dict begin\n",
+            "begincmap\n",
+            "/CMapName /TestToUni def\n",
+            "/CMapType 2 def\n",
+            "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+            "1 beginbfchar\n<0041> <005A>\nendbfchar\n",
+            "endcmap\nend\nend\n",
+            "endstream"
+        )
+        .into(),
+    ];
+    let filler_line = "Sandbox verification prose line confirming large pipe writes succeed cleanly under zero RLIMIT_NOFILE and RLIMIT_FSIZE.";
+    let mut kids = Vec::new();
+    for page_num in 1..=16 {
+        let page_id = objects.len() + 1;
+        let content_id = page_id + 1;
+        kids.push(format!("{page_id} 0 R"));
+        let mut stream = String::from("BT /F1 10 Tf 60 740 Td ");
+        if page_num == 1 {
+            stream.push_str(
+                "(Many ter-) Tj 0 -12 Td (abytes of sandboxed implementa-) Tj 0 -12 Td (tion data.) Tj 0 -12 Td /F2 10 Tf <0041> Tj /F1 10 Tf ",
+            );
+        }
+        for row in 0..45 {
+            stream.push_str(&format!(
+                "0 -12 Td (Page {page_num} row {row}: {filler_line}) Tj "
+            ));
+        }
+        stream.push_str("ET\n");
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_id} 0 R >>"
+        ));
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{stream}endstream",
+            stream.len()
+        ));
+    }
+    objects[1] = format!("<< /Type /Pages /Kids [{}] /Count 16 >>", kids.join(" "));
+    let pdf = assemble_pdf(&objects, None);
+
+    let res = extract_pdf_supervised(
+        &pdf,
+        &ExtractOptions::default(),
+        Some(std::path::Path::new(env!("CARGO_BIN_EXE_pleb"))),
+    )
+    .await
+    .expect("locked-down PDF worker must extract multi-page hayro+hypher+CMap PDF cleanly");
+
+    assert_eq!(res.content_outcome, ContentOutcome::Complete);
+    assert_eq!(res.page_count, 16);
+    assert!(
+        res.document.content.len() > 64 * 1024,
+        "expected >64 KiB stdout pipe payload, got {} bytes",
+        res.document.content.len()
+    );
+    assert!(
+        res.document.content.contains("Many terabytes")
+            && res.document.content.contains("implementation data.")
+            && res.document.content.contains("\nZ\n"),
+        "hypher hyphenation rejoining and CMap decode must work under locked-down worker; page 1 excerpt:\n{}",
+        &res.document.content[..res.document.content.len().min(600)]
+    );
+
+    let expected_status = probe_pdf_worker_sandbox_status();
+    assert_eq!(
+        res.sandbox_posture,
+        Some(expected_status.posture),
+        "live PDF worker posture must match probe_pdf_worker_sandbox_status()"
+    );
+
+    // Verify `pleb doctor --json`, `pleb doctor`, and `pleb status` surface the same posture.
+    let dir = TempStateDir::new();
+    let doc_json_out = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", dir.path())
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args(["doctor", "--json", "--no-daemon"])
+        .output()
+        .unwrap();
+    assert!(doc_json_out.status.success(), "{doc_json_out:?}");
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_json_out.stdout).unwrap();
+    assert_eq!(
+        doc_json["pdf_sandbox"]["posture"],
+        expected_status.posture.as_str()
+    );
+    assert_eq!(
+        doc_json["pdf_sandbox"]["kernel_enforced"],
+        expected_status.kernel_enforced
+    );
+    assert_eq!(
+        doc_json["pdf_sandbox"]["rlimits_enforced"],
+        expected_status.rlimits_enforced
+    );
+    assert!(
+        doc_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "pdf_sandbox"),
+        "doctor checks must include pdf_sandbox: {doc_json}"
+    );
+
+    let status_out = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", dir.path())
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args(["status", "--no-daemon"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success(), "{status_out:?}");
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    assert!(
+        status_text.contains("PDF sandbox:")
+            && status_text.contains(expected_status.posture.as_str()),
+        "pleb status must surface PDF sandbox posture: {status_text}"
+    );
+}

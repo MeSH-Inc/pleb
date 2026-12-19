@@ -108,6 +108,41 @@ struct PdfWorkerRequestHeader {
     strip_concealed_unicode: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PdfSandboxPosture {
+    #[serde(rename = "seccomp-allowlist")]
+    SeccompAllowlist,
+    #[serde(rename = "seatbelt")]
+    Seatbelt,
+    #[serde(rename = "rlimit-only")]
+    RlimitOnly,
+    #[serde(rename = "degraded-enosys")]
+    DegradedEnosys,
+}
+
+impl PdfSandboxPosture {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SeccompAllowlist => "seccomp-allowlist",
+            Self::Seatbelt => "seatbelt",
+            Self::RlimitOnly => "rlimit-only",
+            Self::DegradedEnosys => "degraded-enosys",
+        }
+    }
+
+    pub fn is_kernel_enforced(self) -> bool {
+        matches!(self, Self::SeccompAllowlist | Self::Seatbelt)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PdfSandboxStatus {
+    pub posture: PdfSandboxPosture,
+    pub kernel_enforced: bool,
+    pub rlimits_enforced: bool,
+    pub detail: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PdfWorkerResponseMeta {
     #[serde(default)]
@@ -117,6 +152,8 @@ struct PdfWorkerResponseMeta {
     error: Option<PdfWorkerError>,
     #[serde(default)]
     page_count: usize,
+    #[serde(default)]
+    inspected_pages: usize,
     #[serde(default)]
     extracted_text_chars: usize,
     #[serde(default)]
@@ -129,6 +166,8 @@ struct PdfWorkerResponseMeta {
     warning_kind: Option<PdfWarningKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     page_starts: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sandbox_posture: Option<PdfSandboxPosture>,
 }
 
 #[derive(Debug)]
@@ -144,6 +183,7 @@ pub struct PdfExtractionResult {
     pub warning_kind: Option<PdfWarningKind>,
     pub page_count: usize,
     pub(crate) page_starts: Vec<(usize, usize)>,
+    pub sandbox_posture: Option<PdfSandboxPosture>,
 }
 
 pub fn resolve_pdf_worker_executable(override_exe: Option<&Path>) -> Result<PathBuf> {
@@ -488,6 +528,7 @@ fn finalize_pdf_worker_response(
         warning_kind: resp.meta.warning_kind,
         page_count: resp.meta.page_count,
         page_starts,
+        sandbox_posture: resp.meta.sandbox_posture,
     }
 }
 
@@ -496,13 +537,14 @@ pub fn run_pdf_worker_stdio() -> i32 {
     apply_worker_rlimits();
 
     let resp = match read_worker_request() {
-        Ok((req, pdf_bytes)) => {
-            if apply_worker_post_stdin_sandbox().is_err() {
-                error_response(PdfWorkerError::WorkerFailed)
-            } else {
-                extract_pdf_in_worker(&req, pdf_bytes)
+        Ok((req, pdf_bytes)) => match apply_worker_post_stdin_sandbox() {
+            Ok(posture) => {
+                let mut resp = extract_pdf_in_worker(&req, pdf_bytes);
+                resp.meta.sandbox_posture = Some(posture);
+                resp
             }
-        }
+            Err(_) => error_response(PdfWorkerError::WorkerFailed),
+        },
         Err(err) => error_response(err),
     };
 
@@ -528,26 +570,171 @@ const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
+const BPF_JSET: u16 = 0x40;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
 
-const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
-const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM (1)
-const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+#[doc(hidden)]
+pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+#[doc(hidden)]
+pub const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM (1)
+#[doc(hidden)]
+pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 
-/// Builds a classic BPF seccomp filter that verifies `seccomp_data.arch == audit_arch`
-/// (killing the process on mismatch) and rejects every syscall number in `denied_syscalls`
-/// with `EPERM`, while permitting allocator/stdout/exit syscalls across glibc versions.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[doc(hidden)]
+pub const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+#[doc(hidden)]
+pub const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+#[doc(hidden)]
+pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+/// Tight post-stdin Linux `x86_64` syscall allowlist for pure-safe in-memory PDF extraction.
+/// Closes `io_uring_*`, path opens/mutations (`open*`, `truncate`, `fchmodat`, `fchownat`,
+/// `utimensat`, `mknodat`, `rmdir`, `*setxattr`), `kill`/`tkill`/`tgkill`, sockets, `exec*`,
+/// process creation, and unknown future syscalls by construction.
+const LINUX_X86_64_ALLOWED_SYSCALLS: &[u32] = &[
+    1,   // write
+    3,   // close
+    5,   // fstat (fd-only, no path)
+    8,   // lseek
+    9,   // mmap
+    10,  // mprotect
+    11,  // munmap
+    12,  // brk
+    13,  // rt_sigaction
+    14,  // rt_sigprocmask
+    15,  // rt_sigreturn
+    20,  // writev
+    24,  // sched_yield
+    25,  // mremap
+    28,  // madvise
+    39,  // getpid
+    60,  // exit
+    96,  // gettimeofday
+    131, // sigaltstack
+    186, // gettid
+    202, // futex
+    219, // restart_syscall
+    228, // clock_gettime
+    231, // exit_group
+    318, // getrandom
+];
+
+/// Tight post-stdin Linux `aarch64` syscall allowlist matching `LINUX_X86_64_ALLOWED_SYSCALLS`.
+const LINUX_AARCH64_ALLOWED_SYSCALLS: &[u32] = &[
+    57,  // close
+    62,  // lseek
+    64,  // write
+    66,  // writev
+    80,  // fstat (fd-only, no path)
+    93,  // exit
+    94,  // exit_group
+    98,  // futex
+    113, // clock_gettime
+    124, // sched_yield
+    128, // restart_syscall
+    132, // sigaltstack
+    134, // rt_sigaction
+    135, // rt_sigprocmask
+    139, // rt_sigreturn
+    169, // gettimeofday
+    172, // getpid
+    178, // gettid
+    214, // brk
+    215, // munmap
+    216, // mremap
+    222, // mmap
+    226, // mprotect
+    233, // madvise
+    278, // getrandom
+];
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[0] == libc::SYS_write as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[1] == libc::SYS_close as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[2] == libc::SYS_fstat as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[3] == libc::SYS_lseek as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[4] == libc::SYS_mmap as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[5] == libc::SYS_mprotect as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[6] == libc::SYS_munmap as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[7] == libc::SYS_brk as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[8] == libc::SYS_rt_sigaction as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[9] == libc::SYS_rt_sigprocmask as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[10] == libc::SYS_rt_sigreturn as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[11] == libc::SYS_writev as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[12] == libc::SYS_sched_yield as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[13] == libc::SYS_mremap as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[14] == libc::SYS_madvise as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[15] == libc::SYS_getpid as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[16] == libc::SYS_exit as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[17] == libc::SYS_gettimeofday as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[18] == libc::SYS_sigaltstack as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[19] == libc::SYS_gettid as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[20] == libc::SYS_futex as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[21] == libc::SYS_restart_syscall as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[22] == libc::SYS_clock_gettime as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[23] == libc::SYS_exit_group as u32);
+    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[24] == libc::SYS_getrandom as u32);
+};
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const _: () = {
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[0] == libc::SYS_close as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[1] == libc::SYS_lseek as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[2] == libc::SYS_write as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[3] == libc::SYS_writev as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[4] == libc::SYS_fstat as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[5] == libc::SYS_exit as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[6] == libc::SYS_exit_group as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[7] == libc::SYS_futex as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[8] == libc::SYS_clock_gettime as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[9] == libc::SYS_sched_yield as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[10] == libc::SYS_restart_syscall as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[11] == libc::SYS_sigaltstack as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[12] == libc::SYS_rt_sigaction as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[13] == libc::SYS_rt_sigprocmask as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[14] == libc::SYS_rt_sigreturn as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[15] == libc::SYS_gettimeofday as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[16] == libc::SYS_getpid as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[17] == libc::SYS_gettid as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[18] == libc::SYS_brk as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[19] == libc::SYS_munmap as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[20] == libc::SYS_mremap as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[21] == libc::SYS_mmap as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[22] == libc::SYS_mprotect as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[23] == libc::SYS_madvise as u32);
+    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[24] == libc::SYS_getrandom as u32);
+};
+
+/// Builds a classic BPF seccomp **allowlist** filter that:
+/// 1. Verifies `seccomp_data.arch == audit_arch` (killing the process on mismatch).
+/// 2. On `AUDIT_ARCH_X86_64`, explicitly kills any x32 ABI syscall (`nr & 0x4000_0000 != 0`).
+/// 3. Permits ONLY syscall numbers listed in `allowed_syscalls`.
+/// 4. Denies every other syscall (including `io_uring`, path mutations, sockets, `kill`,
+///    `exec`, and unknown future syscalls) with `EPERM`.
 fn build_pdf_worker_seccomp_filter(
     audit_arch: u32,
-    denied_syscalls: &[u32],
+    allowed_syscalls: &[u32],
 ) -> Vec<SeccompFilterInsn> {
     assert!(
-        denied_syscalls.len() <= 200,
-        "denied syscall list must fit within classic BPF 8-bit jump offset"
+        !allowed_syscalls.is_empty() && allowed_syscalls.len() <= 200,
+        "allowed syscall list must be non-empty and fit within classic BPF 8-bit jump offset"
     );
-    let mut insns = Vec::with_capacity(denied_syscalls.len() + 6);
+    assert!(
+        allowed_syscalls
+            .iter()
+            .all(|&nr| (nr & X32_SYSCALL_BIT) == 0),
+        "allowed syscall numbers must not carry the x32 ABI bit"
+    );
+
+    let extra_x32 = if audit_arch == AUDIT_ARCH_X86_64 {
+        2
+    } else {
+        0
+    };
+    let mut insns = Vec::with_capacity(allowed_syscalls.len() + 6 + extra_x32);
+
     // [0] A = seccomp_data.arch (offset 4)
     insns.push(SeccompFilterInsn {
         code: BPF_LD | BPF_W | BPF_ABS,
@@ -576,9 +763,27 @@ fn build_pdf_worker_seccomp_filter(
         jf: 0,
         k: 0,
     });
-    let total = denied_syscalls.len();
-    for (idx, &nr) in denied_syscalls.iter().enumerate() {
-        // Jump over remaining comparisons plus the ALLOW return directly to the final DENY return.
+
+    if audit_arch == AUDIT_ARCH_X86_64 {
+        // [4] if (A & X32_SYSCALL_BIT) != 0 -> [5] (KILL_PROCESS), else -> [6]
+        insns.push(SeccompFilterInsn {
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        });
+        // [5] kill process on x32 ABI syscall
+        insns.push(SeccompFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_KILL_PROCESS,
+        });
+    }
+
+    let total = allowed_syscalls.len();
+    for (idx, &nr) in allowed_syscalls.iter().enumerate() {
+        // Jump over remaining comparisons plus the default DENY return directly to ALLOW.
         let jt = (total - idx) as u8;
         insns.push(SeccompFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
@@ -587,119 +792,469 @@ fn build_pdf_worker_seccomp_filter(
             k: nr,
         });
     }
-    // [4 + total] default ALLOW
-    insns.push(SeccompFilterInsn {
-        code: BPF_RET | BPF_K,
-        jt: 0,
-        jf: 0,
-        k: SECCOMP_RET_ALLOW,
-    });
-    // [5 + total] DENY with EPERM
+    // Default DENY with EPERM
     insns.push(SeccompFilterInsn {
         code: BPF_RET | BPF_K,
         jt: 0,
         jf: 0,
         k: SECCOMP_RET_ERRNO_EPERM,
     });
+    // Explicit ALLOW match target
+    insns.push(SeccompFilterInsn {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    });
     insns
 }
 
-/// Applies post-stdin syscall restriction inside the PDF worker process.
-/// On Linux x86_64/aarch64, enables `PR_SET_NO_NEW_PRIVS` and installs a `seccomp-BPF`
-/// filter blocking filesystem opens/mutations, network sockets, exec, and process spawning
-/// before untrusted PDF bytes are parsed.
-fn apply_worker_post_stdin_sandbox() -> Result<()> {
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    {
-        #[repr(C)]
-        struct SockFprog {
-            len: u16,
-            filter: *const SeccompFilterInsn,
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        const AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
-        #[cfg(target_arch = "aarch64")]
-        const AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
-
-        // Generic Linux syscalls shared across x86_64 and aarch64 (plus universal 435/437 ABI numbers).
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-        let mut denied: Vec<u32> = vec![
-            libc::SYS_openat as u32,
-            437, // openat2
-            libc::SYS_socket as u32,
-            libc::SYS_connect as u32,
-            libc::SYS_bind as u32,
-            libc::SYS_listen as u32,
-            libc::SYS_accept as u32,
-            libc::SYS_accept4 as u32,
-            libc::SYS_sendto as u32,
-            libc::SYS_recvfrom as u32,
-            libc::SYS_sendmsg as u32,
-            libc::SYS_recvmsg as u32,
-            libc::SYS_execve as u32,
-            libc::SYS_execveat as u32,
-            libc::SYS_clone as u32,
-            435, // clone3
-            libc::SYS_ptrace as u32,
-            libc::SYS_mount as u32,
-            libc::SYS_umount2 as u32,
-            libc::SYS_unlinkat as u32,
-            libc::SYS_renameat as u32,
-            libc::SYS_renameat2 as u32,
-            libc::SYS_mkdirat as u32,
-            libc::SYS_symlinkat as u32,
-            libc::SYS_linkat as u32,
-        ];
-        #[cfg(target_arch = "x86_64")]
-        denied.extend_from_slice(&[
-            libc::SYS_open as u32,
-            libc::SYS_creat as u32,
-            libc::SYS_fork as u32,
-            libc::SYS_vfork as u32,
-            libc::SYS_unlink as u32,
-            libc::SYS_rename as u32,
-            libc::SYS_mkdir as u32,
-            libc::SYS_symlink as u32,
-            libc::SYS_link as u32,
-        ]);
-
-        let filter = build_pdf_worker_seccomp_filter(AUDIT_ARCH, &denied);
-        let prog = SockFprog {
-            len: u16::try_from(filter.len()).context("seccomp filter length overflow")?,
-            filter: filter.as_ptr(),
-        };
-
-        unsafe {
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                bail!(
-                    "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
-                    std::io::Error::last_os_error()
-                );
+/// Evaluates a classic BPF seccomp filter against `(arch, nr)`.
+fn eval_seccomp_bpf(prog: &[SeccompFilterInsn], arch: u32, nr: u32) -> u32 {
+    let mut pc = 0usize;
+    let mut acc = 0u32;
+    while pc < prog.len() {
+        let insn = prog[pc];
+        match insn.code {
+            c if c == (BPF_LD | BPF_W | BPF_ABS) => {
+                acc = match insn.k {
+                    0 => nr,
+                    4 => arch,
+                    other => panic!("unexpected seccomp_data offset {other}"),
+                };
+                pc += 1;
             }
-            if libc::prctl(
-                libc::PR_SET_SECCOMP,
-                libc::SECCOMP_MODE_FILTER,
-                &prog as *const SockFprog,
-            ) != 0
-            {
-                let err = std::io::Error::last_os_error();
-                // Containers with seccomp disabled at the kernel/runtime layer return EINVAL/ENOSYS.
-                if err.raw_os_error() != Some(libc::ENOSYS)
-                    && err.raw_os_error() != Some(libc::EINVAL)
-                {
-                    bail!("prctl(PR_SET_SECCOMP) failed: {err}");
-                }
+            c if c == (BPF_JMP | BPF_JEQ | BPF_K) => {
+                let jump = if acc == insn.k { insn.jt } else { insn.jf };
+                pc += 1 + usize::from(jump);
+            }
+            c if c == (BPF_JMP | BPF_JSET | BPF_K) => {
+                let jump = if (acc & insn.k) != 0 {
+                    insn.jt
+                } else {
+                    insn.jf
+                };
+                pc += 1 + usize::from(jump);
+            }
+            c if c == (BPF_RET | BPF_K) => return insn.k,
+            other => panic!("unexpected BPF opcode 0x{other:x}"),
+        }
+    }
+    panic!("BPF program fell off end without RET");
+}
+
+/// Evaluates the production Linux `x86_64` or `aarch64` seccomp-BPF allowlist filter
+/// for unit and integration verification on any host OS.
+#[doc(hidden)]
+pub fn eval_linux_seccomp_allowlist_for_test(filter_arch: u32, input_arch: u32, nr: u32) -> u32 {
+    let allowed = match filter_arch {
+        AUDIT_ARCH_X86_64 => LINUX_X86_64_ALLOWED_SYSCALLS,
+        AUDIT_ARCH_AARCH64 => LINUX_AARCH64_ALLOWED_SYSCALLS,
+        other => panic!("unsupported test seccomp arch 0x{other:x}"),
+    };
+    let prog = build_pdf_worker_seccomp_filter(filter_arch, allowed);
+    eval_seccomp_bpf(&prog, input_arch, nr)
+}
+
+/// Classifies an errno returned by `seccomp(SECCOMP_SET_MODE_FILTER, ...)`.
+/// `ENOSYS` degrades cleanly to `DegradedEnosys`; `EINVAL` and all other errors fail closed.
+#[doc(hidden)]
+pub fn classify_seccomp_install_errno(errno: i32) -> Result<PdfSandboxPosture> {
+    if errno == libc::ENOSYS {
+        Ok(PdfSandboxPosture::DegradedEnosys)
+    } else {
+        bail!(
+            "seccomp(SECCOMP_SET_MODE_FILTER) failed closed: {}",
+            std::io::Error::from_raw_os_error(errno)
+        );
+    }
+}
+
+/// Pre-warms lazy in-memory state (embedded CMap bundle, hyphenation tables, HashMap
+/// `RandomState` seed, and stdout lock) before sealing the worker against syscalls/FDs.
+fn prewarm_pdf_worker_state() {
+    let _ = super::pdf_cmaps::load_embedded(hayro_cmap::CMapName::IdentityH);
+    let _ = hypher::hyphenate("hyphenation", hypher::Lang::English).count();
+    let _ = std::collections::hash_map::RandomState::new();
+    drop(std::io::stdout().lock());
+}
+
+/// Layer 1 (step A): changes working directory to `/` and closes `stdin` (fd 0) plus all
+/// inherited file descriptors `> 2`, leaving only `stdout` (1) and `stderr` (2).
+#[cfg(unix)]
+fn close_non_stdio_fds_and_chdir_root() -> Result<()> {
+    if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
+        bail!("chdir(\"/\") failed: {}", std::io::Error::last_os_error());
+    }
+
+    #[cfg(target_os = "macos")]
+    const FD_DIR: &str = "/dev/fd";
+    #[cfg(target_os = "linux")]
+    const FD_DIR: &str = "/proc/self/fd";
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let open_fds: Option<Vec<libc::c_int>> = std::fs::read_dir(FD_DIR).ok().map(|entries| {
+        entries
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<libc::c_int>().ok())
+            .filter(|&fd| fd > 2)
+            .collect()
+    });
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let open_fds: Option<Vec<libc::c_int>> = None;
+
+    unsafe {
+        let _ = libc::close(0);
+    }
+
+    if let Some(fds) = open_fds {
+        for fd in fds {
+            unsafe {
+                let _ = libc::close(fd);
+            }
+        }
+    } else {
+        let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+        let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+            lim.rlim_cur.min(4096) as libc::c_int
+        } else {
+            1024
+        };
+        for fd in 3..max_fd {
+            unsafe {
+                let _ = libc::close(fd);
             }
         }
     }
     Ok(())
 }
 
-/// Fuzz/regression entry point exercising the in-process PDF parser with strict bounds.
+/// Layer 1 (step B): clamps `RLIMIT_CORE`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE`, and `RLIMIT_NPROC`
+/// to `0` so the worker cannot dump core, grow regular files, allocate new FDs/sockets, or
+/// spawn child processes.
+#[cfg(unix)]
+fn apply_zero_posix_rlimits() -> Result<()> {
+    let zero = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    for (name, resource) in [
+        ("RLIMIT_CORE", libc::RLIMIT_CORE),
+        ("RLIMIT_FSIZE", libc::RLIMIT_FSIZE),
+        ("RLIMIT_NOFILE", libc::RLIMIT_NOFILE),
+        ("RLIMIT_NPROC", libc::RLIMIT_NPROC),
+    ] {
+        if unsafe { libc::setrlimit(resource, &zero) } != 0 {
+            bail!(
+                "setrlimit({name}, 0) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+const SANDBOX_NAMED: u64 = 0x0001;
+
+#[cfg(target_os = "macos")]
+type SandboxInitFn =
+    unsafe extern "C" fn(*const libc::c_char, u64, *mut *mut libc::c_char) -> libc::c_int;
+
+#[cfg(target_os = "macos")]
+type SandboxFreeErrorFn = unsafe extern "C" fn(*mut libc::c_char);
+
+#[cfg(target_os = "macos")]
+type SandboxCheckFn =
+    unsafe extern "C" fn(libc::pid_t, *const libc::c_char, libc::c_int) -> libc::c_int;
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_sandbox_fns() -> Option<(SandboxInitFn, SandboxFreeErrorFn, *const libc::c_char)> {
+    unsafe {
+        let init_sym = libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_init".as_ptr());
+        let free_sym = libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_free_error".as_ptr());
+        if init_sym.is_null() || free_sym.is_null() {
+            return None;
+        }
+        // `kSBXProfilePureComputation` in libSystem is a `const char[]` array ("pure-computation"),
+        // not a `const char*`, so the symbol address itself is the NUL-terminated profile name.
+        let profile_sym = libc::dlsym(libc::RTLD_DEFAULT, c"kSBXProfilePureComputation".as_ptr());
+        let profile_ptr = if profile_sym.is_null() {
+            c"pure-computation".as_ptr()
+        } else {
+            profile_sym.cast::<libc::c_char>()
+        };
+        Some((
+            std::mem::transmute::<*mut libc::c_void, SandboxInitFn>(init_sym),
+            std::mem::transmute::<*mut libc::c_void, SandboxFreeErrorFn>(free_sym),
+            profile_ptr,
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_already_macos_sandboxed() -> bool {
+    unsafe {
+        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_check".as_ptr());
+        if sym.is_null() {
+            return false;
+        }
+        let check = std::mem::transmute::<*mut libc::c_void, SandboxCheckFn>(sym);
+        check(libc::getpid(), std::ptr::null(), 0) == 1
+    }
+}
+
+/// macOS Layer 2: applies Apple's built-in `kSBXProfilePureComputation` Seatbelt MAC profile
+/// via runtime `dlsym` lookup (zero C glue, zero `-sys` crates, graceful fallback to Layer 1
+/// `rlimit-only` if already inside an outer macOS sandbox or if a future OS removes the symbol).
+#[cfg(target_os = "macos")]
+fn apply_macos_seatbelt_sandbox() -> Result<PdfSandboxPosture> {
+    let Some((sandbox_init, sandbox_free_error, profile_ptr)) = resolve_macos_sandbox_fns() else {
+        return Ok(PdfSandboxPosture::RlimitOnly);
+    };
+    let mut errbuf: *mut libc::c_char = std::ptr::null_mut();
+    let rc = unsafe { sandbox_init(profile_ptr, SANDBOX_NAMED, &mut errbuf) };
+    if !errbuf.is_null() {
+        unsafe {
+            sandbox_free_error(errbuf);
+        }
+    }
+    if rc == 0 {
+        Ok(PdfSandboxPosture::Seatbelt)
+    } else {
+        Ok(PdfSandboxPosture::RlimitOnly)
+    }
+}
+
+/// Linux Layer 2 (`x86_64`/`aarch64`): installs `PR_SET_NO_NEW_PRIVS` and a tight allowlist
+/// `seccomp-BPF` filter via `seccomp(SECCOMP_SET_MODE_FILTER, 0, &prog)`.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn apply_linux_seccomp_allowlist() -> Result<PdfSandboxPosture> {
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SeccompFilterInsn,
+    }
+
+    const SECCOMP_SET_MODE_FILTER: usize = 1;
+
+    #[cfg(target_arch = "x86_64")]
+    let (audit_arch, allowed) = (AUDIT_ARCH_X86_64, LINUX_X86_64_ALLOWED_SYSCALLS);
+    #[cfg(target_arch = "aarch64")]
+    let (audit_arch, allowed) = (AUDIT_ARCH_AARCH64, LINUX_AARCH64_ALLOWED_SYSCALLS);
+
+    let filter = build_pdf_worker_seccomp_filter(audit_arch, allowed);
+    let prog = SockFprog {
+        len: u16::try_from(filter.len()).context("seccomp filter length overflow")?,
+        filter: filter.as_ptr(),
+    };
+
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ENOSYS) => Ok(PdfSandboxPosture::DegradedEnosys),
+                _ => bail!("prctl(PR_SET_NO_NEW_PRIVS) failed closed: {err}"),
+            };
+        }
+        if libc::syscall(
+            libc::SYS_seccomp,
+            SECCOMP_SET_MODE_FILTER,
+            0usize,
+            &prog as *const SockFprog,
+        ) != 0
+        {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(code) => classify_seccomp_install_errno(code),
+                None => bail!("seccomp(SECCOMP_SET_MODE_FILTER) failed closed: {err}"),
+            };
+        }
+    }
+    Ok(PdfSandboxPosture::SeccompAllowlist)
+}
+
+/// Applies post-stdin isolation inside the PDF worker process before untrusted PDF bytes
+/// are parsed, returning the actual active isolation posture.
+fn apply_worker_post_stdin_sandbox() -> Result<PdfSandboxPosture> {
+    prewarm_pdf_worker_state();
+
+    #[cfg(target_os = "macos")]
+    {
+        close_non_stdio_fds_and_chdir_root()?;
+        // Apply Seatbelt MAC before lowering RLIMIT_NOFILE=0 so older macOS versions that
+        // inspect profile resources during `sandbox_init` are never blocked by FD exhaustion.
+        let posture = apply_macos_seatbelt_sandbox()?;
+        apply_zero_posix_rlimits()?;
+        Ok(posture)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        close_non_stdio_fds_and_chdir_root()?;
+        // Clamp POSIX rlimits before installing the seccomp allowlist so `setrlimit` does
+        // not need to be permitted post-lockdown.
+        apply_zero_posix_rlimits()?;
+        apply_linux_seccomp_allowlist()
+    }
+
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))
+    ))]
+    {
+        close_non_stdio_fds_and_chdir_root()?;
+        apply_zero_posix_rlimits()?;
+        Ok(PdfSandboxPosture::RlimitOnly)
+    }
+
+    #[cfg(not(unix))]
+    {
+        Ok(PdfSandboxPosture::RlimitOnly)
+    }
+}
+
+/// Read-only probe reporting the actual PDF worker isolation posture that will be active on
+/// this host without mutating the calling process's sandbox or resource limits.
+pub fn probe_pdf_worker_sandbox_status() -> PdfSandboxStatus {
+    #[cfg(target_os = "macos")]
+    {
+        if resolve_macos_sandbox_fns().is_none() {
+            return PdfSandboxStatus {
+                posture: PdfSandboxPosture::RlimitOnly,
+                kernel_enforced: false,
+                rlimits_enforced: true,
+                detail: "macOS sandbox_init symbol unavailable; Layer 1 POSIX containment (chdir /, FD closure, zero rlimits) active; Mach IPC unrestricted".to_string(),
+            };
+        }
+        if is_already_macos_sandboxed() {
+            return PdfSandboxStatus {
+                posture: PdfSandboxPosture::RlimitOnly,
+                kernel_enforced: false,
+                rlimits_enforced: true,
+                detail: "outer macOS sandbox already active (nested sandbox_init unavailable); Layer 1 POSIX containment (chdir /, FD closure, zero rlimits) active".to_string(),
+            };
+        }
+        PdfSandboxStatus {
+            posture: PdfSandboxPosture::Seatbelt,
+            kernel_enforced: true,
+            rlimits_enforced: true,
+            detail: "macOS post-stdin Seatbelt MAC (kSBXProfilePureComputation) + Layer 1 POSIX containment (chdir /, FD closure, zero rlimits)".to_string(),
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        const SECCOMP_SET_MODE_FILTER: usize = 1;
+        let pr = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
+        if pr < 0 {
+            return PdfSandboxStatus {
+                posture: PdfSandboxPosture::DegradedEnosys,
+                kernel_enforced: false,
+                rlimits_enforced: true,
+                detail: "Linux kernel lacks CONFIG_SECCOMP; degraded to Layer 1 POSIX containment (chdir /, FD closure, zero rlimits)".to_string(),
+            };
+        }
+        // Non-mutating probe with a NULL filter pointer: returns EACCES/EFAULT when
+        // seccomp(2) is wired up, or ENOSYS when disabled/blocked by the kernel/container.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                0usize,
+                std::ptr::null::<libc::c_void>(),
+            )
+        };
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if rc != 0 && errno == Some(libc::ENOSYS) {
+            return PdfSandboxStatus {
+                posture: PdfSandboxPosture::DegradedEnosys,
+                kernel_enforced: false,
+                rlimits_enforced: true,
+                detail: "Linux seccomp(2) returned ENOSYS; degraded to Layer 1 POSIX containment (chdir /, FD closure, zero rlimits)".to_string(),
+            };
+        }
+        PdfSandboxStatus {
+            posture: PdfSandboxPosture::SeccompAllowlist,
+            kernel_enforced: true,
+            rlimits_enforced: true,
+            detail: "Linux post-stdin seccomp-BPF allowlist (no_new_privs, x32 kill, EINVAL fail-closed) + Layer 1 POSIX containment".to_string(),
+        }
+    }
+
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))
+    ))]
+    {
+        PdfSandboxStatus {
+            posture: PdfSandboxPosture::RlimitOnly,
+            kernel_enforced: false,
+            rlimits_enforced: true,
+            detail: "Layer 1 POSIX containment only (chdir /, FD closure, zero rlimits)"
+                .to_string(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        PdfSandboxStatus {
+            posture: PdfSandboxPosture::RlimitOnly,
+            kernel_enforced: false,
+            rlimits_enforced: false,
+            detail: "non-Unix target without OS worker sandbox".to_string(),
+        }
+    }
+}
+
+/// Test-only hook exercising Layer 1 POSIX resource containment independently of Layer 2 MAC/seccomp.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn test_apply_posix_layer1_only() -> Result<()> {
+    prewarm_pdf_worker_state();
+    close_non_stdio_fds_and_chdir_root()?;
+    apply_zero_posix_rlimits()
+}
+
+/// Test-only hook exercising macOS Layer 2 Seatbelt MAC independently (with `RLIMIT_NOFILE` still raised).
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn test_apply_macos_seatbelt_only() -> Result<PdfSandboxPosture> {
+    prewarm_pdf_worker_state();
+    apply_macos_seatbelt_sandbox()
+}
+
+/// Test-only hook exercising Linux Layer 2 allowlist seccomp-BPF independently (with `RLIMIT_NOFILE` still raised).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[doc(hidden)]
+pub fn test_apply_linux_seccomp_only() -> Result<PdfSandboxPosture> {
+    prewarm_pdf_worker_state();
+    apply_linux_seccomp_allowlist()
+}
+
+/// Fuzz/regression entry point exercising the in-process PDF parser with strict bounds and
+/// semantic invariants (encrypted fail-closed, output byte cap, inspected page cap, zero
+/// concealed Unicode).
 #[doc(hidden)]
 pub fn fuzz_parse_pdf_bytes(bytes: &[u8]) {
     if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
@@ -711,7 +1266,79 @@ pub fn fuzz_parse_pdf_bytes(bytes: &[u8]) {
         max_text_bytes: 256 * 1024,
         strip_concealed_unicode: true,
     };
-    let _ = extract_pdf_in_worker(&req, bytes.to_vec());
+    let resp = extract_pdf_in_worker(&req, bytes.to_vec());
+
+    // 1. Output size never exceeds max_text_bytes.
+    assert!(
+        resp.content.len() <= req.max_text_bytes,
+        "PDF worker output ({} B) exceeded max_text_bytes ({} B)",
+        resp.content.len(),
+        req.max_text_bytes
+    );
+
+    // 2. Inspected pages (not total `page_count`) and emitted page markers never exceed max_pages.
+    assert!(
+        resp.meta.inspected_pages <= req.max_pages,
+        "PDF worker inspected_pages ({}) exceeded max_pages ({})",
+        resp.meta.inspected_pages,
+        req.max_pages
+    );
+    assert!(
+        resp.meta.page_starts.len() <= req.max_pages,
+        "PDF worker emitted {} page_starts exceeding max_pages ({})",
+        resp.meta.page_starts.len(),
+        req.max_pages
+    );
+    for &(page_num, start) in &resp.meta.page_starts {
+        assert!(
+            (1..=req.max_pages).contains(&page_num),
+            "PDF worker page_start page {page_num} outside 1..={}",
+            req.max_pages
+        );
+        assert!(
+            start < resp.content.len() && resp.content.is_char_boundary(start),
+            "PDF worker page_start offset {start} invalid for content len {}",
+            resp.content.len()
+        );
+    }
+
+    // 3. Zero concealed Unicode in emitted content or title when stripping is enabled.
+    if req.strip_concealed_unicode {
+        assert!(
+            !resp.content.chars().any(super::is_concealed_unicode),
+            "PDF worker leaked concealed Unicode in content"
+        );
+        if let Some(title) = resp.meta.title.as_deref() {
+            assert!(
+                !title.chars().any(super::is_concealed_unicode),
+                "PDF worker leaked concealed Unicode in title"
+            );
+        }
+    }
+
+    // 4. Encrypted PDFs must fail closed with `PdfWorkerError::Encrypted` and empty content.
+    if matches!(
+        hayro_syntax::Pdf::new_with_password(
+            Arc::new(bytes.to_vec()),
+            "\x01__pleb_reject_encrypted_pdf__",
+        ),
+        Err(hayro_syntax::LoadPdfError::Decryption(_))
+    ) {
+        assert!(
+            !resp.meta.ok
+                && resp.meta.error == Some(PdfWorkerError::Encrypted)
+                && resp.content.is_empty(),
+            "encrypted PDF must fail closed with PdfWorkerError::Encrypted, got {:?}",
+            resp.meta
+        );
+    }
+    if !resp.meta.ok {
+        assert!(
+            resp.meta.error.is_some() && resp.content.is_empty(),
+            "failed PDF response must include error and empty content: {:?}",
+            resp.meta
+        );
+    }
 }
 
 fn apply_worker_rlimits() {
@@ -774,12 +1401,14 @@ fn error_response(err: PdfWorkerError) -> PdfWorkerResponse {
             ok: false,
             error: Some(err),
             page_count: 0,
+            inspected_pages: 0,
             extracted_text_chars: 0,
             truncated: false,
             has_incomplete_pages: false,
             outcome: None,
             warning_kind: None,
             page_starts: Vec::new(),
+            sandbox_posture: None,
         },
         content: String::new(),
     }
@@ -991,8 +1620,10 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     let extras = doc.extract_document_extras(pages_to_inspect);
     let has_unresolved_annotations = extras.has_unresolved_annotations;
 
+    let mut inspected_pages = 0usize;
     doc.learn_margins(pages_to_inspect);
     for page_idx in 0..pages_to_inspect {
+        inspected_pages += 1;
         let (mut page_text, heading) = match doc.extract_page(page_idx, is_md) {
             Ok(text) => text,
             Err(()) => {
@@ -1139,6 +1770,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             ok: true,
             error: None,
             page_count,
+            inspected_pages,
             extracted_text_chars,
             truncated,
             has_incomplete_pages: failed_pages > 0
@@ -1147,6 +1779,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             outcome: Some(outcome),
             warning_kind,
             page_starts,
+            sandbox_posture: None,
         },
         content,
     }
@@ -1199,12 +1832,14 @@ mod tests {
                 ok: true,
                 error: None,
                 page_count: 1,
+                inspected_pages: 1,
                 extracted_text_chars: 0,
                 truncated: false,
                 has_incomplete_pages: true,
                 outcome: Some(ContentOutcome::ImageOnlyDocument),
                 warning_kind: Some(PdfWarningKind::ImageOnly),
                 page_starts: Vec::new(),
+                sandbox_posture: None,
             },
             content: String::new(),
         };
@@ -1235,12 +1870,14 @@ mod tests {
                     ok: true,
                     error: None,
                     page_count: 2,
+                    inspected_pages: 2,
                     extracted_text_chars: 24,
                     truncated: false,
                     has_incomplete_pages: true,
                     outcome: Some(ContentOutcome::Complete),
                     warning_kind: Some(PdfWarningKind::PartialPageErrors),
                     page_starts: vec![(1, 0)],
+                    sandbox_posture: None,
                 },
                 content: "## Page 1\n\nPage one text.".into(),
             },
@@ -1262,12 +1899,14 @@ mod tests {
                     ok: true,
                     error: None,
                     page_count: 2,
+                    inspected_pages: 2,
                     extracted_text_chars: 24,
                     truncated: false,
                     has_incomplete_pages: true,
                     outcome: Some(ContentOutcome::Complete),
                     warning_kind: None,
                     page_starts: vec![(1, 0)],
+                    sandbox_posture: None,
                 },
                 content: "## Page 1\n\nPage one text.".into(),
             },
@@ -1289,12 +1928,14 @@ mod tests {
                     ok: true,
                     error: None,
                     page_count: 1,
+                    inspected_pages: 1,
                     extracted_text_chars: 24,
                     truncated: false,
                     has_incomplete_pages: false,
                     outcome: Some(ContentOutcome::Complete),
                     warning_kind: None,
                     page_starts: vec![(1, 0)],
+                    sandbox_posture: None,
                 },
                 content: "## Page 1\n\nPage one text.".into(),
             },
@@ -1383,54 +2024,219 @@ mod tests {
     }
 
     #[test]
-    fn seccomp_bpf_filter_enforces_arch_and_denylist_verdicts() {
-        fn eval_bpf(prog: &[SeccompFilterInsn], arch: u32, nr: u32) -> u32 {
-            let mut pc = 0usize;
-            let mut acc = 0u32;
-            while pc < prog.len() {
-                let insn = prog[pc];
-                match insn.code {
-                    c if c == (BPF_LD | BPF_W | BPF_ABS) => {
-                        acc = match insn.k {
-                            0 => nr,
-                            4 => arch,
-                            other => panic!("unexpected seccomp_data offset {other}"),
-                        };
-                        pc += 1;
-                    }
-                    c if c == (BPF_JMP | BPF_JEQ | BPF_K) => {
-                        let jump = if acc == insn.k { insn.jt } else { insn.jf };
-                        pc += 1 + usize::from(jump);
-                    }
-                    c if c == (BPF_RET | BPF_K) => return insn.k,
-                    other => panic!("unexpected BPF opcode 0x{other:x}"),
-                }
-            }
-            panic!("BPF program fell off end without RET");
-        }
-
-        const TEST_ARCH: u32 = 0xc000_003e;
-        let denied = [2u32, 41, 59, 257, 435, 437];
-        let prog = build_pdf_worker_seccomp_filter(TEST_ARCH, &denied);
-
-        // Wrong ABI architecture is killed immediately.
-        assert_eq!(eval_bpf(&prog, 0x4000_0003, 1), SECCOMP_RET_KILL_PROCESS);
-        // Every denied syscall returns EPERM.
-        for nr in denied {
+    fn seccomp_bpf_allowlist_enforces_arch_x32_kill_and_default_deny() {
+        // 1. x86_64 allowlist filter.
+        let x86_prog =
+            build_pdf_worker_seccomp_filter(AUDIT_ARCH_X86_64, LINUX_X86_64_ALLOWED_SYSCALLS);
+        // Wrong ABI architectures are killed immediately.
+        assert_eq!(
+            eval_seccomp_bpf(&x86_prog, 0x4000_0003, 1),
+            SECCOMP_RET_KILL_PROCESS
+        );
+        assert_eq!(
+            eval_seccomp_bpf(&x86_prog, AUDIT_ARCH_AARCH64, 64),
+            SECCOMP_RET_KILL_PROCESS
+        );
+        // x32-bit syscalls (including x32 bit OR'd with otherwise allowed nrs) are killed.
+        for nr in [0u32, 1, 9, 12, 59, 231, 257, 425] {
             assert_eq!(
-                eval_bpf(&prog, TEST_ARCH, nr),
+                eval_seccomp_bpf(&x86_prog, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | nr),
+                SECCOMP_RET_KILL_PROCESS,
+                "x32 syscall 0x{:x} must be killed",
+                X32_SYSCALL_BIT | nr
+            );
+        }
+        // Dangerous and unknown syscalls return EPERM by construction.
+        let x86_denied: &[(&str, u32)] = &[
+            ("read", 0),
+            ("open", 2),
+            ("stat", 4),
+            ("socket", 41),
+            ("connect", 42),
+            ("clone", 56),
+            ("fork", 57),
+            ("vfork", 58),
+            ("execve", 59),
+            ("kill", 62),
+            ("truncate", 76),
+            ("rename", 82),
+            ("mkdir", 83),
+            ("rmdir", 84),
+            ("creat", 85),
+            ("unlink", 87),
+            ("ptrace", 101),
+            ("setxattr", 188),
+            ("lsetxattr", 189),
+            ("fsetxattr", 190),
+            ("tkill", 200),
+            ("tgkill", 234),
+            ("openat", 257),
+            ("mknodat", 259),
+            ("fchownat", 260),
+            ("newfstatat", 262),
+            ("fchmodat", 268),
+            ("utimensat", 280),
+            ("execveat", 322),
+            ("statx", 332),
+            ("io_uring_setup", 425),
+            ("io_uring_enter", 426),
+            ("io_uring_register", 427),
+            ("clone3", 435),
+            ("openat2", 437),
+            ("unknown_future_999", 999),
+        ];
+        for &(name, nr) in x86_denied {
+            assert_eq!(
+                eval_seccomp_bpf(&x86_prog, AUDIT_ARCH_X86_64, nr),
                 SECCOMP_RET_ERRNO_EPERM,
-                "denied syscall {nr} must return EPERM"
+                "x86_64 syscall {name} ({nr}) must return EPERM"
             );
         }
-        // Allowed runtime syscalls (write=1, mmap=9, brk=12, exit_group=231) pass.
-        for allowed in [1u32, 9, 12, 231] {
+        // Every allowed runtime syscall passes.
+        for &nr in LINUX_X86_64_ALLOWED_SYSCALLS {
             assert_eq!(
-                eval_bpf(&prog, TEST_ARCH, allowed),
+                eval_seccomp_bpf(&x86_prog, AUDIT_ARCH_X86_64, nr),
                 SECCOMP_RET_ALLOW,
-                "allowed syscall {allowed} must be permitted"
+                "x86_64 allowed syscall {nr} must pass"
             );
         }
+
+        // 2. aarch64 allowlist filter.
+        let arm_prog =
+            build_pdf_worker_seccomp_filter(AUDIT_ARCH_AARCH64, LINUX_AARCH64_ALLOWED_SYSCALLS);
+        assert_eq!(
+            eval_seccomp_bpf(&arm_prog, AUDIT_ARCH_X86_64, 1),
+            SECCOMP_RET_KILL_PROCESS
+        );
+        let arm_denied: &[(&str, u32)] = &[
+            ("setxattr", 5),
+            ("mknodat", 33),
+            ("truncate", 45),
+            ("fchmodat", 53),
+            ("fchownat", 54),
+            ("openat", 56),
+            ("read", 63),
+            ("newfstatat", 79),
+            ("utimensat", 88),
+            ("ptrace", 117),
+            ("kill", 129),
+            ("tkill", 130),
+            ("tgkill", 131),
+            ("socket", 198),
+            ("connect", 203),
+            ("clone", 220),
+            ("execve", 221),
+            ("execveat", 281),
+            ("io_uring_setup", 425),
+            ("io_uring_enter", 426),
+            ("clone3", 435),
+            ("openat2", 437),
+            ("unknown_future_999", 999),
+        ];
+        for &(name, nr) in arm_denied {
+            assert_eq!(
+                eval_seccomp_bpf(&arm_prog, AUDIT_ARCH_AARCH64, nr),
+                SECCOMP_RET_ERRNO_EPERM,
+                "aarch64 syscall {name} ({nr}) must return EPERM"
+            );
+        }
+        for &nr in LINUX_AARCH64_ALLOWED_SYSCALLS {
+            assert_eq!(
+                eval_seccomp_bpf(&arm_prog, AUDIT_ARCH_AARCH64, nr),
+                SECCOMP_RET_ALLOW,
+                "aarch64 allowed syscall {nr} must pass"
+            );
+        }
+    }
+
+    #[test]
+    fn seccomp_install_errno_fails_closed_on_einval_and_degrades_only_on_enosys() {
+        assert_eq!(
+            classify_seccomp_install_errno(libc::ENOSYS).unwrap(),
+            PdfSandboxPosture::DegradedEnosys
+        );
+        for fatal in [libc::EINVAL, libc::EFAULT, libc::EACCES, libc::EPERM] {
+            assert!(
+                classify_seccomp_install_errno(fatal).is_err(),
+                "errno {fatal} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_parse_pdf_bytes_enforces_semantic_invariants_across_encrypted_multipage_and_concealed()
+    {
+        // 1. Encrypted PDF fails closed without tripping the oracle.
+        let encrypted = {
+            let mut out = Vec::new();
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+                "<< /Filter /Standard /V 1 /R 2 /O <0000000000000000000000000000000000000000000000000000000000000000> /U <0000000000000000000000000000000000000000000000000000000000000000> /P -4 >>",
+            ];
+            out.extend_from_slice(b"%PDF-1.4\n");
+            let mut offsets = Vec::new();
+            for (i, body) in objects.iter().enumerate() {
+                offsets.push(out.len());
+                out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+            }
+            let xref = out.len();
+            out.extend_from_slice(
+                format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+            );
+            for off in offsets {
+                out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            out.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R /Encrypt 4 0 R /ID [<0123456789abcdef> <0123456789abcdef>] >>\nstartxref\n{xref}\n%%EOF\n",
+                    objects.len() + 1
+                )
+                .as_bytes(),
+            );
+            out
+        };
+        fuzz_parse_pdf_bytes(&encrypted);
+
+        // 2. 20-page PDF exceeds fuzz max_pages=16 (total page_count=20 > 16, inspected=16 <= 16).
+        let mut objects: Vec<String> = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            String::new(), // placeholder for /Pages
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        ];
+        let mut kids = Vec::new();
+        for p in 1..=20 {
+            let page_id = objects.len() + 1;
+            let content_id = page_id + 1;
+            kids.push(format!("{page_id} 0 R"));
+            let stream = format!("BT /F1 12 Tf 72 720 Td (Page {p} prose.) Tj ET\n");
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+            ));
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{stream}endstream",
+                stream.len()
+            ));
+        }
+        objects[1] = format!("<< /Type /Pages /Kids [{}] /Count 20 >>", kids.join(" "));
+        let multipage = assemble_test_pdf(&objects);
+        fuzz_parse_pdf_bytes(&multipage);
+
+        // 3. PDF carrying concealed bidi override (U+202E) in /Info /Title and /Annots passes zero-concealed oracle.
+        let concealed_stream = "BT /F1 12 Tf 72 720 Td (Clean page body.) Tj ET\n";
+        let concealed_pdf = assemble_test_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /Annots [6 0 R] >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{concealed_stream}endstream",
+                concealed_stream.len()
+            ),
+            "<< /Type /Annot /Subtype /FreeText /Rect [20 40 80 90] /Contents <FEFF004F006B202E0021> >>".into(),
+        ]);
+        fuzz_parse_pdf_bytes(&concealed_pdf);
     }
 
     #[test]
