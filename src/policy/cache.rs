@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::context::{
+use crate::fs_private::{
     acquire_private_lock, cleanup_abandoned_atomic_temps, write_private_file_atomic,
 };
 
@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn site_cache_bounds_distinct_hosts_on_disk_and_in_memory() {
         let dir = PathBuf::from(format!("/tmp/pleb-t-{}-510", std::process::id()));
-        crate::context::ensure_private_dir(&dir).unwrap();
+        crate::fs_private::ensure_private_dir(&dir).unwrap();
         let path = dir.join("site-cache.json");
         let entries = (0..MAX_SITE_CACHE_HOSTS)
             .map(|index| {
@@ -408,7 +408,7 @@ mod tests {
     fn site_cache_record_and_clear_reclaim_abandoned_temp_files() {
         let dir = PathBuf::from(format!("/tmp/pleb-t-{}-511", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        crate::context::ensure_private_dir(&dir).unwrap();
+        crate::fs_private::ensure_private_dir(&dir).unwrap();
         let path = dir.join("site-cache.json");
         let orphan_a = dir.join("site-cache.json.tmp.5093.0");
         let unrelated = dir.join("site-cache.json.bak");

@@ -8,12 +8,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::context::{
+use crate::calendar::{civil_from_days, days_from_civil};
+use crate::fs_private::{
     acquire_private_lock, acquire_private_lock_shared, cleanup_abandoned_atomic_temps,
     ensure_private_dir, remove_private_state_entry, try_acquire_private_lock,
     write_private_file_atomic,
 };
-use crate::search::state::{civil_from_days, days_from_civil};
 
 use super::model::{
     DailyBucket, EffectiveStatsConfig, FailureEntry, FailureLogConfigSource, FailureLogMode,

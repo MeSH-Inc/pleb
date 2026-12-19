@@ -9,6 +9,7 @@ use super::{
     map_acquisition_error, probe_is_binary_or_html, validate_capture_url, AcquisitionMode,
 };
 use crate::auth::storage_state::CanonicalOrigin;
+use crate::calendar::now_unix_secs;
 use crate::context::RuntimeContext;
 use crate::extract;
 use crate::fetch::representation::{raw_forge_draft, raw_forge_markdown_draft_decoded};
@@ -16,7 +17,8 @@ use crate::fetch::{
     acquired_digest, sha256_hex, verify_acquired_digest, AcquiredPage, AcquiredRepresentation,
     ContentOutcome, FetchError, FetchOptions, FetchOutput, NavigationLinks, ProjectionRecipe,
 };
-use crate::policy::page_cache::{now_unix_secs, AcceptClass};
+use crate::http_evidence::HttpCacheEvidence;
+use crate::policy::page_cache::AcceptClass;
 use crate::policy::{
     is_markdown_content_type, is_mirror_acceptable_content_type, FeedRewriteCandidate,
     PageCacheKey, RawSourceCandidate, RawSourceKind, RenderMode, SiteCache, SourceMode,
@@ -124,8 +126,11 @@ pub(in crate::fetch) async fn acquire_raw_source(
     let mut stale_entry = None;
 
     if let Some(ref key_hex) = cache_key {
-        let now = crate::policy::page_cache::now_unix_secs();
-        let (lookup, gen, revision) = ctx.page_cache.lookup_for_acquisition(key_hex, now);
+        let now = now_unix_secs();
+        let (lookup, gen, revision) = ctx
+            .page_cache
+            .lookup_for_acquisition_async(key_hex.clone(), now)
+            .await;
         observed_revision = revision;
         cache_gen = Some(gen);
         match lookup {
@@ -194,19 +199,22 @@ pub(in crate::fetch) async fn acquire_raw_source(
     };
     let req_url = stale_entry
         .as_ref()
-        .map(|e| e.representation_url())
-        .unwrap_or(raw_str);
-    let evict_raw_stale = || {
+        .map(|e| e.representation_url().to_string())
+        .unwrap_or_else(|| raw_str.to_string());
+    let evict_raw_stale = async || {
         if let (Some(gen), Some(key), Some(rev)) =
             (cache_gen, cache_key.as_deref(), stale_evict_revision)
         {
-            let _ = ctx.page_cache.evict_if_matches(gen, key, rev);
+            let _ = ctx
+                .page_cache
+                .evict_if_matches_async(gen, key.to_string(), rev)
+                .await;
         }
     };
-    let map_raw_error = |err| {
+    let map_raw_error = async |err| {
         let error = map_acquisition_error(raw_str, err, max_bytes);
         if matches!(error, FetchError::Challenge { .. }) {
-            evict_raw_stale();
+            evict_raw_stale().await;
         }
         error
     };
@@ -221,7 +229,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
     let mut resp = match execute_acquisition_get(
         ctx,
         client,
-        req_url,
+        &req_url,
         ctx.config.timeout,
         max_bytes,
         &req_opts,
@@ -233,7 +241,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
         Ok(resp) => resp,
         Err(err) => {
             if is_terminal_acquisition_error(&err, evidence_capture) {
-                return Err(map_raw_error(err));
+                return Err(map_raw_error(err).await);
             }
             if (ctx.is_authenticated() || options.public_only)
                 && matches!(
@@ -257,7 +265,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
     {
         if resp.status == 304 && resp.final_url == req_url {
             if let (Some(stale), Some(key_hex), Some(gen)) =
-                (stale_entry.as_ref(), cache_key.as_ref(), cache_gen)
+                (stale_entry.take(), cache_key.as_ref(), cache_gen)
             {
                 if let Some((refreshed, digest)) = revalidate_cached_page(
                     ctx,
@@ -266,7 +274,9 @@ pub(in crate::fetch) async fn acquire_raw_source(
                     stale,
                     &resp.cache_evidence,
                     options.expected_sha256.as_deref(),
-                )? {
+                )
+                .await?
+                {
                     check_cached_robots(
                         ctx,
                         &refreshed,
@@ -321,14 +331,19 @@ pub(in crate::fetch) async fn acquire_raw_source(
                 r
             }
             Err(err) if is_terminal_acquisition_error(&err, evidence_capture) => {
-                return Err(map_raw_error(err));
+                return Err(map_raw_error(err).await);
             }
             Err(_) => return Ok(None),
         };
     }
 
-    let binary_or_html =
-        probe_is_binary_or_html(&resp, evidence_capture).inspect_err(|_| evict_raw_stale())?;
+    let binary_or_html = match probe_is_binary_or_html(&resp, evidence_capture) {
+        Ok(value) => value,
+        Err(err) => {
+            evict_raw_stale().await;
+            return Err(err);
+        }
+    };
     if !evidence_capture && options.respect_robots && resp.final_url != raw_str {
         let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
         if !ctx
@@ -360,7 +375,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
             now,
         );
     if !can_store {
-        evict_raw_stale();
+        evict_raw_stale().await;
     }
     if !usable {
         return Ok(None);
@@ -372,26 +387,28 @@ pub(in crate::fetch) async fn acquire_raw_source(
     )?;
     if can_store && !skip_cache_admit {
         if let (Some(key_hex), Some(gen)) = (cache_key.as_ref(), cache_gen) {
-            ctx.page_cache.commit_or_evict(
-                gen,
-                key_hex,
-                observed_revision.map(|rev| (key_hex.as_str(), rev)),
-                crate::policy::PageCacheStoreInput {
-                    request_url: candidate.raw_url.to_string(),
-                    final_url: resp.final_url.clone(),
-                    extract_base_url: None,
-                    navigational_links: None,
-                    status_code: resp.status,
-                    content_type: resp.content_type.clone(),
-                    strategy: "raw_source".to_string(),
-                    content_outcome: ContentOutcome::Complete,
-                    body: &resp.body,
-                },
-                &resp.cache_evidence,
-                now,
-                &digest,
-                None,
-            );
+            ctx.page_cache
+                .commit_or_evict_async(
+                    gen,
+                    key_hex.clone(),
+                    observed_revision.map(|rev| (key_hex.clone(), rev)),
+                    crate::policy::PageCacheStoreInput {
+                        request_url: candidate.raw_url.to_string(),
+                        final_url: resp.final_url.clone(),
+                        extract_base_url: None,
+                        navigational_links: None,
+                        status_code: resp.status,
+                        content_type: resp.content_type.clone(),
+                        strategy: "raw_source".to_string(),
+                        content_outcome: ContentOutcome::Complete,
+                        body: &resp.body,
+                    },
+                    &resp.cache_evidence,
+                    now,
+                    &digest,
+                    None,
+                )
+                .await;
         }
     }
 
@@ -419,7 +436,7 @@ pub(super) fn raw_representation(
     status_code: u16,
     content_type: Option<String>,
     acquired_sha256: String,
-    cache_evidence: crate::transport::HttpCacheEvidence,
+    cache_evidence: HttpCacheEvidence,
     cached: bool,
 ) -> AcquiredRepresentation {
     let final_url = effective_url.to_string();
@@ -554,7 +571,7 @@ pub(super) struct MarkdownMirror {
     pub(super) body: Vec<u8>,
     pub(super) content_type: Option<String>,
     pub(super) url: url::Url,
-    pub(super) cache_evidence: crate::transport::HttpCacheEvidence,
+    pub(super) cache_evidence: HttpCacheEvidence,
     pub(super) fresh_digest: Option<String>,
 }
 
@@ -591,8 +608,10 @@ pub(super) async fn fetch_validated_mirror(
         && page_cache_phase_a_eligible(ctx, &mirror_url, RenderMode::Cronet, false)?
     {
         let key = PageCacheKey::build(&mirror_url, AcceptClass::MarkdownNegotiate).key_hex();
-        let (lookup, generation, revision) =
-            ctx.page_cache.lookup_for_acquisition(&key, now_unix_secs());
+        let (lookup, generation, revision) = ctx
+            .page_cache
+            .lookup_for_acquisition_async(key.clone(), now_unix_secs())
+            .await;
         mirror_lookup = Some((key, generation, revision));
         if let crate::policy::PageCacheLookup::Fresh(entry) = lookup {
             if entry.replay_allowed(public_only, respect_robots)
@@ -715,13 +734,18 @@ pub(super) async fn fetch_validated_mirror(
             // destination revision before fetching it, never at commit time.
             if let Some((old_key, generation, revision)) = mirror_lookup.take() {
                 if let Some(rev) = revision {
-                    let _ = ctx.page_cache.evict_if_matches(generation, &old_key, rev);
+                    let _ = ctx
+                        .page_cache
+                        .evict_if_matches_async(generation, old_key, rev)
+                        .await;
                 }
                 if page_cache_phase_a_eligible(ctx, &next_url, RenderMode::Cronet, false)? {
                     let key =
                         PageCacheKey::build(&next_url, AcceptClass::MarkdownNegotiate).key_hex();
-                    let (_, next_gen, revision) =
-                        ctx.page_cache.lookup_for_acquisition(&key, now_unix_secs());
+                    let (_, next_gen, revision) = ctx
+                        .page_cache
+                        .lookup_for_acquisition_async(key.clone(), now_unix_secs())
+                        .await;
                     if next_gen == generation {
                         mirror_lookup = Some((key, generation, revision));
                     }
@@ -747,13 +771,22 @@ pub(super) async fn fetch_validated_mirror(
     let Some(resp) = resp else {
         return Ok(None);
     };
-    let evict_mirror = || {
+    let evict_mirror = async || {
         if let Some((key, generation, Some(revision))) = &mirror_lookup {
-            let _ = ctx.page_cache.evict_if_matches(*generation, key, *revision);
+            let _ = ctx
+                .page_cache
+                .evict_if_matches_async(*generation, key.clone(), *revision)
+                .await;
         }
     };
     let fresh_digest = evidence_capture.then(|| sha256_hex(&resp.body));
-    let binary_or_html = probe_is_binary_or_html(&resp, true).inspect_err(|_| evict_mirror())?;
+    let binary_or_html = match probe_is_binary_or_html(&resp, true) {
+        Ok(value) => value,
+        Err(err) => {
+            evict_mirror().await;
+            return Err(err);
+        }
+    };
     let mime_ok = if allow_plain_text {
         !resp.is_html() && is_mirror_acceptable_content_type(resp.content_type.as_deref())
     } else {
@@ -766,7 +799,7 @@ pub(super) async fn fetch_validated_mirror(
             .trim()
             .is_empty()
     {
-        evict_mirror();
+        evict_mirror().await;
         return Ok(None);
     }
     Ok(Some(MarkdownMirror {

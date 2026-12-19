@@ -5,9 +5,9 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::auth::CredentialProvider;
-use crate::context::{
+use crate::fs_private::{
     acquire_private_lock, cleanup_abandoned_atomic_temps, ensure_private_dir,
-    write_private_file_atomic_advisory,
+    remove_private_state_entry, write_private_file_atomic_advisory,
 };
 
 use super::budget::{read_user_budgets, save_user_budgets, BudgetSnapshot};
@@ -96,46 +96,11 @@ pub(crate) fn now_epoch_secs() -> u64 {
         .as_secs()
 }
 
-/// Howard Hinnant's civil-from-days algorithm: days since 1970-01-01 -> (year, month 1..=12, day 1..=31).
-pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
-}
-
-/// Howard Hinnant's days-from-civil algorithm: (year, month 1..=12, day 1..=31) -> days since 1970-01-01.
-pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400) as u64;
-    let m = month as u64;
-    let d = day as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
-}
+pub use crate::calendar::{civil_from_days, days_from_civil, format_rfc3339_utc};
 
 pub(crate) fn utc_month_key(epoch_secs: u64) -> String {
     let (year, month, _) = civil_from_days((epoch_secs / 86_400) as i64);
     format!("{year:04}-{month:02}")
-}
-
-pub fn format_rfc3339_utc(epoch_secs: u64) -> String {
-    let days = (epoch_secs / 86_400) as i64;
-    let rem = epoch_secs % 86_400;
-    let hour = rem / 3_600;
-    let min = (rem % 3_600) / 60;
-    let sec = rem % 60;
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
 pub(crate) fn exa_start_published_date(freshness: Freshness, now_secs: u64) -> String {
@@ -158,7 +123,7 @@ pub fn parse_retry_after(header_value: &str, now_secs: u64) -> Option<u64> {
         return Some(secs.clamp(5, 300));
     }
 
-    let target_secs = crate::policy::page_cache::parse_http_date_unix(trimmed)?;
+    let target_secs = crate::calendar::parse_http_date_unix(trimmed)?;
     let delta = target_secs.saturating_sub(now_secs);
     Some(delta.clamp(5, 300))
 }
@@ -645,7 +610,7 @@ pub fn clear_search_state(state_dir: &Path) -> Result<()> {
     }
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
     let path = state_dir.join(STATE_FILE_NAME);
-    crate::context::remove_private_state_entry(&path)?;
+    remove_private_state_entry(&path)?;
     cleanup_abandoned_atomic_temps(&path);
     super::cache::clear_search_cache(state_dir)?;
     Ok(())

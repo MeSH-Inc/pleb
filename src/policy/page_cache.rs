@@ -6,12 +6,25 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::ContentOutcome;
-use crate::context::{acquire_private_lock, ensure_private_dir, write_private_file_atomic};
+pub use crate::calendar::now_unix_secs;
+use crate::fs_private::{
+    acquire_private_lock, acquire_private_lock_shared, cleanup_abandoned_atomic_temps,
+    ensure_cache_dir_tag, ensure_private_dir, remove_private_state_entry,
+    write_private_file_atomic,
+};
+pub use crate::http_evidence::{
+    classify_hop_evidence_refusal, classify_single_hop_refusal, explicit_hop_deadline_unix,
+    is_hop_evidence_disqualifying, PublicCaptureRefusal,
+};
+use crate::http_evidence::{
+    explicit_freshness_secs, parse_cache_control_directives, HttpCacheEvidence,
+    MAX_CACHE_CONTROL_AGE_CAP_SECS,
+};
 use crate::sha256_hex;
-use crate::transport::HttpCacheEvidence;
 
 pub const PAGE_CACHE_DEFAULT_TTL_SECS: u64 = 300;
 pub const PAGE_CACHE_MAX_TTL_SECS: u64 = 3600;
+const _: () = assert!(PAGE_CACHE_MAX_TTL_SECS == MAX_CACHE_CONTROL_AGE_CAP_SECS);
 pub const PAGE_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 pub const PAGE_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const PAGE_CACHE_MAX_ENTRIES: usize = 256;
@@ -243,59 +256,6 @@ pub struct PageCacheStoreInput<'a> {
     pub body: &'a [u8],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PublicCaptureRefusal {
-    TransportUsedCookies,
-    AuthenticatedRequest,
-    IncompleteHeaders,
-    SetCookie,
-    UnsupportedVary,
-    NoStore,
-    Private,
-    InvalidCacheControl,
-}
-
-impl PublicCaptureRefusal {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::TransportUsedCookies => "transport_used_cookies",
-            Self::AuthenticatedRequest => "authenticated_request",
-            Self::IncompleteHeaders => "incomplete_headers",
-            Self::SetCookie => "set_cookie",
-            Self::UnsupportedVary => "unsupported_vary",
-            Self::NoStore => "no_store",
-            Self::Private => "private",
-            Self::InvalidCacheControl => "invalid_cache_control",
-        }
-    }
-}
-
-impl std::fmt::Display for PublicCaptureRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let detail = match self {
-            Self::TransportUsedCookies => "transport used cookies",
-            Self::AuthenticatedRequest => "request carried credentials or signature",
-            Self::IncompleteHeaders => "response lacked complete anonymous public cache headers",
-            Self::SetCookie => "response set a cookie",
-            Self::UnsupportedVary => "response varies on unsupported request headers",
-            Self::NoStore => "response forbids storage (no-store)",
-            Self::Private => "response is marked private",
-            Self::InvalidCacheControl => {
-                "response had malformed or conflicting Cache-Control directives"
-            }
-        };
-        write!(f, "public capture refused ({}): {detail}", self.as_str())?;
-        if matches!(
-            self,
-            Self::SetCookie | Self::UnsupportedVary | Self::NoStore
-        ) {
-            f.write_str("; hint: if permitted, pin bytes offline with 'pleb fetch --raw <url> | pleb evidence import <collection> - --url <url> --content-type <mime>' (add --allow-mcp-exposure only if safe for MCP readers)")?;
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CacheDirectiveEval {
@@ -303,141 +263,6 @@ struct CacheDirectiveEval {
     must_revalidate_immediately: bool,
     max_age_secs: Option<u64>,
     refusal: Option<PublicCaptureRefusal>,
-}
-
-#[derive(Default)]
-struct CacheControlDirectives {
-    saw_no_store: bool,
-    saw_private: bool,
-    saw_invalid: bool,
-    saw_must_revalidate: bool,
-    must_revalidate_immediately: bool,
-    max_age_canonical: Option<String>,
-    max_age_secs: Option<u64>,
-}
-
-fn canonical_decimal_digits(digits: &str) -> &str {
-    let trimmed = digits.trim_start_matches('0');
-    if trimmed.is_empty() {
-        "0"
-    } else {
-        trimmed
-    }
-}
-
-impl CacheControlDirectives {
-    fn scan_element(&mut self, mut element: &str) {
-        // Preserve the existing handling of whitespace between bare directives.
-        while !element.is_empty() {
-            let name_end = element
-                .find(|ch: char| ch == '=' || ch.is_ascii_whitespace())
-                .unwrap_or(element.len());
-            let (name, remainder) = element.split_at(name_end);
-            if name.is_empty() || !name.bytes().all(is_tchar) {
-                self.saw_invalid = true;
-                return;
-            }
-            self.saw_no_store |= name.eq_ignore_ascii_case("no-store");
-            self.saw_private |= name.eq_ignore_ascii_case("private");
-            self.saw_must_revalidate |= name.eq_ignore_ascii_case("must-revalidate");
-
-            element = remainder.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
-            let mut value = None;
-            if let Some(assigned) = element.strip_prefix('=') {
-                element = "";
-                value = cache_directive_value(
-                    assigned.trim_matches(|ch: char| ch.is_ascii_whitespace()),
-                );
-                if value.is_none() {
-                    self.saw_invalid = true;
-                    return;
-                }
-            }
-
-            if name.eq_ignore_ascii_case("no-cache") {
-                self.must_revalidate_immediately = true;
-            } else if name.eq_ignore_ascii_case("max-age") {
-                let Some(value) = value.filter(|value| {
-                    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
-                }) else {
-                    self.saw_invalid = true;
-                    continue;
-                };
-                let canonical = canonical_decimal_digits(&value);
-                if let Some(existing) = &self.max_age_canonical {
-                    self.saw_invalid |= existing != canonical;
-                } else {
-                    self.max_age_canonical = Some(canonical.to_owned());
-                    self.max_age_secs =
-                        Some(canonical.parse::<u64>().unwrap_or(PAGE_CACHE_MAX_TTL_SECS));
-                }
-            }
-        }
-    }
-    fn refusal(&self) -> Option<PublicCaptureRefusal> {
-        if self.saw_no_store {
-            Some(PublicCaptureRefusal::NoStore)
-        } else if self.saw_private {
-            Some(PublicCaptureRefusal::Private)
-        } else if self.saw_invalid {
-            Some(PublicCaptureRefusal::InvalidCacheControl)
-        } else {
-            None
-        }
-    }
-}
-
-fn cache_directive_value(value: &str) -> Option<std::borrow::Cow<'_, str>> {
-    if let Some(quoted) = value.strip_prefix('"') {
-        let mut unquoted = String::new();
-        let mut characters = quoted.chars();
-        while let Some(character) = characters.next() {
-            match character {
-                '"' if characters.as_str().is_empty() => return Some(unquoted.into()),
-                '"' => return None,
-                '\\' => unquoted.push(characters.next()?),
-                character => unquoted.push(character),
-            }
-        }
-        None
-    } else if value.is_empty() || !value.bytes().all(is_tchar) {
-        None
-    } else {
-        Some(value.into())
-    }
-}
-
-fn parse_cache_control_directives(headers: &[String]) -> CacheControlDirectives {
-    let mut directives = CacheControlDirectives::default();
-    for raw in headers {
-        let mut quoted = false;
-        let mut escaped = false;
-        for element in raw.split(|character| {
-            if escaped {
-                escaped = false;
-            } else {
-                match character {
-                    '\\' if quoted => escaped = true,
-                    '"' => quoted = !quoted,
-                    ',' if !quoted => return true,
-                    _ => {}
-                }
-            }
-            false
-        }) {
-            directives.scan_element(element.trim_matches(|ch: char| ch.is_ascii_whitespace()));
-        }
-        directives.saw_invalid |= quoted;
-    }
-    directives
-}
-
-/// Returns `true` when `Cache-Control` explicitly forbids storage (`no-store`)
-/// or contains malformed syntax. Permits `private` and `no-cache` for bounded
-/// in-memory, digest-pinned daemon replay.
-pub(crate) fn cache_control_forbids_digest_buffer(headers: &[String]) -> bool {
-    let directives = parse_cache_control_directives(headers);
-    directives.saw_no_store || directives.saw_invalid
 }
 
 #[cfg(test)]
@@ -450,169 +275,6 @@ fn evaluate_cache_control(headers: &[String]) -> CacheDirectiveEval {
         max_age_secs: directives.max_age_secs.filter(|_| refusal.is_none()),
         refusal,
     }
-}
-
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-/// Anonymous requests share an absent Authorization value. Missing transport
-/// evidence (including older daemon replies) must never count as proof.
-fn is_vary_supported(vary_headers: &[String], anonymous: bool) -> bool {
-    for raw in vary_headers {
-        for token in raw.split(',') {
-            let trimmed = token.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !trimmed.eq_ignore_ascii_case("accept")
-                && !trimmed.eq_ignore_ascii_case("accept-encoding")
-                && !(anonymous && trimmed.eq_ignore_ascii_case("authorization"))
-            {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// Parse RFC 9110 IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT") into Unix seconds.
-pub(crate) fn parse_http_date_unix(raw: &str) -> Option<u64> {
-    let parts: Vec<&str> = raw.split_whitespace().collect();
-    if parts.len() != 6 || !parts[5].eq_ignore_ascii_case("GMT") || !parts[0].ends_with(',') {
-        return None;
-    }
-    let day: u32 = parts[1].parse().ok()?;
-    let month: u32 = match parts[2] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    if parts[3].len() != 4 {
-        return None;
-    }
-    let year: i64 = parts[3].parse().ok()?;
-    if year < 1970 {
-        return None;
-    }
-    let hms: Vec<&str> = parts[4].split(':').collect();
-    if hms.len() != 3 {
-        return None;
-    }
-    let hour: u64 = hms[0].parse().ok()?;
-    let min: u64 = hms[1].parse().ok()?;
-    let sec: u64 = hms[2].parse().ok()?;
-    if hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    let days = crate::search::days_from_civil(year, month, day);
-    if days < 0 || crate::search::civil_from_days(days) != (year, month, day) {
-        return None;
-    }
-    (days as u64)
-        .checked_mul(86_400)?
-        .checked_add(hour * 3_600 + min * 60 + sec.min(59))
-}
-
-pub fn classify_single_hop_refusal(evidence: &HttpCacheEvidence) -> Option<PublicCaptureRefusal> {
-    if evidence.transport_used_cookies {
-        Some(PublicCaptureRefusal::TransportUsedCookies)
-    } else if !evidence.cache_evidence_complete {
-        Some(PublicCaptureRefusal::IncompleteHeaders)
-    } else if evidence.had_set_cookie_any_hop {
-        Some(PublicCaptureRefusal::SetCookie)
-    } else if !is_vary_supported(&evidence.vary, evidence.anonymous_cache_request) {
-        Some(PublicCaptureRefusal::UnsupportedVary)
-    } else {
-        parse_cache_control_directives(&evidence.cache_control).refusal()
-    }
-}
-
-pub fn classify_hop_evidence_refusal(evidence: &HttpCacheEvidence) -> Option<PublicCaptureRefusal> {
-    evidence
-        .first_refusal
-        .or_else(|| classify_single_hop_refusal(evidence))
-        .or(evidence
-            .any_no_store
-            .then_some(PublicCaptureRefusal::NoStore))
-        .or(evidence
-            .disqualified_any_hop
-            .then_some(PublicCaptureRefusal::IncompleteHeaders))
-}
-
-/// Returns whether any contributing hop disqualifies anonymous cache admission.
-pub fn is_hop_evidence_disqualifying(evidence: &HttpCacheEvidence) -> bool {
-    classify_hop_evidence_refusal(evidence).is_some()
-}
-
-fn explicit_freshness_secs(
-    directives: &CacheControlDirectives,
-    evidence: &HttpCacheEvidence,
-    now_unix: u64,
-    treat_bare_must_revalidate_as_zero: bool,
-) -> Option<u64> {
-    let raw_ttl = if directives.refusal().is_some() || directives.must_revalidate_immediately {
-        0
-    } else if let Some(max_age) = directives.max_age_secs {
-        max_age
-    } else if let Some(exp_raw) = evidence.expires.as_deref() {
-        // RFC 9111 §5.3: invalid/non-date Expires values (e.g. "0", "-1") are already expired.
-        // Fall back to local receipt clock when Date is absent.
-        match parse_http_date_unix(exp_raw) {
-            Some(exp) => {
-                let reference = evidence
-                    .date
-                    .as_deref()
-                    .and_then(parse_http_date_unix)
-                    .unwrap_or(now_unix);
-                exp.saturating_sub(reference)
-            }
-            None => 0,
-        }
-    } else if treat_bare_must_revalidate_as_zero && directives.saw_must_revalidate {
-        0
-    } else {
-        return None;
-    };
-    Some(raw_ttl.saturating_sub(evidence.age_secs.unwrap_or(0)))
-}
-
-/// Returns the absolute freshness deadline declared on a single HTTP hop at receipt time,
-/// if any. Returns `None` when the hop declares no explicit freshness header (e.g. a bare `302`).
-pub(crate) fn explicit_hop_deadline_unix(
-    evidence: &HttpCacheEvidence,
-    now_unix: u64,
-) -> Option<u64> {
-    let directives = parse_cache_control_directives(&evidence.cache_control);
-    explicit_freshness_secs(&directives, evidence, now_unix, true)
-        .map(|ttl| now_unix.saturating_add(ttl))
 }
 
 /// Evaluate Phase B post-acquisition cache admission and compute `expires_at_unix`.
@@ -655,13 +317,6 @@ pub fn evaluate_admission_expiry(
     }
 
     Some(expires_at_unix)
-}
-
-pub fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone)]
@@ -737,31 +392,87 @@ impl PageCache {
             return (PageCacheLookup::Miss, 0, None);
         }
 
-        let _lock = match acquire_private_lock(&self.lock_path()) {
+        let shared_lock = match acquire_private_lock_shared(&self.lock_path()) {
             Ok(guard) => guard,
             Err(_) => return (PageCacheLookup::Miss, read_generation_file(&gen_path), None),
         };
         let gen = read_generation_file(&gen_path);
         let filename = Self::entry_filename(key_hex);
-        let (entry, verified_file) =
-            match read_verified_record_anchored(&cache_dir, &filename, key_hex, true) {
-                Ok(Some((entry, file))) => (entry, file),
-                Ok(None) => return (PageCacheLookup::Miss, gen, None),
-                Err(_) => {
-                    let _ = unlink_entry_anchored(&cache_dir, &filename);
-                    return (PageCacheLookup::Miss, gen, None);
-                }
-            };
+        match read_verified_record_anchored(&cache_dir, &filename, key_hex, true) {
+            Ok(Some((entry, verified_file))) => {
+                return Self::classify_lookup_entry(entry, &verified_file, gen, now_unix);
+            }
+            Ok(None) => return (PageCacheLookup::Miss, gen, None),
+            Err(_) => {}
+        }
 
+        // Release the shared lock before acquiring an exclusive lock to prevent
+        // lock-upgrade deadlocks when multiple readers hit the same corrupt entry,
+        // then re-verify under the exclusive lock before unlinking.
+        drop(shared_lock);
+        let _exclusive_lock = match acquire_private_lock(&self.lock_path()) {
+            Ok(guard) => guard,
+            Err(_) => return (PageCacheLookup::Miss, read_generation_file(&gen_path), None),
+        };
+        let gen = read_generation_file(&gen_path);
+        match read_verified_record_anchored(&cache_dir, &filename, key_hex, true) {
+            Ok(Some((entry, verified_file))) => {
+                Self::classify_lookup_entry(entry, &verified_file, gen, now_unix)
+            }
+            Ok(None) => (PageCacheLookup::Miss, gen, None),
+            Err(_) => {
+                let _ = unlink_entry_anchored(&cache_dir, &filename);
+                (PageCacheLookup::Miss, gen, None)
+            }
+        }
+    }
+
+    fn classify_lookup_entry(
+        entry: CachedPageEntry,
+        verified_file: &std::fs::File,
+        gen: u64,
+        now_unix: u64,
+    ) -> (PageCacheLookup, u64, Option<u64>) {
         let revision = Some(entry.revision);
         if now_unix < entry.expires_at_unix {
-            touch_verified_file_mtime(&verified_file);
+            touch_verified_file_mtime(verified_file);
             (PageCacheLookup::Fresh(entry), gen, revision)
         } else if entry.etag.is_some() || entry.last_modified.is_some() {
             (PageCacheLookup::Stale(entry), gen, revision)
         } else {
             (PageCacheLookup::Miss, gen, revision)
         }
+    }
+
+    /// Offload a read-only `lookup_for_acquisition` onto Tokio's blocking pool so
+    /// lock acquisition, disk reads, and SHA-256 verification never stall async workers.
+    pub(crate) async fn lookup_for_acquisition_async(
+        &self,
+        key_hex: String,
+        now_unix: u64,
+    ) -> (PageCacheLookup, u64, Option<u64>) {
+        let cache = self.clone();
+        match tokio::task::spawn_blocking(move || cache.lookup_for_acquisition(&key_hex, now_unix))
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => (PageCacheLookup::Miss, 0, None),
+        }
+    }
+
+    /// Async wrapper around [`Self::lookup_with_generation`] running on `spawn_blocking`.
+    pub async fn lookup_with_generation_async(
+        &self,
+        key_hex: String,
+        now_unix: u64,
+    ) -> (PageCacheLookup, u64) {
+        let (lookup, generation, _) = self.lookup_for_acquisition_async(key_hex, now_unix).await;
+        (lookup, generation)
+    }
+
+    /// Async wrapper around [`Self::lookup`] running on `spawn_blocking`.
+    pub async fn lookup_async(&self, key_hex: String, now_unix: u64) -> PageCacheLookup {
+        self.lookup_with_generation_async(key_hex, now_unix).await.0
     }
 
     /// Look up a cached entry by `key_hex`. Performs zero writes on miss; updates
@@ -816,6 +527,30 @@ impl PageCache {
         )
     }
 
+    /// Async wrapper around [`Self::store`] offloading trailer hashing, lock
+    /// acquisition, LRU budget eviction, and durable disk writes to `spawn_blocking`.
+    pub async fn store_async(
+        &self,
+        expected_gen: u64,
+        expected_revision: Option<u64>,
+        key_hex: String,
+        input: PageCacheStoreInput<'_>,
+        evidence: &HttpCacheEvidence,
+        now_unix: u64,
+    ) -> Result<bool> {
+        let Some(payload) =
+            self.prepare_store_payload(&key_hex, &input, evidence, now_unix, None, None)?
+        else {
+            return Ok(false);
+        };
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || {
+            cache.commit_prepared_payload(expected_gen, expected_revision, &key_hex, payload, false)
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("page cache store task failed: {err}"))?
+    }
+
     /// Replace the stale revision only when it belongs to the actual admission key.
     /// If admission fails, evict only the stale revision observed by acquisition.
     #[allow(clippy::too_many_arguments)]
@@ -852,18 +587,58 @@ impl PageCache {
         }
     }
 
+    /// Async wrapper around [`Self::commit_or_evict`] offloading lock acquisition,
+    /// trailer hashing, LRU eviction, and durable disk writes to `spawn_blocking`.
     #[allow(clippy::too_many_arguments)]
-    fn store_with_digest(
+    pub(crate) async fn commit_or_evict_async(
         &self,
-        expected_gen: u64,
-        expected_revision: Option<u64>,
+        generation: u64,
+        key: String,
+        stale: Option<(String, u64)>,
+        input: PageCacheStoreInput<'_>,
+        evidence: &HttpCacheEvidence,
+        now: u64,
+        digest: &str,
+        mirror_metadata: Option<MirrorMetadata>,
+    ) {
+        let expected_revision = stale
+            .as_ref()
+            .filter(|(stale_key, _)| stale_key == &key)
+            .map(|(_, revision)| *revision);
+        let prepared = self
+            .prepare_store_payload(&key, &input, evidence, now, Some(digest), mirror_metadata)
+            .ok()
+            .flatten();
+        if prepared.is_none() && stale.is_none() {
+            return;
+        }
+        let cache = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let stored = match prepared {
+                Some(payload) => cache
+                    .commit_prepared_payload(generation, expected_revision, &key, payload, true)
+                    .unwrap_or(false),
+                None => false,
+            };
+            if !stored {
+                if let Some((stale_key, revision)) = stale {
+                    let _ = cache.evict_if_matches(generation, &stale_key, revision);
+                }
+            }
+        })
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_store_payload(
+        &self,
         key_hex: &str,
         input: &PageCacheStoreInput<'_>,
         evidence: &HttpCacheEvidence,
         now_unix: u64,
         body_sha256: Option<&str>,
         mirror_metadata: Option<MirrorMetadata>,
-    ) -> Result<bool> {
+    ) -> Result<Option<Vec<u8>>> {
         if !is_valid_key_hex(key_hex)
             || input.status_code != 200
             || !cache_urls_safe(
@@ -873,7 +648,7 @@ impl PageCache {
                 &evidence.redirect_urls,
             )
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(expires_at_unix) = evaluate_admission_expiry(
             evidence,
@@ -884,12 +659,12 @@ impl PageCache {
             evidence.last_modified.as_deref(),
             now_unix,
         ) else {
-            return Ok(false);
+            return Ok(None);
         };
         let had_redirects =
             !evidence.redirect_urls.is_empty() || input.request_url != input.final_url;
         if had_redirects && expires_at_unix <= now_unix {
-            return Ok(false);
+            return Ok(None);
         }
 
         let header = PageCacheRecordHeader {
@@ -920,11 +695,22 @@ impl PageCache {
             body_len: input.body.len(),
             body_sha256: body_sha256.map_or_else(|| sha256_hex(input.body), str::to_owned),
         };
-        let encoded = encode_record(&header, input.body)?;
-        if encoded.len() as u64 > self.max_total_bytes {
-            return Ok(false);
+        let payload = prepare_record_payload(&header, input.body)?;
+        if (payload.len() + TRAILER_SHA256_BYTES) as u64 > self.max_total_bytes {
+            return Ok(None);
         }
+        Ok(Some(payload))
+    }
 
+    fn commit_prepared_payload(
+        &self,
+        expected_gen: u64,
+        expected_revision: Option<u64>,
+        key_hex: &str,
+        payload: Vec<u8>,
+        reject_concurrent_insert: bool,
+    ) -> Result<bool> {
+        let encoded = finalize_record_payload(payload);
         ensure_private_dir(&self.state_dir)?;
         let _lock = acquire_private_lock(&self.lock_path())?;
         if read_generation_file(&self.gen_path()) != expected_gen {
@@ -933,7 +719,7 @@ impl PageCache {
 
         let dir = self.cache_dir();
         ensure_private_dir(&dir)?;
-        crate::context::ensure_cache_dir_tag(&dir);
+        ensure_cache_dir_tag(&dir);
         let filename = Self::entry_filename(key_hex);
         if let Some(expected_rev) = expected_revision {
             let current = match read_verified_record_anchored(&dir, &filename, key_hex, false) {
@@ -943,7 +729,7 @@ impl PageCache {
             if current.revision != expected_rev {
                 return Ok(false);
             }
-        } else if body_sha256.is_some()
+        } else if reject_concurrent_insert
             && read_verified_record_anchored(&dir, &filename, key_hex, false)?.is_some()
         {
             // Acquisition observed a miss. A concurrent insert wins.
@@ -958,6 +744,38 @@ impl PageCache {
         )?;
         write_record_atomic_anchored(&dir, &filename, &encoded)?;
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_with_digest(
+        &self,
+        expected_gen: u64,
+        expected_revision: Option<u64>,
+        key_hex: &str,
+        input: &PageCacheStoreInput<'_>,
+        evidence: &HttpCacheEvidence,
+        now_unix: u64,
+        body_sha256: Option<&str>,
+        mirror_metadata: Option<MirrorMetadata>,
+    ) -> Result<bool> {
+        let Some(payload) = self.prepare_store_payload(
+            key_hex,
+            input,
+            evidence,
+            now_unix,
+            body_sha256,
+            mirror_metadata,
+        )?
+        else {
+            return Ok(false);
+        };
+        self.commit_prepared_payload(
+            expected_gen,
+            expected_revision,
+            key_hex,
+            payload,
+            body_sha256.is_some(),
+        )
     }
 
     /// Re-validate a stale entry upon receiving HTTP `304 Not Modified`.
@@ -1116,6 +934,32 @@ impl PageCache {
         Ok(Refresh304Outcome::Refreshed(Box::new(refreshed)))
     }
 
+    /// Async wrapper around [`Self::refresh_on_304_with_admission`] running on `spawn_blocking`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn refresh_on_304_with_admission_async(
+        &self,
+        expected_gen: u64,
+        key_hex: String,
+        stale: CachedPageEntry,
+        evidence_304: HttpCacheEvidence,
+        now_unix: u64,
+        allow_refresh: bool,
+    ) -> Result<Refresh304Outcome> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || {
+            cache.refresh_on_304_with_admission(
+                expected_gen,
+                &key_hex,
+                &stale,
+                &evidence_304,
+                now_unix,
+                allow_refresh,
+            )
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("page cache 304 refresh task failed: {err}"))?
+    }
+
     /// Evict a cached entry only if both generation and record revision still match.
     pub fn evict_if_matches(
         &self,
@@ -1139,6 +983,21 @@ impl PageCache {
             }
         }
         Ok(())
+    }
+
+    /// Async wrapper around [`Self::evict_if_matches`] running on `spawn_blocking`.
+    pub async fn evict_if_matches_async(
+        &self,
+        expected_gen: u64,
+        key_hex: String,
+        expected_revision: u64,
+    ) -> Result<()> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || {
+            cache.evict_if_matches(expected_gen, &key_hex, expected_revision)
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("page cache eviction task failed: {err}"))?
     }
 }
 
@@ -1211,10 +1070,10 @@ pub fn clear_page_cache(state_dir: &Path) -> Result<()> {
     let gen_path = state_dir.join(PAGE_CACHE_GEN_NAME);
     let next_gen = read_generation_file(&gen_path).wrapping_add(1);
     write_private_file_atomic(&gen_path, format!("{next_gen}\n").as_bytes())?;
-    crate::context::cleanup_abandoned_atomic_temps(&gen_path);
+    cleanup_abandoned_atomic_temps(&gen_path);
 
     let cache_dir = state_dir.join(PAGE_CACHE_DIR_NAME);
-    crate::context::remove_private_state_entry(&cache_dir)?;
+    remove_private_state_entry(&cache_dir)?;
     Ok(())
 }
 
@@ -1251,7 +1110,7 @@ fn read_generation_file(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn encode_record(header: &PageCacheRecordHeader, body: &[u8]) -> Result<Vec<u8>> {
+fn prepare_record_payload(header: &PageCacheRecordHeader, body: &[u8]) -> Result<Vec<u8>> {
     let header_json = serde_json::to_vec(header)?;
     if header_json.len() > MAX_RECORD_HEADER_BYTES {
         anyhow::bail!("page cache record header exceeded limit");
@@ -1263,9 +1122,197 @@ fn encode_record(header: &PageCacheRecordHeader, body: &[u8]) -> Result<Vec<u8>>
     buf.extend_from_slice(&header_len.to_be_bytes());
     buf.extend_from_slice(&header_json);
     buf.extend_from_slice(body);
+    Ok(buf)
+}
+
+fn finalize_record_payload(mut buf: Vec<u8>) -> Vec<u8> {
     let digest = ring::digest::digest(&ring::digest::SHA256, &buf);
     buf.extend_from_slice(digest.as_ref());
-    Ok(buf)
+    buf
+}
+
+fn encode_record(header: &PageCacheRecordHeader, body: &[u8]) -> Result<Vec<u8>> {
+    Ok(finalize_record_payload(prepare_record_payload(
+        header, body,
+    )?))
+}
+
+fn decode_record_bytes(
+    raw: &[u8],
+    expected_key_hex: Option<&str>,
+) -> Result<Option<CachedPageEntry>> {
+    let max_file_len = (RECORD_MAGIC.len()
+        + 4
+        + MAX_RECORD_HEADER_BYTES
+        + PAGE_CACHE_MAX_ENTRY_BYTES
+        + TRAILER_SHA256_BYTES) as u64;
+    if raw.len() as u64 > max_file_len || raw.len() < RECORD_MAGIC.len() + 4 + TRAILER_SHA256_BYTES
+    {
+        anyhow::bail!("page cache record truncated or oversized");
+    }
+
+    let (payload, trailer) = raw.split_at(raw.len() - TRAILER_SHA256_BYTES);
+    let expected_digest = ring::digest::digest(&ring::digest::SHA256, payload);
+    if trailer != expected_digest.as_ref() {
+        anyhow::bail!("page cache record checksum mismatch");
+    }
+
+    if &payload[..RECORD_MAGIC.len()] != RECORD_MAGIC {
+        anyhow::bail!("page cache record bad magic");
+    }
+    let header_len =
+        u32::from_be_bytes(payload[RECORD_MAGIC.len()..RECORD_MAGIC.len() + 4].try_into()?)
+            as usize;
+    if header_len == 0 || header_len > MAX_RECORD_HEADER_BYTES {
+        anyhow::bail!("page cache record invalid header length");
+    }
+    let header_start = RECORD_MAGIC.len() + 4;
+    let body_start = header_start.saturating_add(header_len);
+    if body_start > payload.len() {
+        anyhow::bail!("page cache record header out of bounds");
+    }
+
+    let header: PageCacheRecordHeader = serde_json::from_slice(&payload[header_start..body_start])?;
+    if !cache_urls_safe(
+        &header.request_url,
+        &header.final_url,
+        header.extract_base_url.as_deref(),
+        &header.redirect_urls,
+    ) {
+        return Ok(None);
+    }
+    if header.schema_version != RECORD_SCHEMA_VERSION
+        || expected_key_hex.is_some_and(|expected| header.key_hex != expected)
+    {
+        anyhow::bail!("page cache record schema or key mismatch");
+    }
+    let body = payload[body_start..].to_vec();
+    if body.len() != header.body_len || body.len() > PAGE_CACHE_MAX_ENTRY_BYTES {
+        anyhow::bail!("page cache record body length mismatch");
+    }
+    if sha256_hex(&body) != header.body_sha256 {
+        anyhow::bail!("page cache record body sha256 mismatch");
+    }
+
+    Ok(Some(CachedPageEntry {
+        revision: header.revision,
+        verified_public_egress: header.verified_public_egress,
+        markdown_discovery_checked: header.markdown_discovery_checked,
+        redirect_urls: header.redirect_urls,
+        had_redirects: header.had_redirects,
+        request_url: header.request_url,
+        final_url: header.final_url,
+        extract_base_url: header.extract_base_url,
+        mirror_metadata: header.mirror_metadata,
+        navigational_links: header.navigational_links,
+        status_code: header.status_code,
+        content_type: header.content_type,
+        strategy: header.strategy,
+        etag: header.etag,
+        last_modified: header.last_modified,
+        cache_control: header.cache_control,
+        vary: header.vary,
+        expires: header.expires,
+        date: header.date,
+        age_secs: header.age_secs,
+        stored_at_unix: header.stored_at_unix,
+        expires_at_unix: header.expires_at_unix,
+        body,
+    }))
+}
+
+/// Pure in-memory fuzz oracle for `PLEBPGC1` page-cache record decoding and
+/// single-bit SHA-256 trailer tamper rejection (performs zero disk I/O).
+#[doc(hidden)]
+pub fn fuzz_page_cache_record(data: &[u8]) {
+    // 1. Arbitrary input decoding must never panic; if a valid record is decoded,
+    //    any single-bit tamper in the SHA-256 trailer or payload must fail verification.
+    if let Ok(Some(entry)) = decode_record_bytes(data, None) {
+        assert!(entry.body.len() <= PAGE_CACHE_MAX_ENTRY_BYTES);
+        assert!(cache_urls_safe(
+            &entry.request_url,
+            &entry.final_url,
+            entry.extract_base_url.as_deref(),
+            &entry.redirect_urls,
+        ));
+        let mut tampered_trailer = data.to_vec();
+        let last = tampered_trailer.len() - 1;
+        tampered_trailer[last] ^= 0x01;
+        assert!(
+            decode_record_bytes(&tampered_trailer, None).is_err(),
+            "single-bit SHA-256 trailer tamper must be rejected"
+        );
+        let mut tampered_payload = data.to_vec();
+        tampered_payload[0] ^= 0x01;
+        assert!(
+            decode_record_bytes(&tampered_payload, None).is_err(),
+            "single-bit payload tamper must be rejected"
+        );
+    }
+
+    // 2. Round-trip encode -> decode oracle + single-bit trailer/payload tamper rejection.
+    let body = &data[..data.len().min(64 * 1024)];
+    let key_hex = sha256_hex(b"pleb-fuzz-page-cache-key");
+    let header = PageCacheRecordHeader {
+        verified_public_egress: true,
+        markdown_discovery_checked: true,
+        redirect_urls: Vec::new(),
+        had_redirects: false,
+        schema_version: RECORD_SCHEMA_VERSION,
+        revision: 42,
+        key_hex: key_hex.clone(),
+        request_url: "https://example.org/fuzz".to_string(),
+        final_url: "https://example.org/fuzz".to_string(),
+        extract_base_url: None,
+        mirror_metadata: None,
+        navigational_links: None,
+        status_code: 200,
+        content_type: Some("text/html".to_string()),
+        strategy: "http1".to_string(),
+        etag: Some("\"fuzz\"".to_string()),
+        last_modified: None,
+        cache_control: vec!["public, max-age=60".to_string()],
+        vary: Vec::new(),
+        expires: None,
+        date: None,
+        age_secs: None,
+        stored_at_unix: 1_800_000_000,
+        expires_at_unix: 1_800_000_060,
+        body_len: body.len(),
+        body_sha256: sha256_hex(body),
+    };
+    let encoded = encode_record(&header, body).expect("valid page cache record must encode");
+    let decoded = decode_record_bytes(&encoded, Some(&key_hex))
+        .expect("encoded page cache record must decode")
+        .expect("safe URLs must be accepted");
+    assert_eq!(decoded.body, body);
+    assert_eq!(decoded.revision, header.revision);
+    assert_eq!(decoded.final_url, header.final_url);
+
+    let wrong_key = sha256_hex(b"pleb-fuzz-other-key");
+    assert!(
+        decode_record_bytes(&encoded, Some(&wrong_key)).is_err(),
+        "key_hex mismatch must be rejected"
+    );
+
+    let trailer_bit = data.first().copied().unwrap_or(0) as usize % (TRAILER_SHA256_BYTES * 8);
+    let mut tampered_trailer = encoded.clone();
+    let trailer_idx = tampered_trailer.len() - TRAILER_SHA256_BYTES + (trailer_bit / 8);
+    tampered_trailer[trailer_idx] ^= 1u8 << (trailer_bit % 8);
+    assert!(
+        decode_record_bytes(&tampered_trailer, Some(&key_hex)).is_err(),
+        "single-bit SHA-256 trailer tamper must be rejected"
+    );
+
+    let payload_len = encoded.len() - TRAILER_SHA256_BYTES;
+    let payload_byte = data.get(1).copied().unwrap_or(0) as usize % payload_len;
+    let payload_bit = data.get(2).copied().unwrap_or(0) % 8;
+    let mut tampered_payload = encoded;
+    tampered_payload[payload_byte] ^= 1u8 << payload_bit;
+    assert!(
+        decode_record_bytes(&tampered_payload, Some(&key_hex)).is_err(),
+        "single-bit payload tamper must be rejected"
+    );
 }
 
 #[cfg(unix)]
@@ -1354,80 +1401,10 @@ fn read_verified_record_anchored(
         (&file).take(max_file_len + 1).read_to_end(&mut bytes)?;
         bytes
     };
-    if raw.len() as u64 > max_file_len || raw.len() < RECORD_MAGIC.len() + 4 + TRAILER_SHA256_BYTES
-    {
-        anyhow::bail!("page cache record truncated or oversized");
-    }
-
-    let (payload, trailer) = raw.split_at(raw.len() - TRAILER_SHA256_BYTES);
-    let expected_digest = ring::digest::digest(&ring::digest::SHA256, payload);
-    if trailer != expected_digest.as_ref() {
-        anyhow::bail!("page cache record checksum mismatch");
-    }
-
-    if &payload[..RECORD_MAGIC.len()] != RECORD_MAGIC {
-        anyhow::bail!("page cache record bad magic");
-    }
-    let header_len =
-        u32::from_be_bytes(payload[RECORD_MAGIC.len()..RECORD_MAGIC.len() + 4].try_into()?)
-            as usize;
-    if header_len == 0 || header_len > MAX_RECORD_HEADER_BYTES {
-        anyhow::bail!("page cache record invalid header length");
-    }
-    let header_start = RECORD_MAGIC.len() + 4;
-    let body_start = header_start.saturating_add(header_len);
-    if body_start > payload.len() {
-        anyhow::bail!("page cache record header out of bounds");
-    }
-
-    let header: PageCacheRecordHeader = serde_json::from_slice(&payload[header_start..body_start])?;
-    if !cache_urls_safe(
-        &header.request_url,
-        &header.final_url,
-        header.extract_base_url.as_deref(),
-        &header.redirect_urls,
-    ) {
+    let Some(entry) = decode_record_bytes(&raw, Some(expected_key_hex))? else {
         return Ok(None);
-    }
-    if header.schema_version != RECORD_SCHEMA_VERSION || header.key_hex != expected_key_hex {
-        anyhow::bail!("page cache record schema or key mismatch");
-    }
-    let body = payload[body_start..].to_vec();
-    if body.len() != header.body_len || body.len() > PAGE_CACHE_MAX_ENTRY_BYTES {
-        anyhow::bail!("page cache record body length mismatch");
-    }
-    if sha256_hex(&body) != header.body_sha256 {
-        anyhow::bail!("page cache record body sha256 mismatch");
-    }
-
-    Ok(Some((
-        CachedPageEntry {
-            revision: header.revision,
-            verified_public_egress: header.verified_public_egress,
-            markdown_discovery_checked: header.markdown_discovery_checked,
-            redirect_urls: header.redirect_urls,
-            had_redirects: header.had_redirects,
-            request_url: header.request_url,
-            final_url: header.final_url,
-            extract_base_url: header.extract_base_url,
-            mirror_metadata: header.mirror_metadata.clone(),
-            navigational_links: header.navigational_links,
-            status_code: header.status_code,
-            content_type: header.content_type,
-            strategy: header.strategy,
-            etag: header.etag,
-            last_modified: header.last_modified,
-            cache_control: header.cache_control,
-            vary: header.vary,
-            expires: header.expires,
-            date: header.date,
-            age_secs: header.age_secs,
-            stored_at_unix: header.stored_at_unix,
-            expires_at_unix: header.expires_at_unix,
-            body,
-        },
-        file,
-    )))
+    };
+    Ok(Some((entry, file)))
 }
 
 fn touch_verified_file_mtime(file: &std::fs::File) {
@@ -2022,6 +1999,107 @@ mod tests {
         assert_eq!(stats.entries, 2);
         assert!(stats.bytes > 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuzz_page_cache_record_verifies_valid_corrupt_and_arbitrary_inputs() {
+        fuzz_page_cache_record(b"");
+        fuzz_page_cache_record(b"PLEBPGC1\x00\x00\x00\x02{}");
+        fuzz_page_cache_record(b"<html><body>arbitrary fuzz payload</body></html>");
+
+        let body = b"<html><body>valid encoded record</body></html>";
+        let key_hex = sha256_hex(b"valid-fuzz-oracle-key");
+        let header = PageCacheRecordHeader {
+            verified_public_egress: true,
+            markdown_discovery_checked: true,
+            redirect_urls: Vec::new(),
+            had_redirects: false,
+            schema_version: RECORD_SCHEMA_VERSION,
+            revision: 7,
+            key_hex,
+            request_url: "https://example.org/valid".into(),
+            final_url: "https://example.org/valid".into(),
+            extract_base_url: None,
+            mirror_metadata: None,
+            navigational_links: None,
+            status_code: 200,
+            content_type: Some("text/html".into()),
+            strategy: "http1".into(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            cache_control: vec!["public, max-age=60".into()],
+            vary: Vec::new(),
+            expires: None,
+            date: None,
+            age_secs: None,
+            stored_at_unix: 1000,
+            expires_at_unix: 1060,
+            body_len: body.len(),
+            body_sha256: sha256_hex(body),
+        };
+        let valid_record = encode_record(&header, body).unwrap();
+        fuzz_page_cache_record(&valid_record);
+    }
+
+    #[test]
+    fn shared_read_lock_upgrades_cleanly_on_corrupt_entry_under_concurrent_readers() {
+        let dir = temp_dir();
+        let cache = PageCache::new(dir.clone());
+        let ev = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            cache_control: vec!["max-age=60".to_string()],
+            ..Default::default()
+        };
+        let key = sha256_hex(b"corrupt-upgrade-key");
+        assert!(cache
+            .store(
+                cache.current_generation(),
+                None,
+                &key,
+                &PageCacheStoreInput {
+                    request_url: "https://example.org/corrupt".into(),
+                    final_url: "https://example.org/corrupt".into(),
+                    extract_base_url: None,
+                    navigational_links: None,
+                    status_code: 200,
+                    content_type: Some("text/html".into()),
+                    strategy: "http1".into(),
+                    content_outcome: ContentOutcome::Complete,
+                    body: b"<html>ok</html>",
+                },
+                &ev,
+                1000,
+            )
+            .unwrap());
+
+        let record_path = cache.cache_dir().join(PageCache::entry_filename(&key));
+        let mut bytes = std::fs::read(&record_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&record_path, &bytes).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                let key = key.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cache.lookup_for_acquisition(&key, 1005)
+                })
+            })
+            .collect();
+        for handle in handles {
+            let (lookup, _, rev) = handle.join().unwrap();
+            assert!(matches!(lookup, PageCacheLookup::Miss));
+            assert_eq!(rev, None);
+        }
+        assert!(
+            !record_path.exists(),
+            "corrupt cache record must be unlinked after shared->exclusive lock upgrade"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

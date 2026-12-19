@@ -18,7 +18,14 @@ pub use reveal::{
     BrowserCaptureMetadata, CapturedDataset, RevealedPanelKind, RevealedPanelSnapshot,
 };
 
-use crate::policy::page_cache::{classify_hop_evidence_refusal, PublicCaptureRefusal};
+pub use crate::http_evidence::HttpCacheEvidence;
+use crate::http_evidence::{
+    classify_hop_evidence_refusal, sanitize_bounded_cache_header, PublicCaptureRefusal,
+    MAX_CACHE_ETAG_BYTES, MAX_CACHE_HEADER_BYTES,
+};
+pub(crate) use crate::http_evidence::{
+    is_cache_policy_header_name, status_defers_public_capture_refusal,
+};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -34,11 +41,6 @@ pub const ASSET_ACCEPT_HEADER: &str = "*/*";
 pub const DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_PDF_MAX_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
 pub const DEFAULT_RAW_MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
-
-const MAX_CACHE_ETAG_BYTES: usize = 256;
-const MAX_CACHE_HEADER_BYTES: usize = 128;
-const MAX_CACHE_CONTROL_HEADER_BYTES: usize = 512;
-const MAX_CACHE_HEADER_ENTRIES: usize = 16;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DiagnosticHeaders {
@@ -70,221 +72,6 @@ fn sanitize_header_value(raw: &str) -> Option<String> {
         end -= 1;
     }
     Some(trimmed[..end].to_string())
-}
-
-fn sanitize_bounded_cache_header(raw: &str, max_bytes: usize) -> Option<String> {
-    let trimmed = raw.trim_matches([' ', '\t']);
-    if trimmed.is_empty()
-        || trimmed.len() > max_bytes
-        || trimmed.bytes().any(|b| b.is_ascii_control())
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
-}
-
-/// Per-hop HTTP cache-policy evidence captured from transport headers without
-/// persisting any cookie values.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct HttpCacheEvidence {
-    // Only the in-process DNS-pinned transport can attest to public egress.
-    #[serde(skip)]
-    pub verified_public_egress: bool,
-    #[serde(skip)]
-    pub markdown_discovery_checked: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub redirect_urls: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub etag: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_modified: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cache_control: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vary: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub date: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub age_secs: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_chain_expires_at_unix: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub received_at_unix: Option<u64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub had_set_cookie_any_hop: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub any_no_store: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub disqualified_any_hop: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_refusal: Option<PublicCaptureRefusal>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub transport_used_cookies: bool,
-    /// An ordinary request with verified absent credentials. Evidence captures
-    /// retain their stricter Vary policy even for anonymous requests.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub anonymous_cache_request: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub cache_evidence_complete: bool,
-}
-
-impl HttpCacheEvidence {
-    /// Initial neutral accumulator for a multi-hop chain before the first response.
-    pub(crate) fn hop_accumulator(verified_public_egress: bool) -> Self {
-        Self {
-            verified_public_egress,
-            cache_evidence_complete: true,
-            ..Default::default()
-        }
-    }
-
-    pub(crate) fn has_no_store_any_hop(&self) -> bool {
-        self.any_no_store
-            || matches!(
-                self.first_refusal,
-                Some(PublicCaptureRefusal::NoStore | PublicCaptureRefusal::InvalidCacheControl)
-            )
-            || (!self.cache_control.is_empty()
-                && crate::policy::page_cache::cache_control_forbids_digest_buffer(
-                    &self.cache_control,
-                ))
-    }
-
-    /// Merge an earlier hop's policy evidence into `self` (the later/current response).
-    /// Freshness headers stay with `self`, while earlier hop explicit freshness deadlines fold
-    /// monotonically into `max_chain_expires_at_unix`, alongside chain-wide disqualifiers,
-    /// completeness, cookie usage, `no-store`, public-egress attestation, and redirect history
-    /// with earlier refusals taking precedence.
-    #[doc(hidden)]
-    pub fn merge_hop(&mut self, previous: &Self) {
-        self.first_refusal =
-            classify_hop_evidence_refusal(previous).or_else(|| classify_hop_evidence_refusal(self));
-        self.disqualified_any_hop = self.first_refusal.is_some();
-        self.verified_public_egress &= previous.verified_public_egress;
-        if !previous.redirect_urls.is_empty() {
-            self.redirect_urls
-                .splice(..0, previous.redirect_urls.iter().cloned());
-        }
-        let prev_now = previous
-            .received_at_unix
-            .unwrap_or_else(crate::policy::page_cache::now_unix_secs);
-        let prev_deadline = min_opt(
-            previous.max_chain_expires_at_unix,
-            crate::policy::page_cache::explicit_hop_deadline_unix(previous, prev_now),
-        );
-        self.max_chain_expires_at_unix = min_opt(self.max_chain_expires_at_unix, prev_deadline);
-        self.cache_evidence_complete &= previous.cache_evidence_complete;
-        self.had_set_cookie_any_hop |= previous.had_set_cookie_any_hop;
-        self.any_no_store = self.has_no_store_any_hop() || previous.has_no_store_any_hop();
-        self.transport_used_cookies |= previous.transport_used_cookies;
-    }
-
-    pub fn record_refusal(&mut self, refusal: PublicCaptureRefusal) {
-        if matches!(
-            refusal,
-            PublicCaptureRefusal::NoStore | PublicCaptureRefusal::InvalidCacheControl
-        ) {
-            self.any_no_store = true;
-        }
-        self.first_refusal.get_or_insert(refusal);
-        self.disqualified_any_hop = true;
-    }
-
-    pub fn capture_header(&mut self, name: &str, value: &str) {
-        self.received_at_unix
-            .get_or_insert_with(crate::policy::page_cache::now_unix_secs);
-        if name.eq_ignore_ascii_case("set-cookie") {
-            self.had_set_cookie_any_hop = true;
-        } else if name.eq_ignore_ascii_case("etag") {
-            if self.etag.is_none() {
-                self.etag = sanitize_bounded_cache_header(value, MAX_CACHE_ETAG_BYTES);
-            }
-        } else if name.eq_ignore_ascii_case("last-modified") {
-            if self.last_modified.is_none() {
-                self.last_modified = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES);
-            }
-        } else if name.eq_ignore_ascii_case("cache-control") {
-            if self.cache_control.len() < MAX_CACHE_HEADER_ENTRIES {
-                if let Some(clean) =
-                    sanitize_bounded_cache_header(value, MAX_CACHE_CONTROL_HEADER_BYTES)
-                {
-                    self.cache_control.push(clean);
-                } else if !value.trim().is_empty() {
-                    self.cache_evidence_complete = false;
-                }
-            } else {
-                self.cache_evidence_complete = false;
-            }
-        } else if name.eq_ignore_ascii_case("vary") {
-            if self.vary.len() < MAX_CACHE_HEADER_ENTRIES {
-                if let Some(clean) =
-                    sanitize_bounded_cache_header(value, MAX_CACHE_CONTROL_HEADER_BYTES)
-                {
-                    self.vary.push(clean);
-                } else if !value.trim().is_empty() {
-                    self.cache_evidence_complete = false;
-                }
-            } else {
-                self.cache_evidence_complete = false;
-            }
-        } else if name.eq_ignore_ascii_case("expires") {
-            if self.expires.is_none() {
-                if let Some(clean) = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES) {
-                    self.expires = Some(clean);
-                } else {
-                    self.cache_evidence_complete = false;
-                }
-            } else {
-                self.cache_evidence_complete = false;
-            }
-        } else if name.eq_ignore_ascii_case("date") {
-            if self.date.is_none() {
-                if let Some(clean) = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES) {
-                    self.date = Some(clean);
-                } else {
-                    self.cache_evidence_complete = false;
-                }
-            } else {
-                self.cache_evidence_complete = false;
-            }
-        } else if name.eq_ignore_ascii_case("age") {
-            if self.age_secs.is_some() {
-                self.cache_evidence_complete = false;
-            } else {
-                let trimmed = value.trim();
-                if let Ok(secs) = trimmed.parse::<u64>() {
-                    self.age_secs = Some(secs);
-                } else {
-                    // Reject both empty and non-numeric Age headers (fail closed).
-                    self.cache_evidence_complete = false;
-                }
-            }
-        }
-    }
-}
-
-pub(crate) const fn status_defers_public_capture_refusal(status: u16) -> bool {
-    matches!(status, 403 | 429 | 503)
-}
-
-pub(crate) fn is_cache_policy_header_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("cache-control")
-        || name.eq_ignore_ascii_case("vary")
-        || name.eq_ignore_ascii_case("expires")
-        || name.eq_ignore_ascii_case("date")
-        || name.eq_ignore_ascii_case("age")
-        || name.eq_ignore_ascii_case("etag")
-        || name.eq_ignore_ascii_case("last-modified")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2133,7 +1920,7 @@ mod tests {
 
     #[test]
     fn cache_control_header_capture_trims_only_http_ows() {
-        use crate::policy::page_cache::{classify_single_hop_refusal, PublicCaptureRefusal};
+        use crate::http_evidence::{classify_single_hop_refusal, PublicCaptureRefusal};
 
         let mut evidence = HttpCacheEvidence {
             cache_evidence_complete: true,

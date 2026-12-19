@@ -76,6 +76,8 @@ pub mod artifacts;
 #[doc(hidden)]
 pub mod auth;
 #[doc(hidden)]
+pub mod calendar;
+#[doc(hidden)]
 pub mod cli;
 #[doc(hidden)]
 pub mod context;
@@ -89,6 +91,10 @@ pub mod evidence;
 pub mod extract;
 #[doc(hidden)]
 pub mod fetch;
+#[doc(hidden)]
+pub mod fs_private;
+#[doc(hidden)]
+pub mod http_evidence;
 #[doc(hidden)]
 pub mod log;
 #[doc(hidden)]

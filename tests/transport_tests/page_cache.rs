@@ -2472,3 +2472,432 @@ async fn redirect_hop_freshness_bounds_and_stale_redirect_origin_revalidation() 
 
     server.abort();
 }
+
+#[test]
+fn multi_hop_monotonic_reduction_and_three_custody_owners_stay_independent() {
+    use pleb::calendar::parse_http_date_unix;
+    use pleb::http_evidence::{
+        classify_hop_evidence_refusal, classify_single_hop_refusal, explicit_hop_deadline_unix,
+        HttpCacheEvidence, PublicCaptureRefusal,
+    };
+    use pleb::policy::page_cache::{
+        evaluate_admission_expiry, PageCache, PageCacheKey, PageCacheStoreInput,
+    };
+    use pleb::policy::PageCacheLookup;
+
+    // 1. Three-hop monotonic reduction with fixed receipt times, combined Set-Cookie + no-store,
+    //    invalid directives, clipped headers, missing Date, and differing validators across hops.
+    let mut hop1 = HttpCacheEvidence::hop_accumulator(true);
+    hop1.capture_header_at("Set-Cookie", "sid=secret-1", 10_000);
+    hop1.capture_header_at("Cache-Control", "no-store, max-age=120", 10_000);
+    hop1.capture_header_at("ETag", "\"hop1\"", 10_000);
+    hop1.redirect_urls.push("https://example.org/step1".into());
+
+    let mut hop2 = HttpCacheEvidence::hop_accumulator(true);
+    hop2.capture_header_at("Cache-Control", "max-age=1, max-age=2", 10_004);
+    hop2.capture_header_at("ETag", "\"hop2\"", 10_004);
+    hop2.redirect_urls.push("https://example.org/step2".into());
+    hop2.merge_hop_at(&hop1, 10_000);
+
+    let mut hop3 = HttpCacheEvidence::hop_accumulator(true);
+    hop3.capture_header_at("Cache-Control", "public, max-age=600", 10_009);
+    hop3.capture_header_at("ETag", "\"hop3\"", 10_009);
+    hop3.capture_header_at("Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT", 10_009);
+    hop3.redirect_urls.push("https://example.org/step3".into());
+    hop3.merge_hop_at(&hop2, 10_004);
+
+    assert_eq!(hop3.first_refusal, Some(PublicCaptureRefusal::SetCookie));
+    assert!(hop3.had_set_cookie_any_hop);
+    assert!(hop3.any_no_store);
+    assert!(hop3.has_no_store_any_hop());
+    assert!(hop3.disqualified_any_hop);
+    assert_eq!(hop3.max_chain_expires_at_unix, Some(10_000));
+    assert_eq!(hop3.etag.as_deref(), Some("\"hop3\""));
+    assert_eq!(
+        hop3.last_modified.as_deref(),
+        Some("Sun, 06 Nov 1994 08:49:37 GMT")
+    );
+    assert_eq!(
+        hop3.redirect_urls,
+        vec![
+            "https://example.org/step1",
+            "https://example.org/step2",
+            "https://example.org/step3",
+        ]
+    );
+
+    // Invalid directives on hop 1 latch InvalidCacheControl and any_no_store even behind a clean hop 2.
+    let mut bad_dir_hop1 = HttpCacheEvidence::hop_accumulator(true);
+    bad_dir_hop1.capture_header_at("Cache-Control", "max-age=10, max-age=20", 20_000);
+    let mut clean_hop2 = HttpCacheEvidence::hop_accumulator(true);
+    clean_hop2.capture_header_at("Cache-Control", "public, max-age=300", 20_002);
+    clean_hop2.merge_hop_at(&bad_dir_hop1, 20_000);
+    assert_eq!(
+        classify_hop_evidence_refusal(&clean_hop2),
+        Some(PublicCaptureRefusal::InvalidCacheControl)
+    );
+    assert!(clean_hop2.has_no_store_any_hop());
+
+    // Clipped oversized header fails completeness closed across the chain.
+    let mut clipped_hop1 = HttpCacheEvidence::hop_accumulator(true);
+    clipped_hop1.capture_header_at("Cache-Control", &"x".repeat(600), 20_000);
+    let mut after_clipped = HttpCacheEvidence::hop_accumulator(true);
+    after_clipped.capture_header_at("Cache-Control", "public, max-age=300", 20_005);
+    after_clipped.merge_hop_at(&clipped_hop1, 20_000);
+    assert!(!after_clipped.cache_evidence_complete);
+    assert_eq!(
+        classify_hop_evidence_refusal(&after_clipped),
+        Some(PublicCaptureRefusal::IncompleteHeaders)
+    );
+
+    // Missing Date with Expires uses the hop's explicit receipt timestamp.
+    let t_base = parse_http_date_unix("Sun, 06 Nov 1994 08:49:00 GMT").unwrap();
+    let mut missing_date_hop = HttpCacheEvidence::hop_accumulator(true);
+    missing_date_hop.capture_header_at("Expires", "Sun, 06 Nov 1994 08:50:30 GMT", t_base);
+    assert_eq!(
+        explicit_hop_deadline_unix(&missing_date_hop, t_base),
+        Some(t_base + 90)
+    );
+
+    // 2. Verify all three custody owners remain independent over identical HttpCacheEvidence:
+    //    (a) `no-cache` without validator: public capture admits, page_cache refuses, digest buffer admits.
+    let mut no_cache_no_validator = HttpCacheEvidence::hop_accumulator(true);
+    no_cache_no_validator.capture_header_at("Cache-Control", "no-cache", 30_000);
+    assert_eq!(classify_single_hop_refusal(&no_cache_no_validator), None);
+    assert_eq!(
+        evaluate_admission_expiry(
+            &no_cache_no_validator,
+            200,
+            ContentOutcome::Complete,
+            128,
+            None,
+            None,
+            30_000,
+        ),
+        None
+    );
+    assert!(!no_cache_no_validator.has_no_store_any_hop());
+
+    //    (b) `private, max-age=60` + `Set-Cookie` (without `no-store`):
+    //        public capture refuses, page_cache refuses, digest buffer admits.
+    let mut private_cookie = HttpCacheEvidence::hop_accumulator(true);
+    private_cookie.capture_header_at("Set-Cookie", "pref=dark", 30_000);
+    private_cookie.capture_header_at("Cache-Control", "private, max-age=60", 30_000);
+    assert_eq!(
+        classify_hop_evidence_refusal(&private_cookie),
+        Some(PublicCaptureRefusal::SetCookie)
+    );
+    assert_eq!(
+        evaluate_admission_expiry(
+            &private_cookie,
+            200,
+            ContentOutcome::Complete,
+            128,
+            Some("\"v1\""),
+            None,
+            30_000,
+        ),
+        None
+    );
+    assert!(!private_cookie.has_no_store_any_hop());
+
+    //    (c) Final 304 introducing `no-store` evicts stale disk entry instead of refreshing.
+    let dir = TempStateDir::new();
+    let cache = PageCache::new(dir.path().to_path_buf());
+    let url = url::Url::parse("https://example.org/final-304").unwrap();
+    let key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+    let mut initial = HttpCacheEvidence::hop_accumulator(true);
+    initial.capture_header_at("Cache-Control", "public, max-age=10", 40_000);
+    initial.capture_header_at("ETag", "\"v1\"", 40_000);
+    assert!(cache
+        .store(
+            cache.current_generation(),
+            None,
+            &key,
+            &PageCacheStoreInput {
+                request_url: url.to_string(),
+                final_url: url.to_string(),
+                extract_base_url: None,
+                navigational_links: None,
+                status_code: 200,
+                content_type: Some("text/html".into()),
+                strategy: "http1".into(),
+                content_outcome: ContentOutcome::Complete,
+                body: b"<html>v1</html>",
+            },
+            &initial,
+            40_000,
+        )
+        .unwrap());
+    let (PageCacheLookup::Stale(stale), gen) = cache.lookup_with_generation(&key, 40_020) else {
+        panic!("expected stale entry with ETag");
+    };
+    let mut final_304 = HttpCacheEvidence::hop_accumulator(true);
+    final_304.capture_header_at("Cache-Control", "no-store", 40_020);
+    assert!(cache
+        .refresh_on_304(gen, &key, &stale, &final_304, 40_020)
+        .unwrap()
+        .is_none());
+    assert!(matches!(cache.lookup(&key, 40_020), PageCacheLookup::Miss));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow_concurrent_readers(
+) {
+    use pleb::fs_private::{acquire_private_lock, acquire_private_lock_shared};
+    use pleb::http_evidence::HttpCacheEvidence;
+    use pleb::policy::page_cache::{now_unix_secs, PageCache, PageCacheKey, PageCacheStoreInput};
+    use pleb::policy::PageCacheLookup;
+    use std::time::Duration;
+
+    let dir = TempStateDir::new();
+    let cache = PageCache::new(dir.path().to_path_buf());
+    let url = url::Url::parse("https://example.org/concurrent").unwrap();
+    let key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+    let now = now_unix_secs();
+    let mut ev = HttpCacheEvidence::hop_accumulator(true);
+    ev.capture_header_at("Cache-Control", "public, max-age=300", now);
+    ev.capture_header_at("ETag", "\"c1\"", now);
+
+    assert!(cache
+        .store_async(
+            cache.current_generation(),
+            None,
+            key.clone(),
+            PageCacheStoreInput {
+                request_url: url.to_string(),
+                final_url: url.to_string(),
+                extract_base_url: None,
+                navigational_links: None,
+                status_code: 200,
+                content_type: Some("text/html".into()),
+                strategy: "http1".into(),
+                content_outcome: ContentOutcome::Complete,
+                body: b"<html><body><main><p>Concurrent cache body</p></main></body></html>",
+            },
+            &ev,
+            now,
+        )
+        .await
+        .unwrap());
+
+    let lock_path = dir.path().join("page-cache.lock");
+
+    // 1. Hold an exclusive lock on `page-cache.lock` to simulate slow blocking disk I/O.
+    //    Because this test runs on a `current_thread` Tokio runtime, any inline blocking
+    //    flock on the async thread would freeze concurrent tasks completely.
+    let exclusive_lock = acquire_private_lock(&lock_path).unwrap();
+
+    let cache_for_read = cache.clone();
+    let key_for_read = key.clone();
+    let blocked_lookup =
+        tokio::spawn(async move { cache_for_read.lookup_async(key_for_read, now + 1).await });
+
+    let cache_for_write = cache.clone();
+    let url2 = url::Url::parse("https://example.org/concurrent-2").unwrap();
+    let key2 = PageCacheKey::build(&url2, AcceptClass::Html).key_hex();
+    let ev_for_write = ev.clone();
+    let key2_for_write = key2.clone();
+    let gen_for_write = cache.current_generation();
+    let blocked_store = tokio::spawn(async move {
+        cache_for_write
+            .store_async(
+                gen_for_write,
+                None,
+                key2_for_write,
+                PageCacheStoreInput {
+                    request_url: url2.to_string(),
+                    final_url: url2.to_string(),
+                    extract_base_url: None,
+                    navigational_links: None,
+                    status_code: 200,
+                    content_type: Some("text/html".into()),
+                    strategy: "http1".into(),
+                    content_outcome: ContentOutcome::Complete,
+                    body: b"<html>second</html>",
+                },
+                &ev_for_write,
+                now,
+            )
+            .await
+    });
+
+    // Independent Tokio task on the SAME single-threaded executor must keep making progress
+    // while both `lookup_async` and `store_async` wait inside `spawn_blocking`.
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticks_c = Arc::clone(&ticks);
+    let concurrent_task = tokio::spawn(async move {
+        for _ in 0..10 {
+            ticks_c.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), concurrent_task)
+        .await
+        .expect("concurrent Tokio task must not stall while page_cache lock is contended")
+        .unwrap();
+    assert_eq!(ticks.load(Ordering::SeqCst), 10);
+    assert!(
+        !blocked_lookup.is_finished(),
+        "lookup_async must remain parked until exclusive lock releases"
+    );
+    assert!(
+        !blocked_store.is_finished(),
+        "store_async must remain parked until exclusive lock releases"
+    );
+
+    drop(exclusive_lock);
+
+    let lookup_res = tokio::time::timeout(Duration::from_secs(5), blocked_lookup)
+        .await
+        .expect("lookup_async must finish once exclusive lock releases")
+        .unwrap();
+    assert!(matches!(lookup_res, PageCacheLookup::Fresh(_)));
+    let store_res = tokio::time::timeout(Duration::from_secs(5), blocked_store)
+        .await
+        .expect("store_async must finish once exclusive lock releases")
+        .unwrap()
+        .unwrap();
+    assert!(store_res);
+
+    // 2. Shared read locks allow concurrent readers (including end-to-end cached fetch_document)
+    //    while still serializing exclusive writers.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let origin_hits_c = Arc::clone(&origin_hits);
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let hits = Arc::clone(&origin_hits_c);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                let body = "<html><head><title>Shared Reader</title></head><body><main><p>Cached under shared read lock.</p></main></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let ctx = cache_ctx(&dir);
+    let fetch_url = format!("http://{addr}/shared-read");
+    let opts = FetchOptions {
+        render: RenderMode::Cronet,
+        respect_robots: false,
+        ..Default::default()
+    };
+    let seeded = fetch_document(&ctx, &fetch_url, &opts).await.unwrap();
+    assert!(!seeded.cached);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+    // Hold a shared lock on `page-cache.lock`: concurrent lookups AND cached `fetch_document`
+    // must complete immediately without waiting for the shared lock to drop.
+    let shared_lock = acquire_private_lock_shared(&lock_path).unwrap();
+
+    let mut reader_handles = Vec::new();
+    for _ in 0..8 {
+        let cache = cache.clone();
+        let key = key.clone();
+        reader_handles.push(tokio::spawn(async move {
+            cache.lookup_with_generation_async(key, now + 1).await
+        }));
+    }
+    let cached_fetch = tokio::time::timeout(
+        Duration::from_secs(5),
+        fetch_document(&ctx, &fetch_url, &opts),
+    )
+    .await
+    .expect("cached fetch_document must not block on another shared reader")
+    .unwrap();
+    assert!(cached_fetch.cached);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+    for handle in reader_handles {
+        let (lookup, _) = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("concurrent shared-lock reader must not block")
+            .unwrap();
+        assert!(matches!(lookup, PageCacheLookup::Fresh(_)));
+    }
+
+    // Writers still wait for exclusive lock while a shared reader lock is held.
+    let cache_for_writer = cache.clone();
+    let url3 = url::Url::parse("https://example.org/concurrent-3").unwrap();
+    let key3 = PageCacheKey::build(&url3, AcceptClass::Html).key_hex();
+    let ev_for_writer = ev.clone();
+    let gen_for_writer = cache.current_generation();
+    let waiting_writer = tokio::spawn(async move {
+        cache_for_writer
+            .store_async(
+                gen_for_writer,
+                None,
+                key3,
+                PageCacheStoreInput {
+                    request_url: url3.to_string(),
+                    final_url: url3.to_string(),
+                    extract_base_url: None,
+                    navigational_links: None,
+                    status_code: 200,
+                    content_type: Some("text/html".into()),
+                    strategy: "http1".into(),
+                    content_outcome: ContentOutcome::Complete,
+                    body: b"<html>third</html>",
+                },
+                &ev_for_writer,
+                now,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !waiting_writer.is_finished(),
+        "exclusive writer must wait while shared reader lock is held"
+    );
+
+    drop(shared_lock);
+    assert!(tokio::time::timeout(Duration::from_secs(5), waiting_writer)
+        .await
+        .expect("writer must complete once shared reader lock releases")
+        .unwrap()
+        .unwrap());
+
+    // 3. Concurrent async readers hitting a corrupt entry upgrade safely without deadlock.
+    let record_path = dir
+        .path()
+        .join("page-cache")
+        .join(format!("{key2}.plebcache"));
+    let mut bytes = std::fs::read(&record_path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x55;
+    std::fs::write(&record_path, &bytes).unwrap();
+
+    let corrupt_handles: Vec<_> = (0..4)
+        .map(|_| {
+            let cache = cache.clone();
+            let key2 = key2.clone();
+            tokio::spawn(async move { cache.lookup_async(key2, now + 1).await })
+        })
+        .collect();
+    for handle in corrupt_handles {
+        let res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("concurrent corrupt-entry lookup must not deadlock")
+            .unwrap();
+        assert!(matches!(res, PageCacheLookup::Miss));
+    }
+    assert!(
+        !record_path.exists(),
+        "corrupt entry must be unlinked after shared->exclusive upgrade"
+    );
+
+    server.abort();
+}

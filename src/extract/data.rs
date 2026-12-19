@@ -1299,7 +1299,7 @@ fn format_epoch_annotation(raw: i64) -> Option<String> {
     let hour = rem / 3_600;
     let minute = (rem % 3_600) / 60;
     let second = rem % 60;
-    let (year, month, day) = crate::search::civil_from_days(days);
+    let (year, month, day) = crate::calendar::civil_from_days(days);
     Some(format!(
         "{raw} ({year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC)"
     ))

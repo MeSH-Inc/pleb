@@ -33,19 +33,19 @@ use super::{
     PendingPdfCacheCommit,
 };
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
+use crate::calendar::now_unix_secs;
 use crate::context::RuntimeContext;
 use crate::extract::{self, ParsedHtml};
-use crate::policy::page_cache::{
-    now_unix_secs, AcceptClass, CachedPageEntry, PublicCaptureRefusal,
-};
+use crate::http_evidence::{HttpCacheEvidence, PublicCaptureRefusal};
+use crate::policy::page_cache::{AcceptClass, CachedPageEntry};
 use crate::policy::{
     classify_response_with_headers, is_markdown_content_type, parse_markdown_link_header,
     parse_retry_after_secs, plan_strategy, BlockReason, EscalationBackend, PageCacheKey,
     PrimaryTransport, RenderMode, ResponseClassification, SiteCache, SourceMode,
 };
 use crate::transport::{
-    is_retryable_network_error, transport_error_kind, HttpCacheEvidence, RequestHeaderOptions,
-    TransportClient, TransportErrorKind, DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
+    is_retryable_network_error, transport_error_kind, RequestHeaderOptions, TransportClient,
+    TransportErrorKind, DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
 };
 
 #[derive(Clone, Copy)]
@@ -548,9 +548,14 @@ async fn acquire_page_inner(
             html_key.clone()
         }
     });
-    let lookup = cache_key
-        .as_ref()
-        .map(|key| ctx.page_cache.lookup_for_acquisition(key, now_unix_secs()));
+    let lookup = match cache_key.as_ref() {
+        Some(key) => Some(
+            ctx.page_cache
+                .lookup_for_acquisition_async(key.clone(), now_unix_secs())
+                .await,
+        ),
+        None => None,
+    };
     let compatible = |entry: &CachedPageEntry| {
         entry.replay_allowed(public_only, respect_robots)
             && (source_mode == SourceMode::Literal
@@ -808,11 +813,14 @@ async fn acquire_page_inner(
             _ => {}
         }
     }
-    let evict_stale_revision = || {
+    let evict_stale_revision = async || {
         if let (Some(gen), Some(key), Some(rev)) =
             (cache_gen, cache_key.as_deref(), stale_evict_revision)
         {
-            let _ = ctx.page_cache.evict_if_matches(gen, key, rev);
+            let _ = ctx
+                .page_cache
+                .evict_if_matches_async(gen, key.to_string(), rev)
+                .await;
         }
     };
 
@@ -1138,7 +1146,7 @@ async fn acquire_page_inner(
             if status == 304 && send_validators {
                 if final_url == current_url {
                     if let (Some(stale), Some(key_hex), Some(gen)) =
-                        (stale_entry.as_ref(), cache_key.as_ref(), cache_gen)
+                        (stale_entry.take(), cache_key.as_ref(), cache_gen)
                     {
                         if let Some((refreshed, digest)) = revalidate_cached_page(
                             ctx,
@@ -1147,7 +1155,9 @@ async fn acquire_page_inner(
                             stale,
                             &cache_evidence,
                             expected_sha256.or(probe_pin),
-                        )? {
+                        )
+                        .await?
+                        {
                             let entry_limit = crate::transport::effective_response_body_limit(
                                 crate::transport::BodySizeLimits {
                                     base: max_bytes,
@@ -1258,7 +1268,7 @@ async fn acquire_page_inner(
                             now_unix_secs(),
                         );
                     if !can_store {
-                        evict_stale_revision();
+                        evict_stale_revision().await;
                     }
                     let acquired_sha256 = verify_acquired_digest(
                         fresh_digest.unwrap_or_else(|| sha256_hex(&resp.body)),
@@ -1489,19 +1499,19 @@ async fn acquire_page_inner(
         None
     };
 
-    let record_network_page = |body: Vec<u8>,
-                               fresh_digest: Option<String>,
-                               final_url: String,
-                               extract_base_url: Option<url::Url>,
-                               content_type: Option<String>,
-                               strategy: &str,
-                               parsed,
-                               mirror_metadata: Option<
+    let record_network_page = async |body: Vec<u8>,
+                                     fresh_digest: Option<String>,
+                                     final_url: String,
+                                     extract_base_url: Option<url::Url>,
+                                     content_type: Option<String>,
+                                     strategy: &str,
+                                     parsed,
+                                     mirror_metadata: Option<
         crate::policy::page_cache::MirrorMetadata,
     >,
-                               navigational_links: super::NavigationLinks,
-                               admit_evidence: &crate::transport::HttpCacheEvidence|
-     -> Result<AcquiredPage, FetchError> {
+                                     navigational_links: super::NavigationLinks,
+                                     admit_evidence: &HttpCacheEvidence|
+           -> Result<AcquiredPage, FetchError> {
         let now = now_unix_secs();
         let can_store = !evidence_capture
             && (strategy != "markdown_mirror"
@@ -1516,7 +1526,7 @@ async fn acquire_page_inner(
                 now,
             );
         if !can_store {
-            evict_stale_revision();
+            evict_stale_revision().await;
         }
         let acquired_sha256 = verify_acquired_digest(
             fresh_digest.unwrap_or_else(|| sha256_hex(&body)),
@@ -1531,28 +1541,30 @@ async fn acquire_page_inner(
             && probe_pin.is_none_or(|pin| acquired_sha256.eq_ignore_ascii_case(pin))
         {
             if let (Some(key_hex), Some(gen)) = (cache_key.as_ref(), cache_gen) {
-                let stale = cache_key.as_deref().zip(observed_revision);
-                ctx.page_cache.commit_or_evict(
-                    gen,
-                    key_hex,
-                    stale,
-                    crate::policy::PageCacheStoreInput {
-                        request_url: url_str.to_string(),
-                        final_url: final_url.clone(),
-                        extract_base_url: extract_base_url.as_ref().map(|u| u.to_string()),
-                        navigational_links: (strategy == "markdown_mirror")
-                            .then(|| cache_navigation(&navigational_links)),
-                        status_code: status,
-                        content_type: content_type.clone(),
-                        strategy: strategy.to_string(),
-                        content_outcome: ContentOutcome::Complete,
-                        body: &body,
-                    },
-                    admit_evidence,
-                    now,
-                    &acquired_sha256,
-                    mirror_metadata.clone(),
-                );
+                let stale = cache_key.clone().zip(observed_revision);
+                ctx.page_cache
+                    .commit_or_evict_async(
+                        gen,
+                        key_hex.clone(),
+                        stale,
+                        crate::policy::PageCacheStoreInput {
+                            request_url: url_str.to_string(),
+                            final_url: final_url.clone(),
+                            extract_base_url: extract_base_url.as_ref().map(|u| u.to_string()),
+                            navigational_links: (strategy == "markdown_mirror")
+                                .then(|| cache_navigation(&navigational_links)),
+                            status_code: status,
+                            content_type: content_type.clone(),
+                            strategy: strategy.to_string(),
+                            content_outcome: ContentOutcome::Complete,
+                            body: &body,
+                        },
+                        admit_evidence,
+                        now,
+                        &acquired_sha256,
+                        mirror_metadata.clone(),
+                    )
+                    .await;
             }
         }
         if !evidence_capture && !static_probe && !preserve_browser {
@@ -1602,7 +1614,8 @@ async fn acquire_page_inner(
                     None,
                     Vec::new(),
                     &cache_evidence,
-                );
+                )
+                .await;
             }
 
             let mut fallback = None;
@@ -1686,7 +1699,8 @@ async fn acquire_page_inner(
                         Some(metadata),
                         nav_links,
                         &combined,
-                    )?;
+                    )
+                    .await?;
                     page.cached = mirror.cached;
                     if let (Some((key, gen, revision)), Some(digest)) =
                         (mirror.lookup, page.acquired_sha256.as_deref())
@@ -1698,39 +1712,42 @@ async fn acquire_page_inner(
                                 || !page_cache_url_allowed(ctx, &mirror.url)
                             {
                                 if let Some(rev) = revision {
-                                    let _ = ctx.page_cache.evict_if_matches(gen, &key, rev);
+                                    let _ =
+                                        ctx.page_cache.evict_if_matches_async(gen, key, rev).await;
                                 }
                                 return Ok(page);
                             }
-                            ctx.page_cache.commit_or_evict(
-                                gen,
-                                &key,
-                                revision.map(|rev| (key.as_str(), rev)),
-                                crate::policy::PageCacheStoreInput {
-                                    request_url: mirror.url.to_string(),
-                                    final_url: mirror.url.to_string(),
-                                    extract_base_url: None,
-                                    navigational_links: (self_request && cache_html)
-                                        .then(|| cache_navigation(&page.navigational_links)),
-                                    status_code: 200,
-                                    content_type: mirror.content_type,
-                                    strategy: "markdown_negotiated".into(),
-                                    content_outcome: ContentOutcome::Complete,
-                                    body: &page.body,
-                                },
-                                if self_request {
-                                    &combined
-                                } else {
-                                    &mirror.cache_evidence
-                                },
-                                now_unix_secs(),
-                                digest,
-                                if self_request && cache_html {
-                                    page.mirror_metadata.clone()
-                                } else {
-                                    None
-                                },
-                            );
+                            ctx.page_cache
+                                .commit_or_evict_async(
+                                    gen,
+                                    key.clone(),
+                                    revision.map(|rev| (key, rev)),
+                                    crate::policy::PageCacheStoreInput {
+                                        request_url: mirror.url.to_string(),
+                                        final_url: mirror.url.to_string(),
+                                        extract_base_url: None,
+                                        navigational_links: (self_request && cache_html)
+                                            .then(|| cache_navigation(&page.navigational_links)),
+                                        status_code: 200,
+                                        content_type: mirror.content_type,
+                                        strategy: "markdown_negotiated".into(),
+                                        content_outcome: ContentOutcome::Complete,
+                                        body: &page.body,
+                                    },
+                                    if self_request {
+                                        &combined
+                                    } else {
+                                        &mirror.cache_evidence
+                                    },
+                                    now_unix_secs(),
+                                    digest,
+                                    if self_request && cache_html {
+                                        page.mirror_metadata.clone()
+                                    } else {
+                                        None
+                                    },
+                                )
+                                .await;
                         }
                     }
                     return Ok(page);
@@ -1757,6 +1774,7 @@ async fn acquire_page_inner(
                 Vec::new(),
                 fallback.as_ref().unwrap_or(&cache_evidence),
             )
+            .await
         }
         ResponseClassification::JavaScriptShell { reason } => {
             let mut escalation_failure: Option<(&'static str, String)> = None;

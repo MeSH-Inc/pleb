@@ -1,16 +1,14 @@
 use std::time::Instant;
 
 use super::ensure_public_only_url;
+use crate::calendar::now_unix_secs;
 use crate::context::RuntimeContext;
 use crate::fetch::{
     acquired_digest, parse_http_url, sha256_hex, AcquiredPage, ContentOutcome, FetchError,
 };
-use crate::policy::page_cache::{
-    cache_urls_safe, now_unix_secs, AcceptClass, CachedPageEntry, PublicCaptureRefusal,
-    Refresh304Outcome,
-};
+use crate::http_evidence::{HttpCacheEvidence, PublicCaptureRefusal};
+use crate::policy::page_cache::{cache_urls_safe, AcceptClass, CachedPageEntry, Refresh304Outcome};
 use crate::policy::{RenderMode, SourceMode};
-use crate::transport::HttpCacheEvidence;
 
 pub(super) fn page_cache_url_allowed(ctx: &RuntimeContext, target: &url::Url) -> bool {
     if crate::policy::page_cache::credential_query(target)
@@ -203,23 +201,27 @@ pub(super) fn can_admit_final_urls(
     true
 }
 
-pub(super) fn revalidate_cached_page(
+pub(super) async fn revalidate_cached_page(
     ctx: &RuntimeContext,
     generation: u64,
     key: &str,
-    stale: &CachedPageEntry,
-    evidence: &crate::transport::HttpCacheEvidence,
+    stale: CachedPageEntry,
+    evidence: &HttpCacheEvidence,
     expected_sha256: Option<&str>,
 ) -> Result<Option<(CachedPageEntry, String)>, FetchError> {
     let digest = acquired_digest(&stale.body, expected_sha256);
-    match ctx.page_cache.refresh_on_304_with_admission(
-        generation,
-        key,
-        stale,
-        evidence,
-        now_unix_secs(),
-        digest.is_ok(),
-    ) {
+    match ctx
+        .page_cache
+        .refresh_on_304_with_admission_async(
+            generation,
+            key.to_string(),
+            stale,
+            evidence.clone(),
+            now_unix_secs(),
+            digest.is_ok(),
+        )
+        .await
+    {
         Ok(Refresh304Outcome::Refreshed(entry)) => digest.map(|digest| Some((*entry, digest))),
         Ok(Refresh304Outcome::AdmissionDeclined) => {
             digest.map(|_| unreachable!("refresh declined after a successful digest check"))
