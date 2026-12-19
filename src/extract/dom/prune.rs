@@ -705,10 +705,15 @@ struct UtilitySummary {
 }
 
 // Fold child summaries in postorder. Nested wrappers never rescan their text.
+fn wiki_base_url() -> &'static Url {
+    static BASE: OnceLock<Url> = OnceLock::new();
+    BASE.get_or_init(|| Url::parse("https://example.invalid/wiki/").unwrap())
+}
+
 fn utility_nodes(root: NodeRef<'_>) -> HashSet<NodeId> {
     let mut removed = HashSet::new();
     let mut summaries = HashMap::<NodeId, UtilitySummary>::new();
-    let base = Url::parse("https://example.invalid/wiki/").unwrap();
+    let base = wiki_base_url();
     for (node, el) in root.elements().collect::<Vec<_>>().into_iter().rev() {
         let mut info = UtilitySummary::default();
         for child in node.children() {
@@ -738,6 +743,11 @@ fn utility_nodes(root: NodeRef<'_>) -> HashSet<NodeId> {
             info.outside_text = false;
             info.other_link |= !el
                 .attr("href")
+                .filter(|h| {
+                    h.contains("Help:")
+                        || h.contains("Template:")
+                        || h.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n'))
+                })
                 .and_then(|h| base.join(h).ok())
                 .is_some_and(|u| {
                     matches!(u.scheme(), "http" | "https")
@@ -786,7 +796,7 @@ fn utility_nodes(root: NodeRef<'_>) -> HashSet<NodeId> {
             && !info.rich
             && !info.heading
             && (2..=3).contains(&info.links)
-            && repo_actions(node, &base)
+            && repo_actions(node, base)
         {
             removed.insert(node.id());
         }
@@ -846,7 +856,15 @@ fn repo_actions(node: NodeRef<'_>, base: &Url) -> bool {
         if e.name() != "a" {
             return false;
         }
-        let Some(url) = e.attr("href").and_then(|h| base.join(h).ok()) else {
+        let Some(url) = e
+            .attr("href")
+            .filter(|h| {
+                h.contains("issues/new")
+                    || h.contains(".md")
+                    || h.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n'))
+            })
+            .and_then(|h| base.join(h).ok())
+        else {
             return false;
         };
         let path = url.path();
@@ -1781,8 +1799,9 @@ pub(super) fn prune_dom(
     let mut btn_groups: HashMap<String, Vec<NodeId>> = HashMap::new();
     let mut anchor_groups: HashMap<String, Vec<(NodeId, Option<String>)>> = HashMap::new();
     let mut base_pairs_cache: Option<HashSet<(Cow<'_, str>, Cow<'_, str>)>> = None;
-    hints.comparison_cells = crate::extract::html_markdown::comparison_cells(doc);
-    hints.tex_typesetter = crate::extract::html_markdown::ships_tex_typesetter(doc);
+    let (comparison_cells, tex_typesetter) = crate::extract::html_markdown::scan_render_hints(doc);
+    hints.comparison_cells = comparison_cells;
+    hints.tex_typesetter = tex_typesetter;
     hints.cells.extend(&hints.comparison_cells);
     let mut landmarks = HashMap::new();
     let mut protected_desc_memo: HashMap<NodeId, bool> = HashMap::new();
@@ -2924,16 +2943,18 @@ fn is_heading_permalink_anchor(node: NodeRef<'_>) -> bool {
 
     let has_permalink_class = el.attr("class").is_some_and(|cls| {
         cls.split_whitespace().any(|tok| {
-            matches!(
-                tok.to_ascii_lowercase().as_str(),
-                "headerlink"
-                    | "anchor"
-                    | "anchor-link"
-                    | "heading-anchor"
-                    | "pilcrow"
-                    | "permalink"
-                    | "self-link"
-                    | "section-anchor"
+            eq_any_ci(
+                tok,
+                &[
+                    "headerlink",
+                    "anchor",
+                    "anchor-link",
+                    "heading-anchor",
+                    "pilcrow",
+                    "permalink",
+                    "self-link",
+                    "section-anchor",
+                ],
             )
         })
     });

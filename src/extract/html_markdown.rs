@@ -95,7 +95,11 @@ pub(crate) fn render_pruned_dom_to_markdown(
         captions: &Default::default(),
     };
     let rendered = render_subtree(root, false, false, hooks, opts, &mut seen_hrefs);
-    out.push_str(&rendered);
+    if out.is_empty() {
+        *out = rendered;
+    } else {
+        out.push_str(&rendered);
+    }
 }
 
 enum FrameKind {
@@ -2405,21 +2409,59 @@ fn table_rows<'a>(table: NodeRef<'a>) -> Option<TableRows<'a>> {
     })
 }
 
+/// Single-pass pre-prune scan for plan-comparison cells and TeX typesetter scripts.
+///
+/// The boolean flag is true when the document loads MathJax or KaTeX, whose auto-render pass
+/// typesets raw TeX found between `$…$`, `$$…$$`, `\(…\)` and `\[…\]` in text nodes.
+pub(super) fn scan_render_hints(doc: &super::html_tree::Html) -> (HashSet<NodeId>, bool) {
+    let mut plan_ids: HashSet<&str> = HashSet::new();
+    let mut tex_typesetter = false;
+    let is_tex_named = |s: &str| {
+        crate::contains_ascii_ci(s.as_bytes(), b"mathjax")
+            || crate::contains_ascii_ci(s.as_bytes(), b"katex")
+    };
+
+    for (node, el) in doc.elements() {
+        match el.name() {
+            "label" => {
+                if node.child_elements().next().is_none()
+                    && collapsed_node_text(node).is_some_and(|s| {
+                        s.split(|c: char| !c.is_alphabetic())
+                            .any(|w| w.eq_ignore_ascii_case("plan"))
+                    })
+                {
+                    if let Some(for_id) = el.attr("for") {
+                        plan_ids.insert(for_id);
+                    }
+                }
+            }
+            "script"
+                if !tex_typesetter
+                    && (["src", "id", "type"]
+                        .iter()
+                        .any(|a| el.attr(a).is_some_and(is_tex_named))
+                        || node.text().any(is_tex_named)) =>
+            {
+                tex_typesetter = true;
+            }
+            _ => {}
+        }
+    }
+
+    let cells = if plan_ids.is_empty() {
+        HashSet::new()
+    } else {
+        comparison_cells_for_plan_ids(doc, &plan_ids)
+    };
+    (cells, tex_typesetter)
+}
+
 // A responsive desktop matrix must have a header matching a plan picker.
 // Inspect only direct rows and shallow header labels, even for nested grids.
-pub(super) fn comparison_cells(doc: &super::html_tree::Html) -> HashSet<NodeId> {
-    let plan_ids: HashSet<_> = doc
-        .elements()
-        .filter(|(label, e)| {
-            e.name() == "label"
-                && label.child_elements().next().is_none()
-                && collapsed_node_text(*label).is_some_and(|s| {
-                    s.split(|c: char| !c.is_alphabetic())
-                        .any(|w| w.eq_ignore_ascii_case("plan"))
-                })
-        })
-        .filter_map(|(_, e)| e.attr("for"))
-        .collect();
+fn comparison_cells_for_plan_ids(
+    doc: &super::html_tree::Html,
+    plan_ids: &HashSet<&str>,
+) -> HashSet<NodeId> {
     let pickers: HashSet<Vec<String>> = doc
         .elements()
         .filter(|(_, e)| {
@@ -2762,22 +2804,6 @@ fn append_normalized(output: &mut String, content: &str, is_pre: bool) {
     };
 
     output.push_str(slice);
-}
-
-/// True when the document loads MathJax or KaTeX. Their auto-render pass
-/// typesets raw TeX found between `$…$`, `$$…$$`, `\(…\)` and `\[…\]` in text
-/// nodes, so a static fetch of such a page carries TeX source as text.
-pub(super) fn ships_tex_typesetter(doc: &super::html_tree::Html) -> bool {
-    let named = |s: &str| {
-        s.to_ascii_lowercase().contains("mathjax") || s.to_ascii_lowercase().contains("katex")
-    };
-    doc.elements().any(|(node, el)| {
-        el.name() == "script"
-            && (["src", "id", "type"]
-                .iter()
-                .any(|a| el.attr(a).is_some_and(named))
-                || node.text().any(named))
-    })
 }
 
 /// Byte ranges of TeX math in one text node, delimiters included.

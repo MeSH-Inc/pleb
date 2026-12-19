@@ -1310,12 +1310,10 @@ fn extract_document_parsed_inner(
 
     let doc = parsed.unwrap_or_else(|| ParsedHtml::parse(body));
     let strip_concealed = strips_concealed_unicode(options);
-    let mut title = doc.title();
+    let (mut title, meta, effective_base) = doc.extract_head_and_metadata(page_url);
     if strip_concealed {
         sanitize_title_field(&mut title);
     }
-    let meta = doc.document_metadata();
-    let effective_base = doc.effective_base_url(page_url);
 
     let (raw_content, resources, ui_gates, reveal_capped) = match options.format {
         OutputFormat::Html => {
@@ -1365,6 +1363,7 @@ fn extract_document_parsed_inner(
                         format!("# {heading}\n\n{trimmed_md}")
                     }
                 }
+                _ if trimmed_md.len() == md.len() => md,
                 _ => trimmed_md.to_string(),
             };
             (raw_content, resources, ui_gates, reveal_capped)

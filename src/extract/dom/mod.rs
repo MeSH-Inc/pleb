@@ -213,120 +213,167 @@ impl ParsedHtml {
     /// Extract document provenance (`author`, normalized `published_date`) and structured
     /// paywall declaration (`isAccessibleForFree: false`) from HTML `<meta>` tags and JSON-LD.
     pub fn document_metadata(&self) -> DocumentMetadata {
+        self.scan_head_and_metadata(false, false).1
+    }
+
+    /// Single-pass extraction of `<title>`, `DocumentMetadata` (`<meta>` + JSON-LD), and
+    /// effective base URL (`<base href>`), avoiding repeated full-DOM element scans.
+    pub(crate) fn extract_head_and_metadata(
+        &self,
+        page_url: &Url,
+    ) -> (Option<String>, DocumentMetadata, Url) {
+        let want_base = page_url.as_str() != super::url::OFFLINE_NO_BASE_URL;
+        let (title, meta, base_href) = self.scan_head_and_metadata(true, want_base);
+        let effective_base = base_href
+            .and_then(|href| page_url.join(&href).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .unwrap_or_else(|| page_url.clone());
+        (title, meta, effective_base)
+    }
+
+    fn scan_head_and_metadata(
+        &self,
+        want_title: bool,
+        want_base: bool,
+    ) -> (Option<String>, DocumentMetadata, Option<String>) {
+        let mut title_node: Option<NodeRef<'_>> = None;
+        let mut saw_base_href = false;
+        let mut base_href: Option<String> = None;
+
         let mut citation_authors: Vec<String> = Vec::new();
         let mut meta_authors: Vec<String> = Vec::new();
         let mut meta_date_primary: Option<String> = None;
         let mut meta_date_secondary: Option<String> = None;
 
-        for (_, val) in self.doc.elements() {
-            if val.name() != "meta" {
-                continue;
-            }
-            let Some(raw_content) = val.attr("content").map(str::trim).filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let key_raw = val.attr("name").or_else(|| val.attr("property"));
-            let Some(key) = key_raw.map(|k| k.trim().to_ascii_lowercase()) else {
-                continue;
-            };
-            match key.as_str() {
-                "citation_author" => {
-                    if let Some(author) = normalize_meta_author(raw_content) {
-                        if citation_authors.len() < 4
-                            && !citation_authors
-                                .iter()
-                                .any(|existing| existing.eq_ignore_ascii_case(&author))
-                        {
-                            citation_authors.push(author);
-                        }
-                    }
-                }
-                "author" | "article:author" | "dc.creator" | "dcterms.creator"
-                | "parsely-author" | "byl" => {
-                    if let Some(name) = normalize_meta_author(raw_content) {
-                        if meta_authors.len() < 4
-                            && !meta_authors.iter().any(|v| v.eq_ignore_ascii_case(&name))
-                        {
-                            meta_authors.push(name);
-                        }
-                    }
-                }
-                "article:published_time"
-                | "og:article:published_time"
-                | "citation_publication_date"
-                | "citation_date"
-                | "citation_online_date"
-                | "datepublished"
-                | "publish-date"
-                | "publish_date"
-                | "pubdate"
-                | "dc.date.issued"
-                | "dcterms.issued"
-                | "parsely-pub-date"
-                | "sailthru.date" => {
-                    if let Some(d) = normalize_meta_date(raw_content) {
-                        if meta_date_primary.is_none()
-                            || (is_iso_ymd(&d)
-                                && !meta_date_primary.as_deref().is_some_and(is_iso_ymd))
-                        {
-                            meta_date_primary = Some(d);
-                        }
-                    }
-                }
-                "date" | "dc.date" if meta_date_secondary.is_none() => {
-                    meta_date_secondary = normalize_meta_date(raw_content);
-                }
-                _ => {}
-            }
-        }
-
         let mut ld_person_author: Option<String> = None;
         let mut ld_fallback_author: Option<String> = None;
         let mut ld_date: Option<String> = None;
         let mut is_paid_content = false;
-
         let mut scanned_scripts = 0usize;
-        for (script, script_el) in self.doc.elements() {
-            if script_el.name() != "script" {
-                continue;
-            }
-            let is_ld = script_el.attr("type").is_some_and(|ty| {
-                let t = ty.trim();
-                t.eq_ignore_ascii_case("application/ld+json")
-                    || strip_prefix_ci(t, "application/ld+json;").is_some()
-            });
-            if !is_ld {
-                continue;
-            }
-            scanned_scripts += 1;
-            if scanned_scripts > 16 {
-                break;
-            }
-            let mut raw = String::new();
-            let mut oversized = false;
-            for child in script.children() {
-                if let Node::Text(text) = child.value() {
-                    if raw.len().saturating_add(text.len()) > 256 * 1024 {
-                        oversized = true;
-                        break;
+
+        for (node, val) in self.doc.elements() {
+            match val.name() {
+                "title" if want_title && title_node.is_none() => {
+                    if has_ancestor_tag(node, "head") {
+                        title_node = Some(node);
                     }
-                    raw.push_str(text);
                 }
-            }
-            let trimmed = raw.trim();
-            if oversized || trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                walk_json_ld_metadata(
-                    &val,
-                    0,
-                    &mut ld_person_author,
-                    &mut ld_fallback_author,
-                    &mut ld_date,
-                    &mut is_paid_content,
-                );
+                "base" if want_base && !saw_base_href => {
+                    if let Some(href) = val.attr("href") {
+                        saw_base_href = true;
+                        let trimmed = href.trim();
+                        if !trimmed.is_empty() {
+                            base_href = Some(trimmed.to_string());
+                        }
+                    }
+                }
+                "meta" => {
+                    let Some(raw_content) =
+                        val.attr("content").map(str::trim).filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let Some(key_raw) = val
+                        .attr("name")
+                        .or_else(|| val.attr("property"))
+                        .map(str::trim)
+                    else {
+                        continue;
+                    };
+                    let mut key_buf = [0u8; 32];
+                    if key_raw.is_empty() || key_raw.len() > key_buf.len() {
+                        continue;
+                    }
+                    for (dst, &src) in key_buf.iter_mut().zip(key_raw.as_bytes()) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    match &key_buf[..key_raw.len()] {
+                        b"citation_author" => {
+                            if let Some(author) = normalize_meta_author(raw_content) {
+                                if citation_authors.len() < 4
+                                    && !citation_authors
+                                        .iter()
+                                        .any(|existing| existing.eq_ignore_ascii_case(&author))
+                                {
+                                    citation_authors.push(author);
+                                }
+                            }
+                        }
+                        b"author" | b"article:author" | b"dc.creator" | b"dcterms.creator"
+                        | b"parsely-author" | b"byl" => {
+                            if let Some(name) = normalize_meta_author(raw_content) {
+                                if meta_authors.len() < 4
+                                    && !meta_authors.iter().any(|v| v.eq_ignore_ascii_case(&name))
+                                {
+                                    meta_authors.push(name);
+                                }
+                            }
+                        }
+                        b"article:published_time"
+                        | b"og:article:published_time"
+                        | b"citation_publication_date"
+                        | b"citation_date"
+                        | b"citation_online_date"
+                        | b"datepublished"
+                        | b"publish-date"
+                        | b"publish_date"
+                        | b"pubdate"
+                        | b"dc.date.issued"
+                        | b"dcterms.issued"
+                        | b"parsely-pub-date"
+                        | b"sailthru.date" => {
+                            if let Some(d) = normalize_meta_date(raw_content) {
+                                if meta_date_primary.is_none()
+                                    || (is_iso_ymd(&d)
+                                        && !meta_date_primary.as_deref().is_some_and(is_iso_ymd))
+                                {
+                                    meta_date_primary = Some(d);
+                                }
+                            }
+                        }
+                        b"date" | b"dc.date" if meta_date_secondary.is_none() => {
+                            meta_date_secondary = normalize_meta_date(raw_content);
+                        }
+                        _ => {}
+                    }
+                }
+                "script" if scanned_scripts < 16 => {
+                    let is_ld = val.attr("type").is_some_and(|ty| {
+                        let t = ty.trim();
+                        t.eq_ignore_ascii_case("application/ld+json")
+                            || strip_prefix_ci(t, "application/ld+json;").is_some()
+                    });
+                    if !is_ld {
+                        continue;
+                    }
+                    scanned_scripts += 1;
+                    let mut raw = String::new();
+                    let mut oversized = false;
+                    for child in node.children() {
+                        if let Node::Text(text) = child.value() {
+                            if raw.len().saturating_add(text.len()) > 256 * 1024 {
+                                oversized = true;
+                                break;
+                            }
+                            raw.push_str(text);
+                        }
+                    }
+                    let trimmed = raw.trim();
+                    if oversized || trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                        walk_json_ld_metadata(
+                            &val,
+                            0,
+                            &mut ld_person_author,
+                            &mut ld_fallback_author,
+                            &mut ld_date,
+                            &mut is_paid_content,
+                        );
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -346,11 +393,13 @@ impl ParsedHtml {
             (None, None) => meta_date_secondary,
         };
 
-        DocumentMetadata {
+        let title = title_node.and_then(collapsed_node_text);
+        let meta = DocumentMetadata {
             author,
             published_date,
             is_paid_content,
-        }
+        };
+        (title, meta, base_href)
     }
 
     pub fn base_href(&self) -> Option<String> {
