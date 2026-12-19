@@ -108,15 +108,51 @@ pub(super) struct BoundedWriter {
     limit: usize,
     truncated: bool,
     omission_count: usize,
+    track_outline: bool,
+    outline_notes: HashMap<usize, String>,
 }
 
 impl BoundedWriter {
     fn new(limit: usize) -> Self {
+        Self::new_with_outline(limit, false)
+    }
+
+    fn new_with_outline(limit: usize, track_outline: bool) -> Self {
         Self {
             buf: String::new(),
             limit,
             truncated: false,
             omission_count: 0,
+            track_outline,
+            outline_notes: HashMap::new(),
+        }
+    }
+
+    fn record_outline_note(&mut self, offset: usize, note: String) {
+        if self.track_outline && !note.is_empty() {
+            self.outline_notes.insert(offset, note);
+        }
+    }
+
+    fn insert_str_shifting_notes(&mut self, pos: usize, text: &str) {
+        self.buf.insert_str(pos, text);
+        if self.track_outline && !self.outline_notes.is_empty() && !text.is_empty() {
+            let delta = text.len();
+            let shifted = self
+                .outline_notes
+                .drain()
+                .map(|(k, v)| (if k >= pos { k + delta } else { k }, v))
+                .collect();
+            self.outline_notes = shifted;
+        }
+    }
+
+    fn push_noted_heading(&mut self, line: &str, note: Option<String>) {
+        let offset = self.buf.len();
+        if self.push_line(line) {
+            if let Some(note) = note {
+                self.record_outline_note(offset, note);
+            }
         }
     }
 
@@ -264,10 +300,16 @@ impl BoundedWriter {
         }
     }
 
-    fn push_key_heading(&mut self, hashes: &str, key: &str, is_md: bool) {
+    fn push_key_heading_noted(
+        &mut self,
+        hashes: &str,
+        key: &str,
+        is_md: bool,
+        note: Option<String>,
+    ) {
         if is_md {
             let h = self.escape_md_heading(key, 128);
-            self.push_line(&format!("{hashes} {h}"));
+            self.push_noted_heading(&format!("{hashes} {h}"), note);
             self.push_line("");
         } else {
             let k = self.escape_text_cell(key, 128);
@@ -275,9 +317,9 @@ impl BoundedWriter {
         }
     }
 
-    fn push_summary_header(&mut self, is_md: bool, entries: &[String]) {
+    fn push_summary_header_noted(&mut self, is_md: bool, entries: &[String], note: Option<String>) {
         if is_md {
-            self.push_line("## Summary");
+            self.push_noted_heading("## Summary", note);
             self.push_line("");
             for entry in entries {
                 self.push_line(&format!("- {entry}"));
@@ -2839,7 +2881,8 @@ fn write_json_object(
             break;
         }
         let rendered = render_embedded_html(raw_html, render);
-        w.push_key_heading(&hashes, key, is_md);
+        let note = w.track_outline.then(|| "string (HTML)".to_string());
+        w.push_key_heading_noted(&hashes, key, is_md, note);
         w.push_line(&rendered);
         w.push_line("");
     }
@@ -2848,7 +2891,11 @@ fn write_json_object(
         if w.check_full_before_item() {
             break;
         }
-        w.push_key_heading(&hashes, key, is_md);
+        let note = w
+            .track_outline
+            .then(|| json_value_outline_note(val))
+            .flatten();
+        w.push_key_heading_noted(&hashes, key, is_md, note);
         match val {
             Value::Array(arr) => {
                 if distill {
@@ -2968,11 +3015,13 @@ fn project_json(
         include_images: options.include_images,
         include_links: options.include_links,
     };
-    let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
+    let mut w = BoundedWriter::new_with_outline(MAX_DATA_OUTPUT_BYTES, options.outline && is_md);
 
-    w.push_summary_header(
+    w.push_summary_header_noted(
         is_md,
         &["Format: JSON".into(), format!("Root type: {root_type}")],
+        w.track_outline
+            .then(|| json_root_outline_note(&val, root_type, allow_distill)),
     );
 
     let mut selection = super::AppliedSelection::None;
@@ -3010,7 +3059,8 @@ fn project_json(
             let s = scalar_summary(&val);
             w.push_line("");
             if is_md {
-                w.push_line("## Value");
+                let note = w.track_outline.then(|| root_type.to_string());
+                w.push_noted_heading("## Value", note);
                 w.push_line("");
             } else {
                 w.push_line("[Value]");
@@ -3057,9 +3107,135 @@ fn project_json(
             data_warning(DataFormat::Json, input_too_large, false, w.truncated),
         );
     document.mark_incomplete_if(input_too_large, super::CompletenessFlags::UPSTREAM_CLIPPED);
+    finalize_data_outline(&w, &mut document, &mut selection, options);
     ExtractedDocumentDraft {
         selection,
         ..document.into()
+    }
+}
+
+fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
+fn format_outline_label_preview(labels: &[String], has_more: bool, max_preview: usize) -> String {
+    let mut out: Vec<String> = labels
+        .iter()
+        .take(max_preview)
+        .map(|label| escape_md_cell(label, 48).0)
+        .collect();
+    if has_more || labels.len() > max_preview {
+        out.push("…".to_string());
+    }
+    out.join(", ")
+}
+
+fn json_value_outline_note(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(sub) => Some(format!(
+            "object ({} {})",
+            sub.len(),
+            plural(sub.len(), "key", "keys")
+        )),
+        Value::Array(arr) => {
+            let unit = plural(arr.len(), "item", "items");
+            if !arr.is_empty() && arr.iter().all(Value::is_object) {
+                let objs: Vec<&serde_json::Map<String, Value>> =
+                    arr.iter().filter_map(Value::as_object).collect();
+                let (cols, wide) = collect_object_columns(&objs);
+                if !cols.is_empty() {
+                    return Some(format!(
+                        "array ({} {unit}; cols: {})",
+                        arr.len(),
+                        format_outline_label_preview(&cols, wide, 6)
+                    ));
+                }
+            }
+            Some(format!("array ({} {unit})", arr.len()))
+        }
+        _ => None,
+    }
+}
+
+fn json_root_outline_note(val: &Value, root_type: &str, distill: bool) -> String {
+    match val {
+        Value::Object(map) => {
+            if let Some((container_key, arr)) = detect_single_array_envelope(map) {
+                let key = escape_md_cell(container_key, 48).0;
+                let unit = plural(arr.len(), "item", "items");
+                let meta_keys: Vec<String> = map
+                    .keys()
+                    .filter(|k| k.as_str() != container_key)
+                    .cloned()
+                    .collect();
+                if !meta_keys.is_empty() {
+                    return format!(
+                        "JSON object, {key} ({} {unit}; meta: {})",
+                        arr.len(),
+                        format_outline_label_preview(&meta_keys, false, 4)
+                    );
+                }
+                return format!("JSON object, {key} ({} {unit})", arr.len());
+            }
+            let scalar_keys: Vec<String> = map
+                .iter()
+                .take(MAX_DATA_TOP_KEYS)
+                .filter(|(_, v)| {
+                    if distill {
+                        if let Value::String(s) = v {
+                            if looks_like_embedded_html(s) {
+                                return false;
+                            }
+                        }
+                    }
+                    is_scalar(v)
+                        || matches!(v, Value::Array(a) if a.len() <= 8 && a.iter().all(is_scalar))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            let key_unit = plural(map.len(), "key", "keys");
+            if !scalar_keys.is_empty() {
+                format!(
+                    "JSON object, {} {key_unit} (scalars: {})",
+                    map.len(),
+                    format_outline_label_preview(&scalar_keys, false, 6)
+                )
+            } else {
+                format!("JSON object, {} {key_unit}", map.len())
+            }
+        }
+        Value::Array(arr) => format!(
+            "JSON array ({} {})",
+            arr.len(),
+            plural(arr.len(), "item", "items")
+        ),
+        _ => format!("JSON {root_type}"),
+    }
+}
+
+fn finalize_data_outline(
+    w: &BoundedWriter,
+    document: &mut ExtractedDocument,
+    selection: &mut super::AppliedSelection,
+    options: &ExtractOptions,
+) {
+    if options.outline
+        && options.format == OutputFormat::Markdown
+        && matches!(selection, super::AppliedSelection::None)
+    {
+        let outline = super::focus::extract_outline_with_notes(&document.content, &w.outline_notes);
+        document.content = outline.content;
+        if let Some(ow) = outline.warning {
+            document.warning = Some(match document.warning.take() {
+                Some(prev) => format!("{prev}; {ow}"),
+                None => ow,
+            });
+        }
+        *selection = super::AppliedSelection::Outline;
     }
 }
 
@@ -3157,6 +3333,25 @@ fn project_json_array(
     };
 
     let summary_at = w.len();
+    let records_note = (w.track_outline && is_md).then(|| {
+        let unit = plural(arr.len(), "item", "items");
+        let (outline_cols, outline_wide) = if !cols.is_empty() {
+            (cols.clone(), wide)
+        } else if all_objects {
+            collect_object_columns(&obj_refs)
+        } else {
+            (Vec::new(), false)
+        };
+        if !outline_cols.is_empty() {
+            format!(
+                "{} {unit}; cols: {}",
+                arr.len(),
+                format_outline_label_preview(&outline_cols, outline_wide, 8)
+            )
+        } else {
+            format!("{} {unit}", arr.len())
+        }
+    });
     if let Some((map, container_key)) = envelope {
         let escaped_key = w.escape_cell(container_key, 128, is_md);
         let prefix = if is_md { "- " } else { "" };
@@ -3167,7 +3362,7 @@ fn project_json_array(
         write_envelope_metadata(w, map, container_key, is_md);
         w.push_line("");
         if is_md {
-            w.push_line("## Records");
+            w.push_noted_heading("## Records", records_note);
             w.push_line("");
         }
     } else if is_md {
@@ -3182,7 +3377,7 @@ fn project_json_array(
             w.push_line(&format!("- Columns: {}{}", preview.join(", "), extra));
         }
         w.push_line("");
-        w.push_line("## Records");
+        w.push_noted_heading("## Records", records_note);
         w.push_line("");
     } else {
         w.push_line(&format!("Items: {}", arr.len()));
@@ -3238,7 +3433,7 @@ fn project_json_array(
         && (!matched || (budget >= 512 && w.len() + summary.len() <= budget))
         && w.len() + summary.len() <= MAX_DATA_OUTPUT_BYTES
     {
-        w.buf.insert_str(summary_at, &summary);
+        w.insert_str_shifting_notes(summary_at, &summary);
     }
     selection
 }
@@ -3794,15 +3989,39 @@ fn project_ndjson(
     }
 
     let is_md = options.format == OutputFormat::Markdown;
-    let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
+    let mut w = BoundedWriter::new_with_outline(MAX_DATA_OUTPUT_BYTES, options.outline && is_md);
     let mut summary = vec!["Format: NDJSON".into(), format!("Lines: {total_lines}")];
     if bad_lines > 0 {
         summary.push(format!("Malformed lines skipped: {bad_lines}"));
     }
-    w.push_summary_header(is_md, &summary);
+    let summary_note = w.track_outline.then(|| {
+        let unit = plural(total_lines, "line", "lines");
+        if bad_lines > 0 {
+            format!("NDJSON, {total_lines} {unit} ({bad_lines} malformed)")
+        } else {
+            format!("NDJSON, {total_lines} {unit}")
+        }
+    });
+    w.push_summary_header_noted(is_md, &summary, summary_note);
     w.push_line("");
+    let ndjson_all_objects = !parsed.is_empty() && parsed.iter().all(Value::is_object);
     if is_md {
-        w.push_line("## Records");
+        let records_note = w.track_outline.then(|| {
+            let unit = plural(total_lines, "line", "lines");
+            if ndjson_all_objects {
+                let objs: Vec<&serde_json::Map<String, Value>> =
+                    parsed.iter().filter_map(Value::as_object).collect();
+                let (cols, wide) = collect_object_columns(&objs);
+                if !cols.is_empty() {
+                    return format!(
+                        "{total_lines} {unit}; cols: {}",
+                        format_outline_label_preview(&cols, wide, 8)
+                    );
+                }
+            }
+            format!("{total_lines} {unit}")
+        });
+        w.push_noted_heading("## Records", records_note);
         w.push_line("");
     }
 
@@ -3811,7 +4030,6 @@ fn project_ndjson(
     if !has_value_hits {
         focus.hits = key_hits;
     }
-    let ndjson_all_objects = !parsed.is_empty() && parsed.iter().all(Value::is_object);
     let precomputed_cols = (options.focus.is_some()
         && options.scope != ExtractionScope::Full
         && ndjson_all_objects
@@ -3895,6 +4113,8 @@ fn project_ndjson(
         total_lines > MAX_DATA_TABLE_ROWS,
         super::CompletenessFlags::ROW_CAP_TRUNCATED,
     );
+    let mut selection = selection;
+    finalize_data_outline(&w, &mut document, &mut selection, options);
     ExtractedDocumentDraft {
         selection,
         ..document.into()
@@ -4294,16 +4514,25 @@ fn project_delimited(
     }
 
     let is_md = options.format == OutputFormat::Markdown;
-    let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
+    let mut w = BoundedWriter::new_with_outline(MAX_DATA_OUTPUT_BYTES, options.outline && is_md);
     let wide = total_cols > MAX_DATA_TABLE_COLS;
 
-    w.push_summary_header(
+    let summary_note = w.track_outline.then(|| {
+        format!(
+            "{}, {total_rows} {}, {total_cols} {}",
+            format.label(),
+            plural(total_rows, "row", "rows"),
+            plural(total_cols, "col", "cols")
+        )
+    });
+    w.push_summary_header_noted(
         is_md,
         &[
             format!("Format: {}", format.label()),
             format!("Columns: {total_cols}"),
             format!("Rows: {total_rows}"),
         ],
+        summary_note,
     );
     w.push_line("");
 
@@ -4367,9 +4596,23 @@ fn project_delimited(
         && rows.first().is_some_and(|row| {
             row.iter().chain(&headers).map(String::len).sum::<usize>() > row_budget
         });
+    let rows_cols_note = (w.track_outline && is_md).then(|| {
+        let row_unit = plural(total_rows, "row", "rows");
+        if headers.is_empty() {
+            format!("{total_rows} {row_unit}")
+        } else {
+            format!(
+                "{total_rows} {row_unit}; cols: {}",
+                format_outline_label_preview(&headers, total_cols > headers.len(), 8)
+            )
+        }
+    });
     if wide || large_row {
         if is_md && !matched {
-            w.push_line("## Schema");
+            let schema_note = w
+                .track_outline
+                .then(|| format!("{total_cols} {}", plural(total_cols, "column", "columns")));
+            w.push_noted_heading("## Schema", schema_note);
             w.push_line("");
             for (idx, col) in headers.iter().take(MAX_DATA_TOP_KEYS).enumerate() {
                 if w.check_full_before_item() {
@@ -4381,7 +4624,7 @@ fn project_delimited(
             w.push_line("");
         }
         if is_md {
-            w.push_line("## Records");
+            w.push_noted_heading("## Records", rows_cols_note);
             w.push_line("");
         }
         let records: Vec<Vec<(String, String)>> = rows
@@ -4412,7 +4655,7 @@ fn project_delimited(
         write_vertical_records(&mut w, &records, displayed_total, 3, is_md);
     } else {
         if is_md {
-            w.push_line("## Table");
+            w.push_noted_heading("## Table", rows_cols_note);
             w.push_line("");
         }
         write_table(&mut w, &headers, &rows, displayed_total, is_md);
@@ -4453,6 +4696,8 @@ fn project_delimited(
         total_rows > MAX_DATA_TABLE_ROWS,
         super::CompletenessFlags::ROW_CAP_TRUNCATED,
     );
+    let mut selection = selection;
+    finalize_data_outline(&w, &mut document, &mut selection, options);
     ExtractedDocumentDraft {
         selection,
         ..document.into()
@@ -7261,4 +7506,210 @@ fn round10_json_and_ndjson_find_preserves_numeric_spellings_for_substring_querie
             );
         }
     }
+}
+
+#[test]
+fn enriched_outline_surfaces_shapes_and_round_trips_section_handles() {
+    let url = ::url::Url::parse("https://api.example.org/data").unwrap();
+    let outline_opts = ExtractOptions {
+        outline: true,
+        ..Default::default()
+    };
+
+    // 1. JSON object with scalars, embedded HTML, array of objects, and nested object.
+    let obj_body = serde_json::json!({
+        "status": "ok",
+        "version": 2,
+        "notes": "<p>Release <strong>notes</strong></p>",
+        "users": [
+            {"id": 1, "name": "Ada", "role": "admin"},
+            {"id": 2, "name": "Grace", "role": "editor"}
+        ],
+        "config": {
+            "timeout_ms": 5000,
+            "limits": {"max": 100, "burst": 20}
+        }
+    })
+    .to_string();
+    let obj_outline =
+        super::extract_document(&obj_body, &url, Some("application/json"), &outline_opts).unwrap();
+    assert!(
+        obj_outline
+            .content
+            .contains("- ## Summary — JSON object, 5 keys (scalars: status, version) (")
+            && obj_outline.content.contains(") [#1]"),
+        "{}",
+        obj_outline.content
+    );
+    assert!(
+        obj_outline.content.contains("- ## notes — string (HTML) (")
+            && obj_outline
+                .content
+                .contains("- ## users — array (2 items; cols: id, name, role) (")
+            && obj_outline
+                .content
+                .contains("- ## config — object (2 keys) (")
+            && obj_outline
+                .content
+                .contains("  - ### limits — object (2 keys) ("),
+        "{}",
+        obj_outline.content
+    );
+    // Every printed [#N] handle must select its exact heading via --section.
+    for line in obj_outline.content.lines() {
+        let selector = line
+            .rsplit_once('[')
+            .and_then(|(_, rest)| rest.strip_suffix(']'))
+            .expect("outline line must end with [#N]");
+        let heading_label = line
+            .split_once('#')
+            .map(|(_, rest)| rest.trim_start_matches('#').trim())
+            .and_then(|s| s.split(" — ").next().or_else(|| s.split(" (").next()))
+            .unwrap();
+        let sec = super::extract_document(
+            &obj_body,
+            &url,
+            Some("application/json"),
+            &ExtractOptions {
+                sections: vec![selector.to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            sec.warning.is_none() && sec.content.contains(heading_label),
+            "selector {selector} failed to select {heading_label:?}: {:?}",
+            sec
+        );
+    }
+
+    // 2. Top-level JSON array and single-array envelope.
+    let arr_body = serde_json::json!([
+        {"id": 1, "sku": "A1", "price": 10},
+        {"id": 2, "sku": "B2", "price": 20}
+    ])
+    .to_string();
+    let arr_outline =
+        super::extract_document(&arr_body, &url, Some("application/json"), &outline_opts).unwrap();
+    assert!(
+        arr_outline
+            .content
+            .contains("- ## Summary — JSON array (2 items) (")
+            && arr_outline
+                .content
+                .contains("- ## Records — 2 items; cols: id, price, sku (")
+            && arr_outline.content.contains("[#2]"),
+        "{}",
+        arr_outline.content
+    );
+    let arr_records = super::extract_document(
+        &arr_body,
+        &url,
+        Some("application/json"),
+        &ExtractOptions {
+            sections: vec!["#2".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        arr_records.content.starts_with("## Records") && arr_records.content.contains("A1"),
+        "{}",
+        arr_records.content
+    );
+
+    let env_body = serde_json::json!({
+        "total": 2,
+        "next_cursor": "abc",
+        "items": [
+            {"id": 1, "title": "First"},
+            {"id": 2, "title": "Second"}
+        ]
+    })
+    .to_string();
+    let env_outline =
+        super::extract_document(&env_body, &url, Some("application/json"), &outline_opts).unwrap();
+    assert!(
+        env_outline
+            .content
+            .contains("JSON object, items (2 items; meta:")
+            && env_outline
+                .content
+                .contains("- ## Records — 2 items; cols: id, title ("),
+        "{}",
+        env_outline.content
+    );
+
+    // 3. NDJSON with object lines + malformed line.
+    let ndjson_body = "{\"id\":1,\"host\":\"a\"}\nnot-json\n{\"id\":2,\"host\":\"b\"}\n";
+    let ndjson_outline = super::extract_document(
+        ndjson_body,
+        &url,
+        Some("application/x-ndjson"),
+        &outline_opts,
+    )
+    .unwrap();
+    assert!(
+        ndjson_outline
+            .content
+            .contains("- ## Summary — NDJSON, 3 lines (1 malformed) (")
+            && ndjson_outline
+                .content
+                .contains("- ## Records — 3 lines; cols: host, id ("),
+        "{}",
+        ndjson_outline.content
+    );
+
+    // 4. Narrow CSV and wide TSV.
+    let csv_body = "city,temp_c,humidity\nTokyo,22,60\nOsaka,24,55\n";
+    let csv_outline =
+        super::extract_document(csv_body, &url, Some("text/csv"), &outline_opts).unwrap();
+    assert!(
+        csv_outline
+            .content
+            .contains("- ## Summary — CSV, 2 rows, 3 cols (")
+            && csv_outline
+                .content
+                .contains("- ## Table — 2 rows; cols: city, temp_c, humidity (")
+            && csv_outline.content.contains("[#2]"),
+        "{}",
+        csv_outline.content
+    );
+    let csv_table = super::extract_document(
+        csv_body,
+        &url,
+        Some("text/csv"),
+        &ExtractOptions {
+            sections: vec!["#2".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        csv_table.content.starts_with("## Table") && csv_table.content.contains("Tokyo"),
+        "{}",
+        csv_table.content
+    );
+
+    let wide_headers: Vec<String> = (1..=35).map(|i| format!("c{i}")).collect();
+    let wide_vals: Vec<String> = (1..=35).map(|i| format!("v{i}")).collect();
+    let wide_tsv = format!("{}\n{}\n", wide_headers.join("\t"), wide_vals.join("\t"));
+    let tsv_outline = super::extract_document(
+        &wide_tsv,
+        &url,
+        Some("text/tab-separated-values"),
+        &outline_opts,
+    )
+    .unwrap();
+    assert!(
+        tsv_outline
+            .content
+            .contains("- ## Summary — TSV, 1 row, 35 cols (")
+            && tsv_outline.content.contains("- ## Schema — 35 columns (")
+            && tsv_outline
+                .content
+                .contains("- ## Records — 1 row; cols: c1, c2, c3, c4, c5, c6, c7, c8, … ("),
+        "{}",
+        tsv_outline.content
+    );
 }

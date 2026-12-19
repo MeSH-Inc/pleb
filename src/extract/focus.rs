@@ -30,6 +30,7 @@ struct SectionBlock<'a> {
     heading: Cow<'a, str>,
     level: u8,
     body: Cow<'a, str>,
+    start: usize,
 }
 
 /// Result of extracting exact Markdown sections matching a heading selector.
@@ -84,13 +85,22 @@ fn omitted_heading(markdown: &str, missing: &[String], absent: &[String]) -> Opt
 /// Build a compact indented Markdown heading outline with subtree byte sizes so callers can
 /// follow up directly with `--section "<heading>"` or `--focus "<query>"`.
 pub fn extract_outline(markdown: &str) -> OutlineResult {
+    extract_outline_with_notes(markdown, &HashMap::new())
+}
+
+/// Build an outline identical to [`extract_outline`], optionally annotating headings whose
+/// starting byte offset in `markdown` appears in `notes`.
+pub(super) fn extract_outline_with_notes(
+    markdown: &str,
+    notes: &HashMap<usize, String>,
+) -> OutlineResult {
     let (_, sections) = split_sections(markdown);
-    let entries: Vec<(usize, u8, String)> = sections
+    let entries: Vec<(usize, u8, String, usize)> = sections
         .iter()
         .enumerate()
         .filter_map(|(idx, sec)| {
             let label = normalize_heading_label(&sec.heading);
-            (!label.is_empty()).then_some((idx, sec.level, label))
+            (!label.is_empty()).then_some((idx, sec.level, label, sec.start))
         })
         .collect();
 
@@ -105,12 +115,12 @@ pub fn extract_outline(markdown: &str) -> OutlineResult {
         };
     }
 
-    let min_level = entries.iter().map(|(_, lvl, _)| *lvl).min().unwrap_or(1);
+    let min_level = entries.iter().map(|(_, lvl, _, _)| *lvl).min().unwrap_or(1);
     // Literal headings win over index selectors. Pad colliding numbers so
     // the printed selector still selects this exact subtree.
     let numeric: BTreeSet<_> = entries
         .iter()
-        .filter_map(|(_, _, label)| {
+        .filter_map(|(_, _, label, _)| {
             label
                 .bytes()
                 .all(|b| b.is_ascii_digit())
@@ -118,15 +128,22 @@ pub fn extract_outline(markdown: &str) -> OutlineResult {
         })
         .collect();
     let mut lines = Vec::with_capacity(entries.len());
-    for (idx, level, label) in &entries {
+    for (idx, level, label, start) in &entries {
         let selector = heading_selector(*idx, |n| numeric.contains(n));
         let subtree_bytes = section_subtree_bytes(&sections, *idx);
         let indent = "  ".repeat(usize::from(level.saturating_sub(min_level)));
         let hashes = "#".repeat(usize::from(*level));
-        lines.push(format!(
-            "{indent}- {hashes} {label} ({}) [{selector}]",
-            format_byte_size(subtree_bytes)
-        ));
+        let size = format_byte_size(subtree_bytes);
+        match notes.get(start).filter(|n| !n.is_empty()) {
+            Some(note) => {
+                lines.push(format!(
+                    "{indent}- {hashes} {label} — {note} ({size}) [{selector}]"
+                ));
+            }
+            None => {
+                lines.push(format!("{indent}- {hashes} {label} ({size}) [{selector}]"));
+            }
+        }
     }
 
     OutlineResult {
@@ -813,6 +830,7 @@ pub(super) fn focused_projection_with_source(
                 heading: Cow::Borrowed(""),
                 level: 1,
                 body: Cow::Borrowed(&preamble),
+                start: 0,
             },
         );
     }
@@ -4983,6 +5001,7 @@ fn split_sections(markdown: &str) -> (Cow<'_, str>, Vec<SectionBlock<'_>>) {
             heading: display,
             level: heading.level,
             body: section_text(&markdown[heading.end..end], heading.comment_open),
+            start: heading.start,
         });
     }
     (section_text(&markdown[..preamble_end], false), sections)
@@ -5827,6 +5846,7 @@ fn sparse_scores_scale_with_actual_matches() {
             heading: Cow::Borrowed(heading),
             level: 1,
             body: Cow::Borrowed(""),
+            start: 0,
         })
         .collect();
     let index = QueryTermIndex::new(&terms);

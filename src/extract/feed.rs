@@ -63,7 +63,7 @@ fn extract_feed_inner(
     };
     match parsed {
         Some(_) if passthrough => literal(CompletenessFlags::empty()),
-        Some(feed) => Some(render_parsed_feed(feed, page_url, options).into()),
+        Some(feed) => Some(render_parsed_feed(feed, page_url, options)),
         None if fallback_plain => literal(CompletenessFlags::MALFORMED_RECORD),
         None => None,
     }
@@ -112,7 +112,7 @@ fn render_parsed_feed(
     feed: ParsedFeed,
     page_url: &Url,
     options: &ExtractOptions,
-) -> ExtractedDocument {
+) -> ExtractedDocumentDraft {
     let inner = options.without_projection_or_slice();
     let budget = if options.focus.is_none()
         && options.find.is_none()
@@ -130,12 +130,15 @@ fn render_parsed_feed(
         OutputFormat::Markdown | OutputFormat::Text
     ));
     let markdown = options.format == OutputFormat::Markdown;
+    let build_outline = options.outline && markdown;
     // Fragments are compacted separately so adjacent equal entry titles survive.
     let (parts, omitted_flags) =
         render_feed_parts(&feed, page_url, &inner, options.find.as_deref(), markdown);
     let header = parts.len() - feed.items.len();
     let mut rendered = String::new();
     let mut ends = Vec::new();
+    let mut outline_notes = std::collections::HashMap::new();
+    let mut title_start = None;
     let mut clipped = false;
     let mut blocked = None;
     let mut shown = 0;
@@ -154,12 +157,32 @@ fn render_parsed_feed(
             }
             break;
         }
+        let part_start = rendered.len() + separator.len();
         rendered.push_str(separator);
         rendered.push_str(&part);
         ends.push(FeedBoundary {
             end: rendered.len(),
             next_offset: Some(rendered.len()),
         });
+        if build_outline {
+            if i == 0 && feed.title.is_some() {
+                title_start = Some(part_start);
+            } else if i >= header {
+                if let Some(published) = feed.items[i - header].published.as_deref() {
+                    let mut clean = published.to_string();
+                    if super::strips_concealed_unicode(options) {
+                        super::strip_concealed_unicode(&mut clean);
+                    }
+                    let clean = super::sanitize_collapsed_text(&clean, 64);
+                    if !clean.is_empty() {
+                        outline_notes.insert(
+                            part_start,
+                            super::escape_md_link_brackets(&clean).into_owned(),
+                        );
+                    }
+                }
+            }
+        }
         shown += usize::from(i >= header);
     }
     let resume = (clipped && blocked.is_none() && !rendered.is_empty()).then_some(rendered.len());
@@ -195,15 +218,40 @@ fn render_parsed_feed(
     });
     // An explicit entry cap is an intentional selection. A byte cut still
     // warrants a warning, even if the user also supplied an entry cap.
-    let warning = warning.filter(|_| clipped || options.max_entries.is_none());
+    let mut warning = warning.filter(|_| clipped || options.max_entries.is_none());
+    let selection = if build_outline {
+        if let Some(start) = title_start {
+            let unit = if total == 1 { "entry" } else { "entries" };
+            let note = if shown < total {
+                format!("feed, {shown} of {total} {unit}")
+            } else {
+                format!("feed, {total} {unit}")
+            };
+            outline_notes.insert(start, note);
+        }
+        let outline = super::focus::extract_outline_with_notes(&rendered, &outline_notes);
+        rendered = outline.content;
+        if let Some(outline_warn) = outline.warning {
+            warning = Some(match warning {
+                Some(prev) => format!("{prev}; {outline_warn}"),
+                None => outline_warn,
+            });
+        }
+        super::AppliedSelection::Outline
+    } else {
+        super::AppliedSelection::None
+    };
     let mut doc = ExtractedDocument::plain(feed.title, rendered, truncated).with_warning(warning);
     doc.mark_incomplete_if(feed.incomplete, CompletenessFlags::MALFORMED_RECORD);
     doc.mark_incomplete(omitted_flags);
-    if !options.outline {
+    if !build_outline {
         doc.feed_ends = Some(ends);
         doc.next_offset = resume;
     }
-    doc
+    ExtractedDocumentDraft {
+        selection,
+        ..doc.into()
+    }
 }
 
 fn oversized_part(minimum: usize) -> String {
@@ -3016,4 +3064,132 @@ fn round10_untyped_atom_text_constructs_default_to_plain_per_rfc4287() {
             html_found.content
         );
     }
+}
+
+#[test]
+fn feed_outline_surfaces_entry_dates_and_preserves_section_handles() {
+    let url = Url::parse("https://blog.example.com/feed.xml").unwrap();
+    let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>Engineering Notes</title>
+  <item>
+    <title>Release 2.0</title>
+    <link>https://blog.example.com/posts/2-0</link>
+    <pubDate>2026-03-15</pubDate>
+    <description><![CDATA[<h3>Highlights</h3><p>Faster cold start.</p>]]></description>
+  </item>
+  <item>
+    <title>Undated Post</title>
+    <link>https://blog.example.com/posts/undated</link>
+    <description>Brief summary.</description>
+  </item>
+</channel></rss>"#;
+
+    let outline = super::extract_document(
+        rss,
+        &url,
+        Some("application/rss+xml"),
+        &ExtractOptions {
+            outline: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        outline
+            .content
+            .contains("- # Engineering Notes — feed, 2 entries (")
+            && outline.content.contains("[#1]"),
+        "{}",
+        outline.content
+    );
+    assert!(
+        outline
+            .content
+            .contains("  - ## Release 2.0 — 2026-03-15 (")
+            && outline.content.contains("[#2]"),
+        "{}",
+        outline.content
+    );
+    assert!(
+        outline.content.contains("##### Highlights (")
+            && !outline.content.contains("Highlights — 2026-03-15"),
+        "embedded entry subheadings must keep clean outline without stealing entry date: {}",
+        outline.content
+    );
+    assert!(
+        outline.content.contains("  - ## Undated Post (")
+            && !outline.content.contains("Undated Post —"),
+        "entries without dates should omit the em-dash note: {}",
+        outline.content
+    );
+
+    // Every [#N] selector in the feed outline must round-trip cleanly with --section.
+    let sec2 = super::extract_document(
+        rss,
+        &url,
+        Some("application/rss+xml"),
+        &ExtractOptions {
+            sections: vec!["#2".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        sec2.warning.is_none()
+            && sec2.content.contains("Release 2.0")
+            && sec2.content.contains("Faster cold start."),
+        "{sec2:?}"
+    );
+    let sec4 = super::extract_document(
+        rss,
+        &url,
+        Some("application/rss+xml"),
+        &ExtractOptions {
+            sections: vec!["#4".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        sec4.warning.is_none()
+            && sec4.content.contains("Undated Post")
+            && sec4.content.contains("Brief summary."),
+        "{sec4:?}"
+    );
+
+    // JSON Feed 1.1 also surfaces dates inline.
+    let json_feed = serde_json::json!({
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Status Feed",
+        "items": [
+            {
+                "id": "1",
+                "title": "Incident Resolved",
+                "date_published": "2026-04-01T12:00:00Z",
+                "content_text": "All systems operational."
+            }
+        ]
+    })
+    .to_string();
+    let jf_outline = super::extract_document(
+        &json_feed,
+        &url,
+        Some("application/feed+json"),
+        &ExtractOptions {
+            outline: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        jf_outline
+            .content
+            .contains("- # Status Feed — feed, 1 entry (")
+            && jf_outline
+                .content
+                .contains("  - ## Incident Resolved — 2026-04-01T12:00:00Z ("),
+        "{}",
+        jf_outline.content
+    );
 }
