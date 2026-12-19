@@ -44,7 +44,7 @@ See [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-set
 
 For a question that needs a source passage, `pleb_search` accepts `read_bytes` on structured MCP clients. Send `{"query":"refund window v3.2","site":"example.org/manual","limit":2,"read_bytes":1600}` to search and read up to two public pages in one call. Check each passage against its URL, digest and edition. Omit `read_bytes` for links and snippets.
 
-If your MCP client reads `structuredContent`, pass `"compact": true` on fetch, extract, crawl, map or search to skip repeated prose. See [compact MCP replies](README-FULL.md#compact-mcp-replies) for evidence fields and wire limits.
+MCP sessions that negotiate `2025-06-18` or `2025-11-25` emit non-redundant structured replies by default: clean bodies in `content[i].text` paired 1:1 with lean `structuredContent` metadata (and `content: []` for link-only search and map). See [structured MCP replies](README-FULL.md#structured-mcp-replies) for evidence fields and wire limits.
 
 Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown on stderr. Use `--source literal` for live HTML and UI gates. CLI JSON errors include a recovery `hint`. An ordinary HTTP 429 can report `rate_limited`. Stop and respect the site's retry interval. Active verification pages report `bot_challenge` and receive no retry.
 

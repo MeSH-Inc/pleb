@@ -269,13 +269,6 @@
         "additionalProperties": false,
         "description": "Crawl same-origin pages.",
         "properties": {
-          "compact": {
-            "description": "Concise structured output.\n\nRequires structured output (MCP 2025-06-18 or newer). Each passage appears once.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
           "depth": {
             "default": 2,
             "description": "Link depth.",
@@ -685,64 +678,8 @@
               ],
               "type": "object"
             },
-            "FindMatch": {
+            "McpCrawl": {
               "properties": {
-                "section": {
-                  "type": "string"
-                },
-                "snippet": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "snippet"
-              ],
-              "type": "object"
-            },
-            "FindResult": {
-              "properties": {
-                "certified_absent": {
-                  "type": "boolean"
-                },
-                "checked_scope": {
-                  "type": "string"
-                },
-                "complete": {
-                  "type": "boolean"
-                },
-                "digest": {
-                  "pattern": "^[0-9a-f]{64}$",
-                  "type": "string"
-                },
-                "expanded": {
-                  "type": "boolean"
-                },
-                "matches": {
-                  "items": {
-                    "$ref": "#/$defs/FindMatch"
-                  },
-                  "minItems": 1,
-                  "type": "array"
-                },
-                "total_matches": {
-                  "minimum": 0,
-                  "type": "integer"
-                }
-              },
-              "required": [
-                "certified_absent",
-                "checked_scope",
-                "complete",
-                "expanded",
-                "total_matches"
-              ],
-              "type": "object"
-            },
-            "McpCompactCrawl": {
-              "properties": {
-                "compact": {
-                  "const": true
-                },
                 "document_leaves": {
                   "items": {
                     "$ref": "#/$defs/DiscoveredDocumentLeaf"
@@ -757,7 +694,7 @@
                 },
                 "pages": {
                   "items": {
-                    "$ref": "#/$defs/McpCompactPage"
+                    "$ref": "#/$defs/McpCrawlPage"
                   },
                   "type": "array"
                 },
@@ -804,207 +741,10 @@
                 }
               },
               "required": [
-                "compact",
                 "document_leaves",
                 "failed_pages",
                 "pages",
                 "pages_attempted",
-                "seed_url",
-                "stop_reason",
-                "truncated"
-              ],
-              "type": "object"
-            },
-            "McpCompactPage": {
-              "properties": {
-                "acquired_sha256": {
-                  "pattern": "^[0-9a-f]{64}$",
-                  "type": "string"
-                },
-                "alias_urls": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "author": {
-                  "type": "string"
-                },
-                "cached": {
-                  "const": true
-                },
-                "content_outcome": {
-                  "$ref": "#/$defs/ContentOutcome"
-                },
-                "content_type": {
-                  "type": "string"
-                },
-                "depth": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "escalated": {
-                  "const": true
-                },
-                "final_url": {
-                  "type": "string"
-                },
-                "find_result": {
-                  "$ref": "#/$defs/FindResult"
-                },
-                "focus_outcome": {
-                  "enum": [
-                    "ranked",
-                    "missing_literal",
-                    "no_match"
-                  ]
-                },
-                "focus_section": {
-                  "pattern": "^#0*[1-9][0-9]*$",
-                  "type": "string"
-                },
-                "next_offset": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "omitted_headers": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "omitted_resources": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "omitted_ui_gates": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "published_date": {
-                  "type": "string"
-                },
-                "representation_url": {
-                  "type": "string"
-                },
-                "requested_url": {
-                  "type": "string"
-                },
-                "resources": {
-                  "items": {
-                    "$ref": "#/$defs/ResourceDescriptor"
-                  },
-                  "type": "array"
-                },
-                "sections": {
-                  "items": {
-                    "$ref": "#/$defs/SectionMatch"
-                  },
-                  "maxItems": 16,
-                  "minItems": 1,
-                  "type": "array"
-                },
-                "sections_cue": {
-                  "type": "string"
-                },
-                "status_code": {
-                  "maximum": 65535,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "title": {
-                  "type": "string"
-                },
-                "truncated": {
-                  "type": "boolean"
-                },
-                "ui_gates": {
-                  "items": {
-                    "$ref": "#/$defs/UiGateDescriptor"
-                  },
-                  "type": "array"
-                },
-                "url": {
-                  "type": "string"
-                },
-                "warning": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "acquired_sha256",
-                "content_outcome",
-                "depth",
-                "status_code",
-                "truncated",
-                "url"
-              ],
-              "type": "object"
-            },
-            "McpCrawl": {
-              "properties": {
-                "document_leaves": {
-                  "items": {
-                    "$ref": "#/$defs/DiscoveredDocumentLeaf"
-                  },
-                  "type": "array"
-                },
-                "failed_pages": {
-                  "items": {
-                    "$ref": "#/$defs/CrawlFailure"
-                  },
-                  "type": "array"
-                },
-                "pages": {
-                  "items": {
-                    "$ref": "#/$defs/McpCrawlPage"
-                  },
-                  "type": "array"
-                },
-                "pages_attempted": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "pages_fetched": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "path_filter_hint": {
-                  "type": "string"
-                },
-                "seed_final_origin": {
-                  "type": "string"
-                },
-                "seed_url": {
-                  "type": "string"
-                },
-                "stop_reason": {
-                  "$ref": "#/$defs/TraversalStopReason"
-                },
-                "traversal_omitted_leaves": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "truncated": {
-                  "type": "boolean"
-                },
-                "wire_omitted_failures": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "wire_omitted_leaves": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "wire_omitted_pages": {
-                  "minimum": 1,
-                  "type": "integer"
-                }
-              },
-              "required": [
-                "document_leaves",
-                "failed_pages",
-                "pages",
-                "pages_attempted",
-                "pages_fetched",
                 "seed_url",
                 "stop_reason",
                 "truncated"
@@ -1024,9 +764,11 @@
                   "minItems": 1,
                   "type": "array"
                 },
-                "content_bytes": {
-                  "minimum": 0,
-                  "type": "integer"
+                "cached": {
+                  "const": true
+                },
+                "content_outcome": {
+                  "$ref": "#/$defs/ContentOutcome"
                 },
                 "depth": {
                   "minimum": 0,
@@ -1043,9 +785,16 @@
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
                 },
+                "next_offset": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
                 "omitted_urls": {
                   "minimum": 1,
                   "type": "integer"
+                },
+                "representation_url": {
+                  "type": "string"
                 },
                 "requested_url": {
                   "type": "string"
@@ -1055,109 +804,30 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "strategy": {
+                  "type": "string"
+                },
                 "title": {
-                  "type": "string"
-                },
-                "url": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "acquired_sha256",
-                "content_bytes",
-                "depth",
-                "status_code",
-                "url"
-              ],
-              "type": "object"
-            },
-            "ResourceDescriptor": {
-              "properties": {
-                "byte_count": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "content_type": {
-                  "type": "string"
-                },
-                "dimensions": {
-                  "items": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "type": "array"
-                },
-                "identifier": {
-                  "type": "string"
-                },
-                "kind": {
-                  "enum": [
-                    "diagram",
-                    "image",
-                    "transcript",
-                    "document",
-                    "dataset",
-                    "schema"
-                  ]
-                },
-                "label": {
-                  "type": "string"
-                },
-                "mime_hint": {
-                  "type": "string"
-                },
-                "salience": {
-                  "enum": [
-                    "high",
-                    "medium"
-                  ]
-                },
-                "section_heading": {
-                  "type": "string"
-                },
-                "staged_path": {
-                  "type": "string"
-                },
-                "url": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "identifier",
-                "kind",
-                "salience",
-                "url"
-              ],
-              "type": "object"
-            },
-            "SectionMatch": {
-              "properties": {
-                "content_bytes": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "matched": {
-                  "type": "boolean"
-                },
-                "selector": {
-                  "minLength": 1,
-                  "pattern": "\\S",
                   "type": "string"
                 },
                 "truncated": {
                   "type": "boolean"
+                },
+                "url": {
+                  "type": "string"
                 },
                 "warning": {
                   "type": "string"
                 }
               },
               "required": [
-                "content_bytes",
-                "matched",
-                "selector",
-                "truncated"
+                "acquired_sha256",
+                "content_outcome",
+                "depth",
+                "status_code",
+                "strategy",
+                "truncated",
+                "url"
               ],
               "type": "object"
             },
@@ -1169,80 +839,10 @@
                 "discovery_limit_reached",
                 "output_budget_reached"
               ]
-            },
-            "UiGateDescriptor": {
-              "properties": {
-                "active_label": {
-                  "type": "string"
-                },
-                "capped": {
-                  "const": true
-                },
-                "gated_count": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "identifier": {
-                  "type": "string"
-                },
-                "in_dom_labels": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "minItems": 1,
-                  "type": "array"
-                },
-                "kind": {
-                  "enum": [
-                    "tablist",
-                    "disclosure",
-                    "pagination",
-                    "switch",
-                    "modal_overlay",
-                    "visual_canvas"
-                  ]
-                },
-                "presence": {
-                  "enum": [
-                    "in_dom",
-                    "unmounted",
-                    "mixed",
-                    "opaque"
-                  ]
-                },
-                "section_heading": {
-                  "type": "string"
-                },
-                "unmounted_labels": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "minItems": 1,
-                  "type": "array"
-                },
-                "untrusted_content": {
-                  "type": "boolean"
-                }
-              },
-              "required": [
-                "gated_count",
-                "identifier",
-                "kind",
-                "presence",
-                "untrusted_content"
-              ],
-              "type": "object"
             }
           },
-          "$schema": "https://json-schema.org/draft/2020-12/schema",
-          "oneOf": [
-            {
-              "$ref": "#/$defs/McpCrawl"
-            },
-            {
-              "$ref": "#/$defs/McpCompactCrawl"
-            }
-          ]
+          "$ref": "#/$defs/McpCrawl",
+          "$schema": "https://json-schema.org/draft/2020-12/schema"
         }
       },
       "tool": "pleb_crawl"
@@ -5755,13 +5355,6 @@
               "null"
             ]
           },
-          "compact": {
-            "description": "Concise structured output.\n\nRequires structured output (MCP 2025-06-18 or newer). Each passage appears once.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
           "content": {
             "default": null,
             "description": "Inline text, at most 1.5 MiB.",
@@ -6313,7 +5906,7 @@
               ],
               "type": "object"
             },
-            "McpCompactExtract": {
+            "McpExtract": {
               "properties": {
                 "acquired_sha256": {
                   "pattern": "^[0-9a-f]{64}$",
@@ -6322,22 +5915,10 @@
                 "author": {
                   "type": "string"
                 },
-                "cached": {
-                  "const": true
-                },
-                "compact": {
-                  "const": true
-                },
                 "content_outcome": {
                   "$ref": "#/$defs/ContentOutcome"
                 },
                 "content_type": {
-                  "type": "string"
-                },
-                "escalated": {
-                  "const": true
-                },
-                "final_url": {
                   "type": "string"
                 },
                 "find_result": {
@@ -6373,13 +5954,11 @@
                 "published_date": {
                   "type": "string"
                 },
-                "representation_url": {
-                  "type": "string"
-                },
                 "resources": {
                   "items": {
                     "$ref": "#/$defs/ResourceDescriptor"
                   },
+                  "minItems": 1,
                   "type": "array"
                 },
                 "sections": {
@@ -6403,112 +5982,9 @@
                   "items": {
                     "$ref": "#/$defs/UiGateDescriptor"
                   },
-                  "type": "array"
-                },
-                "url": {
-                  "type": "string"
-                },
-                "warning": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "acquired_sha256",
-                "compact",
-                "content_outcome",
-                "truncated"
-              ],
-              "type": "object"
-            },
-            "McpExtract": {
-              "properties": {
-                "acquired_sha256": {
-                  "pattern": "^[0-9a-f]{64}$",
-                  "type": "string"
-                },
-                "author": {
-                  "type": "string"
-                },
-                "content_bytes": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "content_outcome": {
-                  "$ref": "#/$defs/ContentOutcome"
-                },
-                "content_type": {
-                  "type": "string"
-                },
-                "find_result": {
-                  "$ref": "#/$defs/FindResult"
-                },
-                "focus_outcome": {
-                  "enum": [
-                    "ranked",
-                    "missing_literal",
-                    "no_match"
-                  ]
-                },
-                "focus_section": {
-                  "pattern": "^#0*[1-9][0-9]*$",
-                  "type": "string"
-                },
-                "next_offset": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "omitted_headers": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "omitted_resources": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "omitted_ui_gates": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "published_date": {
-                  "type": "string"
-                },
-                "resources": {
-                  "items": {
-                    "$ref": "#/$defs/ResourceDescriptor"
-                  },
-                  "type": "array"
-                },
-                "sections": {
-                  "items": {
-                    "$ref": "#/$defs/SectionMatch"
-                  },
-                  "maxItems": 16,
                   "minItems": 1,
                   "type": "array"
                 },
-                "timing_ms": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "title": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "truncated": {
-                  "type": "boolean"
-                },
-                "ui_gates": {
-                  "items": {
-                    "$ref": "#/$defs/UiGateDescriptor"
-                  },
-                  "type": "array"
-                },
                 "url": {
                   "type": "string"
                 },
@@ -6518,14 +5994,8 @@
               },
               "required": [
                 "acquired_sha256",
-                "content_bytes",
                 "content_outcome",
-                "content_type",
-                "resources",
-                "timing_ms",
-                "title",
-                "truncated",
-                "ui_gates"
+                "truncated"
               ],
               "type": "object"
             },
@@ -6683,15 +6153,8 @@
               "type": "object"
             }
           },
-          "$schema": "https://json-schema.org/draft/2020-12/schema",
-          "oneOf": [
-            {
-              "$ref": "#/$defs/McpExtract"
-            },
-            {
-              "$ref": "#/$defs/McpCompactExtract"
-            }
-          ]
+          "$ref": "#/$defs/McpExtract",
+          "$schema": "https://json-schema.org/draft/2020-12/schema"
         }
       },
       "tool": "pleb_extract"
@@ -7829,13 +7292,6 @@
           }
         ],
         "properties": {
-          "compact": {
-            "description": "Concise structured output.\n\nRequires structured output (MCP 2025-06-18 or newer). Each passage appears once.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
           "expected_sha256": {
             "default": null,
             "description": "Expected SHA-256.\n\nA different digest of the acquired representation fails with `digest_mismatch`.",
@@ -10240,338 +9696,6 @@
               ],
               "type": "object"
             },
-            "McpCompactBatch": {
-              "properties": {
-                "compact": {
-                  "const": true
-                },
-                "items": {
-                  "items": {
-                    "oneOf": [
-                      {
-                        "$ref": "#/$defs/McpCompactSuccess"
-                      },
-                      {
-                        "$ref": "#/$defs/McpCompactFailure"
-                      }
-                    ]
-                  },
-                  "minItems": 1,
-                  "type": "array"
-                },
-                "truncated": {
-                  "type": "boolean"
-                }
-              },
-              "required": [
-                "compact",
-                "items",
-                "truncated"
-              ],
-              "type": "object"
-            },
-            "McpCompactFailure": {
-              "properties": {
-                "block_reason": {
-                  "$ref": "#/$defs/BlockReason"
-                },
-                "error": {
-                  "type": "string"
-                },
-                "exit_code": {
-                  "maximum": 255,
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "kind": {
-                  "enum": [
-                    "auth_error",
-                    "blocked",
-                    "budget_exceeded",
-                    "cdp_unavailable",
-                    "cef_unavailable",
-                    "challenge",
-                    "context_error",
-                    "crawl_error",
-                    "daemon_error",
-                    "dialog_unavailable",
-                    "digest_mismatch",
-                    "evidence_access_denied",
-                    "evidence_error",
-                    "extract_error",
-                    "hook_error",
-                    "http_error",
-                    "incomplete_document",
-                    "integrity_mismatch",
-                    "interrupted",
-                    "invalid_citation",
-                    "invalid_input",
-                    "invalid_url",
-                    "io_error",
-                    "map_error",
-                    "mcp_error",
-                    "not_found",
-                    "response_too_large",
-                    "robots_disallowed",
-                    "runtime_error",
-                    "search_error",
-                    "serialization_error",
-                    "session_error",
-                    "setup_error",
-                    "skill_error",
-                    "status_error",
-                    "timeout",
-                    "transport",
-                    "unsupported_content_type",
-                    "unsupported_schema_version",
-                    "wire_limit"
-                  ],
-                  "type": "string"
-                },
-                "ok": {
-                  "const": false
-                },
-                "url": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "error",
-                "exit_code",
-                "kind",
-                "ok",
-                "url"
-              ],
-              "type": "object"
-            },
-            "McpCompactFetch": {
-              "properties": {
-                "acquired_sha256": {
-                  "pattern": "^[0-9a-f]{64}$",
-                  "type": "string"
-                },
-                "author": {
-                  "type": "string"
-                },
-                "cached": {
-                  "const": true
-                },
-                "compact": {
-                  "const": true
-                },
-                "content_outcome": {
-                  "$ref": "#/$defs/ContentOutcome"
-                },
-                "content_type": {
-                  "type": "string"
-                },
-                "escalated": {
-                  "const": true
-                },
-                "final_url": {
-                  "type": "string"
-                },
-                "find_result": {
-                  "$ref": "#/$defs/FindResult"
-                },
-                "focus_outcome": {
-                  "enum": [
-                    "ranked",
-                    "missing_literal",
-                    "no_match"
-                  ]
-                },
-                "focus_section": {
-                  "pattern": "^#0*[1-9][0-9]*$",
-                  "type": "string"
-                },
-                "next_offset": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "omitted_headers": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "omitted_resources": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "omitted_ui_gates": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "published_date": {
-                  "type": "string"
-                },
-                "representation_url": {
-                  "type": "string"
-                },
-                "resources": {
-                  "items": {
-                    "$ref": "#/$defs/ResourceDescriptor"
-                  },
-                  "type": "array"
-                },
-                "sections": {
-                  "items": {
-                    "$ref": "#/$defs/SectionMatch"
-                  },
-                  "maxItems": 16,
-                  "minItems": 1,
-                  "type": "array"
-                },
-                "sections_cue": {
-                  "type": "string"
-                },
-                "status_code": {
-                  "maximum": 65535,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "title": {
-                  "type": "string"
-                },
-                "truncated": {
-                  "type": "boolean"
-                },
-                "ui_gates": {
-                  "items": {
-                    "$ref": "#/$defs/UiGateDescriptor"
-                  },
-                  "type": "array"
-                },
-                "url": {
-                  "type": "string"
-                },
-                "warning": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "acquired_sha256",
-                "compact",
-                "content_outcome",
-                "status_code",
-                "truncated",
-                "url"
-              ],
-              "type": "object"
-            },
-            "McpCompactSuccess": {
-              "properties": {
-                "acquired_sha256": {
-                  "pattern": "^[0-9a-f]{64}$",
-                  "type": "string"
-                },
-                "author": {
-                  "type": "string"
-                },
-                "cached": {
-                  "const": true
-                },
-                "content_outcome": {
-                  "$ref": "#/$defs/ContentOutcome"
-                },
-                "content_type": {
-                  "type": "string"
-                },
-                "escalated": {
-                  "const": true
-                },
-                "final_url": {
-                  "type": "string"
-                },
-                "find_result": {
-                  "$ref": "#/$defs/FindResult"
-                },
-                "focus_outcome": {
-                  "enum": [
-                    "ranked",
-                    "missing_literal",
-                    "no_match"
-                  ]
-                },
-                "focus_section": {
-                  "pattern": "^#0*[1-9][0-9]*$",
-                  "type": "string"
-                },
-                "next_offset": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "ok": {
-                  "const": true
-                },
-                "omitted_headers": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "omitted_resources": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "omitted_ui_gates": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "published_date": {
-                  "type": "string"
-                },
-                "representation_url": {
-                  "type": "string"
-                },
-                "resources": {
-                  "items": {
-                    "$ref": "#/$defs/ResourceDescriptor"
-                  },
-                  "type": "array"
-                },
-                "sections": {
-                  "items": {
-                    "$ref": "#/$defs/SectionMatch"
-                  },
-                  "maxItems": 16,
-                  "minItems": 1,
-                  "type": "array"
-                },
-                "sections_cue": {
-                  "type": "string"
-                },
-                "status_code": {
-                  "maximum": 65535,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "title": {
-                  "type": "string"
-                },
-                "truncated": {
-                  "type": "boolean"
-                },
-                "ui_gates": {
-                  "items": {
-                    "$ref": "#/$defs/UiGateDescriptor"
-                  },
-                  "type": "array"
-                },
-                "url": {
-                  "type": "string"
-                },
-                "warning": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "acquired_sha256",
-                "content_outcome",
-                "ok",
-                "status_code",
-                "truncated",
-                "url"
-              ],
-              "type": "object"
-            },
             "McpFetch": {
               "properties": {
                 "acquired_sha256": {
@@ -10582,27 +9706,16 @@
                   "type": "string"
                 },
                 "cached": {
-                  "type": "boolean"
-                },
-                "content_bytes": {
-                  "minimum": 0,
-                  "type": "integer"
+                  "const": true
                 },
                 "content_outcome": {
                   "$ref": "#/$defs/ContentOutcome"
                 },
                 "content_type": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
+                  "type": "string"
                 },
                 "escalated": {
-                  "type": "boolean"
+                  "const": true
                 },
                 "final_url": {
                   "type": "string"
@@ -10647,6 +9760,7 @@
                   "items": {
                     "$ref": "#/$defs/ResourceDescriptor"
                   },
+                  "minItems": 1,
                   "type": "array"
                 },
                 "sections": {
@@ -10657,6 +9771,9 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "sections_cue": {
+                  "type": "string"
+                },
                 "status_code": {
                   "maximum": 65535,
                   "minimum": 0,
@@ -10665,19 +9782,8 @@
                 "strategy": {
                   "type": "string"
                 },
-                "timing_ms": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
                 "title": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
+                  "type": "string"
                 },
                 "truncated": {
                   "type": "boolean"
@@ -10686,6 +9792,7 @@
                   "items": {
                     "$ref": "#/$defs/UiGateDescriptor"
                   },
+                  "minItems": 1,
                   "type": "array"
                 },
                 "url": {
@@ -10697,33 +9804,16 @@
               },
               "required": [
                 "acquired_sha256",
-                "cached",
-                "content_bytes",
                 "content_outcome",
-                "content_type",
-                "escalated",
-                "final_url",
-                "resources",
                 "status_code",
                 "strategy",
-                "timing_ms",
-                "title",
                 "truncated",
-                "ui_gates",
                 "url"
               ],
               "type": "object"
             },
             "McpFetchBatch": {
               "properties": {
-                "count": {
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "failed": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
                 "items": {
                   "items": {
                     "$ref": "#/$defs/McpFetchItem"
@@ -10731,23 +9821,12 @@
                   "minItems": 1,
                   "type": "array"
                 },
-                "mode": {
-                  "const": "batch"
-                },
-                "succeeded": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
                 "truncated": {
                   "type": "boolean"
                 }
               },
               "required": [
-                "count",
-                "failed",
                 "items",
-                "mode",
-                "succeeded",
                 "truncated"
               ],
               "type": "object"
@@ -10765,10 +9844,6 @@
                   "minimum": 1,
                   "type": "integer"
                 },
-                "index": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
                 "kind": {
                   "enum": [
                     "auth_error",
@@ -10824,7 +9899,6 @@
               "required": [
                 "error",
                 "exit_code",
-                "index",
                 "kind",
                 "ok",
                 "url"
@@ -10851,27 +9925,16 @@
                   "type": "string"
                 },
                 "cached": {
-                  "type": "boolean"
-                },
-                "content_bytes": {
-                  "minimum": 0,
-                  "type": "integer"
+                  "const": true
                 },
                 "content_outcome": {
                   "$ref": "#/$defs/ContentOutcome"
                 },
                 "content_type": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
+                  "type": "string"
                 },
                 "escalated": {
-                  "type": "boolean"
+                  "const": true
                 },
                 "final_url": {
                   "type": "string"
@@ -10889,10 +9952,6 @@
                 "focus_section": {
                   "pattern": "^#0*[1-9][0-9]*$",
                   "type": "string"
-                },
-                "index": {
-                  "minimum": 0,
-                  "type": "integer"
                 },
                 "next_offset": {
                   "minimum": 1,
@@ -10923,6 +9982,7 @@
                   "items": {
                     "$ref": "#/$defs/ResourceDescriptor"
                   },
+                  "minItems": 1,
                   "type": "array"
                 },
                 "sections": {
@@ -10941,19 +10001,8 @@
                 "strategy": {
                   "type": "string"
                 },
-                "timing_ms": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
                 "title": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
+                  "type": "string"
                 },
                 "truncated": {
                   "type": "boolean"
@@ -10962,6 +10011,7 @@
                   "items": {
                     "$ref": "#/$defs/UiGateDescriptor"
                   },
+                  "minItems": 1,
                   "type": "array"
                 },
                 "url": {
@@ -10973,21 +10023,11 @@
               },
               "required": [
                 "acquired_sha256",
-                "cached",
-                "content_bytes",
                 "content_outcome",
-                "content_type",
-                "escalated",
-                "final_url",
-                "index",
                 "ok",
-                "resources",
                 "status_code",
                 "strategy",
-                "timing_ms",
-                "title",
                 "truncated",
-                "ui_gates",
                 "url"
               ],
               "type": "object"
@@ -11153,12 +10193,6 @@
             },
             {
               "$ref": "#/$defs/McpFetchBatch"
-            },
-            {
-              "$ref": "#/$defs/McpCompactFetch"
-            },
-            {
-              "$ref": "#/$defs/McpCompactBatch"
             }
           ]
         }
@@ -11172,13 +10206,6 @@
         "additionalProperties": false,
         "description": "Map site URLs.",
         "properties": {
-          "compact": {
-            "description": "Concise structured output.\n\nRequires structured output (MCP 2025-06-18 or newer). Each passage appears once.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
           "focus": {
             "default": null,
             "description": "Rank by label and path.",
@@ -11610,13 +10637,6 @@
               "null"
             ]
           },
-          "compact": {
-            "description": "Concise structured output.\n\nRequires structured output (MCP 2025-06-18 or newer). Each passage appears once.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
           "extra_snippets": {
             "default": false,
             "description": "Extra snippets.\n\nRequested from providers that support them.",
@@ -11677,7 +10697,7 @@
             "type": "string"
           },
           "read_bytes": {
-            "description": "Focused bytes per hit.\n\nPublic pages only. Up to ten hits. Implies compact output.",
+            "description": "Focused bytes per hit.\n\nPublic pages only. Up to ten hits. Requires structured MCP (2025-06-18+).",
             "maximum": 12000,
             "minimum": 1,
             "type": [
@@ -11866,7 +10886,7 @@
               ],
               "type": "object"
             },
-            "McpCompactFailure": {
+            "McpFetchFailure": {
               "properties": {
                 "block_reason": {
                   "$ref": "#/$defs/BlockReason"
@@ -11940,7 +10960,17 @@
               ],
               "type": "object"
             },
-            "McpCompactSuccess": {
+            "McpFetchItem": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/McpFetchSuccess"
+                },
+                {
+                  "$ref": "#/$defs/McpFetchFailure"
+                }
+              ]
+            },
+            "McpFetchSuccess": {
               "properties": {
                 "acquired_sha256": {
                   "pattern": "^[0-9a-f]{64}$",
@@ -12007,6 +11037,7 @@
                   "items": {
                     "$ref": "#/$defs/ResourceDescriptor"
                   },
+                  "minItems": 1,
                   "type": "array"
                 },
                 "sections": {
@@ -12017,13 +11048,13 @@
                   "minItems": 1,
                   "type": "array"
                 },
-                "sections_cue": {
-                  "type": "string"
-                },
                 "status_code": {
                   "maximum": 65535,
                   "minimum": 0,
                   "type": "integer"
+                },
+                "strategy": {
+                  "type": "string"
                 },
                 "title": {
                   "type": "string"
@@ -12035,6 +11066,7 @@
                   "items": {
                     "$ref": "#/$defs/UiGateDescriptor"
                   },
+                  "minItems": 1,
                   "type": "array"
                 },
                 "url": {
@@ -12049,6 +11081,7 @@
                 "content_outcome",
                 "ok",
                 "status_code",
+                "strategy",
                 "truncated",
                 "url"
               ],
@@ -12105,27 +11138,17 @@
             "McpSearchRead": {
               "properties": {
                 "collapsed_duplicates": {
-                  "minimum": 0,
+                  "minimum": 1,
                   "type": "integer"
-                },
-                "compact": {
-                  "const": true
                 },
                 "items": {
                   "items": {
-                    "oneOf": [
-                      {
-                        "$ref": "#/$defs/McpCompactSuccess"
-                      },
-                      {
-                        "$ref": "#/$defs/McpCompactFailure"
-                      }
-                    ]
+                    "$ref": "#/$defs/McpFetchItem"
                   },
                   "type": "array"
                 },
                 "omitted_results": {
-                  "minimum": 0,
+                  "minimum": 1,
                   "type": "integer"
                 },
                 "provider": {
@@ -12135,6 +11158,7 @@
                   "items": {
                     "type": "string"
                   },
+                  "minItems": 1,
                   "type": "array"
                 },
                 "truncated": {
@@ -12142,7 +11166,6 @@
                 }
               },
               "required": [
-                "compact",
                 "items",
                 "provider",
                 "truncated"

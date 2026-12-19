@@ -43,9 +43,9 @@ fn fetch_schema_accepts_wire_limit_and_interrupted_errors() {
     let catalog = success(pleb(UNWRITABLE).args(["schema", "fetch"]).output().unwrap());
     let schema = &catalog["outputs"]["mcp_structured"];
     let batch = json!({
-        "mode": "batch", "count": 1, "succeeded": 0, "failed": 1, "truncated": true,
+        "truncated": true,
         "items": [{
-            "index": 0, "url": URL, "ok": false, "kind": "wire_limit", "exit_code": 1,
+            "url": URL, "ok": false, "kind": "wire_limit", "exit_code": 1,
             "error": "final redirect URL exceeded MCP wire envelope budget"
         }]
     });
@@ -96,17 +96,14 @@ fn mcp_structured_fetch_and_extract_schemas_accept_provenance_metadata() {
     single_fetch["status_code"] = json!(200);
     single_fetch["content_type"] = json!("text/html");
     single_fetch["strategy"] = json!("cronet");
-    single_fetch["escalated"] = json!(false);
-    single_fetch["cached"] = json!(false);
     assert!(
         schema_accepts(fetch_schema, fetch_schema, &single_fetch),
         "McpFetch schema rejected provenance structuredContent: {single_fetch}"
     );
     let mut batch_item = single_fetch.clone();
-    batch_item["index"] = json!(0);
     batch_item["ok"] = json!(true);
     let batch_fetch = json!({
-        "mode": "batch", "count": 1, "succeeded": 1, "failed": 0, "truncated": false,
+        "truncated": false,
         "items": [batch_item]
     });
     assert!(
@@ -1053,7 +1050,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         "MCP structured extract",
         &operations["extract"]["outputs"]["mcp_structured"],
         std::slice::from_ref(extracted),
-        &[duplicate_body, without(extracted, "timing_ms")],
+        &[duplicate_body, without(extracted, "acquired_sha256")],
     );
 
     let errors = &catalog["errors"];

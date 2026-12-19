@@ -56,7 +56,6 @@ class Journey:
         self.elapsed = 0.0
 
     def invoke(self, name, **args):
-        args["compact"] = True
         rpc = dict(jsonrpc="2.0", id=2, method="tools/call", params=dict(name=name, arguments=args))
         self.inputs += self.counter.count(compact_json(rpc) + "\n")
         self.turns += 1
@@ -88,7 +87,7 @@ class Journey:
             if len(urls) != limit or any(not u.startswith(self.server.base_url + "/") for u in urls):
                 raise ValueError("unexpected fixture destination")
             raw = self.invoke("pleb_fetch", urls=urls, focus=question, max_bytes=cap)
-        meta, pages = mcp_density.decode(raw, "batch", True)
+        meta, pages = mcp_density.decode(raw, "batch")
         paths = self.server.requests[self.start:]
         if (sum(p.startswith("/search?") for p in paths) != 1 or len(paths) != limit + 1
                 or len(pages) != limit or (adaptive and meta.get("provider") != "searxng")):
@@ -112,7 +111,7 @@ def known(server, new, manifest):
         j = new()
         urls = [server.base_url + path for path in task["paths"]]
         raw = j.invoke("pleb_fetch", urls=urls, focus=task["query"], max_bytes=1600)
-        _, pages = mcp_density.decode(raw, "batch", True)
+        _, pages = mcp_density.decode(raw, "batch")
         score = score_batch_result(task, server.base_url, pages, raw, 2000, j.counter)
         custody = all(page["url"] == url and (not page["ok"] or (
             page.get("final_url", url) == url and page["acquired_sha256"] ==
@@ -126,7 +125,7 @@ def known(server, new, manifest):
         j = new()
         raw = j.invoke("pleb_crawl", url=server.base_url + "/manual", focus=case.question, depth=1,
                        max_pages=2, max_attempts=2, max_output_bytes=3000, path_filter="/manual/")
-        meta, pages = mcp_density.decode(raw, "crawl", True)
+        meta, pages = mcp_density.decode(raw, "crawl")
         yield j.row("site", case.name, len(pages) == 2 and meta["pages_attempted"] <= 2
                     and discovery.supported_page(pages[1], case, server))
 

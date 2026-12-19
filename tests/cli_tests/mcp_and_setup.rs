@@ -2077,11 +2077,11 @@ async fn mcp_structured_negotiation_is_session_scoped() {
                     assert!(text.ends_with("| Daemon: stopped"), "{text}");
                     assert!(metadata["cronet_enabled"].is_boolean());
                 } else {
-                    let (_, body) = text.split_once("\n\n").unwrap();
-                    assert_eq!(body, "# Manual");
-                    assert_eq!(metadata["content_bytes"], body.len());
-                    assert!(metadata["timing_ms"].is_u64());
+                    assert_eq!(text, "# Manual");
+                    assert!(metadata.get("content_bytes").is_none());
+                    assert!(metadata.get("timing_ms").is_none());
                     assert!(metadata.get("content").is_none());
+                    assert_eq!(metadata["acquired_sha256"].as_str().map(str::len), Some(64));
                 }
             }
         }
@@ -2823,7 +2823,8 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
     .await;
     assert_eq!(found["result"]["isError"], false, "{found}");
     let found_text = found["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(found_text.contains("Find: 1 match"), "{found_text}");
+    assert!(found_text.contains("Clean markdown"), "{found_text}");
+    assert!(!found_text.contains("Find:"), "{found_text}");
     assert_eq!(
         found["result"]["structuredContent"]["find_result"]["certified_absent"],
         false
@@ -2857,7 +2858,7 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
     assert_eq!(absent["result"]["isError"], false, "{absent}");
     let absent_text = absent["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
-        absent_text.contains("Find: 0 matches (certified absent across complete clean document)"),
+        absent_text.contains("No matches for \"never_appears_here\" (certified absent across complete clean document)."),
         "{absent_text}"
     );
     assert_eq!(
@@ -2968,13 +2969,11 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
     )
     .await;
     assert_eq!(extract_hit["result"]["isError"], false, "{extract_hit}");
-    assert!(
-        extract_hit["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Find: 1 match"),
-        "{extract_hit}"
-    );
+    let hit_text = extract_hit["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(hit_text.contains("Alpha token"), "{extract_hit}");
+    assert!(!hit_text.contains("Find:"), "{extract_hit}");
     assert_eq!(
         extract_hit["result"]["structuredContent"]["find_result"]["total_matches"],
         1
@@ -3010,7 +3009,9 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
         extract_miss["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("Find: 0 matches (certified absent across complete clean document)"),
+            .contains(
+                "No matches for \"Omega token\" (certified absent across complete clean document)."
+            ),
         "{extract_miss}"
     );
     assert_eq!(
@@ -3076,7 +3077,7 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
 }
 
 #[tokio::test]
-async fn compact_mcp_keeps_failed_batch_positions_and_discovery() {
+async fn structured_mcp_keeps_failed_batch_positions_and_discovery() {
     use crate::common::{mcp_fixture_call, schema_accepts_strict};
     use pleb::schema::{contract_catalog, SchemaOperation};
     let origin = spawn_mcp_test_origin().await;
@@ -3104,8 +3105,7 @@ async fn compact_mcp_keeps_failed_batch_positions_and_discovery() {
             json!({"url":url,"max_attempts":1}),
         ),
     ] {
-        let mut call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}});
-        call["params"]["arguments"]["compact"] = json!(true);
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}});
         let reply = mcp_fixture_call(call, true).await;
         let result = &reply["result"];
         assert_eq!(result["isError"], false, "{reply}");
@@ -3120,6 +3120,7 @@ async fn compact_mcp_keeps_failed_batch_positions_and_discovery() {
                 assert!(items[0]["kind"].is_string());
                 assert_eq!(items[0]["url"], missing);
                 assert_eq!(items[1]["url"], url);
+                assert!(items[1]["strategy"].is_string());
                 assert_eq!(result["content"][0]["text"], "");
                 assert!(result["content"][1]["text"]
                     .as_str()
@@ -3127,7 +3128,10 @@ async fn compact_mcp_keeps_failed_batch_positions_and_discovery() {
                     .contains("Clean markdown"));
             }
             "pleb_fetch" => assert!(!meta["resources"].as_array().unwrap().is_empty(), "{reply}"),
-            "pleb_crawl" => assert_eq!(meta["scope"], "article"),
+            "pleb_crawl" => {
+                assert_eq!(meta["scope"], "article");
+                assert!(meta["pages"][0]["strategy"].is_string());
+            }
             "pleb_map" => assert_eq!(result["content"], json!([])),
             _ => unreachable!(),
         }

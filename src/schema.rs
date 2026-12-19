@@ -136,14 +136,12 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
         All => unreachable!("all is a catalog selector"),
     };
     let structured = match operation {
-        Fetch => {
-            json!({"oneOf": [reference("McpFetch"), reference("McpFetchBatch"),reference("McpCompactFetch"),reference("McpCompactBatch")]})
-        }
-        Extract => json!({"oneOf":[reference("McpExtract"),reference("McpCompactExtract")]}),
+        Fetch => json!({"oneOf": [reference("McpFetch"), reference("McpFetchBatch")]}),
+        Extract => reference("McpExtract"),
         Search => {
             json!({"oneOf": [reference("McpSearch"), reference("McpSearchUrls"), reference("McpSearchRead")]})
         }
-        Crawl => json!({"oneOf":[reference("McpCrawl"),reference("McpCompactCrawl")]}),
+        Crawl => reference("McpCrawl"),
         Map => reference("McpMap"),
         Status => reference("McpStatusJson"),
         Evidence => json!({"oneOf": [
@@ -217,7 +215,6 @@ const CORE_OPERATIONS: [SchemaOperation; 3] = [
     SchemaOperation::Status,
 ];
 const CORE_FETCH_PROPERTIES: &[&str] = &[
-    "compact",
     "url",
     "focus",
     "find",
@@ -229,7 +226,6 @@ const CORE_FETCH_PROPERTIES: &[&str] = &[
     "no_links",
 ];
 const CORE_SEARCH_PROPERTIES: &[&str] = &[
-    "compact",
     "query",
     "read_bytes",
     "limit",
@@ -768,38 +764,42 @@ fn output_definitions() -> Value {
         "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
         "truncated": boolean, "timing_ms": count,
     });
-    let mcp_discovery = json!({
-        "resources": array(reference("ResourceDescriptor")),
-        "ui_gates": array(reference("UiGateDescriptor")),
-    });
     let mcp_document_optional = json!({
+        "title": string,
+        "content_type": string,
         "author": string, "published_date": string,
         "sections": extract_optional["sections"],
+        "sections_cue": string,
         "next_offset": positive_count, "warning": string,
         "focus_outcome": focus_outcome,
         "focus_section": focus_section,
         "find_result": reference("FindResult"),
+        "resources": nonempty_array(reference("ResourceDescriptor")),
+        "ui_gates": nonempty_array(reference("UiGateDescriptor")),
         "omitted_resources": positive_count,
         "omitted_ui_gates": positive_count, "omitted_headers": positive_count,
     });
-    let mut mcp_fetch_required = fetch_required.clone();
-    mcp_fetch_required
-        .as_object_mut()
-        .unwrap()
-        .extend(mcp_discovery.as_object().unwrap().clone());
-    mcp_fetch_required["cached"] = boolean.clone();
+    let mcp_fetch_required = json!({
+        "url": string, "status_code": status_code, "strategy": string,
+        "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
+        "truncated": boolean,
+    });
     let mut mcp_fetch_optional = mcp_document_optional.clone();
+    mcp_fetch_optional["final_url"] = string.clone();
     mcp_fetch_optional["representation_url"] = string.clone();
+    mcp_fetch_optional["cached"] = cached.clone();
+    mcp_fetch_optional["escalated"] = json!({"const": true});
     let mut mcp_success_required = mcp_fetch_required.clone();
-    mcp_success_required["index"] = count.clone();
     mcp_success_required["ok"] = json!({"const": true});
-    let mut mcp_failure_required = batch_failure_required.clone();
-    mcp_failure_required["index"] = count.clone();
-    let mut mcp_extract_required = extract_required.clone();
-    mcp_extract_required
+    let mut mcp_success_optional = mcp_fetch_optional.clone();
+    mcp_success_optional
         .as_object_mut()
         .unwrap()
-        .extend(mcp_discovery.as_object().unwrap().clone());
+        .remove("sections_cue");
+    let mcp_extract_required = json!({
+        "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
+        "truncated": boolean,
+    });
     let mut mcp_extract_optional = mcp_document_optional;
     mcp_extract_optional["url"] = string.clone();
 
@@ -823,10 +823,10 @@ fn output_definitions() -> Value {
         "wire_omitted_leaves": positive_count, "wire_omitted_failures": positive_count,
     });
     let mut mcp_crawl_required = mcp_traversal_required.clone();
-    mcp_crawl_required["pages_fetched"] = count.clone();
     mcp_crawl_required["pages"] = array(reference("McpCrawlPage"));
     let mut mcp_crawl_optional = mcp_traversal_optional.clone();
     mcp_crawl_optional["path_filter_hint"] = string.clone();
+    mcp_crawl_optional["scope"] = json!({"enum": ["article", "full"]});
     mcp_crawl_optional["wire_omitted_pages"] = positive_count.clone();
     let mut mcp_map_required = mcp_traversal_required;
     mcp_map_required["total_urls"] = count.clone();
@@ -840,80 +840,36 @@ fn output_definitions() -> Value {
     mcp_map_optional["sitemap_incomplete"] = boolean.clone();
     mcp_map_optional["wire_omitted_urls"] = positive_count.clone();
 
-    let mut compact_optional = mcp_fetch_optional.clone();
-    compact_optional
-        .as_object_mut()
-        .unwrap()
-        .extend(mcp_discovery.as_object().unwrap().clone());
-    compact_optional["title"] = string.clone();
-    compact_optional["content_type"] = string.clone();
-    compact_optional["cached"] = cached.clone();
-    compact_optional["escalated"] = json!({"const":true});
-    compact_optional["final_url"] = string.clone();
-    compact_optional["sections_cue"] = string.clone();
-    let mut compact_success = json!({
-        "url": string, "status_code": status_code, "truncated": boolean,
-        "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
-    });
-    let mut compact_single = compact_success.clone();
-    compact_single["compact"] = json!({"const":true});
-    let mut compact_page = compact_success.clone();
-    compact_page["depth"] = count.clone();
-    let mut compact_page_optional = compact_optional.clone();
-    compact_page_optional["alias_urls"] = strings.clone();
-    compact_page_optional["requested_url"] = string.clone();
-    compact_success["ok"] = json!({"const":true});
-    let mut compact_extract = compact_optional.clone();
-    compact_extract["url"] = string.clone();
-    let mut compact_crawl_optional = mcp_crawl_optional.clone();
-    compact_crawl_optional["scope"] = json!({"enum":["article","full"]});
-    let mut compact_crawl = mcp_crawl_required.clone();
-    compact_crawl
-        .as_object_mut()
-        .unwrap()
-        .remove("pages_fetched");
-    compact_crawl["compact"] = json!({"const":true});
-    compact_crawl["pages"] = array(reference("McpCompactPage"));
-
     let mut structured = json!({
-        "McpCompactFetch": object(compact_single,compact_optional.clone()),
-        "McpCompactExtract": object(json!({
-            "compact":{"const":true},"truncated":boolean,"content_outcome":reference("ContentOutcome"),
-            "acquired_sha256":digest,
-        }),compact_extract),
-        "McpCompactBatch": object(json!({
-            "compact":{"const":true}, "truncated":boolean, "items": nonempty_array(json!({"oneOf":[
-                reference("McpCompactSuccess"),reference("McpCompactFailure")
-            ]})),
-        }),json!({})),
-        "McpCompactSuccess": object(compact_success,compact_optional),
-        "McpCompactFailure": object(batch_failure_required.clone(),error_optional.clone()),
-        "McpCompactCrawl": object(compact_crawl,compact_crawl_optional),
-        "McpCompactPage": object(compact_page,compact_page_optional),
-        "McpFetch": object(mcp_fetch_required, mcp_fetch_optional.clone()),
+        "McpFetch": object(mcp_fetch_required, mcp_fetch_optional),
         "McpFetchBatch": object(json!({
-            "mode": {"const": "batch"}, "count": positive_count, "succeeded": count, "failed": count,
             "truncated": boolean, "items": nonempty_array(reference("McpFetchItem")),
         }), json!({})),
         "McpFetchItem": {"oneOf": [reference("McpFetchSuccess"), reference("McpFetchFailure")]},
-        "McpFetchSuccess": object(mcp_success_required, mcp_fetch_optional),
-        "McpFetchFailure": object(mcp_failure_required, error_optional.clone()),
+        "McpFetchSuccess": object(mcp_success_required, mcp_success_optional),
+        "McpFetchFailure": object(batch_failure_required.clone(), error_optional.clone()),
         "McpExtract": object(mcp_extract_required, mcp_extract_optional),
         "McpSearchRead": object(json!({
-            "provider":string, "compact":{"const":true}, "truncated":boolean,
-            "items":array(json!({"oneOf":[reference("McpCompactSuccess"),reference("McpCompactFailure")]})),
-        }),json!({"omitted_results": count, "collapsed_duplicates": count, "providers_used": strings})),
+            "provider": string, "truncated": boolean,
+            "items": array(reference("McpFetchItem")),
+        }), json!({
+            "omitted_results": positive_count,
+            "collapsed_duplicates": positive_count,
+            "providers_used": nonempty_strings,
+        })),
         "McpSearch": object(json!({
             "provider": string, "results": array(reference("SearchResult")),
         }), mcp_search_optional),
         "McpSearchUrls": object(json!({"provider": string, "urls": strings}), mcp_search_urls_optional),
         "McpCrawl": object(mcp_crawl_required, mcp_crawl_optional),
         "McpCrawlPage": object(json!({
-            "url": string, "status_code": status_code, "depth": count, "content_bytes": count,
-            "acquired_sha256": digest,
+            "url": string, "status_code": status_code, "depth": count, "strategy": string,
+            "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
+            "truncated": boolean,
         }), json!({
-            "requested_url": string, "title": string, "alias_urls": nonempty_strings,
-            "omitted_urls": positive_count,
+            "requested_url": string, "representation_url": string, "title": string,
+            "alias_urls": nonempty_strings, "cached": cached, "next_offset": positive_count,
+            "warning": string, "omitted_urls": positive_count,
             "focus_outcome": focus_outcome, "focus_section": focus_section,
         })),
         "McpMap": object(mcp_map_required, mcp_map_optional),

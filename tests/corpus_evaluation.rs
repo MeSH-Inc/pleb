@@ -625,7 +625,7 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
                 "jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{
                     "name":"pleb_extract", "arguments":{
                         "content":body_str, "content_type":spec.content_type,
-                        "url":spec.url, "focus":v.focus, "compact":true
+                        "url":spec.url, "focus":v.focus
                     }
                 }
             });

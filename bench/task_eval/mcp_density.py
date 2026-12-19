@@ -35,7 +35,7 @@ def driver(binary, *, searxng_url=None):
                 raise RuntimeError("MCP replay failed")
 
 
-def decode(raw, mode, compact):
+def decode(raw, mode):
     reply = json.loads(raw)
     if reply.get("id") != 2 or "result" not in reply or reply["result"].get("isError") is not False:
         raise ValueError(f"no successful MCP response: {reply!r}")
@@ -43,30 +43,12 @@ def decode(raw, mode, compact):
     meta = result["structuredContent"]
     texts = [x["text"] for x in result["content"]]
     if mode == "map":
-        if compact and texts:
+        if texts:
             raise ValueError("unexpected duplicate map text")
         return meta, []
     rows = meta["items" if mode == "batch" else "pages"]
-    if compact:
-        if meta.get("compact") is not True or len(texts) != len(rows):
-            raise ValueError("each row needs its own original body")
-    else:
-        # The full formatter appends a body after each numbered header.
-        parts = re.split(r"\n\n---\n## \[\d+/\d+\] ", texts[0])[1:]
-        if len(parts) != len(rows):
-            raise ValueError("missing full MCP item")
-        texts = []
-        for row, part in zip(rows, parts, strict=True):
-            wire = part.encode()
-            split = len(wire) - row["content_bytes"]
-            header, body = wire[:split].decode(), wire[split:].decode()
-            texts.append(body)
-            if mode == "crawl":
-                outcome = re.search(r" \| Outcome: ([^ |]+)", header)
-                row["content_outcome"] = outcome[1] if outcome else "complete"
-                warning = re.search(r"^Warning: (.+)$", header, re.M)
-                if warning:
-                    row["warning"] = warning[1]
+    if len(texts) != len(rows):
+        raise ValueError("each row needs its own original body")
     return meta, [dict(row, content=text) for row, text in zip(rows, texts)]
 
 
@@ -91,22 +73,20 @@ def arguments(server, case, mode, reverse):
     return name, dict(args, focus=case.query)
 
 
-def check(call, counter, server, case, mode, reverse, compact):
+def check(call, counter, server, case, mode, reverse):
     name, args = arguments(server, case, mode, reverse)
-    if compact:
-        args.update(compact=True)
     before = len(server.requests)
     raw = call(name, args)
-    gets = len(server.requests)-before
-    meta, pages = decode(raw, mode, compact)
+    gets = len(server.requests) - before
+    meta, pages = decode(raw, mode)
     tokens = counter.count(raw)
     if (gets != (4 if mode == "crawl" else 2) or tokens > 1500
             or not validate(case, mode, server, meta, pages)):
-        raise AssertionError((case.name, mode, reverse, compact, gets, tokens, meta, pages))
+        raise AssertionError((case.name, mode, reverse, gets, tokens, meta, pages))
     return dict(tokens=tokens, requests=gets, bytes=len(raw.encode())), meta, pages
 
 
-def run(binary, baseline):
+def run(binary):
     counter = TokenCounter()
     if counter.name != "tiktoken:o200k_base":
         raise ValueError("requires cached o200k_base")
@@ -117,23 +97,8 @@ def run(binary, baseline):
             for reverse in (False, True):
                 dates.install(server, case, reverse)
                 for mode in ["batch", "crawl"] + (["map"] if case.kind == "date" else []):
-                    full, meta, pages = check(call, counter, server, case, mode, reverse, False)
-                    row = dict(case=case.name, panel=dates.__name__, reverse=reverse, mode=mode, full=full)
-                    if not baseline:
-                        small, other, bodies = check(call, counter, server, case, mode, reverse, True)
-                        for field in ("stop_reason", "truncated", "pages_attempted", "failed_pages",
-                                      "document_leaves", "seed_url", "urls"):
-                            if meta.get(field) != other.get(field):
-                                raise AssertionError((case.name, mode, field))
-                        for left, right in zip(pages, bodies, strict=True):
-                            for field in ("url", "content", "acquired_sha256", "focus_outcome", "focus_section",
-                                          "title", "status_code", "depth", "content_outcome"):
-                                if left.get(field) != right.get(field):
-                                    raise AssertionError((case.name, mode, field))
-                            if left.get("warning") and left["warning"] != right.get("warning"):
-                                raise AssertionError("lost warning")
-                        row["compact"] = small
-                    rows.append(row)
+                    lean, _, _ = check(call, counter, server, case, mode, reverse)
+                    rows.append(dict(case=case.name, panel=dates.__name__, reverse=reverse, mode=mode, structured=lean))
     if fingerprint != sha256(Path(binary).read_bytes()).hexdigest():
         raise RuntimeError("driver changed during test")
     return dict(driver_sha256=fingerprint, tokenizer=counter.name, rows=rows)
@@ -142,11 +107,6 @@ def run(binary, baseline):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--driver", required=True)
-    parser.add_argument("--baseline", action="store_true")
     opts = parser.parse_args()
-    data = run(opts.driver, opts.baseline)
+    data = run(opts.driver)
     print(json.dumps(data, indent=2))
-    if not opts.baseline:
-        totals = [sum(row[key]["tokens"] for row in data["rows"]) for key in ("full", "compact")]
-        if totals[1] > 0.7 * totals[0]:
-            raise SystemExit(f"missed the 30% reduction target: {totals}")

@@ -198,7 +198,7 @@ async fn dispatch(
             replies.send((id, result)).await?;
             continue;
         }
-        let (plan, output) = match plan_request(&ctx, params.as_ref()) {
+        let plan = match plan_request(&ctx, params.as_ref()) {
             Ok(plan) => plan,
             Err(err) => {
                 replies.send((id, Err(err))).await?;
@@ -213,7 +213,7 @@ async fn dispatch(
             id: &id,
             structured: emits_structured_content(protocol),
         };
-        let call = call_tool(&ctx, budget, plan, output);
+        let call = call_tool(&ctx, budget, plan);
         tokio::pin!(call);
         loop {
             // A ready result wins. Only control messages can overtake a pending call.

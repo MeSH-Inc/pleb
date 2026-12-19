@@ -82,15 +82,6 @@ pub fn plan_tool_call_for_profile(
     arguments: &serde_json::Map<String, Value>,
     context: &ValidationContext,
 ) -> std::result::Result<ToolCall, ToolCallError> {
-    plan_with_output(profile, name, arguments, context).map(|(call, _)| call)
-}
-
-pub(super) fn plan_with_output(
-    profile: McpProfile,
-    name: &str,
-    arguments: &serde_json::Map<String, Value>,
-    context: &ValidationContext,
-) -> Result<(ToolCall, OutputMode), ToolCallError> {
     use SchemaOperation::*;
     let (operation, surface) = match name {
         "pleb_fetch" => (Fetch, Surface::McpFetch),
@@ -108,7 +99,7 @@ pub(super) fn plan_with_output(
             let evidence: EvidenceToolArguments =
                 parse_group(&normalized).map_err(invalid_evidence_arguments)?;
             evidence.validate_diff_operands()?;
-            return Ok((ToolCall::Evidence(Box::new(evidence)), OutputMode::Full));
+            return Ok(ToolCall::Evidence(Box::new(evidence)));
         }
         _ => return Err(ToolCallError::UnknownTool(name.to_owned())),
     };
@@ -120,9 +111,6 @@ pub(super) fn plan_with_output(
             arguments,
             crate::schema::mcp_input_property_keys_for_profile(operation, profile),
         )?;
-        let output_args = parse_group::<OutputArguments>(arguments)?;
-        let compact = output_args.compact;
-        let mut output = output_args.validate()?;
         let call = match operation {
             Fetch => ToolCall::Fetch(FetchToolArguments::validate(arguments, context)?),
             Extract => {
@@ -144,19 +132,13 @@ pub(super) fn plan_with_output(
                 let read_bytes = parse_group::<SearchRead>(arguments)?
                     .read_bytes
                     .map(Bounded::as_usize);
-                if read_bytes.is_some() {
-                    if plan.urls_only
-                        || compact == Some(false)
-                        || plan.options.limit.as_usize() > MAX_MCP_BATCH_URLS
-                    {
-                        return Err(ArgumentError::rule(
-                            "{0} requires compact output, no urls_only and limit <= 10",
-                            [Parameter::named("read_bytes")],
-                        ));
-                    }
-                    if matches!(output, OutputMode::Full) {
-                        output = OutputMode::Compact;
-                    }
+                if read_bytes.is_some()
+                    && (plan.urls_only || plan.options.limit.as_usize() > MAX_MCP_BATCH_URLS)
+                {
+                    return Err(ArgumentError::rule(
+                        "{0} requires no urls_only and limit <= 10",
+                        [Parameter::named("read_bytes")],
+                    ));
                 }
                 ToolCall::Search { plan, read_bytes }
             }
@@ -165,33 +147,9 @@ pub(super) fn plan_with_output(
             Status => ToolCall::Status,
             All | Evidence => unreachable!("evidence is planned before the shared rules"),
         };
-        Ok((call, output))
+        Ok(call)
     };
     plan().map_err(|error| ToolCallError::Arguments { surface, error })
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum OutputMode {
-    Full,
-    Compact,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct OutputArguments {
-    /// Concise structured output.
-    ///
-    /// Requires structured output (MCP 2025-06-18 or newer). Each passage appears once.
-    compact: Option<bool>,
-}
-
-impl OutputArguments {
-    fn validate(self) -> Result<OutputMode, ArgumentError> {
-        Ok(if self.compact.unwrap_or_default() {
-            OutputMode::Compact
-        } else {
-            OutputMode::Full
-        })
-    }
 }
 
 /// Fetch URLs. Use focus, find, or outline then sections.
@@ -199,8 +157,6 @@ impl OutputArguments {
 /// Pass exactly one of `url`, `urls` or `requests`; `url` may be omitted with `no_navigate`.
 #[derive(JsonSchema)]
 pub struct FetchToolArguments {
-    #[schemars(flatten)]
-    pub output: OutputArguments,
     #[schemars(flatten)]
     pub target: FetchTargetArguments,
     #[schemars(flatten)]
@@ -213,8 +169,6 @@ pub struct FetchToolArguments {
 #[derive(JsonSchema)]
 pub struct ExtractToolArguments {
     #[schemars(flatten)]
-    pub output: OutputArguments,
-    #[schemars(flatten)]
     pub input: ExtractInputArguments,
     #[schemars(flatten)]
     pub extract: ExtractArguments,
@@ -224,15 +178,13 @@ pub struct ExtractToolArguments {
 pub struct SearchRead {
     /// Focused bytes per hit.
     ///
-    /// Public pages only. Up to ten hits. Implies compact output.
+    /// Public pages only. Up to ten hits. Requires structured MCP (2025-06-18+).
     pub read_bytes: Option<Bounded<1, 12000>>,
 }
 
 /// Web search.
 #[derive(JsonSchema)]
 pub struct SearchToolArguments {
-    #[schemars(flatten)]
-    pub output: OutputArguments,
     #[schemars(flatten)]
     pub search: SearchArguments,
     #[schemars(flatten)]
@@ -243,16 +195,12 @@ pub struct SearchToolArguments {
 #[derive(JsonSchema)]
 pub struct CrawlToolArguments {
     #[schemars(flatten)]
-    pub output: OutputArguments,
-    #[schemars(flatten)]
     pub crawl: CrawlArguments,
 }
 
 /// Map site URLs.
 #[derive(JsonSchema)]
 pub struct MapToolArguments {
-    #[schemars(flatten)]
-    pub output: OutputArguments,
     #[schemars(flatten)]
     pub map: MapArguments,
 }

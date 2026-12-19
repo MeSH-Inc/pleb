@@ -74,9 +74,8 @@ fn batch_preflight_accounts_for_each_copy_of_the_url() {
         structured: true,
     };
     let urls: Vec<_> = (0..MAX_MCP_BATCH_URLS)
-        .map(|index| format!("https://example.com/{index}/{}", "x".repeat(8700)))
+        .map(|index| format!("https://example.com/{index}/{}", "x".repeat(26_000)))
         .collect();
-    assert!(budget.fits(&budget.success(urls.join("\n"), || json!({"items": urls}))));
     let error = preflight_mcp_batch(budget, urls.iter().map(String::as_str)).unwrap_err();
     assert_eq!(error.code, -32602);
     assert!(preflight_mcp_batch(budget, urls[..9].iter().map(String::as_str)).is_ok());
@@ -108,25 +107,22 @@ async fn batch_redirect_overflow_preserves_sibling_success() {
     )
     .await;
     let metadata = &result["structuredContent"];
-    assert_eq!(metadata["succeeded"], 1);
-    assert_eq!(metadata["failed"], 1);
     assert_eq!(
         metadata["items"][0],
         json!({
-            "index": 0, "url": first_url, "ok": false, "kind": "wire_limit", "exit_code": 1,
+            "url": first_url, "ok": false, "kind": "wire_limit", "exit_code": 1,
             "error": "final redirect URL exceeded MCP wire envelope budget",
         })
     );
     assert_eq!(metadata["items"][1]["ok"], true);
     assert_eq!(metadata["items"][1]["url"], second_url);
+    assert_eq!(metadata["items"][1]["strategy"], "cronet");
     assert_eq!(
         metadata["items"][1]["final_url"],
         format!("{second_url}/redirected")
     );
-    assert!(result["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("Sibling body"));
+    assert_eq!(result["content"][0]["text"], "");
+    assert_eq!(result["content"][1]["text"], "Sibling body");
 }
 
 #[tokio::test]
@@ -143,15 +139,12 @@ async fn batch_body_ceiling_includes_notice_and_markdown_closure() {
     ] {
         let items = vec![(batch_item(url, raw, false), Some(ceiling))];
         let result = emitted_result(&id, format_mcp_batch_output(budget, items, true)).await;
-        let (_, body) = result["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .rsplit_once("\n\n")
-            .unwrap();
+        let body = result["content"][0]["text"].as_str().unwrap();
         assert_eq!(body, expected);
         assert!(body.len() <= ceiling);
         let item = &result["structuredContent"]["items"][0];
-        assert_eq!(item["content_bytes"], expected.len());
+        assert!(item.get("content_bytes").is_none());
+        assert_eq!(item["strategy"], "cronet");
         assert_eq!(item["truncated"], true);
         assert_eq!(item["next_offset"], next_offset);
     }
@@ -191,16 +184,32 @@ async fn metadata_only_batch_preserves_projected_sections() {
     .collect();
     success.next_offset = Some(body.len());
     let sections = json!(success.sections);
+    let legacy_item = item.clone();
     let result = emitted_result(
         &id,
         format_mcp_batch_output(budget, vec![(item, None)], true),
     )
     .await;
     let item = &result["structuredContent"]["items"][0];
-    assert_eq!(item["content_bytes"], body.len());
+    assert!(item.get("content_bytes").is_none());
     assert_eq!(item["sections"], sections);
     assert!(item.get("next_offset").is_none());
-    let text = result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(result["content"][0]["text"], "");
+
+    // Legacy protocol preserves prose headers without body.
+    let legacy = emitted_result(
+        &id,
+        format_mcp_batch_output(
+            WireBudget {
+                id: &id,
+                structured: false,
+            },
+            vec![(legacy_item, None)],
+            true,
+        ),
+    )
+    .await;
+    let text = legacy["content"][0]["text"].as_str().unwrap();
     assert!(text.contains(&format!(" | Bytes: {} | ", body.len())));
     assert!(!text.contains("Next-Offset:"));
     assert!(!text.contains("Selected."));
@@ -241,16 +250,17 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
         .map(|url| (batch_item(url, &body, false), None))
         .collect();
     let batch = emitted_result(&id, format_mcp_batch_output(budget, items, true)).await;
-    let text = batch["content"][0]["text"].as_str().unwrap();
+    let content = batch["content"].as_array().unwrap();
     let items = batch["structuredContent"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 10);
+    assert_eq!(content.len(), 10);
     assert_eq!(batch["structuredContent"]["truncated"], true);
-    for (chapter, item) in text.split("\n\n---\n").skip(1).zip(items) {
-        let (header, rendered) = chapter.split_once("\n\n").unwrap();
+    for (block, item) in content.iter().zip(items) {
+        let rendered = block["text"].as_str().unwrap();
         let offset = item["next_offset"].as_u64().unwrap() as usize;
-        assert!(header.contains(&format!("Next-Offset: {offset}")));
         assert!(rendered.starts_with(&body[..offset]));
-        assert_eq!(item["content_bytes"], rendered.len());
+        assert!(item.get("content_bytes").is_none());
+        assert_eq!(item["strategy"], "cronet");
     }
 
     let pages = urls[..35]
@@ -295,17 +305,20 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
         timing_ms: 1,
     };
     let crawl = emitted_result(&id, format_mcp_crawl_output(budget, &crawl, seed)).await;
-    let text = crawl["content"][0]["text"].as_str().unwrap();
     assert_eq!(
         crawl["structuredContent"]["seed_final_origin"],
         "https://canonical.example.com"
     );
+    let crawl_content = crawl["content"].as_array().unwrap();
     let pages = crawl["structuredContent"]["pages"].as_array().unwrap();
     assert_eq!(pages.len(), 35);
-    for (chapter, page) in text.split("\n\n---\n").skip(1).zip(pages) {
-        let (_, rendered) = chapter.split_once("\n\n").unwrap();
-        assert_eq!(page["content_bytes"], rendered.len());
+    assert_eq!(crawl_content.len(), 35);
+    for (block, page) in crawl_content.iter().zip(pages) {
+        let rendered = block["text"].as_str().unwrap();
+        assert!(!rendered.is_empty());
+        assert_eq!(page["strategy"], "cronet");
         assert!(page.get("content").is_none());
+        assert!(page.get("content_bytes").is_none());
     }
 
     let map = crawl::MapResult {
@@ -328,10 +341,10 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
         stop_reason: crawl::TraversalStopReason::ResultLimitReached,
     };
     let response = emitted_result(&id, format_structured_map(budget, &map, seed)).await;
-    let text = response["content"][0]["text"].as_str().unwrap();
+    assert_eq!(response["content"], json!([]));
     let machine = &response["structuredContent"];
-    assert!(text.contains("5000 of at least 5200 matching sitemap URLs"));
     assert_eq!(machine["sitemap_incomplete"], true);
+    assert_eq!(machine["sitemap_total_matching"], 5200);
     assert_eq!(machine["prefix_counts"][0]["count"], 5200);
     let urls = machine["urls"].as_array().unwrap();
     assert!(!urls.is_empty() && urls.len() < 5000);
@@ -340,15 +353,11 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
     huge.urls.truncate(1);
     huge.prefix_counts[0].prefix = "界".repeat(100_000);
     let fitted = emitted_result(&id, format_structured_map(budget, &huge, seed)).await;
+    assert_eq!(fitted["content"], json!([]));
     assert!(fitted["structuredContent"].get("prefix_counts").is_none());
     assert_eq!(fitted["structuredContent"]["urls"][0], huge.urls[0]);
-    assert!(!fitted["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("Top prefixes"));
     for (retained, url) in urls.iter().zip(&map.urls) {
         assert_eq!(retained, url);
-        assert!(!text.contains(url));
     }
 }
 #[tokio::test]

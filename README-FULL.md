@@ -781,7 +781,6 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<URLS>...` | — | list of string | — | HTTP(S) URLs, or `-` to read newline-separated URLs from stdin; with `--no-navigate`, an optional expected origin. |
-| — | `compact` | boolean | — | Concise structured output. Requires structured output (MCP 2025-06-18 or newer). Each passage appears once. |
 | — | `requests` | list of objects, `1..=10` items | — | Per-URL public batch. |
 | — | `url` | HTTP(S) URL | — | HTTP(S) URL. |
 | — | `urls` | list of HTTP(S) URL, `1..=10` items | — | Public URL batch. |
@@ -868,7 +867,6 @@ pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 | :--- | :--- | :--- | :--- | :--- |
 | `<INPUT>` | — | string | — | Input file path, or `-` to read stdin. |
 | — | `artifact_path` | string | — | Staged file. |
-| — | `compact` | boolean | — | Concise structured output. Requires structured output (MCP 2025-06-18 or newer). Each passage appears once. |
 | — | `content` | string | — | Inline text, at most 1.5 MiB. |
 | `--expect-sha256` | — | 64 hex digits | — | Require this SHA-256 of the local bytes before extraction. |
 | `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
@@ -910,8 +908,7 @@ pleb search --extra-snippets "cronet http2"
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<QUERY>` | `query` | string | — | Search query. |
-| — | `compact` | boolean | — | Concise structured output. Requires structured output (MCP 2025-06-18 or newer). Each passage appears once. |
-| — | `read_bytes` | integer `1..=12000` | — | Focused bytes per hit. Public pages only. Up to ten hits. Implies compact output. |
+| — | `read_bytes` | integer `1..=12000` | — | Focused bytes per hit. Public pages only. Up to ten hits. Requires structured MCP (2025-06-18+). |
 | `-n`, `--limit` | `limit` | integer `1..=20` | `5` | Result count. |
 | `--provider` | `provider` | `auto`, `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `duckduckgo`, `federated` | `auto` | Search provider. |
 | `--mode` | `mode` | `auto`, `exact`, `semantic` | `auto` | Routing intent. |
@@ -944,7 +941,6 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<URL>` | `url` | HTTP(S) URL | — | Seed URL. |
-| — | `compact` | boolean | — | Concise structured output. Requires structured output (MCP 2025-06-18 or newer). Each passage appears once. |
 | `-d`, `--depth` | `depth` | integer `0..=5` | `2` | Link depth. |
 | `-n`, `--max-pages` | `max_pages` | integer `1..=50` | `10` | Page count. |
 | `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Extraction scope. |
@@ -966,7 +962,6 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<URL>` | `url` | HTTP(S) URL | — | Seed URL. |
-| — | `compact` | boolean | — | Concise structured output. Requires structured output (MCP 2025-06-18 or newer). Each passage appears once. |
 | `-n`, `--limit` | `limit` | integer `1..=5000` | `100` | URL count. |
 | `--no-sitemap` | `no_sitemap` | boolean | — | Skip sitemap.xml. |
 | `--path-filter` | `path_filter` | string | — | Path prefix. |
@@ -1007,7 +1002,7 @@ Numeric `2` and string `"2"` differ. A cancelled call has no reply if cancellati
 
 Tools run serially. While one waits, pleb queues up to 32 ordinary requests totaling at most 8 MiB of input (4 MiB per line). Overflow returns JSON-RPC error `-32000` on the rejected ID without starting it. Closing stdin drains accepted work. A client that stops reading replies can stall the session once the output buffer fills.
 
-MCP sessions that negotiate version `2025-11-25` or `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. By default, document bodies remain in `content[0].text`. Pass `pleb mcp --public-only` (or `PLEB_MCP_PUBLIC_ONLY=1`) to enforce public-host validation on single-URL `pleb_fetch` calls and reject passive `no_navigate` CDP attach as well as explicit `--proxy`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
+MCP sessions that negotiate version `2025-11-25` or `2025-06-18` receive non-redundant `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` (omitting `exit_code`) alongside a one-line `content[0].text` summary. Status text summarizes the structured report in one line. Document bodies remain clean in `content[i].text` without duplicated prose headers. Older clients (`2024-11-05` / `2025-03-26`) receive text-only prose with headers. Pass `pleb mcp --public-only` (or `PLEB_MCP_PUBLIC_ONLY=1`) to enforce public-host validation on single-URL `pleb_fetch` calls and reject passive `no_navigate` CDP attach as well as explicit `--proxy`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
 
 ### Read search results in one call
 
@@ -1015,23 +1010,19 @@ MCP sessions that negotiate version `2025-11-25` or `2025-06-18` receive `struct
 {"name":"pleb_search","arguments":{"query":"refund window v3.2","site":"example.org/manual","limit":2,"read_bytes":1600}}
 ```
 
-On structured MCP clients, `read_bytes` requests 1–12,000 focused Markdown bytes per public result. It implies compact output. Set `limit` to the number of candidates you are willing to read (1–10, default 5). Omit `read_bytes` for ordinary discovery. It cannot be combined with `urls_only` or `compact: false`.
+On structured MCP clients (`2025-06-18` or newer), `read_bytes` requests 1–12,000 focused Markdown bytes per public result. Set `limit` to the number of candidates you are willing to read (1–10, default 5). Omit `read_bytes` for ordinary discovery. It cannot be combined with `urls_only`.
 
 The provider search and the page requests are separate costs. The reader uses the existing public batch policy and concurrency, excludes browser actions, authenticated sessions and explicit proxies, and checks a single site constraint through redirects. It keeps distinct candidate URLs even when snippets match. Rank does not resolve publisher identity. Allow enough slots for competing editions and peers.
 
 Read `content[i].text` alongside `structuredContent.items[i]` in result order. Empty text can accompany a failed item. Check the provider, `omitted_results`, `collapsed_duplicates`, each final URL and digest, focus outcomes, and warnings. An empty list, a truncated passage or an unavailable edition cannot establish absence. Keep identical copies and differing accounts attributable to their respective sources.
 
-### Compact MCP replies
+### Structured MCP replies
 
-Use `compact: true` at the top level of `pleb_fetch`, `pleb_extract`, `pleb_crawl`, `pleb_map` or `pleb_search` after negotiating `2025-06-18` or `2025-11-25`. The core profile supports it on fetch and search. Leave it out for the standard text and structured formats. It does not apply to `pleb_status`, `pleb_evidence` or individual entries in `requests`.
+When an MCP client negotiates `2025-06-18` or `2025-11-25`, `pleb_fetch`, `pleb_extract`, `pleb_crawl`, `pleb_map`, and `pleb_search` emit a single non-redundant structured shape automatically:
 
-```json
-{"name":"pleb_fetch","arguments":{"urls":["https://example.org/a","https://example.org/b"],"focus":"return window","max_bytes":1600,"compact":true}}
-```
-
-- `compact: true` keeps each document body once in `content[i].text`. Pair it with `structuredContent.items[i]` for batch fetch, `pages[i]` for crawl, or the root `structuredContent` for a single document. A failed batch item keeps its slot with empty text and `ok: false`. Check the row before using its text. Link-only search, map and tool errors return `content: []` with data in `structuredContent`.
-- Keep the URL, `acquired_sha256`, focus and find outcomes, warnings, truncation flags and any `next_offset` together. Use `final_url` if present, otherwise `url`. A crawl reports `seed_final_origin` when the origin changed. Timings, strategy, redundant byte counts, empty discovery lists and false cache and escalation flags can be omitted on documents. Only `find_result.certified_absent: true` proves absence.
-- Compact replies never cut a passage or drop a peer to meet the 256 KiB JSON-RPC wire limit. When a reply exceeds 256 KiB, `isError` is true with `structuredContent.kind: "wire_limit"`; request fewer sources or narrower passages. Pleb makes no automatic retry.
+- Each document body appears once in `content[i].text`, paired 1:1 with `structuredContent.items[i]` for batch fetch / search-read, `pages[i]` for crawl, or the root `structuredContent` for a single document. A failed batch item keeps its slot with empty text and `ok: false`. Check the row before using its text. Link-only search and map return `content: []` with data in `structuredContent`. Tool errors (`isError: true`) return a one-line `"{kind}: {error} {hint}"` summary in `content[0].text` plus structured fields in `structuredContent`.
+- Keep the URL, `acquired_sha256`, `strategy`, focus and find outcomes, warnings, truncation flags, and any `next_offset` together. Use `final_url` if present, otherwise `url`. A crawl reports `seed_final_origin` when the origin changed. Timings, redundant `content_bytes`, empty discovery lists, and `false` `cached`/`escalated` flags are omitted on structured documents. Only `find_result.certified_absent: true` proves absence.
+- Batch fetch, crawl, map, and search-read gracefully fit within the 256 KiB JSON-RPC wire limit (truncating bodies with `next_offset` / `truncated: true`, or omitting tail entries with `wire_omitted_*` counts), returning `wire_limit` only when mandatory metadata alone cannot fit. Single-document fetch and extract cap bodies at 256 KiB and structured metadata at 64 KiB.
 
 MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
 

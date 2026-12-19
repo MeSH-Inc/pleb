@@ -1,10 +1,11 @@
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use super::fetch::{cut_body, set_omission, set_optional};
+use super::fetch::{cut_body, format_mcp_batch_with_envelope, set_omission, set_optional};
 use super::{
     clamp_meta_field, serialized_tool_ok_envelope_len, tool_error, tool_error_from_fetch, tool_ok,
-    tool_success, wire_url, RpcError, WireBudget, MAX_MCP_BATCH_RESPONSE_BYTES,
+    tool_paired, tool_structured_only, wire_url, RpcError, WireBudget,
+    MAX_MCP_BATCH_RESPONSE_BYTES,
 };
 use crate::arguments::search::SearchPlan;
 use crate::arguments::traversal::{CrawlPlan, MapPlan};
@@ -111,15 +112,21 @@ async fn read_search_results(
             items.push((item, Some(bytes)));
         }
     }
-    let mut result = super::compact::batch(items);
-    let meta = &mut result["structuredContent"];
-    meta["provider"] = json!(response.provider);
+    let mut extra = serde_json::Map::new();
+    extra.insert("provider".into(), json!(response.provider));
     if !response.providers_used.is_empty() {
-        meta["providers_used"] = json!(response.providers_used);
+        extra.insert("providers_used".into(), json!(response.providers_used));
     }
-    set_omission(meta, "omitted_results", omitted);
-    set_omission(meta, "collapsed_duplicates", response.collapsed_duplicates);
-    Ok(result)
+    if omitted > 0 {
+        extra.insert("omitted_results".into(), json!(omitted));
+    }
+    if response.collapsed_duplicates > 0 {
+        extra.insert(
+            "collapsed_duplicates".into(),
+            json!(response.collapsed_duplicates),
+        );
+    }
+    format_mcp_batch_with_envelope(budget, items, true, Some(&extra))
 }
 
 pub(super) fn format_mcp_search(
@@ -132,23 +139,9 @@ pub(super) fn format_mcp_search(
     let total = results.len();
     let mut base = json!(response);
     base.as_object_mut().unwrap().remove("results");
-    let assemble = |count, summary| {
+    let assemble = |count| {
         let retained: &[search::SearchResult] = &results[..count];
-        let mut view = response.clone();
-        let text = if urls_only {
-            retained
-                .iter()
-                .map(|result| result.url.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else if summary {
-            format!("Search: {} | Retained: {count}/{total}", response.provider)
-        } else {
-            view.results = retained.to_vec();
-            let status = search::format_search_status_line(&view, limit);
-            format!("{status}\n\n{}", search::format_results(&view))
-        };
-        budget.success(text, || {
+        if budget.structured {
             let mut metadata = base.clone();
             if urls_only {
                 metadata["urls"] = json!(retained.iter().map(|item| &item.url).collect::<Vec<_>>());
@@ -157,14 +150,26 @@ pub(super) fn format_mcp_search(
                 metadata["results"] = json!(retained);
                 set_omission(&mut metadata, "omitted_results", total - count);
             }
-            metadata
-        })
+            return tool_structured_only(metadata);
+        }
+        let mut view = response.clone();
+        let text = if urls_only {
+            retained
+                .iter()
+                .map(|result| result.url.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            view.results = retained.to_vec();
+            let status = search::format_search_status_line(&view, limit);
+            format!("{status}\n\n{}", search::format_results(&view))
+        };
+        tool_ok(text)
     };
-    if let Some(full) = budget.fitting(assemble(total, false)) {
+    if let Some(full) = budget.fitting(assemble(total)) {
         return Ok(full);
     }
-    let summary = budget.structured && !urls_only;
-    budget.require_fit(budget.fit_prefix(total, |count| assemble(count, summary)))
+    budget.require_fit(budget.fit_prefix(total, assemble))
 }
 
 fn append_mcp_traversal_sections(
@@ -235,13 +240,19 @@ pub(super) fn format_mcp_crawl_output(
     let total = result.pages.len();
     let total_leaves = result.document_leaves.len();
     let total_failures = result.failed_pages.len();
-    let seed_origin = result.seed_final_origin.clone().or_else(|| {
-        result
-            .pages
-            .first()
-            .and_then(|page| url::Url::parse(&page.url).ok())
-            .map(|url| url.origin().ascii_serialization())
-    });
+    let seed_origin = result
+        .seed_final_origin
+        .clone()
+        .or_else(|| {
+            result
+                .pages
+                .first()
+                .and_then(|page| url::Url::parse(&page.url).ok())
+                .map(|url| url.origin().ascii_serialization())
+        })
+        .filter(|origin| {
+            !url::Url::parse(seed).is_ok_and(|url| url.origin().ascii_serialization() == *origin)
+        });
     let host = crawl::url_host_or_raw(seed);
     let assemble = |cap, pages: usize, leaves, failures, headers| {
         let cuts: Vec<_> = result.pages[..pages]
@@ -258,6 +269,90 @@ pub(super) fn format_mcp_crawl_output(
                 )
             })
             .collect();
+        let mut truncated = result.stop_reason != crawl::TraversalStopReason::FrontierExhausted
+            || pages < total
+            || leaves < total_leaves
+            || failures < total_failures
+            || result.omitted_document_leaves > 0;
+        if budget.structured {
+            let mut paired_bodies = Vec::with_capacity(pages);
+            let mut retained = Vec::with_capacity(pages);
+            for (page, cut) in result.pages[..pages].iter().zip(cuts) {
+                let page_truncated = cut.shortened || page.truncated;
+                truncated |= page_truncated;
+                let mut entry = json!({
+                    "url": page.url,
+                    "status_code": page.status_code,
+                    "depth": page.depth,
+                    "strategy": page.strategy,
+                    "content_outcome": page.content_outcome,
+                    "acquired_sha256": page.acquired_sha256,
+                    "truncated": page_truncated,
+                });
+                if page.cached {
+                    entry["cached"] = json!(true);
+                }
+                set_optional(&mut entry, "next_offset", cut.next_offset);
+                set_optional(&mut entry, "focus_outcome", page.focus_outcome);
+                set_optional(&mut entry, "focus_section", page.focus_section.as_ref());
+                if headers {
+                    set_optional(&mut entry, "requested_url", page.requested_url.as_ref());
+                    set_optional(
+                        &mut entry,
+                        "representation_url",
+                        page.representation_url.as_ref(),
+                    );
+                    set_optional(&mut entry, "title", page.title.as_ref());
+                    set_optional(&mut entry, "warning", page.warning.as_ref());
+                    set_optional(
+                        &mut entry,
+                        "alias_urls",
+                        (!page.alias_urls.is_empty()).then_some(&page.alias_urls),
+                    );
+                } else {
+                    let omitted = usize::from(page.requested_url.is_some())
+                        + usize::from(page.representation_url.is_some())
+                        + page.alias_urls.len();
+                    set_omission(&mut entry, "omitted_urls", omitted);
+                }
+                retained.push(entry);
+                paired_bodies.push(cut.text);
+            }
+            let mut metadata = json!({
+                "seed_url": seed,
+                "stop_reason": result.stop_reason,
+                "pages_attempted": result.pages_attempted,
+                "truncated": truncated,
+                "pages": retained,
+                "document_leaves": &result.document_leaves[..leaves],
+                "failed_pages": &result.failed_pages[..failures],
+            });
+            if result.scope != crate::extract::ExtractionScope::Clean {
+                metadata["scope"] = json!(result.scope);
+            }
+            set_optional(&mut metadata, "seed_final_origin", seed_origin.as_ref());
+            set_optional(
+                &mut metadata,
+                "path_filter_hint",
+                result
+                    .path_filter_hint
+                    .as_deref()
+                    .map(|s| clamp_meta_field(s, 512)),
+            );
+            set_omission(
+                &mut metadata,
+                "traversal_omitted_leaves",
+                result.omitted_document_leaves,
+            );
+            set_omission(&mut metadata, "wire_omitted_pages", total - pages);
+            set_omission(&mut metadata, "wire_omitted_leaves", total_leaves - leaves);
+            set_omission(
+                &mut metadata,
+                "wire_omitted_failures",
+                total_failures - failures,
+            );
+            return tool_paired(paired_bodies, metadata);
+        }
         let output_bytes: usize = cuts.iter().map(|cut| cut.text.len()).sum();
         let mut text = format!(
             "# Crawl Results: {}\nPages: {total} | Attempted: {} | Stop-Reason: {} | Output-Bytes: {} | Time: {}ms",
@@ -283,15 +378,8 @@ pub(super) fn format_mcp_crawl_output(
         if let Some(hint) = &result.path_filter_hint {
             let _ = write!(text, "\n{}", clamp_meta_field(hint, 512));
         }
-        let mut retained = Vec::new();
-        let mut truncated = result.stop_reason != crawl::TraversalStopReason::FrontierExhausted
-            || pages < total
-            || leaves < total_leaves
-            || failures < total_failures
-            || result.omitted_document_leaves > 0;
         for (index, (page, cut)) in result.pages[..pages].iter().zip(&cuts).enumerate() {
             let bytes = cut.text.len();
-            truncated |= cut.shortened || page.truncated;
             let url = wire_url(&page.url);
             let ordinal = index + 1;
             let _ = write!(text, "\n\n---\n## [{ordinal}/{total}] {url}");
@@ -327,29 +415,6 @@ pub(super) fn format_mcp_crawl_output(
             if !cut.text.is_empty() {
                 let _ = write!(text, "\n\n{}", cut.text);
             }
-            if budget.structured {
-                let mut entry = json!({
-                    "url": page.url, "status_code": page.status_code, "depth": page.depth,
-                    "content_bytes": bytes, "acquired_sha256": page.acquired_sha256,
-                });
-                set_optional(&mut entry, "focus_outcome", page.focus_outcome);
-                set_optional(&mut entry, "focus_section", page.focus_section.as_ref());
-                if headers {
-                    set_optional(&mut entry, "requested_url", page.requested_url.as_ref());
-                    set_optional(&mut entry, "title", page.title.as_ref());
-                    set_optional(
-                        &mut entry,
-                        "alias_urls",
-                        (!page.alias_urls.is_empty()).then_some(&page.alias_urls),
-                    );
-                } else {
-                    let omitted = usize::from(page.requested_url.is_some())
-                        + usize::from(page.representation_url.is_some())
-                        + page.alias_urls.len();
-                    set_omission(&mut entry, "omitted_urls", omitted);
-                }
-                retained.push(entry);
-            }
         }
         if pages < total {
             let _ = write!(
@@ -370,20 +435,7 @@ pub(super) fn format_mcp_crawl_output(
             );
             text.truncate(text.trim_end().len());
         }
-        budget.success(text, || {
-            let mut metadata = json!({
-                "seed_url": seed, "stop_reason": result.stop_reason, "pages_fetched": total,
-                "pages_attempted": result.pages_attempted, "truncated": truncated, "pages": retained,
-                "document_leaves": &result.document_leaves[..leaves], "failed_pages": &result.failed_pages[..failures],
-            });
-            set_optional(&mut metadata, "seed_final_origin", seed_origin.as_ref());
-            set_optional(&mut metadata,"path_filter_hint",result.path_filter_hint.as_deref().map(|s|clamp_meta_field(s,512)));
-            set_omission(&mut metadata, "traversal_omitted_leaves", result.omitted_document_leaves);
-            set_omission(&mut metadata, "wire_omitted_pages", total - pages);
-            set_omission(&mut metadata, "wire_omitted_leaves", total_leaves - leaves);
-            set_omission(&mut metadata, "wire_omitted_failures", total_failures - failures);
-            metadata
-        })
+        tool_ok(text)
     };
     let maximum = result
         .pages
@@ -416,15 +468,10 @@ pub(super) fn format_structured_map(
     result: &crawl::MapResult,
     seed: &str,
 ) -> Result<Value, RpcError> {
-    use std::fmt::Write as _;
     let total = result.urls.len();
     let total_leaves = result.document_leaves.len();
     let total_failures = result.failed_pages.len();
     let render = |urls, leaves, failures, prefixes: bool| {
-        let mut text = format!(
-            "# Site Map: {seed}\nURLs: {total} | From-Sitemap: {} | Attempted: {} | Sitemaps-Fetched: {} | Stop-Reason: {} | Document-Leaves: {total_leaves} | Failed: {total_failures}",
-            result.from_sitemap, result.pages_attempted, result.sitemaps_fetched, result.stop_reason.as_str(),
-        );
         let mut metadata = json!({
             "seed_url": seed, "stop_reason": result.stop_reason, "total_urls": total,
             "pages_attempted": result.pages_attempted, "sitemaps_fetched": result.sitemaps_fetched,
@@ -436,8 +483,7 @@ pub(super) fn format_structured_map(
         if result.sitemap_incomplete {
             metadata["sitemap_incomplete"] = json!(true);
         }
-        if let Some(cue) = result.sitemap_cue_with_prefixes(prefixes) {
-            text.push_str(&format!("\n{cue}"));
+        if result.sitemap_cue_with_prefixes(prefixes).is_some() {
             set_optional(
                 &mut metadata,
                 "sitemap_total_matching",
@@ -460,37 +506,19 @@ pub(super) fn format_structured_map(
             "seed_final_origin",
             result.seed_final_origin.as_ref(),
         );
-        for (label, field, count) in [
-            ("URLs", "wire_omitted_urls", total - urls),
-            (
-                "document leaves",
-                "wire_omitted_leaves",
-                total_leaves - leaves,
-            ),
-            (
-                "failed pages",
-                "wire_omitted_failures",
-                total_failures - failures,
-            ),
+        for (field, count) in [
+            ("wire_omitted_urls", total - urls),
+            ("wire_omitted_leaves", total_leaves - leaves),
+            ("wire_omitted_failures", total_failures - failures),
         ] {
-            if count > 0 {
-                let _ = write!(text, "\n{count} {label} omitted for 256 KiB MCP wire limit");
-                set_omission(&mut metadata, field, count);
-            }
+            set_omission(&mut metadata, field, count);
         }
-        if result.omitted_document_leaves > 0 {
-            let _ = write!(
-                text,
-                "\n{} document leaves omitted during traversal",
-                result.omitted_document_leaves
-            );
-            set_omission(
-                &mut metadata,
-                "traversal_omitted_leaves",
-                result.omitted_document_leaves,
-            );
-        }
-        tool_success(text, Some(metadata))
+        set_omission(
+            &mut metadata,
+            "traversal_omitted_leaves",
+            result.omitted_document_leaves,
+        );
+        tool_structured_only(metadata)
     };
     // Omit the optional preview from both surfaces if even the empty list
     // cannot accommodate it.
@@ -608,12 +636,10 @@ pub(super) async fn call_crawl(
     ctx: &RuntimeContext,
     budget: WireBudget<'_>,
     CrawlPlan { url, options }: CrawlPlan,
-    compact: bool,
 ) -> std::result::Result<Value, RpcError> {
     let request = PublicCrawlRequest::new(ctx, &url, options)?;
     let url = request.url().to_owned();
     match crawl::crawl_public(ctx, request).await {
-        Ok(result) if compact => Ok(super::compact::crawl(result, &url)),
         Ok(result) => format_mcp_crawl_output(budget, &result, &url),
         Err(err) => match err.downcast::<FetchError>() {
             Ok(fetch_err) => Ok(tool_error_from_fetch(budget.structured, &fetch_err)),

@@ -429,38 +429,35 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
             }}}),
     ).await;
     assert_eq!(response["result"]["isError"], false, "{response}");
-    let result = response["result"]["content"][0]["text"].as_str().unwrap();
-    let items: Vec<_> = result.split("---\n").skip(1).collect();
-    assert_eq!(items.len(), 7, "{result}");
+    let items: Vec<_> = response["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(items.len(), 7, "{response}");
     assert!(
         items[0].contains("- ## A") && !items[0].contains("A selected."),
-        "{result}"
+        "{response}"
     );
     assert!(
         items[1].contains("A selected.") && items[1].contains("B selected."),
-        "{result}"
+        "{response}"
     );
-    assert!(!items[1].contains("Unselected body words"), "{result}");
-    for index in [0, 1] {
-        assert!(items[index].contains("Truncated: true"), "{result}");
-    }
-    assert!(
-        items[2].contains("Status: 200") && !items[2].contains("A selected."),
-        "{result}"
-    );
-    assert!(
-        items[3].contains("kind=digest_mismatch, exit_code=8"),
-        "{result}"
-    );
-    assert!(
-        items[4].contains("A selected.") && items[4].contains("Next-Offset:"),
-        "{result}"
-    );
+    assert!(!items[1].contains("Unselected body words"), "{response}");
     let structured = response["result"]["structuredContent"]["items"]
         .as_array()
         .unwrap();
-    let projected_bytes = section_a.len() + "\n\n".len() + section_b.len();
-    assert_eq!(structured[2]["content_bytes"], projected_bytes);
+    for index in [0, 1] {
+        assert_eq!(structured[index]["truncated"], true, "{response}");
+    }
+    assert_eq!(structured[2]["status_code"], 200, "{response}");
+    assert_eq!(items[2], "", "{response}");
+    assert_eq!(structured[3]["kind"], "digest_mismatch", "{response}");
+    assert_eq!(structured[3]["exit_code"], 8, "{response}");
+    assert_eq!(items[3], "", "{response}");
+    assert!(items[4].contains("A selected."), "{response}");
+    assert!(structured[4]["next_offset"].is_u64(), "{response}");
     assert_eq!(
         structured[2]["sections"],
         json!([{
@@ -469,14 +466,11 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
             "selector": "B", "matched": true, "content_bytes": section_b.len(), "truncated": false,
         }])
     );
-    assert!(items[2].contains(&format!(" | Bytes: {projected_bytes} | ")));
     for index in [0, 1, 2, 3, 5, 6] {
-        assert!(!items[index].contains("Next-Offset:"), "{result}");
         assert!(structured[index].get("next_offset").is_none(), "{response}");
     }
     let sections = structured[1]["sections"].as_array().unwrap();
-    let (_, selected) = items[1].split_once("\n\n").unwrap();
-    let delivered = selected.split("\n\n[... truncated").next().unwrap();
+    let delivered = items[1].split("\n\n[... truncated").next().unwrap();
     let (first, second) = delivered.split_once("\n\n## B").unwrap();
     assert_eq!(sections[0]["content_bytes"], first.len());
     assert_eq!(sections[1]["content_bytes"], second.len() + "## B".len());
@@ -1033,26 +1027,18 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
     );
     let batch = &batch_resp["result"]["structuredContent"];
     assert_eq!(batch["truncated"], true);
-    assert_eq!(batch["succeeded"], 10);
-    let batch_text = batch_resp["result"]["content"][0]["text"].as_str().unwrap();
-    let chapters: Vec<_> = batch_text.split("\n\n---\n").skip(1).collect();
+    let blocks = batch_resp["result"]["content"].as_array().unwrap();
     let items = batch["items"].as_array().unwrap();
-    assert_eq!(chapters.len(), items.len());
+    assert_eq!(blocks.len(), items.len());
     assert_eq!(items.len(), 10);
-    for (index, (item, chapter)) in items.iter().zip(chapters).enumerate() {
-        let (header, body) = chapter.split_once("\n\n").unwrap();
-        assert!(header.contains(&format!("## [{}/10]", index + 1)));
-        assert!(header.contains(&format!("Bytes: {} |", body.len())));
-        assert!(header.contains("Truncated: true"));
+    for (item, block) in items.iter().zip(blocks) {
+        let body = block["text"].as_str().unwrap();
+        assert_eq!(item["ok"], true);
+        assert!(item["strategy"].is_string());
         assert!(body.contains("[... truncated"), "{body}");
-        assert_eq!(item["index"], index);
-        assert_eq!(item["content_bytes"], body.len());
+        assert!(item.get("content_bytes").is_none());
         assert_eq!(item["truncated"], true);
-        let offset = header
-            .lines()
-            .find_map(|line| line.strip_prefix("Next-Offset: "))
-            .unwrap();
-        assert_eq!(item["next_offset"], offset.parse::<usize>().unwrap());
+        assert!(item["next_offset"].as_u64().unwrap() > 0);
     }
 
     let (wire_bytes, inventory_response) = send_rpc_with_wire_size(
@@ -1071,25 +1057,24 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
     let items = inventory_response["result"]["structuredContent"]["items"]
         .as_array()
         .unwrap();
+    let blocks = inventory_response["result"]["content"].as_array().unwrap();
     assert_eq!(items.len(), 2);
+    assert_eq!(blocks.len(), 2);
     let mut trimmed = false;
-    for item in items {
+    for (item, block) in items.iter().zip(blocks) {
         assert_eq!(item["ok"], true);
-        assert_eq!(item["content_bytes"], 0);
+        assert_eq!(block["text"], "");
         assert_eq!(item["truncated"], true);
         assert!(item.get("next_offset").is_none());
+        let kept = item
+            .get("resources")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
         let count = item["omitted_resources"].as_u64().unwrap_or(0) as usize;
-        assert_eq!(
-            item["resources"].as_array().unwrap().len() + count,
-            DISCOVERY_RESOURCE_COUNT
-        );
+        assert_eq!(kept + count, DISCOVERY_RESOURCE_COUNT);
         trimmed |= count > 0;
     }
     assert!(trimmed);
-    let text = inventory_response["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap();
-    assert!(!text.contains("Next-Offset:"));
 
     // 5. BOM-prefixed inline %PDF-1.4 with explicit text/plain must still be rejected (-32602).
     let bom_pdf_resp = send_rpc(
@@ -1135,19 +1120,12 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
         }),
     )
     .await;
-    let offset_text = offset_resp["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap();
-    let next_off: usize = offset_text
-        .lines()
-        .find_map(|l| l.strip_prefix("Next-Offset: "))
-        .expect("expected Next-Offset on truncated batch slice")
-        .trim()
-        .parse()
-        .unwrap();
+    let next_off = offset_resp["result"]["structuredContent"]["items"][0]["next_offset"]
+        .as_u64()
+        .expect("expected next_offset on truncated batch slice") as usize;
     assert!(
         next_off > 500,
-        "batch Next-Offset with offset=500 must advance past 500, got {next_off} in:\n{offset_text}"
+        "batch next_offset with offset=500 must advance past 500, got {next_off} in:\n{offset_resp}"
     );
 
     // 7. Oversized JSON-RPC id is rejected at the request boundary with bounded id:null (-32600).
@@ -1203,20 +1181,20 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
         }),
     )
     .await;
-    let fence_text = fence_resp["result"]["content"][0]["text"].as_str().unwrap();
-    let fence_count = fence_text
-        .lines()
-        .filter(|l| l.trim_start().starts_with("```"))
-        .count();
-    assert_eq!(
-        fence_count % 2,
-        0,
-        "truncated Markdown batch items must close open fences evenly (found {fence_count}):\n{fence_text}"
-    );
-    assert!(
-        fence_text.contains("## [2/2]"),
-        "second batch item header must remain visible outside code fences"
-    );
+    let fence_blocks = fence_resp["result"]["content"].as_array().unwrap();
+    assert_eq!(fence_blocks.len(), 2);
+    for (idx, block) in fence_blocks.iter().enumerate() {
+        let text = block["text"].as_str().unwrap();
+        let fence_count = text
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count();
+        assert_eq!(
+            fence_count % 2,
+            0,
+            "truncated Markdown batch item {idx} must close open fences evenly (found {fence_count}):\n{text}"
+        );
+    }
 
     server.abort();
     drop(writer);
@@ -1609,15 +1587,25 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
         )
         .await;
         let result = &response["result"];
-        let text = result["content"][0]["text"].as_str().unwrap();
         let data = &result["structuredContent"];
         if name == "pleb_map" {
+            assert_eq!(result["content"], json!([]));
             assert_eq!(data["urls"].as_array().unwrap().len(), 1);
             assert_eq!(data["pages_attempted"], 1);
         } else {
             assert_eq!(data["pages"][1]["focus_outcome"], "ranked", "{response}");
             assert_eq!(data["pages"][2]["focus_outcome"], "ranked");
-            assert!(text.contains("14 days. Excludes gift cards."));
+            let joined: String = result["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                joined.contains("14 days. Excludes gift cards."),
+                "{response}"
+            );
         }
     }
 
@@ -1854,64 +1842,44 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         "pleb_crawl serialized wire envelope {crawl_wire_len} exceeded {MAX_MCP_BATCH_RESPONSE_BYTES}"
     );
     assert_eq!(crawl_resp["result"]["isError"], false);
-    let crawl_text = crawl_resp["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(crawl_text.contains("Stop-Reason:"));
-    assert!(crawl_text.contains("## Failed Pages"));
     let crawl = &crawl_resp["result"]["structuredContent"];
     assert_eq!(crawl["truncated"], true);
+    assert!(crawl["stop_reason"].is_string());
+    assert!(!crawl["failed_pages"].as_array().unwrap().is_empty());
     let pages = crawl["pages"].as_array().unwrap();
+    let crawl_blocks = crawl_resp["result"]["content"].as_array().unwrap();
     assert!(!pages.is_empty());
-    let chapters = crawl_text.split("\n\n---\n").skip(1).collect::<Vec<_>>();
-    assert_eq!(chapters.len(), pages.len());
-    for (chapter, page) in chapters.iter().zip(pages) {
-        let header = chapter.split_once("\n\n").unwrap().0;
-        assert!(header
-            .lines()
-            .next()
-            .unwrap()
-            .ends_with(page["url"].as_str().unwrap()));
-        let bytes = header
-            .lines()
-            .find_map(|line| line.split_once(" | Bytes: "))
-            .unwrap()
-            .1;
-        assert_eq!(page["content_bytes"], bytes.parse::<usize>().unwrap());
+    assert_eq!(crawl_blocks.len(), pages.len());
+    for (block, page) in crawl_blocks.iter().zip(pages) {
+        let body = block["text"].as_str().unwrap();
         assert!(page.get("content").is_none());
-    }
-    let mut fence_open = false;
-    for line in crawl_text.lines() {
-        if line.starts_with("```") {
-            fence_open = !fence_open;
-        } else if line.starts_with("## [") {
-            assert!(
-                !fence_open,
-                "page header inside the preceding page's code fence"
-            );
+        assert!(page.get("content_bytes").is_none());
+        assert!(page["strategy"].is_string());
+        let mut fence_open = false;
+        for line in body.lines() {
+            if line.starts_with("```") {
+                fence_open = !fence_open;
+            }
         }
+        assert!(
+            !fence_open,
+            "unbalanced code fence in crawl page {}",
+            page["url"]
+        );
     }
-    assert!(!fence_open);
 
-    let native_page = crawl_text
-        .split("\n---\n")
-        .find(|section| {
-            section
-                .lines()
-                .next()
-                .is_some_and(|line| line.ends_with("/native"))
-        })
+    let native_idx = pages
+        .iter()
+        .position(|page| page["url"].as_str().is_some_and(|u| u.ends_with("/native")))
         .unwrap();
-    let hint = native_page
-        .lines()
-        .find_map(|line| line.strip_prefix("Next-Offset: "))
-        .unwrap();
-    assert!(hint.contains("scope=full"));
-    let offset: usize = hint.split_whitespace().next().unwrap().parse().unwrap();
+    let offset = pages[native_idx]["next_offset"].as_u64().unwrap() as usize;
     assert!(
         (1..10_000).contains(&offset),
         "expected an actual wire cut: {offset}"
     );
     let expected = &native[offset..offset + 50];
-    assert!(!native_page.contains(expected));
+    let native_body = crawl_blocks[native_idx]["text"].as_str().unwrap();
+    assert!(!native_body.contains(expected));
     let follow = send_rpc(&mut writer, &mut reader, &json!({
         "jsonrpc": "2.0", "id": 505, "method": "tools/call",
         "params": {"name": "pleb_fetch", "arguments": {"url": format!("{base}/native"), "offset": offset, "scope": "full"}}
@@ -1936,11 +1904,17 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
             }),
         )
         .await;
-        let text = identities["result"]["content"][0]["text"].as_str().unwrap();
+        let metadata = &identities["result"]["structuredContent"];
+        if tool == "pleb_map" {
+            assert_eq!(identities["result"]["content"], json!([]));
+        } else {
+            assert_eq!(
+                identities["result"]["content"].as_array().unwrap().len(),
+                metadata["pages"].as_array().unwrap().len()
+            );
+        }
         for part in ["one", "two"] {
             let url = format!("{base}/dataset?key={common_query}&part={part}");
-            let metadata = &identities["result"]["structuredContent"];
-            assert_eq!(text.contains(&url), tool == "pleb_crawl");
             if tool == "pleb_crawl" {
                 assert!(metadata["pages"]
                     .as_array()
@@ -2038,9 +2012,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         "pleb_map serialized wire envelope {map_wire_len} exceeded {MAX_MCP_BATCH_RESPONSE_BYTES}"
     );
     assert_eq!(map_resp["result"]["isError"], false);
-    let map_text = map_resp["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(map_text.contains("Stop-Reason:"));
-    assert!(map_text.contains("omitted for 256 KiB MCP wire limit"));
+    assert_eq!(map_resp["result"]["content"], json!([]));
     let map = &map_resp["result"]["structuredContent"];
     let retained = map["urls"].as_array().unwrap();
     assert_eq!(map["total_urls"], 5000);
@@ -2054,7 +2026,6 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         assert!(
             url.ends_with("padding-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
-        assert!(!map_text.contains(url));
     }
 
     let legacy_init = send_rpc(
@@ -2105,10 +2076,9 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
             }}
         })).await;
         assert_eq!(response["result"]["isError"], false);
-        let output = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(response["result"]["content"], json!([]));
         let metadata = &response["result"]["structuredContent"];
         if urls_only {
-            assert_eq!(output.trim(), format!("{base}/r1\n{base}/r2"));
             assert_eq!(
                 metadata["urls"],
                 json!([format!("{base}/r1"), format!("{base}/r2")])
@@ -2117,8 +2087,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
             assert!(!metadata.to_string().contains("snippet"));
         } else {
             assert_eq!(metadata["results"][0]["snippet"], "Primary snippet one.");
-            assert!(output.contains("Primary snippet one."));
-            assert!(output.contains("Primary snippet two."));
+            assert_eq!(metadata["results"][1]["snippet"], "Primary snippet two.");
         }
     }
     drop(search_writer);
@@ -2168,9 +2137,8 @@ async fn negotiated_extract_bounds_large_resource_and_tool_metadata() {
         metadata["omitted_resources"],
         DISCOVERY_RESOURCE_COUNT - retained
     );
-    let text = result["content"][0]["text"].as_str().unwrap();
-    let (_, body) = text.split_once("\n\n").unwrap();
-    assert_eq!(metadata["content_bytes"], body.len());
+    let body = result["content"][0]["text"].as_str().unwrap();
+    assert!(metadata.get("content_bytes").is_none());
     assert!(body.len() <= MAX_MCP_DOCUMENT_OUTPUT_BYTES);
     assert!(body.contains("Distinct body text."));
     assert!(!metadata.to_string().contains("Distinct body text."));
@@ -2178,21 +2146,21 @@ async fn negotiated_extract_bounds_large_resource_and_tool_metadata() {
     // A sections cue is sized with the inventory. Appending it after fitting
     // the discovery list can overflow the structured metadata budget.
     let inventory = large_discovery_document(true);
-    let compact = send_rpc(&mut writer, &mut reader, &json!({
+    let cued = send_rpc(&mut writer, &mut reader, &json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
         "params": {"name": "pleb_extract", "arguments": {
             "url": "https://example.com/inventory", "content_type": "text/html", "content": inventory,
-            "max_bytes":512, "compact":true
+            "max_bytes":512
         }},
     })).await;
-    let meta = &compact["result"]["structuredContent"];
+    let meta = &cued["result"]["structuredContent"];
     assert!(meta["sections_cue"].is_string());
     assert!(serde_json::to_vec(meta).unwrap().len() <= MAX_MCP_SINGLE_STRUCTURED_BYTES);
     assert_eq!(
         meta["omitted_resources"],
         DISCOVERY_RESOURCE_COUNT - meta["resources"].as_array().unwrap().len()
     );
-    assert!(compact["result"]["content"][0]["text"]
+    assert!(cued["result"]["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("Distinct body text."));

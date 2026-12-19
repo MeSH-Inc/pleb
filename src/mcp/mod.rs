@@ -1,4 +1,3 @@
-mod compact;
 mod evidence;
 mod explore;
 mod fetch;
@@ -226,7 +225,7 @@ fn protocol_request(
                     "name": "pleb",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": format!("{instructions} With structuredContent, compact=true pairs content[i] with items[i] or pages[i] and omits search/map prose.")
+                "instructions": format!("{instructions} With structuredContent, content[i] pairs with items[i] or pages[i] and search/map omit prose.")
             }))
         }
         "tools/list" => {
@@ -239,7 +238,7 @@ fn protocol_request(
 fn plan_request(
     ctx: &RuntimeContext,
     params: Option<&Value>,
-) -> std::result::Result<(ToolCall, plan::OutputMode), RpcError> {
+) -> std::result::Result<ToolCall, RpcError> {
     let params_obj = params
         .and_then(Value::as_object)
         .ok_or_else(|| RpcError::invalid_params("tools/call requires an object params"))?;
@@ -258,7 +257,7 @@ fn plan_request(
             ))
         }
     };
-    plan::plan_with_output(
+    plan::plan_tool_call_for_profile(
         ctx.config.mcp_profile,
         name,
         args,
@@ -271,27 +270,21 @@ async fn call_tool(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     call: ToolCall,
-    output: plan::OutputMode,
 ) -> std::result::Result<Value, RpcError> {
-    let compact = matches!(output, plan::OutputMode::Compact);
-    if compact {
-        compact::preflight(budget)?;
-    }
-    let structured_only = matches!(
-        &call,
-        ToolCall::Map(_)
-            | ToolCall::Search {
-                read_bytes: None,
-                ..
-            }
-    );
-    let mut result = match call {
-        ToolCall::Fetch(plan) => call_fetch(ctx, budget, plan, compact).await,
+    match call {
+        ToolCall::Fetch(plan) => call_fetch(ctx, budget, plan).await,
         ToolCall::Extract { input, plan } => {
-            call_extract(ctx, budget.structured, input, plan, compact).await
+            call_extract(ctx, budget.structured, input, plan).await
         }
-        ToolCall::Search { plan, read_bytes } => call_search(ctx, budget, plan, read_bytes).await,
-        ToolCall::Crawl(plan) => call_crawl(ctx, budget, plan, compact).await,
+        ToolCall::Search { plan, read_bytes } => {
+            if read_bytes.is_some() && !budget.structured {
+                return Err(RpcError::invalid_params(
+                    "read_bytes requires a structured MCP protocol (2025-06-18 or newer)",
+                ));
+            }
+            call_search(ctx, budget, plan, read_bytes).await
+        }
+        ToolCall::Crawl(plan) => call_crawl(ctx, budget, plan).await,
         ToolCall::Map(plan) => call_map(ctx, budget, plan).await,
         ToolCall::Status => match build_mcp_status(ctx).await {
             Ok(status) => format_mcp_status(budget, status),
@@ -307,14 +300,7 @@ async fn call_tool(
         ToolCall::Evidence(arguments) => Ok(call_evidence(ctx, budget, *arguments)
             .await
             .unwrap_or_else(|error| evidence_tool_error(budget, &error))),
-    }?;
-    if compact {
-        if structured_only || result["isError"] == true {
-            result["content"] = json!([]);
-        }
-        return compact::fit(budget, result);
     }
-    Ok(result)
 }
 
 pub(super) fn clamp_meta_field(raw: &str, max_chars: usize) -> String {
@@ -470,6 +456,41 @@ pub(super) fn tool_success(text: String, structured: Option<Value>) -> Value {
         result["structuredContent"] = structured;
     }
     result
+}
+
+pub(super) fn tool_structured_only(structured: Value) -> Value {
+    json!({
+        "content": [],
+        "isError": false,
+        "structuredContent": structured,
+    })
+}
+
+pub(super) fn tool_paired(bodies: Vec<String>, structured: Value) -> Value {
+    let content: Vec<Value> = bodies
+        .into_iter()
+        .map(|text| json!({ "type": "text", "text": text }))
+        .collect();
+    json!({
+        "content": content,
+        "isError": false,
+        "structuredContent": structured,
+    })
+}
+
+pub(super) fn lean_document_metadata(mut metadata: Value) -> Value {
+    let fields = metadata.as_object_mut().expect("document metadata");
+    if fields.get("url").is_some() && fields.get("url") == fields.get("final_url") {
+        fields.remove("final_url");
+    }
+    fields.retain(|key, value| match key.as_str() {
+        "content_bytes" | "timing_ms" => false,
+        "title" | "content_type" => !value.is_null(),
+        "cached" | "escalated" => *value == Value::Bool(true),
+        "resources" | "ui_gates" => !value.as_array().is_some_and(Vec::is_empty),
+        _ => true,
+    });
+    metadata
 }
 
 pub(super) fn tool_error(structured: bool, mut payload: Value) -> Value {

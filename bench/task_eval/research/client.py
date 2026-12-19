@@ -138,7 +138,8 @@ class Client:
             self.calls[-1]["error"] = data["kind"]
         else:
             # Negotiated MCP keeps the body in text and the metadata in structuredContent.
-            data["content"] = result["content"][0]["text"].partition("\n\n")[2]
+            text = result["content"][0]["text"] if result["content"] else ""
+            data["content"] = text.partition("\n\n")[2] if name == "pleb_evidence" else text
         return data
 
     def fetch(self, operation, url, expected=None):

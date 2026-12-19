@@ -34,16 +34,13 @@ fn extract(args: Value) -> Value {
 }
 
 #[tokio::test]
-async fn compact_extract_preserves_body_and_satisfies_strict_schema() {
+async fn structured_extract_preserves_body_and_satisfies_strict_schema() {
     let input = "Crème 東京 👋 <|endoftext|> \"quoted\" \\ data.\n".repeat(24);
-    let request = extract(json!({"content":input,"content_type":"text/plain","compact":true}));
+    let request = extract(json!({"content":input,"content_type":"text/plain"}));
     let full = mcp_fixture_call(request, false).await;
     let result = &full["result"];
     assert_eq!(result["isError"], false, "{full}");
-    assert!(result["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("<|endoftext|>"));
+    assert_eq!(result["content"][0]["text"].as_str().unwrap(), input);
     let catalog = contract_catalog(SchemaOperation::Extract);
     let schema = &catalog["outputs"]["mcp_structured"];
     assert!(
@@ -53,14 +50,17 @@ async fn compact_extract_preserves_body_and_satisfies_strict_schema() {
 }
 
 #[tokio::test]
-async fn compact_requires_structured_negotiation_and_boolean_flag() {
-    let call = extract(json!({"content":"hello","compact":true}));
-    let old = mcp_fixture_protocol(call, false, "2024-11-05").await;
-    assert_eq!(old["error"]["code"], -32602, "{old}");
+async fn legacy_protocol_keeps_prose_and_removed_compact_flag_is_rejected() {
     let old = mcp_fixture_protocol(extract(json!({"content":"hello"})), false, "2024-11-05").await;
     assert_eq!(old["result"]["isError"], false);
     assert!(old["result"].get("structuredContent").is_none());
+    assert!(old["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Content-Type:"));
     for mut args in [
+        json!({"compact":true}),
+        json!({"compact":false}),
         json!({"compact":1}),
         json!({"max_tokens":256}),
         json!({"reserve_tokens":64}),
@@ -72,7 +72,7 @@ async fn compact_requires_structured_negotiation_and_boolean_flag() {
 }
 
 #[tokio::test]
-async fn compact_preserves_find_absence_and_valid_continuations() {
+async fn structured_extract_preserves_find_absence_and_valid_continuations() {
     for options in [
         json!({"find":"unmentioned"}),
         json!({"find":"return"}),
@@ -82,54 +82,46 @@ async fn compact_preserves_find_absence_and_valid_continuations() {
         let mut args = options;
         args["content"] = json!("The return window is fourteen days. ".repeat(24));
         args["content_type"] = json!("text/plain");
-        let normal = mcp_fixture_call(extract(args.clone()), false).await;
-        args["compact"] = json!(true);
-        let small = mcp_fixture_call(extract(args.clone()), false).await;
-        assert_eq!(small["result"]["isError"], false, "{small}");
-        let meta = &small["result"]["structuredContent"];
-        for key in [
-            "acquired_sha256",
-            "find_result",
-            "truncated",
-            "next_offset",
-            "warning",
-            "content_outcome",
-        ] {
-            assert_eq!(
-                meta[key], normal["result"]["structuredContent"][key],
-                "{key}"
-            );
-        }
+        let reply = mcp_fixture_call(extract(args.clone()), false).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let meta = &reply["result"]["structuredContent"];
+        let catalog = contract_catalog(SchemaOperation::Extract);
+        let schema = &catalog["outputs"]["mcp_structured"];
+        assert!(schema_accepts_strict(schema, schema, meta), "{reply}");
+        assert_eq!(meta["acquired_sha256"].as_str().map(str::len), Some(64));
+        assert!(meta.get("timing_ms").is_none());
+        assert!(meta.get("content_bytes").is_none());
         if args["find"] == "unmentioned" {
             assert_eq!(meta["find_result"]["certified_absent"], true, "{meta}");
         } else if args.get("max_bytes").is_some() {
             assert!(meta["next_offset"].as_u64().unwrap() > 0);
         } else if args["metadata_only"] == true {
-            assert_eq!(small["result"]["content"][0]["text"], "");
+            assert_eq!(reply["result"]["content"][0]["text"], "");
         }
     }
 }
 
 #[tokio::test]
-async fn compact_reports_wire_overflow_and_short_tool_errors() {
+async fn structured_extract_bounds_single_doc_and_emits_one_line_tool_errors() {
     let large = extract(
-        json!({"content":"word ".repeat(58000),"content_type":"text/plain","compact":true,"max_bytes":262144}),
+        json!({"content":"word ".repeat(58000),"content_type":"text/plain","max_bytes":262144}),
     );
     let reply = mcp_fixture_call(large, false).await;
-    assert_eq!(
-        reply["result"]["structuredContent"]["kind"],
-        "wire_limit",
-        "{}",
-        reply.to_string().chars().take(300).collect::<String>()
-    );
-    let unsupported =
-        extract(json!({"content":"some input","content_type":"image/png","compact":true}));
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false, "{reply}");
+    assert!(result["content"][0]["text"].as_str().unwrap().len() <= 262_144);
+    assert_eq!(result["structuredContent"]["truncated"], true);
+    assert!(result["structuredContent"]["next_offset"].as_u64().unwrap() > 0);
+
+    let unsupported = extract(json!({"content":"some input","content_type":"image/png"}));
     let reply = mcp_fixture_call(unsupported, false).await;
     let result = &reply["result"];
     assert_eq!(result["isError"], true, "{reply}");
-    assert_eq!(result["content"], json!([]));
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text.lines().count(), 1, "{reply}");
     for key in ["kind", "error", "hint"] {
-        assert!(result["structuredContent"][key].is_string(), "{reply}");
+        let value = result["structuredContent"][key].as_str().unwrap();
+        assert!(!value.is_empty() && text.contains(value), "{key}: {reply}");
     }
 }
 

@@ -9,10 +9,6 @@
     "description": "Fetch URLs. Use focus, find, or outline then sections.",
     "inputSchema": {
       "properties": {
-        "compact": {
-          "description": "Concise structured output.",
-          "type": "boolean"
-        },
         "expected_sha256": {
           "description": "Expected SHA-256.",
           "maxLength": 64,
@@ -288,10 +284,6 @@
           ],
           "type": "string"
         },
-        "compact": {
-          "description": "Concise structured output.",
-          "type": "boolean"
-        },
         "extra_snippets": {
           "description": "Extra snippets.",
           "type": "boolean"
@@ -377,10 +369,6 @@
     "description": "Crawl same-origin pages.",
     "inputSchema": {
       "properties": {
-        "compact": {
-          "description": "Concise structured output.",
-          "type": "boolean"
-        },
         "depth": {
           "default": 2,
           "description": "Link depth.",
@@ -466,10 +454,6 @@
     "description": "Map site URLs.",
     "inputSchema": {
       "properties": {
-        "compact": {
-          "description": "Concise structured output.",
-          "type": "boolean"
-        },
         "focus": {
           "description": "Rank by label and path.",
           "pattern": "\\S",
@@ -538,10 +522,6 @@
           "description": "Staged file.",
           "pattern": "\\S",
           "type": "string"
-        },
-        "compact": {
-          "description": "Concise structured output.",
-          "type": "boolean"
         },
         "content": {
           "description": "Inline text, at most 1.5 MiB.",

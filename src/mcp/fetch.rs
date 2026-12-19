@@ -7,9 +7,9 @@ use std::time::Instant;
 use super::explore::fitting_item_count;
 use super::plan::{ExtractInputArguments, FetchToolPlan};
 use super::{
-    clamp_meta_field, json_line_len, tool_error, tool_error_from_fetch, tool_success, wire_url,
-    RpcError, WireBudget, MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_DOCUMENT_OUTPUT_BYTES,
-    MAX_MCP_INLINE_EXTRACT_BYTES, MAX_MCP_SINGLE_STRUCTURED_BYTES,
+    clamp_meta_field, json_line_len, lean_document_metadata, tool_error, tool_error_from_fetch,
+    tool_paired, tool_success, wire_url, RpcError, WireBudget, MAX_MCP_BATCH_RESPONSE_BYTES,
+    MAX_MCP_DOCUMENT_OUTPUT_BYTES, MAX_MCP_INLINE_EXTRACT_BYTES, MAX_MCP_SINGLE_STRUCTURED_BYTES,
 };
 use crate::arguments::extract::ExtractPlan;
 use crate::arguments::fetch::FetchPlan;
@@ -25,7 +25,6 @@ pub(super) async fn call_fetch(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     plan: FetchToolPlan,
-    compact: bool,
 ) -> std::result::Result<Value, RpcError> {
     let (url, plan) = match plan {
         FetchToolPlan::Document { url, plan } => (url, *plan),
@@ -73,9 +72,6 @@ pub(super) async fn call_fetch(
                     (item, ceiling)
                 })
                 .collect();
-            if compact {
-                return Ok(super::compact::batch(ordered));
-            }
             return format_mcp_batch_output(budget, ordered, format == OutputFormat::Markdown);
         }
     };
@@ -130,43 +126,30 @@ pub(super) async fn call_fetch(
                 &res.content,
                 Surface::McpFetch,
             );
-            let bounded = if budget.structured {
+            if budget.structured {
                 let mut metadata = serde_json::to_value(fetch::FetchMetadataOutput::from(&res))
                     .expect("fetch metadata is serializable");
                 metadata["cached"] = json!(res.cached);
                 set_optional(&mut metadata, "next_offset", next_offset);
-                if compact {
-                    return super::compact::document(
-                        metadata,
-                        if metadata_only {
-                            String::new()
-                        } else {
-                            res.content
-                        },
-                        sections_cue,
-                    );
+                if let Some(cue) = sections_cue {
+                    metadata["sections_cue"] = json!(cue);
                 }
-                Some(bound_document_metadata(metadata)?)
-            } else {
-                None
-            };
+                let bounded = bound_document_metadata(lean_document_metadata(metadata))?;
+                let body = if metadata_only {
+                    String::new()
+                } else {
+                    res.content
+                };
+                return Ok(tool_success(body, Some(bounded)));
+            }
             let mut lines = Vec::new();
-            if let Some(title) = bounded
-                .as_ref()
-                .map_or(res.title.as_deref(), |metadata| metadata["title"].as_str())
-            {
+            if let Some(title) = res.title.as_deref() {
                 lines.push(format!("Title: {title}"));
             }
-            let published_date = bounded
-                .as_ref()
-                .map_or(res.published_date.as_deref(), |metadata| {
-                    metadata["published_date"].as_str()
-                });
-            let author = bounded.as_ref().map_or(res.author.as_deref(), |metadata| {
-                metadata["author"].as_str()
-            });
-            if let Some(provenance) = crate::extract::format_provenance_line(published_date, author)
-            {
+            if let Some(provenance) = crate::extract::format_provenance_line(
+                res.published_date.as_deref(),
+                res.author.as_deref(),
+            ) {
                 lines.push(provenance);
             }
             lines.push(format!("URL: {}", res.final_url));
@@ -202,9 +185,7 @@ pub(super) async fn call_fetch(
             if let Some(ref find) = res.find_result {
                 lines.push(crate::extract::format_find_cue(find));
             }
-            if let Some(warning) = bounded.as_ref().map_or(res.warning.as_deref(), |metadata| {
-                metadata["warning"].as_str()
-            }) {
+            if let Some(warning) = res.warning.as_deref() {
                 lines.push(format!("Warning: {warning}"));
             }
             if let Some(next_offset) = next_offset {
@@ -217,7 +198,7 @@ pub(super) async fn call_fetch(
             } else {
                 format!("{}\n\n{}", lines.join("\n"), res.content)
             };
-            Ok(tool_success(text, bounded))
+            Ok(tool_success(text, None))
         }
         Err(err) => Ok(tool_error_from_fetch(budget.structured, &err)),
     }
@@ -336,7 +317,7 @@ impl ItemDiscoveries {
         let entries = std::array::from_fn(|idx| {
             let (field, omission) = DISCOVERY_FIELDS[idx];
             map.remove(omission);
-            match map.insert(field.to_string(), Value::Array(Vec::new())) {
+            match map.remove(field) {
                 Some(Value::Array(arr)) => arr,
                 _ => Vec::new(),
             }
@@ -347,12 +328,15 @@ impl ItemDiscoveries {
     fn delta_bytes(&self, remaining: &mut usize) -> (usize, bool) {
         let mut delta = 0usize;
         let mut any_omitted = false;
-        for (idx, &(_, omission)) in DISCOVERY_FIELDS.iter().enumerate() {
+        for (idx, &(field, omission)) in DISCOVERY_FIELDS.iter().enumerate() {
             let len = self.entries[idx].len();
             let retained = len.min(*remaining);
             let omitted = len - retained;
             *remaining -= retained;
-            delta = delta.saturating_add(self.prefix_bytes[idx][retained]);
+            if retained > 0 {
+                // Compact JSON key-value added to a non-empty object: `,"<field>":[<items>]`
+                delta = delta.saturating_add(6 + field.len() + self.prefix_bytes[idx][retained]);
+            }
             if omitted > 0 {
                 any_omitted = true;
                 // Compact JSON key-value added to a non-empty object: `,"<omission>":<digits>`
@@ -371,7 +355,11 @@ impl ItemDiscoveries {
             let omitted = entries.len() - retained;
             entries.truncate(retained);
             *remaining -= retained;
-            object[field] = Value::Array(entries);
+            if entries.is_empty() {
+                object.as_object_mut().expect("JSON object").remove(field);
+            } else {
+                object[field] = Value::Array(entries);
+            }
             set_omission(object, omission, omitted);
             any_omitted |= omitted > 0;
         }
@@ -402,24 +390,21 @@ fn value_array(value: Value) -> Vec<Value> {
 
 fn trim_document_headers(metadata: &mut Value) {
     let mut omitted = 0;
+    let map = metadata.as_object_mut().expect("JSON object");
     for field in [
         "representation_url",
         "author",
         "published_date",
         "warning",
         "sections",
+        "sections_cue",
+        "title",
+        "content_type",
     ] {
-        omitted += usize::from(metadata.as_object_mut().unwrap().remove(field).is_some());
+        omitted += usize::from(map.remove(field).is_some());
     }
-    if metadata.get("final_url").is_none() {
-        omitted += usize::from(metadata.as_object_mut().unwrap().remove("url").is_some());
-    }
-    for field in ["title", "content_type"] {
-        // Extract always requires its MIME string.
-        if !metadata[field].is_null() && (field == "title" || metadata.get("final_url").is_some()) {
-            metadata[field] = Value::Null;
-            omitted += 1;
-        }
+    if !map.contains_key("status_code") {
+        omitted += usize::from(map.remove("url").is_some());
     }
     set_omission(metadata, "omitted_headers", omitted);
 }
@@ -651,16 +636,25 @@ pub(super) fn preflight_mcp_batch<'a>(
             )
         })
         .collect();
-    fit_mcp_batch_output(budget, &items, false, true).map(|_| ())
+    fit_mcp_batch_output(budget, &items, false, true, None).map(|_| ())
 }
 
 pub(super) fn format_mcp_batch_output(
     budget: WireBudget<'_>,
-    mut items: Vec<(BatchItemResult, Option<usize>)>,
+    items: Vec<(BatchItemResult, Option<usize>)>,
     markdown: bool,
 ) -> Result<Value, RpcError> {
+    format_mcp_batch_with_envelope(budget, items, markdown, None)
+}
+
+pub(super) fn format_mcp_batch_with_envelope(
+    budget: WireBudget<'_>,
+    mut items: Vec<(BatchItemResult, Option<usize>)>,
+    markdown: bool,
+    extra_envelope: Option<&serde_json::Map<String, Value>>,
+) -> Result<Value, RpcError> {
     loop {
-        let result = fit_mcp_batch_output(budget, &items, markdown, false);
+        let result = fit_mcp_batch_output(budget, &items, markdown, false, extra_envelope);
         if result.is_ok() {
             return result;
         }
@@ -697,6 +691,7 @@ pub(super) fn fit_mcp_batch_output(
     items: &[(BatchItemResult, Option<usize>)],
     markdown: bool,
     minimum_only: bool,
+    extra_envelope: Option<&serde_json::Map<String, Value>>,
 ) -> Result<Value, RpcError> {
     let total = items.len();
     let bodies: Vec<_> = items
@@ -709,17 +704,24 @@ pub(super) fn fit_mcp_batch_output(
     let (metadata, item_discoveries): (Vec<_>, Vec<_>) = if budget.structured {
         items
             .iter()
-            .enumerate()
-            .map(|(index, (item, _))| match item {
+            .map(|(item, _)| match item {
                 BatchItemResult::Success(item) => {
                     let mut metadata = json!({
-                        "index": index, "url": item.url, "ok": true,
-                        "final_url": item.final_url, "status_code": item.status_code,
-                        "content_type": item.content_type, "title": item.title, "strategy": item.strategy,
+                        "url": item.url, "ok": true,
+                        "status_code": item.status_code, "strategy": item.strategy,
                         "content_outcome": item.content_outcome, "acquired_sha256": item.acquired_sha256,
-                        "cached": item.cached, "escalated": item.escalated, "timing_ms": item.timing_ms,
-                        "resources": [], "ui_gates": [],
                     });
+                    if item.final_url != item.url {
+                        metadata["final_url"] = json!(item.final_url);
+                    }
+                    set_optional(&mut metadata, "content_type", item.content_type.as_ref());
+                    set_optional(&mut metadata, "title", item.title.as_ref());
+                    if item.cached {
+                        metadata["cached"] = json!(true);
+                    }
+                    if item.escalated {
+                        metadata["escalated"] = json!(true);
+                    }
                     set_optional(
                         &mut metadata,
                         "representation_url",
@@ -741,51 +743,56 @@ pub(super) fn fit_mcp_batch_output(
                     ]);
                     (metadata, Some(discoveries))
                 }
-                BatchItemResult::Failure(item) => {
-                    let mut metadata = json!(item);
-                    metadata["index"] = json!(index);
-                    (metadata, None)
-                }
+                BatchItemResult::Failure(item) => (json!(item), None),
             })
             .unzip()
     } else {
         (Vec::new(), Vec::new())
     };
-    let find_cues: Vec<_> = items
-        .iter()
-        .map(|(item, _)| match item {
-            BatchItemResult::Success(item) => item.find_result.as_ref().map(|find| {
-                let uncut = crate::extract::format_find_cue(find);
-                let cut = if find.expanded {
-                    crate::extract::format_find_cue(&crate::extract::FindResult {
-                        digest: None,
-                        checked_scope: find.checked_scope.clone(),
-                        complete: find.complete,
-                        certified_absent: find.certified_absent,
-                        total_matches: find.total_matches,
-                        expanded: false,
-                        matches: Vec::new(),
-                    })
-                } else {
-                    uncut.clone()
-                };
-                (uncut, cut)
-            }),
-            BatchItemResult::Failure(_) => None,
-        })
-        .collect();
+    let find_cues: Vec<_> = if budget.structured {
+        Vec::new()
+    } else {
+        items
+            .iter()
+            .map(|(item, _)| match item {
+                BatchItemResult::Success(item) => item.find_result.as_ref().map(|find| {
+                    let uncut = crate::extract::format_find_cue(find);
+                    let cut = if find.expanded {
+                        crate::extract::format_find_cue(&crate::extract::FindResult {
+                            digest: None,
+                            checked_scope: find.checked_scope.clone(),
+                            complete: find.complete,
+                            certified_absent: find.certified_absent,
+                            total_matches: find.total_matches,
+                            expanded: false,
+                            matches: Vec::new(),
+                        })
+                    } else {
+                        uncut.clone()
+                    };
+                    (uncut, cut)
+                }),
+                BatchItemResult::Failure(_) => None,
+            })
+            .collect()
+    };
     let discoveries = item_discoveries
         .iter()
         .flatten()
         .map(|entry| entry.total)
         .sum::<usize>();
-    let succeeded = items
-        .iter()
-        .filter(|(item, _)| matches!(item, BatchItemResult::Success(_)))
-        .count();
     let assemble_base = |cap: usize, force_truncated: bool, headers: bool, find_trim: FindTrim| {
         use std::fmt::Write as _;
-        let mut text = format!("Batch Results: {total} URL(s)");
+        let mut text = if budget.structured {
+            String::new()
+        } else {
+            format!("Batch Results: {total} URL(s)")
+        };
+        let mut paired_bodies = if budget.structured {
+            Vec::with_capacity(total)
+        } else {
+            Vec::new()
+        };
         let mut retained = Vec::with_capacity(metadata.len());
         let mut truncated = force_truncated;
         for (index, ((item, item_max_bytes), body)) in items.iter().zip(&bodies).enumerate() {
@@ -822,89 +829,91 @@ pub(super) fn fit_mcp_batch_output(
                     let shortened = cut.as_ref().is_some_and(|cut| cut.shortened);
                     let item_truncated = item.truncated || shortened;
                     truncated |= item_truncated;
-                    let _ = write!(
-                        text,
-                        "\n\n---\n## [{ordinal}/{total}] {}",
-                        wire_url(&item.url)
-                    );
-                    if headers {
-                        if let Some(title) = &item.title {
-                            let _ = write!(text, "\nTitle: {}", clamp_meta_field(title, 200));
-                        }
-                        if let Some(provenance) = crate::extract::format_provenance_line(
-                            item.published_date.as_deref(),
-                            item.author.as_deref(),
-                        ) {
-                            let _ = write!(text, "\n{}", clamp_meta_field(&provenance, 200));
-                        }
-                        if item.final_url != item.url {
-                            let _ = write!(text, "\nFinal-URL: {}", wire_url(&item.final_url));
-                        }
-                        if let Some((uncut, cut)) = &find_cues[index] {
-                            let cue = if shortened { cut } else { uncut };
-                            let _ = write!(text, "\n{cue}");
-                        }
-                        if let Some(warning) = &item.warning {
-                            let _ = write!(text, "\nWarning: {}", clamp_meta_field(warning, 240));
-                        }
-                    }
-                    let cached = if item.cached { " | Cached: true" } else { "" };
-                    let _ = write!(text, "\nStatus: {} | Strategy: {}{cached} | Bytes: {bytes} | Time: {}ms | Truncated: {item_truncated}", item.status_code, item.strategy, item.timing_ms);
-                    if let Some(machine) = &mut machine {
-                        machine["content_bytes"] = json!(bytes);
-                        machine["truncated"] = json!(item_truncated);
-                        set_optional(machine, "next_offset", next_offset);
-                        if shortened {
-                            if let Some(find) = machine
-                                .get_mut("find_result")
-                                .and_then(Value::as_object_mut)
-                            {
-                                find.insert("expanded".into(), json!(false));
-                            }
-                        }
-                        if !item.sections.is_empty() {
-                            let mut sections = item.sections.clone();
-                            if let Some(cut) = cut.as_ref().filter(|cut| cut.shortened) {
-                                for section in &mut sections {
-                                    section.retain_prefix(cut.source_end);
+                    if budget.structured {
+                        if let Some(machine) = &mut machine {
+                            machine["truncated"] = json!(item_truncated);
+                            set_optional(machine, "next_offset", next_offset);
+                            if shortened {
+                                if let Some(find) = machine
+                                    .get_mut("find_result")
+                                    .and_then(Value::as_object_mut)
+                                {
+                                    find.insert("expanded".into(), json!(false));
                                 }
                             }
-                            machine["sections"] = json!(sections);
+                            if !item.sections.is_empty() {
+                                let mut sections = item.sections.clone();
+                                if let Some(cut) = cut.as_ref().filter(|cut| cut.shortened) {
+                                    for section in &mut sections {
+                                        section.retain_prefix(cut.source_end);
+                                    }
+                                }
+                                machine["sections"] = json!(sections);
+                            }
+                            if !headers {
+                                trim_document_headers(machine);
+                            }
+                            let trimmed_find = trim_find_result_value(machine, find_trim);
+                            truncated |= machine.get("omitted_headers").is_some() || trimmed_find;
                         }
-                        if !headers {
-                            trim_document_headers(machine);
-                        }
-                        let trimmed_find = trim_find_result_value(machine, find_trim);
-                        truncated |= machine.get("omitted_headers").is_some() || trimmed_find;
+                        paired_bodies.push(cut.map(|c| c.text).unwrap_or_default());
+                    } else {
                         let _ = write!(
                             text,
-                            "\nResources: {} | UI-Gates: {}",
-                            item.resources.len(),
-                            item.ui_gates.len()
+                            "\n\n---\n## [{ordinal}/{total}] {}",
+                            wire_url(&item.url)
                         );
-                    }
-                    if let Some(next_offset) = next_offset {
-                        let _ = write!(text, "\nNext-Offset: {next_offset}");
-                    }
-                    if let Some(cut) = cut.filter(|cut| !cut.text.is_empty()) {
-                        let _ = write!(text, "\n\n{}", cut.text);
+                        if headers {
+                            if let Some(title) = &item.title {
+                                let _ = write!(text, "\nTitle: {}", clamp_meta_field(title, 200));
+                            }
+                            if let Some(provenance) = crate::extract::format_provenance_line(
+                                item.published_date.as_deref(),
+                                item.author.as_deref(),
+                            ) {
+                                let _ = write!(text, "\n{}", clamp_meta_field(&provenance, 200));
+                            }
+                            if item.final_url != item.url {
+                                let _ = write!(text, "\nFinal-URL: {}", wire_url(&item.final_url));
+                            }
+                            if let Some((uncut, cut)) = &find_cues[index] {
+                                let cue = if shortened { cut } else { uncut };
+                                let _ = write!(text, "\n{cue}");
+                            }
+                            if let Some(warning) = &item.warning {
+                                let _ =
+                                    write!(text, "\nWarning: {}", clamp_meta_field(warning, 240));
+                            }
+                        }
+                        let cached = if item.cached { " | Cached: true" } else { "" };
+                        let _ = write!(text, "\nStatus: {} | Strategy: {}{cached} | Bytes: {bytes} | Time: {}ms | Truncated: {item_truncated}", item.status_code, item.strategy, item.timing_ms);
+                        if let Some(next_offset) = next_offset {
+                            let _ = write!(text, "\nNext-Offset: {next_offset}");
+                        }
+                        if let Some(cut) = cut.filter(|cut| !cut.text.is_empty()) {
+                            let _ = write!(text, "\n\n{}", cut.text);
+                        }
                     }
                 }
                 BatchItemResult::Failure(item) => {
                     let error = clamp_meta_field(&item.error, if headers { 1024 } else { 240 });
-                    let _ = write!(
-                        text,
-                        "\n\n---\n## [{ordinal}/{total}] {}\nError: {} (kind={}, exit_code={})",
-                        wire_url(&item.url),
-                        error,
-                        item.kind,
-                        item.exit_code
-                    );
-                    if !headers {
-                        if let Some(machine) = &mut machine {
-                            truncated |= error != item.error;
-                            machine["error"] = json!(error);
+                    if budget.structured {
+                        if !headers {
+                            if let Some(machine) = &mut machine {
+                                truncated |= error != item.error;
+                                machine["error"] = json!(error);
+                            }
                         }
+                        paired_bodies.push(String::new());
+                    } else {
+                        let _ = write!(
+                            text,
+                            "\n\n---\n## [{ordinal}/{total}] {}\nError: {} (kind={}, exit_code={})",
+                            wire_url(&item.url),
+                            error,
+                            item.kind,
+                            item.exit_code
+                        );
                     }
                 }
             }
@@ -912,10 +921,21 @@ pub(super) fn fit_mcp_batch_output(
                 retained.push(machine);
             }
         }
-        budget.success(text, || json!({
-            "mode": "batch", "count": total, "succeeded": succeeded, "failed": total - succeeded,
-            "truncated": truncated, "items": retained,
-        }))
+        if budget.structured {
+            let mut envelope = json!({
+                "truncated": truncated,
+                "items": retained,
+            });
+            if let Some(extra) = extra_envelope {
+                let map = envelope.as_object_mut().expect("JSON object");
+                for (k, v) in extra {
+                    map.insert(k.clone(), v.clone());
+                }
+            }
+            tool_paired(paired_bodies, envelope)
+        } else {
+            tool_success(text, None)
+        }
     };
     let apply_discoveries = |mut response: Value,
                              mut remaining: usize,
@@ -1047,7 +1067,6 @@ pub(super) async fn call_extract(
     structured: bool,
     input: ExtractInputArguments,
     plan: ExtractPlan,
-    compact: bool,
 ) -> std::result::Result<Value, RpcError> {
     let start = Instant::now();
     let parsed_url = plan.base_url();
@@ -1241,14 +1260,14 @@ pub(super) async fn call_extract(
         &doc.content,
         Surface::McpExtract,
     );
-    let bounded = if structured {
+    if structured {
         let mut metadata = json!({
-            "content_type": content_type, "title": doc.title,
+            "content_type": content_type,
             "content_outcome": content_outcome, "acquired_sha256": acquired_sha256,
-            "truncated": doc.truncated, "timing_ms": start.elapsed().as_millis() as u64,
-            "content_bytes": doc.content.len(), "resources": doc.resources,
+            "truncated": doc.truncated, "resources": doc.resources,
             "ui_gates": doc.ui_gates,
         });
+        set_optional(&mut metadata, "title", doc.title.as_ref());
         set_optional(&mut metadata, "next_offset", next_offset);
         set_optional(
             &mut metadata,
@@ -1264,37 +1283,24 @@ pub(super) async fn call_extract(
         if !doc.section_matches.is_empty() {
             metadata["sections"] = json!(doc.section_matches);
         }
-        if compact {
-            return super::compact::document(
-                metadata,
-                if metadata_only {
-                    String::new()
-                } else {
-                    doc.content
-                },
-                sections_cue,
-            );
+        if let Some(cue) = sections_cue {
+            metadata["sections_cue"] = json!(cue);
         }
-        Some(bound_document_metadata(metadata)?)
-    } else {
-        None
-    };
+        let bounded = bound_document_metadata(lean_document_metadata(metadata))?;
+        let body = if metadata_only {
+            String::new()
+        } else {
+            doc.content
+        };
+        return Ok(tool_success(body, Some(bounded)));
+    }
     let mut lines = Vec::new();
-    if let Some(title) = bounded
-        .as_ref()
-        .map_or(doc.title.as_deref(), |metadata| metadata["title"].as_str())
-    {
+    if let Some(title) = doc.title.as_deref() {
         lines.push(format!("Title: {title}"));
     }
-    let published_date = bounded
-        .as_ref()
-        .map_or(doc.published_date.as_deref(), |metadata| {
-            metadata["published_date"].as_str()
-        });
-    let author = bounded.as_ref().map_or(doc.author.as_deref(), |metadata| {
-        metadata["author"].as_str()
-    });
-    if let Some(provenance) = crate::extract::format_provenance_line(published_date, author) {
+    if let Some(provenance) =
+        crate::extract::format_provenance_line(doc.published_date.as_deref(), doc.author.as_deref())
+    {
         lines.push(provenance);
     }
     lines.push(format!(
@@ -1323,9 +1329,7 @@ pub(super) async fn call_extract(
     if let Some(ref find) = doc.find_result {
         lines.push(crate::extract::format_find_cue(find));
     }
-    if let Some(warning) = bounded.as_ref().map_or(doc.warning.as_deref(), |metadata| {
-        metadata["warning"].as_str()
-    }) {
+    if let Some(warning) = doc.warning.as_deref() {
         lines.push(format!("Warning: {warning}"));
     }
     if let Some(next_offset) = next_offset {
@@ -1336,7 +1340,7 @@ pub(super) async fn call_extract(
     } else {
         format!("{}\n\n{}", lines.join("\n"), doc.content)
     };
-    Ok(tool_success(text, bounded))
+    Ok(tool_success(text, None))
 }
 
 /// Resolves the content byte budget of one MCP document (`pleb_fetch` single URL or
@@ -1680,10 +1684,9 @@ mod tests {
             true,
         )
         .unwrap();
-        let text = uncut["content"][0]["text"].as_str().unwrap();
-        assert!(
-            text.contains("Find: 1 match (expanded)"),
-            "expected expanded Find cue in MCP batch text: {text}"
+        assert_eq!(
+            uncut["content"][0]["text"],
+            "Full expanded body with exact needle hit."
         );
         let item_find = &uncut["structuredContent"]["items"][0]["find_result"];
         assert_eq!(item_find["total_matches"], 1);
@@ -1696,16 +1699,42 @@ mod tests {
             true,
         )
         .unwrap();
-        let cut_text = cut["content"][0]["text"].as_str().unwrap();
-        assert!(
-            cut_text.contains("\nFind: 1 match\n") && !cut_text.contains("(expanded)"),
-            "expected non-expanded Find cue after wire cut: {cut_text}"
-        );
         assert_eq!(
             cut["structuredContent"]["items"][0]["find_result"]["expanded"],
             false
         );
         assert_eq!(cut["structuredContent"]["items"][0]["truncated"], true);
+
+        // Legacy protocol keeps prose headers including the Find cue.
+        let legacy_budget = WireBudget {
+            id: &req_id,
+            structured: false,
+        };
+        let legacy_uncut = format_mcp_batch_output(
+            legacy_budget,
+            vec![(
+                sample_find_batch_item("Full expanded body with exact needle hit.".into(), true),
+                None,
+            )],
+            true,
+        )
+        .unwrap();
+        let text = legacy_uncut["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Find: 1 match (expanded)"),
+            "expected expanded Find cue in legacy MCP batch text: {text}"
+        );
+        let legacy_cut = format_mcp_batch_output(
+            legacy_budget,
+            vec![(sample_find_batch_item("x".repeat(4096), true), Some(64))],
+            true,
+        )
+        .unwrap();
+        let cut_text = legacy_cut["content"][0]["text"].as_str().unwrap();
+        assert!(
+            cut_text.contains("\nFind: 1 match\n") && !cut_text.contains("(expanded)"),
+            "expected non-expanded Find cue after wire cut: {cut_text}"
+        );
     }
 
     #[test]
@@ -1789,7 +1818,8 @@ mod tests {
         let out = format_mcp_batch_output(budget, vec![(make_item(false), None)], true).unwrap();
         let item = &out["structuredContent"]["items"][0];
         assert_eq!(item["truncated"], true);
-        let kept_bytes = item["content_bytes"].as_u64().unwrap() as usize;
+        let text = out["content"][0]["text"].as_str().unwrap();
+        let kept_bytes = text.len();
         assert!(kept_bytes > 0 && kept_bytes < doc.content.len());
         let matched_boundary = ends
             .iter()
@@ -1799,8 +1829,7 @@ mod tests {
             item["next_offset"].as_u64().map(|n| n as usize),
             matched_boundary.next_offset
         );
-        let text = out["content"][0]["text"].as_str().unwrap();
-        assert!(text.ends_with(&doc.content[..kept_bytes]));
+        assert_eq!(text, &doc.content[..kept_bytes]);
         assert!(!text.contains("[... truncated for batch wire limit]"));
 
         // Projected feed item suppresses next_offset even when aligned on feed_ends.
@@ -1808,7 +1837,7 @@ mod tests {
             format_mcp_batch_output(budget, vec![(make_item(true), None)], true).unwrap();
         let proj_item = &projected_out["structuredContent"]["items"][0];
         assert!(proj_item.get("next_offset").is_none());
-        let proj_kept = proj_item["content_bytes"].as_u64().unwrap() as usize;
+        let proj_kept = projected_out["content"][0]["text"].as_str().unwrap().len();
         assert!(ends.iter().any(|b| b.end == proj_kept));
     }
 
@@ -1945,13 +1974,9 @@ mod tests {
         );
         // After dropping oversized sections frees wire budget, batch body content is delivered.
         assert_eq!(
-            batch_out["structuredContent"]["items"][0]["content_bytes"],
-            "needle hit in huge section".len()
+            batch_out["content"][0]["text"],
+            "needle hit in huge section"
         );
-        assert!(batch_out["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("needle hit in huge section"));
     }
 
     #[tokio::test]
@@ -1993,7 +2018,7 @@ mod tests {
         else {
             unreachable!()
         };
-        let result = call_extract(&ctx, true, input, plan, false).await.unwrap();
+        let result = call_extract(&ctx, true, input, plan).await.unwrap();
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(
             text.contains("Café") && !text.contains("CafÃ©"),
@@ -2094,7 +2119,13 @@ mod tests {
         let mut total_retained = 0usize;
         let mut total_omitted = 0usize;
         for entry in items_arr {
-            let kept = entry["resources"].as_array().unwrap().len();
+            let kept = entry
+                .get("resources")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if kept == 0 {
+                assert!(entry.get("resources").is_none());
+            }
             let dropped = entry
                 .get("omitted_resources")
                 .and_then(Value::as_u64)
