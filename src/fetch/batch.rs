@@ -854,6 +854,7 @@ mod tests {
             resources: Vec::new(),
             sections: Vec::new(),
             ui_gates: Vec::new(),
+            evidence: None,
         };
 
         // 1. Metadata-only BatchItemResult clears stale feed_ends.

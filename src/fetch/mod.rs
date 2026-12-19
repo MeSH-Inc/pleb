@@ -662,6 +662,15 @@ fn verify_acquired_digest(actual: String, expected: Option<&str>) -> Result<Stri
     Ok(actual)
 }
 
+/// Compact receipt attached to [`FetchOutput`] when `pleb fetch --save-evidence <col>`
+/// commits the live public representation to a local evidence collection in the same request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SavedEvidenceReceipt {
+    pub collection: String,
+    pub snapshot_id: String,
+    pub citation: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FetchOutput {
     pub url: String,
@@ -708,6 +717,8 @@ pub struct FetchOutput {
     pub sections: Vec<crate::extract::SectionMatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_gates: Vec<crate::extract::UiGateDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<SavedEvidenceReceipt>,
 }
 
 impl FetchOutput {
@@ -763,6 +774,7 @@ impl FetchOutput {
             resources: document.resources,
             sections: document.section_matches,
             ui_gates: document.ui_gates,
+            evidence: None,
         }
     }
 }
@@ -805,6 +817,8 @@ pub struct FetchMetadataOutput<'a> {
     sections: &'a [crate::extract::SectionMatch],
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     ui_gates: &'a [extract::UiGateDescriptor],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence: Option<&'a SavedEvidenceReceipt>,
 }
 
 impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
@@ -834,6 +848,7 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
             resources: &res.resources,
             sections: &res.sections,
             ui_gates: &res.ui_gates,
+            evidence: res.evidence.as_ref(),
         }
     }
 }
@@ -1044,6 +1059,30 @@ impl AcquiredRepresentation {
             document,
         )
     }
+}
+
+/// Projects an already-acquired public representation into a [`FetchOutput`] using the caller's
+/// extraction options without issuing a second network request.
+pub async fn project_acquired_to_fetch_output(
+    ctx: &RuntimeContext,
+    acquired: AcquiredRepresentation,
+    extract: &ExtractOptions,
+    start: Instant,
+) -> Result<FetchOutput, FetchError> {
+    let projected = representation::project_representation_with_options(
+        ctx.config.pdf_worker_executable.as_deref(),
+        &acquired.raw_bytes,
+        &acquired.recipe,
+        acquired.content_type.as_deref(),
+        extract,
+    )
+    .await?;
+    let outcome = if extract.has_projection_or_slice() {
+        acquired.content_outcome
+    } else {
+        projected.content_outcome
+    };
+    Ok(acquired.into_output(outcome, false, start, projected.document))
 }
 
 /// Target for a normal URL navigation or a passive loopback CDP attach.

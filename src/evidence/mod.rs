@@ -12,9 +12,10 @@ pub use index::{
     index_projection, unit_index_sha256, PassageUnit, UnitKind, MAX_UNITS_PER_SNAPSHOT,
 };
 pub use store::{
-    CitationRead, CollectionManifest, CommitSnapshot, EvidenceStore, LockedCollection,
-    ManifestSnapshotEntry, SnapshotRead, SnapshotRecord, DEFAULT_MAX_SNAPSHOTS,
-    DEFAULT_MAX_TOTAL_BYTES, MAX_SNAPSHOTS, MAX_TOTAL_BYTES,
+    list_exposed_collections_readonly, CitationRead, CollectionManifest, CommitSnapshot,
+    EvidenceStore, ExposedEvidenceCollection, LockedCollection, ManifestSnapshotEntry,
+    SnapshotRead, SnapshotRecord, DEFAULT_MAX_SNAPSHOTS, DEFAULT_MAX_TOTAL_BYTES, MAX_SNAPSHOTS,
+    MAX_TOTAL_BYTES,
 };
 
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,16 @@ pub enum McpAccess {
     None,
     ReadOnly,
     ReadWrite,
+}
+
+impl McpAccess {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ReadOnly => "read_only",
+            Self::ReadWrite => "read_write",
+        }
+    }
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

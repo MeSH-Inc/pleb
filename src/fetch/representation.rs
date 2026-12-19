@@ -310,6 +310,23 @@ pub async fn project_representation_offline(
             "projection requires canonical extraction options".into(),
         ));
     }
+    project_representation_with_options(
+        pdf_worker_executable,
+        raw_bytes,
+        recipe,
+        content_type,
+        options,
+    )
+    .await
+}
+
+pub(super) async fn project_representation_with_options(
+    pdf_worker_executable: Option<&std::path::Path>,
+    raw_bytes: &[u8],
+    recipe: &ProjectionRecipe,
+    content_type: Option<&str>,
+    options: &ExtractOptions,
+) -> Result<ProjectedRepresentation, FetchError> {
     if *recipe == ProjectionRecipe::Pdf {
         let result =
             extract::pdf::extract_pdf_supervised(raw_bytes, options, pdf_worker_executable)

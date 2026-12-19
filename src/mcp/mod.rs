@@ -397,8 +397,13 @@ fn format_mcp_status(budget: WireBudget<'_>, status: Value) -> Result<Value, Rpc
     } else {
         "stopped".to_owned()
     };
+    let evidence_part = status["evidence_collections"]
+        .as_array()
+        .filter(|list| !list.is_empty())
+        .map(|list| format!(" | Evidence: {} exposed", list.len()))
+        .unwrap_or_default();
     let summary = format!(
-        "Cronet enabled: {} | CEF: {} | CDP configured: {} | Search providers: {} | Daemon: {daemon}",
+        "Cronet enabled: {} | CEF: {} | CDP configured: {} | Search providers: {}{evidence_part} | Daemon: {daemon}",
         status["cronet_enabled"],
         status["cef_renderer"]["status"]
             .as_str()
@@ -425,7 +430,8 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
     let cdp_url = ctx
         .configured_cdp_url()
         .map(|u| crate::transport::cdp::sanitize_cdp_url_for_display(&u));
-    Ok(json!({
+    let evidence_collections = crate::evidence::list_exposed_collections_readonly(state_dir);
+    let mut payload = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "cronet_enabled": cfg!(feature = "cronet"),
         "cef_renderer": cef_renderer,
@@ -440,7 +446,11 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
         "search_providers": search_providers,
         "search_onboarding": search_onboarding,
         "agent_identity": agent_identity,
-    }))
+    });
+    if !evidence_collections.is_empty() {
+        payload["evidence_collections"] = json!(evidence_collections);
+    }
+    Ok(payload)
 }
 
 pub(super) fn tool_ok(text: String) -> Value {

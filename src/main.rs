@@ -134,10 +134,7 @@ fn main() -> ExitCode {
     let json_error_mode = cli.global.json
         || matches!(
             &cli.command,
-            Command::Fetch {
-                command_line: FetchCommandLine { jsonl: true, .. },
-                ..
-            }
+            Command::Fetch { command_line, .. } if command_line.jsonl
         );
 
     let (async_job, multi_thread) = match try_run_sync(cli) {
@@ -558,6 +555,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let page_cache = pleb::policy::page_cache::page_cache_stats(&config.state_dir);
             let skills = probe_installed_skills();
             let search_onboarding = search::search_onboarding(&config.state_dir, &search_providers);
+            let evidence_collections =
+                pleb::evidence::list_exposed_collections_readonly(&config.state_dir);
 
             if json {
                 let payload = StatusJson {
@@ -571,6 +570,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     search_providers,
                     search_onboarding,
                     agent_identity,
+                    evidence_collections,
                     skills,
                 };
                 print_json(&payload)?;
@@ -644,6 +644,15 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         configured.join(", ")
                     }
                 );
+                if !evidence_collections.is_empty() {
+                    let formatted: Vec<String> = evidence_collections
+                        .iter()
+                        .map(|entry| {
+                            format!("{} ({})", entry.collection, entry.mcp_access.as_str())
+                        })
+                        .collect();
+                    println!("Evidence collections (MCP): {}", formatted.join(", "));
+                }
                 if !skills.is_empty() {
                     let stale = skills.iter().filter(|s| s.status == "stale").count();
                     let modified = skills.iter().filter(|s| s.status == "modified").count();
@@ -699,23 +708,24 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Fetch {
-            command_line:
-                FetchCommandLine {
-                    urls,
-                    referer,
-                    raw,
-                    expect_content_type,
-                    stage,
-                    output,
-                    concurrency,
-                    max_entries,
-                    jsonl,
-                    storage,
-                    output_dir,
-                },
+            command_line,
             arguments,
             ..
         } => {
+            let FetchCommandLine {
+                urls,
+                referer,
+                raw,
+                expect_content_type,
+                stage,
+                output,
+                concurrency,
+                max_entries,
+                jsonl,
+                storage,
+                output_dir,
+                save_evidence,
+            } = *command_line;
             let validation = ValidationContext::new(&config);
             let FetchPlan {
                 options: mut opts,
@@ -789,6 +799,48 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 return Err(CliError::invalid_input(
                     "--stage cannot be combined with batch mode",
                 ));
+            }
+            if save_evidence.is_some() {
+                if batch_mode {
+                    return Err(CliError::invalid_input(
+                        "--save-evidence cannot be combined with batch mode",
+                    ));
+                }
+                if matches!(render, RenderMode::Cef | RenderMode::Cdp) {
+                    return Err(CliError::invalid_input(
+                        "--save-evidence requires anonymous HTTP capture (cannot use --render cef or --render cdp)",
+                    ));
+                }
+                if !respect_robots {
+                    return Err(CliError::invalid_input(
+                        "--save-evidence enforces robots.txt (cannot use --robots ignore)",
+                    ));
+                }
+                if opts.source == pleb::policy::SourceMode::Literal {
+                    return Err(CliError::invalid_input(
+                        "--save-evidence requires default source acquisition (cannot use --source literal)",
+                    ));
+                }
+                if !opts.stage_resources.is_empty() {
+                    return Err(CliError::invalid_input(
+                        "--save-evidence cannot be combined with --stage-resource",
+                    ));
+                }
+                if opts.referer.is_some() {
+                    return Err(CliError::invalid_input(
+                        "--save-evidence requires anonymous public capture (cannot use --referer)",
+                    ));
+                }
+                if opts.wait_for_selector.is_some() {
+                    return Err(CliError::invalid_input(
+                        "--save-evidence cannot be combined with --wait-for-selector",
+                    ));
+                }
+                if config.proxy.is_active() {
+                    return Err(CliError::invalid_input(
+                        "--save-evidence requires direct public egress (cannot use --proxy)",
+                    ));
+                }
             }
             let checked_download =
                 raw && (json || opts.expected_sha256.is_some() || expect_content_type.is_some());
@@ -966,9 +1018,38 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     let u = target_urls[0].clone();
                     (u.clone(), fetch::FetchTarget::Navigate(u))
                 };
-                let mut res = fetch::fetch_target(&ctx, target, &opts)
+                let mut res = if let Some(ref collection) = save_evidence {
+                    let capture_start = std::time::Instant::now();
+                    let (receipt, acquired) =
+                        pleb::evidence::ops::capture_public_snapshot_with_acquired(
+                            &ctx,
+                            collection,
+                            &display_url,
+                            opts.expected_sha256.clone(),
+                        )
+                        .await
+                        .map_err(CliError::from)?;
+                    let mut projected = fetch::project_acquired_to_fetch_output(
+                        &ctx,
+                        acquired,
+                        &opts.extract,
+                        capture_start,
+                    )
                     .await
                     .map_err(|err| CliError::from_fetch_with_auth(err, ctx.is_authenticated()))?;
+                    projected.evidence = Some(fetch::SavedEvidenceReceipt {
+                        collection: receipt.collection.to_string(),
+                        snapshot_id: receipt.snapshot_id.to_string(),
+                        citation: receipt.citation,
+                    });
+                    projected
+                } else {
+                    fetch::fetch_target(&ctx, target, &opts)
+                        .await
+                        .map_err(|err| {
+                            CliError::from_fetch_with_auth(err, ctx.is_authenticated())
+                        })?
+                };
 
                 if jsonl {
                     let item = BatchItemResult::from_result(&display_url, Ok(res), metadata_only);
@@ -1046,6 +1127,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                     "32 KiB limit. Continue with --offset {next_offset}, select --section or --focus, or pass --max-bytes <N> or --scope full."
                                 ));
                             }
+                        }
+                        if let Some(ev) = &res.evidence {
+                            push_line(&format!("Evidence: {}", ev.citation));
                         }
                         if res.cached {
                             push_line(&format!(
@@ -2416,6 +2500,7 @@ mod tests {
                 active_label: None,
                 untrusted_content: true,
             }],
+            evidence: None,
         };
         let options = FetchOptions::default();
         let authenticated = fetch_stderr_cues(&output, &options, true, false);

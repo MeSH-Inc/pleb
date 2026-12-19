@@ -144,6 +144,8 @@ pub(crate) struct StatusJson {
     pub(crate) search_onboarding: pleb::search::SearchOnboarding,
     pub(crate) agent_identity: auth::AgentIdentityStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) evidence_collections: Vec<pleb::evidence::ExposedEvidenceCollection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) skills: Vec<SkillStatusEntry>,
 }
 

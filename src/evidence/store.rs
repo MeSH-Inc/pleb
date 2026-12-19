@@ -276,6 +276,32 @@ impl CitationRead {
     }
 }
 
+/// Summary of one evidence collection exposed to MCP readers/writers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExposedEvidenceCollection {
+    pub collection: String,
+    pub mcp_access: McpAccess,
+}
+
+/// Lists evidence collections exposed to MCP (`read_only` or `read_write`) without creating any
+/// directories, files, or lock state when no evidence store exists.
+pub fn list_exposed_collections_readonly(state_dir: &Path) -> Vec<ExposedEvidenceCollection> {
+    let Ok(Some(store)) = EvidenceStore::open_existing_with_access(state_dir, McpAccess::ReadOnly)
+    else {
+        return Vec::new();
+    };
+    let Ok(summaries) = store.list_collections_with_access(McpAccess::ReadOnly) else {
+        return Vec::new();
+    };
+    summaries
+        .into_iter()
+        .map(|summary| ExposedEvidenceCollection {
+            collection: summary.collection.to_string(),
+            mcp_access: summary.mcp_access,
+        })
+        .collect()
+}
+
 pub struct EvidenceStore {
     directory: Directory,
     locks: Directory,
@@ -538,6 +564,19 @@ impl EvidenceStore {
     ) -> Result<SnapshotRecord, EvidenceError> {
         let record = params.record(name, None)?;
         self.commit(params, record, None, McpAccess::None, |_| Ok(()))
+    }
+
+    pub(super) fn commit_into_existing(
+        state_dir: &Path,
+        collection: &CollectionName,
+        params: CommitSnapshot<'_>,
+        admitted_digest: Option<&str>,
+        check_existing: impl FnOnce(&CollectionManifest) -> Result<(), EvidenceError>,
+    ) -> Result<SnapshotRecord, EvidenceError> {
+        let record = params.record(collection, admitted_digest)?;
+        Self::open_existing(state_dir)?
+            .ok_or_else(|| EvidenceError::NotFound(collection.to_string()))?
+            .commit(params, record, None, McpAccess::None, check_existing)
     }
 
     pub(super) fn commit_with_initial_manifest(

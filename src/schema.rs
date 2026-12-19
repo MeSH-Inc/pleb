@@ -752,6 +752,7 @@ fn output_definitions() -> Value {
     batch_success_required["ok"] = json!({"const": true});
     let mut batch_success_optional = fetch_optional.clone();
     batch_success_optional["content"] = string.clone();
+    fetch_optional["evidence"] = reference("SavedEvidenceReceipt");
     let mut batch_failure_required = error_required.clone();
     batch_failure_required["url"] = string.clone();
     batch_failure_required["ok"] = json!({"const": false});
@@ -1018,8 +1019,13 @@ fn output_definitions() -> Value {
             "urls": strings, "timing_ms": count, "from_sitemap": count, "pages_attempted": count,
             "stop_reason": reference("TraversalStopReason"),
         }), map_optional),
-        "StatusJson": object(status_required, json!({"skills": nonempty_array(reference("SkillStatusEntry"))})),
-        "McpStatusJson": object(mcp_status_required, json!({})),
+        "StatusJson": object(status_required, json!({
+            "evidence_collections": nonempty_array(reference("ExposedEvidenceCollection")),
+            "skills": nonempty_array(reference("SkillStatusEntry")),
+        })),
+        "McpStatusJson": object(mcp_status_required, json!({
+            "evidence_collections": nonempty_array(reference("ExposedEvidenceCollection")),
+        })),
         "RendererStatus": object(json!({
             "status": {"enum": ["ready", "protocol_mismatch", "not_installed"]},
             "path": nullable_string, "found_protocol": nullable_string, "expected_protocol": string,
@@ -1051,6 +1057,21 @@ fn output_definitions() -> Value {
         }), json!({})),
     });
     // Assigned outside the literal above, which is at the `json!` recursion limit.
+    definitions["ExposedEvidenceCollection"] = object(
+        json!({
+            "collection": string,
+            "mcp_access": {"enum": ["read_only", "read_write"]},
+        }),
+        json!({}),
+    );
+    definitions["SavedEvidenceReceipt"] = object(
+        json!({
+            "collection": string,
+            "snapshot_id": string,
+            "citation": string,
+        }),
+        json!({}),
+    );
     definitions["FindMatch"] = object(json!({"snippet": string}), json!({"section": string}));
     definitions["FindResult"] = object(
         json!({

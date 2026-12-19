@@ -422,7 +422,7 @@ pub enum Command {
     /// Fetch one or more URLs (or '-' to read newline-separated URLs from stdin)
     Fetch {
         #[command(flatten)]
-        command_line: FetchCommandLine,
+        command_line: Box<FetchCommandLine>,
         #[command(flatten)]
         arguments: FetchArguments,
         #[command(flatten)]
@@ -752,6 +752,19 @@ pub struct FetchCommandLine {
         long_help = "Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams|all`"
     )]
     pub output_dir: Option<PathBuf>,
+    /// Capture the live public response into an existing local evidence collection in the same
+    /// request, enforcing public-capture custody (`robots.txt`, anonymous HTTP, no cookies/no-store).
+    #[arg(
+        long,
+        value_name = "COLLECTION",
+        conflicts_with_all = [
+            "raw", "stage", "jsonl", "no_navigate", "storage_state", "cookie_header", "scroll",
+            "reveal",
+        ],
+        help = "Save public capture into evidence collection",
+        long_help = "Capture the live public response into an already-initialized local evidence collection in the same single HTTP request, enforcing full public-capture custody (`robots.txt`, unsigned anonymous HTTP, no cookies or `no-store`) while still projecting the requested view"
+    )]
+    pub save_evidence: Option<crate::evidence::CollectionName>,
 }
 
 /// Command-line-only arguments of `pleb extract`.

@@ -453,6 +453,7 @@ fn fetch_output() -> FetchOutput {
             },
         ],
         ui_gates: vec![],
+        evidence: None,
     }
 }
 

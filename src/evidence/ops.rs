@@ -245,12 +245,34 @@ pub async fn capture_public_snapshot(
         CaptureAuthority::Local(default_mcp_access),
     )
     .await
+    .map(|(receipt, _)| receipt)
+}
+
+/// Captures a live public representation into an already-initialized local evidence collection
+/// and returns both the committed receipt and the in-memory acquired representation so callers
+/// (such as `pleb fetch --save-evidence <col>`) can project the same single-request response.
+pub async fn capture_public_snapshot_with_acquired(
+    ctx: &RuntimeContext,
+    collection: &CollectionName,
+    url: &str,
+    expected_sha256: Option<Sha256Digest>,
+) -> Result<(CaptureOutput, crate::fetch::AcquiredRepresentation), EvidenceError> {
+    capture_public_snapshot_checked(
+        ctx,
+        collection,
+        url,
+        expected_sha256,
+        None,
+        CaptureAuthority::LocalExisting,
+    )
+    .await
 }
 
 type CapturePreflight<'a> = &'a (dyn Fn(&SnapshotRecord) -> Result<(), EvidenceError> + Sync);
 
 enum CaptureAuthority<'a> {
     Local(McpAccess),
+    LocalExisting,
     Mcp(CapturePreflight<'a>),
 }
 
@@ -271,6 +293,7 @@ pub(crate) async fn capture_mcp_snapshot(
         CaptureAuthority::Mcp(preflight),
     )
     .await
+    .map(|(receipt, _)| receipt)
 }
 
 async fn capture_public_snapshot_checked(
@@ -280,7 +303,7 @@ async fn capture_public_snapshot_checked(
     expected_sha256: Option<Sha256Digest>,
     max_collection_bytes: Option<u64>,
     authority: CaptureAuthority<'_>,
-) -> Result<CaptureOutput, EvidenceError> {
+) -> Result<(CaptureOutput, crate::fetch::AcquiredRepresentation), EvidenceError> {
     let state_dir = &ctx.config.state_dir;
     let check = |manifest: &CollectionManifest| {
         check_budget(manifest, max_collection_bytes)?;
@@ -291,13 +314,18 @@ async fn capture_public_snapshot_checked(
         }
         Ok(())
     };
-    let (initial_access, required_access) = match authority {
-        CaptureAuthority::Local(access) => (access, McpAccess::None),
-        CaptureAuthority::Mcp(_) => (McpAccess::None, McpAccess::ReadWrite),
+    let (initial_access, required_access, require_existing) = match authority {
+        CaptureAuthority::Local(access) => (access, McpAccess::None, false),
+        CaptureAuthority::LocalExisting => (McpAccess::None, McpAccess::None, true),
+        CaptureAuthority::Mcp(_) => (McpAccess::None, McpAccess::ReadWrite, true),
     };
     let initial = initial_manifest(collection, max_collection_bytes, initial_access)?;
-    if required_access == McpAccess::None {
+    if !require_existing {
         check_collection_if_present(state_dir, collection, check)?;
+    } else if required_access == McpAccess::None {
+        let store = existing_store(state_dir, collection, McpAccess::None)?;
+        let locked = store.lock_collection(collection)?;
+        check(locked.manifest())?;
     } else {
         let store = existing_store(state_dir, collection, required_access)?;
         let locked = store.lock_collection_with_access(collection, required_access)?;
@@ -322,7 +350,11 @@ async fn capture_public_snapshot_checked(
     let acquired = fetch::acquire_for_collection(
         ctx,
         &request,
-        matches!(authority, CaptureAuthority::Local(_)).then_some(collection),
+        matches!(
+            authority,
+            CaptureAuthority::Local(_) | CaptureAuthority::LocalExisting
+        )
+        .then_some(collection),
     )
     .await?;
     if acquired.content_outcome != ContentOutcome::Complete {
@@ -339,19 +371,30 @@ async fn capture_public_snapshot_checked(
     )
     .await?;
     let (snapshot, admitted_digest) = CommitSnapshot::public_http(&acquired, &projected);
-    let record = EvidenceStore::commit_with_initial_manifest(
-        state_dir,
-        initial,
-        snapshot,
-        Some(admitted_digest),
-        required_access,
-        check,
-        |record| match authority {
-            CaptureAuthority::Mcp(preflight) => preflight(record),
-            CaptureAuthority::Local(_) => Ok(()),
-        },
-    )?;
-    Ok(record.into())
+    let record = match authority {
+        CaptureAuthority::LocalExisting => EvidenceStore::commit_into_existing(
+            state_dir,
+            collection,
+            snapshot,
+            Some(admitted_digest),
+            check,
+        )?,
+        CaptureAuthority::Local(_) | CaptureAuthority::Mcp(_) => {
+            EvidenceStore::commit_with_initial_manifest(
+                state_dir,
+                initial,
+                snapshot,
+                Some(admitted_digest),
+                required_access,
+                check,
+                |record| match authority {
+                    CaptureAuthority::Mcp(preflight) => preflight(record),
+                    CaptureAuthority::Local(_) | CaptureAuthority::LocalExisting => Ok(()),
+                },
+            )?
+        }
+    };
+    Ok((record.into(), acquired))
 }
 
 #[derive(Debug, Clone)]

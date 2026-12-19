@@ -61,6 +61,7 @@ fn batch_item(url: &str, body: &str, metadata_only: bool) -> BatchItemResult {
             resources: Vec::new(),
             sections: Vec::new(),
             ui_gates: Vec::new(),
+            evidence: None,
         }),
         metadata_only,
     )

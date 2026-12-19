@@ -3507,3 +3507,325 @@ fn offline_unsupported_schema_version_distinguished_from_corruption_and_verify_d
         "integrity_mismatch"
     );
 }
+
+#[tokio::test]
+async fn status_exposes_mcp_evidence_collections_without_touching_disk_when_absent() {
+    use pleb::context::{RuntimeConfig, RuntimeContext};
+    use pleb::schema::{contract_catalog, SchemaOperation};
+
+    let dir = TempStateDir::new();
+    let state = dir.path();
+
+    // 1. Fresh state dir: neither CLI `status --json` nor MCP `pleb_status` creates `evidence/`.
+    let cli_empty = plain_command(state)
+        .args(["status", "--json", "--no-daemon"])
+        .output()
+        .unwrap();
+    assert!(cli_empty.status.success(), "{:?}", cli_empty.stderr);
+    let cli_empty_json: Value = serde_json::from_slice(&cli_empty.stdout).unwrap();
+    assert!(cli_empty_json.get("evidence_collections").is_none());
+    assert!(
+        !state.join("evidence").exists(),
+        "status must not create evidence/ directory when absent"
+    );
+
+    // 2. Initialize one private (none), one read-only, and one read-write collection.
+    success(evidence(state, &["init", "private-col"]));
+    success(evidence(
+        state,
+        &["init", "reader-col", "--mcp-access", "read-only"],
+    ));
+    success(evidence(
+        state,
+        &["init", "writer-col", "--mcp-access", "read-write"],
+    ));
+
+    // 3. CLI `status --json` and plain `status` surface only the MCP-exposed collections.
+    let cli_out = plain_command(state)
+        .args(["status", "--json", "--no-daemon"])
+        .output()
+        .unwrap();
+    assert!(cli_out.status.success());
+    let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    let expected = json!([
+        {"collection": "reader-col", "mcp_access": "read_only"},
+        {"collection": "writer-col", "mcp_access": "read_write"},
+    ]);
+    assert_eq!(cli_json["evidence_collections"], expected);
+    let catalog = contract_catalog(SchemaOperation::Status);
+    assert!(
+        common::schema_accepts_strict(
+            &catalog["outputs"]["cli_json"],
+            &catalog["outputs"]["cli_json"],
+            &cli_json
+        ),
+        "CLI status JSON must conform to StatusJson schema: {cli_json}"
+    );
+
+    let cli_plain = plain_command(state)
+        .args(["status", "--no-daemon"])
+        .output()
+        .unwrap();
+    let plain_text = String::from_utf8_lossy(&cli_plain.stdout);
+    assert!(
+        plain_text.contains(
+            "Evidence collections (MCP): reader-col (read_only), writer-col (read_write)"
+        ),
+        "{plain_text}"
+    );
+
+    // 4. MCP `pleb_status` exposes the same list and conforms to McpStatusJson schema.
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.to_path_buf(),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let (client, server) = tokio::io::duplex(1 << 18);
+    let (server_in, server_out) = tokio::io::split(server);
+    let (input, mut writer) = tokio::io::split(client);
+    let mut reader = tokio::io::BufReader::new(input);
+    let handle = tokio::spawn(pleb::mcp::serve_io(
+        std::sync::Arc::new(ctx),
+        tokio::io::BufReader::new(server_in),
+        server_out,
+    ));
+    common::send_rpc(
+        &mut writer,
+        &mut reader,
+        &common::initialize_request(1, "2025-06-18"),
+    )
+    .await;
+    let reply = common::send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "pleb_status", "arguments": {}}
+        }),
+    )
+    .await;
+    tokio::io::AsyncWriteExt::shutdown(&mut writer)
+        .await
+        .unwrap();
+    handle.await.unwrap().unwrap();
+
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let structured = &reply["result"]["structuredContent"];
+    assert_eq!(structured["evidence_collections"], expected);
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Evidence: 2 exposed"),
+        "{reply}"
+    );
+    assert!(
+        common::schema_accepts_strict(
+            &catalog["outputs"]["mcp_status_json"],
+            &catalog["outputs"]["mcp_status_json"],
+            structured
+        ),
+        "MCP status must conform to McpStatusJson schema: {structured}"
+    );
+}
+
+#[tokio::test]
+async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody() {
+    use pleb::context::{RuntimeConfig, RuntimeContext};
+    use pleb::evidence::ops::capture_public_snapshot_with_acquired;
+    use pleb::evidence::{CollectionName, EvidenceError, EvidenceStore};
+    use pleb::extract::ExtractOptions;
+    use pleb::fetch::project_acquired_to_fetch_output;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let doc_hits = Arc::new(AtomicUsize::new(0));
+    let doc_hits_srv = Arc::clone(&doc_hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let doc_hits_srv = Arc::clone(&doc_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = match path {
+                    "/robots.txt" => {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 40\r\nConnection: close\r\n\r\nUser-agent: *\nDisallow: /secret\nAllow: /\n"
+                            .to_string()
+                    }
+                    "/article" => {
+                        doc_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let body = "<html><head><title>Rust Custody</title></head><body><main><h1>Overview</h1><p>Single request public capture preserves full custody.</p><h2>Guarantees</h2><p>Exact SHA-256 attestation.</p></main></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/nostore" => {
+                        let body = "<html><body><h1>Private</h1><p>Do not archive.</p></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/cookie" => {
+                        let body = "<html><body><h1>Session</h1><p>Sets cookie.</p></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=abc; HttpOnly\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/secret" => {
+                        let body = "<html><body><h1>Secret</h1><p>Blocked by robots.</p></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = TempStateDir::new();
+    let state = dir.path();
+    let col: CollectionName = "research".parse().unwrap();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.to_path_buf(),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        allow_local_mcp_batch_for_tests: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let article_url = format!("http://127.0.0.1:{}/article", addr.port());
+
+    // 1. Missing collection fails with NotFound and makes ZERO origin requests.
+    let err = capture_public_snapshot_with_acquired(&ctx, &col, &article_url, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EvidenceError::NotFound(_)), "{err:?}");
+    assert_eq!(doc_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Initialize collection, then capture + project outline in ONE origin request.
+    success(evidence(state, &["init", "research"]));
+    let start = std::time::Instant::now();
+    let (receipt, acquired) = capture_public_snapshot_with_acquired(&ctx, &col, &article_url, None)
+        .await
+        .unwrap();
+    let out = project_acquired_to_fetch_output(
+        &ctx,
+        acquired,
+        &ExtractOptions {
+            outline: true,
+            ..Default::default()
+        },
+        start,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        doc_hits.load(Ordering::SeqCst),
+        1,
+        "fetch --save-evidence must issue exactly one origin document request"
+    );
+    assert!(
+        out.content.contains("Overview") && out.content.contains("Guarantees"),
+        "{}",
+        out.content
+    );
+    assert!(receipt.citation.starts_with("cite:research/ev_"));
+
+    // Verify the saved citation replays cleanly via `pleb evidence read`.
+    let replayed = success(evidence(state, &["read", &receipt.citation]));
+    assert!(
+        replayed["content"]
+            .as_str()
+            .unwrap()
+            .contains("Single request public capture preserves full custody."),
+        "{replayed}"
+    );
+
+    // 3. Custody refusals (no-store, Set-Cookie, robots Disallow) fail closed with zero new snapshots.
+    for path in ["/nostore", "/cookie", "/secret"] {
+        let bad_url = format!("http://127.0.0.1:{}{path}", addr.port());
+        let err = capture_public_snapshot_with_acquired(&ctx, &col, &bad_url, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EvidenceError::Fetch(_)),
+            "expected Fetch refusal for {path}, got {err:?}"
+        );
+    }
+    let store = EvidenceStore::open_existing(state).unwrap().unwrap();
+    assert_eq!(
+        store.list_snapshots(&col).unwrap().snapshots.len(),
+        1,
+        "refused responses must never commit snapshots"
+    );
+
+    // 4. CLI `--save-evidence` rejects incompatible flags upfront.
+    for bad_args in [
+        vec![
+            "fetch",
+            "--save-evidence",
+            "research",
+            "--robots",
+            "ignore",
+            "https://example.com",
+        ],
+        vec![
+            "fetch",
+            "--save-evidence",
+            "research",
+            "--render",
+            "cef",
+            "https://example.com",
+        ],
+        vec![
+            "fetch",
+            "--save-evidence",
+            "research",
+            "--source",
+            "literal",
+            "https://example.com",
+        ],
+        vec![
+            "fetch",
+            "--save-evidence",
+            "research",
+            "--proxy",
+            "http://127.0.0.1:8080",
+            "https://example.com",
+        ],
+        vec![
+            "fetch",
+            "--save-evidence",
+            "research",
+            "https://a.example",
+            "https://b.example",
+        ],
+    ] {
+        let out = plain_command(state).args(&bad_args).output().unwrap();
+        assert!(!out.status.success(), "should reject {bad_args:?}");
+    }
+
+    server.abort();
+}
