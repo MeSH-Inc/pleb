@@ -92,6 +92,29 @@ pub(super) async fn try_cef_escalation(
     }
 }
 
+pub(super) struct CdpAcquireParams<'a> {
+    pub(super) site_key: &'a str,
+    pub(super) url: &'a str,
+    pub(super) wait_for_selector: Option<&'a str>,
+    pub(super) reveal: crate::extract::RevealPolicy,
+    pub(super) scroll_steps: usize,
+    pub(super) start: Instant,
+    pub(super) escalated: bool,
+}
+
+pub(super) struct RenderedClassification<'a> {
+    pub(super) site_key: Option<&'a str>,
+    pub(super) requested_url: &'a str,
+    pub(super) start: Instant,
+    pub(super) strategy: &'static str,
+    pub(super) final_url: String,
+    pub(super) status_code: u16,
+    pub(super) html: String,
+    pub(super) content_type: Option<String>,
+    pub(super) capture_meta: crate::transport::BrowserCaptureMetadata,
+    pub(super) escalated: bool,
+}
+
 pub(super) async fn try_cdp_escalation(
     ctx: &RuntimeContext,
     cdp: &CdpRenderer,
@@ -103,13 +126,15 @@ pub(super) async fn try_cdp_escalation(
     match acquire_via_cdp(
         ctx,
         cdp,
-        site_key,
-        url,
-        wait_for_selector,
-        crate::extract::RevealPolicy::None,
-        0,
-        start,
-        true,
+        CdpAcquireParams {
+            site_key,
+            url,
+            wait_for_selector,
+            reveal: crate::extract::RevealPolicy::None,
+            scroll_steps: 0,
+            start,
+            escalated: true,
+        },
     )
     .await
     {
@@ -130,18 +155,20 @@ pub(super) async fn try_cdp_escalation(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn acquire_via_cdp(
     ctx: &RuntimeContext,
     cdp: &CdpRenderer,
-    site_key: &str,
-    url: &str,
-    wait_for_selector: Option<&str>,
-    reveal: crate::extract::RevealPolicy,
-    scroll_steps: usize,
-    start: Instant,
-    escalated: bool,
+    params: CdpAcquireParams<'_>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
+    let CdpAcquireParams {
+        site_key,
+        url,
+        wait_for_selector,
+        reveal,
+        scroll_steps,
+        start,
+        escalated,
+    } = params;
     let max_bytes = ctx
         .config
         .max_response_bytes
@@ -207,22 +234,20 @@ pub(super) async fn acquire_via_cdp(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn classify_rendered_result(
     ctx: &RuntimeContext,
-    site_key: Option<&str>,
-    requested_url: &str,
-    start: Instant,
-    strategy: &'static str,
-    final_url: String,
-    status_code: u16,
-    html: String,
-    content_type: Option<String>,
-    capture_meta: crate::transport::BrowserCaptureMetadata,
-    escalated: bool,
+    input: RenderedClassification<'_>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
-    classify_rendered_result_with_parsed(
-        ctx,
+    classify_rendered_result_with_parsed(ctx, input, &DiagnosticHeaders::default(), None)
+}
+
+fn classify_rendered_result_with_parsed(
+    ctx: &RuntimeContext,
+    input: RenderedClassification<'_>,
+    diagnostics: &DiagnosticHeaders,
+    mut parsed_html: Option<ParsedHtml>,
+) -> std::result::Result<AcquiredPage, FetchError> {
+    let RenderedClassification {
         site_key,
         requested_url,
         start,
@@ -231,29 +256,9 @@ pub(super) fn classify_rendered_result(
         status_code,
         html,
         content_type,
-        &DiagnosticHeaders::default(),
-        None,
         capture_meta,
         escalated,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn classify_rendered_result_with_parsed(
-    ctx: &RuntimeContext,
-    site_key: Option<&str>,
-    requested_url: &str,
-    start: Instant,
-    strategy: &'static str,
-    final_url: String,
-    status_code: u16,
-    html: String,
-    content_type: Option<String>,
-    diagnostics: &DiagnosticHeaders,
-    mut parsed_html: Option<ParsedHtml>,
-    capture_meta: crate::transport::BrowserCaptureMetadata,
-    escalated: bool,
-) -> std::result::Result<AcquiredPage, FetchError> {
+    } = input;
     if status_code == 0 {
         return Err(FetchError::Transport(anyhow::anyhow!(
             "{} render did not capture an HTTP status code for {final_url}",
@@ -499,18 +504,20 @@ pub(super) fn classify_cdp_result(
         .or_else(|| Some("text/html".to_string()));
     classify_rendered_result_with_parsed(
         ctx,
-        Some(site_key),
-        requested_url,
-        start,
-        "cdp",
-        res.final_url,
-        res.status_code,
-        res.html,
-        content_type,
+        RenderedClassification {
+            site_key: Some(site_key),
+            requested_url,
+            start,
+            strategy: "cdp",
+            final_url: res.final_url,
+            status_code: res.status_code,
+            html: res.html,
+            content_type,
+            capture_meta: res.capture_meta,
+            escalated,
+        },
         &res.diagnostics,
         parsed_html,
-        res.capture_meta,
-        escalated,
     )
 }
 
@@ -559,18 +566,20 @@ pub(in crate::fetch) fn classify_cef_result(
 ) -> std::result::Result<AcquiredPage, FetchError> {
     classify_rendered_result_with_parsed(
         ctx,
-        None,
-        requested_url,
-        start,
-        "cef",
-        res.final_url,
-        res.status_code,
-        res.html,
-        Some("text/html".to_string()),
+        RenderedClassification {
+            site_key: None,
+            requested_url,
+            start,
+            strategy: "cef",
+            final_url: res.final_url,
+            status_code: res.status_code,
+            html: res.html,
+            content_type: Some("text/html".to_string()),
+            capture_meta: res.capture_meta,
+            escalated,
+        },
         &DiagnosticHeaders::default(),
         parsed_html,
-        res.capture_meta,
-        escalated,
     )
 }
 

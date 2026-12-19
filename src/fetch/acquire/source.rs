@@ -6,7 +6,8 @@ use super::cache::{
 use super::escalation::map_transport_error;
 use super::{
     ensure_public_only_url, execute_acquisition_get, is_terminal_acquisition_error,
-    map_acquisition_error, probe_is_binary_or_html, validate_capture_url, AcquisitionMode,
+    map_acquisition_error, probe_is_binary_or_html, validate_capture_url, AcquisitionGet,
+    AcquisitionMode,
 };
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::calendar::now_unix_secs;
@@ -28,56 +29,58 @@ use crate::transport::{
     DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
 };
 
-#[allow(clippy::too_many_arguments)]
+pub(in crate::fetch) struct RawSourceRequest<'a> {
+    pub(in crate::fetch) override_client: Option<&'a TransportClient>,
+    pub(in crate::fetch) original_url: &'a str,
+    pub(in crate::fetch) effective_url: &'a url::Url,
+    pub(in crate::fetch) candidate: &'a RawSourceCandidate,
+    pub(in crate::fetch) options: &'a FetchOptions,
+    pub(in crate::fetch) authorized_origin: Option<&'a CanonicalOrigin>,
+    pub(in crate::fetch) mode: AcquisitionMode<'a>,
+}
+
 pub(in crate::fetch) async fn try_fetch_raw_source(
     ctx: &RuntimeContext,
-    requested_url: &str,
-    effective_url: &url::Url,
-    candidate: &RawSourceCandidate,
-    options: &FetchOptions,
-    authorized_origin: Option<&CanonicalOrigin>,
+    req: RawSourceRequest<'_>,
     start: Instant,
     discovered_links: Option<&mut NavigationLinks>,
 ) -> Result<Option<FetchOutput>, FetchError> {
-    let Some(representation) = acquire_raw_source(
-        ctx,
-        None,
-        requested_url,
-        effective_url,
-        candidate,
-        options,
-        authorized_origin,
-        AcquisitionMode::Standard,
-    )
-    .await?
-    else {
+    let filename = req.candidate.filename.clone();
+    let effective_url = req.effective_url;
+    let options = req.options;
+    let authorized_origin = req.authorized_origin;
+    let Some(representation) = acquire_raw_source(ctx, req).await? else {
         return Ok(None);
     };
     raw_source_output(
         ctx,
         representation,
-        &candidate.filename,
-        effective_url,
-        options,
-        authorized_origin,
-        start,
-        discovered_links,
+        RawSourceOutputParams {
+            filename: &filename,
+            effective_url,
+            options,
+            authorized_origin,
+            start,
+            discovered_links,
+        },
     )
     .await
     .map(Some)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::fetch) async fn acquire_raw_source(
     ctx: &RuntimeContext,
-    override_client: Option<&TransportClient>,
-    original_url: &str,
-    effective_url: &url::Url,
-    candidate: &RawSourceCandidate,
-    options: &FetchOptions,
-    authorized_origin: Option<&CanonicalOrigin>,
-    mode: AcquisitionMode<'_>,
+    req: RawSourceRequest<'_>,
 ) -> Result<Option<AcquiredRepresentation>, FetchError> {
+    let RawSourceRequest {
+        override_client,
+        original_url,
+        effective_url,
+        candidate,
+        options,
+        authorized_origin,
+        mode,
+    } = req;
     let evidence_capture = mode.is_public_capture();
     // Spec §4.1: skip off-origin raw-source rewrites before any network I/O.
     if let Some(auth_origin) = authorized_origin {
@@ -151,13 +154,15 @@ pub(in crate::fetch) async fn acquire_raw_source(
                         original_url,
                         effective_url,
                         candidate,
-                        entry.body,
-                        entry.final_url,
-                        entry.status_code,
-                        entry.content_type,
-                        digest,
-                        Default::default(),
-                        true,
+                        RawRepresentationData {
+                            raw_bytes: entry.body,
+                            raw_url: entry.final_url,
+                            status_code: entry.status_code,
+                            content_type: entry.content_type,
+                            acquired_sha256: digest,
+                            cache_evidence: Default::default(),
+                            cached: true,
+                        },
                     )));
                 }
             }
@@ -230,11 +235,13 @@ pub(in crate::fetch) async fn acquire_raw_source(
         ctx,
         client,
         &req_url,
-        ctx.config.timeout,
-        max_bytes,
-        &req_opts,
-        authorized_origin,
-        mode,
+        AcquisitionGet {
+            timeout: ctx.config.timeout,
+            max_bytes,
+            options: &req_opts,
+            authorized_origin,
+            mode,
+        },
     )
     .await
     {
@@ -290,13 +297,15 @@ pub(in crate::fetch) async fn acquire_raw_source(
                             original_url,
                             effective_url,
                             candidate,
-                            refreshed.body,
-                            refreshed.final_url,
-                            200,
-                            refreshed.content_type,
-                            digest,
-                            Default::default(),
-                            true,
+                            RawRepresentationData {
+                                raw_bytes: refreshed.body,
+                                raw_url: refreshed.final_url,
+                                status_code: 200,
+                                content_type: refreshed.content_type,
+                                acquired_sha256: digest,
+                                cache_evidence: Default::default(),
+                                cached: true,
+                            },
                         )));
                     }
                 }
@@ -318,11 +327,13 @@ pub(in crate::fetch) async fn acquire_raw_source(
             ctx,
             client,
             raw_str,
-            ctx.config.timeout,
-            max_bytes,
-            &uncond_opts,
-            authorized_origin,
-            mode,
+            AcquisitionGet {
+                timeout: ctx.config.timeout,
+                max_bytes,
+                options: &uncond_opts,
+                authorized_origin,
+                mode,
+            },
         )
         .await
         {
@@ -416,29 +427,43 @@ pub(in crate::fetch) async fn acquire_raw_source(
         original_url,
         effective_url,
         candidate,
-        resp.body,
-        resp.final_url,
-        resp.status,
-        resp.content_type,
-        digest,
-        resp.cache_evidence,
-        false,
+        RawRepresentationData {
+            raw_bytes: resp.body,
+            raw_url: resp.final_url,
+            status_code: resp.status,
+            content_type: resp.content_type,
+            acquired_sha256: digest,
+            cache_evidence: resp.cache_evidence,
+            cached: false,
+        },
     )))
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct RawRepresentationData {
+    pub(super) raw_bytes: Vec<u8>,
+    pub(super) raw_url: String,
+    pub(super) status_code: u16,
+    pub(super) content_type: Option<String>,
+    pub(super) acquired_sha256: String,
+    pub(super) cache_evidence: HttpCacheEvidence,
+    pub(super) cached: bool,
+}
+
 pub(super) fn raw_representation(
     requested_url: &str,
     effective_url: &url::Url,
     candidate: &RawSourceCandidate,
-    raw_bytes: Vec<u8>,
-    raw_url: String,
-    status_code: u16,
-    content_type: Option<String>,
-    acquired_sha256: String,
-    cache_evidence: HttpCacheEvidence,
-    cached: bool,
+    data: RawRepresentationData,
 ) -> AcquiredRepresentation {
+    let RawRepresentationData {
+        raw_bytes,
+        raw_url,
+        status_code,
+        content_type,
+        acquired_sha256,
+        cache_evidence,
+        cached,
+    } = data;
     let final_url = effective_url.to_string();
     let recipe = match candidate.kind {
         RawSourceKind::StructuredData(format) => ProjectionRecipe::StructuredData {
@@ -477,17 +502,28 @@ pub(super) fn raw_representation(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct RawSourceOutputParams<'a> {
+    filename: &'a str,
+    effective_url: &'a url::Url,
+    options: &'a FetchOptions,
+    authorized_origin: Option<&'a CanonicalOrigin>,
+    start: Instant,
+    discovered_links: Option<&'a mut NavigationLinks>,
+}
+
 async fn raw_source_output(
     ctx: &RuntimeContext,
     representation: AcquiredRepresentation,
-    filename: &str,
-    effective_url: &url::Url,
-    options: &FetchOptions,
-    authorized_origin: Option<&CanonicalOrigin>,
-    start: Instant,
-    discovered_links: Option<&mut NavigationLinks>,
+    params: RawSourceOutputParams<'_>,
 ) -> Result<FetchOutput, FetchError> {
+    let RawSourceOutputParams {
+        filename,
+        effective_url,
+        options,
+        authorized_origin,
+        start,
+        discovered_links,
+    } = params;
     let raw_final_url = super::parse_http_url(
         representation
             .representation_url
@@ -575,20 +611,48 @@ pub(super) struct MarkdownMirror {
     pub(super) fresh_digest: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct MirrorFetchRequest<'a> {
+    pub(super) mirror_url: url::Url,
+    pub(super) authorized_origin: Option<&'a CanonicalOrigin>,
+    pub(super) respect_robots: bool,
+    pub(super) max_bytes: usize,
+    pub(super) allow_plain_text: bool,
+    pub(super) self_request: bool,
+    pub(super) stateless_anonymous: bool,
+    pub(super) public_only: bool,
+    pub(super) mode: AcquisitionMode<'a>,
+}
+
+pub(super) struct MirrorDiscoveryRequest<'a> {
+    pub(super) requested: &'a url::Url,
+    pub(super) final_url: &'a str,
+    pub(super) advertised: Option<url::Url>,
+    pub(super) already_negotiated: bool,
+    pub(super) source_mode: SourceMode,
+    pub(super) respect_robots: bool,
+    pub(super) max_bytes: usize,
+    pub(super) authorized_origin: Option<&'a CanonicalOrigin>,
+    pub(super) stateless_anonymous: bool,
+    pub(super) public_only: bool,
+    pub(super) mode: AcquisitionMode<'a>,
+}
+
 pub(super) async fn fetch_validated_mirror(
     ctx: &RuntimeContext,
     client: &TransportClient,
-    mirror_url: url::Url,
-    authorized_origin: Option<&CanonicalOrigin>,
-    respect_robots: bool,
-    max_bytes: usize,
-    allow_plain_text: bool,
-    self_request: bool,
-    stateless_anonymous: bool,
-    public_only: bool,
-    mode: AcquisitionMode<'_>,
+    req: MirrorFetchRequest<'_>,
 ) -> Result<Option<MarkdownMirror>, FetchError> {
+    let MirrorFetchRequest {
+        mirror_url,
+        authorized_origin,
+        respect_robots,
+        max_bytes,
+        allow_plain_text,
+        self_request,
+        stateless_anonymous,
+        public_only,
+        mode,
+    } = req;
     let evidence_capture = mode.is_public_capture();
     if evidence_capture {
         validate_capture_url(&mirror_url, public_only)?;
@@ -681,11 +745,13 @@ pub(super) async fn fetch_validated_mirror(
             ctx,
             client,
             current_mirror.as_str(),
-            ctx.config.timeout,
-            max_bytes,
-            &req_opts,
-            authorized_origin,
-            mode,
+            AcquisitionGet {
+                timeout: ctx.config.timeout,
+                max_bytes,
+                options: &req_opts,
+                authorized_origin,
+                mode,
+            },
         )
         .await
         {
@@ -814,22 +880,24 @@ pub(super) async fn fetch_validated_mirror(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn try_fetch_markdown_mirror(
     ctx: &RuntimeContext,
     client: &TransportClient,
-    requested: &url::Url,
-    final_url: &str,
-    advertised: Option<url::Url>,
-    already_negotiated: bool,
-    source_mode: SourceMode,
-    respect_robots: bool,
-    max_bytes: usize,
-    authorized_origin: Option<&CanonicalOrigin>,
-    stateless_anonymous: bool,
-    public_only: bool,
-    mode: AcquisitionMode<'_>,
+    req: MirrorDiscoveryRequest<'_>,
 ) -> Result<Option<MarkdownMirror>, FetchError> {
+    let MirrorDiscoveryRequest {
+        requested,
+        final_url,
+        advertised,
+        already_negotiated,
+        source_mode,
+        respect_robots,
+        max_bytes,
+        authorized_origin,
+        stateless_anonymous,
+        public_only,
+        mode,
+    } = req;
     let mut final_url_parsed = url::Url::parse(final_url).unwrap_or_else(|_| requested.clone());
     final_url_parsed.set_fragment(None);
 
@@ -842,15 +910,17 @@ pub(super) async fn try_fetch_markdown_mirror(
         return fetch_validated_mirror(
             ctx,
             client,
-            mirror_url,
-            authorized_origin,
-            respect_robots,
-            max_bytes,
-            !self_request,
-            self_request,
-            stateless_anonymous,
-            public_only,
-            mode,
+            MirrorFetchRequest {
+                mirror_url,
+                authorized_origin,
+                respect_robots,
+                max_bytes,
+                allow_plain_text: !self_request,
+                self_request,
+                stateless_anonymous,
+                public_only,
+                mode,
+            },
         )
         .await;
     }
@@ -870,15 +940,17 @@ pub(super) async fn try_fetch_markdown_mirror(
             return fetch_validated_mirror(
                 ctx,
                 client,
-                probe,
-                authorized_origin,
-                respect_robots,
-                max_bytes,
-                false,
-                false,
-                stateless_anonymous,
-                public_only,
-                mode,
+                MirrorFetchRequest {
+                    mirror_url: probe,
+                    authorized_origin,
+                    respect_robots,
+                    max_bytes,
+                    allow_plain_text: false,
+                    self_request: false,
+                    stateless_anonymous,
+                    public_only,
+                    mode,
+                },
             )
             .await;
         }
@@ -923,11 +995,13 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         ctx,
         &client,
         feed_str,
-        ctx.config.timeout,
-        max_bytes,
-        &req_opts,
-        None,
-        AcquisitionMode::Standard,
+        AcquisitionGet {
+            timeout: ctx.config.timeout,
+            max_bytes,
+            options: &req_opts,
+            authorized_origin: None,
+            mode: AcquisitionMode::Standard,
+        },
     )
     .await
     {
@@ -1249,13 +1323,15 @@ mod tests {
         };
         let raw_res = acquire_raw_source(
             &ctx,
-            None,
-            effective.as_str(),
-            &effective,
-            &raw_206,
-            &auto_opts,
-            None,
-            AcquisitionMode::Standard,
+            RawSourceRequest {
+                override_client: None,
+                original_url: effective.as_str(),
+                effective_url: &effective,
+                candidate: &raw_206,
+                options: &auto_opts,
+                authorized_origin: None,
+                mode: AcquisitionMode::Standard,
+            },
         )
         .await
         .unwrap();

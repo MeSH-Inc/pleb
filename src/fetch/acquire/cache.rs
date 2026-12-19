@@ -1,14 +1,90 @@
 use std::time::Instant;
 
-use super::ensure_public_only_url;
+use super::{ensure_public_only_url, AcquireRequest};
 use crate::calendar::now_unix_secs;
 use crate::context::RuntimeContext;
 use crate::fetch::{
     acquired_digest, parse_http_url, sha256_hex, AcquiredPage, ContentOutcome, FetchError,
 };
 use crate::http_evidence::{HttpCacheEvidence, PublicCaptureRefusal};
-use crate::policy::page_cache::{cache_urls_safe, AcceptClass, CachedPageEntry, Refresh304Outcome};
+use crate::policy::page_cache::{
+    cache_urls_safe, AcceptClass, CachedPageEntry, PageCacheKey, Refresh304Outcome,
+};
 use crate::policy::{RenderMode, SourceMode};
+use crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES;
+
+/// Compact derived per-attempt cache/digest context paired with `&AcquireRequest`
+/// so cache and digest-buffer helpers never duplicate `AcquireRequest` fields.
+pub(super) struct CacheLookupContext<'a> {
+    pub(super) accept_class: AcceptClass,
+    pub(super) effective_selector: Option<&'a str>,
+    pub(super) html_key: String,
+    pub(super) cache_eligible: bool,
+    pub(super) cache_key: Option<String>,
+    pub(super) max_bytes: usize,
+    pub(super) pdf_max_body_bytes: Option<usize>,
+}
+
+impl<'a> CacheLookupContext<'a> {
+    pub(super) fn derive(
+        ctx: &'a RuntimeContext,
+        req: &AcquireRequest<'a>,
+    ) -> std::result::Result<Self, FetchError> {
+        let evidence_capture = req.mode.is_public_capture();
+        let effective_selector = req.wait_for_selector.or_else(|| {
+            req.parsed
+                .host_str()
+                .and_then(|host| ctx.rules.get(host))
+                .and_then(|r| r.wait_for_selector.as_deref())
+        });
+        let accept_class = effective_accept_class(ctx, req.parsed, req.source_mode);
+        let cache_eligible = !evidence_capture
+            && page_cache_phase_a_eligible(ctx, req.parsed, req.render_mode, req.no_cache)?;
+        let html_key = PageCacheKey::build(req.parsed, AcceptClass::Html).key_hex();
+        let cache_key = cache_eligible.then(|| {
+            if matches!(accept_class, AcceptClass::MarkdownNegotiate) {
+                PageCacheKey::build(req.parsed, AcceptClass::MarkdownNegotiate).key_hex()
+            } else {
+                html_key.clone()
+            }
+        });
+        let max_bytes = ctx
+            .config
+            .max_response_bytes
+            .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
+        let max_bytes = if evidence_capture {
+            max_bytes.min(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES)
+        } else {
+            max_bytes
+        };
+        let pdf_max_body_bytes = Some(
+            ctx.config
+                .max_response_bytes
+                .map(|limit| limit.min(crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES))
+                .unwrap_or(crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES),
+        );
+        Ok(Self {
+            accept_class,
+            effective_selector,
+            html_key,
+            cache_eligible,
+            cache_key,
+            max_bytes,
+            pdf_max_body_bytes,
+        })
+    }
+
+    pub(super) fn accept_markdown(&self) -> bool {
+        matches!(self.accept_class, AcceptClass::MarkdownNegotiate)
+    }
+}
+
+pub(super) struct CachedUrlChain<'a> {
+    pub(super) request_url: &'a str,
+    pub(super) final_url: &'a str,
+    pub(super) extract_base_url: Option<&'a str>,
+    pub(super) redirect_urls: &'a [String],
+}
 
 pub(super) fn page_cache_url_allowed(ctx: &RuntimeContext, target: &url::Url) -> bool {
     if crate::policy::page_cache::credential_query(target)
@@ -55,10 +131,12 @@ pub(super) async fn check_cached_robots(
 ) -> std::result::Result<(), FetchError> {
     check_cached_robots_urls(
         ctx,
-        &entry.request_url,
-        &entry.final_url,
-        entry.extract_base_url.as_deref(),
-        &entry.redirect_urls,
+        &CachedUrlChain {
+            request_url: &entry.request_url,
+            final_url: &entry.final_url,
+            extract_base_url: entry.extract_base_url.as_deref(),
+            redirect_urls: &entry.redirect_urls,
+        },
         fallback_host,
         respect_robots,
         public_only,
@@ -66,22 +144,22 @@ pub(super) async fn check_cached_robots(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn check_cached_robots_urls(
     ctx: &RuntimeContext,
-    request_url: &str,
-    final_url: &str,
-    extract_base_url: Option<&str>,
-    redirect_urls: &[String],
+    chain: &CachedUrlChain<'_>,
     fallback_host: &str,
     respect_robots: bool,
     public_only: bool,
 ) -> std::result::Result<(), FetchError> {
     if public_only {
-        for candidate in [Some(request_url), Some(final_url), extract_base_url]
-            .into_iter()
-            .flatten()
-            .chain(redirect_urls.iter().map(String::as_str))
+        for candidate in [
+            Some(chain.request_url),
+            Some(chain.final_url),
+            chain.extract_base_url,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(chain.redirect_urls.iter().map(String::as_str))
         {
             ensure_public_only_url(&parse_http_url(candidate)?)?;
         }
@@ -91,10 +169,10 @@ pub(super) async fn check_cached_robots_urls(
     }
     let fresh_since = Some(Instant::now());
     let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
-    for candidate in std::iter::once(request_url)
-        .chain(redirect_urls.iter().map(String::as_str))
-        .chain(std::iter::once(final_url))
-        .chain(extract_base_url)
+    for candidate in std::iter::once(chain.request_url)
+        .chain(chain.redirect_urls.iter().map(String::as_str))
+        .chain(std::iter::once(chain.final_url))
+        .chain(chain.extract_base_url)
     {
         if !ctx
             .robots
@@ -273,27 +351,25 @@ fn digest_buffer_class_key(
 #[cfg(unix)]
 fn digest_buffer_eligible(
     ctx: &RuntimeContext,
-    parsed: &url::Url,
-    no_cache: bool,
-    evidence_capture: bool,
-    static_probe: bool,
-    has_override_client: bool,
+    req: &AcquireRequest<'_>,
 ) -> std::result::Result<bool, FetchError> {
+    let evidence_capture = req.mode.is_public_capture();
+    let static_probe = matches!(req.mode, super::AcquisitionMode::StaticReveal);
     if evidence_capture
         || static_probe
-        || no_cache
-        || has_override_client
+        || req.no_cache
+        || req.override_client.is_some()
         || !ctx.config.use_daemon
         || ctx.config.proxy.is_env()
         || ctx.is_authenticated()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || crate::policy::page_cache::credential_query(parsed)
+        || !req.parsed.username().is_empty()
+        || req.parsed.password().is_some()
+        || crate::policy::page_cache::credential_query(req.parsed)
     {
         return Ok(false);
     }
     Ok(ctx
-        .web_bot_auth_signer_for_url(parsed)
+        .web_bot_auth_signer_for_url(req.parsed)
         .map_err(FetchError::Transport)?
         .is_none())
 }
@@ -355,48 +431,33 @@ fn digest_buffer_meta_compatible(
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn try_daemon_digest_lookup(
     ctx: &RuntimeContext,
-    parsed: &url::Url,
+    req: &AcquireRequest<'_>,
+    lookup_ctx: &CacheLookupContext<'_>,
     host: &str,
-    render_mode: RenderMode,
-    source_mode: SourceMode,
-    accept_class: AcceptClass,
-    wait_for_selector: Option<&str>,
-    reveal: crate::extract::RevealPolicy,
-    scroll_steps: usize,
-    respect_robots: bool,
-    no_cache: bool,
-    public_only: bool,
-    collect_links: bool,
-    evidence_capture: bool,
-    static_probe: bool,
-    has_override_client: bool,
-    expected_sha256: Option<&str>,
-    max_bytes: usize,
-    pdf_max_body_bytes: Option<usize>,
 ) -> std::result::Result<Option<AcquiredPage>, FetchError> {
-    let Some(expected) = expected_sha256 else {
+    let static_probe = matches!(req.mode, super::AcquisitionMode::StaticReveal);
+    let Some(expected) = req.expected_sha256.filter(|_| !static_probe) else {
         return Ok(None);
     };
-    if matches!(render_mode, RenderMode::Cef | RenderMode::Cdp) {
+    if matches!(req.render_mode, RenderMode::Cef | RenderMode::Cdp) {
         return Ok(None);
     }
-    if !digest_buffer_eligible(
-        ctx,
-        parsed,
-        no_cache,
-        evidence_capture,
-        static_probe,
-        has_override_client,
-    )? {
+    if !digest_buffer_eligible(ctx, req)? {
         return Ok(None);
     }
     let proxy_key = crate::daemon::protocol::storage_key(ctx.config.proxy.explicit_url());
-    let req_url = digest_buffer_request_url(parsed);
-    let class_key = digest_buffer_class_key(accept_class, reveal, scroll_steps, wait_for_selector);
-    let rpc_limit = max_bytes.max(pdf_max_body_bytes.unwrap_or(0));
+    let req_url = digest_buffer_request_url(req.parsed);
+    let class_key = digest_buffer_class_key(
+        lookup_ctx.accept_class,
+        req.reveal,
+        req.scroll_steps,
+        lookup_ctx.effective_selector,
+    );
+    let rpc_limit = lookup_ctx
+        .max_bytes
+        .max(lookup_ctx.pdf_max_body_bytes.unwrap_or(0));
     let Some((body, meta)) = crate::daemon::client::daemon_digest_lookup(
         &ctx.config.state_dir,
         &proxy_key,
@@ -411,29 +472,31 @@ pub(super) async fn try_daemon_digest_lookup(
     };
     if !digest_buffer_meta_compatible(
         &meta,
-        render_mode,
-        source_mode,
-        collect_links,
-        public_only,
-        respect_robots,
+        req.render_mode,
+        req.source_mode,
+        req.collect_links,
+        req.public_only,
+        req.respect_robots,
     ) {
         return Ok(None);
     }
     check_cached_robots_urls(
         ctx,
-        &meta.request_url,
-        &meta.final_url,
-        meta.extract_base_url.as_deref(),
-        &meta.redirect_urls,
+        &CachedUrlChain {
+            request_url: &meta.request_url,
+            final_url: &meta.final_url,
+            extract_base_url: meta.extract_base_url.as_deref(),
+            redirect_urls: &meta.redirect_urls,
+        },
         host,
-        respect_robots,
-        public_only,
+        req.respect_robots,
+        req.public_only,
     )
     .await?;
     let entry_limit = crate::transport::effective_response_body_limit(
         crate::transport::BodySizeLimits {
-            base: max_bytes,
-            pdf: pdf_max_body_bytes,
+            base: lookup_ctx.max_bytes,
+            pdf: lookup_ctx.pdf_max_body_bytes,
         },
         meta.content_type.as_deref(),
         &meta.final_url,
@@ -476,27 +539,11 @@ pub(super) async fn try_daemon_digest_lookup(
 }
 
 #[cfg(not(unix))]
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn try_daemon_digest_lookup(
     _ctx: &RuntimeContext,
-    _parsed: &url::Url,
+    _req: &AcquireRequest<'_>,
+    _lookup_ctx: &CacheLookupContext<'_>,
     _host: &str,
-    _render_mode: RenderMode,
-    _source_mode: SourceMode,
-    _accept_class: AcceptClass,
-    _wait_for_selector: Option<&str>,
-    _reveal: crate::extract::RevealPolicy,
-    _scroll_steps: usize,
-    _respect_robots: bool,
-    _no_cache: bool,
-    _public_only: bool,
-    _collect_links: bool,
-    _evidence_capture: bool,
-    _static_probe: bool,
-    _has_override_client: bool,
-    _expected_sha256: Option<&str>,
-    _max_bytes: usize,
-    _pdf_max_body_bytes: Option<usize>,
 ) -> std::result::Result<Option<AcquiredPage>, FetchError> {
     Ok(None)
 }
@@ -528,38 +575,21 @@ fn digest_buffer_page_evidence(page: &AcquiredPage) -> Option<&HttpCacheEvidence
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn maybe_store_daemon_digest(
     ctx: &RuntimeContext,
-    parsed: &url::Url,
-    accept_class: AcceptClass,
-    wait_for_selector: Option<&str>,
-    reveal: crate::extract::RevealPolicy,
-    scroll_steps: usize,
-    no_cache: bool,
-    evidence_capture: bool,
-    static_probe: bool,
-    has_override_client: bool,
-    expected_sha256: Option<&str>,
+    req: &AcquireRequest<'_>,
+    lookup_ctx: &CacheLookupContext<'_>,
     page: &mut AcquiredPage,
 ) {
     let Some(ev) = digest_buffer_page_evidence(page) else {
         return;
     };
-    if !matches!(
-        digest_buffer_eligible(
-            ctx,
-            parsed,
-            no_cache,
-            evidence_capture,
-            static_probe,
-            has_override_client,
-        ),
-        Ok(true)
-    ) {
+    if !matches!(digest_buffer_eligible(ctx, req), Ok(true)) {
         return;
     }
-    let req_url = digest_buffer_request_url(parsed);
+    let static_probe = matches!(req.mode, super::AcquisitionMode::StaticReveal);
+    let expected_sha256 = req.expected_sha256.filter(|_| !static_probe);
+    let req_url = digest_buffer_request_url(req.parsed);
     let extract_base_str = page.extract_base_url.as_ref().map(|u| u.to_string());
     let redirect_urls = ev.redirect_urls.clone();
     let verified_public_egress = ev.verified_public_egress;
@@ -604,7 +634,12 @@ pub(super) async fn maybe_store_daemon_digest(
         capture_meta: page.capture_meta.clone(),
     };
     let proxy_key = crate::daemon::protocol::storage_key(ctx.config.proxy.explicit_url());
-    let class_key = digest_buffer_class_key(accept_class, reveal, scroll_steps, wait_for_selector);
+    let class_key = digest_buffer_class_key(
+        lookup_ctx.accept_class,
+        req.reveal,
+        req.scroll_steps,
+        lookup_ctx.effective_selector,
+    );
     crate::daemon::client::daemon_digest_store(
         &ctx.config.state_dir,
         &proxy_key,
@@ -618,19 +653,10 @@ pub(super) async fn maybe_store_daemon_digest(
 }
 
 #[cfg(not(unix))]
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn maybe_store_daemon_digest(
     _ctx: &RuntimeContext,
-    _parsed: &url::Url,
-    _accept_class: AcceptClass,
-    _wait_for_selector: Option<&str>,
-    _reveal: crate::extract::RevealPolicy,
-    _scroll_steps: usize,
-    _no_cache: bool,
-    _evidence_capture: bool,
-    _static_probe: bool,
-    _has_override_client: bool,
-    _expected_sha256: Option<&str>,
+    _req: &AcquireRequest<'_>,
+    _lookup_ctx: &CacheLookupContext<'_>,
     _page: &mut AcquiredPage,
 ) {
 }

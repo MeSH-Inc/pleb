@@ -553,6 +553,7 @@ impl PageCache {
 
     /// Replace the stale revision only when it belongs to the actual admission key.
     /// If admission fails, evict only the stale revision observed by acquisition.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_or_evict(
         &self,

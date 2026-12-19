@@ -31,6 +31,7 @@ pub use resources::{
 use acquire::{
     acquire_page, classify_cdp_attach_result, map_cdp_error, map_transport_error,
     resolve_and_check_robots, try_fetch_feed_rewrite, try_fetch_raw_source, AcquireRequest,
+    RawSourceRequest,
 };
 use resources::{enrich_document_resources, infer_subresource_dest};
 
@@ -1825,11 +1826,15 @@ async fn fetch_navigated_with_links(
             let mut discovered_links_with_titles = Vec::new();
             if let Some(output) = try_fetch_raw_source(
                 ctx,
-                url,
-                &effective,
-                &candidate,
-                options,
-                authorized_origin.as_ref(),
+                RawSourceRequest {
+                    override_client: None,
+                    original_url: url,
+                    effective_url: &effective,
+                    candidate: &candidate,
+                    options,
+                    authorized_origin: authorized_origin.as_ref(),
+                    mode: acquire::AcquisitionMode::Standard,
+                },
                 start,
                 collect_links.then_some(&mut discovered_links_with_titles),
             )
@@ -1989,11 +1994,14 @@ async fn extract_and_finalize_page_with_links(
             Err(worker_err) => {
                 if let Some(ref commit) = representation.pending_pdf_cache {
                     if let Some(stale_rev) = commit.stale_revision {
-                        let _ = ctx.page_cache.evict_if_matches(
-                            commit.cache_gen,
-                            &commit.key_hex,
-                            stale_rev,
-                        );
+                        let _ = ctx
+                            .page_cache
+                            .evict_if_matches_async(
+                                commit.cache_gen,
+                                commit.key_hex.clone(),
+                                stale_rev,
+                            )
+                            .await;
                     }
                 }
                 return Err(FetchError::UnsupportedContentType {
@@ -2005,28 +2013,30 @@ async fn extract_and_finalize_page_with_links(
             }
         };
         if let Some(ref commit) = representation.pending_pdf_cache {
-            ctx.page_cache.commit_or_evict(
-                commit.cache_gen,
-                &commit.key_hex,
-                commit
-                    .stale_revision
-                    .map(|revision| (commit.key_hex.as_str(), revision)),
-                crate::policy::PageCacheStoreInput {
-                    request_url: commit.request_url.clone(),
-                    final_url: representation.final_url.clone(),
-                    extract_base_url: None,
-                    navigational_links: None,
-                    status_code: representation.status_code,
-                    content_type: Some("application/pdf".to_string()),
-                    strategy: representation.strategy.clone(),
-                    content_outcome: pdf_res.content_outcome,
-                    body: &representation.raw_bytes,
-                },
-                &commit.evidence,
-                crate::policy::page_cache::now_unix_secs(),
-                &representation.acquired_sha256,
-                None,
-            );
+            ctx.page_cache
+                .commit_or_evict_async(
+                    commit.cache_gen,
+                    commit.key_hex.clone(),
+                    commit
+                        .stale_revision
+                        .map(|revision| (commit.key_hex.clone(), revision)),
+                    crate::policy::PageCacheStoreInput {
+                        request_url: commit.request_url.clone(),
+                        final_url: representation.final_url.clone(),
+                        extract_base_url: None,
+                        navigational_links: None,
+                        status_code: representation.status_code,
+                        content_type: Some("application/pdf".to_string()),
+                        strategy: representation.strategy.clone(),
+                        content_outcome: pdf_res.content_outcome,
+                        body: &representation.raw_bytes,
+                    },
+                    &commit.evidence,
+                    crate::calendar::now_unix_secs(),
+                    &representation.acquired_sha256,
+                    None,
+                )
+                .await;
         }
         let had_page_warning = page.warning.is_some();
         let mut warning = if ctx.is_authenticated() {
@@ -3012,11 +3022,15 @@ mod tests {
         let fetch_digest = |options| {
             try_fetch_raw_source(
                 &ctx,
-                effective.as_str(),
-                &effective,
-                &digest_candidate,
-                options,
-                None,
+                RawSourceRequest {
+                    override_client: None,
+                    original_url: effective.as_str(),
+                    effective_url: &effective,
+                    candidate: &digest_candidate,
+                    options,
+                    authorized_origin: None,
+                    mode: acquire::AcquisitionMode::Standard,
+                },
                 Instant::now(),
                 None,
             )
@@ -3070,11 +3084,15 @@ mod tests {
         let fetch_replacement = || {
             try_fetch_raw_source(
                 &ctx,
-                effective.as_str(),
-                &effective,
-                &replacement_candidate,
-                &original_digest,
-                None,
+                RawSourceRequest {
+                    override_client: None,
+                    original_url: effective.as_str(),
+                    effective_url: &effective,
+                    candidate: &replacement_candidate,
+                    options: &original_digest,
+                    authorized_origin: None,
+                    mode: acquire::AcquisitionMode::Standard,
+                },
                 Instant::now(),
                 None,
             )
@@ -3102,11 +3120,15 @@ mod tests {
         let fetch_challenged_source = || {
             try_fetch_raw_source(
                 &ctx,
-                effective.as_str(),
-                &effective,
-                &challenge_candidate,
-                &opts,
-                None,
+                RawSourceRequest {
+                    override_client: None,
+                    original_url: effective.as_str(),
+                    effective_url: &effective,
+                    candidate: &challenge_candidate,
+                    options: &opts,
+                    authorized_origin: None,
+                    mode: acquire::AcquisitionMode::Standard,
+                },
                 Instant::now(),
                 None,
             )
@@ -3135,11 +3157,15 @@ mod tests {
         };
         let md_out = try_fetch_raw_source(
             &ctx,
-            effective.as_str(),
-            &effective,
-            &md_cand,
-            &opts,
-            None,
+            RawSourceRequest {
+                override_client: None,
+                original_url: effective.as_str(),
+                effective_url: &effective,
+                candidate: &md_cand,
+                options: &opts,
+                authorized_origin: None,
+                mode: acquire::AcquisitionMode::Standard,
+            },
             Instant::now(),
             None,
         )
@@ -3154,19 +3180,24 @@ mod tests {
         assert!(md_out.content.contains(&format!("{base}/docs/arch.png")));
 
         let mut navigation = Vec::new();
+        let projected_opts = FetchOptions {
+            extract: ExtractOptions {
+                max_bytes: Some(256),
+                ..Default::default()
+            },
+            ..opts.clone()
+        };
         let projected = try_fetch_raw_source(
             &ctx,
-            effective.as_str(),
-            &effective,
-            &md_cand,
-            &FetchOptions {
-                extract: ExtractOptions {
-                    max_bytes: Some(256),
-                    ..Default::default()
-                },
-                ..opts.clone()
+            RawSourceRequest {
+                override_client: None,
+                original_url: effective.as_str(),
+                effective_url: &effective,
+                candidate: &md_cand,
+                options: &projected_opts,
+                authorized_origin: None,
+                mode: acquire::AcquisitionMode::Standard,
             },
-            None,
             Instant::now(),
             Some(&mut navigation),
         )
@@ -3197,11 +3228,15 @@ mod tests {
         };
         let rs_out = try_fetch_raw_source(
             &ctx,
-            effective.as_str(),
-            &effective,
-            &rs_cand,
-            &opts,
-            None,
+            RawSourceRequest {
+                override_client: None,
+                original_url: effective.as_str(),
+                effective_url: &effective,
+                candidate: &rs_cand,
+                options: &opts,
+                authorized_origin: None,
+                mode: acquire::AcquisitionMode::Standard,
+            },
             Instant::now(),
             None,
         )
@@ -3222,11 +3257,15 @@ mod tests {
         };
         assert!(try_fetch_raw_source(
             &ctx,
-            effective.as_str(),
-            &effective,
-            &missing_cand,
-            &opts,
-            None,
+            RawSourceRequest {
+                override_client: None,
+                original_url: effective.as_str(),
+                effective_url: &effective,
+                candidate: &missing_cand,
+                options: &opts,
+                authorized_origin: None,
+                mode: acquire::AcquisitionMode::Standard,
+            },
             Instant::now(),
             None,
         )
@@ -3242,11 +3281,15 @@ mod tests {
         };
         assert!(try_fetch_raw_source(
             &ctx,
-            effective.as_str(),
-            &effective,
-            &bin_cand,
-            &opts,
-            None,
+            RawSourceRequest {
+                override_client: None,
+                original_url: effective.as_str(),
+                effective_url: &effective,
+                candidate: &bin_cand,
+                options: &opts,
+                authorized_origin: None,
+                mode: acquire::AcquisitionMode::Standard,
+            },
             Instant::now(),
             None,
         )
@@ -3261,11 +3304,15 @@ mod tests {
         };
         assert!(try_fetch_raw_source(
             &ctx,
-            effective.as_str(),
-            &effective,
-            &rs_cand,
-            &robots_opts,
-            None,
+            RawSourceRequest {
+                override_client: None,
+                original_url: effective.as_str(),
+                effective_url: &effective,
+                candidate: &rs_cand,
+                options: &robots_opts,
+                authorized_origin: None,
+                mode: acquire::AcquisitionMode::Standard,
+            },
             Instant::now(),
             None,
         )

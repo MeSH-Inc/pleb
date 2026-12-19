@@ -1,6 +1,6 @@
 use super::cache::*;
 use super::escalation::*;
-use super::source::raw_representation;
+use super::source::{raw_representation, RawRepresentationData};
 use super::*;
 use crate::fetch::representation::raw_forge_draft;
 use crate::fetch::FetchOptions;
@@ -363,7 +363,22 @@ fn cdp_learns_only_from_organic_escalation() {
     let url = "https://example.org/docs/page";
     let key = SiteCache::key(&url::Url::parse(url).unwrap());
     for escalated in [false, true] {
-        classify_rendered_result(&ctx,Some(&key),url,Instant::now(),"cdp",url.into(),200,"<main><h1>Guide</h1><p>This page has finished rendering with useful content.</p></main>".into(),Some("text/html".into()),Default::default(),escalated).unwrap();
+        classify_rendered_result(
+            &ctx,
+            RenderedClassification {
+                site_key: Some(&key),
+                requested_url: url,
+                start: Instant::now(),
+                strategy: "cdp",
+                final_url: url.into(),
+                status_code: 200,
+                html: "<main><h1>Guide</h1><p>This page has finished rendering with useful content.</p></main>".into(),
+                content_type: Some("text/html".into()),
+                capture_meta: Default::default(),
+                escalated,
+            },
+        )
+        .unwrap();
         let sibling = SiteCache::key(&url::Url::parse("https://example.org/docs/next").unwrap());
         assert_eq!(
             ctx.site_cache.get(&sibling).map(|e| e.strategy).as_deref(),
@@ -385,16 +400,18 @@ fn rendered_landmarks_distinguish_hydrated_pages_from_js_shells() {
     let classify = |html: &str| {
         classify_rendered_result(
             &ctx,
-            Some(&key),
-            url,
-            Instant::now(),
-            "cef",
-            url.into(),
-            200,
-            html.into(),
-            Some("text/html".into()),
-            Default::default(),
-            true,
+            RenderedClassification {
+                site_key: Some(&key),
+                requested_url: url,
+                start: Instant::now(),
+                strategy: "cef",
+                final_url: url.into(),
+                status_code: 200,
+                html: html.into(),
+                content_type: Some("text/html".into()),
+                capture_meta: Default::default(),
+                escalated: true,
+            },
         )
         .unwrap()
         .content_outcome
@@ -429,13 +446,15 @@ fn github_blob_data_uses_structured_projection_and_preserves_raw_bytes() {
             url.as_str(),
             &url,
             &candidate,
-            body.as_bytes().to_vec(),
-            candidate.raw_url.to_string(),
-            200,
-            Some("text/plain; charset=utf-8".into()),
-            sha256_hex(body.as_bytes()),
-            Default::default(),
-            false,
+            RawRepresentationData {
+                raw_bytes: body.as_bytes().to_vec(),
+                raw_url: candidate.raw_url.to_string(),
+                status_code: 200,
+                content_type: Some("text/plain; charset=utf-8".into()),
+                acquired_sha256: sha256_hex(body.as_bytes()),
+                cache_evidence: Default::default(),
+                cached: false,
+            },
         );
         assert_eq!(raw.raw_bytes, body.as_bytes());
         raw_forge_draft(
@@ -620,4 +639,102 @@ fn capture_reconstructs_unsigned_cookieless_headers_without_validators() {
     assert!(capture.referer.is_none());
     assert!(capture.if_none_match.is_none());
     assert!(capture.if_modified_since.is_none());
+}
+
+#[tokio::test]
+async fn w1b_fetch_attempt_trace_parity_across_cache_network_and_explicit_render_modes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                if sock.read(&mut buf).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let body = "<html><head><title>Trace Page</title></head><body><main><p>Trace parity body text.</p></main></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let state = crate::evidence::tests::StateDirectory::new();
+    let ctx = RuntimeContext::new(crate::context::RuntimeConfig {
+        state_dir: state.path().to_owned(),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        allow_local_page_cache_for_tests: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let parsed = url::Url::parse(&format!("http://{addr}/trace")).unwrap();
+    let make_req = |render_mode| AcquireRequest {
+        override_client: None,
+        parsed: &parsed,
+        render_mode,
+        source_mode: SourceMode::Auto,
+        wait_for_selector: None,
+        respect_robots: false,
+        reveal: crate::extract::RevealPolicy::None,
+        scroll_steps: 0,
+        no_cache: false,
+        public_only: false,
+        authorized_origin: None,
+        collect_links: false,
+        expected_sha256: None,
+        mode: AcquisitionMode::Standard,
+    };
+
+    // 1. Cold network fetch records primary transport strategy without escalation.
+    let mut cold_trace = crate::fetch::FetchAttemptTrace::default();
+    let cold_page = acquire_page(&ctx, make_req(RenderMode::Cronet), Some(&mut cold_trace))
+        .await
+        .unwrap();
+    assert!(!cold_page.cached);
+    assert_eq!(
+        cold_trace.strategy.as_deref(),
+        Some(cold_page.strategy.as_str())
+    );
+    assert!(!cold_trace.escalated);
+
+    // 2. Warm fresh cache hit preserves empty trace (never touched network or renderer).
+    let mut warm_trace = crate::fetch::FetchAttemptTrace::default();
+    let warm_page = acquire_page(&ctx, make_req(RenderMode::Auto), Some(&mut warm_trace))
+        .await
+        .unwrap();
+    assert!(warm_page.cached);
+    assert_eq!(warm_trace.strategy, None);
+    assert!(!warm_trace.escalated);
+
+    // 3. Explicit unavailable render=cef / render=cdp stamp the requested strategy.
+    let mut cef_trace = crate::fetch::FetchAttemptTrace::default();
+    let Err(cef_err) = acquire_page(&ctx, make_req(RenderMode::Cef), Some(&mut cef_trace)).await
+    else {
+        panic!("expected CefUnavailable");
+    };
+    assert!(matches!(cef_err, FetchError::CefUnavailable(_)));
+    assert_eq!(cef_trace.strategy.as_deref(), Some("cef"));
+    assert!(!cef_trace.escalated);
+
+    let mut cdp_trace = crate::fetch::FetchAttemptTrace::default();
+    let Err(cdp_err) = acquire_page(&ctx, make_req(RenderMode::Cdp), Some(&mut cdp_trace)).await
+    else {
+        panic!("expected CdpUnavailable");
+    };
+    assert!(matches!(cdp_err, FetchError::CdpUnavailable(_)));
+    assert_eq!(cdp_trace.strategy.as_deref(), Some("cdp"));
+    assert!(!cdp_trace.escalated);
+
+    server.abort();
 }

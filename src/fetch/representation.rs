@@ -217,13 +217,15 @@ async fn acquire_public_representation_for_evidence_inner(
     let representation = if let Some(raw) = raw_source {
         acquire_raw_source(
             ctx,
-            Some(&client),
-            request.url(),
-            &effective,
-            &raw,
-            options,
-            None,
-            mode,
+            super::acquire::RawSourceRequest {
+                override_client: Some(&client),
+                original_url: request.url(),
+                effective_url: &effective,
+                candidate: &raw,
+                options,
+                authorized_origin: None,
+                mode,
+            },
         )
         .await?
     } else {
@@ -857,19 +859,21 @@ Use `<script type="application/ld+json">inline</script>`.
         .unwrap();
         let result = acquire_raw_source(
             &context,
-            Some(&client),
-            logical.as_str(),
-            &logical,
-            &candidate,
-            &super::super::FetchOptions {
-                respect_robots: true,
-                no_cache: true,
-                render: RenderMode::Cronet,
-                ..Default::default()
-            },
-            None,
-            AcquisitionMode::PublicEvidenceCapture {
-                robots_client: &client,
+            super::super::acquire::RawSourceRequest {
+                override_client: Some(&client),
+                original_url: logical.as_str(),
+                effective_url: &logical,
+                candidate: &candidate,
+                options: &super::super::FetchOptions {
+                    respect_robots: true,
+                    no_cache: true,
+                    render: RenderMode::Cronet,
+                    ..Default::default()
+                },
+                authorized_origin: None,
+                mode: AcquisitionMode::PublicEvidenceCapture {
+                    robots_client: &client,
+                },
             },
         )
         .await

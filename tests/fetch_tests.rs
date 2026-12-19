@@ -5952,3 +5952,583 @@ async fn limited_map_uses_article_labels_before_cutting_the_inventory() {
         }
     }
 }
+
+async fn spawn_w1b_mock_cdp_server(
+    target_prefix: String,
+    cdp_hits: Arc<AtomicUsize>,
+    html: String,
+) -> String {
+    use pleb::transport::cdp::ws::{accept_server_with_headers, WsMessage};
+    use serde_json::json;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let target_prefix = target_prefix.clone();
+            let cdp_hits = Arc::clone(&cdp_hits);
+            let html = html.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
+                    return;
+                };
+                while let Ok(Some(msg)) = ws.recv().await {
+                    let WsMessage::Text(text) = msg else {
+                        if matches!(msg, WsMessage::Close) {
+                            let _ = ws.send(WsMessage::Close).await;
+                            break;
+                        }
+                        continue;
+                    };
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    let id = val["id"].as_i64().unwrap_or(0);
+                    let method = val["method"].as_str().unwrap_or("");
+                    let sid = val["sessionId"].as_str();
+                    let reply = |result: serde_json::Value| {
+                        let mut obj = json!({ "id": id, "result": result });
+                        if let Some(s) = sid {
+                            obj["sessionId"] = json!(s);
+                        }
+                        WsMessage::Text(obj.to_string())
+                    };
+                    let event = |name: &str, params: serde_json::Value| {
+                        let mut obj = json!({ "method": name, "params": params });
+                        if let Some(s) = sid {
+                            obj["sessionId"] = json!(s);
+                        }
+                        WsMessage::Text(obj.to_string())
+                    };
+                    let messages = match method {
+                        "Target.createTarget" => vec![reply(json!({ "targetId": "t-w1b" }))],
+                        "Target.attachToTarget" => vec![reply(json!({ "sessionId": "s-w1b" }))],
+                        "Target.closeTarget" | "Page.enable" | "Network.enable"
+                        | "Fetch.enable" => vec![reply(json!({}))],
+                        "Page.getFrameTree" => {
+                            vec![reply(
+                                json!({ "frameTree": { "frame": { "id": "mf-w1b" } } }),
+                            )]
+                        }
+                        "Page.navigate" => {
+                            let nav_url = val["params"]["url"]
+                                .as_str()
+                                .unwrap_or(&target_prefix)
+                                .to_string();
+                            cdp_hits.fetch_add(1, Ordering::SeqCst);
+                            vec![
+                                event(
+                                    "Network.responseReceived",
+                                    json!({
+                                        "requestId": "req-w1b",
+                                        "frameId": "mf-w1b",
+                                        "type": "Document",
+                                        "response": {
+                                            "url": nav_url,
+                                            "status": 200,
+                                            "mimeType": "text/html",
+                                            "headers": {
+                                                "Content-Type": "text/html; charset=utf-8"
+                                            }
+                                        }
+                                    }),
+                                ),
+                                reply(json!({ "frameId": "mf-w1b", "loaderId": "req-w1b" })),
+                                event("Page.loadEventFired", json!({})),
+                            ]
+                        }
+                        "Kitesurf.getPageState" => vec![reply(json!({ "seq": 1 }))],
+                        "DOM.getDocument" => vec![reply(json!({ "root": { "nodeId": 1 } }))],
+                        "DOM.getOuterHTML" => vec![reply(json!({ "outerHTML": html }))],
+                        _ => vec![reply(json!({}))],
+                    };
+                    for out in messages {
+                        if ws.send(out).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    format!("ws://{addr}/devtools/browser")
+}
+
+#[tokio::test]
+async fn w1b_precedence_matrix_cache_learned_hint_explicit_rule_literal_and_no_cache() {
+    use pleb::policy::SiteCache;
+
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+
+    let html_hits = Arc::new(AtomicUsize::new(0));
+    let mirror_hits = Arc::new(AtomicUsize::new(0));
+    let html_hits_c = Arc::clone(&html_hits);
+    let mirror_hits_c = Arc::clone(&mirror_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let html_hits = Arc::clone(&html_hits_c);
+            let mirror_hits = Arc::clone(&mirror_hits_c);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = match path {
+                    "/doc" => {
+                        html_hits.fetch_add(1, Ordering::SeqCst);
+                        let body = "<html><head><title>Doc HTML</title></head><body><main><h1>Doc HTML</h1><p>Literal HTML representation body.</p></main></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=300\r\nLink: </doc.md>; rel=\"alternate\"; type=\"text/markdown\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/doc.md" => {
+                        mirror_hits.fetch_add(1, Ordering::SeqCst);
+                        let body = "# Doc Mirror\n\nMarkdown mirror representation body.\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let doc_url = format!("{base}/doc");
+    let cdp_hits = Arc::new(AtomicUsize::new(0));
+    let cdp_url = spawn_w1b_mock_cdp_server(
+        base.clone(),
+        Arc::clone(&cdp_hits),
+        "<html><head><title>CDP Rendered</title></head><body><main><h1>CDP Rendered</h1><p>Rendered via CDP browser.</p></main></body></html>".into(),
+    )
+    .await;
+
+    // Pair A: fresh compatible mirror beats learned site_cache browser hint,
+    // while `--source literal` bypasses the cached mirror and `--no-cache`
+    // bypasses page cache without erasing the learned CDP hint.
+    let state = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        use_daemon: false,
+        cdp_url: Some(cdp_url.clone()),
+        prefer_cdp: true,
+        no_web_bot_auth: true,
+        allow_local_page_cache_for_tests: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let seeded = fetch_document(
+        &ctx,
+        &doc_url,
+        &FetchOptions {
+            render: RenderMode::Auto,
+            source: SourceMode::Auto,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!seeded.cached);
+    assert_eq!(seeded.strategy, "markdown_mirror");
+    assert!(seeded.content.contains("Markdown mirror representation"));
+    assert_eq!(html_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
+
+    let site_key = SiteCache::key(&url::Url::parse(&doc_url).unwrap());
+    ctx.site_cache.record(&site_key, "cdp", 50);
+
+    // Fresh compatible entry beats learned CDP hint (0 CDP hits, 0 extra origin hits).
+    let fresh_hit = fetch_document(
+        &ctx,
+        &doc_url,
+        &FetchOptions {
+            render: RenderMode::Auto,
+            source: SourceMode::Auto,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(fresh_hit.cached);
+    assert_eq!(fresh_hit.strategy, "markdown_mirror");
+    assert_eq!(cdp_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(html_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
+
+    // `--source literal` cannot replay a cached markdown_mirror entry; it uses the learned CDP hint.
+    let literal_res = fetch_document(
+        &ctx,
+        &doc_url,
+        &FetchOptions {
+            render: RenderMode::Auto,
+            source: SourceMode::Literal,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!literal_res.cached);
+    assert_eq!(literal_res.strategy, "cdp");
+    assert!(literal_res.content.contains("Rendered via CDP browser."));
+    assert_eq!(cdp_hits.load(Ordering::SeqCst), 1);
+
+    // `--no-cache` bypasses fresh page cache reuse without erasing the learned CDP hint.
+    let no_cache_res = fetch_document(
+        &ctx,
+        &doc_url,
+        &FetchOptions {
+            render: RenderMode::Auto,
+            source: SourceMode::Auto,
+            no_cache: true,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!no_cache_res.cached);
+    assert_eq!(no_cache_res.strategy, "cdp");
+    assert_eq!(cdp_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        ctx.site_cache.get(&site_key).map(|e| e.strategy),
+        Some("cdp".into()),
+        "--no-cache must preserve independent learned browser preference"
+    );
+
+    // Pair B: explicit site rule (`render = "cdp"`) wins even when a fresh compatible cache entry exists.
+    let ruled_state = TempStateDir::new();
+    std::fs::write(
+        ruled_state.path().join("site-rules.json"),
+        serde_json::json!({
+            "rules": {
+                "127.0.0.1": { "render": "cdp" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ruled_ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: ruled_state.path().to_path_buf(),
+        use_daemon: false,
+        cdp_url: Some(cdp_url),
+        prefer_cdp: true,
+        no_web_bot_auth: true,
+        allow_local_page_cache_for_tests: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let seeded_rule = fetch_document(
+        &ruled_ctx,
+        &doc_url,
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            source: SourceMode::Auto,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!seeded_rule.cached);
+    assert_eq!(seeded_rule.strategy, "markdown_mirror");
+
+    let ruled_auto = fetch_document(
+        &ruled_ctx,
+        &doc_url,
+        &FetchOptions {
+            render: RenderMode::Auto,
+            source: SourceMode::Auto,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!ruled_auto.cached);
+    assert_eq!(ruled_auto.strategy, "cdp");
+    assert_eq!(cdp_hits.load(Ordering::SeqCst), 3);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_winner() {
+    use pleb::http_evidence::HttpCacheEvidence;
+    use pleb::policy::page_cache::{now_unix_secs, AcceptClass, PageCacheKey, PageCacheStoreInput};
+    use pleb::policy::PageCacheLookup;
+    use tokio::sync::Notify;
+
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+
+    let got_conditional = Arc::new(Notify::new());
+    let release_304 = Arc::new(Notify::new());
+    let cond_hits = Arc::new(AtomicUsize::new(0));
+    let uncond_hits = Arc::new(AtomicUsize::new(0));
+
+    let got_conditional_c = Arc::clone(&got_conditional);
+    let release_304_c = Arc::clone(&release_304);
+    let cond_hits_c = Arc::clone(&cond_hits);
+    let uncond_hits_c = Arc::clone(&uncond_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let got_conditional = Arc::clone(&got_conditional_c);
+            let release_304 = Arc::clone(&release_304_c);
+            let cond_hits = Arc::clone(&cond_hits_c);
+            let uncond_hits = Arc::clone(&uncond_hits_c);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("if-none-match: \"v1\"") {
+                    cond_hits.fetch_add(1, Ordering::SeqCst);
+                    got_conditional.notify_one();
+                    release_304.notified().await;
+                    let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: public, max-age=120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    uncond_hits.fetch_add(1, Ordering::SeqCst);
+                    let body = "<html><head><title>Retry Body</title></head><body><main><h1>Retry Body</h1><p>Unconditional retry fallback content.</p></main></body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=300\r\nETag: \"v-retry\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let state = TempStateDir::new();
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            allow_local_page_cache_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let url_str = format!("http://{addr}/raced");
+    let parsed = url::Url::parse(&url_str).unwrap();
+    let key = PageCacheKey::build(&parsed, AcceptClass::Html).key_hex();
+    let now = now_unix_secs();
+
+    // Seed an already-stale v1 entry with ETag "v1".
+    let mut ev_v1 = HttpCacheEvidence::hop_accumulator(true);
+    ev_v1.markdown_discovery_checked = true;
+    ev_v1.capture_header_at("Cache-Control", "max-age=0", now);
+    ev_v1.capture_header_at("ETag", "\"v1\"", now);
+    assert!(ctx
+        .page_cache
+        .store_async(
+            ctx.page_cache.current_generation(),
+            None,
+            key.clone(),
+            PageCacheStoreInput {
+                request_url: url_str.clone(),
+                final_url: url_str.clone(),
+                extract_base_url: None,
+                navigational_links: None,
+                status_code: 200,
+                content_type: Some("text/html".into()),
+                strategy: "http1".into(),
+                content_outcome: pleb::fetch::ContentOutcome::Complete,
+                body: b"<html><body><p>Stale v1</p></body></html>",
+            },
+            &ev_v1,
+            now,
+        )
+        .await
+        .unwrap());
+    let (PageCacheLookup::Stale(stale_v1), gen) = ctx
+        .page_cache
+        .lookup_with_generation_async(key.clone(), now)
+        .await
+    else {
+        panic!("expected stale v1 entry");
+    };
+
+    let ctx_task = Arc::clone(&ctx);
+    let url_task = url_str.clone();
+    let fetch_task = tokio::spawn(async move {
+        fetch_document(
+            &ctx_task,
+            &url_task,
+            &FetchOptions {
+                render: RenderMode::Cronet,
+                respect_robots: false,
+                ..Default::default()
+            },
+        )
+        .await
+    });
+
+    // Wait until the conditional GET (If-None-Match: "v1") is in flight, then commit winner v2.
+    tokio::time::timeout(Duration::from_secs(5), got_conditional.notified())
+        .await
+        .expect("expected conditional request");
+    let mut ev_v2 = HttpCacheEvidence::hop_accumulator(true);
+    ev_v2.markdown_discovery_checked = true;
+    ev_v2.capture_header_at("Cache-Control", "public, max-age=300", now);
+    ev_v2.capture_header_at("ETag", "\"v2-winner\"", now);
+    assert!(ctx
+        .page_cache
+        .store_async(
+            gen,
+            Some(stale_v1.revision),
+            key.clone(),
+            PageCacheStoreInput {
+                request_url: url_str.clone(),
+                final_url: url_str.clone(),
+                extract_base_url: None,
+                navigational_links: None,
+                status_code: 200,
+                content_type: Some("text/html".into()),
+                strategy: "http1".into(),
+                content_outcome: pleb::fetch::ContentOutcome::Complete,
+                body: b"<html><body><main><p>Winning v2</p></main></body></html>",
+            },
+            &ev_v2,
+            now,
+        )
+        .await
+        .unwrap());
+
+    release_304.notify_one();
+    let out = tokio::time::timeout(Duration::from_secs(5), fetch_task)
+        .await
+        .expect("fetch must complete after unconditional retry")
+        .unwrap()
+        .unwrap();
+    assert!(!out.cached);
+    assert!(out
+        .content
+        .contains("Unconditional retry fallback content."));
+    assert_eq!(cond_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(uncond_hits.load(Ordering::SeqCst), 1);
+
+    // Winning v2 record must remain intact (skip_cache_admit prevented retry overwrite).
+    let PageCacheLookup::Fresh(stored) = ctx.page_cache.lookup_async(key, now).await else {
+        panic!("expected winning v2 entry to remain fresh");
+    };
+    assert_eq!(stored.etag.as_deref(), Some("\"v2-winner\""));
+    assert!(stored.body.windows(10).any(|w| w == b"Winning v2"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn w1b_post_extraction_pdf_admission_commits_valid_and_evicts_stale_on_corrupt() {
+    use pleb::policy::page_cache::{now_unix_secs, page_cache_stats, AcceptClass, PageCacheKey};
+    use pleb::policy::PageCacheLookup;
+    use std::sync::atomic::AtomicBool;
+
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+
+    let serve_corrupt = Arc::new(AtomicBool::new(false));
+    let serve_corrupt_c = Arc::clone(&serve_corrupt);
+    let valid_pdf = common::build_minimal_text_pdf(&["Async PDF cache admission body."]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let serve_corrupt = Arc::clone(&serve_corrupt_c);
+            let valid_pdf = valid_pdf.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let is_corrupt = serve_corrupt.load(Ordering::SeqCst);
+                let (cc, body): (&str, &[u8]) = if is_corrupt {
+                    ("public, max-age=300", b"%PDF-1.4\ncorrupt-payload")
+                } else {
+                    ("max-age=0", &valid_pdf)
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nCache-Control: {cc}\r\nETag: \"pdf-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            });
+        }
+    });
+
+    let state = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        allow_local_page_cache_for_tests: true,
+        pdf_worker_executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
+        ..Default::default()
+    })
+    .unwrap();
+    let pdf_url = format!("http://{addr}/report.pdf");
+    let key = PageCacheKey::build(&url::Url::parse(&pdf_url).unwrap(), AcceptClass::Html).key_hex();
+    let opts = FetchOptions {
+        render: RenderMode::Cronet,
+        respect_robots: false,
+        ..Default::default()
+    };
+
+    // Valid PDF commits post-extraction via async commit_or_evict_async.
+    let first = fetch_document(&ctx, &pdf_url, &opts).await.unwrap();
+    assert!(!first.cached);
+    assert!(first.content.contains("Async PDF cache admission body."));
+    assert_eq!(page_cache_stats(state.path()).entries, 1);
+    assert!(matches!(
+        ctx.page_cache
+            .lookup_async(key.clone(), now_unix_secs())
+            .await,
+        PageCacheLookup::Stale(_)
+    ));
+
+    // Corrupt PDF fails extraction and evicts the stale entry via async evict_if_matches_async.
+    serve_corrupt.store(true, Ordering::SeqCst);
+    let err = fetch_document(&ctx, &pdf_url, &opts)
+        .await
+        .expect_err("corrupt PDF must fail extraction");
+    assert!(matches!(err, FetchError::UnsupportedContentType { .. }));
+    assert!(matches!(
+        ctx.page_cache.lookup_async(key, now_unix_secs()).await,
+        PageCacheLookup::Miss
+    ));
+
+    server.abort();
+}
