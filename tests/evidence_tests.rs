@@ -3401,7 +3401,10 @@ fn offline_snapshots_store_dominant_collapsed_disclosures_and_leave_minor_ones_o
     let dominant_id = string(&dominant, "snapshot_id");
     let record: Value = serde_json::from_str(&stored(dominant_id, "json")).unwrap();
     assert_eq!(record["extract_options"]["reveal"], "auto");
-    assert_eq!(record["extractor_version"], "pleb-extract-e3");
+    assert_eq!(
+        record["extractor_version"],
+        pleb::evidence::current_extractor_version()
+    );
     let projection = stored(dominant_id, "md");
     assert!(projection.len() >= 1700, "{projection}");
     assert!(
@@ -3501,7 +3504,10 @@ fn offline_pre_auto_reveal_fixture_reextracts_as_recorded_beside_fresh_snapshots
         &["--url", "https://library.example.org/membership"],
     ));
     assert_eq!(fresh["acquired_sha256"], record["acquired_sha256"]);
-    assert_eq!(fresh["extractor_version"], "pleb-extract-e3");
+    assert_eq!(
+        fresh["extractor_version"],
+        pleb::evidence::current_extractor_version()
+    );
     let fresh_id = string(&fresh, "snapshot_id");
     let fresh_text =
         fs::read_to_string(state.join(format!("evidence/prior/snapshots/{fresh_id}.md"))).unwrap();

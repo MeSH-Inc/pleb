@@ -69,6 +69,8 @@ pub(crate) struct RescuedPanelMeta {
     pub(crate) label: String,
     pub(crate) was_hidden: bool,
     pub(crate) heading_level: u8,
+    /// Levels added to headings inside the panel so they nest under its own heading.
+    pub(crate) inner_heading_shift: u8,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

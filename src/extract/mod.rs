@@ -1641,6 +1641,7 @@ pub fn merge_revealed_panels(
             OutputFormat::Markdown => {
                 let hashes = "#".repeat(level);
                 let escaped_heading = escape_md_link_brackets(&heading);
+                let body = nest_markdown_headings(body, level);
                 appended.push_str(&format!("\n\n{hashes} {escaped_heading}\n\n{body}"));
             }
             OutputFormat::Text => {
@@ -1658,6 +1659,35 @@ pub fn merge_revealed_panels(
     append_markdown_block(&mut doc.content, &appended);
     doc.mark_incomplete_if(reveal_capped, CompletenessFlags::REVEAL_CAPPED);
     reconcile_revealed_gates(&mut doc.ui_gates, &revealed_gate_labels, reveal_capped);
+}
+
+/// Move a revealed panel's Markdown headings down so the shallowest sits one
+/// level below the panel heading and the panel's text stays inside its section.
+fn nest_markdown_headings(body: &str, panel_level: usize) -> std::borrow::Cow<'_, str> {
+    let headings: Vec<(usize, usize)> = focus::heading_boundaries(body)
+        .map(|heading| (heading.start, usize::from(heading.level)))
+        .filter(|&(start, level)| {
+            let line = &body.as_bytes()[start..];
+            line.len() > level && line[..level].iter().all(|&b| b == b'#') && line[level] == b' '
+        })
+        .collect();
+    let shift = headings
+        .iter()
+        .map(|&(_, level)| level)
+        .min()
+        .map_or(0, |shallowest| (panel_level + 1).saturating_sub(shallowest));
+    if shift == 0 {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut nested = String::with_capacity(body.len() + headings.len() * shift);
+    let mut copied = 0;
+    for (start, level) in headings {
+        nested.push_str(&body[copied..start]);
+        nested.push_str(&"#".repeat((level + shift).min(6)));
+        copied = start + level;
+    }
+    nested.push_str(&body[copied..]);
+    std::borrow::Cow::Owned(nested)
 }
 
 fn append_markdown_block(content: &mut String, block: &str) {

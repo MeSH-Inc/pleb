@@ -1,0 +1,49 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://pool.example.org/brackenfold/memberships","content_type":"text/html; charset=utf-8","expected_title":"Memberships - Brackenfold Community Pool","variants":[{"name":"default_md","expected_substrings":["# Memberships","## Membership types","#### Disclosure: Adult membership","##### Adult membership","The adult membership costs 38 credits a month","###### What is included","#### Disclosure: Family membership","##### Family membership","###### How to join","#### Disclosure: Swim lessons","##### Term dates","## Opening hours"],"forbidden_substrings":["###### Adult membership","###### Family membership","###### Term dates","##### Disclosure:","### Membership types","### Opening hours"],"expected_ui_gate_count":0,"minimum_output_bytes":1500},{"name":"reveal_disclosures","reveal":"disclosures","expected_substrings":["#### Disclosure: Adult membership","##### Adult membership","###### What is included","##### Term dates","## Opening hours"],"forbidden_substrings":["###### Adult membership","###### Term dates","##### Disclosure:"],"expected_ui_gate_count":0},{"name":"default_text","format":"text","expected_substrings":["Disclosure: Adult membership","The adult membership costs 38 credits a month","What is included","Opening hours"],"expected_ui_gate_count":0},{"name":"reveal_none","reveal":"none","expected_substrings":["# Memberships","## Membership types","## Opening hours"],"forbidden_substrings":["Disclosure:","38 credits","Term dates"],"expected_ui_gate_count":3,"maximum_output_bytes":700}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Memberships - Brackenfold Community Pool</title>
+</head>
+<body>
+<header>
+<nav aria-label="Main"><a href="/brackenfold/">Home</a> <a href="/brackenfold/timetable">Timetable</a> <a href="/brackenfold/contact">Contact</a></nav>
+</header>
+<main>
+<h1>Memberships</h1>
+<p>Choose a membership below to see what it costs and what it includes.</p>
+<h2>Membership types</h2>
+<div class="accordion">
+<h3><button type="button" aria-expanded="false" aria-controls="m-adult">Adult membership</button></h3>
+<div id="m-adult" hidden>
+<h2>Adult membership</h2>
+<p>The adult membership costs 38 credits a month and covers one person aged 18 or over. There is no joining fee and you can cancel with 30 days of notice.</p>
+<h4>What is included</h4>
+<p>Unlimited lane swimming, the sauna on weekday mornings, and two guest passes each quarter. Lockers need a 1 credit token, which the front desk hands out.</p>
+<h4>How to join</h4>
+<p>Bring photo identification to the front desk during staffed hours. The first payment is taken by card, and later payments are collected on the fifth of each month.</p>
+</div>
+<h3><button type="button" aria-expanded="false" aria-controls="m-family">Family membership</button></h3>
+<div id="m-family" hidden>
+<h2>Family membership</h2>
+<p>The family membership costs 64 credits a month and covers two adults and up to three children who live at the same address.</p>
+<h4>What is included</h4>
+<p>Everything in the adult membership, plus the family splash session on Saturday afternoons and one free swim lesson assessment for each child.</p>
+<h4>How to join</h4>
+<p>Both adults must sign the form at the front desk. Bring one proof of address dated within the last three months.</p>
+</div>
+<h3><button type="button" aria-expanded="false" aria-controls="m-lessons">Swim lessons</button></h3>
+<div id="m-lessons" hidden>
+<p>Lessons run in blocks of ten weeks and cost 55 credits for each block. Members pay 45 credits.</p>
+<h5>Term dates</h5>
+<p>The spring block starts in the second week of the new year and the autumn block starts in the first week of the ninth month.</p>
+</div>
+</div>
+<h2>Opening hours</h2>
+<p>The pool is open from 6:30 to 21:00 on weekdays and from 8:00 to 18:00 at weekends. The last entry is 45 minutes before closing.</p>
+</main>
+<footer>
+<p>Brackenfold Community Pool is run by a local trust.</p>
+</footer>
+</body>
+</html>

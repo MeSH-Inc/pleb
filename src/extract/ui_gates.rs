@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use super::dom::{
     classify_element_visibility, doc_has_content_landmark, extract_bounded_visible_text,
     has_boilerplate_pattern_attr, has_class_token, has_h1_descendant, is_heading_tag, is_inert_tag,
-    is_landmark_element, parse_html_dimension, select_root_id, ElementVisibility, NodeMetrics,
-    PanelStyle, RescuedPanelKind, RescuedPanelMeta,
+    is_landmark_element, parse_html_dimension, select_root_id, should_emit_rescued_heading,
+    ElementVisibility, NodeMetrics, PanelStyle, RescuedPanelKind, RescuedPanelMeta,
 };
 use super::{floor_char_boundary, ExtractionScope, OutputFormat, RevealPolicy};
 
@@ -805,6 +805,7 @@ pub(crate) fn plan_disclosures_and_gates(
                         label: label.clone(),
                         was_hidden: true,
                         heading_level: group_heading_level,
+                        inner_heading_shift: 0,
                     },
                 );
                 items.push(PendingGateItem::Expanded {
@@ -830,6 +831,7 @@ pub(crate) fn plan_disclosures_and_gates(
                         label: act_label,
                         was_hidden: false,
                         heading_level: group_heading_level,
+                        inner_heading_shift: 0,
                     }
                 });
             }
@@ -1077,6 +1079,8 @@ pub(crate) fn plan_disclosures_and_gates(
     }
 
     let reveal_capped = pending_gates.iter().any(|g| g.capped);
+    let mut rescued_panels = rescued_panels;
+    nest_inner_headings(doc, &state.nodes, &mut rescued_panels);
 
     DisclosurePlan {
         unresolved_trigger,
@@ -1085,6 +1089,70 @@ pub(crate) fn plan_disclosures_and_gates(
         baseline_root_bytes,
         rescued_panels,
         pending_gates,
+    }
+}
+
+/// A rescued panel's heading sits one level below the heading above it, while
+/// the panel's own headings keep the page's levels. Record how far those move
+/// down so the shallowest lands one level below the panel heading and the
+/// panel's text stays inside its section.
+fn nest_inner_headings(
+    doc: &Html,
+    nodes: &HashMap<NodeId, NodeAnalysis>,
+    rescued_panels: &mut HashMap<NodeId, RescuedPanelMeta>,
+) {
+    let shifts: Vec<(NodeId, u8)> = rescued_panels
+        .iter()
+        .filter_map(|(&panel_id, meta)| {
+            let panel = doc.tree.get(panel_id)?;
+            if !should_emit_rescued_heading(panel, meta) {
+                return None;
+            }
+            // A nested rescued panel answers for the headings inside it.
+            let owned_by_panel = |node: NodeRef<'_>| {
+                node.ancestors()
+                    .map(|ancestor| ancestor.id())
+                    .take_while(|&id| id != panel_id)
+                    .all(|id| !rescued_panels.contains_key(&id))
+            };
+            // Headings that stay pruned do not set the depth of those that render.
+            let renders = |node: NodeRef<'_>| {
+                nodes.get(&node.id()).is_some_and(|analysis| {
+                    !analysis.ancestor_hard_excluded
+                        && hidden_ancestors_all_rescued(analysis, nodes, rescued_panels)
+                })
+            };
+            let shallowest = panel
+                .descendants()
+                .skip(1)
+                .filter_map(|node| {
+                    let level = match rescued_panels.get(&node.id()) {
+                        Some(nested) => should_emit_rescued_heading(node, nested)
+                            .then(|| nested.heading_level.clamp(2, 6))?,
+                        None => {
+                            let tag = node.value().as_element()?.name();
+                            let shown = || {
+                                nodes.get(&node.id()).is_some_and(|analysis| {
+                                    analysis.visibility == ElementVisibility::Visible
+                                }) && node
+                                    .descendants()
+                                    .filter_map(|n| n.value().as_text())
+                                    .any(|text| !text.trim().is_empty())
+                            };
+                            (is_heading_tag(tag) && shown()).then(|| tag.as_bytes()[1] - b'0')?
+                        }
+                    };
+                    (owned_by_panel(node) && renders(node)).then_some(level)
+                })
+                .min()?;
+            let shift = (meta.heading_level.clamp(2, 6) + 1).saturating_sub(shallowest);
+            (shift > 0).then_some((panel_id, shift))
+        })
+        .collect();
+    for (panel_id, shift) in shifts {
+        if let Some(meta) = rescued_panels.get_mut(&panel_id) {
+            meta.inner_heading_shift = shift;
+        }
     }
 }
 
@@ -1293,6 +1361,7 @@ fn resolve_disclosures(
                                     label: panel_label,
                                     was_hidden: true,
                                     heading_level: lvl,
+                                    inner_heading_shift: 0,
                                 },
                             );
                         }
@@ -2807,4 +2876,140 @@ fn auto_reveal_never_requests_a_browser() {
     };
     assert!(!ParsedHtml::parse(unmounted).satisfies_reveal(&named));
     assert!(ParsedHtml::parse(unmounted).satisfies_reveal(&ExtractOptions::default()));
+}
+
+#[cfg(test)]
+fn headings(markdown: &str) -> Vec<&str> {
+    markdown.lines().filter(|l| l.starts_with('#')).collect()
+}
+
+#[cfg(test)]
+fn extract_revealing(html: &str, reveal: RevealPolicy) -> String {
+    crate::extract::extract_document_parsed(
+        html,
+        None,
+        &url::Url::parse("https://example.org/guide").unwrap(),
+        Some("text/html"),
+        &crate::extract::ExtractOptions {
+            reveal,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .content
+}
+
+#[test]
+fn revealed_panel_headings_nest_under_the_panel_heading() {
+    let body = "Members swim in any lane at any staffed hour of the week. ".repeat(6);
+    let page = format!(
+        "<main><h1>Pool</h1><h2>Memberships</h2>\
+         <h3><button aria-expanded=false aria-controls=adult>Adult</button></h3>\
+         <div id=adult hidden><h2>Adult membership</h2><p>{body}</p>\
+         <h4>Included</h4><p>{body}</p><h3>Joining</h3><p>{body}</p></div>\
+         <h3><button aria-expanded=false aria-controls=lessons>Lessons</button></h3>\
+         <div id=lessons hidden><p>{body}</p><h5>Term dates</h5><p>{body}</p><h6>Breaks</h6></div>\
+         <h2>Opening hours</h2><p>Open daily.</p></main>"
+    );
+    let nested = [
+        "# Pool",
+        "## Memberships",
+        "#### Disclosure: Adult",
+        // h2, h4 and h3 keep their order of depth below the panel heading.
+        "##### Adult membership",
+        "###### Included",
+        "###### Joining",
+        "#### Disclosure: Lessons",
+        // Already below the panel heading: unchanged.
+        "##### Term dates",
+        "###### Breaks",
+        "## Opening hours",
+    ];
+    for reveal in [RevealPolicy::Auto, RevealPolicy::Disclosures] {
+        let content = extract_revealing(&page, reveal);
+        assert_eq!(headings(&content), nested, "{reveal:?}");
+    }
+    assert_eq!(
+        headings(&extract_revealing(&page, RevealPolicy::None)),
+        ["# Pool", "## Memberships", "## Opening hours"]
+    );
+}
+
+#[test]
+fn revealed_tab_headings_nest_and_a_self_titled_visible_panel_keeps_its_levels() {
+    let page = "<main><h1>Install</h1><h2>Pick a platform</h2>\
+        <div role=tablist>\
+        <button role=tab aria-selected=true aria-controls=linux>Linux</button>\
+        <button role=tab aria-selected=false aria-controls=mac>macOS</button></div>\
+        <div id=linux role=tabpanel><h2>Linux</h2><p>Use the package.</p>\
+        <h4>Check</h4><p>Print the version.</p></div>\
+        <div id=mac role=tabpanel hidden><h2>Mac builds</h2><p>Use the disk image.</p>\
+        <h4>Check</h4><p>Print the version.</p></div></main>";
+    let content = extract_revealing(page, RevealPolicy::Tabs);
+    assert_eq!(
+        headings(&content),
+        [
+            "# Install",
+            "## Pick a platform",
+            // The visible panel opens with its own label, so it gets no added
+            // heading and nothing to nest under.
+            "## Linux",
+            "#### Check",
+            "### Tab: macOS",
+            "#### Mac builds",
+            "###### Check",
+        ],
+        "{content}"
+    );
+}
+
+#[test]
+fn nested_revealed_panels_each_nest_their_own_headings() {
+    let body = "Details that only show once the section is opened. ".repeat(4);
+    // Both controls are visible; the second panel sits inside the first.
+    let page = format!(
+        "<main><h1>Guide</h1><h2>Topics</h2>\
+         <button aria-expanded=false aria-controls=outer>Outer</button>\
+         <button aria-expanded=false aria-controls=inner>Inner</button>\
+         <div id=outer hidden><h3>Notes</h3><p>{body}</p>\
+         <div id=inner hidden><h2>Deep</h2><p>{body}</p></div></div></main>"
+    );
+    let content = extract_revealing(&page, RevealPolicy::Disclosures);
+    assert_eq!(
+        headings(&content),
+        [
+            "# Guide",
+            "## Topics",
+            "### Disclosure: Outer",
+            "#### Notes",
+            "#### Disclosure: Inner",
+            "##### Deep",
+        ],
+        "{content}"
+    );
+}
+
+#[test]
+fn headings_in_a_panel_that_stays_hidden_do_not_deepen_the_revealed_ones() {
+    let body = "Details that only show once the section is opened. ".repeat(4);
+    // The inner control is itself hidden, so its panel stays pruned.
+    let page = format!(
+        "<main><h1>Guide</h1><h2>Topics</h2>\
+         <button aria-expanded=false aria-controls=outer>Outer</button>\
+         <div id=outer hidden><h3>Notes</h3><p>{body}</p>\
+         <button aria-expanded=false aria-controls=inner>Inner</button>\
+         <div id=inner hidden><h1>Deep</h1><p>{body}</p></div></div></main>"
+    );
+    let content = extract_revealing(&page, RevealPolicy::Disclosures);
+    assert!(!content.contains("Deep"), "{content}");
+    assert_eq!(
+        headings(&content),
+        [
+            "# Guide",
+            "## Topics",
+            "### Disclosure: Outer",
+            "#### Notes"
+        ],
+        "{content}"
+    );
 }

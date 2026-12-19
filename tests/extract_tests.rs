@@ -3169,6 +3169,60 @@ fn merge_revealed_panels_sanitizes_dedups_merges_resources_and_reconciles_gates(
     assert!(!html_doc.content.contains("alert(1)"));
 }
 
+#[test]
+fn merge_revealed_panels_nests_panel_headings_under_the_panel_heading() {
+    use pleb::extract::merge_revealed_panels;
+    use pleb::transport::reveal::{RevealedPanelKind, RevealedPanelSnapshot};
+
+    let url = Url::parse("https://example.com/docs").unwrap();
+    let base_html = r#"<!doctype html><html><head><title>SDK</title></head><body><main>
+      <h1>SDK</h1><h2>Guides</h2><p>Open a guide.</p>
+      <button aria-expanded="false">Install</button>
+      <button aria-expanded="false">Upgrade</button>
+    </main></body></html>"#;
+    let panel = |label: &str, html: &str| RevealedPanelSnapshot {
+        kind: RevealedPanelKind::Disclosure,
+        label: label.into(),
+        section_heading: None,
+        heading_level: 3,
+        html: html.into(),
+    };
+    let panels = vec![
+        // The panel's own headings start above the panel heading.
+        panel(
+            "Install",
+            "<div><h2>Install the SDK</h2><p>Run the installer.</p>\
+             <pre><code># not a heading\n## still code</code></pre>\
+             <h4>Verify</h4><p>Print the version.</p></div>",
+        ),
+        // These already sit below the panel heading and stay as they are.
+        panel(
+            "Upgrade",
+            "<div><p>Upgrade in place.</p><h5>Rollback</h5><p>Reinstall the old build.</p></div>",
+        ),
+    ];
+    let mut doc = extract_document(
+        base_html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    merge_revealed_panels(&mut doc, &panels, false, &url, &ExtractOptions::default());
+    let content = &doc.content;
+    for expected in [
+        "\n### Disclosure: Install\n\n#### Install the SDK\n",
+        "\n###### Verify\n",
+        "# not a heading\n## still code",
+        "\n### Disclosure: Upgrade\n",
+        "\n##### Rollback\n",
+        "\n## Guides\n",
+    ] {
+        assert!(content.contains(expected), "{expected:?} in {content}");
+    }
+    assert!(!content.contains("\n## Install the SDK"), "{content}");
+}
+
 const OPENAPI_FIXTURE: &str = include_str!("corpus/frontier_m13_openapi3_spec.html");
 
 fn extract_openapi_fixture(options: &ExtractOptions) -> String {

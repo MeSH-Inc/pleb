@@ -683,7 +683,11 @@ fn handle_element<'a>(
     let mut prefix_blocks: Vec<String> = Vec::new();
     if let Some(meta) = hooks.rescued.get(&node.id()) {
         if should_emit_rescued_heading(node, meta) {
-            let lvl = usize::from(meta.heading_level.clamp(2, 6));
+            let lvl = usize::from(level_within_rescued_panels(
+                meta.heading_level.clamp(2, 6),
+                node,
+                hooks.rescued,
+            ));
             let kind_label = match meta.kind {
                 RescuedPanelKind::Tab => "Tab",
                 RescuedPanelKind::Disclosure => "Disclosure",
@@ -810,12 +814,10 @@ fn handle_element<'a>(
     // Classify remaining elements into FrameKind.
     let frame_kind = match tag {
         "p" => Some((FrameKind::Paragraph, true, false)),
-        "h1" => Some((FrameKind::Heading(1), true, false)),
-        "h2" => Some((FrameKind::Heading(2), true, false)),
-        "h3" => Some((FrameKind::Heading(3), true, false)),
-        "h4" => Some((FrameKind::Heading(4), true, false)),
-        "h5" => Some((FrameKind::Heading(5), true, false)),
-        "h6" => Some((FrameKind::Heading(6), true, false)),
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            let level = level_within_rescued_panels(tag.as_bytes()[1] - b'0', node, hooks.rescued);
+            Some((FrameKind::Heading(level), true, false))
+        }
         "blockquote" => Some((FrameKind::Blockquote, true, false)),
         "s" | "del" | "strike" => Some((FrameKind::Strike, false, false)),
         "dt" => Some((FrameKind::Term, true, false)),
@@ -954,6 +956,23 @@ fn push_ordered_children<'a>(
     for step in child_steps.into_iter().rev() {
         work.push(step);
     }
+}
+
+/// A heading's level once every rescued panel around it has nested its headings.
+fn level_within_rescued_panels(
+    level: u8,
+    node: NodeRef<'_>,
+    rescued: &HashMap<NodeId, RescuedPanelMeta>,
+) -> u8 {
+    if rescued.is_empty() {
+        return level;
+    }
+    node.ancestors()
+        .filter_map(|ancestor| rescued.get(&ancestor.id()))
+        .fold(level, |level, panel| {
+            level.saturating_add(panel.inner_heading_shift)
+        })
+        .min(6)
 }
 
 fn finalize_frame(
