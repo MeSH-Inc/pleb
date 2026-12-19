@@ -140,19 +140,25 @@ fn main() -> ExitCode {
             }
         );
 
-    let cli = match try_run_sync(cli) {
-        evidence_command::SyncDispatch::Done(Ok(code)) => return code,
-        evidence_command::SyncDispatch::Done(Err(err)) => {
+    let (async_job, multi_thread) = match try_run_sync(cli) {
+        MainDispatch::Done(Ok(code)) => return code,
+        MainDispatch::Done(Err(err)) => {
             emit_cli_error(&err, json_error_mode);
             return ExitCode::from(err.exit_code);
         }
-        evidence_command::SyncDispatch::Async(async_cli) => *async_cli,
+        MainDispatch::Async(async_cli) => {
+            let multi_thread = needs_multi_thread_runtime(&async_cli.command);
+            (AsyncJob::Command(async_cli), multi_thread)
+        }
+        MainDispatch::PdfExtract(prepared) => (AsyncJob::PdfExtract(prepared), false),
     };
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let mut runtime_builder = if multi_thread {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    let runtime = match runtime_builder.enable_all().build() {
         Ok(rt) => rt,
         Err(err) => {
             let cli_err = CliError::runtime("runtime_error", err);
@@ -161,13 +167,56 @@ fn main() -> ExitCode {
         }
     };
 
-    match runtime.block_on(run(cli)) {
+    let result = match async_job {
+        AsyncJob::Command(cli) => runtime.block_on(run(*cli)),
+        AsyncJob::PdfExtract(prepared) => runtime.block_on(run_pdf_extract(*prepared)),
+    };
+    match result {
         Ok(code) => code,
         Err(err) => {
             drop(runtime);
             emit_cli_error(&err, json_error_mode);
             ExitCode::from(err.exit_code)
         }
+    }
+}
+
+enum MainDispatch {
+    Done(Result<ExitCode, CliError>),
+    Async(Box<Cli>),
+    PdfExtract(Box<PreparedExtract>),
+}
+
+enum AsyncJob {
+    Command(Box<Cli>),
+    PdfExtract(Box<PreparedExtract>),
+}
+
+struct PreparedExtract {
+    config: RuntimeConfig,
+    plan: pleb::arguments::extract::ExtractPlan,
+    output: Option<std::path::PathBuf>,
+    raw_bytes: Vec<u8>,
+    parsed_url: url::Url,
+    initial_content_type: String,
+    manifest_offset: usize,
+    start: std::time::Instant,
+    quiet: bool,
+    json: bool,
+}
+
+fn needs_multi_thread_runtime(command: &Command) -> bool {
+    match command {
+        Command::Daemon {
+            action: DaemonAction::Run { .. },
+        }
+        | Command::Mcp { .. }
+        | Command::Crawl { .. }
+        | Command::Map { .. } => true,
+        Command::Fetch { command_line, .. } => {
+            command_line.urls.len() > 1 || command_line.urls.first().is_some_and(|u| u == "-")
+        }
+        _ => false,
     }
 }
 
@@ -195,8 +244,8 @@ fn build_runtime_config(command: &Command, global: &GlobalArguments) -> RuntimeC
 }
 
 /// Dispatches purely synchronous CLI commands directly on the main thread without spawning
-/// a multi-threaded Tokio runtime.
-fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
+/// a Tokio runtime.
+fn try_run_sync(cli: Cli) -> MainDispatch {
     use evidence_command::SyncDispatch;
 
     let config = build_runtime_config(&cli.command, &cli.global);
@@ -205,13 +254,13 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
     match cli.command {
         Command::Evidence { action } => match evidence_command::try_run_sync(action, &config, json)
         {
-            SyncDispatch::Done(res) => SyncDispatch::Done(res),
-            SyncDispatch::Async(action) => SyncDispatch::Async(Box::new(Cli {
+            SyncDispatch::Done(res) => MainDispatch::Done(res),
+            SyncDispatch::Async(action) => MainDispatch::Async(Box::new(Cli {
                 global: cli.global,
                 command: Command::Evidence { action: *action },
             })),
         },
-        Command::Skill { action } => SyncDispatch::Done((|| match action {
+        Command::Skill { action } => MainDispatch::Done((|| match action {
             SkillAction::Print => {
                 if json {
                     print_json(&serde_json::json!({
@@ -251,7 +300,7 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
             force,
             remove,
             dry_run,
-        } => SyncDispatch::Done((|| {
+        } => MainDispatch::Done((|| {
             let opts = setup::SetupOptions {
                 target,
                 claude_scope: scope,
@@ -288,7 +337,7 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
             }
             Ok(ExitCode::SUCCESS)
         })()),
-        Command::Hook { action } => SyncDispatch::Done((|| match action {
+        Command::Hook { action } => MainDispatch::Done((|| match action {
             HookAction::ClaudeWebfetch { mode } => {
                 let mut stdin = std::io::stdin().lock();
                 let mut stdout = std::io::stdout().lock();
@@ -301,11 +350,30 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
         })()),
         Command::Auth {
             action: action @ (AuthAction::Setup { .. } | AuthAction::Budget { .. }),
-        } => SyncDispatch::Async(Box::new(Cli {
+        } => MainDispatch::Async(Box::new(Cli {
             global: cli.global,
             command: Command::Auth { action },
         })),
-        Command::Auth { action } => SyncDispatch::Done(run_sync_auth(action, &config, quiet, json)),
+        Command::Auth { action } => MainDispatch::Done(run_sync_auth(action, &config, quiet, json)),
+        Command::Extract {
+            command_line,
+            arguments,
+        } => match prepare_extract(config, command_line, arguments, quiet, json) {
+            Ok(prepared) => {
+                if let Some(offline_res) = fetch::try_extract_offline_bytes_sync(
+                    &prepared.raw_bytes,
+                    &prepared.parsed_url,
+                    prepared.initial_content_type.clone(),
+                    &prepared.plan.options,
+                    prepared.plan.resource_manifest,
+                ) {
+                    MainDispatch::Done(finish_extract(&prepared, offline_res))
+                } else {
+                    MainDispatch::PdfExtract(Box::new(prepared))
+                }
+            }
+            Err(err) => MainDispatch::Done(Err(err)),
+        },
         Command::Stats {
             action,
             since,
@@ -318,7 +386,7 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
             limit,
         } => {
             if refresh && action.is_none() {
-                SyncDispatch::Async(Box::new(Cli {
+                MainDispatch::Async(Box::new(Cli {
                     global: cli.global,
                     command: Command::Stats {
                         action,
@@ -333,7 +401,7 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
                     },
                 }))
             } else {
-                SyncDispatch::Done(run_sync_stats(
+                MainDispatch::Done(run_sync_stats(
                     &config.state_dir,
                     action,
                     since,
@@ -349,7 +417,7 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
                 ))
             }
         }
-        other => SyncDispatch::Async(Box::new(Cli {
+        other => MainDispatch::Async(Box::new(Cli {
             global: cli.global,
             command: other,
         })),
@@ -1244,269 +1312,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::from(exit_code))
         }
         Command::Extract {
-            command_line:
-                ExtractCommandLine {
-                    input,
-                    expected_sha256,
-                    output,
-                    max_input_bytes,
-                    max_entries,
-                },
+            command_line,
             arguments,
         } => {
-            let mut plan = arguments
-                .validate()
-                .map_err(|error| CliError::invalid_argument(error, Surface::CliExtract))?;
-            if plan.metadata_only && !(json || plan.resource_manifest) {
-                return Err(CliError::invalid_input(
-                    "--metadata-only requires --json or --resources manifest",
-                ));
-            }
-            plan.options.max_entries = max_entries.map(|n| n.as_usize());
-            let max_input_bytes = max_input_bytes.as_usize();
-            let parsed_url = plan.base_url();
-            // One byte past the limit detects oversized input.
-            let read_limit = max_input_bytes.saturating_add(1);
-            let raw_bytes = match input.as_deref() {
-                None => read_bounded_stdin(read_limit)?,
-                Some(p) if p == std::path::Path::new("-") => read_bounded_stdin(read_limit)?,
-                Some(path) => {
-                    let file =
-                        std::fs::File::open(path).map_err(|e| CliError::runtime("io_error", e))?;
-                    let mut buf = Vec::new();
-                    file.take(read_limit as u64)
-                        .read_to_end(&mut buf)
-                        .map_err(|e| CliError::runtime("io_error", e))?;
-                    buf
-                }
-            };
-            if raw_bytes.len() > max_input_bytes {
-                return Err(CliError::response_too_large(format!(
-                    "input exceeded {max_input_bytes} byte limit"
-                )));
-            }
-
-            let input_ext = input
-                .as_deref()
-                .and_then(|p| (p != Path::new("-")).then(|| p.extension().and_then(|e| e.to_str())))
-                .flatten()
-                .map(|s| s.to_ascii_lowercase());
-            fetch::verify_input_digest(&raw_bytes, expected_sha256.as_ref())
-                .map_err(CliError::from_fetch)?;
-            let initial_content_type = plan.content_type.clone().unwrap_or_else(|| {
-                fetch::infer_offline_content_type_for_bytes(
-                    input_ext.as_deref(),
-                    parsed_url.path(),
-                    &raw_bytes,
-                )
-                .to_string()
-            });
-
-            let start = std::time::Instant::now();
-            let metadata_only = plan.metadata_only;
-            let manifest_offset = if metadata_only && !json {
-                std::mem::take(&mut plan.options.offset)
-            } else {
-                0
-            };
-            let extract_opts = &plan.options;
-
-            let raw_byte_len = raw_bytes.len() as u64;
-            let input_is_pdf = initial_content_type.to_ascii_lowercase().contains("pdf");
-            let offline = match fetch::extract_offline_bytes(
-                &raw_bytes,
-                &parsed_url,
-                initial_content_type,
-                extract_opts,
-                plan.resource_manifest,
-                config.pdf_worker_executable.as_deref(),
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    let timing_ms = start.elapsed().as_millis() as u64;
-                    let (error_kind, detail) = match &err {
-                        fetch::OfflineExtractError::UnsupportedContent(msg) => {
-                            ("unsupported_content", msg.clone())
-                        }
-                        fetch::OfflineExtractError::Extract(e) => (
-                            if input_is_pdf {
-                                "pdf_extract_error"
-                            } else {
-                                "extract_error"
-                            },
-                            e.to_string(),
-                        ),
-                    };
-                    pleb::stats::record_event(
-                        &config.state_dir,
-                        pleb::stats::StatsEvent::Extract {
-                            surface: CallerSurface::Cli,
-                            ok: false,
-                            pdf: input_is_pdf,
-                            error_kind: Some(error_kind.to_string()),
-                            raw_bytes: raw_byte_len,
-                            output_bytes: 0,
-                            timing_ms,
-                        },
-                    );
-                    pleb::stats::record_extract_failure(
-                        &config.state_dir,
-                        CallerSurface::Cli,
-                        error_kind,
-                        plan.url.as_ref().map(url::Url::as_str),
-                        &detail,
-                        timing_ms,
-                    );
-                    return Err(match err {
-                        fetch::OfflineExtractError::UnsupportedContent(message) => CliError {
-                            message,
-                            kind: "unsupported_content_type",
-                            hint: None,
-                            block_reason: None,
-                            exit_code: 5,
-                        },
-                        fetch::OfflineExtractError::Extract(e) => {
-                            CliError::runtime("extract_error", e)
-                        }
-                    });
-                }
-            };
-            let fetch::OfflineExtractResult {
-                document: mut doc,
-                content_type,
-                content_outcome,
-                acquired_sha256,
-            } = offline;
-            let timing_ms = start.elapsed().as_millis() as u64;
-            if metadata_only && !json {
-                (doc.content, doc.truncated, doc.next_offset) = plain_manifest(
-                    &mut doc.title,
-                    Some(&content_type),
-                    &doc.resources,
-                    extract_opts.scope,
-                    manifest_offset,
-                    extract_opts.max_bytes,
-                );
-                doc.feed_ends = None;
-            }
-            let content_bytes = doc.content.len();
-            pleb::stats::record_event(
-                &config.state_dir,
-                pleb::stats::StatsEvent::Extract {
-                    surface: CallerSurface::Cli,
-                    ok: true,
-                    pdf: input_is_pdf || content_type.to_ascii_lowercase().contains("pdf"),
-                    error_kind: None,
-                    raw_bytes: raw_byte_len,
-                    output_bytes: content_bytes as u64,
-                    timing_ms,
-                },
-            );
-
-            if json {
-                let payload = ExtractOutput {
-                    url: plan.url.as_ref().map(url::Url::as_str),
-                    content_type: &content_type,
-                    title: doc.title.as_deref(),
-                    author: doc.author.as_deref(),
-                    published_date: doc.published_date.as_deref(),
-                    content: (!metadata_only).then_some(doc.content.as_str()),
-                    content_bytes,
-                    content_outcome,
-                    acquired_sha256: &acquired_sha256,
-                    truncated: doc.truncated,
-                    next_offset: doc.next_offset,
-                    timing_ms,
-                    focus_outcome: doc.focus_outcome,
-                    focus_section: doc.focus_section.as_deref(),
-                    find_result: doc.find_result.as_ref(),
-                    warning: doc.warning.as_deref(),
-                    resources: &doc.resources,
-                    sections: &doc.section_matches,
-                    ui_gates: &doc.ui_gates,
-                };
-                let encoded = serde_json::to_string(&payload)
-                    .map_err(|e| CliError::runtime("serialization_error", e))?;
-                if let Some(ref path) = output {
-                    write_file_atomic(path, format!("{encoded}\n").as_bytes())
-                        .map_err(|e| CliError::runtime("io_error", e))?;
-                } else {
-                    println!("{encoded}");
-                }
-            } else {
-                if !quiet {
-                    let stderr_is_tty = std::io::stderr().is_terminal();
-                    let mut block = String::new();
-                    let mut push_line = |line: &str| {
-                        block.push_str(&format_terminal_stderr_line(line, stderr_is_tty));
-                        block.push('\n');
-                    };
-                    if let Some(title) = doc.title.as_ref().filter(|_| !metadata_only) {
-                        push_line(&format!("Title: {title}"));
-                    }
-                    if let Some(ref find) = doc.find_result {
-                        push_line(&find_result_cue(find));
-                    }
-                    if let Some(provenance) = pleb::extract::format_provenance_line(
-                        doc.published_date.as_deref(),
-                        doc.author.as_deref(),
-                    ) {
-                        push_line(&provenance);
-                    }
-                    if !metadata_only {
-                        if let Some(cue) = extract_opts.sections_cue(
-                            doc.pre_slice_sections.as_ref(),
-                            &doc.content,
-                            Surface::CliExtract,
-                        ) {
-                            push_line(&cue);
-                        }
-                    }
-                    if !plan.resource_manifest {
-                        if let Some(cue) =
-                            fetch::format_resource_cue(&doc.resources, Surface::CliExtract)
-                        {
-                            push_line(&cue);
-                        }
-                    }
-                    if let Some(cue) = pleb::extract::format_ui_gates_cue(
-                        &doc.ui_gates,
-                        InDomRescue::for_document(extract_opts.format, extract_opts.scope, false),
-                        Surface::CliExtract,
-                    ) {
-                        push_line(&cue);
-                    }
-                    if doc.feed_ends.is_some() {
-                        if let Some(cue) =
-                            feed_cue(content_bytes, doc.truncated, extract_opts.max_entries)
-                        {
-                            push_line(&cue);
-                        }
-                    }
-                    if let Some(ref warning) = doc.warning {
-                        push_line(&format!("Warning: {warning}"));
-                    }
-                    if metadata_only {
-                        push_line(&format!("Truncated: {}", doc.truncated));
-                    }
-                    if let Some(next_offset) = doc.next_offset {
-                        push_line(&format!("Next-Offset: {next_offset}"));
-                    }
-                    push_line(&format!("Bytes: {content_bytes} | Time: {timing_ms}ms"));
-                    block.push('\n');
-                    eprint!("{block}");
-                }
-                if let Some(ref path) = output {
-                    write_file_atomic(path, doc.content.as_bytes())
-                        .map_err(|e| CliError::runtime("io_error", e))?;
-                } else {
-                    write_terminal_stdout(&doc.content);
-                }
-            }
-
-            Ok(ExitCode::SUCCESS)
+            let prepared = prepare_extract(config, command_line, arguments, quiet, json)?;
+            run_pdf_extract(prepared).await
         }
         Command::Search { arguments, .. } => {
             let SearchPlan {
@@ -1663,6 +1473,306 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn prepare_extract(
+    config: RuntimeConfig,
+    command_line: ExtractCommandLine,
+    arguments: pleb::arguments::extract::ExtractArguments,
+    quiet: bool,
+    json: bool,
+) -> Result<PreparedExtract, CliError> {
+    let ExtractCommandLine {
+        input,
+        expected_sha256,
+        output,
+        max_input_bytes,
+        max_entries,
+    } = command_line;
+    let mut plan = arguments
+        .validate()
+        .map_err(|error| CliError::invalid_argument(error, Surface::CliExtract))?;
+    if plan.metadata_only && !(json || plan.resource_manifest) {
+        return Err(CliError::invalid_input(
+            "--metadata-only requires --json or --resources manifest",
+        ));
+    }
+    plan.options.max_entries = max_entries.map(|n| n.as_usize());
+    let max_input_bytes = max_input_bytes.as_usize();
+    let parsed_url = plan.base_url();
+    // One byte past the limit detects oversized input.
+    let read_limit = max_input_bytes.saturating_add(1);
+    let raw_bytes = match input.as_deref() {
+        None => read_bounded_stdin(read_limit)?,
+        Some(p) if p == std::path::Path::new("-") => read_bounded_stdin(read_limit)?,
+        Some(path) => {
+            let file = std::fs::File::open(path).map_err(|e| CliError::runtime("io_error", e))?;
+            let mut buf = Vec::new();
+            file.take(read_limit as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| CliError::runtime("io_error", e))?;
+            buf
+        }
+    };
+    if raw_bytes.len() > max_input_bytes {
+        return Err(CliError::response_too_large(format!(
+            "input exceeded {max_input_bytes} byte limit"
+        )));
+    }
+
+    let input_ext = input
+        .as_deref()
+        .and_then(|p| (p != Path::new("-")).then(|| p.extension().and_then(|e| e.to_str())))
+        .flatten()
+        .map(|s| s.to_ascii_lowercase());
+    fetch::verify_input_digest(&raw_bytes, expected_sha256.as_ref())
+        .map_err(CliError::from_fetch)?;
+    let initial_content_type = plan.content_type.clone().unwrap_or_else(|| {
+        fetch::infer_offline_content_type_for_bytes(
+            input_ext.as_deref(),
+            parsed_url.path(),
+            &raw_bytes,
+        )
+        .to_string()
+    });
+
+    let start = std::time::Instant::now();
+    let manifest_offset = if plan.metadata_only && !json {
+        std::mem::take(&mut plan.options.offset)
+    } else {
+        0
+    };
+
+    Ok(PreparedExtract {
+        config,
+        plan,
+        output,
+        raw_bytes,
+        parsed_url,
+        initial_content_type,
+        manifest_offset,
+        start,
+        quiet,
+        json,
+    })
+}
+
+async fn run_pdf_extract(prepared: PreparedExtract) -> Result<ExitCode, CliError> {
+    let offline = fetch::extract_offline_bytes(
+        &prepared.raw_bytes,
+        &prepared.parsed_url,
+        prepared.initial_content_type.clone(),
+        &prepared.plan.options,
+        prepared.plan.resource_manifest,
+        prepared.config.pdf_worker_executable.as_deref(),
+    )
+    .await;
+    finish_extract(&prepared, offline)
+}
+
+fn finish_extract(
+    prepared: &PreparedExtract,
+    offline: std::result::Result<fetch::OfflineExtractResult, fetch::OfflineExtractError>,
+) -> Result<ExitCode, CliError> {
+    let PreparedExtract {
+        config,
+        plan,
+        output,
+        raw_bytes,
+        initial_content_type,
+        manifest_offset,
+        start,
+        quiet,
+        json,
+        ..
+    } = prepared;
+    let quiet = *quiet;
+    let json = *json;
+    let metadata_only = plan.metadata_only;
+    let extract_opts = &plan.options;
+    let raw_byte_len = raw_bytes.len() as u64;
+    let input_is_pdf = initial_content_type.to_ascii_lowercase().contains("pdf");
+
+    let offline = match offline {
+        Ok(res) => res,
+        Err(err) => {
+            let timing_ms = start.elapsed().as_millis() as u64;
+            let (error_kind, detail) = match &err {
+                fetch::OfflineExtractError::UnsupportedContent(msg) => {
+                    ("unsupported_content", msg.clone())
+                }
+                fetch::OfflineExtractError::Extract(e) => (
+                    if input_is_pdf {
+                        "pdf_extract_error"
+                    } else {
+                        "extract_error"
+                    },
+                    e.to_string(),
+                ),
+            };
+            pleb::stats::record_event(
+                &config.state_dir,
+                pleb::stats::StatsEvent::Extract {
+                    surface: CallerSurface::Cli,
+                    ok: false,
+                    pdf: input_is_pdf,
+                    error_kind: Some(error_kind.to_string()),
+                    raw_bytes: raw_byte_len,
+                    output_bytes: 0,
+                    timing_ms,
+                },
+            );
+            pleb::stats::record_extract_failure(
+                &config.state_dir,
+                CallerSurface::Cli,
+                error_kind,
+                plan.url.as_ref().map(url::Url::as_str),
+                &detail,
+                timing_ms,
+            );
+            return Err(match err {
+                fetch::OfflineExtractError::UnsupportedContent(message) => CliError {
+                    message,
+                    kind: "unsupported_content_type",
+                    hint: None,
+                    block_reason: None,
+                    exit_code: 5,
+                },
+                fetch::OfflineExtractError::Extract(e) => CliError::runtime("extract_error", e),
+            });
+        }
+    };
+    let fetch::OfflineExtractResult {
+        document: mut doc,
+        content_type,
+        content_outcome,
+        acquired_sha256,
+    } = offline;
+    let timing_ms = start.elapsed().as_millis() as u64;
+    if metadata_only && !json {
+        (doc.content, doc.truncated, doc.next_offset) = plain_manifest(
+            &mut doc.title,
+            Some(&content_type),
+            &doc.resources,
+            extract_opts.scope,
+            *manifest_offset,
+            extract_opts.max_bytes,
+        );
+        doc.feed_ends = None;
+    }
+    let content_bytes = doc.content.len();
+    pleb::stats::record_event(
+        &config.state_dir,
+        pleb::stats::StatsEvent::Extract {
+            surface: CallerSurface::Cli,
+            ok: true,
+            pdf: input_is_pdf || content_type.to_ascii_lowercase().contains("pdf"),
+            error_kind: None,
+            raw_bytes: raw_byte_len,
+            output_bytes: content_bytes as u64,
+            timing_ms,
+        },
+    );
+
+    if json {
+        let payload = ExtractOutput {
+            url: plan.url.as_ref().map(url::Url::as_str),
+            content_type: &content_type,
+            title: doc.title.as_deref(),
+            author: doc.author.as_deref(),
+            published_date: doc.published_date.as_deref(),
+            content: (!metadata_only).then_some(doc.content.as_str()),
+            content_bytes,
+            content_outcome,
+            acquired_sha256: &acquired_sha256,
+            truncated: doc.truncated,
+            next_offset: doc.next_offset,
+            timing_ms,
+            focus_outcome: doc.focus_outcome,
+            focus_section: doc.focus_section.as_deref(),
+            find_result: doc.find_result.as_ref(),
+            warning: doc.warning.as_deref(),
+            resources: &doc.resources,
+            sections: &doc.section_matches,
+            ui_gates: &doc.ui_gates,
+        };
+        let encoded = serde_json::to_string(&payload)
+            .map_err(|e| CliError::runtime("serialization_error", e))?;
+        if let Some(ref path) = output {
+            write_file_atomic(path, format!("{encoded}\n").as_bytes())
+                .map_err(|e| CliError::runtime("io_error", e))?;
+        } else {
+            println!("{encoded}");
+        }
+    } else {
+        if !quiet {
+            let stderr_is_tty = std::io::stderr().is_terminal();
+            let mut block = String::new();
+            let mut push_line = |line: &str| {
+                block.push_str(&format_terminal_stderr_line(line, stderr_is_tty));
+                block.push('\n');
+            };
+            if let Some(title) = doc.title.as_ref().filter(|_| !metadata_only) {
+                push_line(&format!("Title: {title}"));
+            }
+            if let Some(ref find) = doc.find_result {
+                push_line(&find_result_cue(find));
+            }
+            if let Some(provenance) = pleb::extract::format_provenance_line(
+                doc.published_date.as_deref(),
+                doc.author.as_deref(),
+            ) {
+                push_line(&provenance);
+            }
+            if !metadata_only {
+                if let Some(cue) = extract_opts.sections_cue(
+                    doc.pre_slice_sections.as_ref(),
+                    &doc.content,
+                    Surface::CliExtract,
+                ) {
+                    push_line(&cue);
+                }
+            }
+            if !plan.resource_manifest {
+                if let Some(cue) = fetch::format_resource_cue(&doc.resources, Surface::CliExtract) {
+                    push_line(&cue);
+                }
+            }
+            if let Some(cue) = pleb::extract::format_ui_gates_cue(
+                &doc.ui_gates,
+                InDomRescue::for_document(extract_opts.format, extract_opts.scope, false),
+                Surface::CliExtract,
+            ) {
+                push_line(&cue);
+            }
+            if doc.feed_ends.is_some() {
+                if let Some(cue) = feed_cue(content_bytes, doc.truncated, extract_opts.max_entries)
+                {
+                    push_line(&cue);
+                }
+            }
+            if let Some(ref warning) = doc.warning {
+                push_line(&format!("Warning: {warning}"));
+            }
+            if metadata_only {
+                push_line(&format!("Truncated: {}", doc.truncated));
+            }
+            if let Some(next_offset) = doc.next_offset {
+                push_line(&format!("Next-Offset: {next_offset}"));
+            }
+            push_line(&format!("Bytes: {content_bytes} | Time: {timing_ms}ms"));
+            block.push('\n');
+            eprint!("{block}");
+        }
+        if let Some(ref path) = output {
+            write_file_atomic(path, doc.content.as_bytes())
+                .map_err(|e| CliError::runtime("io_error", e))?;
+        } else {
+            write_terminal_stdout(&doc.content);
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
 }
 
 fn build_stats_query(
@@ -2336,5 +2446,94 @@ mod tests {
         s.limit_content(79, true);
         assert!(s.truncated);
         assert!(s.content_bytes <= 79);
+    }
+
+    #[test]
+    fn runtime_sizing_selects_multi_thread_only_for_concurrent_commands() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
+        assert!(needs_multi_thread_runtime(&parse(&[
+            "pleb", "daemon", "run"
+        ])));
+        assert!(needs_multi_thread_runtime(&parse(&["pleb", "mcp"])));
+        assert!(needs_multi_thread_runtime(&parse(&[
+            "pleb",
+            "crawl",
+            "https://example.com"
+        ])));
+        assert!(needs_multi_thread_runtime(&parse(&[
+            "pleb",
+            "map",
+            "https://example.com"
+        ])));
+        assert!(needs_multi_thread_runtime(&parse(&[
+            "pleb",
+            "fetch",
+            "https://a.example",
+            "https://b.example"
+        ])));
+        assert!(needs_multi_thread_runtime(&parse(&["pleb", "fetch", "-"])));
+
+        assert!(!needs_multi_thread_runtime(&parse(&[
+            "pleb",
+            "fetch",
+            "https://example.com"
+        ])));
+        assert!(!needs_multi_thread_runtime(&parse(&["pleb", "status"])));
+        assert!(!needs_multi_thread_runtime(&parse(&[
+            "pleb", "daemon", "status"
+        ])));
+        assert!(!needs_multi_thread_runtime(&parse(&[
+            "pleb", "daemon", "stop"
+        ])));
+        assert!(!needs_multi_thread_runtime(&parse(&[
+            "pleb", "session", "clear"
+        ])));
+        assert!(!needs_multi_thread_runtime(&parse(&[
+            "pleb", "search", "rust"
+        ])));
+        assert!(!needs_multi_thread_runtime(&parse(&[
+            "pleb",
+            "stats",
+            "--refresh"
+        ])));
+        assert!(!needs_multi_thread_runtime(&parse(&[
+            "pleb",
+            "evidence",
+            "capture",
+            "col",
+            "https://example.com"
+        ])));
+    }
+
+    #[test]
+    fn sync_offline_extract_handles_non_pdf_and_defers_verified_pdf() {
+        let url = url::Url::parse("https://example.com/doc").unwrap();
+        let opts = pleb::extract::ExtractOptions::default();
+
+        let html = b"<html><body><main><h1>Hi</h1><p>Sync path body.</p></main></body></html>";
+        let Ok(sync_res) = fetch::try_extract_offline_bytes_sync(
+            html,
+            &url,
+            "text/html".to_string(),
+            &opts,
+            false,
+        )
+        .expect("HTML must resolve synchronously") else {
+            panic!("HTML extraction must succeed");
+        };
+        assert!(sync_res.document.content.contains("Sync path body."));
+
+        let pdf = b"%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF\n";
+        assert!(
+            fetch::try_extract_offline_bytes_sync(
+                pdf,
+                &url,
+                "application/pdf".to_string(),
+                &opts,
+                false,
+            )
+            .is_none(),
+            "verified PDF must defer to the supervised async worker"
+        );
     }
 }

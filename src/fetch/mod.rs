@@ -451,6 +451,141 @@ pub async fn extract_offline_utf8(
     .await
 }
 
+/// Run the canonical §5.1 offline extraction pipeline synchronously when the payload is not a PDF.
+///
+/// Returns `None` when the payload is a verified PDF that requires the supervised async worker.
+pub fn try_extract_offline_bytes_sync(
+    raw_bytes: &[u8],
+    parsed_url: &url::Url,
+    initial_content_type: String,
+    extract_opts: &ExtractOptions,
+    include_resource_manifest: bool,
+) -> Option<std::result::Result<OfflineExtractResult, OfflineExtractError>> {
+    debug_assert!(
+        extract_opts.validate_projection().is_ok(),
+        "unvalidated projection"
+    );
+    let (content_type, is_pdf, acquired_sha256) =
+        prepare_offline_extract(raw_bytes, parsed_url, initial_content_type);
+    if is_pdf {
+        return None;
+    }
+    Some(extract_offline_non_pdf_inner(
+        raw_bytes,
+        None,
+        parsed_url,
+        content_type,
+        acquired_sha256,
+        extract_opts,
+        include_resource_manifest,
+    ))
+}
+
+fn prepare_offline_extract(
+    raw_bytes: &[u8],
+    parsed_url: &url::Url,
+    initial_content_type: String,
+) -> (String, bool, String) {
+    let mut content_type = initial_content_type;
+    let declared_html = matches!(
+        extract::extract_mime(Some(&content_type)).as_deref(),
+        Some("text/html" | "application/xhtml+xml")
+    );
+    let sniffed_html = extract::has_positive_html_prefix(raw_bytes, Some(&content_type));
+    if sniffed_html && !declared_html {
+        content_type = extract::html_content_type(Some(&content_type));
+    }
+    let is_pdf = !declared_html
+        && !sniffed_html
+        && extract::is_verified_pdf_payload(Some(&content_type), parsed_url.path(), raw_bytes);
+    let acquired_sha256 = sha256_hex(raw_bytes);
+    (content_type, is_pdf, acquired_sha256)
+}
+
+fn finalize_offline_extract(
+    mut document: extract::ExtractedDocument,
+    content_type: String,
+    content_outcome: ContentOutcome,
+    acquired_sha256: String,
+) -> OfflineExtractResult {
+    document.finalize_find_provenance(
+        acquired_sha256.clone(),
+        content_outcome == ContentOutcome::Complete,
+    );
+    document.finalize_focus_provenance(content_outcome == ContentOutcome::Complete);
+    OfflineExtractResult {
+        document,
+        content_type,
+        content_outcome,
+        acquired_sha256,
+    }
+}
+
+fn extract_offline_non_pdf_inner(
+    raw_bytes: &[u8],
+    utf8_text: Option<&str>,
+    parsed_url: &url::Url,
+    content_type: String,
+    acquired_sha256: String,
+    extract_opts: &ExtractOptions,
+    include_resource_manifest: bool,
+) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
+    if let Some(detected_mime) =
+        extract::detect_binary_for_path(Some(&content_type), raw_bytes, parsed_url.path(), true)
+    {
+        return Err(OfflineExtractError::UnsupportedContent(format!(
+            "unsupported binary content ({}) in offline extract ({} bytes)",
+            detected_mime.as_deref().unwrap_or("binary"),
+            raw_bytes.len()
+        )));
+    }
+    let utf8_decoded = utf8_text.map(|text| text.strip_prefix('\u{FEFF}').unwrap_or(text));
+    let (draft, content_outcome) = if extract::is_html_content_type(Some(&content_type)) {
+        match utf8_decoded {
+            Some(decoded) => extract_offline_html_text_draft(
+                decoded,
+                parsed_url,
+                Some(&content_type),
+                extract_opts,
+            ),
+            None => {
+                extract_offline_html_draft(raw_bytes, parsed_url, Some(&content_type), extract_opts)
+            }
+        }
+        .map_err(OfflineExtractError::Extract)?
+    } else if let Some(decoded) = utf8_decoded {
+        (
+            extract::extract_document_parsed_draft(
+                decoded,
+                None,
+                parsed_url,
+                Some(&content_type),
+                extract_opts,
+            )
+            .map_err(OfflineExtractError::Extract)?,
+            ContentOutcome::Complete,
+        )
+    } else {
+        (
+            extract::extract_document_bytes_draft(
+                raw_bytes,
+                parsed_url,
+                Some(&content_type),
+                extract_opts,
+            )
+            .map_err(OfflineExtractError::Extract)?,
+            ContentOutcome::Complete,
+        )
+    };
+    let document = draft.finalize(extract_opts, include_resource_manifest);
+    Ok(finalize_offline_extract(
+        document,
+        content_type,
+        content_outcome,
+        acquired_sha256,
+    ))
+}
+
 async fn extract_offline_inner(
     raw_bytes: &[u8],
     utf8_text: Option<&str>,
@@ -464,21 +599,10 @@ async fn extract_offline_inner(
         extract_opts.validate_projection().is_ok(),
         "unvalidated projection"
     );
-    let mut content_type = initial_content_type;
-    let declared_html = matches!(
-        extract::extract_mime(Some(&content_type)).as_deref(),
-        Some("text/html" | "application/xhtml+xml")
-    );
-    let sniffed_html = extract::has_positive_html_prefix(raw_bytes, Some(&content_type));
-    if sniffed_html && !declared_html {
-        content_type = extract::html_content_type(Some(&content_type));
-    }
-    let acquired_sha256 = sha256_hex(raw_bytes);
+    let (content_type, is_pdf, acquired_sha256) =
+        prepare_offline_extract(raw_bytes, parsed_url, initial_content_type);
 
-    let (mut document, content_outcome) = if !declared_html
-        && !sniffed_html
-        && extract::is_verified_pdf_payload(Some(&content_type), parsed_url.path(), raw_bytes)
-    {
+    if is_pdf {
         let pdf_res =
             extract::pdf::extract_pdf_supervised(raw_bytes, extract_opts, pdf_worker_executable)
                 .await
@@ -489,76 +613,23 @@ async fn extract_offline_inner(
                 raw_bytes.len()
             ))
                 })?;
-        (pdf_res.document, pdf_res.content_outcome)
-    } else {
-        if let Some(detected_mime) =
-            extract::detect_binary_for_path(Some(&content_type), raw_bytes, parsed_url.path(), true)
-        {
-            return Err(OfflineExtractError::UnsupportedContent(format!(
-                "unsupported binary content ({}) in offline extract ({} bytes)",
-                detected_mime.as_deref().unwrap_or("binary"),
-                raw_bytes.len()
-            )));
-        }
-        let utf8_decoded = utf8_text.map(|text| text.strip_prefix('\u{FEFF}').unwrap_or(text));
-        let (draft, content_outcome) = if extract::is_html_content_type(Some(&content_type)) {
-            match utf8_decoded {
-                Some(decoded) => extract_offline_html_text_draft(
-                    decoded,
-                    parsed_url,
-                    Some(&content_type),
-                    extract_opts,
-                ),
-                None => extract_offline_html_draft(
-                    raw_bytes,
-                    parsed_url,
-                    Some(&content_type),
-                    extract_opts,
-                ),
-            }
-            .map_err(OfflineExtractError::Extract)?
-        } else if let Some(decoded) = utf8_decoded {
-            (
-                extract::extract_document_parsed_draft(
-                    decoded,
-                    None,
-                    parsed_url,
-                    Some(&content_type),
-                    extract_opts,
-                )
-                .map_err(OfflineExtractError::Extract)?,
-                ContentOutcome::Complete,
-            )
-        } else {
-            (
-                extract::extract_document_bytes_draft(
-                    raw_bytes,
-                    parsed_url,
-                    Some(&content_type),
-                    extract_opts,
-                )
-                .map_err(OfflineExtractError::Extract)?,
-                ContentOutcome::Complete,
-            )
-        };
-        (
-            draft.finalize(extract_opts, include_resource_manifest),
-            content_outcome,
-        )
-    };
+        return Ok(finalize_offline_extract(
+            pdf_res.document,
+            content_type,
+            pdf_res.content_outcome,
+            acquired_sha256,
+        ));
+    }
 
-    document.finalize_find_provenance(
-        acquired_sha256.clone(),
-        content_outcome == ContentOutcome::Complete,
-    );
-    document.finalize_focus_provenance(content_outcome == ContentOutcome::Complete);
-
-    Ok(OfflineExtractResult {
-        document,
+    extract_offline_non_pdf_inner(
+        raw_bytes,
+        utf8_text,
+        parsed_url,
         content_type,
-        content_outcome,
         acquired_sha256,
-    })
+        extract_opts,
+        include_resource_manifest,
+    )
 }
 
 /// Check a pinned local file or stdin buffer before projecting or storing it.
