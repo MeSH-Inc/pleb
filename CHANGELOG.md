@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.0.0-rc.10] - 2026-12-19
+
+The tenth release candidate cuts over structured MCP (`2025-06-18+`) to a single non-redundant output shape by default while retiring the `compact` flag and seven duplicate schemas, adds a 180-second local `search-cache/` plus warm `daemon.sock` `SearchHttp` pooling (`PROTOCOL_VERSION = 7`), extracts static PDF `/Annots` text and `/AcroForm` field values inside the sandboxed worker, enriches `--outline` inline for JSON, NDJSON, CSV/TSV, and feeds, unifies `FetchError` recovery advice across CLI and MCP, and speeds up offline CLI startup, storage walks, and HTML DOM metadata scans.
+
 ### Added
 
 - **Local 180 s search cache & daemon `SearchHttp` warm pool (`PROTOCOL_VERSION = 7`)**: Added a bounded 180-second local disk search cache (`<state_dir>/search-cache/`, `0o700` directory, `0o600` atomic `O_NOFOLLOW` entries, 256-entry / 8 MiB / 512 KiB caps) keyed by SHA-256 over query, options, endpoints, active credential fingerprints, and Exa search type. Bypassed via `--no-cache` (`no_cache` on MCP), `PLEB_NO_SEARCH_CACHE=1`, or authenticated sessions; cleared by `pleb session clear`; surfaced via `cached: true`, stderr `| Cached: true`, and `pleb stats` (`queries.cached` and `storage.search_cache_entries` / `search_cache_bytes`). Bumped `daemon.sock` IPC to `PROTOCOL_VERSION = 7` with a narrow `SearchHttp` request backed by a lazy warm HTTP/1.1 connection pool (no Cronet slot spinup, strict same-origin redirect enforcement, redacted debug formatting).
