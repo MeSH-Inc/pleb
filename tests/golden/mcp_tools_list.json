@@ -315,6 +315,10 @@
           ],
           "type": "string"
         },
+        "no_cache": {
+          "description": "Skip the search cache.",
+          "type": "boolean"
+        },
         "provider": {
           "default": "auto",
           "description": "Search provider.",

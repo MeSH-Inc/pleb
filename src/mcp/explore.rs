@@ -126,6 +126,9 @@ async fn read_search_results(
             json!(response.collapsed_duplicates),
         );
     }
+    if response.cached {
+        extra.insert("cached".into(), json!(true));
+    }
     format_mcp_batch_with_envelope(budget, items, true, Some(&extra))
 }
 

@@ -14,7 +14,8 @@ use tokio::task::JoinSet;
 use super::protocol::{
     lock_path, read_bounded_line, socket_path, storage_key, write_frame, DaemonRequest,
     DaemonResponseHeader, DigestBufferMetadata, BUILD_ID, MAX_DIGEST_ENTRY_BYTES,
-    MAX_DIGEST_META_BYTES, MAX_HEADER_LINE_BYTES, PROTOCOL_VERSION,
+    MAX_DIGEST_META_BYTES, MAX_FRAME_BODY_BYTES, MAX_HEADER_LINE_BYTES, MAX_SEARCH_HEADER_COUNT,
+    MAX_SEARCH_REQUEST_BODY_BYTES, PROTOCOL_VERSION,
 };
 use crate::context::{ensure_cache_dir_tag, ensure_private_dir};
 use crate::transport::cef::{cef_startup_failure_kind, CefRenderOptions, CefRenderer};
@@ -237,6 +238,29 @@ struct ProxySlot {
     cef: Arc<CefRenderer>,
     in_flight: Arc<AtomicUsize>,
     last_used: Mutex<Instant>,
+}
+
+#[derive(Default)]
+struct SearchHttpPool {
+    client: Mutex<Option<crate::transport::http1::Http1Client>>,
+}
+
+impl SearchHttpPool {
+    fn get_or_init(&self) -> Result<crate::transport::http1::Http1Client> {
+        let mut guard = self
+            .client
+            .lock()
+            .map_err(|_| anyhow::anyhow!("search HTTP pool lock poisoned"))?;
+        if let Some(ref client) = *guard {
+            return Ok(client.clone());
+        }
+        let client = crate::context::build_search_http_client(
+            Duration::from_secs(30),
+            crate::transport::ProxyPolicy::Direct,
+        )?;
+        *guard = Some(client.clone());
+        Ok(client)
+    }
 }
 
 #[derive(Default)]
@@ -496,6 +520,7 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
     crate::daemon::record_startup_executable_identity();
     let started_at = Instant::now();
     let pool = Arc::new(SlotPool::default());
+    let search_pool = Arc::new(SearchHttpPool::default());
     let digest_buffer = Arc::new(DigestBuffer::default());
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let active_requests = Arc::new(AtomicUsize::new(0));
@@ -565,6 +590,7 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                         };
                         let state_dir_c = state_dir.clone();
                         let pool_c = Arc::clone(&pool);
+                        let search_pool_c = Arc::clone(&search_pool);
                         let digest_buffer_c = Arc::clone(&digest_buffer);
                         let active_c = Arc::clone(&active_requests);
                         let served_c = Arc::clone(&requests_served);
@@ -576,6 +602,7 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                                 stream,
                                 state_dir_c,
                                 pool_c,
+                                search_pool_c,
                                 digest_buffer_c,
                                 active_c,
                                 served_c,
@@ -641,6 +668,7 @@ async fn handle_connection(
     stream: UnixStream,
     state_dir: PathBuf,
     pool: Arc<SlotPool>,
+    search_pool: Arc<SearchHttpPool>,
     digest_buffer: Arc<DigestBuffer>,
     active_requests: Arc<AtomicUsize>,
     requests_served: Arc<AtomicU64>,
@@ -1044,6 +1072,212 @@ async fn handle_connection(
                         None,
                     );
                     let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                }
+            }
+            Ok(())
+        }
+        DaemonRequest::SearchHttp {
+            method,
+            url,
+            headers,
+            body_bytes,
+            timeout_ms,
+            max_body_bytes,
+            expected_protocol_version,
+            expected_build_id,
+        } => {
+            if is_version_mismatch(expected_protocol_version, expected_build_id.as_deref()) {
+                let hdr = version_mismatch_header(&active_requests, started_at);
+                let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                return Ok(());
+            }
+            if !matches!(method.as_str(), "GET" | "POST")
+                || headers.len() > MAX_SEARCH_HEADER_COUNT
+                || body_bytes > MAX_SEARCH_REQUEST_BODY_BYTES
+                || max_body_bytes == 0
+                || max_body_bytes > MAX_FRAME_BODY_BYTES
+            {
+                let hdr = DaemonResponseHeader::err(
+                    "invalid search HTTP daemon request",
+                    Some(TransportErrorKind::ProtocolMismatch),
+                    None,
+                );
+                let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                return Ok(());
+            }
+            let Ok(parsed_url) = url::Url::parse(&url) else {
+                let hdr = DaemonResponseHeader::err(
+                    "invalid search HTTP URL",
+                    Some(TransportErrorKind::ProtocolMismatch),
+                    None,
+                );
+                let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                return Ok(());
+            };
+            if !matches!(parsed_url.scheme(), "http" | "https") {
+                let hdr = DaemonResponseHeader::err(
+                    "unsupported search HTTP URL scheme",
+                    Some(TransportErrorKind::ProtocolMismatch),
+                    None,
+                );
+                let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                return Ok(());
+            }
+            let mut req_body = vec![0u8; body_bytes];
+            if body_bytes > 0 {
+                match tokio::time::timeout(HEADER_READ_TIMEOUT, reader.read_exact(&mut req_body))
+                    .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        let hdr = DaemonResponseHeader::err(
+                            format!("failed reading search HTTP body: {err}"),
+                            Some(TransportErrorKind::ProtocolMismatch),
+                            None,
+                        );
+                        let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        let hdr = DaemonResponseHeader::err(
+                            "timed out reading search HTTP body",
+                            Some(TransportErrorKind::Timeout),
+                            None,
+                        );
+                        let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                        return Ok(());
+                    }
+                }
+            }
+
+            requests_served.fetch_add(1, Ordering::Relaxed);
+            let _active = ActiveRequestGuard::new(active_requests, idle_notify);
+            let timeout = Duration::from_millis(timeout_ms.max(1));
+            let client = match search_pool.get_or_init() {
+                Ok(client) => client,
+                Err(err) => {
+                    let hdr = DaemonResponseHeader::err(
+                        format!("failed to initialize search HTTP pool: {err}"),
+                        Some(TransportErrorKind::Network),
+                        None,
+                    );
+                    let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                    return Ok(());
+                }
+            };
+
+            let mut req_builder = if method == "POST" {
+                client.post(&url)
+            } else {
+                client.get(&url)
+            };
+            req_builder = req_builder.timeout(timeout);
+            for (name, value) in headers {
+                req_builder = req_builder.header(name, value);
+            }
+            if !req_body.is_empty() {
+                req_builder = req_builder.body(req_body);
+            }
+
+            let exec_fut = async {
+                use crate::transport::http1::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
+                let mut resp = req_builder.send().await.map_err(|err| {
+                    let err = anyhow::Error::new(err.without_url());
+                    if let Some(redir) = err
+                        .chain()
+                        .find_map(|c| c.downcast_ref::<crate::context::SearchRedirectError>())
+                    {
+                        return (TransportErrorKind::RedirectBlocked, redir.to_string(), None);
+                    }
+                    (TransportErrorKind::Network, err.to_string(), None)
+                })?;
+
+                let status_code = resp.status().as_u16();
+                let content_type = resp
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let mut response_headers = Vec::new();
+                for name in [
+                    RETRY_AFTER,
+                    "x-ratelimit-limit",
+                    "x-ratelimit-remaining",
+                    "x-ratelimit-reset",
+                ] {
+                    if let Some(val) = resp.headers().get(name).and_then(|v| v.to_str().ok()) {
+                        response_headers.push((name.to_string(), val.to_string()));
+                    }
+                }
+
+                let body = if resp.status().is_success() {
+                    let is_encoded =
+                        crate::transport::encoding::parse_content_encodings(resp.headers())
+                            .ok()
+                            .flatten()
+                            .is_some();
+                    if !is_encoded
+                        && resp
+                            .headers()
+                            .get(CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                            .is_some_and(|len| len > max_body_bytes as u64)
+                    {
+                        return Err((
+                            TransportErrorKind::ResponseTooLarge,
+                            format!("search response exceeded {max_body_bytes} byte limit"),
+                            Some(max_body_bytes),
+                        ));
+                    }
+                    crate::transport::encoding::read_http1_body_bounded(&mut resp, max_body_bytes)
+                        .await
+                        .map_err(|err| match err {
+                            crate::transport::encoding::BodyReadError::TooLarge { .. } => (
+                                TransportErrorKind::ResponseTooLarge,
+                                format!("search response exceeded {max_body_bytes} byte limit"),
+                                Some(max_body_bytes),
+                            ),
+                            crate::transport::encoding::BodyReadError::Transport(err) => (
+                                TransportErrorKind::Network,
+                                err.without_url().to_string(),
+                                None,
+                            ),
+                            crate::transport::encoding::BodyReadError::Decode(msg)
+                            | crate::transport::encoding::BodyReadError::UnsupportedEncoding(
+                                msg,
+                            ) => (TransportErrorKind::Network, msg, None),
+                        })?
+                } else if status_code == 400 {
+                    crate::transport::encoding::read_http1_body_bounded(&mut resp, 8 * 1024)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                Ok((status_code, content_type, response_headers, body))
+            };
+
+            tokio::select! {
+                biased;
+                _ = wait_for_client_disconnect(&mut reader) => {
+                    return Ok(());
+                }
+                res = exec_fut => {
+                    match res {
+                        Ok((status_code, content_type, response_headers, body)) => {
+                            let mut hdr = DaemonResponseHeader::ok_empty();
+                            hdr.status_code = Some(status_code);
+                            hdr.content_type = content_type;
+                            hdr.response_headers = response_headers;
+                            hdr.body_bytes = body.len();
+                            let _ = write_frame(&mut write_half, &hdr, &body).await;
+                        }
+                        Err((kind, msg, limit)) => {
+                            let hdr = DaemonResponseHeader::err(msg, Some(kind), limit);
+                            let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                        }
+                    }
                 }
             }
             Ok(())

@@ -447,6 +447,7 @@ async fn adversarial_concurrent_brave_burst_spills_over_atomically_to_tavily() {
         read_results: false,
         extra_snippets: false,
         budget: Default::default(),
+        no_cache: true,
     };
 
     let (res1, res2) = tokio::join!(
@@ -524,6 +525,7 @@ async fn adversarial_federated_partial_failure_dedup_and_deterministic_tie_break
         read_results: false,
         extra_snippets: true,
         budget: Default::default(),
+        no_cache: false,
     };
 
     let resp = search_with_endpoints(&ctx, "federated test", &opts, &endpoints)

@@ -39,4 +39,4 @@ When `search_onboarding.state` is `pending`, ask once whether to skip (keyless D
 
 For exact, semantic and federated search see `pleb search -h` (BRAVE_API_KEY, TAVILY_API_KEY, SERPER_API_KEY, EXA_API_KEY, FIRECRAWL_API_KEY, SEARXNG_URL). Inspect `pleb auth status`, `pleb auth budget` or `pleb stats` before `pleb auth set`, `pleb auth remove` or `init-web-bot-auth`. Check Keychain or credentials.enc (`PLEB_NO_KEYCHAIN=1`).
 
-Compare `pleb skill print` and refresh managed copies with `pleb skill install`. Diagnose daemon.sock (protocol_version: 6), page_cache (page-cache/) and CEF v6-meta with status. Check PLEB_DAEMON_EXECUTABLE, PLEB_CEF_RENDERER and PLEB_NO_HOME_CEF if mismatched.
+Compare `pleb skill print` and refresh managed copies with `pleb skill install`. Diagnose daemon.sock (protocol_version: 7), page_cache (page-cache/), search-cache/ (180s TTL; --no-cache / PLEB_NO_SEARCH_CACHE=1) and CEF v6-meta with status. Check PLEB_DAEMON_EXECUTABLE, PLEB_CEF_RENDERER and PLEB_NO_HOME_CEF if mismatched.

@@ -857,6 +857,10 @@ pub fn reset_stats(
 pub struct StorageFootprint {
     pub page_cache_entries: usize,
     pub page_cache_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub search_cache_entries: usize,
+    #[serde(default, skip_serializing_if = "super::model::is_zero")]
+    pub search_cache_bytes: u64,
     pub evidence_bytes: u64,
     pub artifacts_bytes: u64,
     pub cef_cache_bytes: u64,
@@ -1144,6 +1148,40 @@ fn page_cache_footprint(cache_dir: &Path) -> (usize, u64) {
     (count, dir_bytes.max(logical_plebcache_bytes))
 }
 
+fn search_cache_footprint(cache_dir: &Path) -> (usize, u64) {
+    let Ok(meta) = std::fs::symlink_metadata(cache_dir) else {
+        return (0, 0);
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return (0, 0);
+    }
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        bytes = bytes.saturating_add(allocated_file_bytes(&meta));
+        let file_name = entry.file_name();
+        if Path::new(&file_name).extension().and_then(|e| e.to_str()) == Some("json") {
+            count += 1;
+        }
+    }
+    (count, bytes)
+}
+
 /// Scans `<state_dir>` without following symlinks to report disk footprint per subsystem.
 pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
     if !state_dir.exists() {
@@ -1151,6 +1189,8 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
     }
     let (page_cache_entries, page_cache_bytes) =
         page_cache_footprint(&state_dir.join("page-cache"));
+    let (search_cache_entries, search_cache_bytes) =
+        search_cache_footprint(&state_dir.join("search-cache"));
     let evidence_bytes = dir_size_bounded(&state_dir.join("evidence"), 0);
     let artifacts_bytes = dir_size_bounded(&state_dir.join("artifacts"), 0);
     let cef_cache_bytes = dir_size_bounded(&state_dir.join("cef-cache"), 0);
@@ -1167,6 +1207,7 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
                 name.to_str(),
                 Some(
                     "page-cache"
+                        | "search-cache"
                         | "evidence"
                         | "artifacts"
                         | "cef-cache"
@@ -1182,6 +1223,7 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
     }
 
     let total_bytes = page_cache_bytes
+        .saturating_add(search_cache_bytes)
         .saturating_add(evidence_bytes)
         .saturating_add(artifacts_bytes)
         .saturating_add(cef_cache_bytes)
@@ -1192,6 +1234,8 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
     StorageFootprint {
         page_cache_entries,
         page_cache_bytes,
+        search_cache_entries,
+        search_cache_bytes,
         evidence_bytes,
         artifacts_bytes,
         cef_cache_bytes,

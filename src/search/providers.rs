@@ -1,8 +1,10 @@
 use crate::extract::html_tree::{has_ancestor_class, Html};
 use crate::transport::http1::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
-use crate::transport::http1::{Http1Client, Http1RequestBuilder};
+use crate::transport::http1::Http1Client;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::context::{RuntimeContext, SearchRedirectError};
@@ -61,11 +63,179 @@ impl ProviderSuccess {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum SearchHttpTransport {
+    Local(Http1Client),
+    #[cfg(unix)]
+    Daemon {
+        state_dir: PathBuf,
+        idle_timeout: Duration,
+        verbose: bool,
+        daemon_executable: Option<PathBuf>,
+    },
+}
+
+impl SearchHttpTransport {
+    pub(crate) fn from_context(ctx: &RuntimeContext) -> Result<Self> {
+        #[cfg(unix)]
+        if ctx.config.use_daemon && !ctx.config.proxy.is_active() && !ctx.is_authenticated() {
+            return Ok(Self::Daemon {
+                state_dir: ctx.config.state_dir.clone(),
+                idle_timeout: ctx.config.daemon_idle_timeout,
+                verbose: ctx.config.verbose,
+                daemon_executable: ctx.config.daemon_executable.clone(),
+            });
+        }
+        Ok(Self::Local(ctx.http_client()?))
+    }
+}
+
+pub(crate) struct SearchRequestSpec {
+    method: &'static str,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    timeout: Duration,
+}
+
+impl SearchRequestSpec {
+    fn get(url: impl Into<String>, timeout: Duration) -> Self {
+        Self {
+            method: "GET",
+            url: url.into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout,
+        }
+    }
+
+    fn post(url: impl Into<String>, timeout: Duration, body: Vec<u8>) -> Self {
+        Self {
+            method: "POST",
+            url: url.into(),
+            headers: Vec::new(),
+            body,
+            timeout,
+        }
+    }
+
+    fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
 pub(crate) async fn execute_provider_request(
+    transport: &SearchHttpTransport,
     provider: ConcreteProvider,
-    request: Http1RequestBuilder,
+    spec: SearchRequestSpec,
     now_secs: u64,
 ) -> Result<(String, Option<BudgetSnapshot>), ProviderFailure> {
+    let oversized = |status_code: Option<u16>| {
+        ProviderFailure::new(
+            status_code,
+            60,
+            format!(
+                "{} search response exceeded {MAX_SEARCH_RESPONSE_BYTES} byte limit",
+                provider.as_str()
+            ),
+        )
+    };
+
+    #[cfg(unix)]
+    if let SearchHttpTransport::Daemon {
+        state_dir,
+        idle_timeout,
+        verbose,
+        daemon_executable,
+    } = transport
+    {
+        let resp = crate::daemon::daemon_search_http(
+            state_dir,
+            spec.method,
+            &spec.url,
+            spec.headers,
+            &spec.body,
+            spec.timeout,
+            MAX_SEARCH_RESPONSE_BYTES,
+            *idle_timeout,
+            *verbose,
+            daemon_executable.as_deref(),
+        )
+        .await
+        .map_err(|err| {
+            if crate::transport::transport_error_kind(&err)
+                == Some(crate::transport::TransportErrorKind::ResponseTooLarge)
+            {
+                oversized(None)
+            } else {
+                ProviderFailure::new(
+                    None,
+                    60,
+                    format!("{} search request failed: {err}", provider.as_str()),
+                )
+            }
+        })?;
+
+        let status_code = resp.status_code;
+        let header = |needle: &str| {
+            resp.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(needle))
+                .map(|(_, v)| v.as_str())
+        };
+        if (200..300).contains(&status_code) {
+            let observed_budget = if provider == ConcreteProvider::Brave {
+                parse_brave_rate_headers(
+                    header("x-ratelimit-limit"),
+                    header("x-ratelimit-remaining"),
+                    header("x-ratelimit-reset"),
+                    now_secs,
+                )
+            } else {
+                None
+            };
+            let body = String::from_utf8(resp.body)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+            return Ok((body, observed_budget));
+        }
+
+        if status_code == 400 && reports_exhausted_credits(&String::from_utf8_lossy(&resp.body)) {
+            return Err(ProviderFailure::new(
+                Some(402),
+                86_400,
+                format!(
+                    "{} search credits exhausted (HTTP 400 naming credits or quota)",
+                    provider.as_str()
+                ),
+            ));
+        }
+        let content_type = resp.content_type.map(|s| s.to_ascii_lowercase());
+        return Err(classify_http_failure(
+            provider,
+            status_code,
+            header(RETRY_AFTER),
+            content_type.as_deref(),
+            now_secs,
+        ));
+    }
+
+    let SearchHttpTransport::Local(client) = transport else {
+        unreachable!("handled daemon branch above")
+    };
+    let mut request = if spec.method == "POST" {
+        client.post(&spec.url)
+    } else {
+        client.get(&spec.url)
+    };
+    request = request.timeout(spec.timeout);
+    for (name, value) in spec.headers {
+        request = request.header(name, value);
+    }
+    if !spec.body.is_empty() {
+        request = request.body(spec.body);
+    }
+
     let mut resp = request.send().await.map_err(|err| {
         let err = anyhow::Error::new(err.without_url());
         let detail = err
@@ -81,16 +251,6 @@ pub(crate) async fn execute_provider_request(
 
     let status = resp.status();
     let status_code = status.as_u16();
-    let oversized = || {
-        ProviderFailure::new(
-            Some(status_code),
-            60,
-            format!(
-                "{} search response exceeded {MAX_SEARCH_RESPONSE_BYTES} byte limit",
-                provider.as_str()
-            ),
-        )
-    };
     if status.is_success() {
         let observed_budget = if provider == ConcreteProvider::Brave {
             let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
@@ -114,7 +274,7 @@ pub(crate) async fn execute_provider_request(
                 .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
                 .is_some_and(|length| length > MAX_SEARCH_RESPONSE_BYTES as u64)
         {
-            return Err(oversized());
+            return Err(oversized(Some(status_code)));
         }
         let body = crate::transport::encoding::read_http1_body_bounded(
             &mut resp,
@@ -122,7 +282,9 @@ pub(crate) async fn execute_provider_request(
         )
         .await
         .map_err(|err| match err {
-            crate::transport::encoding::BodyReadError::TooLarge { .. } => oversized(),
+            crate::transport::encoding::BodyReadError::TooLarge { .. } => {
+                oversized(Some(status_code))
+            }
             crate::transport::encoding::BodyReadError::Transport(err) => ProviderFailure::new(
                 Some(status_code),
                 60,
@@ -299,7 +461,7 @@ fn parse_failure(provider: ConcreteProvider, err: anyhow::Error) -> ProviderFail
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_json_provider(
-    client: &Http1Client,
+    transport: &SearchHttpTransport,
     timeout: Duration,
     provider: ConcreteProvider,
     secret: &str,
@@ -313,7 +475,7 @@ pub(crate) async fn execute_json_provider(
 
     if provider == ConcreteProvider::Brave {
         return search_brave(
-            client,
+            transport,
             timeout,
             &endpoints.brave_url,
             &effective_query,
@@ -328,7 +490,7 @@ pub(crate) async fn execute_json_provider(
         ConcreteProvider::Brave => unreachable!("brave is dispatched above"),
         ConcreteProvider::Tavily => {
             search_tavily(
-                client,
+                transport,
                 timeout,
                 &endpoints.tavily_url,
                 raw_query,
@@ -342,7 +504,7 @@ pub(crate) async fn execute_json_provider(
         }
         ConcreteProvider::Serper => {
             search_serper(
-                client,
+                transport,
                 timeout,
                 &endpoints.serper_url,
                 &effective_query,
@@ -355,7 +517,7 @@ pub(crate) async fn execute_json_provider(
         }
         ConcreteProvider::Exa => {
             search_exa(
-                client,
+                transport,
                 timeout,
                 &endpoints.exa_url,
                 raw_query,
@@ -369,7 +531,7 @@ pub(crate) async fn execute_json_provider(
         }
         ConcreteProvider::Searxng => {
             return search_searxng(
-                client,
+                transport,
                 timeout,
                 secret,
                 &effective_query,
@@ -381,7 +543,7 @@ pub(crate) async fn execute_json_provider(
         }
         ConcreteProvider::Firecrawl => {
             search_firecrawl(
-                client,
+                transport,
                 timeout,
                 &endpoints.firecrawl_url,
                 &effective_query,
@@ -403,7 +565,7 @@ pub(crate) async fn execute_json_provider(
 
 #[allow(clippy::too_many_arguments)]
 async fn search_brave(
-    client: &Http1Client,
+    transport: &SearchHttpTransport,
     timeout: Duration,
     endpoint: &str,
     effective_query: &str,
@@ -422,13 +584,11 @@ async fn search_brave(
         url.push_str("&extra_snippets=true");
     }
 
-    let req = client
-        .get(&url)
-        .timeout(timeout)
+    let req = SearchRequestSpec::get(url, timeout)
         .header("X-Subscription-Token", api_key)
         .header("Accept", "application/json");
     let (body, observed_budget) =
-        execute_provider_request(ConcreteProvider::Brave, req, now_secs).await?;
+        execute_provider_request(transport, ConcreteProvider::Brave, req, now_secs).await?;
     let results = parse_brave_json(&body, limit, options.extra_snippets)
         .map_err(|err| parse_failure(ConcreteProvider::Brave, err))?;
     Ok(ProviderSuccess {
@@ -453,7 +613,7 @@ struct TavilyRequest<'a> {
 
 #[allow(clippy::too_many_arguments)]
 async fn search_tavily(
-    client: &Http1Client,
+    transport: &SearchHttpTransport,
     timeout: Duration,
     endpoint: &str,
     raw_query: &str,
@@ -481,14 +641,12 @@ async fn search_tavily(
 
     let body_bytes = serde_json::to_vec(&payload)
         .map_err(|err| parse_failure(ConcreteProvider::Tavily, err.into()))?;
-    let req = client
-        .post(endpoint)
-        .timeout(timeout)
+    let req = SearchRequestSpec::post(endpoint, timeout, body_bytes)
         .header("Authorization", format!("Bearer {api_key}"))
         .header("Accept", "application/json")
-        .header(CONTENT_TYPE, "application/json")
-        .body(body_bytes);
-    let (body, _) = execute_provider_request(ConcreteProvider::Tavily, req, now_secs).await?;
+        .header(CONTENT_TYPE, "application/json");
+    let (body, _) =
+        execute_provider_request(transport, ConcreteProvider::Tavily, req, now_secs).await?;
     parse_tavily_json(&body, limit, options.extra_snippets)
         .map_err(|err| parse_failure(ConcreteProvider::Tavily, err))
 }
@@ -503,7 +661,7 @@ struct SerperRequest<'a> {
 
 #[allow(clippy::too_many_arguments)]
 async fn search_serper(
-    client: &Http1Client,
+    transport: &SearchHttpTransport,
     timeout: Duration,
     endpoint: &str,
     effective_query: &str,
@@ -520,14 +678,12 @@ async fn search_serper(
 
     let body_bytes = serde_json::to_vec(&payload)
         .map_err(|err| parse_failure(ConcreteProvider::Serper, err.into()))?;
-    let req = client
-        .post(endpoint)
-        .timeout(timeout)
+    let req = SearchRequestSpec::post(endpoint, timeout, body_bytes)
         .header("X-API-KEY", api_key)
         .header("Accept", "application/json")
-        .header(CONTENT_TYPE, "application/json")
-        .body(body_bytes);
-    let (body, _) = execute_provider_request(ConcreteProvider::Serper, req, now_secs).await?;
+        .header(CONTENT_TYPE, "application/json");
+    let (body, _) =
+        execute_provider_request(transport, ConcreteProvider::Serper, req, now_secs).await?;
     parse_serper_json(&body, limit, options.extra_snippets)
         .map_err(|err| parse_failure(ConcreteProvider::Serper, err))
 }
@@ -576,7 +732,7 @@ pub(crate) fn exa_search_type() -> &'static str {
 
 #[allow(clippy::too_many_arguments)]
 async fn search_exa(
-    client: &Http1Client,
+    transport: &SearchHttpTransport,
     timeout: Duration,
     endpoint: &str,
     raw_query: &str,
@@ -606,14 +762,12 @@ async fn search_exa(
 
     let body_bytes = serde_json::to_vec(&payload)
         .map_err(|err| parse_failure(ConcreteProvider::Exa, err.into()))?;
-    let req = client
-        .post(endpoint)
-        .timeout(timeout)
+    let req = SearchRequestSpec::post(endpoint, timeout, body_bytes)
         .header("x-api-key", api_key)
         .header("Accept", "application/json")
-        .header(CONTENT_TYPE, "application/json")
-        .body(body_bytes);
-    let (body, _) = execute_provider_request(ConcreteProvider::Exa, req, now_secs).await?;
+        .header(CONTENT_TYPE, "application/json");
+    let (body, _) =
+        execute_provider_request(transport, ConcreteProvider::Exa, req, now_secs).await?;
     parse_exa_json(&body, limit, options.extra_snippets)
         .map_err(|err| parse_failure(ConcreteProvider::Exa, err))
 }
@@ -638,7 +792,7 @@ struct FirecrawlRequest<'a> {
 /// the base search credits (docs/34).
 #[allow(clippy::too_many_arguments)]
 async fn search_firecrawl(
-    client: &Http1Client,
+    transport: &SearchHttpTransport,
     timeout: Duration,
     endpoint: &str,
     effective_query: &str,
@@ -658,14 +812,12 @@ async fn search_firecrawl(
     };
     let body_bytes = serde_json::to_vec(&payload)
         .map_err(|err| parse_failure(ConcreteProvider::Firecrawl, err.into()))?;
-    let req = client
-        .post(endpoint)
-        .timeout(timeout)
+    let req = SearchRequestSpec::post(endpoint, timeout, body_bytes)
         .header("Authorization", format!("Bearer {api_key}"))
         .header("Accept", "application/json")
-        .header(CONTENT_TYPE, "application/json")
-        .body(body_bytes);
-    let (body, _) = execute_provider_request(ConcreteProvider::Firecrawl, req, now_secs).await?;
+        .header(CONTENT_TYPE, "application/json");
+    let (body, _) =
+        execute_provider_request(transport, ConcreteProvider::Firecrawl, req, now_secs).await?;
     parse_firecrawl_json(&body, limit)
         .map_err(|err| parse_failure(ConcreteProvider::Firecrawl, err))
 }
@@ -741,7 +893,7 @@ pub(crate) fn build_searxng_search_url(
 }
 
 async fn search_searxng(
-    client: &Http1Client,
+    transport: &SearchHttpTransport,
     timeout: Duration,
     base_url: &str,
     effective_query: &str,
@@ -750,11 +902,9 @@ async fn search_searxng(
     now_secs: u64,
 ) -> Result<ProviderSuccess, ProviderFailure> {
     let url = build_searxng_search_url(base_url, effective_query, options.freshness);
-    let req = client
-        .get(&url)
-        .timeout(timeout)
-        .header("Accept", "application/json");
-    let (body, _) = execute_provider_request(ConcreteProvider::Searxng, req, now_secs).await?;
+    let req = SearchRequestSpec::get(url, timeout).header("Accept", "application/json");
+    let (body, _) =
+        execute_provider_request(transport, ConcreteProvider::Searxng, req, now_secs).await?;
     let site = super::site_constraint(effective_query, options.site.as_deref());
     parse_searxng_json(&body, limit, site.as_deref(), options.read_results)
         .map_err(|err| parse_failure(ConcreteProvider::Searxng, err))

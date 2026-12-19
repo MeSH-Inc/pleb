@@ -10674,6 +10674,11 @@
             ],
             "type": "string"
           },
+          "no_cache": {
+            "default": false,
+            "description": "Skip the search cache.",
+            "type": "boolean"
+          },
           "provider": {
             "default": "auto",
             "description": "Search provider.",
@@ -10731,6 +10736,9 @@
           "$defs": {
             "SearchResponse": {
               "properties": {
+                "cached": {
+                  "const": true
+                },
                 "collapsed_duplicates": {
                   "minimum": 1,
                   "type": "integer"
@@ -11089,6 +11097,9 @@
             },
             "McpSearch": {
               "properties": {
+                "cached": {
+                  "const": true
+                },
                 "collapsed_duplicates": {
                   "minimum": 1,
                   "type": "integer"
@@ -11137,6 +11148,9 @@
             },
             "McpSearchRead": {
               "properties": {
+                "cached": {
+                  "const": true
+                },
                 "collapsed_duplicates": {
                   "minimum": 1,
                   "type": "integer"
@@ -11174,6 +11188,9 @@
             },
             "McpSearchUrls": {
               "properties": {
+                "cached": {
+                  "const": true
+                },
                 "collapsed_duplicates": {
                   "minimum": 1,
                   "type": "integer"

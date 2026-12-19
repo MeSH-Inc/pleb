@@ -495,6 +495,7 @@ fn daemon_capabilities_compatible(req: &DaemonRequest, hdr: &DaemonResponseHeade
             hdr.cef_policy_revision.as_deref()
                 == Some(crate::transport::cef::EXPECTED_POLICY_REVISION)
         }
+        DaemonRequest::SearchHttp { .. } => true,
         DaemonRequest::Ping
         | DaemonRequest::Shutdown { .. }
         | DaemonRequest::DigestLookup { .. }
@@ -809,6 +810,65 @@ pub async fn daemon_cef_render_with_executable(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DaemonSearchHttpResponse {
+    pub status_code: u16,
+    pub content_type: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn daemon_search_http(
+    state_dir: &Path,
+    method: &str,
+    url: &str,
+    headers: Vec<(String, String)>,
+    body: &[u8],
+    timeout: Duration,
+    max_body_bytes: usize,
+    idle_timeout: Duration,
+    verbose: bool,
+    daemon_executable: Option<&Path>,
+) -> Result<DaemonSearchHttpResponse> {
+    let req = DaemonRequest::SearchHttp {
+        method: method.to_string(),
+        url: url.to_string(),
+        headers,
+        body_bytes: body.len(),
+        timeout_ms: timeout.as_millis().min(u128::from(u64::MAX)) as u64,
+        max_body_bytes,
+        expected_protocol_version: Some(PROTOCOL_VERSION),
+        expected_build_id: Some(BUILD_ID.to_string()),
+    };
+    let io_timeout = timeout.saturating_add(CLIENT_IO_GRACE);
+    let (hdr, resp_body) = send_daemon_rpc_with_payload(
+        state_dir,
+        req,
+        body,
+        io_timeout,
+        max_body_bytes,
+        idle_timeout,
+        verbose,
+        daemon_executable,
+    )
+    .await?;
+    if hdr.ok {
+        Ok(DaemonSearchHttpResponse {
+            status_code: hdr.status_code.unwrap_or(200),
+            content_type: hdr.content_type,
+            headers: hdr.response_headers,
+            body: resp_body,
+        })
+    } else {
+        Err(map_daemon_error(
+            &hdr,
+            "daemon search HTTP request failed",
+            false,
+        ))
+    }
+}
+
 pub(crate) async fn daemon_digest_lookup(
     state_dir: &Path,
     proxy_key: &str,
@@ -935,7 +995,31 @@ fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str, is_cef: bool)
 
 async fn send_daemon_rpc(
     state_dir: &Path,
+    req: DaemonRequest,
+    io_timeout: Duration,
+    max_body_bytes: usize,
+    idle_timeout: Duration,
+    verbose: bool,
+    daemon_executable: Option<&Path>,
+) -> Result<(DaemonResponseHeader, Vec<u8>)> {
+    send_daemon_rpc_with_payload(
+        state_dir,
+        req,
+        &[],
+        io_timeout,
+        max_body_bytes,
+        idle_timeout,
+        verbose,
+        daemon_executable,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_daemon_rpc_with_payload(
+    state_dir: &Path,
     mut req: DaemonRequest,
+    payload: &[u8],
     io_timeout: Duration,
     max_body_bytes: usize,
     idle_timeout: Duration,
@@ -943,21 +1027,30 @@ async fn send_daemon_rpc(
     daemon_executable: Option<&Path>,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let sock = socket_path(state_dir);
-    let (hdr, body) = match try_send_once(&sock, &req, io_timeout, max_body_bytes).await {
-        Ok(res) => res,
-        Err(err) if is_retryable_pre_response_error(&err) => {
-            if !is_daemon_running(state_dir) {
-                spawn_detached_daemon(state_dir, idle_timeout, verbose, daemon_executable)?;
+    let (hdr, body) =
+        match try_send_once_with_payload(&sock, &req, payload, &[], io_timeout, max_body_bytes)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) if is_retryable_pre_response_error(&err) => {
+                if !is_daemon_running(state_dir) {
+                    spawn_detached_daemon(state_dir, idle_timeout, verbose, daemon_executable)?;
+                }
+                send_with_start_retry_with_payload(&sock, &req, payload, io_timeout, max_body_bytes)
+                    .await?
             }
-            send_with_start_retry(&sock, &req, io_timeout, max_body_bytes).await?
-        }
-        Err(err) => return Err(err),
-    };
+            Err(err) => return Err(err),
+        };
 
     if hdr.protocol_version != PROTOCOL_VERSION || hdr.build_id != BUILD_ID {
-        let pre_exec_mismatch = !hdr.ok
-            && hdr.version_rejected_before_exec
+        let legacy_unknown_op_before_exec = matches!(req, DaemonRequest::SearchHttp { .. })
+            && !hdr.ok
+            && hdr.protocol_version < PROTOCOL_VERSION
             && hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch);
+        let pre_exec_mismatch = (!hdr.ok
+            && hdr.version_rejected_before_exec
+            && hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch))
+            || legacy_unknown_op_before_exec;
         let identity = exe_identity_status(daemon_executable);
         if identity != ExeIdentityStatus::Current {
             // Never shut down a live shared daemon when this client's executable was replaced
@@ -968,8 +1061,14 @@ async fn send_daemon_rpc(
                 let target_build_id = hdr.build_id.clone();
                 req.set_expected_build_id(Some(target_build_id.clone()));
                 log_compat_daemon_reuse_once(&target_build_id);
-                let (compat_hdr, compat_body) =
-                    send_with_start_retry(&sock, &req, io_timeout, max_body_bytes).await?;
+                let (compat_hdr, compat_body) = send_with_start_retry_with_payload(
+                    &sock,
+                    &req,
+                    payload,
+                    io_timeout,
+                    max_body_bytes,
+                )
+                .await?;
                 if compat_hdr.protocol_version != PROTOCOL_VERSION
                     || compat_hdr.build_id != target_build_id
                 {
@@ -1003,7 +1102,9 @@ async fn send_daemon_rpc(
             let target_build_id = hdr.build_id.clone();
             req.set_expected_build_id(Some(target_build_id.clone()));
             log_live_daemon_reuse_once(&target_build_id, hdr.active_requests, hdr.uptime_secs);
-            match try_send_once(&sock, &req, io_timeout, max_body_bytes).await {
+            match try_send_once_with_payload(&sock, &req, payload, &[], io_timeout, max_body_bytes)
+                .await
+            {
                 Ok((compat_hdr, compat_body)) => {
                     if compat_hdr.protocol_version == PROTOCOL_VERSION
                         && compat_hdr.build_id == target_build_id
@@ -1017,8 +1118,14 @@ async fn send_daemon_rpc(
                         && compat_hdr.build_id == BUILD_ID
                     {
                         req.set_expected_build_id(Some(BUILD_ID.to_string()));
-                        let (own_hdr, own_body) =
-                            send_with_start_retry(&sock, &req, io_timeout, max_body_bytes).await?;
+                        let (own_hdr, own_body) = send_with_start_retry_with_payload(
+                            &sock,
+                            &req,
+                            payload,
+                            io_timeout,
+                            max_body_bytes,
+                        )
+                        .await?;
                         if own_hdr.protocol_version == PROTOCOL_VERSION
                             && own_hdr.build_id == BUILD_ID
                         {
@@ -1073,7 +1180,8 @@ async fn send_daemon_rpc(
             spawn_detached_daemon(state_dir, idle_timeout, verbose, daemon_executable)?;
         }
         let (restarted_hdr, restarted_body) =
-            send_with_start_retry(&sock, &req, io_timeout, max_body_bytes).await?;
+            send_with_start_retry_with_payload(&sock, &req, payload, io_timeout, max_body_bytes)
+                .await?;
         if restarted_hdr.protocol_version != PROTOCOL_VERSION || restarted_hdr.build_id != BUILD_ID
         {
             return Err(daemon_protocol_mismatch_error(format!(
@@ -1087,15 +1195,17 @@ async fn send_daemon_rpc(
     Ok((hdr, body))
 }
 
-async fn send_with_start_retry(
+async fn send_with_start_retry_with_payload(
     sock: &Path,
     req: &DaemonRequest,
+    payload: &[u8],
     io_timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
     loop {
-        match try_send_once(sock, req, io_timeout, max_body_bytes).await {
+        match try_send_once_with_payload(sock, req, payload, &[], io_timeout, max_body_bytes).await
+        {
             Ok(res) => return Ok(res),
             Err(err) if is_retryable_pre_response_error(&err) => {
                 if tokio::time::Instant::now() >= deadline {

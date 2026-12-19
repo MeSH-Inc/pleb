@@ -907,6 +907,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         paced_ms: 2,
         collapsed_duplicates: 1,
         fallback_from: vec!["tavily"],
+        cached: false,
     });
     let mut invalid_search = search.clone();
     invalid_search["results"][0]["snippet"] = json!(false);

@@ -9,7 +9,7 @@ use crate::transport::{
     DiagnosticHeaders, HttpCacheEvidence, SubresourceDest, TransportErrorKind, WebBotAuthHeaders,
 };
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 pub const BUILD_ID: &str = env!("PLEB_BUILD_ID");
 pub const SOCKET_NAME: &str = "daemon.sock";
 pub const LOCK_NAME: &str = "daemon.lock";
@@ -18,6 +18,8 @@ pub const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_FRAME_BODY_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_DIGEST_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DIGEST_META_BYTES: usize = 256 * 1024;
+pub const MAX_SEARCH_REQUEST_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_SEARCH_HEADER_COUNT: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct DigestBufferMetadata {
@@ -148,6 +150,19 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_build_id: Option<String>,
     },
+    SearchHttp {
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+        #[serde(default)]
+        body_bytes: usize,
+        timeout_ms: u64,
+        max_body_bytes: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_protocol_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_build_id: Option<String>,
+    },
 }
 
 impl DaemonRequest {
@@ -165,6 +180,9 @@ impl DaemonRequest {
                 expected_build_id, ..
             }
             | Self::DigestStore {
+                expected_build_id, ..
+            }
+            | Self::SearchHttp {
                 expected_build_id, ..
             } => {
                 *expected_build_id = build_id;
@@ -279,6 +297,31 @@ impl std::fmt::Debug for DaemonRequest {
                 .field("expected_protocol_version", expected_protocol_version)
                 .field("expected_build_id", expected_build_id)
                 .finish(),
+            Self::SearchHttp {
+                method,
+                url,
+                headers,
+                body_bytes,
+                timeout_ms,
+                max_body_bytes,
+                expected_protocol_version,
+                expected_build_id,
+            } => {
+                let redacted_url = url.split_once('?').map_or(url.as_str(), |(base, _)| base);
+                f.debug_struct("DaemonRequest::SearchHttp")
+                    .field("method", method)
+                    .field("url", &redacted_url)
+                    .field(
+                        "headers",
+                        &format!("[REDACTED; {} header(s)]", headers.len()),
+                    )
+                    .field("body_bytes", body_bytes)
+                    .field("timeout_ms", timeout_ms)
+                    .field("max_body_bytes", max_body_bytes)
+                    .field("expected_protocol_version", expected_protocol_version)
+                    .field("expected_build_id", expected_build_id)
+                    .finish()
+            }
         }
     }
 }
@@ -322,6 +365,8 @@ pub struct DaemonResponseHeader {
     pub location_header: Option<String>,
     #[serde(default, skip_serializing_if = "DiagnosticHeaders::is_empty")]
     pub diagnostics: DiagnosticHeaders,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_evidence: Option<HttpCacheEvidence>,
     #[serde(default)]
@@ -378,6 +423,7 @@ impl DaemonResponseHeader {
             link_header: None,
             location_header: None,
             diagnostics: DiagnosticHeaders::default(),
+            response_headers: Vec::new(),
             cache_evidence: None,
             body_bytes: 0,
             meta_bytes: 0,

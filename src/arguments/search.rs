@@ -60,6 +60,10 @@ pub struct SearchArguments {
     )]
     #[serde(default)]
     pub budget: Option<crate::search::BudgetPolicy>,
+    /// Skip the search cache.
+    #[arg(long)]
+    #[serde(default)]
+    pub no_cache: bool,
 }
 
 /// Search request with every argument resolved.
@@ -85,6 +89,7 @@ impl SearchArguments {
                 extra_snippets: self.extra_snippets,
                 read_results: false,
                 budget: self.budget,
+                no_cache: self.no_cache,
             },
             urls_only: self.urls_only,
         }

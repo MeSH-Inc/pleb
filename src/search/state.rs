@@ -647,6 +647,7 @@ pub fn clear_search_state(state_dir: &Path) -> Result<()> {
     let path = state_dir.join(STATE_FILE_NAME);
     crate::context::remove_private_state_entry(&path)?;
     cleanup_abandoned_atomic_temps(&path);
+    super::cache::clear_search_cache(state_dir)?;
     Ok(())
 }
 

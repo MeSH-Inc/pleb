@@ -191,7 +191,7 @@ pleb status
 pleb status --json
 ```
 
-Healthy local installations report `"version"`, `"cef_renderer": { "status": "ready", "expected_protocol": "v6-meta" }` (when CEF is installed), daemon status (`protocol_version: 6` while running, `null` when stopped), active state directory, and configured search providers. `"cronet_enabled"` is `true` for `--features cronet` builds and `false` for pure-Rust `http1` (`rustls`) builds.
+Healthy local installations report `"version"`, `"cef_renderer": { "status": "ready", "expected_protocol": "v6-meta" }` (when CEF is installed), daemon status (`protocol_version: 7` while running, `null` when stopped), active state directory, and configured search providers. `"cronet_enabled"` is `true` for `--features cronet` builds and `false` for pure-Rust `http1` (`rustls`) builds.
 
 ---
 
@@ -917,6 +917,7 @@ pleb search --extra-snippets "cronet http2"
 | `--urls-only` | `urls_only` | boolean | — | Bare URLs only. |
 | `--extra-snippets` | `extra_snippets` | boolean | — | Extra snippets. Requested from providers that support them. |
 | `--budget` | `budget` | `balanced`, `free-only`, `ignore` | — | Credit budget policy. Applies to `auto` and `federated` routing. Defaults to the policy saved with `pleb auth budget --policy`, else `balanced`. |
+| `--no-cache` | `no_cache` | boolean | — | Skip the search cache. |
 <!-- /pleb:reference -->
 
 `--freshness` applies the requested time filter to each provider tried under `--provider auto`, including the DuckDuckGo fallback. It leaves routing order unchanged. `--provider auto` balances configured providers and `federated` merges them with reciprocal rank fusion; `--mode` steers routing order under `auto`. `--site` strips the scheme and slashes from the domain. Extra snippets are suppressed unless `--extra-snippets` is set, even when a provider returns them. `--urls-only` prints one bare URL per line and an empty `stdout` on zero results.
@@ -1054,6 +1055,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `CODEX_HOME` | Base directory for the Codex skill at `$CODEX_HOME/skills/pleb`. Defaults to `~/.codex` when unset or empty. |
 | `PLEB_PROXY` | Default value for `--proxy` (SOCKS5/HTTP proxy URL, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`). |
 | `PLEB_NO_DAEMON` | Default for `--no-daemon` (bypass `daemon.sock`). |
+| `PLEB_NO_SEARCH_CACHE` | Disables the 180-second local `<state_dir>/search-cache/` result cache (equivalent to `--no-cache` on `pleb search`). |
 | `PLEB_DAEMON_IDLE_SECONDS` | Default for `--daemon-idle-timeout` (seconds, default `300`). |
 | `PLEB_TIMEZONE` | Optional IANA timezone override injected into CEF `Intl.DateTimeFormat`. |
 | `BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `FIRECRAWL_API_KEY`, `SEARXNG_URL` | Search provider credentials; take precedence over macOS Keychain and `<state_dir>/credentials.json`. |
@@ -1081,6 +1083,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `cef-cache/` | `0o700` | Yes | Proxy-partitioned CEF browser profile/cache |
 | `artifacts/` | `0o700` / `0o600` | Yes | Content-addressed staged binaries (`256 MiB` LRU cap) |
 | `page-cache/`, `page-cache.lock`, `page-cache.gen` | `0o700` / `0o600` | Yes | Strictly anonymous RFC 9111 HTTP pagination cache (`64 MiB` LRU cap, single-record `.plebcache` with SHA-256 integrity) |
+| `search-cache/` | `0o700` / `0o600` | Yes | Short-TTL (180s) local search result cache (`8 MiB` / 256 entry cap; keyed by query, options, and credential fingerprints; bypassed by `--no-cache` / `PLEB_NO_SEARCH_CACHE=1`) |
 | `evidence/` | `0o700` / `0o600` | **Preserved** | Local evidence collections, source blobs, and citation projections |
 | `daemon.sock`, `daemon.lock`, `daemon.log` | private | Daemon stopped | Unified Unix-socket transport daemon IPC, lock, and logs |
 | `site-cache.json` | `0o600` | Yes | Learned transport strategies by origin and first path segment |

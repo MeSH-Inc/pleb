@@ -368,6 +368,7 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         paced_ms: 0,
         collapsed_duplicates: 0,
         fallback_from: vec![],
+        cached: false,
     };
     assert_eq!(format_results(&empty), "No results found.");
     assert_eq!(format_urls_only(&empty), "");
@@ -401,6 +402,7 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         paced_ms: 950,
         collapsed_duplicates: 2,
         fallback_from: vec!["brave"],
+        cached: false,
     };
     let formatted = format_results(&populated);
     assert!(formatted.contains("1. [Example](https://example.com) (2024-05-22)"));
@@ -2345,6 +2347,7 @@ async fn auto_continues_past_an_empty_free_provider_but_not_an_empty_metered_one
     let options = SearchOptions {
         limit: SearchLimit::new(3).unwrap(),
         provider: SearchProvider::Auto,
+        no_cache: true,
         ..SearchOptions::default()
     };
 
@@ -2722,4 +2725,253 @@ async fn wave1_remote_provider_results_strip_esc_osc_c1_controls_end_to_end() {
     assert_eq!(urls, "https://docs.example.org/rust");
 
     brave_srv.abort();
+}
+
+#[tokio::test]
+async fn search_cache_deduplicates_queries_honors_bypass_and_records_stats() {
+    let _lock = ENV_LOCK.lock().await;
+    let state_guard = TempStateDir::new();
+    let payload = serde_json::json!({
+        "web": {
+            "results": [
+                {
+                    "title": "Tokio Docs",
+                    "url": "https://tokio.rs/docs",
+                    "description": "Async runtime documentation."
+                }
+            ]
+        }
+    })
+    .to_string();
+    let (brave_base, brave_reqs, brave_srv) =
+        spawn_mock_server(move |_, _| MockHttpResponse::json(200, payload.clone())).await;
+    let _env = EnvGuard::new(&[("BRAVE_API_KEY", "cache-test-key")]);
+    let endpoints = ProviderEndpoints {
+        brave_url: format!("{brave_base}/web/search"),
+        ..ProviderEndpoints::default()
+    };
+    let ctx = test_ctx(state_guard.path().to_path_buf());
+    let opts = SearchOptions {
+        limit: SearchLimit::new(3).unwrap(),
+        provider: SearchProvider::Brave,
+        ..SearchOptions::default()
+    };
+
+    // 1. First query hits provider and populates search-cache/.
+    let first = search_with_endpoints(&ctx, "tokio runtime", &opts, &endpoints)
+        .await
+        .unwrap();
+    assert!(!first.cached);
+    assert_eq!(first.provider, "brave");
+    assert_eq!(brave_reqs.lock().unwrap().len(), 1);
+    assert!(state_guard.path().join("search-cache").is_dir());
+
+    // 2. Identical query within TTL serves from disk cache with zero provider calls.
+    let second = search_with_endpoints(&ctx, "  tokio runtime  ", &opts, &endpoints)
+        .await
+        .unwrap();
+    assert!(second.cached);
+    assert_eq!(second.provider, "brave");
+    assert_eq!(second.results, first.results);
+    assert_eq!(brave_reqs.lock().unwrap().len(), 1);
+    assert!(
+        pleb::search::format_search_status_line(&second, 3).contains(" | Cached: true | "),
+        "cached status line must advertise Cached: true"
+    );
+
+    // 3. Stats record 2 total queries (1 cached) and only 1 provider request.
+    let report =
+        pleb::stats::query_stats(state_guard.path(), &pleb::stats::StatsQuery::default()).unwrap();
+    let search_stats = report.search.as_ref().expect("search stats");
+    assert_eq!(search_stats.queries.total, 2);
+    assert_eq!(search_stats.queries.cached, 1);
+    assert_eq!(search_stats.total_provider_requests, 1);
+    let storage = report.storage.as_ref().expect("storage footprint");
+    assert_eq!(storage.search_cache_entries, 1);
+    assert!(storage.search_cache_bytes > 0);
+
+    // 4. --no-cache bypasses cache and hits provider again.
+    let bypass_opts = SearchOptions {
+        no_cache: true,
+        ..opts.clone()
+    };
+    let third = search_with_endpoints(&ctx, "tokio runtime", &bypass_opts, &endpoints)
+        .await
+        .unwrap();
+    assert!(!third.cached);
+    assert_eq!(brave_reqs.lock().unwrap().len(), 2);
+
+    // 5. PLEB_NO_SEARCH_CACHE=1 bypasses cache.
+    {
+        let _no_cache_env = EnvGuard::new(&[
+            ("BRAVE_API_KEY", "cache-test-key"),
+            ("PLEB_NO_SEARCH_CACHE", "1"),
+        ]);
+        let fourth = search_with_endpoints(&ctx, "tokio runtime", &opts, &endpoints)
+            .await
+            .unwrap();
+        assert!(!fourth.cached);
+        assert_eq!(brave_reqs.lock().unwrap().len(), 3);
+    }
+
+    // 6. clear_state_dir removes search-cache/.
+    pleb::context::clear_state_dir(state_guard.path()).unwrap();
+    assert!(!state_guard.path().join("search-cache").exists());
+
+    brave_srv.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_search_http_pools_requests_and_blocks_cross_origin_redirects() {
+    use pleb::daemon::{daemon_stop, run_daemon, DaemonRequest, PROTOCOL_VERSION};
+
+    let _lock = ENV_LOCK.lock().await;
+    let state_guard = TempStateDir::new();
+    let state_dir = state_guard.path().to_path_buf();
+
+    // Verify Debug formatting redacts search headers and query parameters.
+    let debug_str = format!(
+        "{:?}",
+        DaemonRequest::SearchHttp {
+            method: "GET".into(),
+            url: "https://api.example.com/search?q=secret-query".into(),
+            headers: vec![("X-Subscription-Token".into(), "super-secret-api-key".into())],
+            body_bytes: 0,
+            timeout_ms: 5_000,
+            max_body_bytes: 1024,
+            expected_protocol_version: Some(PROTOCOL_VERSION),
+            expected_build_id: None,
+        }
+    );
+    assert!(!debug_str.contains("super-secret-api-key"), "{debug_str}");
+    assert!(!debug_str.contains("secret-query"), "{debug_str}");
+    assert!(debug_str.contains("REDACTED"), "{debug_str}");
+
+    // Spawn daemon in-process on state_dir.
+    let daemon_dir = state_dir.clone();
+    let daemon_handle =
+        tokio::spawn(async move { run_daemon(daemon_dir, Duration::from_secs(30), false).await });
+    for _ in 0..50 {
+        if pleb::daemon::daemon_ping(&state_dir).await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ping = pleb::daemon::daemon_ping(&state_dir)
+        .await
+        .expect("daemon should be ready");
+    assert_eq!(ping.protocol_version, PROTOCOL_VERSION);
+
+    // Mock POST provider (Tavily) + cross-origin redirect trap (Serper).
+    let tavily_payload = serde_json::json!({
+        "results": [
+            {
+                "title": "Daemon Pooled Result",
+                "url": "https://example.org/pooled",
+                "content": "Returned over warm daemon HTTP pool."
+            }
+        ]
+    })
+    .to_string();
+    let (tavily_base, tavily_reqs, tavily_srv) = spawn_mock_server(move |req, _| {
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some("Bearer daemon-tavily-secret")
+        );
+        MockHttpResponse::json(200, tavily_payload.clone())
+    })
+    .await;
+
+    let (evil_base, evil_reqs, evil_srv) =
+        spawn_mock_server(|_, _| MockHttpResponse::json(200, "{}".to_string())).await;
+    let evil_target = format!("{evil_base}/steal");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_addr = listener.local_addr().unwrap();
+    let redirect_srv = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let location = evil_target.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let _env = EnvGuard::new(&[
+        ("TAVILY_API_KEY", "daemon-tavily-secret"),
+        ("SERPER_API_KEY", "daemon-serper-secret"),
+    ]);
+    let endpoints = ProviderEndpoints {
+        tavily_url: format!("{tavily_base}/search"),
+        serper_url: format!("http://{redirect_addr}/search"),
+        ..ProviderEndpoints::default()
+    };
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state_dir.clone(),
+        timeout: Duration::from_secs(5),
+        use_daemon: true,
+        no_web_bot_auth: true,
+        daemon_executable: Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. POST search routes through daemon SearchHttp without initializing Cronet slots.
+    let resp = search_with_endpoints(
+        &ctx,
+        "pooled query",
+        &SearchOptions {
+            limit: SearchLimit::new(2).unwrap(),
+            provider: SearchProvider::Tavily,
+            no_cache: true,
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.provider, "tavily");
+    assert_eq!(resp.results[0].title, "Daemon Pooled Result");
+    assert_eq!(tavily_reqs.lock().unwrap().len(), 1);
+    let post_ping = pleb::daemon::daemon_ping(&state_dir).await.unwrap();
+    assert_eq!(
+        post_ping.cronet_slots, 0,
+        "SearchHttp must not spin up Cronet slots"
+    );
+
+    // 2. Cross-origin redirect on daemon SearchHttp fails closed and never contacts evil_base.
+    let err = search_with_endpoints(
+        &ctx,
+        "redirect trap",
+        &SearchOptions {
+            limit: SearchLimit::new(2).unwrap(),
+            provider: SearchProvider::Serper,
+            no_cache: true,
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .expect_err("cross-origin search redirect must fail closed");
+    assert!(
+        err.to_string().contains("origin changed"),
+        "expected SearchRedirectError detail, got: {err}"
+    );
+    assert_eq!(
+        evil_reqs.lock().unwrap().len(),
+        0,
+        "API key must never be sent to cross-origin redirect target"
+    );
+
+    tavily_srv.abort();
+    evil_srv.abort();
+    redirect_srv.abort();
+    assert!(daemon_stop(&state_dir).await.unwrap());
+    let _ = daemon_handle.await;
 }

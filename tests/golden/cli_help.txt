@@ -509,6 +509,9 @@ Options:
           
           [possible values: balanced, free-only, ignore]
 
+      --no-cache
+          Skip the search cache
+
   -h, --help
           Print help (see a summary with '-h')
 

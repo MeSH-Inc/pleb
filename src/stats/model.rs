@@ -295,6 +295,8 @@ pub enum StatsEvent {
         surface: CallerSurface,
         mode: SearchModeKind,
         ok: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cached: bool,
         timing_ms: u64,
         #[serde(default, skip_serializing_if = "is_zero")]
         paced_ms: u64,
@@ -446,6 +448,8 @@ pub struct SearchQueryStats {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub fallback_queries: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
+    pub cached: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub timing_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub paced_ms: u64,
@@ -465,6 +469,7 @@ impl SearchQueryStats {
             .collapsed_duplicates
             .saturating_add(other.collapsed_duplicates);
         self.fallback_queries = self.fallback_queries.saturating_add(other.fallback_queries);
+        self.cached = self.cached.saturating_add(other.cached);
         self.timing_ms = self.timing_ms.saturating_add(other.timing_ms);
         self.paced_ms = self.paced_ms.saturating_add(other.paced_ms);
     }
@@ -988,6 +993,7 @@ impl DailyBucket {
                 surface,
                 mode,
                 ok,
+                cached,
                 timing_ms,
                 paced_ms,
                 collapsed_duplicates,
@@ -999,6 +1005,9 @@ impl DailyBucket {
                     q.succeeded = q.succeeded.saturating_add(1);
                 } else {
                     q.failed = q.failed.saturating_add(1);
+                }
+                if *cached {
+                    q.cached = q.cached.saturating_add(1);
                 }
                 match mode {
                     SearchModeKind::Auto => q.auto = q.auto.saturating_add(1),

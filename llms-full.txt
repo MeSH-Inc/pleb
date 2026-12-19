@@ -14,7 +14,7 @@ pleb status --json
 pleb skill print
 ```
 
-Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_renderer": { "status": "ready", "expected_protocol": "v6-meta" }`, `"cdp_renderer"`, `"agent_identity"`, `"page_cache": { "entries", "bytes" }`, and `"state_dir": "<home>/.pleb"`. Standard builds without `--features cronet` report `"cronet_enabled": false` and use the owned pure-Rust `http1` client (`rustls` with a session cookie jar enabled, surfacing a rebuild hint in `status` and block diagnostics when non-Chrome TLS fingerprints trigger `403`s). The transport daemon (`daemon.sock`) starts lazily on demand and reports `"protocol_version": 6` while running (`null` when stopped).
+Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_renderer": { "status": "ready", "expected_protocol": "v6-meta" }`, `"cdp_renderer"`, `"agent_identity"`, `"page_cache": { "entries", "bytes" }`, and `"state_dir": "<home>/.pleb"`. Standard builds without `--features cronet` report `"cronet_enabled": false` and use the owned pure-Rust `http1` client (`rustls` with a session cookie jar enabled, surfacing a rebuild hint in `status` and block diagnostics when non-Chrome TLS fingerprints trigger `403`s). The transport daemon (`daemon.sock`) starts lazily on demand and reports `"protocol_version": 7` while running (`null` when stopped).
 
 ## Behavioral Boundaries
 
@@ -254,6 +254,7 @@ These apply to every subcommand, before or after its name.
 | `--urls-only` | `urls_only` | boolean | — | Bare URLs only. |
 | `--extra-snippets` | `extra_snippets` | boolean | — | Extra snippets. Requested from providers that support them. |
 | `--budget` | `budget` | `balanced`, `free-only`, `ignore` | — | Credit budget policy. Applies to `auto` and `federated` routing. Defaults to the policy saved with `pleb auth budget --policy`, else `balanced`. |
+| `--no-cache` | `no_cache` | boolean | — | Skip the search cache. |
 <!-- /pleb:reference -->
 
 `federated` merges providers with deterministic RRF `k = 10` and waits `1.5s` after the first answer for the rest. Each provider request gets at most `10s`; `--timeout` bounds the `auto` chain. Results outside `--site` (or one inline `site:`) are dropped. Multi-excerpt quotes are suppressed unless `--extra-snippets` is set. Duplicate URL aliases collapse into `Also at:` / `alternate_urls`, and a `Provider | Results | Time` line goes to `stderr` unless `-q` or `--json` is set.
@@ -403,6 +404,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `CODEX_HOME` | Base directory for the Codex skill at `$CODEX_HOME/skills/pleb` (fallback `~/.codex`). |
 | `PLEB_PROXY` | Default `--proxy` (SOCKS5/HTTP proxy URL, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`). |
 | `PLEB_NO_DAEMON` | Default `--no-daemon` (`daemon.sock` bypass). |
+| `PLEB_NO_SEARCH_CACHE` | Disables the 180-second `<state_dir>/search-cache/` result cache. |
 | `PLEB_DAEMON_IDLE_SECONDS` | Default `--daemon-idle-timeout` (seconds, default `300`). |
 | `PLEB_TIMEZONE` | Optional IANA timezone override injected into CEF `Intl.DateTimeFormat`. |
 | `BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `FIRECRAWL_API_KEY`, `SEARXNG_URL` | Search credentials overriding Keychain vault and `credentials.json`. |

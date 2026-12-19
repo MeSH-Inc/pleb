@@ -803,7 +803,6 @@ impl RuntimeContext {
 
     /// Lazily build the shared search-provider client with origin-bound redirects.
     pub(crate) fn http_client(&self) -> Result<crate::transport::http1::Http1Client> {
-        use crate::transport::http1::{header, Http1Client, RedirectPolicy};
         let mut guard = self
             .http_client
             .lock()
@@ -811,18 +810,7 @@ impl RuntimeContext {
         if let Some(ref client) = *guard {
             return Ok(client.clone());
         }
-        let mut default_headers = header::HeaderMap::new();
-        default_headers.insert(
-            header::ACCEPT_ENCODING,
-            header::HeaderValue::from_static("gzip, deflate"),
-        );
-        let builder = Http1Client::builder_lazy()
-            .user_agent(concat!("pleb/", env!("CARGO_PKG_VERSION")))
-            .default_headers(default_headers)
-            .redirect_policy(RedirectPolicy::SameOrigin { max_hops: 5 })
-            .timeout(self.config.timeout)
-            .proxy_policy(self.config.proxy.clone());
-        let client = builder.build()?;
+        let client = build_search_http_client(self.config.timeout, self.config.proxy.clone())?;
         *guard = Some(client.clone());
         Ok(client)
     }
@@ -848,6 +836,27 @@ impl RuntimeContext {
         *guard = Some(Arc::clone(&client));
         Ok(client)
     }
+}
+
+/// Build an HTTP/1.1 client for search API providers with origin-bound redirects
+/// so API keys and authorization headers never leak cross-origin.
+pub(crate) fn build_search_http_client(
+    timeout: Duration,
+    proxy: ProxyPolicy,
+) -> Result<crate::transport::http1::Http1Client> {
+    use crate::transport::http1::{header, Http1Client, RedirectPolicy};
+    let mut default_headers = header::HeaderMap::new();
+    default_headers.insert(
+        header::ACCEPT_ENCODING,
+        header::HeaderValue::from_static("gzip, deflate"),
+    );
+    Ok(Http1Client::builder_lazy()
+        .user_agent(concat!("pleb/", env!("CARGO_PKG_VERSION")))
+        .default_headers(default_headers)
+        .redirect_policy(RedirectPolicy::SameOrigin { max_hops: 5 })
+        .timeout(timeout)
+        .proxy_policy(proxy)
+        .build()?)
 }
 
 /// Remove a state-directory file or directory without following symlinks.

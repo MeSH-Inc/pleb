@@ -233,6 +233,7 @@ const CORE_SEARCH_PROPERTIES: &[&str] = &[
     "freshness",
     "site",
     "budget",
+    "no_cache",
 ];
 
 fn build_tool_annotations(operation: SchemaOperation) -> Value {
@@ -806,6 +807,7 @@ fn output_definitions() -> Value {
     let search_optional = json!({
         "providers_used": nonempty_strings, "timing_ms": positive_count, "paced_ms": positive_count,
         "collapsed_duplicates": positive_count, "fallback_from": nonempty_strings,
+        "cached": cached.clone(),
     });
     let mut mcp_search_optional = search_optional.clone();
     mcp_search_optional["omitted_results"] = positive_count.clone();
@@ -856,6 +858,7 @@ fn output_definitions() -> Value {
             "omitted_results": positive_count,
             "collapsed_duplicates": positive_count,
             "providers_used": nonempty_strings,
+            "cached": cached.clone(),
         })),
         "McpSearch": object(json!({
             "provider": string, "results": array(reference("SearchResult")),

@@ -839,7 +839,7 @@ async fn transport_captures_multiple_link_headers_and_accept_markdown_direct_and
 
 #[tokio::test]
 async fn daemon_restarts_automatically_on_protocol_version_mismatch() {
-    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(PROTOCOL_VERSION, 7);
     let (base, _) = spawn_daemon_test_server().await;
     let dir = TempStateDir::new();
     let sock = socket_path(dir.path());
@@ -1008,7 +1008,7 @@ async fn transport_subresource_headers_and_referer_direct_and_daemon() {
         IMAGE_ACCEPT_HEADER,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(PROTOCOL_VERSION, 7);
     let base = spawn_link_and_accept_server().await;
     let echo_url = format!("{base}/echo-accept");
 
@@ -1488,7 +1488,7 @@ async fn daemon_v4_round_trips_web_bot_auth_and_disable_redirects() {
     let handle =
         tokio::spawn(async move { run_daemon(dir_clone, Duration::from_secs(30), false).await });
     let status = wait_for_ping(dir.path()).await;
-    assert_eq!(status.protocol_version, 6);
+    assert_eq!(status.protocol_version, 7);
 
     let client = TransportClient::new_daemon(
         dir.path().to_path_buf(),
@@ -1598,7 +1598,7 @@ for raw in sys.stdin:
     let handle =
         tokio::spawn(async move { run_daemon(dir_clone, Duration::from_secs(30), false).await });
     let status = wait_for_ping(dir.path()).await;
-    assert_eq!(status.protocol_version, 6);
+    assert_eq!(status.protocol_version, 7);
 
     let res = daemon_cef_render(
         dir.path(),

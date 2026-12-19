@@ -1,10 +1,11 @@
 pub mod budget;
+pub mod cache;
 pub mod onboarding;
 pub mod providers;
 pub mod state;
 
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -33,7 +34,9 @@ pub use budget::{
 };
 
 use budget::BudgetSkip;
-use providers::{execute_json_provider, search_ddg, ProviderFailure, ProviderSuccess};
+use providers::{
+    execute_json_provider, search_ddg, ProviderFailure, ProviderSuccess, SearchHttpTransport,
+};
 use state::{
     is_cooldown_active, key_fingerprint, record_outcome, reserve_dispatch, reserve_explicit,
     reserve_federated, DispatchDecision, DispatchOutcome, SkippedProvider,
@@ -227,9 +230,11 @@ pub struct SearchOptions {
     pub read_results: bool,
     /// Credit budget policy; `None` uses the policy saved with `pleb auth budget --policy`.
     pub budget: Option<BudgetPolicy>,
+    /// Bypass the local short-TTL search result cache.
+    pub no_cache: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResult {
     pub title: String,
     pub url: String,
@@ -264,6 +269,8 @@ pub struct SearchResponse {
     pub collapsed_duplicates: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_from: Vec<&'static str>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1080,6 +1087,7 @@ pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider)
         extra_snippets: false,
         read_results: false,
         budget: Some(BudgetPolicy::Ignore),
+        no_cache: true,
     };
     let response = search_explicit(
         ctx,
@@ -1133,6 +1141,79 @@ pub async fn search_with_endpoints(
         // An explicit provider only needs its own key; a broken unrelated one must not fail it.
         _ => resolved.ok(),
     };
+
+    let mode = match options.provider {
+        SearchProvider::Auto => crate::stats::SearchModeKind::Auto,
+        SearchProvider::Federated => crate::stats::SearchModeKind::Federated,
+        _ => crate::stats::SearchModeKind::Explicit,
+    };
+
+    let cache_enabled =
+        !options.no_cache && !cache::search_cache_disabled_by_env() && !ctx.is_authenticated();
+    let cache_key = if cache_enabled {
+        let mut fps: BTreeMap<ConcreteProvider, String> = match shared.as_deref() {
+            Some((_, fingerprints)) => fingerprints.clone(),
+            None => BTreeMap::new(),
+        };
+        if !matches!(
+            options.provider,
+            SearchProvider::Auto | SearchProvider::Federated
+        ) {
+            let explicit_concrete = match options.provider {
+                SearchProvider::Brave => Some(ConcreteProvider::Brave),
+                SearchProvider::Tavily => Some(ConcreteProvider::Tavily),
+                SearchProvider::Serper => Some(ConcreteProvider::Serper),
+                SearchProvider::Exa => Some(ConcreteProvider::Exa),
+                SearchProvider::Firecrawl => Some(ConcreteProvider::Firecrawl),
+                SearchProvider::Searxng => Some(ConcreteProvider::Searxng),
+                SearchProvider::DuckDuckGo => Some(ConcreteProvider::DuckDuckGo),
+                SearchProvider::Auto | SearchProvider::Federated => None,
+            };
+            if let Some(concrete) = explicit_concrete {
+                if let std::collections::btree_map::Entry::Vacant(entry) = fps.entry(concrete) {
+                    if let Some(cp) = concrete.credential_provider() {
+                        if let Ok(Some(cred)) = auth::resolve_credential(&ctx.config.state_dir, cp)
+                        {
+                            entry.insert(key_fingerprint(cred.value.as_str()));
+                        }
+                    }
+                }
+            }
+        }
+        Some(cache::compute_cache_key(
+            query,
+            options,
+            endpoints,
+            &fps,
+            providers::exa_search_type(),
+        ))
+    } else {
+        None
+    };
+
+    if let Some(ref key) = cache_key {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if let Some(mut hit) = cache::lookup_cached_search(&ctx.config.state_dir, key, now_secs) {
+            hit.timing_ms = start.elapsed().as_millis() as u64;
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::SearchQuery {
+                    surface: ctx.config.caller_surface,
+                    mode,
+                    ok: true,
+                    cached: true,
+                    timing_ms: hit.timing_ms,
+                    paced_ms: 0,
+                    collapsed_duplicates: hit.collapsed_duplicates as u64,
+                    fallback_from: hit.fallback_from.iter().map(|s| (*s).to_string()).collect(),
+                },
+            );
+            return Ok(hit);
+        }
+    }
 
     let dispatch = async {
         match options.provider {
@@ -1189,11 +1270,6 @@ pub async fn search_with_endpoints(
         let _ = tokio::time::timeout(REFRESH_GRACE, &mut refresh).await;
     }
     let dispatch_res = response;
-    let mode = match options.provider {
-        SearchProvider::Auto => crate::stats::SearchModeKind::Auto,
-        SearchProvider::Federated => crate::stats::SearchModeKind::Federated,
-        _ => crate::stats::SearchModeKind::Explicit,
-    };
     let mut response = match dispatch_res {
         Ok(resp) => resp,
         Err(err) => {
@@ -1203,6 +1279,7 @@ pub async fn search_with_endpoints(
                     surface: ctx.config.caller_surface,
                     mode,
                     ok: false,
+                    cached: false,
                     timing_ms: start.elapsed().as_millis() as u64,
                     paced_ms: 0,
                     collapsed_duplicates: 0,
@@ -1245,12 +1322,21 @@ pub async fn search_with_endpoints(
     }
     response.collapsed_duplicates = collapsed;
     response.timing_ms = start.elapsed().as_millis() as u64;
+    if let Some(ref key) = cache_key {
+        cache::store_cached_search(
+            &ctx.config.state_dir,
+            key,
+            &response,
+            cache::DEFAULT_SEARCH_CACHE_TTL_SECS,
+        );
+    }
     crate::stats::record_for_context(
         ctx,
         crate::stats::StatsEvent::SearchQuery {
             surface: ctx.config.caller_surface,
             mode,
             ok: true,
+            cached: false,
             timing_ms: response.timing_ms,
             paced_ms: response.paced_ms,
             collapsed_duplicates: response.collapsed_duplicates as u64,
@@ -1393,6 +1479,7 @@ async fn search_explicit(
                 paced_ms: 0,
                 collapsed_duplicates: 0,
                 fallback_from: vec![],
+                cached: false,
             })
         }
         Err(failure) => {
@@ -1454,6 +1541,7 @@ async fn search_auto(
     if configured_order
         .iter()
         .any(|p| *p != ConcreteProvider::DuckDuckGo)
+        && (!ctx.config.use_daemon || ctx.config.proxy.is_active() || ctx.is_authenticated())
     {
         let _ = ctx.http_client();
     }
@@ -1653,6 +1741,7 @@ fn auto_response(
         paced_ms,
         collapsed_duplicates: 0,
         fallback_from,
+        cached: false,
     }
 }
 
@@ -1782,13 +1871,13 @@ async fn search_federated(
             call_ms: u64,
             res: Result<ProviderSuccess, ProviderFailure>,
         }
-        let client = ctx.http_client()?;
+        let transport = SearchHttpTransport::from_context(ctx)?;
         let timeout = ctx.config.timeout.min(SEARCH_HOP_TIMEOUT);
         let mut join_set: JoinSet<FederatedCallResult> = JoinSet::new();
 
         let reservation_selected = reservation.selected;
         for &(slot, provider, wait_ms) in &reservation_selected {
-            let client = client.clone();
+            let transport = transport.clone();
             let secret = creds
                 .get(&provider)
                 .map(|c| c.value.as_str().to_string())
@@ -1802,7 +1891,7 @@ async fn search_federated(
                 }
                 let call_start = Instant::now();
                 let res = execute_json_provider(
-                    &client, timeout, provider, &secret, &raw_query, sub_limit, &options,
+                    &transport, timeout, provider, &secret, &raw_query, sub_limit, &options,
                     &endpoints,
                 )
                 .await;
@@ -1967,6 +2056,7 @@ async fn search_federated(
         paced_ms: max_paced_ms,
         collapsed_duplicates: 0,
         fallback_from,
+        cached: false,
     })
 }
 
@@ -2624,14 +2714,14 @@ async fn execute_concrete_provider(
         .await
         .map(ProviderSuccess::new)?
     } else {
-        let client = ctx.http_client().map_err(|err| ProviderFailure {
+        let transport = SearchHttpTransport::from_context(ctx).map_err(|err| ProviderFailure {
             status: None,
             cooldown_secs: 60,
             message: format!("failed to initialize HTTP client: {err}"),
         })?;
         let secret = secret.unwrap_or_default();
         execute_json_provider(
-            &client,
+            &transport,
             ctx.config.timeout,
             provider,
             secret,
@@ -2718,14 +2808,19 @@ pub fn format_search_status_line(response: &SearchResponse, requested_limit: usi
         format!("{}/{}", response.results.len(), requested_limit)
     };
 
+    let cached_part = if response.cached {
+        " | Cached: true"
+    } else {
+        ""
+    };
     if response.paced_ms > 0 {
         format!(
-            "Provider: {provider_part} | Results: {results_part} | Paced: {}ms | Time: {}ms",
+            "Provider: {provider_part} | Results: {results_part}{cached_part} | Paced: {}ms | Time: {}ms",
             response.paced_ms, response.timing_ms
         )
     } else {
         format!(
-            "Provider: {provider_part} | Results: {results_part} | Time: {}ms",
+            "Provider: {provider_part} | Results: {results_part}{cached_part} | Time: {}ms",
             response.timing_ms
         )
     }
@@ -2907,6 +3002,7 @@ fn search_result_sanitization_strips_terminal_escapes_and_controls() {
         paced_ms: 0,
         collapsed_duplicates: 0,
         fallback_from: vec![],
+        cached: false,
     };
     let rendered = format_results(&synthetic);
     assert!(!rendered.contains('\x1b') && !rendered.contains('\r'));

@@ -621,6 +621,9 @@ pub fn format_stats_report(report: &StatsReport) -> String {
                     format_count(q.fallback_queries)
                 );
             }
+            if q.cached > 0 {
+                let _ = write!(summary, " | {} cached", format_count(q.cached));
+            }
             let _ = writeln!(out, "{summary}");
             let _ = writeln!(
                 out,
@@ -937,9 +940,19 @@ pub fn format_stats_report(report: &StatsReport) -> String {
         } else {
             String::new()
         };
+        let search_cache_note =
+            if storage.search_cache_entries > 0 || storage.search_cache_bytes > 0 {
+                format!(
+                    " | search-cache {} ({} entries)",
+                    format_bytes(storage.search_cache_bytes),
+                    storage.search_cache_entries
+                )
+            } else {
+                String::new()
+            };
         let _ = writeln!(
             out,
-            "  Total: {} | page-cache {} ({} entries) | evidence {} | artifacts {} | cef-cache {} | data {} | stats {} ({} month file(s){failure_note})",
+            "  Total: {} | page-cache {} ({} entries){search_cache_note} | evidence {} | artifacts {} | cef-cache {} | data {} | stats {} ({} month file(s){failure_note})",
             format_bytes(storage.total_bytes),
             format_bytes(storage.page_cache_bytes),
             storage.page_cache_entries,
