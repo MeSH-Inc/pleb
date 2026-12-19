@@ -297,9 +297,10 @@ pub async fn project_representation_offline(
     options: &ExtractOptions,
 ) -> Result<ProjectedRepresentation, FetchError> {
     let canonical = CanonicalExtractOptions::canonical().to_extract_options();
+    // Snapshots saved before `auto` recorded `none`. Both replay from the stored bytes.
     if options.format != canonical.format
         || options.scope != canonical.scope
-        || options.reveal != canonical.reveal
+        || options.reveal.is_explicit()
         || options.include_images != canonical.include_images
         || options.include_links != canonical.include_links
         || options.has_projection_or_slice()
@@ -1091,5 +1092,50 @@ Use `<script type="application/ld+json">inline</script>`.
         .await
         .expect_err("project_representation_offline must reject non-canonical find option");
         assert!(matches!(err, FetchError::InvalidInput(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn project_representation_offline_replays_recorded_reveal_policies_only() {
+        let page = br#"<html><body><main><h1>Membership</h1><p>Open a section below.</p>
+            <h3><button aria-expanded="false" aria-controls="cards">Card types</button></h3>
+            <div id="cards" hidden><p>A standard card is free for residents of the harbor
+            district and lasts three years. A visitor card costs 12 credits and lasts ninety
+            days. Both cards work at every branch desk and at the self-service kiosks.
+            Renewals are free and can be made at any desk. Standard card holders may borrow
+            up to 20 items for 21 days. Visitor card holders may borrow up to 5 items for 14
+            days. Reference atlases and local history folders stay in the reading room.
+            Overdue items pause borrowing until they are returned. Lost cards are replaced
+            at any branch desk for 2 credits.</p></div></main></body></html>"#;
+        let project = |reveal| async move {
+            let mut options = CanonicalExtractOptions::canonical().to_extract_options();
+            options.reveal = reveal;
+            project_representation_offline(
+                None,
+                page,
+                &ProjectionRecipe::Html { base_url: None },
+                Some("text/html; charset=utf-8"),
+                &options,
+            )
+            .await
+            .map(|projected| projected.document.content)
+        };
+
+        // New snapshots record `auto`; snapshots saved before it record `none`.
+        let current = project(RevealPolicy::Auto).await.unwrap();
+        assert!(current.contains("#### Disclosure: Card types") && current.contains("12 credits"));
+        let earlier = project(RevealPolicy::None).await.unwrap();
+        assert!(earlier.contains("Open a section below.") && !earlier.contains("12 credits"));
+
+        // No snapshot records a named policy, so none replays.
+        for named in [
+            RevealPolicy::Tabs,
+            RevealPolicy::Disclosures,
+            RevealPolicy::All,
+        ] {
+            let err = project(named)
+                .await
+                .expect_err("named reveal must not replay");
+            assert!(matches!(err, FetchError::InvalidInput(_)), "got {err:?}");
+        }
     }
 }

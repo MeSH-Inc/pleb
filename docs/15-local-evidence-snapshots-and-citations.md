@@ -165,8 +165,8 @@ The local `manifest.json` and `SnapshotRecord` form the trusted local metadata r
 
 Every snapshot runs one fixed, deterministic extraction configuration and persists it verbatim on `SnapshotRecord.extract_options`:
 
-- The persisted fields are `scope: ExtractionScope::Clean`, `reveal: RevealPolicy::None`, `format: DocumentFormat::Markdown`, `include_images: true`, `include_links: true`, `append_resources_manifest: false`, and `append_tools_manifest: false`. The projector uses the default extraction options for focus, section and resource filters, outline, offset, and output cap.
-- `extractor_version = "<CARGO_PKG_VERSION>+e<EXTRACTOR_EPOCH>"` (`EXTRACTOR_EPOCH = 1`).
+- The persisted fields are `scope: ExtractionScope::Clean`, `reveal: RevealPolicy::Auto` (`RevealPolicy::None` in snapshots saved before extractor epoch `3`, which re-extract under that recorded value), `format: DocumentFormat::Markdown`, `include_images: true`, `include_links: true`, `append_resources_manifest: false`, and `append_tools_manifest: false`. The projector uses the default extraction options for focus, section and resource filters, outline, offset, and output cap.
+- `extractor_version = "pleb-extract-e<EXTRACTOR_EPOCH>"` (`EXTRACTOR_EPOCH = 3`; v0.10.0 stores recorded `"<CARGO_PKG_VERSION>+e<EXTRACTOR_EPOCH>"`).
 
 ### 5.2 Gap-Free, Non-Overlapping Byte Partition (`PassageUnit`)
 

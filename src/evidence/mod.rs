@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::extract::{ExtractOptions, ExtractionScope, OutputFormat, RevealPolicy};
 use crate::fetch::FetchError;
 
-pub const EXTRACTOR_EPOCH: u32 = 2;
+pub const EXTRACTOR_EPOCH: u32 = 3;
 
 pub fn current_extractor_version() -> String {
     format!("pleb-extract-e{EXTRACTOR_EPOCH}")
@@ -77,11 +77,13 @@ pub struct CanonicalExtractOptions {
 }
 
 impl CanonicalExtractOptions {
+    /// The options every new snapshot is projected with. `auto` reads only the
+    /// stored bytes, so the projection replays offline.
     pub const fn canonical() -> Self {
         Self {
             format: OutputFormat::Markdown,
             scope: ExtractionScope::Clean,
-            reveal: RevealPolicy::None,
+            reveal: RevealPolicy::Auto,
             include_images: true,
             include_links: true,
             append_resources_manifest: false,

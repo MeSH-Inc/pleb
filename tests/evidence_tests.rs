@@ -3382,6 +3382,154 @@ fn offline_v0_10_0_frozen_fixture_replays_byte_identical_and_verifies() {
 }
 
 #[test]
+fn offline_snapshots_store_dominant_collapsed_disclosures_and_leave_minor_ones_out() {
+    let dir = TempStateDir::new();
+    let state = dir.path();
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let stored = |id: &str, extension: &str| {
+        fs::read_to_string(state.join(format!("evidence/panels/snapshots/{id}.{extension}")))
+            .unwrap()
+    };
+
+    // Collapsed panels hold most of this page's text, so the snapshot keeps them.
+    let dominant = success(import_file(
+        state,
+        "panels",
+        &corpus.join("frontier_dominant_collapsed_disclosures.html"),
+        &["--url", "https://parks.example.org/larkspur-ridge/passes"],
+    ));
+    let dominant_id = string(&dominant, "snapshot_id");
+    let record: Value = serde_json::from_str(&stored(dominant_id, "json")).unwrap();
+    assert_eq!(record["extract_options"]["reveal"], "auto");
+    assert_eq!(record["extractor_version"], "pleb-extract-e3");
+    let projection = stored(dominant_id, "md");
+    assert!(projection.len() >= 1700, "{projection}");
+    assert!(
+        projection.contains("The annual pass costs 45 credits")
+            && projection.contains("Groups of 25 or more need a special-use permit")
+            && !projection.contains("Seasonal road closure notices"),
+        "{projection}"
+    );
+
+    let found = success(evidence(
+        state,
+        &[
+            "search",
+            "panels",
+            "day-use pass costs 7 credits per vehicle",
+        ],
+    ));
+    assert_eq!(found["match_outcome"], "matched");
+    let passage = success(evidence(
+        state,
+        &["read", string(&found["matches"][0], "citation")],
+    ));
+    let content = string(&passage, "content");
+    assert!(
+        content.starts_with("#### Disclosure: Day-use pass")
+            && content.contains("A day-use pass costs 7 credits per vehicle"),
+        "{content}"
+    );
+
+    // The stored bytes alone reproduce the stored text.
+    let whole = format!("cite:panels/{dominant_id}#doc");
+    let replay = success(evidence(state, &["diff", &whole, &whole, "--reextract"]));
+    assert_eq!(replay["comparison_mode"], "reextracted");
+    assert_eq!(replay["projected_text_changed"], false);
+    assert_eq!(replay["right_slice_sha256"], record["projected_sha256"]);
+
+    // Panels holding a minority of the text stay out.
+    let minor = success(import_file(
+        state,
+        "panels",
+        &corpus.join("frontier_minor_collapsed_disclosures.html"),
+        &["--url", "https://rail.example.net/travel-info/luggage"],
+    ));
+    let projection = stored(string(&minor, "snapshot_id"), "md");
+    assert!(
+        projection.contains("Every ticket includes two large bags and one small bag.")
+            && !projection.contains("Folding bicycles travel free")
+            && !projection.contains("Disclosure:"),
+        "{projection}"
+    );
+}
+
+#[test]
+fn offline_pre_auto_reveal_fixture_reextracts_as_recorded_beside_fresh_snapshots() {
+    let fixture_root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/evidence_e2_reveal_none");
+    let dir = TempStateDir::new();
+    let state = dir.path();
+    copy_fixture_private(&fixture_root, &state.join("evidence"));
+
+    // The frozen store was written when snapshots pruned every collapsed panel.
+    let old_id = "ev_c5a6d154c4dac8ca";
+    let record: Value = serde_json::from_str(
+        &fs::read_to_string(state.join(format!("evidence/prior/snapshots/{old_id}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["extractor_version"], "pleb-extract-e2");
+    assert_eq!(record["extract_options"]["reveal"], "none");
+    let archived = "# Membership\n\nOpen a section below for card types and borrowing limits.";
+
+    let old_doc = format!("cite:prior/{old_id}#doc");
+    let read = success(evidence(state, &["read", &old_doc, "--verify-blob"]));
+    assert_eq!(read["content"], archived);
+    assert_eq!(read["integrity"]["projection_verified"], true);
+    assert_eq!(read["integrity"]["blob_verified"], true);
+
+    // Re-extraction follows the recorded policy, so archived citations keep their bytes.
+    let replay = success(evidence(
+        state,
+        &["diff", &old_doc, &old_doc, "--reextract"],
+    ));
+    assert_eq!(replay["comparison_mode"], "reextracted");
+    assert_eq!(replay["projected_text_changed"], false);
+    assert_eq!(replay["right_slice_sha256"], record["projected_sha256"]);
+
+    // The same bytes saved today keep the panels that hold most of the text.
+    let blob = fs::read(state.join(format!(
+        "evidence/prior/blobs/{}.blob",
+        string(&record, "acquired_sha256")
+    )))
+    .unwrap();
+    let page = write_input(state, "membership.html", &blob);
+    let fresh = success(import_file(
+        state,
+        "prior",
+        &page,
+        &["--url", "https://library.example.org/membership"],
+    ));
+    assert_eq!(fresh["acquired_sha256"], record["acquired_sha256"]);
+    assert_eq!(fresh["extractor_version"], "pleb-extract-e3");
+    let fresh_id = string(&fresh, "snapshot_id");
+    let fresh_text =
+        fs::read_to_string(state.join(format!("evidence/prior/snapshots/{fresh_id}.md"))).unwrap();
+    assert!(
+        fresh_text.starts_with(archived)
+            && fresh_text.contains("#### Disclosure: Card types")
+            && fresh_text.contains("A visitor card costs 12 credits")
+            && fresh_text.contains("#### Disclosure: Borrowing limits"),
+        "{fresh_text}"
+    );
+
+    // The pair differs by extractor, not by source, in stored and re-extracted mode.
+    let (left, right) = (format!("prior/{old_id}"), format!("prior/{fresh_id}"));
+    for extra in [&[][..], &["--reextract"][..]] {
+        let mut args = vec!["diff", left.as_str(), right.as_str()];
+        args.extend_from_slice(extra);
+        let diff = success(evidence(state, &args));
+        assert_eq!(diff["source_bytes_changed"], false, "{extra:?}");
+        assert_eq!(diff["projected_text_changed"], true, "{extra:?}");
+        assert_eq!(diff["extractor_version_changed"], true, "{extra:?}");
+    }
+
+    let verified = success(evidence(state, &["verify", "prior"]));
+    assert_eq!(verified["ok"], true);
+    assert_eq!(verified["snapshots_verified"], 2);
+}
+
+#[test]
 fn offline_unsupported_schema_version_distinguished_from_corruption_and_verify_detects_tamper() {
     use pleb::fetch::sha256_hex;
 

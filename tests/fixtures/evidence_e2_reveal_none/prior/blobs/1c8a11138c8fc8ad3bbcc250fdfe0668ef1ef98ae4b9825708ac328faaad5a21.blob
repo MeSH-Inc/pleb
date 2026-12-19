@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Membership - Harbor Street Library</title></head>
+<body>
+<main>
+<h1>Membership</h1>
+<p>Open a section below for card types and borrowing limits.</p>
+<h3><button aria-expanded="false" aria-controls="cards">Card types</button></h3>
+<div id="cards" hidden>
+<p>A standard card is free for residents of the harbor district and lasts three years. A visitor card costs 12 credits and lasts ninety days. Both cards work at every branch desk and at the self-service kiosks. Renewals are free and can be made at any desk.</p>
+</div>
+<h3><button aria-expanded="false" aria-controls="limits">Borrowing limits</button></h3>
+<div id="limits" hidden>
+<p>Standard card holders may borrow up to 20 items for 21 days. Visitor card holders may borrow up to 5 items for 14 days. Reference atlases and local history folders stay in the reading room. Overdue items pause borrowing until they are returned.</p>
+</div>
+</main>
+</body>
+</html>
