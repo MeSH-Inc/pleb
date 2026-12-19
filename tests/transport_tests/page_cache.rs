@@ -1903,18 +1903,26 @@ async fn cross_policy_replay(verified: bool) {
         let reply = send_rpc(&mut input, &mut output, &json!({
             "jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"pleb_fetch","arguments":args}
         })).await;
+        let is_batch = args.get("urls").is_some();
         let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
-        if !verified && args.get("urls").is_some() {
+        let structured = &reply["result"]["structuredContent"];
+        let entry = if is_batch {
+            &structured["items"][0]
+        } else {
+            structured
+        };
+        if !verified && is_batch {
             assert!(
-                !text.contains("Cached: true")
-                    && !text.contains("Offline replay")
-                    && text.contains("Error:"),
+                entry["ok"] == false
+                    && entry["error"].is_string()
+                    && entry.get("cached").is_none()
+                    && !text.contains("Offline replay"),
                 "{reply}"
             );
             continue;
         }
         assert!(
-            text.contains("Cached: true") && text.contains("Offline replay"),
+            entry["cached"] == true && text.contains("Offline replay"),
             "{reply}"
         );
     }
@@ -1929,9 +1937,9 @@ async fn cross_policy_replay(verified: bool) {
                 .unwrap()
                 .extend(projection.as_object().unwrap().clone());
             let reply=send_rpc(&mut input,&mut output,&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pleb_fetch","arguments":args}})).await;
-            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            let entry = &reply["result"]["structuredContent"]["items"][0];
             assert!(
-                text.contains("Truncated: true") && !text.contains("Next-Offset:"),
+                entry["truncated"] == true && entry.get("next_offset").is_none(),
                 "{reply}"
             );
             assert!(!reply.to_string().contains("next_offset"));
