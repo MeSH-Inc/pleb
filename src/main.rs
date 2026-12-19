@@ -1,5 +1,6 @@
 mod auth_command;
 mod cli_output;
+mod doctor_command;
 mod evidence_command;
 mod skill_setup_command;
 
@@ -670,6 +671,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Doctor { live, .. } => doctor_command::run_doctor(config, live, quiet, json).await,
         Command::Skill { .. } | Command::Setup { .. } | Command::Hook { .. } => {
             unreachable!("sync commands are dispatched before runtime startup")
         }

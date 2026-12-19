@@ -922,6 +922,28 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         &[search],
         &[invalid_search],
     );
+    let mut failure_with_snippet = failure.clone();
+    failure_with_snippet["search_snippet"] = json!({
+        "title": "Blocked Source",
+        "snippet": "Preserved paid snippet",
+        "published_date": "2026-06-12",
+        "extra_snippets": ["More context"],
+    });
+    let search_read = json!({
+        "provider": "brave",
+        "items": [success.clone(), failure_with_snippet],
+        "timing_ms": 12,
+        "site_dropped_results": 1,
+        "fallback_from": [{"provider": "searxng", "reason": "empty"}],
+    });
+    let mut invalid_search_read = search_read.clone();
+    invalid_search_read["items"][1]["search_snippet"] = json!({"title": "Missing snippet"});
+    check_entry(
+        "search read",
+        &operations["search"]["outputs"]["cli_read_json"],
+        &[search_read],
+        &[invalid_search_read],
+    );
 
     let leaf = DiscoveredDocumentLeaf {
         url: format!("{FINAL_URL}guide.pdf"),
@@ -1085,7 +1107,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
     for (operation, count) in [
         ("fetch", 6),
         ("extract", 2),
-        ("search", 2),
+        ("search", 3),
         ("crawl", 2),
         ("map", 2),
         ("status", 3),

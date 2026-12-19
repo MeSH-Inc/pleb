@@ -393,6 +393,7 @@ impl Command {
             | Self::Map { network, .. }
             | Self::Mcp { network, .. }
             | Self::Status { network }
+            | Self::Doctor { network, .. }
             | Self::Daemon {
                 action: DaemonAction::Run { network },
             } => Some(network),
@@ -475,6 +476,14 @@ pub enum Command {
     },
     /// Show binary, Cronet, CEF, CDP, agent identity, and search configuration status
     Status {
+        #[command(flatten)]
+        network: NetworkArguments,
+    },
+    /// Run unified setup, credential, transport, skill, and search diagnostics
+    Doctor {
+        /// Run a 1-result live search probe to verify end-to-end search connectivity
+        #[arg(long)]
+        live: bool,
         #[command(flatten)]
         network: NetworkArguments,
     },

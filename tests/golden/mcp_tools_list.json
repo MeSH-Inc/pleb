@@ -273,9 +273,14 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Web search.",
+    "description": "Web search. Use read_bytes or outline to read top public hits.",
     "inputSchema": {
       "properties": {
+        "after": {
+          "description": "Min date (YYYY-MM-DD).",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "type": "string"
+        },
         "budget": {
           "description": "Credit budget policy.",
           "enum": [
@@ -285,9 +290,19 @@
           ],
           "type": "string"
         },
+        "exclude_site": {
+          "description": "Exclude domains.",
+          "pattern": "\\S",
+          "type": "string"
+        },
         "extra_snippets": {
           "description": "Extra snippets.",
           "type": "boolean"
+        },
+        "focus": {
+          "description": "Read focus topic.",
+          "pattern": "\\S",
+          "type": "string"
         },
         "freshness": {
           "description": "Recency filter.",
@@ -320,6 +335,14 @@
           "description": "Skip the search cache.",
           "type": "boolean"
         },
+        "no_links": {
+          "description": "Omit links when reading.",
+          "type": "boolean"
+        },
+        "outline": {
+          "description": "Read hit outlines (2000 B).",
+          "type": "boolean"
+        },
         "provider": {
           "default": "auto",
           "description": "Search provider.",
@@ -342,7 +365,7 @@
           "type": "string"
         },
         "read_bytes": {
-          "description": "Focused bytes per hit.",
+          "description": "Read bytes per hit.",
           "maximum": 12000,
           "minimum": 1,
           "type": "integer"
@@ -371,7 +394,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Crawl same-origin pages.",
+    "description": "Crawl same-origin pages from a seed URL.",
     "inputSchema": {
       "properties": {
         "depth": {
@@ -456,7 +479,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Map site URLs.",
+    "description": "Discover same-origin URLs via sitemaps and links.",
     "inputSchema": {
       "properties": {
         "focus": {
@@ -520,7 +543,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Extract offline.",
+    "description": "Extract text, outline, or sections from local HTML, PDF, JSON, CSV, or feeds.",
     "inputSchema": {
       "properties": {
         "artifact_path": {
@@ -657,7 +680,7 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Manage evidence.",
+    "description": "Capture, read, search, or diff snapshots; see pleb_status for exposed collections.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -759,7 +782,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Runtime status.",
+    "description": "Runtime status, search onboarding, and exposed evidence.",
     "inputSchema": {
       "properties": {},
       "type": "object"

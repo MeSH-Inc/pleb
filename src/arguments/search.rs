@@ -46,13 +46,13 @@ pub struct SearchArguments {
     /// Exclude domains.
     ///
     /// Drops results from comma-separated domains/paths (e.g. `pinterest.com,quora.com`).
-    #[arg(long)]
+    #[arg(long, hide_short_help = true)]
     #[serde(default)]
     pub exclude_site: Option<NonblankString>,
     /// Min date (YYYY-MM-DD).
     ///
     /// Passed natively to Tavily and Exa, as `after:YYYY-MM-DD` to web engines, and post-filtered on dated results without dropping undated hits.
-    #[arg(long, value_name = "YYYY-MM-DD")]
+    #[arg(long, value_name = "YYYY-MM-DD", hide_short_help = true)]
     #[serde(default)]
     pub after: Option<IsoDate>,
     /// Bare URLs only.
@@ -62,7 +62,7 @@ pub struct SearchArguments {
     /// Extra snippets.
     ///
     /// Requested from providers that support them.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true)]
     #[serde(default)]
     pub extra_snippets: bool,
     /// Credit budget policy.
@@ -78,7 +78,7 @@ pub struct SearchArguments {
     #[serde(default)]
     pub budget: Option<crate::search::BudgetPolicy>,
     /// Skip the search cache.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true)]
     #[serde(default)]
     pub no_cache: bool,
     /// Read bytes per hit.
@@ -90,7 +90,7 @@ pub struct SearchArguments {
     /// Read focus topic.
     ///
     /// Overrides the operator-stripped default focus derived from `query`.
-    #[arg(long, value_name = "TOPIC")]
+    #[arg(long, value_name = "TOPIC", hide_short_help = true)]
     #[serde(default)]
     pub focus: Option<NonblankString>,
     /// Read hit outlines (2000 B).
@@ -100,7 +100,7 @@ pub struct SearchArguments {
     #[serde(default)]
     pub outline: bool,
     /// Omit links when reading.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true)]
     #[serde(default)]
     pub no_links: bool,
 }

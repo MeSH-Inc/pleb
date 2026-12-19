@@ -27,11 +27,12 @@ Run `pleb status --json` to inspect `cronet_enabled` and renderer availability. 
 
 ### Optional agent setup
 
-`pleb setup` registers MCP, installs the bundled skill and redirects Claude Code WebFetch by default. Use `pleb setup --hooks fallback` to intervene on errors, `pleb setup --hooks none` to skip the hook or `pleb setup --remove` to undo registration.
+`pleb setup` registers MCP (Claude Code, Codex, OpenCode, Gemini CLI, Cursor, and Claude Desktop; add `--profile core`, `--public-only`, or `--print-mcp-json`), installs the bundled skill and redirects Claude Code `WebFetch` and `WebSearch` by default. Use `pleb setup --hooks fallback` to intervene on errors, `pleb setup --hooks none` to skip hooks, `pleb setup --remove` to undo registration, or `pleb doctor` to verify end-to-end readiness.
 
 ```bash
 # DuckDuckGo works without a key. To enable another provider, run
 pleb auth setup
+pleb auth import-env                                # sweep exported *_API_KEY / SEARXNG_URL into Keychain/vault without echoing secrets
 
 # An installing agent can check `search_onboarding` in `pleb setup --json` and offer either choice
 pleb auth setup --providers brave,tavily --dialog   # secure-input dialog; the agent never sees the key
@@ -42,7 +43,7 @@ See [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-set
 
 `pleb mcp` exposes seven tools (`pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`) in a `tools/list` catalog under 12,288 bytes, or a compact three-tool surface (`pleb_fetch`, `pleb_search`, `pleb_status`) under 4,096 bytes with `pleb mcp --profile core`. All tools carry MCP annotations. `pleb_evidence` can modify or delete snapshots when granted write access.
 
-For a question that needs a source passage, `pleb_search` accepts `read_bytes` on structured MCP clients. Send `{"query":"refund window v3.2","site":"example.org/manual","limit":2,"read_bytes":1600}` to search and read up to two public pages in one call. Check each passage against its URL, digest and edition. Omit `read_bytes` for links and snippets.
+For a question that needs a source passage, both CLI `pleb search` and MCP `pleb_search` accept `read_bytes` (`--read-bytes`), `outline` (`--outline`, defaulting to 2,000 B per hit), `focus` (`--focus`), and `no_links` (`--no-links`), plus comma-separated `site`, `exclude_site`, and `after` (`YYYY-MM-DD`). Send `{"query":"refund window v3.2","site":"example.org/manual","limit":2,"read_bytes":1600}` (or `pleb search --site example.org/manual -n 2 --read-bytes 1600 "refund window v3.2"`) to search and read up to two public pages in one call; failed hits preserve paid `search_snippet` fallback metadata. Check each passage against its URL, digest and edition. Omit `read_bytes`/`outline` for links and snippets.
 
 MCP sessions that negotiate `2025-06-18` or `2025-11-25` emit non-redundant structured replies by default: clean bodies in `content[i].text` paired 1:1 with lean `structuredContent` metadata (and `content: []` for link-only search and map). See [structured MCP replies](README-FULL.md#structured-mcp-replies) for evidence fields and wire limits.
 
@@ -51,8 +52,9 @@ Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown
 ## Quick Start
 
 ```bash
-# Fall back only when built-in WebFetch errors (--hooks fallback), or inspect readiness and usage
+# Fall back only when built-in WebFetch/WebSearch error (--hooks fallback), or inspect readiness and usage
 pleb setup --hooks fallback
+pleb doctor
 pleb status
 pleb stats
 
@@ -66,7 +68,8 @@ node dump-page.mjs | pleb extract --url https://docs.example.com/api --reveal ta
 pleb fetch --render cdp --cdp-url ws://127.0.0.1:9222/devtools/page/<id> --no-navigate
 pleb fetch --storage-state ./auth.json --cookie-domain app.example.com https://app.example.com/dashboard
 
-# Search across providers (or DuckDuckGo) and pipe URLs into concurrent batch fetch
+# Search across providers (or DuckDuckGo) and read top public pages in one call (or pipe URLs to batch fetch)
+pleb search --site docs.rs,rust-lang.org --after 2025-01-01 -n 3 --read-bytes 2000 "tokio spawn"
 pleb search --urls-only -n 5 "rust async runtime" | pleb fetch - --jsonl --concurrency 4
 
 # Generate an Ed25519 Web Bot Auth keypair and print public directory JSON
@@ -118,6 +121,7 @@ The CLI accepts `--expect-sha256` (alias `--expected-sha256`) on `fetch`, `extra
 
 ```bash
 pleb evidence init audit
+pleb fetch 'https://example.com/' --save-evidence audit --outline
 pleb evidence capture audit 'https://example.com/'
 pleb evidence import audit './notes.md'
 pleb evidence read 'cite:audit/ev_0123456789abcdef#doc' --verify-blob

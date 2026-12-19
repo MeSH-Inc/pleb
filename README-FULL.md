@@ -796,6 +796,7 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--cookie-header` | — | string | — | Read a raw `Cookie:` header (`name=value; ...`) from stdin (`-` only); requires `--cookie-domain`. |
 | `--cookie-domain` | — | string | — | Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`. |
 | `--output-dir` | — | string | — | Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams\|all`. |
+| `--save-evidence` | — | string | — | Capture the live public response into an existing local evidence collection in the same request, enforcing public-capture custody (`robots.txt`, anonymous HTTP, no cookies/no-store). |
 | `--format` | `format` | `markdown`, `html`, `text` | `markdown` | Format. |
 | `--resources` | `resources` | `none`, `manifest`, `transcripts`, `diagrams`, `all` | `none` | Assets. |
 | `--offset` | `offset` | integer | `0` | Resume byte. |
@@ -908,16 +909,21 @@ pleb search --extra-snippets "cronet http2"
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<QUERY>` | `query` | string | — | Search query. |
-| — | `read_bytes` | integer `1..=12000` | — | Focused bytes per hit. Public pages only. Up to ten hits. Requires structured MCP (2025-06-18+). |
 | `-n`, `--limit` | `limit` | integer `1..=20` | `5` | Result count. |
 | `--provider` | `provider` | `auto`, `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `duckduckgo`, `federated` | `auto` | Search provider. |
 | `--mode` | `mode` | `auto`, `exact`, `semantic` | `auto` | Routing intent. |
 | `--freshness` | `freshness` | `day`, `week`, `month`, `year` | — | Recency filter. |
-| `--site` | `site` | string | — | Domain filter. Prepends `site:<domain>` to the query and drops results outside it. |
+| `--site` | `site` | string | — | Domain filter. Restricts results to one or more comma-separated domains/paths (e.g. `docs.rs,rust-lang.org`). |
+| `--exclude-site` | `exclude_site` | string | — | Exclude domains. Drops results from comma-separated domains/paths (e.g. `pinterest.com,quora.com`). |
+| `--after` | `after` | string | — | Min date (YYYY-MM-DD). Passed natively to Tavily and Exa, as `after:YYYY-MM-DD` to web engines, and post-filtered on dated results without dropping undated hits. |
 | `--urls-only` | `urls_only` | boolean | — | Bare URLs only. |
 | `--extra-snippets` | `extra_snippets` | boolean | — | Extra snippets. Requested from providers that support them. |
 | `--budget` | `budget` | `balanced`, `free-only`, `ignore` | — | Credit budget policy. Applies to `auto` and `federated` routing. Defaults to the policy saved with `pleb auth budget --policy`, else `balanced`. |
 | `--no-cache` | `no_cache` | boolean | — | Skip the search cache. |
+| `--read-bytes` | `read_bytes` | integer `1..=12000` | — | Read bytes per hit. Public pages only. Up to ten hits. In MCP, requires structured protocol (2025-06-18+). |
+| `--focus` | `focus` | string | — | Read focus topic. Overrides the operator-stripped default focus derived from `query`. |
+| `--outline` | `outline` | boolean | — | Read hit outlines (2000 B). Fetches top public hits and returns their outlines for SHA-256-pinned section reads. |
+| `--no-links` | `no_links` | boolean | — | Omit links when reading. |
 <!-- /pleb:reference -->
 
 `--freshness` applies the requested time filter to each provider tried under `--provider auto`, including the DuckDuckGo fallback. It leaves routing order unchanged. `--provider auto` balances configured providers and `federated` merges them with reciprocal rank fusion; `--mode` steers routing order under `auto`. `--site` strips the scheme and slashes from the domain. Extra snippets are suppressed unless `--extra-snippets` is set, even when a provider returns them. `--urls-only` prints one bare URL per line and an empty `stdout` on zero results.

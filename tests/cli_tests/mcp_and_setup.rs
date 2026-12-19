@@ -3384,3 +3384,114 @@ async fn setup_supports_json_mcp_hosts_profile_public_only_snippet_and_symlink_b
         }
     }
 }
+
+#[tokio::test]
+async fn doctor_reports_healthy_warnings_and_hard_errors() {
+    let work = TempStateDir::new();
+    let fake_home = work.path().join("home");
+    let state_dir = work.path().join("state");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+
+    // 1. Fresh state with no credentials: exits 0 (warnings only, no hard errors) and never creates evidence/.
+    let claude_settings = fake_home.join(".claude/settings.json");
+    std::fs::create_dir_all(claude_settings.parent().unwrap()).unwrap();
+    // Partial Claude hook (WebFetch only, missing WebSearch) -> doctor warns.
+    std::fs::write(
+        &claude_settings,
+        r#"{"hooks":{"PreToolUse":[{"matcher":"WebFetch","hooks":[{"type":"command","command":"pleb hook claude-webfetch"}]}]}}"#,
+    )
+    .unwrap();
+
+    let out = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PATH", "")
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_CLAUDE_SETTINGS", &claude_settings)
+        .env_remove("BRAVE_API_KEY")
+        .env_remove("TAVILY_API_KEY")
+        .env_remove("SERPER_API_KEY")
+        .env_remove("EXA_API_KEY")
+        .env_remove("FIRECRAWL_API_KEY")
+        .env_remove("SEARXNG_URL")
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args(["doctor", "--json", "--no-daemon"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "warnings-only doctor must exit 0: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert!(!state_dir.join("evidence").exists());
+    let checks = report["checks"].as_array().unwrap();
+    let hook_check = checks
+        .iter()
+        .find(|c| c["name"] == "claude_hooks")
+        .expect("claude_hooks check present");
+    assert_eq!(hook_check["status"], "warn");
+    assert!(hook_check["remediation"]
+        .as_str()
+        .unwrap()
+        .contains("pleb setup --target claude"));
+
+    // Plain human output renders cleanly too.
+    let plain = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PATH", "")
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_CLAUDE_SETTINGS", &claude_settings)
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args(["doctor", "--no-daemon"])
+        .output()
+        .await
+        .unwrap();
+    assert!(plain.status.success());
+    let plain_text = String::from_utf8_lossy(&plain.stdout);
+    assert!(plain_text.contains("pleb doctor"), "{plain_text}");
+    assert!(plain_text.contains("Doctor: ok"), "{plain_text}");
+
+    // 2. Corrupt credentials.json triggers a hard error (exit 1) while still reporting other checks.
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let creds = state_dir.join("credentials.json");
+    std::fs::write(&creds, "{not-valid-json").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let broken = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PATH", "")
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_CLAUDE_SETTINGS", &claude_settings)
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args(["doctor", "--json", "--no-daemon"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(broken.status.code(), Some(1));
+    let broken_report: Value = serde_json::from_slice(&broken.stdout).unwrap();
+    assert_eq!(broken_report["ok"], false);
+    let cred_check = broken_report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "credentials")
+        .expect("credentials check present");
+    assert_eq!(cred_check["status"], "error");
+    assert!(broken_report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "evidence"));
+}

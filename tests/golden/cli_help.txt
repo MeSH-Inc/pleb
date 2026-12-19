@@ -15,6 +15,7 @@ Commands:
   daemon    Manage persistent unified transport daemon (Cronet/HTTP/1.1 + CEF)
   session   Manage local browser/network session state
   status    Show binary, Cronet, CEF, CDP, agent identity, and search configuration status
+  doctor    Run unified setup, credential, transport, skill, and search diagnostics
   stats     Show local usage ledger stats (search credits, fetch efficiency, errors, and disk footprint)
   skill     Print or install the canonical version-locked pleb agent skill
   mcp       Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, pleb_evidence, and pleb_status
@@ -157,6 +158,9 @@ Options:
 
       --output-dir <DIR>
           Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams|all`
+
+      --save-evidence <COLLECTION>
+          Capture the live public response into an already-initialized local evidence collection in the same single HTTP request, enforcing full public-capture custody (`robots.txt`, unsigned anonymous HTTP, no cookies or `no-store`) while still projecting the requested view
 
       --format <FORMAT>
           Format
@@ -496,7 +500,17 @@ Options:
       --site <SITE>
           Domain filter.
           
-          Prepends `site:<domain>` to the query and drops results outside it.
+          Restricts results to one or more comma-separated domains/paths (e.g. `docs.rs,rust-lang.org`).
+
+      --exclude-site <EXCLUDE_SITE>
+          Exclude domains.
+          
+          Drops results from comma-separated domains/paths (e.g. `pinterest.com,quora.com`).
+
+      --after <YYYY-MM-DD>
+          Min date (YYYY-MM-DD).
+          
+          Passed natively to Tavily and Exa, as `after:YYYY-MM-DD` to web engines, and post-filtered on dated results without dropping undated hits.
 
       --urls-only
           Bare URLs only
@@ -513,6 +527,24 @@ Options:
 
       --no-cache
           Skip the search cache
+
+      --read-bytes <BYTES>
+          Read bytes per hit.
+          
+          Public pages only. Up to ten hits. In MCP, requires structured protocol (2025-06-18+).
+
+      --focus <TOPIC>
+          Read focus topic.
+          
+          Overrides the operator-stripped default focus derived from `query`.
+
+      --outline
+          Read hit outlines (2000 B).
+          
+          Fetches top public hits and returns their outlines for SHA-256-pinned section reads.
+
+      --no-links
+          Omit links when reading
 
   -h, --help
           Print help (see a summary with '-h')
@@ -592,6 +624,7 @@ Commands:
   set                Store a search, Web Bot Auth, or CDP Access credential (hidden TTY prompt, or read from --stdin)
   remove             Remove a stored search, Web Bot Auth, or CDP Access credential
   setup              Interactively store and verify search provider keys, one provider at a time
+  import-env         Sweep currently exported search provider API keys from the environment into local storage without echo
   export             Print selected credentials as one PLEB_CREDENTIALS value for sandboxed and cloud agents
   budget             Refresh and show search credit budgets, or declare one for a provider
   status             Show search provider, Web Bot Auth, and CDP Access credential and cooldown status
@@ -991,6 +1024,84 @@ Global Options:
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
 
+=== pleb doctor --help ===
+Run unified setup, credential, transport, skill, and search diagnostics
+
+Usage: pleb doctor [OPTIONS]
+
+Options:
+      --live
+          Run a 1-result live search probe to verify end-to-end search connectivity
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Network Options:
+      --proxy <PROXY>
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
+          
+          [env: PLEB_PROXY]
+
+      --timeout <TIMEOUT>
+          Network request timeout in seconds
+          
+          [default: 30]
+
+      --max-response-bytes <MAX_RESPONSE_BYTES>
+          Maximum HTTP response body bytes to read; defaults to 16 MiB for documents and 128 MiB for raw output
+
+      --cef-timeout <CEF_TIMEOUT>
+          CEF render timeout in seconds
+          
+          [default: 60]
+
+      --no-web-bot-auth
+          Disable RFC 9421 Web Bot Auth request signing
+          
+          [env: PLEB_NO_WEB_BOT_AUTH]
+
+      --cdp-url <CDP_URL>
+          WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
+          
+          [env: PLEB_CDP_URL]
+
+      --cdp-timeout <CDP_TIMEOUT>
+          CDP render timeout in seconds
+          
+          [env: PLEB_CDP_TIMEOUT]
+          [default: 60]
+
+      --prefer-cdp
+          Prefer CDP over local CEF during `--render auto` escalation
+          
+          [env: PLEB_PREFER_CDP]
+
+      --no-daemon
+          Run transport in-process instead of through the background daemon
+          
+          [env: PLEB_NO_DAEMON]
+
+      --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
+          Idle timeout in seconds of the auto-started background daemon
+          
+          [env: PLEB_DAEMON_IDLE_SECONDS]
+          [default: 300]
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
 === pleb stats --help ===
 Show local usage ledger stats (search credits, fetch efficiency, errors, and disk footprint)
 
@@ -1177,7 +1288,7 @@ Options:
           Target agent harness to configure
           
           [default: all]
-          [possible values: all, claude, codex]
+          [possible values: all, claude, codex, opencode, gemini, cursor, claude-desktop]
 
       --scope <SCOPE>
           Claude Code MCP scope (user, local, or project)
@@ -1186,10 +1297,25 @@ Options:
           [possible values: user, local, project]
 
       --hooks [<HOOKS>]
-          Claude Code WebFetch hook mode (redirect, fallback, or none)
+          Claude Code WebFetch + WebSearch hook mode (redirect, fallback, or none)
           
           [default: redirect]
           [possible values: fallback, redirect, none]
+
+      --profile <PROFILE>
+          MCP tool profile to register (full: 7 tools, core: 3 tools)
+
+          Possible values:
+          - full: All seven tools with full schemas (under 12,288 B max-ID `tools/list`)
+          - core: Compact 3-tool surface (`pleb_fetch` core args, `pleb_search`, `pleb_status`; under 4,096 B)
+          
+          [default: full]
+
+      --public-only
+          Register the MCP server with --public-only enabled
+
+      --print-mcp-json
+          Print a portable mcpServers JSON config snippet without modifying any host config
 
       --skip-skill
           Skip installing or updating the bundled SKILL.md
@@ -1227,8 +1353,9 @@ Run harness hook adapters invoked by Claude Code
 Usage: pleb hook [OPTIONS] <COMMAND>
 
 Commands:
-  claude-webfetch  Claude Code WebFetch hook adapter (PreToolUse redirect or PostToolUseFailure fallback)
-  help             Print this message or the help of the given subcommand(s)
+  claude-webfetch   Claude Code WebFetch hook adapter (PreToolUse redirect or PostToolUseFailure fallback)
+  claude-websearch  Claude Code WebSearch hook adapter (PreToolUse redirect or PostToolUseFailure fallback)
+  help              Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help
@@ -1266,6 +1393,7 @@ Commands:
   daemon    Manage persistent unified transport daemon (Cronet/HTTP/1.1 + CEF)
   session   Manage local browser/network session state
   status    Show binary, Cronet, CEF, CDP, agent identity, and search configuration status
+  doctor    Run unified setup, credential, transport, skill, and search diagnostics
   stats     Show local usage ledger stats (search credits, fetch efficiency, errors, and disk footprint)
   skill     Print or install the canonical version-locked pleb agent skill
   mcp       Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, pleb_evidence, and pleb_status
