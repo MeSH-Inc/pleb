@@ -16,12 +16,12 @@ class EditionTests(unittest.TestCase):
                             content=f"# {TOPIC} {edition}\n\n{RULES[key]}")
 
             case = install(server, "cross_reference", False)
-            old = page("81", "v3.1", "edition_conflict")
+            old = page("81", "v3.1", "ranked")
             current = page("13", "v3.2", "ranked")
             self.assertTrue(judge(case, [old, current], server))
-            self.assertFalse(judge(case, [dict(old, focus_outcome="ranked"), current], server))
+            self.assertFalse(judge(case, [old], server))
             for wrong in (dict(content=old["content"]), dict(acquired_sha256=old["acquired_sha256"]),
-                          dict(final_url=old["url"]), dict(focus_outcome="edition_conflict"),
+                          dict(final_url=old["url"]), dict(focus_outcome="missing_literal"),
                           dict(content=current["content"].split(" Excludes")[0])):
                 with self.subTest(wrong=wrong):
                     self.assertFalse(judge(case, [dict(current, **wrong)], server))
@@ -33,7 +33,7 @@ class EditionTests(unittest.TestCase):
             self.assertFalse(judge(case, [current, dict(rival, content=current["content"])], server))
 
             case = install(server, "unavailable", True)
-            stale = page("13", "v3.0", "edition_conflict")
+            stale = page("13", "v3.0", "ranked")
             self.assertTrue(judge(case, [old, stale], server))
-            self.assertFalse(judge(case, [old, dict(stale, focus_outcome="ranked")], server))
+            self.assertFalse(judge(case, [old, dict(stale, focus_outcome="no_match")], server))
             self.assertFalse(judge(case, [], server))

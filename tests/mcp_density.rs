@@ -33,17 +33,11 @@ fn extract(args: Value) -> Value {
         "params":{"name":"pleb_extract","arguments":args}})
 }
 
-fn tokens(line: &Value) -> usize {
-    tiktoken_rs::o200k_base_singleton()
-        .encode_ordinary(&format!("{line}\n"))
-        .len()
-}
-
 #[tokio::test]
-async fn exact_budget_includes_id_escaping_metadata_and_follow_up() {
+async fn compact_extract_preserves_body_and_satisfies_strict_schema() {
     let input = "Crème 東京 👋 <|endoftext|> \"quoted\" \\ data.\n".repeat(24);
-    let mut request = extract(json!({"content":input,"content_type":"text/plain","compact":true}));
-    let full = mcp_fixture_call(request.clone(), false).await;
+    let request = extract(json!({"content":input,"content_type":"text/plain","compact":true}));
+    let full = mcp_fixture_call(request, false).await;
     let result = &full["result"];
     assert_eq!(result["isError"], false, "{full}");
     assert!(result["content"][0]["text"]
@@ -56,28 +50,10 @@ async fn exact_budget_includes_id_escaping_metadata_and_follow_up() {
         schema_accepts_strict(schema, schema, &result["structuredContent"]),
         "{full}"
     );
-    let n = tokens(&full);
-    assert!(n > 128);
-    let args = &mut request["params"]["arguments"];
-    args.as_object_mut().unwrap().remove("compact");
-    args["max_tokens"] = json!(n + 75);
-    args["reserve_tokens"] = json!(75);
-    let exact = mcp_fixture_call(request.clone(), false).await;
-    assert_eq!(exact, full);
-    request["params"]["arguments"]["reserve_tokens"] = json!(76);
-    let short = mcp_fixture_call(request, false).await;
-    assert!(tokens(&short) < n);
-    let failure = &short["result"]["structuredContent"];
-    assert_eq!(short["result"]["isError"], true);
-    assert_eq!(failure["kind"], "token_budget");
-    assert_eq!(failure["required_tokens"], n);
-    assert_eq!(short["result"]["content"], json!([]));
-    let schema = &catalog["errors"]["mcp_tool_error"];
-    assert!(schema_accepts_strict(schema, schema, failure), "{failure}");
 }
 
 #[tokio::test]
-async fn compact_requires_structured_negotiation_and_valid_reservation() {
+async fn compact_requires_structured_negotiation_and_boolean_flag() {
     let call = extract(json!({"content":"hello","compact":true}));
     let old = mcp_fixture_protocol(call, false, "2024-11-05").await;
     assert_eq!(old["error"]["code"], -32602, "{old}");
@@ -85,23 +61,14 @@ async fn compact_requires_structured_negotiation_and_valid_reservation() {
     assert_eq!(old["result"]["isError"], false);
     assert!(old["result"].get("structuredContent").is_none());
     for mut args in [
-        json!({"max_tokens":127}),
-        json!({"max_tokens":128,"reserve_tokens":1}),
-        json!({"max_tokens":128,"reserve_tokens":1000}),
-        json!({"reserve_tokens":0}),
-        json!({"compact":false,"max_tokens":250}),
-        json!({"max_tokens":130.5}),
-        json!({"max_tokens":256,"reserve_tokens":-1}),
         json!({"compact":1}),
+        json!({"max_tokens":256}),
+        json!({"reserve_tokens":64}),
     ] {
         args["content"] = json!("hello");
         let reply = mcp_fixture_call(extract(args), false).await;
         assert_eq!(reply["error"]["code"], -32602, "{reply}");
     }
-    let mut large_id = extract(json!({"content":"hello","max_tokens":128}));
-    large_id["id"] = json!("0123456789".repeat(80));
-    let reply = mcp_fixture_call(large_id, false).await;
-    assert_eq!(reply["error"]["code"], -32602, "{reply}");
 }
 
 #[tokio::test]
@@ -146,7 +113,7 @@ async fn compact_preserves_find_absence_and_valid_continuations() {
 #[tokio::test]
 async fn compact_reports_wire_overflow_and_short_tool_errors() {
     let large = extract(
-        json!({"content":"word ".repeat(58000),"content_type":"text/plain","max_tokens":128,"max_bytes":262144}),
+        json!({"content":"word ".repeat(58000),"content_type":"text/plain","compact":true,"max_bytes":262144}),
     );
     let reply = mcp_fixture_call(large, false).await;
     assert_eq!(
@@ -155,7 +122,6 @@ async fn compact_reports_wire_overflow_and_short_tool_errors() {
         "{}",
         reply.to_string().chars().take(300).collect::<String>()
     );
-    assert!(tokens(&reply) <= 128);
     let unsupported =
         extract(json!({"content":"some input","content_type":"image/png","compact":true}));
     let reply = mcp_fixture_call(unsupported, false).await;

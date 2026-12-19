@@ -42,7 +42,7 @@ pub struct CrawlArguments {
     #[arg(long)]
     #[serde(default)]
     pub focus: Option<NonblankString>,
-    /// Attempts.
+    /// Page attempts.
     ///
     /// Counts the seed, failures and skips; defaults to the larger of twice `max_pages` and
     /// `max_pages` plus 4.
@@ -53,7 +53,7 @@ pub struct CrawlArguments {
     #[arg(long)]
     #[serde(default)]
     pub max_output_bytes: Option<ByteCount>,
-    /// Refresh.
+    /// Skip the page cache.
     #[arg(long)]
     #[serde(default)]
     pub no_cache: bool,
@@ -64,7 +64,7 @@ pub struct CrawlArguments {
     #[arg(long)]
     #[serde(default)]
     pub include_leaves: bool,
-    /// Robots policy.
+    /// robots.txt policy.
     ///
     /// `respect` also honors the crawl delay.
     #[arg(long, value_enum, default_value_t = respect_robots())]
@@ -126,15 +126,15 @@ pub struct MapArguments {
     #[arg(long)]
     #[serde(default)]
     pub focus: Option<NonblankString>,
-    /// Attempts.
+    /// Page attempts.
     #[arg(long, default_value_t)]
     #[serde(default)]
     pub max_attempts: MapAttempts,
-    /// Refresh.
+    /// Skip the page cache.
     #[arg(long)]
     #[serde(default)]
     pub no_cache: bool,
-    /// Robots policy.
+    /// robots.txt policy.
     #[arg(long, value_enum, default_value_t = respect_robots())]
     #[serde(default = "respect_robots")]
     pub robots: RobotsPolicy,

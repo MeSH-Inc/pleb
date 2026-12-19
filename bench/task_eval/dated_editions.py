@@ -77,8 +77,7 @@ def judge(case, pages, server):
                 or p.get("acquired_sha256") != hashlib.sha256(server.routes[path]["body"]).hexdigest()
                 or heading + " " + passage not in normalize_for_evidence(p.get("content", ""))):
             return False
-        outcome = "edition_conflict" if case.kind == "date" and key == "81" else "ranked"
-        if p.get("focus_outcome") != outcome:
+        if p.get("focus_outcome") != "ranked":
             return False
     return True
 
@@ -109,7 +108,7 @@ def check(binary, server, home, counter, case, reverse, mode):
     result, tokens, count = read(binary, server, home, counter, case.query, reverse, mode)
     site = server.base_url + "/manual"
     if mode == "map":
-        passed = result["urls"] == [site + "/13"] and not result.get("focus_tie")
+        passed = result["urls"] == [site + "/13"]
     else:
         pages = result["pages"][1:] if mode == "crawl" else result
         passed = judge(case, pages, server)

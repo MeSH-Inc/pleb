@@ -104,7 +104,7 @@ def judge(case, order, pages, urls, cap):
         text = page["content"].partition("<!-- Collapsed sections:")[0]
         if not (page["url"] == page.get("final_url", url) == url and page["status_code"] == 200
                 and page.get("content_outcome") == "complete" and page.get("focus_outcome") == "ranked"
-                and not page.get("truncated") and not page.get("edition_conflict")
+                and not page.get("truncated")
                 and len(page["content"].encode()) <= cap
                 and page["acquired_sha256"] == hashlib.sha256(original).hexdigest()):
             errors.append(f"{days}:source")

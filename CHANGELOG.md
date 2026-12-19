@@ -6,6 +6,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Added
+
+- **Verified raw download receipts & local digest pinning**: `pleb fetch --raw -o <PATH> --json` now checks media type (`--expect-content-type`), response classification, and optional `--expect-sha256` before atomic file replacement and emits a JSON receipt with `acquired_sha256`. Added `--expect-sha256` (alias `--expected-sha256`) to `pleb extract` and `pleb evidence import` so offline reads and local citations pin to the exact downloaded bytes.
+- **Compact structured MCP replies & single-call `pleb_search` reading**: Structured MCP clients (`2025-06-18` / `2025-11-25`) can pass `"compact": true` on `pleb_fetch`, `pleb_extract`, `pleb_crawl`, `pleb_map`, and `pleb_search` to emit each body once in `content[i].text` paired with ordered metadata in `structuredContent`. `pleb_search` also accepts `"read_bytes"` (`1..=12000`) to search and read up to 10 public pages in one structured MCP call while enforcing a single site constraint across redirects.
+- **Focused `map` & `crawl` link ranking and `focus_section` hints**: Added `--focus` (`focus` on MCP) to `pleb map`, prioritized matching links during focused crawls, expanded accessible link labels (`aria-label`/`title`), and surfaced `focus_section` on `missing_literal` public Markdown excerpts when an omitted literal sits under a unique heading.
+
+### Changed
+
+- **Standalone Cronet cache isolation**: Standalone `--no-daemon` Cronet sessions now use ephemeral in-memory engines while the shared `daemon.sock` process owns persistent on-disk storage.
+- **Real-page focus ranking repair & exception preservation ([docs/56-real-page-focus-ablation.md](docs/56-real-page-focus-ablation.md), [docs/57-real-page-claim-conflict-test.md](docs/57-real-page-claim-conflict-test.md))**: Kept the strongest BM25 section first for focused questions, matched bare dotted version numbers (e.g., `2.4`) against `v`-prefixed labels (`v2.4`), preserved sibling exception/scope caveats alongside focused rules, and kept `FocusOutcome` strictly structural (`ranked`, `missing_literal`, `no_match`).
+
+### Fixed
+
+- **Dual-binary daemon ping-pong prevention**: When two distinct live, capability-compatible `pleb` binaries concurrently share one `--state-dir`, `daemon.sock` clients now reuse an actively busy or freshly started (`< 30s`) live compatible daemon via a `build_id`-pinned retry instead of triggering alternating `rpc_shutdown` restarts and 5-second drain timeouts, while still restarting replaced on-disk upgrades immediately.
+- **Empty-body extraction recovery & honest PDF absence**: Recovered main text held inside `<noscript>` fallbacks or dominant `<main>` `role="contentinfo"` containers, emitted a warning when a `clean`/`article` extraction returns no body text from a non-empty page, recovered pending `aria-busy` content regions without retrying login walls in Chromium, and withheld `find_result.certified_absent: true` on native PDF pages containing images or annotations.
+
 ## [1.0.0-rc.8] - 2026-12-16
 
 The eighth release candidate adds the local zero-telemetry usage ledger and redacted recent-failure diagnostics (`pleb stats`), fixes extraction and evidence-search defects surfaced by SREP09 ([docs/53-srep09-and-pre-ga-diagnostics.md](docs/53-srep09-and-pre-ga-diagnostics.md)), removes experimental WebMCP and CDP AXTree surfaces ahead of `1.0.0`, and decomposes `src/extract/dom.rs` behind semantic property fuzz oracles.

@@ -48,19 +48,15 @@ Chromium Cronet embeds BoringSSL (ISC/OpenSSL/SSLeay permissive licenses) and st
 
 ## 3. Rust Crate Dependencies (Pinned in `Cargo.lock`)
 
-All 148 direct and transitive Rust crates pinned in `Cargo.lock` are distributed under permissive licenses audited by `deny.toml` (`cargo-deny`):
+All 139 direct and transitive Rust crates pinned in `Cargo.lock` are distributed under permissive licenses audited by `deny.toml` (`cargo-deny`):
 
 | Crate | Version | License | Source |
 | :--- | :--- | :--- | :--- |
 | `adler2` | `2.0.1` | `0BSD OR MIT OR Apache-2.0` | https://github.com/oyvindln/adler2 |
-| `aho-corasick` | `1.1.5` | `Unlicense OR MIT` | https://github.com/BurntSushi/aho-corasick |
 | `anstyle` | `1.0.14` | `MIT OR Apache-2.0` | https://github.com/rust-cli/anstyle.git |
 | `anyhow` | `1.0.105` | `MIT OR Apache-2.0` | https://github.com/dtolnay/anyhow |
 | `base64` | `0.22.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
-| `bit-set` | `0.8.0` | `Apache-2.0 OR MIT` | https://github.com/contain-rs/bit-set |
-| `bit-vec` | `0.8.0` | `Apache-2.0 OR MIT` | https://github.com/contain-rs/bit-vec |
 | `bitflags` | `2.11.0` | `MIT OR Apache-2.0` | https://github.com/bitflags/bitflags |
-| `bstr` | `1.14.0` | `MIT OR Apache-2.0` | https://github.com/BurntSushi/bstr |
 | `bytes` | `1.11.1` | `MIT` | https://github.com/tokio-rs/bytes |
 | `cc` | `1.2.57` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cc-rs |
 | `cfg-if` | `1.0.4` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cfg-if |
@@ -74,7 +70,6 @@ All 148 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `displaydoc` | `0.2.5` | `MIT OR Apache-2.0` | https://github.com/yaahc/displaydoc |
 | `dyn-clone` | `1.0.20` | `MIT OR Apache-2.0` | https://github.com/dtolnay/dyn-clone |
 | `errno` | `0.3.14` | `MIT OR Apache-2.0` | https://github.com/lambda-fairy/rust-errno |
-| `fancy-regex` | `0.19.2` | `MIT` | https://github.com/fancy-regex/fancy-regex |
 | `fastrand` | `2.3.0` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/fastrand |
 | `find-msvc-tools` | `0.1.9` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cc-rs |
 | `flate2` | `1.1.9` | `MIT OR Apache-2.0` | https://github.com/rust-lang/flate2-rs |
@@ -127,9 +122,6 @@ All 148 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `redox_syscall` | `0.5.18` | `MIT` | https://gitlab.redox-os.org/redox-os/syscall |
 | `ref-cast` | `1.0.27` | `MIT OR Apache-2.0` | https://github.com/dtolnay/ref-cast |
 | `ref-cast-impl` | `1.0.27` | `MIT OR Apache-2.0` | https://github.com/dtolnay/ref-cast |
-| `regex` | `1.13.2` | `MIT OR Apache-2.0` | https://github.com/rust-lang/regex |
-| `regex-automata` | `0.4.19` | `MIT OR Apache-2.0` | https://github.com/rust-lang/regex |
-| `regex-syntax` | `0.8.12` | `MIT OR Apache-2.0` | https://github.com/rust-lang/regex |
 | `ring` | `0.17.14` | `Apache-2.0 AND ISC` | https://github.com/briansmith/ring |
 | `rustc-hash` | `2.1.1` | `Apache-2.0 OR MIT` | https://github.com/rust-lang/rustc-hash |
 | `rustls` | `0.23.46` | `Apache-2.0 OR ISC OR MIT` | https://github.com/rustls/rustls |
@@ -163,7 +155,6 @@ All 148 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `tendril` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
 | `thiserror` | `2.0.18` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror |
 | `thiserror-impl` | `2.0.18` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror |
-| `tiktoken-rs` | `0.12.1` | `MIT` | https://github.com/zurawiki/tiktoken-rs |
 | `tinystr` | `0.8.2` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `tokio` | `1.54.2` | `MIT` | https://github.com/tokio-rs/tokio |
 | `tokio-macros` | `2.7.2` | `MIT` | https://github.com/tokio-rs/tokio |

@@ -1610,22 +1610,14 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
         .await;
         let result = &response["result"];
         let text = result["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("2 destinations tied"), "{response}");
         let data = &result["structuredContent"];
-        assert_eq!(data["focus_tie"]["candidates"], 2, "{response}");
-        assert_eq!(data["focus_tie"]["matched_terms"], 2);
         if name == "pleb_map" {
             assert_eq!(data["urls"].as_array().unwrap().len(), 1);
             assert_eq!(data["pages_attempted"], 1);
         } else {
-            assert_eq!(data["focus_tie"]["depth"], 1);
-            assert_eq!(
-                data["pages"][1]["focus_outcome"], "edition_conflict",
-                "{response}"
-            );
+            assert_eq!(data["pages"][1]["focus_outcome"], "ranked", "{response}");
             assert_eq!(data["pages"][2]["focus_outcome"], "ranked");
             assert!(text.contains("14 days. Excludes gift cards."));
-            assert!(text.contains("different version"));
         }
     }
 
@@ -1644,7 +1636,6 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
     )
     .await;
     let data = &nested["result"]["structuredContent"];
-    assert_eq!(data["focus_tie"]["candidates"], 2, "{nested}");
     assert_eq!(
         data["urls"],
         json!([format!("{base}/docs/81"), format!("{base}/docs/13")])

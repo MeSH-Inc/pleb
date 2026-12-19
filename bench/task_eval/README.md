@@ -223,9 +223,9 @@ uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/
 uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/editions.py --pleb-bin "$CANDIDATE"
 ```
 
-The same ten scenarios run in both link orders under 2,000 output tokens, including stderr. The one-slot map checks for either the correct distinguishable link or an explicit tie. It never reads the child and earns no passage credit. The two-slot map reader fetches both links only when the map reports a tie. The crawl can read the seed and two children. The reader accepts a single `ranked` page. The independent judge requires the intended final URL, complete status, byte digest, edition, rule and exception.
+The same ten scenarios run in both link orders under 2,000 output tokens, including stderr. The one-slot map checks distinguishable links without reading children. The two-slot map reader and crawl fetch competing links and require every returned page to preserve its final URL, complete status, byte digest, edition, rule and exception.
 
-Report the eight answerable scenarios separately from two controls. When both archived pages mention an unavailable edition, both must flag the version conflict. When two pages print the same edition with different rules, both must survive for comparison. Neither control earns credit for a single answer. These cases measure what a bounded reader can observe. The harness makes no claim about independent publishers or real-world freshness.
+Report the eight answerable scenarios separately from two controls. When both archived pages mention an unavailable edition or print the same edition with different rules, both must survive with intact provenance for comparison. Neither control earns credit for a single answer. These cases measure what a bounded reader can observe. The harness makes no claim about independent publishers or real-world freshness.
 
 ## Dated editions
 
@@ -236,7 +236,7 @@ uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/
 
 Five dated policies and two same-edition controls run in both input orders on loopback. Each batch reads two pages. A depth-one crawl reads the seed and both children. A separate one-slot map checks the five date labels without fetching a child. The inputs include a stale policy published on the requested date, an earlier edition explicitly requested by the reader and generic document titles above dated headings.
 
-The judge requires each rule and its exception under the right heading and final URL with complete acquisition and matching digest. The stale page of a dated pair must report `edition_conflict` and every other page `ranked`. Every response must fit 2,000 output tokens including stderr. Request counts include robots and the seed when applicable. These controlled pairs do not measure real-world authority.
+The judge requires each rule and its exception under the right heading and final URL with complete acquisition, `ranked` focus outcome, and matching digest. Every response must fit 2,000 output tokens including stderr. Request counts include robots and the seed when applicable. These controlled pairs do not measure real-world authority.
 
 ## Compact MCP replies
 
@@ -249,4 +249,4 @@ uv run --offline --no-project --with tiktoken==0.14.0 python -B bench/task_eval/
 
 The driver runs isolated `serve_io` sessions over the negotiated structured protocol. It allows the local test origin for batch and crawl calls. Public MCP acquisition rules stay in force in the shipped binary. The benchmark replays the dated panel in both orders for 14 batch, 14 crawl and 10 map pairs. Use `--baseline` to run just the standard arm.
 
-Each arm must pass the source judge. Compare decoded passages, digests, warnings, focus decisions, traversal stops, selected URLs and request counts. Count each complete JSON-RPC response line including its ID and newline. Exclude the test harness prefix, initialization and tool listings. Compact calls use `max_tokens=2000` and `reserve_tokens=500`. Separate probes check each mode one token below the size measured in Python. The paired gate requires at least 30% fewer total tokens across the 38 replies. Individual gains depend on how much of each reply consists of passage text.
+Each arm must pass the source judge. Compare decoded passages, digests, warnings, focus decisions, traversal stops, selected URLs and request counts. Count each complete JSON-RPC response line including its ID and newline. Exclude the test harness prefix, initialization and tool listings. Compact calls use `compact=true`. The paired gate requires at least 30% fewer total tokens across the 38 replies. Individual gains depend on how much of each reply consists of passage text.

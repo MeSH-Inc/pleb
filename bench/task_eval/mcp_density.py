@@ -72,7 +72,7 @@ def decode(raw, mode, compact):
 
 def validate(case, mode, server, meta, pages):
     if mode == "map":
-        return meta["urls"] == [server.base_url + "/manual/13"] and not meta.get("focus_tie")
+        return meta["urls"] == [server.base_url + "/manual/13"]
     if mode == "crawl":
         if meta.get("failed_pages") or not pages or pages[0]["url"] != server.base_url + "/manual":
             return False
@@ -94,7 +94,7 @@ def arguments(server, case, mode, reverse):
 def check(call, counter, server, case, mode, reverse, compact):
     name, args = arguments(server, case, mode, reverse)
     if compact:
-        args.update(max_tokens=2000, reserve_tokens=500)
+        args.update(compact=True)
     before = len(server.requests)
     raw = call(name, args)
     gets = len(server.requests)-before
@@ -106,26 +106,12 @@ def check(call, counter, server, case, mode, reverse, compact):
     return dict(tokens=tokens, requests=gets, bytes=len(raw.encode())), meta, pages
 
 
-def check_boundary(call, counter, server, case, mode, reverse, size):
-    """Cross-check the Rust tokenizer with the independent Python encoding."""
-    name, args = arguments(server, case, mode, reverse)
-    before = len(server.requests)
-    raw = call(name, dict(args, max_tokens=size + 99, reserve_tokens=100))
-    result = json.loads(raw)["result"]
-    meta = result["structuredContent"]
-    if (len(server.requests) - before != (4 if mode == "crawl" else 2)
-            or counter.count(raw) >= size or result["isError"] is not True or result["content"]
-            or meta.get("kind") != "token_budget" or meta.get("required_tokens") != size):
-        raise AssertionError(("one token short", mode, case.name, size, meta))
-    return dict(mode=mode, case=case.name, required=size, error_tokens=counter.count(raw))
-
-
 def run(binary, baseline):
     counter = TokenCounter()
     if counter.name != "tiktoken:o200k_base":
         raise ValueError("requires cached o200k_base")
     fingerprint = sha256(Path(binary).read_bytes()).hexdigest()
-    rows, boundaries = [], {}
+    rows = []
     with FixtureHTTPServer([]) as server, driver(binary) as call:
         for case in dates.CASES:
             for reverse in (False, True):
@@ -135,7 +121,7 @@ def run(binary, baseline):
                     row = dict(case=case.name, panel=dates.__name__, reverse=reverse, mode=mode, full=full)
                     if not baseline:
                         small, other, bodies = check(call, counter, server, case, mode, reverse, True)
-                        for field in ("focus_tie", "stop_reason", "truncated", "pages_attempted", "failed_pages",
+                        for field in ("stop_reason", "truncated", "pages_attempted", "failed_pages",
                                       "document_leaves", "seed_url", "urls"):
                             if meta.get(field) != other.get(field):
                                 raise AssertionError((case.name, mode, field))
@@ -146,17 +132,11 @@ def run(binary, baseline):
                                     raise AssertionError((case.name, mode, field))
                             if left.get("warning") and left["warning"] != right.get("warning"):
                                 raise AssertionError("lost warning")
-                            if right.get("focus_outcome") == "edition_conflict" and not right.get("warning"):
-                                raise AssertionError("lost edition warning")
-                        if mode not in boundaries:
-                            boundaries[mode] = check_boundary(call, counter, server, case, mode, reverse, small["tokens"])
                         row["compact"] = small
                     rows.append(row)
     if fingerprint != sha256(Path(binary).read_bytes()).hexdigest():
         raise RuntimeError("driver changed during test")
-    if not baseline and set(boundaries) != {"batch", "crawl", "map"}:
-        raise AssertionError("missing over-budget probe")
-    return dict(driver_sha256=fingerprint, tokenizer=counter.name, rows=rows, boundaries=boundaries)
+    return dict(driver_sha256=fingerprint, tokenizer=counter.name, rows=rows)
 
 
 if __name__ == "__main__":

@@ -155,7 +155,7 @@ pub(super) fn plan_with_output(
                         ));
                     }
                     if matches!(output, OutputMode::Full) {
-                        output = OutputMode::Compact { limit: None };
+                        output = OutputMode::Compact;
                     }
                 }
                 ToolCall::Search { plan, read_bytes }
@@ -173,62 +173,24 @@ pub(super) fn plan_with_output(
 #[derive(Clone, Copy)]
 pub(super) enum OutputMode {
     Full,
-    Compact { limit: Option<usize> },
+    Compact,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct OutputArguments {
-    /// Concise.
+    /// Concise structured output.
     ///
-    /// Requires structured output. Each passage appears once.
+    /// Requires structured output (MCP 2025-06-18 or newer). Each passage appears once.
     compact: Option<bool>,
-    /// o200k.
-    ///
-    /// Counts the full JSON-RPC reply and enables compact mode.
-    max_tokens: Option<Bounded<128, { u64::MAX }>>,
-    /// Reserve.
-    ///
-    /// Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128.
-    reserve_tokens: Option<Bounded<0, { u64::MAX }>>,
 }
 
 impl OutputArguments {
     fn validate(self) -> Result<OutputMode, ArgumentError> {
-        let Some(max) = self.max_tokens else {
-            if self.reserve_tokens.is_some() {
-                return Err(ArgumentError::rule(
-                    "{0} requires {1}",
-                    [
-                        Parameter::named("reserve_tokens"),
-                        Parameter::named("max_tokens"),
-                    ],
-                ));
-            }
-            return Ok(if self.compact.unwrap_or_default() {
-                OutputMode::Compact { limit: None }
-            } else {
-                OutputMode::Full
-            });
-        };
-        if self.compact == Some(false) {
-            return Err(ArgumentError::rule(
-                "{0} cannot be false with {1}",
-                [Parameter::named("compact"), Parameter::named("max_tokens")],
-            ));
-        }
-        let limit = max
-            .as_usize()
-            .saturating_sub(self.reserve_tokens.map_or(0, Bounded::as_usize));
-        if limit < 128 {
-            return Err(ArgumentError::rule(
-                "{0} minus {1} must leave at least 128 tokens",
-                [
-                    Parameter::named("max_tokens"),
-                    Parameter::named("reserve_tokens"),
-                ],
-            ));
-        }
-        Ok(OutputMode::Compact { limit: Some(limit) })
+        Ok(if self.compact.unwrap_or_default() {
+            OutputMode::Compact
+        } else {
+            OutputMode::Full
+        })
     }
 }
 

@@ -82,9 +82,6 @@ pub(super) fn crawl(result: crawl::CrawlResult, seed: &str) -> Value {
         "stop_reason":result.stop_reason,"truncated":truncated,
         "document_leaves":result.document_leaves,"failed_pages":result.failed_pages,
     });
-    if let Some(tie) = result.focus_tie {
-        meta["focus_tie"] = json!(tie);
-    }
     if let Some(hint) = result.path_filter_hint {
         meta["path_filter_hint"] = json!(hint);
     }
@@ -102,81 +99,30 @@ pub(super) fn crawl(result: crawl::CrawlResult, seed: &str) -> Value {
     json!({"content":content,"isError":false,"structuredContent":meta})
 }
 
-fn failure(required: Option<usize>) -> Value {
-    let payload = match required {
-        Some(count) => json!({"kind":"token_budget","required_tokens":count,
-            "error":"Reply exceeds available tokens.","hint":"Raise max_tokens or narrow the request."}),
-        None => json!({"kind":"wire_limit","error":"Reply exceeds 256 KiB.",
-            "hint":"Request fewer pages or smaller passages."}),
-    };
-    json!({"content":[],"isError":true,"structuredContent":payload})
-}
-
-fn wire(budget: WireBudget<'_>, result: &Value) -> String {
-    let mut line = super::result_envelope(budget.id, result).to_string();
-    line.push('\n');
-    line
-}
-
-// Each ordinary token covers at least one byte. Skip the tokenizer entirely
-// when even this upper bound fits, including on cold starts.
-async fn excess(line: String, limit: usize) -> Result<Option<usize>, RpcError> {
-    if line.len() <= limit {
-        return Ok(None);
-    }
-    let n = tokio::task::spawn_blocking(move || {
-        tiktoken_rs::o200k_base_singleton()
-            .encode_ordinary(&line)
-            .len()
+fn failure() -> Value {
+    json!({
+        "content": [],
+        "isError": true,
+        "structuredContent": {
+            "kind": "wire_limit",
+            "error": "Reply exceeds 256 KiB.",
+            "hint": "Request fewer pages or smaller passages."
+        }
     })
-    .await
-    .map_err(|_| RpcError {
-        code: -32603,
-        message: "token counting failed".into(),
-    })?;
-    Ok((n > limit).then_some(n))
 }
 
-pub(super) async fn preflight(
-    budget: WireBudget<'_>,
-    limit: Option<usize>,
-) -> Result<(), RpcError> {
+pub(super) fn preflight(budget: WireBudget<'_>) -> Result<(), RpcError> {
     if !budget.structured {
         return Err(RpcError::invalid_params(
             "compact requires a structured MCP protocol (2025-06-18 or newer)",
         ));
     }
-    if let Some(limit) = limit {
-        // The longest possible count is bounded by the byte limit. Check the
-        // request id before any acquisition, even if the result will be an error.
-        if excess(
-            wire(budget, &failure(Some(MAX_MCP_BATCH_RESPONSE_BYTES))),
-            limit,
-        )
-        .await?
-        .is_some()
-        {
-            return Err(RpcError::invalid_params(
-                "request id leaves too little room for a budget error",
-            ));
-        }
-    }
     Ok(())
 }
 
-pub(super) async fn fit(
-    budget: WireBudget<'_>,
-    result: Value,
-    limit: Option<usize>,
-) -> Result<Value, RpcError> {
-    let bytes = budget.response_len(&result);
-    if bytes > MAX_MCP_BATCH_RESPONSE_BYTES {
-        return Ok(failure(None));
-    }
-    if let Some(limit) = limit.filter(|&limit| bytes > limit) {
-        if let Some(required) = excess(wire(budget, &result), limit).await? {
-            return Ok(failure(Some(required)));
-        }
+pub(super) fn fit(budget: WireBudget<'_>, result: Value) -> Result<Value, RpcError> {
+    if budget.response_len(&result) > MAX_MCP_BATCH_RESPONSE_BYTES {
+        return Ok(failure());
     }
     Ok(result)
 }

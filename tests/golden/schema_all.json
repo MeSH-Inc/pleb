@@ -243,14 +243,9 @@
                 "transport",
                 "unsupported_content_type",
                 "unsupported_schema_version",
-                "wire_limit",
-                "token_budget"
+                "wire_limit"
               ],
               "type": "string"
-            },
-            "required_tokens": {
-              "minimum": 1,
-              "type": "integer"
             }
           },
           "required": [
@@ -272,105 +267,10 @@
         "$defs": {},
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "allOf": [
-          {
-            "if": {
-              "properties": {
-                "reserve_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "reserve_tokens"
-              ]
-            },
-            "then": {
-              "properties": {
-                "max_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "max_tokens"
-              ]
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "max_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "max_tokens"
-              ]
-            },
-            "then": {
-              "not": {
-                "properties": {
-                  "compact": {
-                    "allOf": [
-                      {
-                        "not": {
-                          "anyOf": [
-                            {
-                              "type": "null"
-                            },
-                            {
-                              "maxItems": 0,
-                              "type": "array"
-                            }
-                          ]
-                        }
-                      },
-                      {
-                        "const": false
-                      }
-                    ]
-                  }
-                },
-                "required": [
-                  "compact"
-                ]
-              }
-            }
-          }
-        ],
         "description": "Crawl same-origin pages.",
         "properties": {
           "compact": {
-            "description": "Concise.\n\nRequires structured output. Each passage appears once.",
+            "description": "Concise structured output.\n\nRequires structured output (MCP 2025-06-18 or newer). Each passage appears once.",
             "type": [
               "boolean",
               "null"
@@ -400,7 +300,7 @@
           },
           "max_attempts": {
             "default": null,
-            "description": "Attempts.\n\nCounts the seed, failures and skips; defaults to the larger of twice `max_pages` and\n`max_pages` plus 4.",
+            "description": "Page attempts.\n\nCounts the seed, failures and skips; defaults to the larger of twice `max_pages` and\n`max_pages` plus 4.",
             "maximum": 200,
             "minimum": 1,
             "type": [
@@ -424,17 +324,9 @@
             "minimum": 1,
             "type": "integer"
           },
-          "max_tokens": {
-            "description": "o200k.\n\nCounts the full JSON-RPC reply and enables compact mode.",
-            "minimum": 128,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "no_cache": {
             "default": false,
-            "description": "Refresh.",
+            "description": "Skip the page cache.",
             "type": "boolean"
           },
           "path_filter": {
@@ -447,17 +339,9 @@
               "null"
             ]
           },
-          "reserve_tokens": {
-            "description": "Reserve.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "robots": {
             "default": "respect",
-            "description": "Robots policy.\n\n`respect` also honors the crawl delay.",
+            "description": "robots.txt policy.\n\n`respect` also honors the crawl delay.",
             "enum": [
               "respect",
               "ignore"
@@ -556,7 +440,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -633,27 +516,6 @@
                   },
                   "minItems": 1,
                   "type": "array"
-                },
-                "focus_tie": {
-                  "properties": {
-                    "candidates": {
-                      "minimum": 2,
-                      "type": "integer"
-                    },
-                    "depth": {
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "matched_terms": {
-                      "minimum": 0,
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "candidates",
-                    "matched_terms"
-                  ],
-                  "type": "object"
                 },
                 "omitted_document_leaves": {
                   "minimum": 1,
@@ -893,27 +755,6 @@
                   },
                   "type": "array"
                 },
-                "focus_tie": {
-                  "properties": {
-                    "candidates": {
-                      "minimum": 2,
-                      "type": "integer"
-                    },
-                    "depth": {
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "matched_terms": {
-                      "minimum": 0,
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "candidates",
-                    "matched_terms"
-                  ],
-                  "type": "object"
-                },
                 "pages": {
                   "items": {
                     "$ref": "#/$defs/McpCompactPage"
@@ -1014,7 +855,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -1113,27 +953,6 @@
                   },
                   "type": "array"
                 },
-                "focus_tie": {
-                  "properties": {
-                    "candidates": {
-                      "minimum": 2,
-                      "type": "integer"
-                    },
-                    "depth": {
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "matched_terms": {
-                      "minimum": 0,
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "candidates",
-                    "matched_terms"
-                  ],
-                  "type": "object"
-                },
                 "pages": {
                   "items": {
                     "$ref": "#/$defs/McpCrawlPage"
@@ -1216,7 +1035,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -5881,99 +5699,6 @@
                 }
               }
             }
-          },
-          {
-            "if": {
-              "properties": {
-                "reserve_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "reserve_tokens"
-              ]
-            },
-            "then": {
-              "properties": {
-                "max_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "max_tokens"
-              ]
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "max_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "max_tokens"
-              ]
-            },
-            "then": {
-              "not": {
-                "properties": {
-                  "compact": {
-                    "allOf": [
-                      {
-                        "not": {
-                          "anyOf": [
-                            {
-                              "type": "null"
-                            },
-                            {
-                              "maxItems": 0,
-                              "type": "array"
-                            }
-                          ]
-                        }
-                      },
-                      {
-                        "const": false
-                      }
-                    ]
-                  }
-                },
-                "required": [
-                  "compact"
-                ]
-              }
-            }
           }
         ],
         "description": "Extract offline.\n\nPass exactly one of `content` or `artifact_path`.",
@@ -6031,7 +5756,7 @@
             ]
           },
           "compact": {
-            "description": "Concise.\n\nRequires structured output. Each passage appears once.",
+            "description": "Concise structured output.\n\nRequires structured output (MCP 2025-06-18 or newer). Each passage appears once.",
             "type": [
               "boolean",
               "null"
@@ -6057,7 +5782,7 @@
           },
           "find": {
             "default": null,
-            "description": "Literal.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
+            "description": "Whole-doc phrase find.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -6094,14 +5819,6 @@
               "null"
             ]
           },
-          "max_tokens": {
-            "description": "o200k.\n\nCounts the full JSON-RPC reply and enables compact mode.",
-            "minimum": 128,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "metadata_only": {
             "default": false,
             "description": "Omit body.",
@@ -6119,26 +5836,18 @@
           },
           "offset": {
             "default": 0,
-            "description": "Next-Offset.",
+            "description": "Start byte from `Next-Offset`.",
             "minimum": 0,
             "type": "integer"
           },
           "outline": {
             "default": false,
-            "description": "Headings.\n\nLists each heading with the size of its subtree instead of the body.",
+            "description": "Inspect before sections.\n\nLists each heading with the size of its subtree instead of the body.",
             "type": "boolean"
-          },
-          "reserve_tokens": {
-            "description": "Reserve.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
           },
           "resource_kinds": {
             "default": [],
-            "description": "Asset kinds.",
+            "description": "Resource kinds to keep.",
             "items": {
               "enum": [
                 "diagram",
@@ -6200,7 +5909,7 @@
           },
           "sections": {
             "default": [],
-            "description": "Heading/#N.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
+            "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
             "items": {
               "minLength": 1,
               "pattern": "\\S",
@@ -6260,7 +5969,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -6638,7 +6346,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -6738,7 +6445,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -7477,99 +7183,6 @@
                 }
               }
             }
-          },
-          {
-            "if": {
-              "properties": {
-                "reserve_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "reserve_tokens"
-              ]
-            },
-            "then": {
-              "properties": {
-                "max_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "max_tokens"
-              ]
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "max_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "max_tokens"
-              ]
-            },
-            "then": {
-              "not": {
-                "properties": {
-                  "compact": {
-                    "allOf": [
-                      {
-                        "not": {
-                          "anyOf": [
-                            {
-                              "type": "null"
-                            },
-                            {
-                              "maxItems": 0,
-                              "type": "array"
-                            }
-                          ]
-                        }
-                      },
-                      {
-                        "const": false
-                      }
-                    ]
-                  }
-                },
-                "required": [
-                  "compact"
-                ]
-              }
-            }
           }
         ],
         "description": "Fetch URLs. Use focus, find, or outline then sections.\n\nPass exactly one of `url`, `urls` or `requests`; `url` may be omitted with `no_navigate`.",
@@ -8217,7 +7830,7 @@
         ],
         "properties": {
           "compact": {
-            "description": "Concise.\n\nRequires structured output. Each passage appears once.",
+            "description": "Concise structured output.\n\nRequires structured output (MCP 2025-06-18 or newer). Each passage appears once.",
             "type": [
               "boolean",
               "null"
@@ -8236,7 +7849,7 @@
           },
           "find": {
             "default": null,
-            "description": "Literal.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
+            "description": "Whole-doc phrase find.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -8273,14 +7886,6 @@
               "null"
             ]
           },
-          "max_tokens": {
-            "description": "o200k.\n\nCounts the full JSON-RPC reply and enables compact mode.",
-            "minimum": 128,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "metadata_only": {
             "default": false,
             "description": "Omit body.",
@@ -8288,7 +7893,7 @@
           },
           "no_cache": {
             "default": false,
-            "description": "Refresh.",
+            "description": "Skip the page cache.",
             "type": "boolean"
           },
           "no_images": {
@@ -8314,7 +7919,7 @@
           },
           "outline": {
             "default": false,
-            "description": "Headings.\n\nLists each heading with the size of its subtree instead of the body.",
+            "description": "Inspect before sections.\n\nLists each heading with the size of its subtree instead of the body.",
             "type": "boolean"
           },
           "render": {
@@ -8641,7 +8246,7 @@
                 },
                 "find": {
                   "default": null,
-                  "description": "Literal.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
+                  "description": "Whole-doc phrase find.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
                   "minLength": 1,
                   "pattern": "\\S",
                   "type": [
@@ -8675,12 +8280,12 @@
                 },
                 "outline": {
                   "default": false,
-                  "description": "Headings.\n\nLists each heading with the size of its subtree instead of the body.",
+                  "description": "Inspect before sections.\n\nLists each heading with the size of its subtree instead of the body.",
                   "type": "boolean"
                 },
                 "resource_kinds": {
                   "default": [],
-                  "description": "Asset kinds.",
+                  "description": "Resource kinds to keep.",
                   "items": {
                     "enum": [
                       "diagram",
@@ -8697,7 +8302,7 @@
                 },
                 "sections": {
                   "default": [],
-                  "description": "Heading/#N.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
+                  "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
                   "items": {
                     "minLength": 1,
                     "pattern": "\\S",
@@ -8722,17 +8327,9 @@
             "minItems": 1,
             "type": "array"
           },
-          "reserve_tokens": {
-            "description": "Reserve.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "resource_kinds": {
             "default": [],
-            "description": "Asset kinds.",
+            "description": "Resource kinds to keep.",
             "items": {
               "enum": [
                 "diagram",
@@ -8787,7 +8384,7 @@
           },
           "robots": {
             "default": "ignore",
-            "description": "Robots policy.",
+            "description": "robots.txt policy.",
             "enum": [
               "respect",
               "ignore"
@@ -8813,7 +8410,7 @@
           },
           "sections": {
             "default": [],
-            "description": "Heading/#N.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
+            "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
             "items": {
               "minLength": 1,
               "pattern": "\\S",
@@ -9008,7 +8605,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -9385,7 +8981,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -9815,7 +9410,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -10223,7 +9817,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -10784,7 +10377,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -10896,7 +10488,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -11022,7 +10613,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -11292,7 +10882,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]
@@ -11581,105 +11170,10 @@
         "$defs": {},
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "allOf": [
-          {
-            "if": {
-              "properties": {
-                "reserve_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "reserve_tokens"
-              ]
-            },
-            "then": {
-              "properties": {
-                "max_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "max_tokens"
-              ]
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "max_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "max_tokens"
-              ]
-            },
-            "then": {
-              "not": {
-                "properties": {
-                  "compact": {
-                    "allOf": [
-                      {
-                        "not": {
-                          "anyOf": [
-                            {
-                              "type": "null"
-                            },
-                            {
-                              "maxItems": 0,
-                              "type": "array"
-                            }
-                          ]
-                        }
-                      },
-                      {
-                        "const": false
-                      }
-                    ]
-                  }
-                },
-                "required": [
-                  "compact"
-                ]
-              }
-            }
-          }
-        ],
         "description": "Map site URLs.",
         "properties": {
           "compact": {
-            "description": "Concise.\n\nRequires structured output. Each passage appears once.",
+            "description": "Concise structured output.\n\nRequires structured output (MCP 2025-06-18 or newer). Each passage appears once.",
             "type": [
               "boolean",
               "null"
@@ -11704,22 +11198,14 @@
           },
           "max_attempts": {
             "default": 20,
-            "description": "Attempts.",
+            "description": "Page attempts.",
             "maximum": 200,
             "minimum": 1,
             "type": "integer"
           },
-          "max_tokens": {
-            "description": "o200k.\n\nCounts the full JSON-RPC reply and enables compact mode.",
-            "minimum": 128,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "no_cache": {
             "default": false,
-            "description": "Refresh.",
+            "description": "Skip the page cache.",
             "type": "boolean"
           },
           "no_sitemap": {
@@ -11737,17 +11223,9 @@
               "null"
             ]
           },
-          "reserve_tokens": {
-            "description": "Reserve.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "robots": {
             "default": "respect",
-            "description": "Robots policy.",
+            "description": "robots.txt policy.",
             "enum": [
               "respect",
               "ignore"
@@ -11842,27 +11320,6 @@
                   },
                   "minItems": 1,
                   "type": "array"
-                },
-                "focus_tie": {
-                  "properties": {
-                    "candidates": {
-                      "minimum": 2,
-                      "type": "integer"
-                    },
-                    "depth": {
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "matched_terms": {
-                      "minimum": 0,
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "candidates",
-                    "matched_terms"
-                  ],
-                  "type": "object"
                 },
                 "from_sitemap": {
                   "minimum": 0,
@@ -12022,27 +11479,6 @@
                   },
                   "type": "array"
                 },
-                "focus_tie": {
-                  "properties": {
-                    "candidates": {
-                      "minimum": 2,
-                      "type": "integer"
-                    },
-                    "depth": {
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "matched_terms": {
-                      "minimum": 0,
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "candidates",
-                    "matched_terms"
-                  ],
-                  "type": "object"
-                },
                 "from_sitemap": {
                   "minimum": 0,
                   "type": "integer"
@@ -12158,101 +11594,6 @@
         "$defs": {},
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "allOf": [
-          {
-            "if": {
-              "properties": {
-                "reserve_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "reserve_tokens"
-              ]
-            },
-            "then": {
-              "properties": {
-                "max_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "max_tokens"
-              ]
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "max_tokens": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "maxItems": 0,
-                        "type": "array"
-                      }
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "max_tokens"
-              ]
-            },
-            "then": {
-              "not": {
-                "properties": {
-                  "compact": {
-                    "allOf": [
-                      {
-                        "not": {
-                          "anyOf": [
-                            {
-                              "type": "null"
-                            },
-                            {
-                              "maxItems": 0,
-                              "type": "array"
-                            }
-                          ]
-                        }
-                      },
-                      {
-                        "const": false
-                      }
-                    ]
-                  }
-                },
-                "required": [
-                  "compact"
-                ]
-              }
-            }
-          }
-        ],
         "description": "Web search.",
         "properties": {
           "budget": {
@@ -12270,7 +11611,7 @@
             ]
           },
           "compact": {
-            "description": "Concise.\n\nRequires structured output. Each passage appears once.",
+            "description": "Concise structured output.\n\nRequires structured output (MCP 2025-06-18 or newer). Each passage appears once.",
             "type": [
               "boolean",
               "null"
@@ -12302,14 +11643,6 @@
             "maximum": 20,
             "minimum": 1,
             "type": "integer"
-          },
-          "max_tokens": {
-            "description": "o200k.\n\nCounts the full JSON-RPC reply and enables compact mode.",
-            "minimum": 128,
-            "type": [
-              "integer",
-              "null"
-            ]
           },
           "mode": {
             "default": "auto",
@@ -12347,14 +11680,6 @@
             "description": "Focused bytes per hit.\n\nPublic pages only. Up to ten hits. Implies compact output.",
             "maximum": 12000,
             "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "reserve_tokens": {
-            "description": "Reserve.\n\nSubtract this many tokens from `max_tokens` for follow-up. Leave at least 128.",
-            "minimum": 0,
             "type": [
               "integer",
               "null"
@@ -12645,7 +11970,6 @@
                 "focus_outcome": {
                   "enum": [
                     "ranked",
-                    "edition_conflict",
                     "missing_literal",
                     "no_match"
                   ]

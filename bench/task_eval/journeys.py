@@ -180,14 +180,6 @@ def boundaries(server, new):
         pages = j.search(case.question, True, 1, True)
         if pages[0]["ok"] or pages[0]["content"] or server.requests[-1] != path:
             raise ValueError(f"{kind} escaped scope or was returned as evidence")
-    discovery.install_routes(server, case, False)
-    j = new()
-    raw = j.invoke("pleb_search", provider="searxng", query=case.question, limit=1,
-                   site=server.base_url + "/manual", read_bytes=1600, max_tokens=128)
-    reply = json.loads(raw)["result"]
-    if (not reply["isError"] or reply["structuredContent"].get("kind") != "token_budget"
-            or j.tokens > 128 or reply["content"]):
-        raise ValueError("partial evidence returned on budget failure")
     # The same SearXNG payload includes a second distinct peer after
     # a fragment alias. Spending both slots on the first URL hides a conflict.
     for name, query, judge in controls(server):
@@ -201,7 +193,7 @@ def boundaries(server, new):
             pages = new().search(query, True, 2, True)
             if [p["url"] for p in pages] != [first["url"], second["url"]] or not judge(pages):
                 raise ValueError("duplicate displaced a disagreeing peer")
-    return ["location", "refresh", "token_budget", "fragment_alias", "fragment_alias_reverse"]
+    return ["location", "refresh", "fragment_alias", "fragment_alias_reverse"]
 
 
 def identity(binary):

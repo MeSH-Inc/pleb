@@ -55,16 +55,6 @@ pub(crate) fn inventory_version(label: &str) -> Option<(&str, Vec<u32>)> {
     Some((stem, parts))
 }
 
-/// HTML conversion can prepend the document title as another level-one
-/// heading. Recognize that exact prefix only when immediately followed by
-/// the article heading. Never skip an introduction to reach a later section.
-pub(super) fn after_page_title<'a>(text: &'a str, title: Option<&str>) -> Option<&'a str> {
-    let (first, tail) = text.split_once('\n')?;
-    let body = tail.trim_start();
-    (body.starts_with("# ") && first.strip_prefix("# ")? == super::escape_md_link_brackets(title?))
-        .then_some(body)
-}
-
 fn digits(text: &str, len: usize) -> Option<u32> {
     if text.len() != len || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -142,12 +132,6 @@ pub(super) fn dates(text: &str) -> impl Iterator<Item = (Range<usize>, String)> 
     })
 }
 
-pub(super) fn unique_date(text: &str) -> Option<String> {
-    let mut labels = dates(text);
-    let (_, first) = labels.next()?;
-    labels.all(|(_, other)| other == first).then_some(first)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,17 +168,14 @@ mod tests {
             let keys: Vec<_> = dates(text).map(|(_, key)| key).collect();
             assert_eq!(keys, expected, "{text}");
         }
-        assert_eq!(unique_date("2025 edition").as_deref(), Some("2025"));
-        assert_eq!(unique_date("edition: 2025").as_deref(), Some("2025"));
         for text in [
             "29 February 2023 edition",
             "2025-02-29",
             "2025-13",
             "04/03/2025",
             "2025 items",
-            "2024-01-01 vs 2025-01-01",
         ] {
-            assert_eq!(unique_date(text), None, "{text}");
+            assert_eq!(dates(text).next(), None, "{text}");
         }
     }
 }

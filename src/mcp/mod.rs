@@ -226,7 +226,7 @@ fn protocol_request(
                     "name": "pleb",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": format!("{instructions} With structuredContent, compact=true pairs content[i] with items[i] or pages[i] and omits search/map prose. max_tokens caps the whole reply (o200k) and implies compact. Use reserve_tokens for follow-up.")
+                "instructions": format!("{instructions} With structuredContent, compact=true pairs content[i] with items[i] or pages[i] and omits search/map prose.")
             }))
         }
         "tools/list" => {
@@ -273,9 +273,9 @@ async fn call_tool(
     call: ToolCall,
     output: plan::OutputMode,
 ) -> std::result::Result<Value, RpcError> {
-    let compact = matches!(output, plan::OutputMode::Compact { .. });
-    if let plan::OutputMode::Compact { limit } = output {
-        compact::preflight(budget, limit).await?;
+    let compact = matches!(output, plan::OutputMode::Compact);
+    if compact {
+        compact::preflight(budget)?;
     }
     let structured_only = matches!(
         &call,
@@ -308,11 +308,11 @@ async fn call_tool(
             .await
             .unwrap_or_else(|error| evidence_tool_error(budget, &error))),
     }?;
-    if let plan::OutputMode::Compact { limit } = output {
+    if compact {
         if structured_only || result["isError"] == true {
             result["content"] = json!([]);
         }
-        return compact::fit(budget, result, limit).await;
+        return compact::fit(budget, result);
     }
     Ok(result)
 }

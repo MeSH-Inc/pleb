@@ -87,3 +87,11 @@ For untrusted or multi-tenant MCP hosts, start `pleb mcp --public-only` (or set 
 ## 10. Binary-Only SemVer (`[lib]` Target)
 
 `pleb`'s Rust library modules (`src/lib.rs`) are `#[doc(hidden)]` internal plumbing and are **not** covered by `1.0` SemVer stability. External integrations should invoke the `pleb` CLI (`--json` / `--jsonl`), `pleb mcp`, or validate against `pleb schema`.
+
+---
+
+## 11. Removed Experimental Surfaces (`--tools` and `--format axtree`)
+
+Experimental WebMCP manifest/declarative tool extraction (`--tools` / `tools` on MCP, `WebMcpToolDescriptor`) and the CDP accessibility-tree output format (`--format axtree`) were removed ahead of `1.0.0`.
+
+- **Action:** Use `--format markdown` (with `--resources manifest`, `--outline`, `--section`, or `--reveal`) or bounded `--format html` instead of `--format axtree`, and remove `--tools` from automated CLI or MCP calls.

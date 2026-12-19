@@ -19,7 +19,7 @@ pub struct ExtractDocumentArguments {
     /// Resource listing.
     #[arg(long, value_enum, default_value_t)]
     pub resources: ResourceListing,
-    /// Next-Offset.
+    /// Start byte from `Next-Offset`.
     #[arg(long, default_value_t)]
     pub offset: ByteOffset,
     /// Base URL; never fetched.

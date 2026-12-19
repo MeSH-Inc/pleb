@@ -14,9 +14,6 @@ use crate::extract::{floor_char_boundary, ExtractOptions, ExtractedDocument, Out
 use crate::fetch::{ContentOutcome, UnsupportedContentReason};
 use crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES;
 
-#[cfg(unix)]
-mod shared;
-
 pub const MAX_PDF_PAGES: usize = 200;
 pub const MAX_PDF_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub const PDF_EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -50,8 +47,6 @@ pub enum PdfWarningKind {
     OutputTruncated,
     PageCapExceeded,
     PartialPageErrors,
-    UnresolvedLayers,
-    OcrPending,
     ImageOnly,
     NoExtractableText,
 }
@@ -68,8 +63,6 @@ impl PdfWarningKind {
             Self::PartialPageErrors => {
                 "one or more PDF pages could not be decoded and were omitted"
             }
-            Self::OcrPending => "PDF text is partial. OCR is queued. Repeat the search after it finishes.",
-            Self::UnresolvedLayers => "PDF text is partial. Some visual content or annotations could not be checked.",
             Self::ImageOnly => {
                 "PDF appears to be image-only (scanned) with zero extractable text"
             }
@@ -448,21 +441,6 @@ async fn extract_pdf_worker(
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
-        #[cfg(unix)]
-        let outcome = match outcome {
-            Ok(native) => {
-                shared::read(
-                    &pdf_owned,
-                    &req_header,
-                    native,
-                    deadline,
-                    &mut res_tx,
-                    max_rss_bytes,
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
         let _ = res_tx.send(outcome);
     });
 

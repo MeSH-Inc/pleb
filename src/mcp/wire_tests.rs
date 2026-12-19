@@ -279,7 +279,6 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
         })
         .collect();
     let crawl = crawl::CrawlResult {
-        focus_tie: None,
         path_filter_hint: None,
         seed_final_origin: Some("https://canonical.example.com".to_owned()),
         pages,
@@ -314,7 +313,6 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
             prefix: "/docs/".into(),
             count: 5200,
         }],
-        focus_tie: None,
         path_filter_hint: None,
         urls,
         timing_ms: 1,

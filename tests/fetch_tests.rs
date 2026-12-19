@@ -5949,7 +5949,6 @@ async fn limited_map_uses_article_labels_before_cutting_the_inventory() {
             );
             assert_eq!(result.from_sitemap, usize::from(use_sitemap));
             assert_eq!(result.pages_attempted, 1);
-            assert!(result.focus_tie.is_none());
         }
     }
 }

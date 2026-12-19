@@ -2198,56 +2198,6 @@ fn extract_query_literals(query: &str) -> (Vec<String>, Vec<String>) {
     (quoted_phrases, literals)
 }
 
-// A changelog or link to the new edition can make a stale page rank.
-// Check the original page heading even if focus removed it from the excerpt.
-fn conflicting_edition(
-    query: &str,
-    title: Option<&str>,
-    markdown: Option<&str>,
-) -> Option<&'static str> {
-    let mut versions_in_query = versions(query);
-    let target = versions_in_query.next();
-    if target.is_some_and(|v| versions_in_query.any(|other| !v.eq_ignore_ascii_case(other))) {
-        return None;
-    }
-    let date = super::edition::unique_date(query);
-    if target.is_none() && date.is_none() {
-        return None;
-    }
-    let conflict = |label: &str| {
-        if let Some(version) = target {
-            let mut labels = versions(label).peekable();
-            if labels.peek().is_some() && !labels.any(|v| version.eq_ignore_ascii_case(v)) {
-                return Some("different version");
-            }
-        }
-        if let Some(wanted) = &date {
-            if super::edition::unique_date(label)
-                .is_some_and(|printed| printed.len() == wanted.len() && printed != *wanted)
-            {
-                return Some("different edition date");
-            }
-        }
-        None
-    };
-    title.and_then(conflict).or_else(|| {
-        let text = markdown?;
-        let body = super::edition::after_page_title(text, title).unwrap_or(text);
-        let heading = heading_boundaries(body).next()?;
-        if heading.level != 1 {
-            return None;
-        }
-        conflict(&normalize_heading_label(&heading.label)).or_else(|| {
-            let intro = body[heading.end..].trim_start_matches(['\n', '\r']);
-            let first = intro.split("\n\n").next()?;
-            if first.starts_with(char::is_whitespace) || first.contains('\n') {
-                return None;
-            }
-            super::edition::declared_version(first).and_then(conflict)
-        })
-    })
-}
-
 struct SectionPatternHits {
     any: bool,
     in_heading: Vec<bool>,
@@ -2627,8 +2577,8 @@ pub(super) fn annotate_with_whole_doc(
         return;
     }
     doc.focus_outcome = Some(FocusOutcome::Ranked);
-    let (_, mut literals) = extract_query_literals(query);
-    if literals.is_empty() && super::edition::unique_date(query).is_none() {
+    let (_, literals) = extract_query_literals(query);
+    if literals.is_empty() {
         return;
     }
     let excerpt = if is_markdown {
@@ -2644,22 +2594,8 @@ pub(super) fn annotate_with_whole_doc(
     let missing_in = |target: &str, words: &[String]| {
         missing_literals(target, words, is_markdown, defined_refs.as_ref())
     };
-    if !literals.is_empty() {
-        literals = missing_in(excerpt, &literals);
-    }
+    let literals = missing_in(excerpt, &literals);
     if literals.is_empty() {
-        if let Some(reason) = conflicting_edition(
-            query,
-            doc.title.as_deref(),
-            is_markdown.then_some(pre_projection.unwrap_or(&doc.content)),
-        ) {
-            doc.focus_outcome = Some(FocusOutcome::EditionConflict);
-            let warning = format!("The page title or first heading names a {reason}. Check which edition the passage applies to before citing.");
-            doc.warning = Some(match doc.warning.take() {
-                Some(prev) => format!("{prev} {warning}"),
-                None => warning,
-            });
-        }
         return;
     }
     doc.focus_outcome = Some(FocusOutcome::MissingLiteral);
@@ -6875,46 +6811,6 @@ fn collapsed_headings_are_not_literal_evidence() {
 }
 
 #[test]
-fn standalone_edition_is_not_a_reference_to_another_release() {
-    let check = |label: &str| {
-        conflicting_edition(
-            "Locker reservations v3.2",
-            None,
-            Some(&format!(
-                "# Locker reservations\n\n{label}\n\nSee v3.2 for current rules."
-            )),
-        )
-    };
-    for label in ["Edition v3.1", "Version: v3.1", "Applies to v3.1 only."] {
-        assert_eq!(check(label), Some("different version"), "{label}");
-    }
-    for label in [
-        "Edition v3.2",
-        "Updated from v3.1.",
-        "See v3.1.",
-        "Version v3.1 to v3.2",
-        "    Edition v3.1",
-    ] {
-        assert_eq!(check(label), None, "{label}");
-    }
-}
-
-#[test]
-fn title_prefix_does_not_hide_the_article_edition_or_promote_later_sections() {
-    let check = |text| conflicting_edition("2025-04-01", Some("Billing guide"), Some(text));
-    assert_eq!(
-        check("# Billing guide\n\n# 2024-04-01"),
-        Some("different edition date")
-    );
-    assert_eq!(
-        check("# Billing guide\n\nSee the archive.\n\n# 2024-04-01"),
-        None
-    );
-    assert_eq!(check("# Billing guide\n\n## 2024-04-01"), None);
-    assert_eq!(check("# Other policies\n\n# 2024-04-01"), None);
-}
-
-#[test]
 fn date_ranking_preserves_spelling_locations_and_calendar_precision() {
     let text = "Résumé 1 April 2025 — fees";
     let mut hits = vec![];
@@ -6926,94 +6822,6 @@ fn date_ranking_preserves_spelling_locations_and_calendar_precision() {
     assert_eq!(hits, ["1 April 2025", "fees"]);
     assert_eq!(tokenize_query_terms("April 1, 2025"), ["2025-04-01"]);
     assert!(literal_span(text, "2025-04-01").is_none());
-    assert_eq!(
-        conflicting_edition("April 2025 edition", Some("Fees 2025-04"), None),
-        None
-    );
-    assert_eq!(
-        conflicting_edition("April 2025 edition", Some("Fees 2025-05"), None),
-        Some("different edition date")
-    );
-    for query in [
-        "Compare 2025-04-01 and 2025-04-02",
-        "2025 edition",
-        "04/01/2025",
-        "2025-02-29",
-    ] {
-        assert_eq!(
-            conflicting_edition(query, Some("Fees 2024-04-01"), None),
-            None,
-            "{query}"
-        );
-    }
-    assert_eq!(
-        conflicting_edition(
-            "2025-04-01",
-            None,
-            Some("# [Fees](/2024-01-01)\n\nPublished 2024-01-01")
-        ),
-        None
-    );
-}
-
-#[test]
-fn edition_conflicts_use_the_original_title_or_heading_not_a_body_cross_reference() {
-    use super::{ExtractOptions, ExtractedDocument, FocusOutcome::*};
-    let check = |query: &str, title, source: &str, excerpt: &str| {
-        let mut doc = ExtractedDocument::plain(title, excerpt.to_owned(), false);
-        annotate_with_whole_doc(
-            &mut doc,
-            &ExtractOptions {
-                focus: Some(query.into()),
-                ..Default::default()
-            },
-            false,
-            Some(source),
-            true,
-            true,
-        );
-        if doc.focus_outcome == Some(EditionConflict) {
-            assert!(doc
-                .warning
-                .as_deref()
-                .unwrap()
-                .contains("different version"));
-        }
-        doc.focus_outcome.unwrap()
-    };
-    let stale = "# Refund window **v3.1**\n\n30 days. See v3.2 for the new rules.";
-    assert_eq!(
-        check("refund V3.2?", None, stale, "See v3.2 for the new rules."),
-        EditionConflict
-    );
-    assert_eq!(
-        check(
-            "refund v3.2",
-            Some("Billing v3.1".into()),
-            "See v3.2",
-            "See v3.2"
-        ),
-        EditionConflict
-    );
-    assert_eq!(check("refund v3.2", None, stale, "30 days"), MissingLiteral);
-    assert_eq!(check("refund v3", None, stale, stale), MissingLiteral);
-    assert_eq!(
-        check("refund v3.2", None, "# v3.2\n\nOld v3.1 rules", "v3.2"),
-        Ranked
-    );
-    assert_eq!(
-        check("refund v3.2", None, "# [Refund](/v3.1)\n\nv3.2", "v3.2"),
-        Ranked
-    );
-    assert_eq!(
-        check("refund v3.2", None, "# Refund 2023\n\nv3.2", "v3.2"),
-        Ranked
-    );
-    assert_eq!(check("v3.1 vs v3.2", None, stale, stale), Ranked);
-    assert_eq!(
-        check("refund v3.2", None, "# v3.1 and v3.2", "v3.2"),
-        Ranked
-    );
 }
 
 #[test]

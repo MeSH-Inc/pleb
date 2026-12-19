@@ -1245,74 +1245,6 @@ fn wave2_additive_json_distillation_envelopes_hoisting_epochs_html_and_inverses(
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn shared_pdf_reader_binds_pages_to_source_without_certifying_misses() {
-    use std::os::unix::fs::PermissionsExt;
-    let state = TempStateDir::new();
-    let input = state.path().join("sample.pdf");
-    let exe = state.path().join("reader");
-    let pdf = build_minimal_text_pdf(&["Native first page", "Native second page"]);
-    let digest = sha256_hex(&pdf);
-    std::fs::write(&input, &pdf).unwrap();
-    let run = |hash: &str, second: usize, extra: &[&str]| {
-        let response = serde_json::json!({
-            "format":"pdf-engine-v1","sha256":hash,"page_count":2,"profile":"auto",
-            "certified_absent":false, "status":"partial",
-            "pages":[{"number":1,"text":"First\nline","issues":["ocr-pending"]},{"number":second,"text":"Lemon tea $7.50","issues":[]}]
-        });
-        std::fs::write(
-            &exe,
-            format!("#!/bin/sh\ncat >/dev/null\n[ -n \"$PDF_ENGINE_QUEUE\" ] && [ \"$7\" = --wait-ms ] && [ \"$8\" = 12000 ] || exit 8\ncat <<'EOF'\n{response}\nEOF\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_pleb"))
-            .env("PLEB_HOME", state.path())
-            .env("PLEB_NO_HOME_CEF", "1")
-            .env("PLEB_NO_KEYCHAIN", "1")
-            .current_dir(state.path())
-            .env("PDF_ENGINE_QUEUE", state.path().join("queue"))
-            .env("PDF_ENGINE", &exe)
-            .args(["extract", "--json"])
-            .args(extra)
-            .arg(&input)
-            .output()
-            .unwrap()
-    };
-    let result = run(
-        &digest,
-        2,
-        &["--expect-sha256", &digest, "--section", "Page 2"],
-    );
-    assert!(result.status.success(), "{result:?}");
-    let parsed: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert!(
-        parsed["content"]
-            .as_str()
-            .unwrap()
-            .contains("Lemon tea $7.50"),
-        "{parsed}"
-    );
-    assert!(!parsed["content"].as_str().unwrap().contains("First"));
-    let missed = run(&digest, 2, &["--expect-sha256", &digest, "--find", "Peach"]);
-    let parsed: serde_json::Value = serde_json::from_slice(&missed.stdout).unwrap();
-    assert_eq!(parsed["find_result"]["certified_absent"], false, "{parsed}");
-    assert!(
-        parsed["warning"]
-            .as_str()
-            .unwrap()
-            .contains("OCR is queued"),
-        "{parsed}"
-    );
-    assert!(!run("wrong", 2, &[]).status.success());
-    assert!(!run(&digest, 1, &[]).status.success());
-    std::fs::write(&input, build_encrypted_pdf()).unwrap();
-    assert!(!run(&sha256_hex(&build_encrypted_pdf()), 2, &[])
-        .status
-        .success());
-}
-
 #[test]
 fn native_pdf_search_leaves_inline_images_and_annotations_unresolved() {
     let state = TempStateDir::new();
@@ -1335,7 +1267,6 @@ fn native_pdf_search_leaves_inline_images_and_annotations_unresolved() {
             .env("PLEB_HOME", state.path())
             .env("PLEB_NO_HOME_CEF", "1")
             .env("PLEB_NO_KEYCHAIN", "1")
-            .env_remove("PDF_ENGINE")
             .args(["extract", "--json", "--find", "Filed"])
             .args(["--expect-sha256", &sha256_hex(&data)])
             .arg(&input)

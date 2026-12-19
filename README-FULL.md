@@ -439,8 +439,7 @@ Resources: 1 diagram (r_a1b2c3d4) — pass --resources manifest or --stage-resou
 ### Non-HTML First-Class Formats
 
 - **Native Markdown (`text/markdown`)**: Strips leading YAML frontmatter in `clean`/`article` modes (promoting `title` to `# Heading`), resolves relative links and reference definitions outside fenced code blocks, strips inline HTML/MDX tags when emitting `--format text`, compacts whitespace, and applies fence-safe `--max-bytes` truncation.
-- **Native PDF (`application/pdf` or `%PDF-` magic)**: Parsed in an isolated, env-scrubbed supervised child worker (`Semaphore(2)`, `SIGKILL` + reap on timeout) with a `20 MiB` online PDF cap. Emits `## Page <n>` sections (compatible with `--section`, `--focus`, and `--offset`) with inner headings demoted beneath each page heading; scanned/image-only PDFs classify honestly as `content_outcome: "image_only_document"` with an advisory warning, while encrypted or corrupt PDFs fail fast with exit code `5` (`unsupported_content_type`).
-- **Shared PDF reader (Unix)**. With `PDF_ENGINE="$HOME/apps/thepdfproblem/pdf-engine"`, PDF admission still uses the native worker, including its rejection of encrypted files. A successful preflight sends the original bytes on stdin to `read - --format compact`. The adapter checks PDF digest, count, ordered pages and output bounds. An unavailable or invalid configured reader fails the extraction. Both stages share the 15-second deadline. Warm a private cache with `PDF_ENGINE_CACHE` and `"$PDF_ENGINE" read document.pdf >/dev/null` for slow scans. The optional reader runs as your user outside the built-in worker sandbox and can use additional memory in model subprocesses. Only enable it for documents and a local installation you trust. Search covers the selected transcripts and field values. A miss cannot certify PDF-wide absence. The native reader also withholds absence certification on pages with images or annotations.
+- **Native PDF (`application/pdf` or `%PDF-` magic)**: Parsed in an isolated, env-scrubbed supervised child worker (`Semaphore(2)`, `SIGKILL` + reap on timeout) with a `20 MiB` online PDF cap. Emits `## Page <n>` sections (compatible with `--section`, `--focus`, and `--offset`) with inner headings demoted beneath each page heading; scanned/image-only PDFs classify honestly as `content_outcome: "image_only_document"` with an advisory warning, pages with images or annotations withhold absence certification (`certified_absent: false`), and encrypted or corrupt PDFs fail fast with exit code `5` (`unsupported_content_type`).
 - **Structured data (`application/json`, `application/x-ndjson`, `text/csv`, `text/tab-separated-values`)**: Projects JSON, NDJSON, CSV, and TSV payloads into bounded Markdown summaries/tables (escaping pipes and rendering wide schemas vertically) in `clean`/`article` modes, indented fenced blocks in `full` mode, and verbatim raw bytes via `--raw`. For JSON API payloads, clean/article distillation unwraps unambiguous single-array envelopes (leaving JSON:API `{data, included}` intact), hoists shared constant columns on wide non-focused arrays, flattens one level of nested scalar keys with variance/width ranking and omitted-column footers, annotates date-key Unix timestamps additively (`<raw> (YYYY-MM-DD HH:MM:SS UTC)`), and renders short embedded HTML fragments in per-record layout. With `--focus`, CSV, TSV, and NDJSON inputs over 200 rows use a summary and up to 200 matching rows even in `--scope full`. NDJSON searches decoded values first and falls back to keys when no value matches.
 - **OpenAPI 3.x and Swagger 2.0 JSON** project into a compact operation index, individual method and path sections, and schema summaries in Markdown and text. Use `--focus` to find operations by name or `--section "GET /pets"` to read one operation.
 - **Syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1)**: Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries. Each entry includes up to 360 bytes per body in `clean`/`article` modes (pass `--scope full` or `--raw` for verbatim XML/JSON).
@@ -456,9 +455,7 @@ If a section is truncated before the passage you need, try a distinctive literal
 
 A raw download can contain a login page. Before importing it as evidence, check the parsed response and compare the file's SHA-256 with the acquisition digest. A local import records the bytes you supplied, without independently authenticating their remote origin.
 
-`content_outcome` describes acquisition. On focused reads `focus_outcome` describes retrieval. For unquoted questions, ranking favors related statements over sections that only repeat or rephrase the question. `ranked` means relevant content was selected, `no_match` can return a prefix, and `missing_literal` warns that a requested identifier, version or double-quoted phrase was absent from the excerpt. Verify the passage before citing it.
-
-For a query naming one version or date, `edition_conflict` warns when the page title or leading level-one Markdown heading names a different edition. An explicit version line immediately under that heading, such as `Edition v3.1`, also counts. Check the printed label and rule together. Publication metadata and references to another edition cannot establish which rules apply.
+`content_outcome` describes acquisition. On focused reads `focus_outcome` describes retrieval. For unquoted questions, ranking favors related statements over sections that only repeat or rephrase the question. `ranked` means relevant content was selected, `no_match` can return a prefix, and `missing_literal` warns that a requested identifier, version or double-quoted phrase was absent from the excerpt. Verify the printed edition, label and passage before citing it.
 
 **Compare sources under one budget.** Run `pleb fetch URL1 URL2 --focus 'method version error' --max-bytes 1600 --jsonl`. The cap applies to each URL. Count the whole response, including metadata, and reserve room for one follow-up. Keep the claim and its exception tied to the same source and method.
 
@@ -613,13 +610,11 @@ pleb auth export | gh secret set PLEB_CREDENTIALS  # pipe straight into a secret
 
 For a known site, try `pleb map https://docs.example.org --focus "submit_job v5.1" -n 3 --max-attempts 1`, then inspect the leading candidates. To read the seed and one linked page directly, use `pleb crawl https://docs.example.org --focus "submit_job v5.1" --depth 1 --max-pages 2 --max-attempts 2`. MCP accepts `focus` on both `pleb_map` and `pleb_crawl`.
 
-**When editions compete**, start with `pleb map URL --focus 'Refund window v3.2' -n 2 --max-attempts 1 --json`. If `focus_tie` reports two candidates, fetch both with the same focus. A one-call alternative is `pleb crawl URL --focus 'Refund window v3.2' --depth 1 --max-pages 3 --max-attempts 3 --json`. Check each page’s heading, rule and exceptions together. If the same edition gives conflicting answers, preserve both sources and report the conflict.
+**When editions compete**, start with `pleb map URL --focus 'Refund window v3.2' -n 2 --max-attempts 1 --json` and inspect the leading candidates, or use `pleb crawl URL --focus 'Refund window v3.2' --depth 1 --max-pages 3 --max-attempts 3 --json`. Check each page’s heading, rule and exceptions together. If equally authoritative sources disagree, preserve both sources and report the difference.
 
 A focused map ranks destinations by distinct query terms in link labels and URL paths. It excludes the seed from the result slots. Sitemap URLs can use labels from the seed. Ranking is limited to links discovered and sitemaps already read under the traversal limits. Use `--no-sitemap` to follow the page’s links directly. Ordinary maps list results in lexical URL order. When sibling links exceed the available slots, they favor article links and descriptive labels. For otherwise identical labels, higher explicit version suffixes such as `v2.10` precede `v2.9` during selection. URLs break remaining ties. Use `--focus` to ask for a particular topic or edition. A focused crawl prioritizes matching links at each depth, then uses the same query to select passages on each fetched page. A rank alone establishes neither authority nor freshness.
 
-CLI JSON and MCP structured results include `focus_tie` when distinct destinations share the best observed link score. `candidates` counts tied links before the result cutoff, even with `-n 1`. `matched_terms` can be zero. Crawl reports the first tied level it processes in `depth`. A tie changes neither traversal limits nor request counts. If the count exceeds your budget, narrow the query or leave the edition unresolved. Link order and unvisited links cannot establish authority.
-
-When an HTML link’s `aria-label` or `title` expands its complete visible text, discovery can use the longer label. Versions such as `v3.2` and calendar dates each count as one term. A bare number such as `3.2` in the query also matches the label `v3.2`, and no other version. Ranking recognizes ISO days and months, English dates such as `1 April 2025`, `April 1, 2025` or `Apr 2025`, and years explicitly labelled `edition`. Printed text and exact searches keep their original spelling. Date conflicts require one distinct date at the same precision on each side. Numeric slash dates, relative dates and publication timestamps do not establish an edition. `missing_literal` and `no_match` take precedence.
+When an HTML link’s `aria-label` or `title` expands its complete visible text, discovery can use the longer label. Versions such as `v3.2` and calendar dates each count as one term. A bare number such as `3.2` in the query also matches the label `v3.2`, and no other version. Ranking recognizes ISO days and months, English dates such as `1 April 2025`, `April 1, 2025` or `Apr 2025`, and years explicitly labelled `edition`. Printed text and exact searches keep their original spelling. Numeric slash dates, relative dates and publication timestamps do not establish an edition. `missing_literal` and `no_match` take precedence.
 
 Both `pleb crawl` and `pleb map` respect `robots.txt` by default (pass `--robots ignore` to override; when `robots.txt` enforcement is active, `pleb` follows RFC 9309 strictly: `2xx` parses up to `512 KiB`, `4xx` except `429` allows, and `429`/`5xx`/network errors fail closed without poisoning the cache) and share unified origin/path/leaf discovery, canonical alias deduplication, anonymous `<state_dir>/page-cache/` reuse, explicit pre-dispatch attempt budgets, and deterministic `stop_reason` reporting:
 
@@ -786,10 +781,8 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<URLS>...` | — | list of string | — | HTTP(S) URLs, or `-` to read newline-separated URLs from stdin; with `--no-navigate`, an optional expected origin. |
-| — | `compact` | boolean | — | Concise. Requires structured output. Each passage appears once. |
-| — | `max_tokens` | integer `>= 128` | — | o200k. Counts the full JSON-RPC reply and enables compact mode. |
+| — | `compact` | boolean | — | Concise structured output. Requires structured output (MCP 2025-06-18 or newer). Each passage appears once. |
 | — | `requests` | list of objects, `1..=10` items | — | Per-URL public batch. |
-| — | `reserve_tokens` | integer | — | Reserve. Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128. |
 | — | `url` | HTTP(S) URL | — | HTTP(S) URL. |
 | — | `urls` | list of HTTP(S) URL, `1..=10` items | — | Public URL batch. |
 | `--referer` | — | string | — | Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers. |
@@ -813,16 +806,16 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
 | `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
-| `--find` | `find` | string | — | Literal. Exact case-insensitive phrase search across the complete extracted document, returning matched excerpts or certifying absence on complete acquisitions. |
-| `--section` | `sections` | list of string, at most `16` | — | Heading/#N. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
-| `--outline` | `outline` | boolean | — | Headings. Lists each heading with the size of its subtree instead of the body. |
+| `--find` | `find` | string | — | Whole-doc phrase find. Exact case-insensitive phrase search across the complete extracted document, returning matched excerpts or certifying absence on complete acquisitions. |
+| `--section` | `sections` | list of string, at most `16` | — | Heading or #index. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
+| `--outline` | `outline` | boolean | — | Inspect before sections. Lists each heading with the size of its subtree instead of the body. |
 | `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
-| `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Asset kinds. |
+| `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Resource kinds to keep. |
 | `--metadata-only` | `metadata_only` | boolean | — | Omit body. |
 | `--render` | `render` | `auto`, `cef`, `cdp`, `cronet` | `auto` | Transport. |
 | `--source` | `source` | `auto`, `negotiate`, `literal` | `auto` | Source. `negotiate` requests structured sources; `literal` disables host rewrites, forge raw-source rewrites and negotiation. |
-| `--robots` | `robots` | `respect`, `ignore` | `ignore` | Robots policy. |
-| `--no-cache` | `no_cache` | boolean | — | Refresh. |
+| `--robots` | `robots` | `respect`, `ignore` | `ignore` | robots.txt policy. |
+| `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
 | `--expect-sha256` | `expected_sha256` | 64 hex digits | — | Expected SHA-256. A different digest of the acquired representation fails with `digest_mismatch`. |
 | `--stage-resources` | `stage_resources` | list of string | — | Stage assets. Copy IDs from the page's resource manifest or cue; small text resources are inlined. |
 | `--scroll` | `scroll` | integer `0..=20` | `0` | Scroll steps. |
@@ -875,17 +868,15 @@ pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 | :--- | :--- | :--- | :--- | :--- |
 | `<INPUT>` | — | string | — | Input file path, or `-` to read stdin. |
 | — | `artifact_path` | string | — | Staged file. |
-| — | `compact` | boolean | — | Concise. Requires structured output. Each passage appears once. |
+| — | `compact` | boolean | — | Concise structured output. Requires structured output (MCP 2025-06-18 or newer). Each passage appears once. |
 | — | `content` | string | — | Inline text, at most 1.5 MiB. |
-| — | `max_tokens` | integer `>= 128` | — | o200k. Counts the full JSON-RPC reply and enables compact mode. |
-| — | `reserve_tokens` | integer | — | Reserve. Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128. |
 | `--expect-sha256` | — | 64 hex digits | — | Require this SHA-256 of the local bytes before extraction. |
 | `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
 | `--max-input-bytes` | — | integer `>= 1` | `16777216` | Maximum raw input bytes to read before rejecting the input. |
 | `--format` | `format` | `markdown`, `html`, `text` | `markdown` | Delivered format. |
 | `--resources` | `resources` | `none`, `manifest` | `none` | Resource listing. |
-| `--offset` | `offset` | integer | `0` | Next-Offset. |
+| `--offset` | `offset` | integer | `0` | Start byte from `Next-Offset`. |
 | `--url` | `url` | HTTP(S) URL | — | Base URL; never fetched. Resolves relative links and supplies the base href fallback and metadata; relative links stay unexpanded without it. |
 | `--content-type` | `content_type` | string | — | Input MIME type. Inferred from the file or URL extension when omitted; defaults to `text/html`. |
 | `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Scope. |
@@ -893,11 +884,11 @@ pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
 | `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
-| `--find` | `find` | string | — | Literal. Exact case-insensitive phrase search across the complete extracted document, returning matched excerpts or certifying absence on complete acquisitions. |
-| `--section` | `sections` | list of string, at most `16` | — | Heading/#N. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
-| `--outline` | `outline` | boolean | — | Headings. Lists each heading with the size of its subtree instead of the body. |
+| `--find` | `find` | string | — | Whole-doc phrase find. Exact case-insensitive phrase search across the complete extracted document, returning matched excerpts or certifying absence on complete acquisitions. |
+| `--section` | `sections` | list of string, at most `16` | — | Heading or #index. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
+| `--outline` | `outline` | boolean | — | Inspect before sections. Lists each heading with the size of its subtree instead of the body. |
 | `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
-| `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Asset kinds. |
+| `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Resource kinds to keep. |
 | `--metadata-only` | `metadata_only` | boolean | — | Omit body. |
 <!-- /pleb:reference -->
 
@@ -919,10 +910,8 @@ pleb search --extra-snippets "cronet http2"
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<QUERY>` | `query` | string | — | Search query. |
-| — | `compact` | boolean | — | Concise. Requires structured output. Each passage appears once. |
-| — | `max_tokens` | integer `>= 128` | — | o200k. Counts the full JSON-RPC reply and enables compact mode. |
+| — | `compact` | boolean | — | Concise structured output. Requires structured output (MCP 2025-06-18 or newer). Each passage appears once. |
 | — | `read_bytes` | integer `1..=12000` | — | Focused bytes per hit. Public pages only. Up to ten hits. Implies compact output. |
-| — | `reserve_tokens` | integer | — | Reserve. Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128. |
 | `-n`, `--limit` | `limit` | integer `1..=20` | `5` | Result count. |
 | `--provider` | `provider` | `auto`, `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `duckduckgo`, `federated` | `auto` | Search provider. |
 | `--mode` | `mode` | `auto`, `exact`, `semantic` | `auto` | Routing intent. |
@@ -955,19 +944,17 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<URL>` | `url` | HTTP(S) URL | — | Seed URL. |
-| — | `compact` | boolean | — | Concise. Requires structured output. Each passage appears once. |
-| — | `max_tokens` | integer `>= 128` | — | o200k. Counts the full JSON-RPC reply and enables compact mode. |
-| — | `reserve_tokens` | integer | — | Reserve. Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128. |
+| — | `compact` | boolean | — | Concise structured output. Requires structured output (MCP 2025-06-18 or newer). Each passage appears once. |
 | `-d`, `--depth` | `depth` | integer `0..=5` | `2` | Link depth. |
 | `-n`, `--max-pages` | `max_pages` | integer `1..=50` | `10` | Page count. |
 | `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Extraction scope. |
 | `--path-filter` | `path_filter` | string | — | Path prefix. |
 | `--focus` | `focus` | string | — | Rank links and passages. |
-| `--max-attempts` | `max_attempts` | integer `1..=200` | — | Attempts. Counts the seed, failures and skips; defaults to the larger of twice `max_pages` and `max_pages` plus 4. |
+| `--max-attempts` | `max_attempts` | integer `1..=200` | — | Page attempts. Counts the seed, failures and skips; defaults to the larger of twice `max_pages` and `max_pages` plus 4. |
 | `--max-output-bytes` | `max_output_bytes` | integer `>= 1` | — | Total body bytes. |
-| `--no-cache` | `no_cache` | boolean | — | Refresh. |
+| `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
 | `--include-leaves` | `include_leaves` | boolean | — | Fetch document leaves. Also fetches discovered PDF, JSON, NDJSON, CSV, TSV and feed documents; otherwise they are only inventoried. |
-| `--robots` | `robots` | `respect`, `ignore` | `respect` | Robots policy. `respect` also honors the crawl delay. |
+| `--robots` | `robots` | `respect`, `ignore` | `respect` | robots.txt policy. `respect` also honors the crawl delay. |
 | `--storage-state` | — | string | — | Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`. |
 | `--cookie-header` | — | string | — | Read a raw `Cookie:` header (`name=value; ...`) from stdin (`-` only); requires `--cookie-domain`. |
 | `--cookie-domain` | — | string | — | Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`. |
@@ -979,16 +966,14 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<URL>` | `url` | HTTP(S) URL | — | Seed URL. |
-| — | `compact` | boolean | — | Concise. Requires structured output. Each passage appears once. |
-| — | `max_tokens` | integer `>= 128` | — | o200k. Counts the full JSON-RPC reply and enables compact mode. |
-| — | `reserve_tokens` | integer | — | Reserve. Subtract this many tokens from `max_tokens` for follow-up. Leave at least 128. |
+| — | `compact` | boolean | — | Concise structured output. Requires structured output (MCP 2025-06-18 or newer). Each passage appears once. |
 | `-n`, `--limit` | `limit` | integer `1..=5000` | `100` | URL count. |
 | `--no-sitemap` | `no_sitemap` | boolean | — | Skip sitemap.xml. |
 | `--path-filter` | `path_filter` | string | — | Path prefix. |
 | `--focus` | `focus` | string | — | Rank by label and path. |
-| `--max-attempts` | `max_attempts` | integer `1..=200` | `20` | Attempts. |
-| `--no-cache` | `no_cache` | boolean | — | Refresh. |
-| `--robots` | `robots` | `respect`, `ignore` | `respect` | Robots policy. |
+| `--max-attempts` | `max_attempts` | integer `1..=200` | `20` | Page attempts. |
+| `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
+| `--robots` | `robots` | `respect`, `ignore` | `respect` | robots.txt policy. |
 <!-- /pleb:reference -->
 
 ### Daemon, Session, Status, MCP, Setup, and Skill Commands
@@ -1034,20 +1019,19 @@ On structured MCP clients, `read_bytes` requests 1–12,000 focused Markdown byt
 
 The provider search and the page requests are separate costs. The reader uses the existing public batch policy and concurrency, excludes browser actions, authenticated sessions and explicit proxies, and checks a single site constraint through redirects. It keeps distinct candidate URLs even when snippets match. Rank does not resolve publisher identity. Allow enough slots for competing editions and peers.
 
-Read `content[i].text` alongside `structuredContent.items[i]` in result order. Empty text can accompany a failed item. Check the provider, `omitted_results`, `collapsed_duplicates`, each final URL and digest, focus outcomes, warnings and conflict spans. An empty list, a truncated passage or an unavailable edition cannot establish absence. Keep identical copies and conflicting claims attributable to their respective sources.
+Read `content[i].text` alongside `structuredContent.items[i]` in result order. Empty text can accompany a failed item. Check the provider, `omitted_results`, `collapsed_duplicates`, each final URL and digest, focus outcomes, and warnings. An empty list, a truncated passage or an unavailable edition cannot establish absence. Keep identical copies and differing accounts attributable to their respective sources.
 
 ### Compact MCP replies
 
-Use these top-level arguments on `pleb_fetch`, `pleb_extract`, `pleb_crawl`, `pleb_map` or `pleb_search` after negotiating `2025-06-18` or `2025-11-25`. The core profile supports them on fetch and search. Leave them out for the standard text and structured formats. They do not apply to `pleb_status`, `pleb_evidence` or individual entries in `requests`.
+Use `compact: true` at the top level of `pleb_fetch`, `pleb_extract`, `pleb_crawl`, `pleb_map` or `pleb_search` after negotiating `2025-06-18` or `2025-11-25`. The core profile supports it on fetch and search. Leave it out for the standard text and structured formats. It does not apply to `pleb_status`, `pleb_evidence` or individual entries in `requests`.
 
 ```json
-{"name":"pleb_fetch","arguments":{"urls":["https://example.org/a","https://example.org/b"],"focus":"return window","max_tokens":2000,"reserve_tokens":500}}
+{"name":"pleb_fetch","arguments":{"urls":["https://example.org/a","https://example.org/b"],"focus":"return window","max_bytes":1600,"compact":true}}
 ```
 
 - `compact: true` keeps each document body once in `content[i].text`. Pair it with `structuredContent.items[i]` for batch fetch, `pages[i]` for crawl, or the root `structuredContent` for a single document. A failed batch item keeps its slot with empty text and `ok: false`. Check the row before using its text. Link-only search, map and tool errors return `content: []` with data in `structuredContent`.
 - Keep the URL, `acquired_sha256`, focus and find outcomes, warnings, truncation flags and any `next_offset` together. Use `final_url` if present, otherwise `url`. A crawl reports `seed_final_origin` when the origin changed. Timings, strategy, redundant byte counts, empty discovery lists and false cache and escalation flags can be omitted on documents. Only `find_result.certified_absent: true` proves absence.
-- `max_tokens` implies compact mode. The example allows 1,500 tokens for this response and reserves 500 for later work. The reserve defaults to zero, requires a cap, and must leave at least 128 tokens. Counting uses the local `o200k_base` ordinary encoding of the serialized JSON-RPC response, including ID, escaping, metadata and newline. Client wrappers, input, tool definitions and subsequent calls are outside that count. Other tokenizers may differ.
-- The cap applies after the usual selection, byte and discovery limits. It never cuts a passage or drops a peer to meet a token target. When the reply cannot fit, check `isError` and `structuredContent.kind`. For `token_budget`, add the reserve to `required_tokens` for a retry with the same result. For `wire_limit` (256 KiB), request fewer sources or narrower passages. Pleb makes no automatic retry. Invalid parameters, including an ID too large to return a budget error, produce a JSON-RPC protocol error outside the cap.
+- Compact replies never cut a passage or drop a peer to meet the 256 KiB JSON-RPC wire limit. When a reply exceeds 256 KiB, `isError` is true with `structuredContent.kind: "wire_limit"`; request fewer sources or narrower passages. Pleb makes no automatic retry.
 
 MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
 
@@ -1092,9 +1076,6 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_FAILURE_LOG` | Overrides persisted `stats/config.json` failure-log mode: `on` (origin+path without query/fragment, default), `host` (origin only), or `off` (disabled). |
 | `PLEB_NO_KEYCHAIN=1` | Disables macOS Keychain reads/writes (forces `credentials.json` under `--storage auto`; required for hermetic tests). |
 | `PLEB_CEF_RENDERER` | Explicit path to a `v6-meta` `pleb-renderer` binary (overrides `<state_dir>/cef` discovery). |
-| `PDF_ENGINE` | Optional trusted absolute path to the local `pdf-engine` executable on Unix. Enables OCR and annotations for PDF extraction and search. |
-| `PDF_ENGINE_QUEUE` | Optional absolute private directory for the persistent local OCR queue. The worker retains queued page images and bounded results. Pleb waits up to 12 seconds for OCR within its existing deadline and labels pending pages as partial. Repeat the read after completion. |
-| `PDF_ENGINE_CACHE` | Optional absolute private directory for this reader's document observations. Contains extracted content. Leave unset for ephemeral processing. |
 | `PLEB_NO_HOME_CEF=1` | Disables fallback discovery of `~/.pleb/cef` (used in hermetic tests). |
 | `PLEB_DAEMON_EXECUTABLE` | Explicit path to the `pleb` executable spawned when auto-starting the background daemon. |
 | `PLEB_CLAUDE_SETTINGS` | Optional override for Claude Code's `settings.json` path edited by `pleb setup --hooks`. |

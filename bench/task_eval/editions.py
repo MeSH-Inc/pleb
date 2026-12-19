@@ -49,8 +49,7 @@ def install(server, scenario, reverse):
 
 
 def judge(case, pages, server):
-    # Reader policy: never break a remaining tie by position. The exact URL, bytes,
-    # heading and full rule are checked independently after selection.
+    # Every returned page must preserve its own URL, bytes, heading and full rule.
     ranked = [p for p in pages if p.get("focus_outcome") == "ranked"]
     if case.name in ("disagreement", "unavailable"):
         if {p["url"] for p in pages} != {server.base_url + "/manual/" + k for k in RULES}:
@@ -61,10 +60,8 @@ def judge(case, pages, server):
             expected = Case(case.name, case.question, key, f"{TOPIC} {edition}", RULES[key], ())
             if not supported_page(page, expected, server):
                 return False
-        if case.name == "disagreement":
-            return len(ranked) == 2
-        return all(p.get("focus_outcome") == "edition_conflict" for p in pages)
-    return len(ranked) == 1 and supported_page(ranked[0], case, server)
+        return len(ranked) == 2
+    return any(supported_page(p, case, server) for p in ranked)
 
 
 def check(binary, server, home, case, mode, reverse, counter):
@@ -92,7 +89,7 @@ def check(binary, server, home, case, mode, reverse, counter):
             raise ValueError("unexpected destinations")
         pages = []
         if mode != "one_slot":
-            chosen = urls if result.get("focus_tie") else urls[:1]
+            chosen = urls if case.name not in ("visible", "accessible", "tooltip") else urls[:1]
             pages = [json.loads(line) for line in call("fetch", *chosen, "--max-bytes", "800",
                                                        "--jsonl").splitlines()]
     requests = server.requests[start:]
@@ -100,13 +97,13 @@ def check(binary, server, home, case, mode, reverse, counter):
             sum(p.startswith("/manual/") for p in requests) != len(pages) or
             len(requests) > 2 + len(pages) + int(mode != "crawl" and case.sitemap)):
         raise ValueError(f"request budget exceeded: {requests}")
-    tie = result.get("focus_tie", {}).get("candidates", 0)
-    expected_tie = case.name not in ("visible", "accessible", "tooltip")
     if mode == "one_slot":
-        passed = tie == 2 if expected_tie else not tie and urls[0] == site + "/" + case.target
+        passed = (urls[0] == site + "/" + case.target
+                  if case.name in ("visible", "accessible", "tooltip")
+                  else len(urls) == 1)
     else:
         passed = judge(case, pages, server)
-    return dict(scenario=case.name, strategy=mode, reverse=reverse, tie=tie,
+    return dict(scenario=case.name, strategy=mode, reverse=reverse,
                 outcomes=[p.get("focus_outcome") for p in pages],
                 tokens=tokens, requests=len(requests), passed=passed and tokens <= 2000)
 

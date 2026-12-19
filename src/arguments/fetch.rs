@@ -49,10 +49,10 @@ pub struct AcquisitionArguments {
     /// raw-source rewrites and negotiation.
     #[arg(long, value_enum, default_value_t)]
     pub source: SourceMode,
-    /// Robots policy.
+    /// robots.txt policy.
     #[arg(long, value_enum, default_value_t = AcquisitionArguments::default().robots)]
     pub robots: RobotsPolicy,
-    /// Refresh.
+    /// Skip the page cache.
     #[arg(long)]
     pub no_cache: bool,
     /// Expected SHA-256.

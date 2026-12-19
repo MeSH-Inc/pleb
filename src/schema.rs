@@ -218,8 +218,6 @@ const CORE_OPERATIONS: [SchemaOperation; 3] = [
 ];
 const CORE_FETCH_PROPERTIES: &[&str] = &[
     "compact",
-    "max_tokens",
-    "reserve_tokens",
     "url",
     "focus",
     "find",
@@ -232,8 +230,6 @@ const CORE_FETCH_PROPERTIES: &[&str] = &[
 ];
 const CORE_SEARCH_PROPERTIES: &[&str] = &[
     "compact",
-    "max_tokens",
-    "reserve_tokens",
     "query",
     "read_bytes",
     "limit",
@@ -490,17 +486,6 @@ fn canonical_input(operation: SchemaOperation) -> Value {
         }
         _ => {}
     }
-    if input["properties"].get("max_tokens").is_some() {
-        let rules = input
-            .as_object_mut()
-            .unwrap()
-            .entry("allOf")
-            .or_insert_with(|| json!([]));
-        rules.as_array_mut().unwrap().extend([
-            json!({"if":given("reserve_tokens"),"then":given("max_tokens")}),
-            json!({"if":given("max_tokens"),"then":{"not":when("compact",json!({"const":false}))}}),
-        ]);
-    }
     input
 }
 
@@ -699,8 +684,7 @@ fn output_definitions() -> Value {
     let error_optional = json!({"block_reason": reference("BlockReason")});
 
     let focus_section = json!({"type": "string", "pattern": "^#0*[1-9][0-9]*$"});
-    let focus_outcome =
-        json!({"enum": ["ranked", "edition_conflict", "missing_literal", "no_match"]});
+    let focus_outcome = json!({"enum": ["ranked", "missing_literal", "no_match"]});
     let discovery = json!({
         "author": string,
         "published_date": string,
@@ -737,15 +721,7 @@ fn output_definitions() -> Value {
     let mut extract_optional = discovery;
     extract_optional["url"] = string.clone();
     extract_optional["content"] = string.clone();
-    let focus_tie = object(
-        json!({
-            "candidates": {"type": "integer", "minimum": 2},
-            "matched_terms": count,
-        }),
-        json!({"depth": positive_count}),
-    );
     let traversal_optional = json!({
-        "focus_tie": focus_tie,
         "document_leaves": nonempty_array(reference("DiscoveredDocumentLeaf")),
         "failed_pages": nonempty_array(reference("CrawlFailure")),
         "omitted_document_leaves": positive_count, "sitemaps_fetched": positive_count,
@@ -843,7 +819,6 @@ fn output_definitions() -> Value {
         "failed_pages": array(reference("CrawlFailure")),
     });
     let mcp_traversal_optional = json!({
-        "focus_tie": focus_tie,
         "seed_final_origin": string, "traversal_omitted_leaves": positive_count,
         "wire_omitted_leaves": positive_count, "wire_omitted_failures": positive_count,
     });
@@ -1103,18 +1078,11 @@ fn output_definitions() -> Value {
         unreachable!("structured schema definitions are an object");
     };
     let entries = definitions.as_object_mut().unwrap();
-    let mut mcp_error_kind = error_required["kind"].clone();
-    mcp_error_kind["enum"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!("token_budget"));
-    let mut mcp_error_optional = error_optional.clone();
-    mcp_error_optional["required_tokens"] = positive_count;
     entries.insert(
         "McpToolError".into(),
         object(
-            json!({"kind":mcp_error_kind,"error":string,"hint":string}),
-            mcp_error_optional,
+            json!({"kind": error_required["kind"], "error": string, "hint": string}),
+            error_optional,
         ),
     );
     entries.extend(structured);
