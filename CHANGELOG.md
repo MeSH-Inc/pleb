@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.0.0-rc.9] - 2026-12-18
+
+The ninth release candidate adds verified raw download receipts and local SHA-256 pinning, compact structured MCP replies and single-call `pleb_search` reading, focused `map`/`crawl` link ranking and `focus_section` hints, real-page focus ranking repairs, empty-body extraction recovery, native PDF visual/annotation absence honesty, and dual-binary daemon reuse protection—while trimming 9 transitive crates (`tiktoken-rs`), −4.86 MB of release binary size, and reclaiming 6.4× more MCP catalog wire headroom ahead of `1.0.0`.
+
 ### Added
 
 - **Verified raw download receipts & local digest pinning**: `pleb fetch --raw -o <PATH> --json` now checks media type (`--expect-content-type`), response classification, and optional `--expect-sha256` before atomic file replacement and emits a JSON receipt with `acquired_sha256`. Added `--expect-sha256` (alias `--expected-sha256`) to `pleb extract` and `pleb evidence import` so offline reads and local citations pin to the exact downloaded bytes.
