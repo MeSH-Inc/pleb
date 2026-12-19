@@ -906,6 +906,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         timing_ms: 3,
         paced_ms: 2,
         collapsed_duplicates: 1,
+        site_dropped_results: 0,
         fallback_from: vec![pleb::search::FallbackEntry::new(
             "tavily",
             pleb::search::FallbackReason::RateLimited,

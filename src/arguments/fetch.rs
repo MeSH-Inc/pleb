@@ -239,7 +239,7 @@ impl FetchArguments {
                 scroll_steps: browser.scroll.as_usize(),
                 no_cache: acquisition.no_cache,
                 public_only: false,
-                search_site: None,
+                search_site: Vec::new(),
                 expected_sha256: acquisition.expected_sha256,
             },
             metadata_only,

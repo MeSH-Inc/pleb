@@ -367,6 +367,7 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         timing_ms: 42,
         paced_ms: 0,
         collapsed_duplicates: 0,
+        site_dropped_results: 0,
         fallback_from: vec![],
         cached: false,
     };
@@ -401,6 +402,7 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         timing_ms: 1410,
         paced_ms: 950,
         collapsed_duplicates: 2,
+        site_dropped_results: 0,
         fallback_from: vec![FallbackEntry::new("brave", FallbackReason::RateLimited)],
         cached: false,
     };
@@ -3092,4 +3094,181 @@ async fn typed_fallback_reasons_and_onboarding_coverage_and_zero_key_hint() {
     brave_srv.abort();
     tavily_srv.abort();
     searx_srv.abort();
+}
+
+#[tokio::test]
+async fn multi_site_exclude_site_after_date_and_site_dropped_results_uncached() {
+    let _lock = ENV_LOCK.lock().await;
+    let state = TempStateDir::new();
+
+    // 0. IsoDate validation rejects invalid calendar dates and bad formats.
+    assert!("2026-05-01".parse::<pleb::arguments::IsoDate>().is_ok());
+    assert!("2026-02-29".parse::<pleb::arguments::IsoDate>().is_err());
+    assert!("2024-02-29".parse::<pleb::arguments::IsoDate>().is_ok());
+    assert!("2026/05/01".parse::<pleb::arguments::IsoDate>().is_err());
+    assert!("not-a-date".parse::<pleb::arguments::IsoDate>().is_err());
+
+    // 1. Multi-site query building for web engines.
+    assert_eq!(
+        build_effective_query("rust async", Some("docs.rs, https://rust-lang.org/")),
+        "(site:docs.rs OR site:rust-lang.org) rust async"
+    );
+
+    // 2. Tavily receives native include_domains, exclude_domains (host-only), start_date,
+    //    and pleb post-filters path exclusions, out-of-site hits, and old dates while keeping undated hits.
+    let (tavily_base, tavily_reqs, tavily_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"results":[
+                {"title":"Allowed New","url":"https://docs.rs/tokio/latest","content":"ok","published_date":"2026-04-10"},
+                {"title":"Allowed Undated","url":"https://rust-lang.org/learn","content":"ok2"},
+                {"title":"Too Old","url":"https://docs.rs/tokio/old","content":"stale","published_date":"2025-01-01"},
+                {"title":"Excluded Path","url":"https://docs.rs/blog/post","content":"skip","published_date":"2026-04-12"},
+                {"title":"Excluded Host","url":"https://spam.example/x","content":"skip","published_date":"2026-04-12"},
+                {"title":"Out Of Site","url":"https://other.example/y","content":"skip","published_date":"2026-04-12"}
+            ]}"#,
+        )
+    })
+    .await;
+
+    let (exa_base, exa_reqs, exa_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"results":[
+                {"title":"Exa Hit","url":"https://docs.rs/crate","text":"body","publishedDate":"2026-05-01T00:00:00Z"}
+            ]}"#,
+        )
+    })
+    .await;
+
+    let (serper_base, serper_reqs, serper_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"organic":[
+                {"title":"Wrong Host","link":"https://wrong.example/a","snippet":"nope"},
+                {"title":"Wrong Host 2","link":"https://wrong2.example/b","snippet":"nope"}
+            ]}"#,
+        )
+    })
+    .await;
+
+    let _env = EnvGuard::new(&[
+        ("TAVILY_API_KEY", "t-key"),
+        ("EXA_API_KEY", "e-key"),
+        ("SERPER_API_KEY", "s-key"),
+    ]);
+    let ctx = test_ctx(state.path().to_path_buf());
+    let endpoints = ProviderEndpoints {
+        tavily_url: format!("{tavily_base}/search"),
+        exa_url: format!("{exa_base}/search"),
+        serper_url: format!("{serper_base}/search"),
+        ..Default::default()
+    };
+
+    let tavily_resp = search_with_endpoints(
+        &ctx,
+        "tokio runtime",
+        &SearchOptions {
+            limit: SearchLimit::new(6).unwrap(),
+            provider: SearchProvider::Tavily,
+            site: Some("docs.rs, rust-lang.org".into()),
+            exclude_site: Some("spam.example, docs.rs/blog".into()),
+            after: Some("2026-01-01".into()),
+            no_cache: true,
+            ..Default::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+
+    // Verify native Tavily JSON request payload.
+    let t_body: serde_json::Value =
+        serde_json::from_str(&tavily_reqs.lock().unwrap()[0].body).unwrap();
+    assert_eq!(t_body["query"], "tokio runtime");
+    assert_eq!(
+        t_body["include_domains"],
+        serde_json::json!(["docs.rs", "rust-lang.org"])
+    );
+    assert_eq!(
+        t_body["exclude_domains"],
+        serde_json::json!(["spam.example"]),
+        "path-scoped exclusion must stay in post-filter, not over-exclude whole docs.rs host"
+    );
+    assert_eq!(t_body["start_date"], "2026-01-01");
+    assert!(t_body.get("time_range").is_none());
+
+    // Verify kept/dropped results: Allowed New + Allowed Undated kept; Out Of Site + Excluded Host + Excluded Path dropped by site; Too Old dropped by date.
+    let urls: Vec<&str> = tavily_resp.results.iter().map(|r| r.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://docs.rs/tokio/latest",
+            "https://rust-lang.org/learn"
+        ]
+    );
+    assert_eq!(tavily_resp.site_dropped_results, 3);
+    assert!(format_search_status_line(&tavily_resp, 6).contains("Filtered: 3 by site"));
+
+    // 3. Exa receives native includeDomains, excludeDomains, and startPublishedDate.
+    let _ = search_with_endpoints(
+        &ctx,
+        "tokio runtime",
+        &SearchOptions {
+            limit: SearchLimit::new(3).unwrap(),
+            provider: SearchProvider::Exa,
+            site: Some("docs.rs,rust-lang.org".into()),
+            exclude_site: Some("quora.com".into()),
+            after: Some("2026-03-15".into()),
+            no_cache: true,
+            ..Default::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    let e_body: serde_json::Value =
+        serde_json::from_str(&exa_reqs.lock().unwrap()[0].body).unwrap();
+    assert_eq!(
+        e_body["includeDomains"],
+        serde_json::json!(["docs.rs", "rust-lang.org"])
+    );
+    assert_eq!(e_body["excludeDomains"], serde_json::json!(["quora.com"]));
+    assert_eq!(e_body["startPublishedDate"], "2026-03-15T00:00:00.000Z");
+
+    // 4. Web engine (Serper) receives inline operators; when all results are dropped by --site,
+    //    site_dropped_results is surfaced and the 0-result response is NOT cached.
+    let serper_opts = SearchOptions {
+        limit: SearchLimit::new(5).unwrap(),
+        provider: SearchProvider::Serper,
+        site: Some("docs.rs,rust-lang.org".into()),
+        exclude_site: Some("spam.example".into()),
+        after: Some("2026-02-01".into()),
+        no_cache: false,
+        ..Default::default()
+    };
+    let miss1 = search_with_endpoints(&ctx, "async traits", &serper_opts, &endpoints)
+        .await
+        .unwrap();
+    assert!(miss1.results.is_empty());
+    assert_eq!(miss1.site_dropped_results, 2);
+    assert!(!miss1.cached);
+
+    let s_body: serde_json::Value =
+        serde_json::from_str(&serper_reqs.lock().unwrap()[0].body).unwrap();
+    let q = s_body["q"].as_str().unwrap();
+    assert!(q.contains("(site:docs.rs OR site:rust-lang.org)"), "{q}");
+    assert!(q.contains("-site:spam.example"), "{q}");
+    assert!(q.contains("after:2026-02-01"), "{q}");
+
+    // Second identical call must NOT hit cache (still reaches mock server).
+    let miss2 = search_with_endpoints(&ctx, "async traits", &serper_opts, &endpoints)
+        .await
+        .unwrap();
+    assert!(!miss2.cached);
+    assert_eq!(serper_reqs.lock().unwrap().len(), 2);
+
+    tavily_srv.abort();
+    exa_srv.abort();
+    serper_srv.abort();
 }

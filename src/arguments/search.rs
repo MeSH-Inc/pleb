@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{NonblankString, SearchLimit};
+use super::{IsoDate, NonblankString, SearchLimit};
 use crate::search::{Freshness, SearchMode, SearchOptions, SearchProvider};
 
 /// Options shared by CLI `pleb search` and MCP `pleb_search`.
@@ -32,12 +32,24 @@ pub struct SearchArguments {
     )]
     #[serde(default)]
     pub freshness: Option<Freshness>,
-    /// Domain filter.
+    /// Domain filter (comma-separated).
     ///
-    /// Prepends `site:<domain>` to the query and drops results outside it.
+    /// Restricts results to one or more domains/paths (e.g. `docs.rs,rust-lang.org`).
     #[arg(long)]
     #[serde(default)]
     pub site: Option<NonblankString>,
+    /// Exclude domains (comma-separated).
+    ///
+    /// Drops results from listed domains/paths (e.g. `pinterest.com,quora.com`).
+    #[arg(long)]
+    #[serde(default)]
+    pub exclude_site: Option<NonblankString>,
+    /// Minimum publication date (`YYYY-MM-DD`).
+    ///
+    /// Passed natively to Tavily and Exa, as `after:YYYY-MM-DD` to web engines, and post-filtered on dated results without dropping undated hits.
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    #[serde(default)]
+    pub after: Option<IsoDate>,
     /// Bare URLs only.
     #[arg(long, conflicts_with = "json")]
     #[serde(default)]
@@ -86,6 +98,8 @@ impl SearchArguments {
                 mode: self.mode,
                 freshness: self.freshness,
                 site: self.site.map(NonblankString::into_string),
+                exclude_site: self.exclude_site.map(NonblankString::into_string),
+                after: self.after.map(IsoDate::into_string),
                 extra_snippets: self.extra_snippets,
                 read_results: false,
                 budget: self.budget,

@@ -1131,6 +1131,65 @@ impl JsonSchema for NonblankString {
     }
 }
 
+/// Calendar date in strict ISO `YYYY-MM-DD` form.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct IsoDate(String);
+
+impl IsoDate {
+    pub fn new(text: &str) -> Result<Self, &'static str> {
+        let trimmed = text.trim();
+        if crate::search::is_iso_date(trimmed) {
+            Ok(Self(trimmed.to_owned()))
+        } else {
+            Err("expected a valid YYYY-MM-DD date")
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for IsoDate {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl FromStr for IsoDate {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl<'de> Deserialize<'de> for IsoDate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::new(&text).map_err(de::Error::custom)
+    }
+}
+
+impl JsonSchema for IsoDate {
+    fn schema_name() -> Cow<'static, str> {
+        "IsoDate".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"})
+    }
+}
+
 /// Syntactically valid `http` or `https` URL; authority checks happen during validation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HttpUrl(url::Url);

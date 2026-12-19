@@ -154,6 +154,8 @@ async fn records_search_credits_fallbacks_fetch_cache_crawl_map_extract_and_evid
         mode: SearchMode::Auto,
         freshness: None,
         site: None,
+        exclude_site: None,
+        after: None,
         read_results: false,
         extra_snippets: false,
         budget: Some(BudgetPolicy::Ignore),

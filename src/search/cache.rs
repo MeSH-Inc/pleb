@@ -14,7 +14,7 @@ use crate::context::{
 };
 
 use super::{
-    normalize_site, BudgetPolicy, ConcreteProvider, FallbackEntry, ProviderEndpoints, SearchMode,
+    normalize_sites, BudgetPolicy, ConcreteProvider, FallbackEntry, ProviderEndpoints, SearchMode,
     SearchOptions, SearchProvider, SearchResponse, SearchResult,
 };
 
@@ -37,6 +37,8 @@ struct CachedSearchEntry {
     results: Vec<SearchResult>,
     #[serde(default)]
     collapsed_duplicates: usize,
+    #[serde(default)]
+    site_dropped_results: usize,
     #[serde(default)]
     fallback_from: Vec<FallbackEntry>,
 }
@@ -127,12 +129,21 @@ pub(crate) fn compute_cache_key(
             .unwrap_or("")
             .as_bytes(),
     );
-    let norm_site = options
+    let norm_sites = options
         .site
         .as_deref()
-        .and_then(normalize_site)
-        .unwrap_or_default();
-    update_len_prefixed(&mut h, norm_site.as_bytes());
+        .map(normalize_sites)
+        .unwrap_or_default()
+        .join(",");
+    update_len_prefixed(&mut h, norm_sites.as_bytes());
+    let norm_excludes = options
+        .exclude_site
+        .as_deref()
+        .map(normalize_sites)
+        .unwrap_or_default()
+        .join(",");
+    update_len_prefixed(&mut h, norm_excludes.as_bytes());
+    update_len_prefixed(&mut h, options.after.as_deref().unwrap_or("").as_bytes());
     update_len_prefixed(&mut h, if options.extra_snippets { b"1" } else { b"0" });
     update_len_prefixed(&mut h, if options.read_results { b"1" } else { b"0" });
     update_len_prefixed(
@@ -198,6 +209,7 @@ pub(crate) fn lookup_cached_search(
         timing_ms: 0,
         paced_ms: 0,
         collapsed_duplicates: entry.collapsed_duplicates,
+        site_dropped_results: entry.site_dropped_results,
         fallback_from: fallback_from?,
         cached: true,
     })
@@ -234,6 +246,7 @@ fn store_cached_search_at(
             .collect(),
         results: response.results.clone(),
         collapsed_duplicates: response.collapsed_duplicates,
+        site_dropped_results: response.site_dropped_results,
         fallback_from: response.fallback_from.clone(),
     };
     let Ok(bytes) = serde_json::to_vec(&entry) else {
@@ -403,6 +416,7 @@ mod tests {
             timing_ms: 42,
             paced_ms: 0,
             collapsed_duplicates: 1,
+            site_dropped_results: 0,
             fallback_from: vec![FallbackEntry::new(
                 "searxng",
                 crate::search::FallbackReason::Cooldown,

@@ -52,7 +52,7 @@ use crate::transport::{
 pub(super) enum AcquisitionMode<'a> {
     Standard,
     StaticReveal,
-    ScopedSearch(&'a str),
+    ScopedSearch(&'a [String]),
     PublicEvidenceCapture { robots_client: &'a TransportClient },
 }
 
@@ -62,8 +62,8 @@ impl AcquisitionMode<'_> {
     }
 }
 
-fn ensure_search_site(raw: &str, site: &str) -> Result<(), FetchError> {
-    if !crate::search::in_read_scope(raw, site) {
+fn ensure_search_site(raw: &str, sites: &[String]) -> Result<(), FetchError> {
+    if !crate::search::in_any_read_scope(raw, sites) {
         return Err(FetchError::Transport(anyhow::Error::new(
             crate::transport::TransportError::new(
                 TransportErrorKind::RedirectBlocked,

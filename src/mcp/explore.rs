@@ -26,19 +26,20 @@ pub(super) async fn call_search(
         urls_only,
     } = plan;
     let limit = opts.limit.as_usize();
-    let site = search::site_constraint(&query, opts.site.as_deref());
+    let sites = search::site_constraints(&query, opts.site.as_deref());
     if read_bytes.is_some() {
         crate::fetch::public_egress(ctx)?;
         let inline = query
             .split_whitespace()
-            .filter(|token| {
+            .filter(|raw| {
+                let token = raw.trim_matches(|c| c == '(' || c == ')');
                 token
                     .get(..5)
                     .is_some_and(|s| s.eq_ignore_ascii_case("site:"))
             })
             .count();
-        if inline + usize::from(opts.site.is_some()) > 1
-            || ((inline > 0 || opts.site.is_some()) && site.is_none())
+        if (inline > 0 && opts.site.is_some())
+            || ((inline > 0 || opts.site.is_some()) && sites.is_empty())
         {
             return Err(RpcError::invalid_params(
                 "read_bytes needs a single unambiguous site constraint",
@@ -48,7 +49,7 @@ pub(super) async fn call_search(
     }
     match search::search(ctx, &query, &opts).await {
         Ok(response) => match read_bytes {
-            Some(bytes) => read_search_results(ctx, budget, response, query, site, bytes).await,
+            Some(bytes) => read_search_results(ctx, budget, response, query, sites, bytes).await,
             None => format_mcp_search(budget, response, urls_only, limit),
         },
         Err(err) => {
@@ -72,7 +73,7 @@ async fn read_search_results(
     budget: WireBudget<'_>,
     response: search::SearchResponse,
     query: String,
-    site: Option<String>,
+    sites: Vec<String>,
     bytes: usize,
 ) -> Result<Value, RpcError> {
     use crate::fetch::{self, BatchItemResult, FetchOptions, PublicFetchRequest};
@@ -85,8 +86,8 @@ async fn read_search_results(
         // Do not substitute a mirror for a publisher. An old cached redirect
         // was not checked against this request's site constraint.
         source: crate::policy::SourceMode::Literal,
-        no_cache: site.is_some(),
-        search_site: site,
+        no_cache: !sites.is_empty(),
+        search_site: sites,
         ..Default::default()
     };
     let mut requests = Vec::new();
@@ -127,6 +128,12 @@ async fn read_search_results(
         extra.insert(
             "collapsed_duplicates".into(),
             json!(response.collapsed_duplicates),
+        );
+    }
+    if response.site_dropped_results > 0 {
+        extra.insert(
+            "site_dropped_results".into(),
+            json!(response.site_dropped_results),
         );
     }
     if response.cached {

@@ -12,8 +12,8 @@ use crate::context::{RuntimeContext, SearchRedirectError};
 use super::budget::{parse_brave_rate_headers, BudgetSnapshot};
 use super::state::{exa_start_published_date, now_epoch_secs, parse_retry_after};
 use super::{
-    build_effective_query, normalize_site, ConcreteProvider, Freshness, ProviderEndpoints,
-    SearchOptions, SearchResult,
+    build_effective_query, build_filtered_query, exclude_site_constraints, normalize_sites,
+    site_constraints, ConcreteProvider, Freshness, ProviderEndpoints, SearchOptions, SearchResult,
 };
 
 #[derive(Debug, Clone)]
@@ -450,18 +450,76 @@ fn classify_http_failure(
     }
 }
 
-/// Splits normalized `--site` into `(query_text, include_domains)`.
-fn site_query_and_domains<'a>(
-    raw_query: &'a str,
-    effective_query: &'a str,
-    site: Option<&str>,
-) -> (&'a str, Option<Vec<String>>) {
-    match site.and_then(normalize_site) {
-        Some(normalized) => match normalized.split_once('/') {
-            Some((host, _)) if !host.is_empty() => (effective_query, Some(vec![host.to_string()])),
-            _ => (raw_query.trim(), Some(vec![normalized])),
-        },
-        None => (raw_query.trim(), None),
+/// Splits normalized `--site` and `--exclude-site` into `(query_text, include_domains, exclude_domains)`
+/// for providers with native domain filter arrays (Tavily and Exa).
+fn site_query_and_domains(
+    raw_query: &str,
+    options: &SearchOptions,
+) -> (String, Option<Vec<String>>, Option<Vec<String>>) {
+    let sites = options
+        .site
+        .as_deref()
+        .map(normalize_sites)
+        .unwrap_or_default();
+    let has_path = sites.iter().any(|s| s.contains('/'));
+    let include_domains = if sites.is_empty() {
+        None
+    } else {
+        let mut hosts = Vec::new();
+        for site in &sites {
+            let host = site.split('/').next().unwrap_or_default();
+            if !host.is_empty() && !hosts.iter().any(|h: &String| h.eq_ignore_ascii_case(host)) {
+                hosts.push(host.to_string());
+            }
+        }
+        (!hosts.is_empty()).then_some(hosts)
+    };
+    let query_text = if has_path {
+        build_effective_query(raw_query, options.site.as_deref())
+    } else {
+        raw_query.trim().to_string()
+    };
+
+    // Only pass host-only exclusions to provider APIs; path-scoped exclusions stay in the
+    // exact post-filter so sibling paths on the same host are never over-dropped.
+    let excludes = exclude_site_constraints(raw_query, options.exclude_site.as_deref());
+    let exclude_hosts: Vec<String> = excludes
+        .into_iter()
+        .filter(|entry| !entry.contains('/'))
+        .collect();
+    let exclude_domains = (!exclude_hosts.is_empty()).then_some(exclude_hosts);
+
+    (query_text, include_domains, exclude_domains)
+}
+
+fn effective_after_date(
+    freshness: Option<Freshness>,
+    after: Option<&str>,
+    now_secs: u64,
+) -> Option<String> {
+    match (freshness, after) {
+        (None, None) => None,
+        (None, Some(date)) => Some(date.to_string()),
+        (Some(f), Some(date)) => {
+            let freshness_day = &exa_start_published_date(f, now_secs)[..10];
+            Some(date.max(freshness_day).to_string())
+        }
+        (Some(_), None) => None,
+    }
+}
+
+fn effective_exa_start_published_date(
+    freshness: Option<Freshness>,
+    after: Option<&str>,
+    now_secs: u64,
+) -> Option<String> {
+    let from_freshness = freshness.map(|f| exa_start_published_date(f, now_secs));
+    let from_after = after.map(|date| format!("{date}T00:00:00.000Z"));
+    match (from_freshness, from_after) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 
@@ -485,7 +543,12 @@ pub(crate) async fn execute_json_provider(
     endpoints: &ProviderEndpoints,
 ) -> Result<ProviderSuccess, ProviderFailure> {
     let now_secs = now_epoch_secs();
-    let effective_query = build_effective_query(raw_query, options.site.as_deref());
+    let effective_query = build_filtered_query(
+        raw_query,
+        options.site.as_deref(),
+        options.exclude_site.as_deref(),
+        options.after.as_deref(),
+    );
 
     if provider == ConcreteProvider::Brave {
         return search_brave(
@@ -508,7 +571,6 @@ pub(crate) async fn execute_json_provider(
                 timeout,
                 &endpoints.tavily_url,
                 raw_query,
-                &effective_query,
                 limit,
                 secret,
                 options,
@@ -535,7 +597,6 @@ pub(crate) async fn execute_json_provider(
                 timeout,
                 &endpoints.exa_url,
                 raw_query,
-                &effective_query,
                 limit,
                 secret,
                 options,
@@ -548,6 +609,7 @@ pub(crate) async fn execute_json_provider(
                 transport,
                 timeout,
                 secret,
+                raw_query,
                 &effective_query,
                 limit,
                 options,
@@ -622,7 +684,11 @@ struct TavilyRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     time_range: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    start_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     include_domains: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exclude_domains: Option<Vec<String>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -631,17 +697,21 @@ async fn search_tavily(
     timeout: Duration,
     endpoint: &str,
     raw_query: &str,
-    effective_query: &str,
     limit: usize,
     api_key: &str,
     options: &SearchOptions,
     now_secs: u64,
 ) -> Result<Vec<SearchResult>, ProviderFailure> {
-    let (query_text, include_domains) =
-        site_query_and_domains(raw_query, effective_query, options.site.as_deref());
+    let (query_text, include_domains, exclude_domains) = site_query_and_domains(raw_query, options);
+    let start_date = effective_after_date(options.freshness, options.after.as_deref(), now_secs);
+    let time_range = if start_date.is_some() {
+        None
+    } else {
+        options.freshness.map(Freshness::time_range_param)
+    };
 
     let payload = TavilyRequest {
-        query: query_text,
+        query: &query_text,
         max_results: limit,
         search_depth: if options.extra_snippets {
             "advanced"
@@ -649,8 +719,10 @@ async fn search_tavily(
             "basic"
         },
         chunks_per_source: options.extra_snippets.then_some(3),
-        time_range: options.freshness.map(Freshness::time_range_param),
+        time_range,
+        start_date,
         include_domains,
+        exclude_domains,
     };
 
     let body_bytes = serde_json::to_vec(&payload)
@@ -725,6 +797,8 @@ struct ExaRequest<'a> {
     start_published_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     include_domains: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exclude_domains: Option<Vec<String>>,
 }
 
 /// Exa search type: `lite` unless `PLEB_EXA_SEARCH_TYPE=auto`. A paired pilot (docs/39) found
@@ -750,17 +824,15 @@ async fn search_exa(
     timeout: Duration,
     endpoint: &str,
     raw_query: &str,
-    effective_query: &str,
     limit: usize,
     api_key: &str,
     options: &SearchOptions,
     now_secs: u64,
 ) -> Result<Vec<SearchResult>, ProviderFailure> {
-    let (query_text, include_domains) =
-        site_query_and_domains(raw_query, effective_query, options.site.as_deref());
+    let (query_text, include_domains, exclude_domains) = site_query_and_domains(raw_query, options);
 
     let payload = ExaRequest {
-        query: query_text,
+        query: &query_text,
         search_type: exa_search_type(),
         num_results: limit,
         contents: ExaContentsConfig {
@@ -768,10 +840,13 @@ async fn search_exa(
                 max_characters: if options.extra_snippets { 1200 } else { 400 },
             },
         },
-        start_published_date: options
-            .freshness
-            .map(|f| exa_start_published_date(f, now_secs)),
+        start_published_date: effective_exa_start_published_date(
+            options.freshness,
+            options.after.as_deref(),
+            now_secs,
+        ),
         include_domains,
+        exclude_domains,
     };
 
     let body_bytes = serde_json::to_vec(&payload)
@@ -906,10 +981,12 @@ pub(crate) fn build_searxng_search_url(
     url
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn search_searxng(
     transport: &SearchHttpTransport,
     timeout: Duration,
     base_url: &str,
+    raw_query: &str,
     effective_query: &str,
     limit: usize,
     options: &SearchOptions,
@@ -919,9 +996,17 @@ async fn search_searxng(
     let req = SearchRequestSpec::get(url, timeout).header("Accept", "application/json");
     let (body, _) =
         execute_provider_request(transport, ConcreteProvider::Searxng, req, now_secs).await?;
-    let site = super::site_constraint(effective_query, options.site.as_deref());
-    parse_searxng_json(&body, limit, site.as_deref(), options.read_results)
-        .map_err(|err| parse_failure(ConcreteProvider::Searxng, err))
+    let sites = site_constraints(raw_query, options.site.as_deref());
+    let exclude_sites = exclude_site_constraints(raw_query, options.exclude_site.as_deref());
+    parse_searxng_json(
+        &body,
+        limit,
+        &sites,
+        &exclude_sites,
+        options.after.as_deref(),
+        options.read_results,
+    )
+    .map_err(|err| parse_failure(ConcreteProvider::Searxng, err))
 }
 
 pub(crate) async fn search_ddg(
@@ -1425,7 +1510,9 @@ struct SearxngResult {
 fn parse_searxng_json(
     json_str: &str,
     max: usize,
-    site: Option<&str>,
+    sites: &[String],
+    exclude_sites: &[String],
+    after: Option<&str>,
     read: bool,
 ) -> Result<ProviderSuccess> {
     let payload: SearxngPayload = serde_json::from_str(json_str)?;
@@ -1442,15 +1529,25 @@ fn parse_searxng_json(
             if title.is_empty() || url.is_empty() {
                 return None;
             }
-            if site.is_some_and(|scope| {
-                if read {
-                    !super::in_read_scope(&url, scope)
+            if !sites.is_empty()
+                && if read {
+                    !super::in_any_read_scope(&url, sites)
                 } else {
-                    !super::result_matches_site(&url, scope)
+                    !super::result_matches_any_site(&url, sites)
                 }
-            }) {
+            {
                 dropped += 1;
                 return None;
+            }
+            if !exclude_sites.is_empty() && super::result_matches_any_site(&url, exclude_sites) {
+                dropped += 1;
+                return None;
+            }
+            let published_date = normalize_published_date(r.published_date.as_deref());
+            if let Some(after) = after {
+                if super::published_date_before(published_date.as_deref(), after) {
+                    return None;
+                }
             }
             if read && !destinations.insert(super::read_destination(&url).to_owned()) {
                 return None;
@@ -1459,15 +1556,15 @@ fn parse_searxng_json(
                 title,
                 url,
                 snippet: clean_html_text(&r.content),
-                published_date: normalize_published_date(r.published_date.as_deref()),
+                published_date,
                 extra_snippets: Vec::new(),
                 alternate_urls: Vec::new(),
             })
         })
         .take(max)
         .collect();
-    if let Some(site) = site {
-        super::warn_site_drops(site, dropped);
+    if !sites.is_empty() {
+        super::warn_site_drops(&sites.join(","), dropped);
     }
     Ok(ProviderSuccess {
         results,
@@ -1616,11 +1713,12 @@ fn dedup_destinations_before_spending_a_read_slot() {
             {"title":"Booking", "url":repeat, "content":"Studio policy."},
             {"title":"Booking", "url":"https://example.org/manual/a?view=2", "content":"Studio policy."}
         ]}).to_string();
-        let read = parse_searxng_json(&payload, 2, Some("example.org/manual"), true).unwrap();
+        let sites = vec!["example.org/manual".to_string()];
+        let read = parse_searxng_json(&payload, 2, &sites, &[], None, true).unwrap();
         assert_eq!(read.results.len(), 2);
         assert_eq!(read.results[0].url, url);
         assert_eq!(read.results[1].url, "https://example.org/manual/a?view=2");
-        let links = parse_searxng_json(&payload, 2, None, false).unwrap();
+        let links = parse_searxng_json(&payload, 2, &[], &[], None, false).unwrap();
         assert_eq!(links.results[1].url, repeat);
     }
 }

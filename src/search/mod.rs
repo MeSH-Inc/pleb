@@ -225,6 +225,8 @@ pub struct SearchOptions {
     pub mode: SearchMode,
     pub freshness: Option<Freshness>,
     pub site: Option<String>,
+    pub exclude_site: Option<String>,
+    pub after: Option<String>,
     pub extra_snippets: bool,
     /// Retain distinct destinations for a focused read despite similar snippets.
     pub read_results: bool,
@@ -308,6 +310,8 @@ pub struct SearchResponse {
     pub paced_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub collapsed_duplicates: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub site_dropped_results: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_from: Vec<FallbackEntry>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -567,7 +571,7 @@ fn build_search_provider_status_map(
 }
 
 pub fn normalize_site(raw: &str) -> Option<String> {
-    let mut s = raw.trim();
+    let mut s = raw.trim().trim_matches(|c| c == '(' || c == ')');
     let lower = s.to_ascii_lowercase();
     if lower.starts_with("https://") {
         s = &s[8..];
@@ -578,20 +582,89 @@ pub fn normalize_site(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then(|| cleaned.to_string())
 }
 
-/// The site results must come from: `--site`, else a single `site:` operator in the query.
-pub(crate) fn site_constraint(query: &str, site: Option<&str>) -> Option<String> {
+/// Splits a comma-separated domain/path filter into normalized, deduplicated entries.
+pub fn normalize_sites(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for part in raw.split(',') {
+        if let Some(norm) = normalize_site(part) {
+            if seen.insert(norm.to_ascii_lowercase()) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+/// Positive site constraints: comma-separated `--site` entries, else inline `site:` tokens.
+pub(crate) fn site_constraints(query: &str, site: Option<&str>) -> Vec<String> {
     if let Some(site) = site {
-        return normalize_site(site);
+        return normalize_sites(site);
     }
-    let mut inline = query.split_whitespace().filter_map(|token| {
-        let (prefix, value) = token.split_at_checked(5)?;
-        prefix.eq_ignore_ascii_case("site:").then_some(value)
-    });
-    let only = inline.next()?;
-    if inline.next().is_some() {
-        return None;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_token in query.split_whitespace() {
+        let token = raw_token.trim_matches(|c| c == '(' || c == ')');
+        if let Some((prefix, value)) = token.split_at_checked(5) {
+            if prefix.eq_ignore_ascii_case("site:") {
+                if let Some(norm) = normalize_site(value) {
+                    if seen.insert(norm.to_ascii_lowercase()) {
+                        out.push(norm);
+                    }
+                }
+            }
+        }
     }
-    normalize_site(only)
+    out
+}
+
+/// Negative site constraints: comma-separated `--exclude-site` entries plus inline `-site:` tokens.
+pub(crate) fn exclude_site_constraints(query: &str, exclude_site: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(raw) = exclude_site {
+        for norm in normalize_sites(raw) {
+            if seen.insert(norm.to_ascii_lowercase()) {
+                out.push(norm);
+            }
+        }
+    }
+    for raw_token in query.split_whitespace() {
+        let token = raw_token.trim_matches(|c| c == '(' || c == ')');
+        if let Some((prefix, value)) = token.split_at_checked(6) {
+            if prefix.eq_ignore_ascii_case("-site:") {
+                if let Some(norm) = normalize_site(value) {
+                    if seen.insert(norm.to_ascii_lowercase()) {
+                        out.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `url` matches any domain/path entry in `sites`.
+pub(crate) fn result_matches_any_site(url: &str, sites: &[String]) -> bool {
+    sites.iter().any(|site| result_matches_site(url, site))
+}
+
+/// Whether `raw` lies in publisher read scope for any entry in `sites`.
+pub(crate) fn in_any_read_scope(raw: &str, sites: &[String]) -> bool {
+    sites.iter().any(|site| in_read_scope(raw, site))
+}
+
+/// Whether `published_date` carries a parseable ISO calendar date strictly before `after`.
+/// Undated results (`None`) and non-ISO labels return `false` so they are never dropped.
+pub(crate) fn published_date_before(published_date: Option<&str>, after: &str) -> bool {
+    let Some(raw) = published_date else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    let Some(prefix) = trimmed.get(..10) else {
+        return false;
+    };
+    is_iso_date(prefix) && prefix < after
 }
 
 /// Whether `url` lies within `site` (`host[/path]`): the host or a subdomain of it, and when
@@ -659,10 +732,47 @@ fn warn_site_drops(site: &str, dropped: usize) {
 }
 
 pub fn build_effective_query(query: &str, site: Option<&str>) -> String {
-    match site.and_then(normalize_site) {
-        Some(domain) => format!("site:{domain} {}", query.trim()),
-        None => query.to_string(),
+    let sites = site.map(normalize_sites).unwrap_or_default();
+    match sites.as_slice() {
+        [] => query.to_string(),
+        [single] => format!("site:{single} {}", query.trim()),
+        many => {
+            let clauses: Vec<String> = many.iter().map(|s| format!("site:{s}")).collect();
+            format!("({}) {}", clauses.join(" OR "), query.trim())
+        }
     }
+}
+
+/// Builds the engine-facing query string with `--site`, `--exclude-site`, and `--after` operators
+/// appended for web search engines that accept inline query operators.
+pub(crate) fn build_filtered_query(
+    query: &str,
+    site: Option<&str>,
+    exclude_site: Option<&str>,
+    after: Option<&str>,
+) -> String {
+    let mut out = build_effective_query(query, site);
+    if let Some(raw_ex) = exclude_site {
+        let lower_existing = out.to_ascii_lowercase();
+        for ex in normalize_sites(raw_ex) {
+            let op = format!("-site:{ex}");
+            if !lower_existing.contains(&op.to_ascii_lowercase()) {
+                out.push(' ');
+                out.push_str(&op);
+            }
+        }
+    }
+    if let Some(date) = after {
+        let has_after = out.split_whitespace().any(|tok| {
+            tok.get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("after:"))
+        });
+        if !has_after {
+            out.push_str(" after:");
+            out.push_str(date);
+        }
+    }
+    out
 }
 
 pub fn build_brave_search_url(
@@ -1153,6 +1263,8 @@ pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider)
         mode: SearchMode::Auto,
         freshness: None,
         site: None,
+        exclude_site: None,
+        after: None,
         extra_snippets: false,
         read_results: false,
         budget: Some(BudgetPolicy::Ignore),
@@ -1362,16 +1474,33 @@ pub async fn search_with_endpoints(
             return Err(err);
         }
     };
-    if let Some(site) = site_constraint(query, options.site.as_deref()) {
+    let sites = site_constraints(query, options.site.as_deref());
+    if !sites.is_empty() {
         let before = response.results.len();
         response.results.retain(|result| {
             if read {
-                in_read_scope(&result.url, &site)
+                in_any_read_scope(&result.url, &sites)
             } else {
-                result_matches_site(&result.url, &site)
+                result_matches_any_site(&result.url, &sites)
             }
         });
-        warn_site_drops(&site, before - response.results.len());
+        let dropped = before - response.results.len();
+        response.site_dropped_results = response.site_dropped_results.saturating_add(dropped);
+        warn_site_drops(&sites.join(","), dropped);
+    }
+    let exclude_sites = exclude_site_constraints(query, options.exclude_site.as_deref());
+    if !exclude_sites.is_empty() {
+        let before = response.results.len();
+        response
+            .results
+            .retain(|result| !result_matches_any_site(&result.url, &exclude_sites));
+        let dropped = before - response.results.len();
+        response.site_dropped_results = response.site_dropped_results.saturating_add(dropped);
+    }
+    if let Some(after) = options.after.as_deref() {
+        response
+            .results
+            .retain(|result| !published_date_before(result.published_date.as_deref(), after));
     }
     let collapsed = if read {
         // Similar provider snippets can conceal a disagreement. Only collapse
@@ -1520,7 +1649,7 @@ async fn search_explicit(
         Ok(ProviderSuccess {
             results,
             observed_budget,
-            ..
+            site_drops,
         }) => {
             record_outcome(
                 &ctx.config.state_dir,
@@ -1551,6 +1680,7 @@ async fn search_explicit(
                 timing_ms: 0,
                 paced_ms: 0,
                 collapsed_duplicates: 0,
+                site_dropped_results: site_drops,
                 fallback_from: vec![],
                 cached: false,
             })
@@ -1745,7 +1875,13 @@ async fn search_auto(
                     tried.push(provider);
                     continue;
                 }
-                return Ok(auto_response(provider, results, total_paced_ms, &attempts));
+                return Ok(auto_response(
+                    provider,
+                    results,
+                    total_paced_ms,
+                    site_drops,
+                    &attempts,
+                ));
             }
             Err(failure) => {
                 crate::log::warn!(
@@ -1780,6 +1916,7 @@ async fn search_auto(
             provider,
             Vec::new(),
             total_paced_ms,
+            0,
             &attempts,
         ));
     }
@@ -1800,6 +1937,7 @@ fn auto_response(
     provider: ConcreteProvider,
     results: Vec<SearchResult>,
     paced_ms: u64,
+    site_dropped_results: usize,
     attempts: &[ProviderAttempt],
 ) -> SearchResponse {
     let mut fallback_from: Vec<FallbackEntry> = Vec::new();
@@ -1816,6 +1954,7 @@ fn auto_response(
         timing_ms: 0,
         paced_ms,
         collapsed_duplicates: 0,
+        site_dropped_results,
         fallback_from,
         cached: false,
     }
@@ -1877,11 +2016,17 @@ async fn search_federated(
         .max()
         .unwrap_or(0);
     let mut successes: Vec<(usize, ConcreteProvider, Vec<SearchResult>)> = Vec::new();
+    let mut total_site_drops = 0usize;
 
     if reservation.selected.len() == 1 && reservation.selected[0].1 == ConcreteProvider::DuckDuckGo
     {
         let (slot, provider, _wait_ms) = reservation.selected[0];
-        let effective_query = build_effective_query(raw_query, options.site.as_deref());
+        let effective_query = build_filtered_query(
+            raw_query,
+            options.site.as_deref(),
+            options.exclude_site.as_deref(),
+            options.after.as_deref(),
+        );
         let call_start = Instant::now();
         match search_ddg(
             ctx,
@@ -2025,8 +2170,9 @@ async fn search_federated(
                 Ok(ProviderSuccess {
                     mut results,
                     observed_budget,
-                    ..
+                    site_drops,
                 }) => {
+                    total_site_drops = total_site_drops.saturating_add(site_drops);
                     let cost = budget::estimated_cost(provider, sub_limit, options);
                     sanitize_search_results(&mut results);
                     grace_deadline
@@ -2136,6 +2282,7 @@ async fn search_federated(
         timing_ms: 0,
         paced_ms: max_paced_ms,
         collapsed_duplicates: 0,
+        site_dropped_results: total_site_drops,
         fallback_from,
         cached: false,
     })
@@ -2784,7 +2931,12 @@ async fn execute_concrete_provider(
     endpoints: &ProviderEndpoints,
 ) -> Result<ProviderSuccess, ProviderFailure> {
     let mut success = if provider == ConcreteProvider::DuckDuckGo {
-        let effective_query = build_effective_query(raw_query, options.site.as_deref());
+        let effective_query = build_filtered_query(
+            raw_query,
+            options.site.as_deref(),
+            options.exclude_site.as_deref(),
+            options.after.as_deref(),
+        );
         search_ddg(
             ctx,
             &endpoints.ddg_url,
@@ -2895,6 +3047,11 @@ pub fn format_search_status_line(response: &SearchResponse, requested_limit: usi
         format!("{}/{}", response.results.len(), requested_limit)
     };
 
+    let dropped_part = if response.site_dropped_results > 0 {
+        format!(" | Filtered: {} by site", response.site_dropped_results)
+    } else {
+        String::new()
+    };
     let cached_part = if response.cached {
         " | Cached: true"
     } else {
@@ -2902,12 +3059,12 @@ pub fn format_search_status_line(response: &SearchResponse, requested_limit: usi
     };
     if response.paced_ms > 0 {
         format!(
-            "Provider: {provider_part} | Results: {results_part}{cached_part} | Paced: {}ms | Time: {}ms",
+            "Provider: {provider_part} | Results: {results_part}{dropped_part}{cached_part} | Paced: {}ms | Time: {}ms",
             response.paced_ms, response.timing_ms
         )
     } else {
         format!(
-            "Provider: {provider_part} | Results: {results_part}{cached_part} | Time: {}ms",
+            "Provider: {provider_part} | Results: {results_part}{dropped_part}{cached_part} | Time: {}ms",
             response.timing_ms
         )
     }
@@ -3088,6 +3245,7 @@ fn search_result_sanitization_strips_terminal_escapes_and_controls() {
         timing_ms: 1,
         paced_ms: 0,
         collapsed_duplicates: 0,
+        site_dropped_results: 0,
         fallback_from: vec![],
         cached: false,
     };

@@ -232,6 +232,8 @@ const CORE_SEARCH_PROPERTIES: &[&str] = &[
     "mode",
     "freshness",
     "site",
+    "exclude_site",
+    "after",
     "budget",
     "no_cache",
 ];
@@ -806,7 +808,8 @@ fn output_definitions() -> Value {
 
     let search_optional = json!({
         "providers_used": nonempty_strings, "timing_ms": positive_count, "paced_ms": positive_count,
-        "collapsed_duplicates": positive_count, "fallback_from": nonempty_array(reference("FallbackEntry")),
+        "collapsed_duplicates": positive_count, "site_dropped_results": positive_count,
+        "fallback_from": nonempty_array(reference("FallbackEntry")),
         "cached": cached.clone(),
     });
     let mut mcp_search_optional = search_optional.clone();
@@ -857,6 +860,7 @@ fn output_definitions() -> Value {
         }), json!({
             "omitted_results": positive_count,
             "collapsed_duplicates": positive_count,
+            "site_dropped_results": positive_count,
             "providers_used": nonempty_strings,
             "cached": cached.clone(),
         })),
