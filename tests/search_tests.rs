@@ -10,8 +10,8 @@ use pleb::search::{
     deduplicate_search_results, format_results, format_search_status_line, format_urls_only,
     is_lexical_needle, normalize_site, parse_brave_json, parse_ddg_html, parse_retry_after,
     parse_tavily_json, provider_health_summary, search_provider_statuses, search_with_endpoints,
-    Freshness, ProviderEndpoints, SearchMode, SearchOptions, SearchProvider, SearchResponse,
-    SearchResult,
+    FallbackEntry, FallbackReason, Freshness, ProviderEndpoints, SearchMode, SearchOptions,
+    SearchProvider, SearchResponse, SearchResult,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -401,7 +401,7 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         timing_ms: 1410,
         paced_ms: 950,
         collapsed_duplicates: 2,
-        fallback_from: vec!["brave"],
+        fallback_from: vec![FallbackEntry::new("brave", FallbackReason::RateLimited)],
         cached: false,
     };
     let formatted = format_results(&populated);
@@ -416,7 +416,7 @@ fn search_query_normalization_freshness_urls_and_formatting() {
     );
     assert_eq!(
         format_search_status_line(&populated, 8),
-        "Provider: tavily (fallback from brave) | Results: 2/8 (2 duplicates collapsed) | Paced: 950ms | Time: 1410ms"
+        "Provider: tavily (fallback from brave (rate_limited)) | Results: 2/8 (2 duplicates collapsed) | Paced: 950ms | Time: 1410ms"
     );
 }
 
@@ -2138,7 +2138,9 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
     .await
     .unwrap();
     assert_eq!(general.provider, "firecrawl");
-    assert!(general.fallback_from.contains(&"brave"));
+    assert!(general
+        .fallback_from
+        .contains(&FallbackEntry::new("brave", FallbackReason::Exhausted)));
     let semantic = search_with_endpoints(
         &ctx,
         "papers about retrieval augmented agents",
@@ -2151,7 +2153,9 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
     .await
     .unwrap();
     assert_eq!(semantic.provider, "firecrawl");
-    assert!(semantic.fallback_from.contains(&"tavily"));
+    assert!(semantic
+        .fallback_from
+        .contains(&FallbackEntry::new("tavily", FallbackReason::Exhausted)));
     assert!(tavily_reqs.lock().unwrap().is_empty());
     assert_eq!(tavily_usage_reqs.lock().unwrap().len(), 1);
 
@@ -2170,7 +2174,9 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
     .await
     .unwrap();
     assert_eq!(free_only.provider, "firecrawl");
-    assert!(free_only.fallback_from.contains(&"serper"));
+    assert!(free_only
+        .fallback_from
+        .contains(&FallbackEntry::new("serper", FallbackReason::Exhausted)));
     assert!(serper_reqs.lock().unwrap().is_empty());
 
     // A saved policy applies when a search passes none (MCP `pleb_search`).
@@ -2184,7 +2190,9 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
     .await
     .unwrap();
     assert_eq!(saved.provider, "firecrawl");
-    assert!(saved.fallback_from.contains(&"serper"));
+    assert!(saved
+        .fallback_from
+        .contains(&FallbackEntry::new("serper", FallbackReason::Exhausted)));
     pleb::search::set_saved_policy(&state_dir, BudgetPolicy::Balanced).unwrap();
 
     // 5. A one-time Serper pool of 1 credit is conserved, then exhausted after one search.
@@ -2223,7 +2231,9 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
     .await
     .unwrap();
     assert_eq!(after.provider, "firecrawl");
-    assert!(after.fallback_from.contains(&"serper"));
+    assert!(after
+        .fallback_from
+        .contains(&FallbackEntry::new("serper", FallbackReason::Exhausted)));
     assert_eq!(serper_reqs.lock().unwrap().len(), 1);
 
     // 6. Isolate budget policy from Brave's burst window. Age only its last
@@ -2357,7 +2367,10 @@ async fn auto_continues_past_an_empty_free_provider_but_not_an_empty_metered_one
         .unwrap();
     assert_eq!(resp.provider, "serper");
     assert_eq!(resp.results.len(), 1);
-    assert_eq!(resp.fallback_from, vec!["searxng"]);
+    assert_eq!(
+        resp.fallback_from,
+        vec![FallbackEntry::new("searxng", FallbackReason::Empty)]
+    );
 
     // 2. An empty answer from a metered provider stands: no further spend, no DuckDuckGo.
     let resp = search_with_endpoints(&ctx, "\"ECONNRESET\" undici", &options, &endpoints)
@@ -2373,7 +2386,13 @@ async fn auto_continues_past_an_empty_free_provider_but_not_an_empty_metered_one
         .unwrap();
     assert_eq!(resp.provider, "searxng");
     assert!(resp.results.is_empty());
-    assert_eq!(resp.fallback_from, vec!["serper", "duckduckgo"]);
+    assert_eq!(
+        resp.fallback_from,
+        vec![
+            FallbackEntry::new("serper", FallbackReason::Error),
+            FallbackEntry::new("duckduckgo", FallbackReason::Error),
+        ]
+    );
     assert_eq!(searx_reqs.lock().unwrap().len(), 3);
     assert_eq!(serper_reqs.lock().unwrap().len(), 3);
     assert_eq!(ddg_reqs.lock().unwrap().len(), 1);
@@ -2559,7 +2578,10 @@ async fn hung_providers_neither_exhaust_auto_nor_hold_back_federated() {
         started.elapsed()
     );
     assert_eq!(resp.providers_used, vec!["tavily"]);
-    assert_eq!(resp.fallback_from, vec!["serper"]);
+    assert_eq!(
+        resp.fallback_from,
+        vec![FallbackEntry::new("serper", FallbackReason::TimedOut)]
+    );
 
     // 2. In auto, a hung first hop uses up a 1s --timeout; the rest are reported, not tried.
     let short = RuntimeContext::new(RuntimeConfig {
@@ -2974,4 +2996,100 @@ async fn daemon_search_http_pools_requests_and_blocks_cross_origin_redirects() {
     redirect_srv.abort();
     assert!(daemon_stop(&state_dir).await.unwrap());
     let _ = daemon_handle.await;
+}
+
+#[tokio::test]
+async fn typed_fallback_reasons_and_onboarding_coverage_and_zero_key_hint() {
+    let _lock = ENV_LOCK.lock().await;
+    let state = TempStateDir::new();
+
+    // 1. Zero-key state reports pending onboarding, all-false coverage, and actionable hint.
+    let _empty_env = EnvGuard::new(&[]);
+    let empty_statuses = search_provider_statuses(state.path()).unwrap();
+    let onboarding = pleb::search::search_onboarding(state.path(), &empty_statuses);
+    assert_eq!(
+        onboarding.state,
+        pleb::search::SearchOnboardingState::Pending
+    );
+    let cov = onboarding.coverage.expect("coverage present");
+    assert!(!cov.exact && !cov.semantic && !cov.unmetered);
+    assert_eq!(
+        pleb::search::zero_key_search_hint(state.path()),
+        Some(pleb::search::ZERO_KEY_SEARCH_HINT)
+    );
+    drop(_empty_env);
+
+    // 2. Configured exact + semantic + unmetered providers flip coverage flags and clear hint.
+    let (brave_base, _, brave_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(429, r#"{"message":"rate limited"}"#)
+            .with_header("Retry-After", "60")
+    })
+    .await;
+    let (tavily_base, _, tavily_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"results":[{"title":"Recovered","url":"https://ok.example/a","content":"body"}]}"#,
+        )
+    })
+    .await;
+    let (searx_base, _, searx_srv) =
+        spawn_mock_server(|_, _| MockHttpResponse::json(200, r#"{"results":[]}"#)).await;
+
+    let _env = EnvGuard::new(&[
+        ("BRAVE_API_KEY", "b-key"),
+        ("TAVILY_API_KEY", "t-key"),
+        ("SEARXNG_URL", &searx_base),
+    ]);
+    let statuses = search_provider_statuses(state.path()).unwrap();
+    let configured = pleb::search::search_onboarding(state.path(), &statuses);
+    assert_eq!(
+        configured.state,
+        pleb::search::SearchOnboardingState::Configured
+    );
+    let cov = configured.coverage.expect("coverage present");
+    assert!(cov.exact && cov.semantic && cov.unmetered);
+    assert_eq!(pleb::search::zero_key_search_hint(state.path()), None);
+
+    // 3. First search hits SearXNG empty -> Brave 429 (rate_limited) -> Tavily succeeds.
+    let ctx = test_ctx(state.path().to_path_buf());
+    let endpoints = ProviderEndpoints {
+        brave_url: format!("{brave_base}/web/search"),
+        tavily_url: format!("{tavily_base}/search"),
+        ..Default::default()
+    };
+    let opts = SearchOptions {
+        limit: SearchLimit::new(3).unwrap(),
+        provider: SearchProvider::Auto,
+        mode: SearchMode::Exact,
+        no_cache: true,
+        ..Default::default()
+    };
+    let first = search_with_endpoints(&ctx, "\"exact symbol\"", &opts, &endpoints)
+        .await
+        .unwrap();
+    assert_eq!(first.provider, "tavily");
+    assert_eq!(
+        first.fallback_from,
+        vec![
+            FallbackEntry::new("searxng", FallbackReason::Empty),
+            FallbackEntry::new("brave", FallbackReason::RateLimited),
+        ]
+    );
+
+    // 4. Second search immediately sees Brave in cooldown.
+    let second = search_with_endpoints(&ctx, "\"exact symbol 2\"", &opts, &endpoints)
+        .await
+        .unwrap();
+    assert_eq!(second.provider, "tavily");
+    assert_eq!(
+        second.fallback_from,
+        vec![
+            FallbackEntry::new("brave", FallbackReason::Cooldown),
+            FallbackEntry::new("searxng", FallbackReason::Empty),
+        ]
+    );
+
+    brave_srv.abort();
+    tavily_srv.abort();
+    searx_srv.abort();
 }

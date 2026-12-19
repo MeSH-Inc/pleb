@@ -624,6 +624,22 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     "Search providers: {}",
                     if configured.is_empty() {
                         "none configured (duckduckgo fallback)".to_string()
+                    } else if let Some(cov) = &search_onboarding.coverage {
+                        let mut caps = Vec::new();
+                        if cov.exact {
+                            caps.push("exact");
+                        }
+                        if cov.semantic {
+                            caps.push("semantic");
+                        }
+                        if cov.unmetered {
+                            caps.push("unmetered");
+                        }
+                        if caps.is_empty() {
+                            configured.join(", ")
+                        } else {
+                            format!("{} ({})", configured.join(", "), caps.join(" + "))
+                        }
                     } else {
                         configured.join(", ")
                     }
@@ -1348,9 +1364,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             } = arguments.plan();
             let ctx =
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
-            let response = search::search(&ctx, &query, &opts)
-                .await
-                .map_err(|e| CliError::runtime("search_error", e))?;
+            let response = search::search(&ctx, &query, &opts).await.map_err(|e| {
+                CliError::runtime("search_error", e)
+                    .with_hint(search::zero_key_search_hint(&ctx.config.state_dir))
+            })?;
             let effective_limit = opts.limit.as_usize();
             if urls_only {
                 if !quiet {

@@ -21,6 +21,7 @@ pub(crate) struct ProviderFailure {
     pub status: Option<u16>,
     pub cooldown_secs: u64,
     pub message: String,
+    pub timed_out: bool,
 }
 
 impl ProviderFailure {
@@ -29,7 +30,13 @@ impl ProviderFailure {
             status,
             cooldown_secs,
             message,
+            timed_out: false,
         }
+    }
+
+    fn with_timed_out(mut self, timed_out: bool) -> Self {
+        self.timed_out = timed_out;
+        self
     }
 }
 
@@ -164,9 +171,8 @@ pub(crate) async fn execute_provider_request(
         )
         .await
         .map_err(|err| {
-            if crate::transport::transport_error_kind(&err)
-                == Some(crate::transport::TransportErrorKind::ResponseTooLarge)
-            {
+            let kind = crate::transport::transport_error_kind(&err);
+            if kind == Some(crate::transport::TransportErrorKind::ResponseTooLarge) {
                 oversized(None)
             } else {
                 ProviderFailure::new(
@@ -174,6 +180,7 @@ pub(crate) async fn execute_provider_request(
                     60,
                     format!("{} search request failed: {err}", provider.as_str()),
                 )
+                .with_timed_out(kind == Some(crate::transport::TransportErrorKind::Timeout))
             }
         })?;
 
@@ -237,6 +244,7 @@ pub(crate) async fn execute_provider_request(
     }
 
     let mut resp = request.send().await.map_err(|err| {
+        let timed_out = err.is_timeout();
         let err = anyhow::Error::new(err.without_url());
         let detail = err
             .chain()
@@ -247,6 +255,7 @@ pub(crate) async fn execute_provider_request(
             60,
             format!("{} search request failed: {detail}", provider.as_str()),
         )
+        .with_timed_out(timed_out)
     })?;
 
     let status = resp.status();
@@ -285,15 +294,19 @@ pub(crate) async fn execute_provider_request(
             crate::transport::encoding::BodyReadError::TooLarge { .. } => {
                 oversized(Some(status_code))
             }
-            crate::transport::encoding::BodyReadError::Transport(err) => ProviderFailure::new(
-                Some(status_code),
-                60,
-                format!(
-                    "{} search body read failed: {}",
-                    provider.as_str(),
-                    err.without_url()
-                ),
-            ),
+            crate::transport::encoding::BodyReadError::Transport(err) => {
+                let timed_out = err.is_timeout();
+                ProviderFailure::new(
+                    Some(status_code),
+                    60,
+                    format!(
+                        "{} search body read failed: {}",
+                        provider.as_str(),
+                        err.without_url()
+                    ),
+                )
+                .with_timed_out(timed_out)
+            }
             crate::transport::encoding::BodyReadError::Decode(msg)
             | crate::transport::encoding::BodyReadError::UnsupportedEncoding(msg) => {
                 ProviderFailure::new(
@@ -419,7 +432,8 @@ fn classify_http_failure(
             Some(status_code),
             60,
             format!("{} search failed (HTTP {status_code})", provider.as_str()),
-        ),
+        )
+        .with_timed_out(matches!(status_code, 408 | 504)),
         400 | 404 | 422 => ProviderFailure::new(
             Some(status_code),
             0,
@@ -939,7 +953,10 @@ pub(crate) async fn search_ddg(
         )
         .await
         .map_err(|err| {
+            let timed_out = crate::transport::transport_error_kind(&err)
+                == Some(crate::transport::TransportErrorKind::Timeout);
             ProviderFailure::new(None, 60, format!("duckduckgo search request failed: {err}"))
+                .with_timed_out(timed_out)
         })?;
 
     if resp.status == 202 || resp.status == 429 {
@@ -959,7 +976,8 @@ pub(crate) async fn search_ddg(
             Some(resp.status),
             cooldown_secs,
             format!("duckduckgo search failed (HTTP {})", resp.status),
-        ));
+        )
+        .with_timed_out(matches!(resp.status, 408 | 504)));
     }
 
     let body = resp.text();

@@ -806,7 +806,7 @@ fn output_definitions() -> Value {
 
     let search_optional = json!({
         "providers_used": nonempty_strings, "timing_ms": positive_count, "paced_ms": positive_count,
-        "collapsed_duplicates": positive_count, "fallback_from": nonempty_strings,
+        "collapsed_duplicates": positive_count, "fallback_from": nonempty_array(reference("FallbackEntry")),
         "cached": cached.clone(),
     });
     let mut mcp_search_optional = search_optional.clone();
@@ -1001,9 +1001,25 @@ fn output_definitions() -> Value {
             "matches": nonempty_array(reference("FindMatch")),
         }),
     );
+    structured["FallbackReason"] = json!({
+        "enum": ["exhausted", "rate_limited", "cooldown", "empty", "timed_out", "error"]
+    });
+    structured["FallbackEntry"] = object(
+        json!({
+            "provider": string, "reason": reference("FallbackReason"),
+        }),
+        json!({}),
+    );
+    structured["SearchCapabilityCoverage"] = object(
+        json!({
+            "exact": boolean, "semantic": boolean, "unmetered": boolean,
+        }),
+        json!({}),
+    );
     structured["SearchOnboarding"] = object(
         json!({"state": {"enum": ["pending", "declined", "configured", "unknown"]}}),
         json!({
+            "coverage": reference("SearchCapabilityCoverage"),
             "missing": nonempty_array(reference("MissingSearchProvider")), "next": string,
             "error": string,
         }),

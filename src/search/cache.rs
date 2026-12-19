@@ -14,8 +14,8 @@ use crate::context::{
 };
 
 use super::{
-    normalize_site, BudgetPolicy, ConcreteProvider, ProviderEndpoints, SearchMode, SearchOptions,
-    SearchProvider, SearchResponse, SearchResult,
+    normalize_site, BudgetPolicy, ConcreteProvider, FallbackEntry, ProviderEndpoints, SearchMode,
+    SearchOptions, SearchProvider, SearchResponse, SearchResult,
 };
 
 pub(crate) const SEARCH_CACHE_DIR_NAME: &str = "search-cache";
@@ -23,7 +23,7 @@ pub(crate) const DEFAULT_SEARCH_CACHE_TTL_SECS: u64 = 180;
 const MAX_SEARCH_CACHE_ENTRIES: usize = 256;
 const MAX_SEARCH_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SEARCH_CACHE_ENTRY_BYTES: usize = 512 * 1024;
-const CACHE_SCHEMA_VERSION: &str = "v1";
+const CACHE_SCHEMA_VERSION: &str = "v2";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -38,7 +38,7 @@ struct CachedSearchEntry {
     #[serde(default)]
     collapsed_duplicates: usize,
     #[serde(default)]
-    fallback_from: Vec<String>,
+    fallback_from: Vec<FallbackEntry>,
 }
 
 pub(crate) fn search_cache_disabled_by_env() -> bool {
@@ -183,10 +183,13 @@ pub(crate) fn lookup_cached_search(
         .iter()
         .map(|p| known_provider_name(p))
         .collect();
-    let fallback_from: Option<Vec<&'static str>> = entry
+    let fallback_from: Option<Vec<FallbackEntry>> = entry
         .fallback_from
-        .iter()
-        .map(|p| known_provider_name(p))
+        .into_iter()
+        .map(|item| {
+            let name = known_provider_name(&item.provider)?;
+            Some(FallbackEntry::new(name, item.reason))
+        })
         .collect();
     Some(SearchResponse {
         provider,
@@ -231,11 +234,7 @@ fn store_cached_search_at(
             .collect(),
         results: response.results.clone(),
         collapsed_duplicates: response.collapsed_duplicates,
-        fallback_from: response
-            .fallback_from
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
+        fallback_from: response.fallback_from.clone(),
     };
     let Ok(bytes) = serde_json::to_vec(&entry) else {
         return;
@@ -404,7 +403,10 @@ mod tests {
             timing_ms: 42,
             paced_ms: 0,
             collapsed_duplicates: 1,
-            fallback_from: vec!["searxng"],
+            fallback_from: vec![FallbackEntry::new(
+                "searxng",
+                crate::search::FallbackReason::Cooldown,
+            )],
             cached: false,
         }
     }
@@ -434,7 +436,13 @@ mod tests {
         assert_eq!(hit.provider, "brave");
         assert_eq!(hit.results.len(), 1);
         assert_eq!(hit.collapsed_duplicates, 1);
-        assert_eq!(hit.fallback_from, vec!["searxng"]);
+        assert_eq!(
+            hit.fallback_from,
+            vec![FallbackEntry::new(
+                "searxng",
+                crate::search::FallbackReason::Cooldown,
+            )]
+        );
 
         // Expired entry returns None and is cleaned up.
         assert!(lookup_cached_search(&dir, &key, now + 180).is_none());

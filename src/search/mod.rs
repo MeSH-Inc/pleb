@@ -18,8 +18,8 @@ use crate::context::RuntimeContext;
 use crate::extract::url::normalize_crawl_url;
 
 pub use onboarding::{
-    decline_search_keys, search_onboarding, MissingSearchProvider, SearchOnboarding,
-    SearchOnboardingState,
+    decline_search_keys, search_onboarding, zero_key_search_hint, MissingSearchProvider,
+    SearchCapabilityCoverage, SearchOnboarding, SearchOnboardingState, ZERO_KEY_SEARCH_HINT,
 };
 pub use providers::{clean_ddg_url, parse_brave_json, parse_ddg_html, parse_tavily_json};
 pub use state::{
@@ -255,6 +255,47 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+/// Structured reason a provider was skipped or failed before falling back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackReason {
+    Exhausted,
+    RateLimited,
+    Cooldown,
+    Empty,
+    TimedOut,
+    Error,
+}
+
+impl FallbackReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exhausted => "exhausted",
+            Self::RateLimited => "rate_limited",
+            Self::Cooldown => "cooldown",
+            Self::Empty => "empty",
+            Self::TimedOut => "timed_out",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// One provider skipped, dropped, or failed before the winning search result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FallbackEntry {
+    pub provider: String,
+    pub reason: FallbackReason,
+}
+
+impl FallbackEntry {
+    pub fn new(provider: impl Into<String>, reason: FallbackReason) -> Self {
+        Self {
+            provider: provider.into(),
+            reason,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResponse {
     pub provider: &'static str,
@@ -268,7 +309,7 @@ pub struct SearchResponse {
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub collapsed_duplicates: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fallback_from: Vec<&'static str>,
+    pub fallback_from: Vec<FallbackEntry>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cached: bool,
 }
@@ -337,6 +378,7 @@ enum ProviderAttempt {
         provider: ConcreteProvider,
         status: Option<u16>,
         message: String,
+        timed_out: bool,
     },
     /// Answered successfully with no results; `auto` moves on to the next candidate.
     Empty { provider: ConcreteProvider },
@@ -349,6 +391,32 @@ impl ProviderAttempt {
             | Self::BudgetSkipped { provider, .. }
             | Self::Failed { provider, .. }
             | Self::Empty { provider } => *provider,
+        }
+    }
+
+    fn fallback_reason(&self) -> FallbackReason {
+        match self {
+            Self::BudgetSkipped { .. } => FallbackReason::Exhausted,
+            Self::Skipped { .. } => FallbackReason::Cooldown,
+            Self::Empty { .. } => FallbackReason::Empty,
+            Self::Failed {
+                provider,
+                status,
+                timed_out,
+                ..
+            } => {
+                if *timed_out {
+                    FallbackReason::TimedOut
+                } else if matches!(status, Some(429))
+                    || (*provider == ConcreteProvider::DuckDuckGo && *status == Some(202))
+                {
+                    FallbackReason::RateLimited
+                } else if matches!(status, Some(402 | 432 | 433)) {
+                    FallbackReason::Exhausted
+                } else {
+                    FallbackReason::Error
+                }
+            }
         }
     }
 }
@@ -379,6 +447,7 @@ impl ProviderAttempt {
                 provider,
                 status,
                 message,
+                ..
             } => match status {
                 Some(code) => format!("{}: failed (HTTP {code}: {message})", provider.as_str()),
                 None => format!("{}: failed ({message})", provider.as_str()),
@@ -1208,7 +1277,11 @@ pub async fn search_with_endpoints(
                     timing_ms: hit.timing_ms,
                     paced_ms: 0,
                     collapsed_duplicates: hit.collapsed_duplicates as u64,
-                    fallback_from: hit.fallback_from.iter().map(|s| (*s).to_string()).collect(),
+                    fallback_from: hit
+                        .fallback_from
+                        .iter()
+                        .map(|entry| entry.provider.clone())
+                        .collect(),
                 },
             );
             return Ok(hit);
@@ -1343,7 +1416,7 @@ pub async fn search_with_endpoints(
             fallback_from: response
                 .fallback_from
                 .iter()
-                .map(|s| (*s).to_string())
+                .map(|entry| entry.provider.clone())
                 .collect(),
         },
     );
@@ -1581,6 +1654,7 @@ async fn search_auto(
                         "not tried: the {}s search timeout was used up",
                         ctx.config.timeout.as_secs()
                     ),
+                    timed_out: true,
                 });
             }
             break;
@@ -1629,6 +1703,7 @@ async fn search_auto(
                 status: None,
                 cooldown_secs: 60,
                 message: format!("no answer within {}ms", hop.as_millis()),
+                timed_out: true,
             })
         });
         let call_ms = call_start.elapsed().as_millis() as u64;
@@ -1693,6 +1768,7 @@ async fn search_auto(
                     provider,
                     status: failure.status,
                     message: failure.message,
+                    timed_out: failure.timed_out,
                 });
                 tried.push(provider);
             }
@@ -1726,11 +1802,11 @@ fn auto_response(
     paced_ms: u64,
     attempts: &[ProviderAttempt],
 ) -> SearchResponse {
-    let mut fallback_from: Vec<&'static str> = Vec::new();
+    let mut fallback_from: Vec<FallbackEntry> = Vec::new();
     for attempt in attempts {
         let name = attempt.provider().as_str();
-        if name != provider.as_str() && !fallback_from.contains(&name) {
-            fallback_from.push(name);
+        if name != provider.as_str() && !fallback_from.iter().any(|entry| entry.provider == name) {
+            fallback_from.push(FallbackEntry::new(name, attempt.fallback_reason()));
         }
     }
     SearchResponse {
@@ -1860,6 +1936,7 @@ async fn search_federated(
                     provider,
                     status: failure.status,
                     message: failure.message,
+                    timed_out: failure.timed_out,
                 });
             }
         }
@@ -1999,6 +2076,7 @@ async fn search_federated(
                         provider,
                         status: failure.status,
                         message: failure.message,
+                        timed_out: failure.timed_out,
                     });
                 }
             }
@@ -2025,6 +2103,7 @@ async fn search_federated(
                     "dropped: no answer within {}ms of the first provider",
                     FEDERATED_GRACE.as_millis()
                 ),
+                timed_out: true,
             });
         }
     }
@@ -2040,11 +2119,13 @@ async fn search_federated(
     });
     // Providers skipped for budget or cooldown, failed, or dropped, so none is a silent
     // omission (docs/34).
-    let mut fallback_from: Vec<&'static str> = Vec::new();
+    let mut fallback_from: Vec<FallbackEntry> = Vec::new();
     for attempt in &attempts {
         let name = attempt.provider().as_str();
-        if !providers_used.contains(&name) && !fallback_from.contains(&name) {
-            fallback_from.push(name);
+        if !providers_used.contains(&name)
+            && !fallback_from.iter().any(|entry| entry.provider == name)
+        {
+            fallback_from.push(FallbackEntry::new(name, attempt.fallback_reason()));
         }
     }
 
@@ -2718,6 +2799,7 @@ async fn execute_concrete_provider(
             status: None,
             cooldown_secs: 60,
             message: format!("failed to initialize HTTP client: {err}"),
+            timed_out: false,
         })?;
         let secret = secret.unwrap_or_default();
         execute_json_provider(
@@ -2783,10 +2865,15 @@ pub fn format_search_status_line(response: &SearchResponse, requested_limit: usi
             response.providers_used.join(", ")
         )
     } else if !response.fallback_from.is_empty() {
+        let entries: Vec<String> = response
+            .fallback_from
+            .iter()
+            .map(|entry| format!("{} ({})", entry.provider, entry.reason.as_str()))
+            .collect();
         format!(
             "{} (fallback from {})",
             response.provider,
-            response.fallback_from.join(", ")
+            entries.join(", ")
         )
     } else {
         response.provider.to_string()

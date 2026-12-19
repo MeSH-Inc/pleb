@@ -126,6 +126,47 @@ pub(crate) fn run_sync_auth(
             }
             Ok(ExitCode::SUCCESS)
         }
+        AuthAction::ImportEnv {
+            storage,
+            force,
+            dry_run,
+        } => {
+            let report =
+                auth::import_search_env_credentials(&config.state_dir, storage, force, dry_run)
+                    .map_err(|e| CliError::runtime("auth_error", e))?;
+            if !dry_run {
+                for entry in &report.imported {
+                    if let Some(provider) = CredentialProvider::from_name(entry.provider) {
+                        let _ = search::clear_provider_cooldown(&config.state_dir, provider);
+                    }
+                }
+            }
+            if json {
+                print_json(&report)?;
+            } else if !quiet {
+                if report.imported.is_empty() && report.skipped.is_empty() {
+                    println!("No search provider environment variables are set to import.");
+                } else {
+                    for entry in &report.imported {
+                        let suffix = report
+                            .source
+                            .map(|s| format!(" ({})", credential_source_label(s)))
+                            .unwrap_or_default();
+                        println!(
+                            "{}: {} from {}{}",
+                            entry.provider, entry.status, entry.env_var, suffix
+                        );
+                    }
+                    for entry in &report.skipped {
+                        println!(
+                            "{}: {} (pass --force to overwrite from {})",
+                            entry.provider, entry.status, entry.env_var
+                        );
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         AuthAction::Status { signing } => {
             let all_creds = auth::resolve_all_provider_results(&config.state_dir)
                 .map_err(|e| CliError::runtime("auth_error", e))?;
@@ -419,8 +460,9 @@ const DIALOG_TIMEOUT_SECS: u32 = 180;
 
 /// AppleScript run handler: `argv` is the prompt, then the window title. It prints the hidden
 /// answer, or nothing when the user chooses Skip or the dialog times out.
-const MACOS_DIALOG_SCRIPT: [&str; 5] = [
+const MACOS_DIALOG_SCRIPT: [&str; 6] = [
     "on run argv",
+    "activate",
     "set reply to display dialog (item 1 of argv) with title (item 2 of argv) default answer \"\" buttons {\"Skip\", \"Save\"} default button \"Save\" with hidden answer giving up after ((item 3 of argv) as integer)",
     "if button returned of reply is \"Save\" then return text returned of reply",
     "return \"\"",
@@ -511,7 +553,7 @@ fn read_hidden_dialog_line(prompt: &str) -> Result<Vec<u8>, CliError> {
         cancel_code,
     } = secret_dialog(prompt)?;
     eprintln!(
-        "  Waiting for the pleb key dialog (closes after {} minutes; it may open behind other windows).",
+        "  Waiting for the pleb key dialog (closes after {} minutes).",
         DIALOG_TIMEOUT_SECS / 60
     );
     auth::scrub_sensitive_env(&mut command);

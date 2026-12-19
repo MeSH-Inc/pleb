@@ -51,14 +51,17 @@ pub(super) async fn call_search(
             Some(bytes) => read_search_results(ctx, budget, response, query, site, bytes).await,
             None => format_mcp_search(budget, response, urls_only, limit),
         },
-        Err(err) => Ok(tool_error(
-            budget.structured,
-            json!({
+        Err(err) => {
+            let mut payload = json!({
                 "error": err.to_string(),
                 "kind": "search_error",
                 "exit_code": 1,
-            }),
-        )),
+            });
+            if let Some(hint) = search::zero_key_search_hint(&ctx.config.state_dir) {
+                payload["hint"] = json!(hint);
+            }
+            Ok(tool_error(budget.structured, payload))
+        }
     }
 }
 

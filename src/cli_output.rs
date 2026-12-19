@@ -70,6 +70,11 @@ impl CliError {
         }
     }
 
+    pub(crate) fn with_hint(mut self, hint: Option<&'static str>) -> Self {
+        self.hint = hint;
+        self
+    }
+
     pub(crate) fn response_too_large(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),

@@ -163,6 +163,10 @@ impl CredentialProvider {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|p| p.as_str() == name)
+    }
+
     pub const fn env_var(self) -> &'static str {
         match self {
             Self::Brave => "BRAVE_API_KEY",
@@ -1238,6 +1242,148 @@ pub fn set_credential(
         storage,
         CredentialWrite::Replace,
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImportedEnvEntry {
+    pub provider: &'static str,
+    pub env_var: &'static str,
+    pub status: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImportEnvReport {
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<CredentialSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported: Vec<ImportedEnvEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<ImportedEnvEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_set: Vec<&'static str>,
+}
+
+/// Sweeps currently exported search-provider environment variables directly into the local
+/// Keychain vault or `0o600` credentials file in one atomic write, without echoing secret values.
+pub fn import_search_env_credentials(
+    state_dir: &Path,
+    storage: CredentialStorage,
+    force: bool,
+    dry_run: bool,
+) -> Result<ImportEnvReport> {
+    let mut env_found: Vec<(CredentialProvider, SecretString)> = Vec::new();
+    let mut not_set: Vec<&'static str> = Vec::new();
+
+    for &provider in CredentialProvider::SEARCH_PROVIDERS {
+        match resolve_env_provider(provider) {
+            Some(Ok(resolved)) => env_found.push((provider, resolved.value)),
+            Some(Err(err)) => {
+                return Err(err.context(format!("invalid {} value", provider.env_var())));
+            }
+            None => not_set.push(provider.as_str()),
+        }
+    }
+
+    if env_found.is_empty() {
+        return Ok(ImportEnvReport {
+            dry_run,
+            source: None,
+            imported: Vec::new(),
+            skipped: Vec::new(),
+            not_set,
+        });
+    }
+
+    // Inspect already-stored credentials in the vault/file (ignoring env vars) so existing stored
+    // keys are preserved unless `--force` is set.
+    let store: Option<&dyn VaultKeyStore> = if storage == CredentialStorage::Keychain {
+        require_keychain_available()?;
+        Some(&SystemKeychainStore)
+    } else {
+        keychain_enabled().then_some(&SystemKeychainStore)
+    };
+    let file_path = state_dir.join(CREDENTIALS_FILE_NAME);
+    let vault_path = state_dir.join(VAULT_FILE_NAME);
+    let mut already_stored = std::collections::BTreeSet::new();
+    if !force {
+        if let Ok((file_map, _)) = read_credentials_map_locked(&file_path) {
+            for k in file_map.0.keys() {
+                already_stored.insert(k.clone());
+            }
+        }
+        if let Some(store) = store {
+            if let Ok(Some(vault_map)) = read_vault_map_locked(&vault_path, store) {
+                for k in vault_map.0.keys() {
+                    already_stored.insert(k.clone());
+                }
+            }
+        }
+    }
+
+    let mut to_store: Vec<(CredentialProvider, SecretString)> = Vec::new();
+    let mut skipped: Vec<ImportedEnvEntry> = Vec::new();
+    for (provider, secret) in env_found {
+        if !force && already_stored.contains(provider.as_str()) {
+            skipped.push(ImportedEnvEntry {
+                provider: provider.as_str(),
+                env_var: provider.env_var(),
+                status: "already_stored",
+            });
+            drop(secret);
+        } else {
+            to_store.push((provider, secret));
+        }
+    }
+
+    if to_store.is_empty() {
+        return Ok(ImportEnvReport {
+            dry_run,
+            source: None,
+            imported: Vec::new(),
+            skipped,
+            not_set,
+        });
+    }
+
+    if dry_run {
+        let planned = to_store
+            .iter()
+            .map(|(p, _)| ImportedEnvEntry {
+                provider: p.as_str(),
+                env_var: p.env_var(),
+                status: "planned",
+            })
+            .collect();
+        return Ok(ImportEnvReport {
+            dry_run: true,
+            source: None,
+            imported: planned,
+            skipped,
+            not_set,
+        });
+    }
+
+    let refs: Vec<(CredentialProvider, &SecretString)> =
+        to_store.iter().map(|(p, s)| (*p, s)).collect();
+    let source =
+        set_credentials_with_store(state_dir, &refs, storage, CredentialWrite::Replace, store)?;
+    let imported = to_store
+        .iter()
+        .map(|(p, _)| ImportedEnvEntry {
+            provider: p.as_str(),
+            env_var: p.env_var(),
+            status: "imported",
+        })
+        .collect();
+    drop(to_store);
+    Ok(ImportEnvReport {
+        dry_run: false,
+        source: Some(source),
+        imported,
+        skipped,
+        not_set,
+    })
 }
 
 #[derive(Clone, Copy)]

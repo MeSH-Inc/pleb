@@ -13,7 +13,16 @@ use super::{provider_guide, SearchProviderStatus};
 
 const ONBOARDING_FILE_NAME: &str = "onboarding.json";
 
-const NEXT_STEP: &str = "Ask the user once whether to add search provider keys; DuckDuckGo works without one. Yes: run `pleb auth setup --providers <names> --dialog` and let the user type each key into the prompt. No: run `pleb auth setup --decline`. Never ask for a key in chat.";
+const NEXT_STEP: &str = "Ask the user once whether to add search provider keys; DuckDuckGo works without one. Yes: run `pleb auth setup --providers <names> --dialog` (or `pleb auth import-env` if keys are already in the environment) and let the user type each key into the prompt. No: run `pleb auth setup --decline`. Never ask for a key in chat.";
+
+pub const ZERO_KEY_SEARCH_HINT: &str = "No search API keys are configured (only the DuckDuckGo fallback is active, which rate-limits rapid requests). Run `pleb auth setup --dialog` or `pleb auth import-env` to configure a free-tier provider (Brave, Tavily, Exa, or Serper), or inspect `pleb status`.";
+
+/// Returns an actionable onboarding hint when no keyed search providers are configured.
+pub fn zero_key_search_hint(state_dir: &Path) -> Option<&'static str> {
+    let statuses = super::search_provider_statuses(state_dir).ok()?;
+    let any_configured = statuses.values().any(|s| s.configured);
+    (!any_configured).then_some(ZERO_KEY_SEARCH_HINT)
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct OnboardingFile {
@@ -44,10 +53,23 @@ pub struct MissingSearchProvider {
     pub env_var: &'static str,
 }
 
+/// Capability coverage across configured search providers (excluding zero-key DuckDuckGo fallback).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchCapabilityCoverage {
+    /// At least one exact/lexical web search provider is configured (Brave, Serper, or SearXNG).
+    pub exact: bool,
+    /// At least one semantic/neural search provider is configured (Tavily, Exa, or Firecrawl).
+    pub semantic: bool,
+    /// A self-hosted unmetered provider is configured (SearXNG).
+    pub unmetered: bool,
+}
+
 /// Search key onboarding standing. `missing` and `next` are present only while `pending`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SearchOnboarding {
     pub state: SearchOnboardingState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<SearchCapabilityCoverage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<MissingSearchProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,6 +83,7 @@ impl SearchOnboarding {
     pub fn unknown(error: impl std::fmt::Display) -> Self {
         Self {
             state: SearchOnboardingState::Unknown,
+            coverage: None,
             missing: Vec::new(),
             next: None,
             error: Some(format!("{error:#}")),
@@ -96,6 +119,23 @@ pub fn search_onboarding(
             .get(provider.as_str())
             .is_some_and(|status| status.configured)
     };
+    let coverage = SearchCapabilityCoverage {
+        exact: [
+            CredentialProvider::Brave,
+            CredentialProvider::Serper,
+            CredentialProvider::Searxng,
+        ]
+        .iter()
+        .any(is_configured),
+        semantic: [
+            CredentialProvider::Tavily,
+            CredentialProvider::Exa,
+            CredentialProvider::Firecrawl,
+        ]
+        .iter()
+        .any(is_configured),
+        unmetered: is_configured(&CredentialProvider::Searxng),
+    };
     let state = if CredentialProvider::SEARCH_PROVIDERS
         .iter()
         .any(is_configured)
@@ -109,6 +149,7 @@ pub fn search_onboarding(
     if state != SearchOnboardingState::Pending {
         return SearchOnboarding {
             state,
+            coverage: Some(coverage),
             missing: Vec::new(),
             next: None,
             error: None,
@@ -129,6 +170,7 @@ pub fn search_onboarding(
         .collect();
     SearchOnboarding {
         state,
+        coverage: Some(coverage),
         missing,
         next: Some(NEXT_STEP),
         error: None,

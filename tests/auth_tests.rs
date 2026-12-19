@@ -968,3 +968,109 @@ fn idempotent_remove_reclaims_abandoned_credential_temps_from_interrupted_first_
         "idempotent remove must reclaim abandoned temp files even when final file does not exist"
     );
 }
+
+#[test]
+fn import_search_env_credentials_imports_skips_dry_runs_and_never_echoes_secrets() {
+    let secret_brave = "BSA-super-secret-brave-token-999";
+    let secret_tavily = "tvly-super-secret-tavily-token-888";
+    let existing_tavily = "tvly-already-stored-token-777";
+    let _env = EnvGuard::new(&[
+        ("PLEB_NO_KEYCHAIN", Some("1")),
+        ("BRAVE_API_KEY", Some(secret_brave)),
+        ("TAVILY_API_KEY", Some(secret_tavily)),
+        ("SERPER_API_KEY", None),
+        ("EXA_API_KEY", None),
+        ("FIRECRAWL_API_KEY", None),
+        ("SEARXNG_URL", None),
+    ]);
+    let dir = TempStateDir::new();
+
+    // Pre-populate Tavily in the file store so import preserves it unless --force is set.
+    set_credential(
+        dir.path(),
+        CredentialProvider::Tavily,
+        existing_tavily,
+        CredentialStorage::File,
+    )
+    .unwrap();
+
+    // 1. Dry run reports what would be imported/skipped without modifying storage.
+    let dry =
+        pleb::auth::import_search_env_credentials(dir.path(), CredentialStorage::File, false, true)
+            .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.imported.len(), 1);
+    assert_eq!(dry.imported[0].provider, "brave");
+    assert_eq!(dry.imported[0].env_var, "BRAVE_API_KEY");
+    assert_eq!(dry.skipped.len(), 1);
+    assert_eq!(dry.skipped[0].provider, "tavily");
+    let dry_json = serde_json::to_string(&dry).unwrap();
+    assert!(!dry_json.contains(secret_brave));
+    assert!(!dry_json.contains(secret_tavily));
+    assert!(!dry_json.contains(existing_tavily));
+
+    // 2. Live import writes Brave and preserves existing Tavily.
+    let report = pleb::auth::import_search_env_credentials(
+        dir.path(),
+        CredentialStorage::File,
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(!report.dry_run);
+    assert_eq!(report.source, Some(CredentialSource::File));
+    assert_eq!(report.imported.len(), 1);
+    assert_eq!(report.imported[0].provider, "brave");
+    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(report.skipped[0].provider, "tavily");
+    assert!(report.not_set.contains(&"serper"));
+
+    // Verify stored values directly with env vars cleared.
+    drop(_env);
+    let _no_env = EnvGuard::new(&[
+        ("PLEB_NO_KEYCHAIN", Some("1")),
+        ("BRAVE_API_KEY", None),
+        ("TAVILY_API_KEY", None),
+    ]);
+    assert_eq!(
+        resolve_credential(dir.path(), CredentialProvider::Brave)
+            .unwrap()
+            .unwrap()
+            .value
+            .as_str(),
+        secret_brave
+    );
+    assert_eq!(
+        resolve_credential(dir.path(), CredentialProvider::Tavily)
+            .unwrap()
+            .unwrap()
+            .value
+            .as_str(),
+        existing_tavily
+    );
+    drop(_no_env);
+
+    // 3. --force overwrites existing stored Tavily key from environment.
+    let _env_force = EnvGuard::new(&[
+        ("PLEB_NO_KEYCHAIN", Some("1")),
+        ("BRAVE_API_KEY", None),
+        ("TAVILY_API_KEY", Some(secret_tavily)),
+    ]);
+    let forced =
+        pleb::auth::import_search_env_credentials(dir.path(), CredentialStorage::File, true, false)
+            .unwrap();
+    assert_eq!(forced.imported.len(), 1);
+    assert_eq!(forced.imported[0].provider, "tavily");
+    assert!(forced.skipped.is_empty());
+    drop(_env_force);
+
+    let _verify_force = EnvGuard::new(&[("PLEB_NO_KEYCHAIN", Some("1")), ("TAVILY_API_KEY", None)]);
+    assert_eq!(
+        resolve_credential(dir.path(), CredentialProvider::Tavily)
+            .unwrap()
+            .unwrap()
+            .value
+            .as_str(),
+        secret_tavily
+    );
+}

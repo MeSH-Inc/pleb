@@ -860,6 +860,18 @@ pub enum AuthAction {
         #[arg(long)]
         decline: bool,
     },
+    /// Sweep currently exported search provider API keys from the environment into local storage without echo
+    ImportEnv {
+        /// Credential storage backend
+        #[arg(long, value_enum, default_value_t = CredentialStorage::Auto)]
+        storage: CredentialStorage,
+        /// Overwrite credentials that are already stored locally
+        #[arg(long)]
+        force: bool,
+        /// Show which environment variables would be imported without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print selected credentials as one PLEB_CREDENTIALS value for sandboxed and cloud agents
     Export {
         /// Credential groups to include; web-bot-auth and cdp-access carry signing identity and access tokens
