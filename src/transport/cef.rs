@@ -884,7 +884,7 @@ fn perform_render(
         url,
         wait_for_selector: wait_for_selector.filter(|s| !s.trim().is_empty()),
         timeout_ms: timeout_ms.max(1),
-        reveal,
+        reveal: reveal.browser(),
         scroll,
     };
     let encoded = serde_json::to_string(&req)?;

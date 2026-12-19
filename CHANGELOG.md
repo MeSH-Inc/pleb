@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Changed
+
+- **`--reveal auto` default for dominant collapsed disclosures *(pre-1.0 breaking)***: `--reveal` (`reveal` on MCP) now defaults to `auto`, which reveals in-landmark disclosure panels already in the DOM only when their hidden text is at least `400` bytes and at least as large as the page's visible text. Tabs stay pruned, no browser is started and nothing is clicked. Pass `--reveal none` for the previous default. On 159 real pages the rule changes two, both accordion pages whose visible text was a short introduction. Evidence snapshots keep the `none` projection.
+
 ## [1.0.0-rc.10] - 2026-12-19
 
 The tenth release candidate cuts over structured MCP (`2025-06-18+`) to a single non-redundant output shape by default while retiring the `compact` flag and seven duplicate schemas, adds a 180-second local `search-cache/` plus warm `daemon.sock` `SearchHttp` pooling (`PROTOCOL_VERSION = 7`), extracts static PDF `/Annots` text and `/AcroForm` field values inside the sandboxed worker, enriches `--outline` inline for JSON, NDJSON, CSV/TSV, and feeds, unifies `FetchError` recovery advice across CLI and MCP, and speeds up offline CLI startup, storage walks, and HTML DOM metadata scans.

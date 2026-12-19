@@ -177,9 +177,10 @@
           "type": "string"
         },
         "reveal": {
-          "default": "none",
+          "default": "auto",
           "description": "Panels to reveal.",
           "enum": [
+            "auto",
             "none",
             "tabs",
             "disclosures",
@@ -609,9 +610,10 @@
           "type": "string"
         },
         "reveal": {
-          "default": "none",
+          "default": "auto",
           "description": "Panels to reveal.",
           "enum": [
+            "auto",
             "none",
             "tabs",
             "disclosures",

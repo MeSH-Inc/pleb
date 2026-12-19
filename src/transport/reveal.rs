@@ -276,7 +276,7 @@ pub fn build_cdp_reveal_eval_js(
     let script = include_str!("../../cef/reveal_script.js");
     format!(
         "(async function(){{\n{script}\nreturn await __plebRevealAndScroll({{\n  mode: {mode:?},\n  scrollSteps: {clamped_scroll},\n  maxActions: {MAX_REVEAL_ACTIONS},\n  maxPerGroup: {MAX_REVEAL_PER_GROUP},\n  maxPanelBytes: {MAX_REVEALED_PANEL_HTML_BYTES},\n  maxTotalBytes: 2097152,\n  budgetMs: {budget}\n}});\n}})()",
-        mode = reveal.as_str(),
+        mode = reveal.browser().as_str(),
         budget = budget_ms.max(200),
     )
 }

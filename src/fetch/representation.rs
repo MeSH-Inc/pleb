@@ -184,7 +184,7 @@ async fn acquire_public_representation_for_evidence_inner(
 ) -> Result<AcquiredRepresentation, FetchError> {
     let options = request.options();
     validate_public_runtime(ctx, options.public_only)?;
-    if options.extract.reveal != RevealPolicy::None
+    if options.extract.reveal.is_explicit()
         || options.resources != ResourcePolicy::None
         || options.referer.is_some()
     {

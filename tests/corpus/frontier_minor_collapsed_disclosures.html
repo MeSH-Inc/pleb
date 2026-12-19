@@ -1,0 +1,66 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://rail.example.net/travel-info/luggage","content_type":"text/html; charset=utf-8","expected_title":"Luggage on Board - Tidewater Rail","variants":[{"name":"default_md","expected_substrings":["# Luggage on board","Every ticket includes two large bags and one small bag.","## Size limits","## Items you cannot bring","## Common questions","Can I bring a bicycle?"],"forbidden_substrings":["Folding bicycles travel free","Lost property is kept for 30 days","Pushchairs do not count towards","Assistance staff will carry","Disclosure:"],"expected_ui_gates":[{"kind":"disclosure","presence":"in_dom","in_dom_labels":["Can I bring a bicycle?","What happens to lost property?","Do pushchairs count as luggage?","Can someone help me with my bags?"]}],"expected_ui_gate_count":1,"minimum_output_bytes":1500},{"name":"reveal_disclosures","reveal":"disclosures","expected_substrings":["Every ticket includes two large bags and one small bag.","Disclosure: Can I bring a bicycle?","Folding bicycles travel free","Lost property is kept for 30 days","Pushchairs do not count towards","Assistance staff will carry"],"expected_ui_gate_count":0},{"name":"reveal_none","reveal":"none","expected_substrings":["Every ticket includes two large bags and one small bag."],"forbidden_substrings":["Folding bicycles travel free","Disclosure:"],"expected_ui_gate_count":1}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Luggage on Board - Tidewater Rail</title>
+</head>
+<body>
+<header>
+  <nav aria-label="Primary">
+    <ul>
+      <li><a href="/">Home</a></li>
+      <li><a href="/tickets">Tickets</a></li>
+      <li><a href="/travel-info">Travel information</a></li>
+    </ul>
+  </nav>
+</header>
+<main>
+  <h1>Luggage on board</h1>
+  <p>Every ticket includes two large bags and one small bag. You carry your own luggage on and off the train and keep it with you for the whole journey, so pack only what you can lift without help.</p>
+  <p>There is no weight limit, but each bag must fit in the racks at the end of the carriage or on the shelf above your seat. Label every bag with your name and a phone number before you travel.</p>
+  <h2>Size limits</h2>
+  <p>A large bag may be up to 85 centimetres on its longest side. A small bag, such as a handbag, laptop case or day pack, must fit under the seat in front of you and may be no larger than 40 by 30 by 15 centimetres.</p>
+  <p>Oversized items such as skis, surfboards and musical instruments longer than 85 centimetres need a reserved space. Book the space when you buy your ticket; it costs 12 credits per item and each train carries only six.</p>
+  <h2>Items you cannot bring</h2>
+  <p>For the safety of everyone on board, some items are not allowed on any service. Staff may refuse travel to a passenger who is carrying one of them.</p>
+  <ul>
+    <li>Fuel, gas cylinders and other flammable liquids.</li>
+    <li>Fireworks, flares and ammunition.</li>
+    <li>Knives with a blade longer than 7 centimetres, unless packed in a sealed case.</li>
+    <li>Motor scooters and mopeds, including electric models.</li>
+  </ul>
+  <p>If you are unsure whether an item is allowed, ask at the ticket office at least 48 hours before you travel. Station staff make the final decision on the day.</p>
+  <h2>Common questions</h2>
+  <div class="faq">
+    <div class="faq__item">
+      <button type="button" class="faq__question" aria-expanded="false" aria-controls="faq-bicycle">Can I bring a bicycle?</button>
+      <div id="faq-bicycle" class="faq__answer" hidden>
+        <p>Folding bicycles travel free when folded and bagged. Full-size bicycles need a reserved space, which costs 8 credits.</p>
+      </div>
+    </div>
+    <div class="faq__item">
+      <button type="button" class="faq__question" aria-expanded="false" aria-controls="faq-lost">What happens to lost property?</button>
+      <div id="faq-lost" class="faq__answer" hidden>
+        <p>Lost property is kept for 30 days at the terminus station. Collecting an item costs 5 credits, and unclaimed items go to charity.</p>
+      </div>
+    </div>
+    <div class="faq__item">
+      <button type="button" class="faq__question" aria-expanded="false" aria-controls="faq-pushchair">Do pushchairs count as luggage?</button>
+      <div id="faq-pushchair" class="faq__answer" hidden>
+        <p>Pushchairs do not count towards your allowance. Fold them before boarding and store them in the rack by the doors.</p>
+      </div>
+    </div>
+    <div class="faq__item">
+      <button type="button" class="faq__question" aria-expanded="false" aria-controls="faq-help">Can someone help me with my bags?</button>
+      <div id="faq-help" class="faq__answer" hidden>
+        <p>Assistance staff will carry one bag for passengers who have booked help at least 24 hours ahead. They cannot lift bags heavier than 23 kilograms.</p>
+      </div>
+    </div>
+  </div>
+</main>
+<footer>
+  <p>Tidewater Rail is a fictional operator used for testing.</p>
+</footer>
+</body>
+</html>

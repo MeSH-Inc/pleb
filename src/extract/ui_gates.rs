@@ -846,174 +846,43 @@ pub(crate) fn plan_disclosures_and_gates(
         }
     }
 
-    // 2. Resolve disclosure buttons (`aria-expanded="false"`, no `aria-haspopup`), grouped by section_heading.
-    // Explicit references win regardless of document order. Count all plausible
-    // implicit owners, even if one control itself has two neighbors.
-    let mut reserved = HashSet::new();
-    let mut owners = HashMap::new();
-    for disc in &state.disclosure_buttons {
-        let Some(node) = doc.tree.get(disc.node_id) else {
-            continue;
-        };
-        if let Some(ids) = node
-            .value()
-            .as_element()
-            .and_then(|e| e.attr("aria-controls"))
-        {
-            reserved.extend(
-                ids.split_whitespace()
-                    .filter_map(|id| state.unique_id_to_node.get(id).copied()),
-            );
-        } else if state.nodes.get(&disc.node_id).is_some_and(|meta| {
-            is_visible_in_landmark_control(meta, baseline_root_id, doc_has_landmark, &state.nodes)
-        }) {
-            for panel in disclosure_neighbors(node, &state).into_iter().flatten() {
-                *owners.entry(panel).or_insert(0usize) += 1;
-            }
-        }
-    }
-    reserved.extend(
-        owners
-            .into_iter()
-            .filter_map(|(id, count)| (count > 1).then_some(id)),
-    );
-    let mut complete_previews = None;
-    let mut pending_disclosures: Option<PendingUiGate> = None;
-    for disc in &state.disclosure_buttons {
-        let Some(c_meta) = state.nodes.get(&disc.node_id) else {
-            continue;
-        };
-        if !is_visible_in_landmark_control(c_meta, baseline_root_id, doc_has_landmark, &state.nodes)
-        {
-            continue;
-        }
-        let Some(c_node) = doc.tree.get(disc.node_id) else {
-            continue;
-        };
-        let Some(label) = extract_bounded_visible_text(c_node, MAX_UI_GATE_LABEL_BYTES) else {
-            unresolved_trigger |= effective_reveal.reveals_disclosures();
-            continue;
-        };
-        let targets = resolve_disclosure_targets(
-            c_node,
-            c_meta,
-            baseline_root_id,
-            doc_has_landmark,
-            &state,
-            &claimed_panels,
-            &reserved,
-        );
-
-        let mut flush_group = false;
-        if let Some(ref current) = pending_disclosures {
-            if current.section_heading != disc.section_heading {
-                flush_group = true;
-            }
-        }
-        if flush_group {
-            if let Some(g) = pending_disclosures.take() {
-                if !g.items.is_empty() {
-                    pending_gates.push(g);
-                }
-            }
-        }
-        let group = pending_disclosures.get_or_insert_with(|| PendingUiGate {
-            kind: UiGateKind::Disclosure,
-            section_heading: disc.section_heading.clone(),
-            active_label: None,
-            capped: false,
-            opaque_only: false,
-            items: Vec::new(),
+    // 2. Resolve disclosure buttons. `auto` expands them only when the panels would
+    // supply most of the page's text, and never asks a browser for more.
+    let scope = DisclosureScope {
+        doc,
+        mode,
+        state: &state,
+        baseline_root_id,
+        doc_has_landmark,
+    };
+    let mut ledger = RescueLedger {
+        rescued_panels,
+        claimed_panels,
+        hidden_count: rescued_hidden_count,
+    };
+    let (disclosure_gates, disclosure_unresolved) = if effective_reveal == RevealPolicy::Auto {
+        let pruned = resolve_disclosures(scope, false, &mut ledger);
+        let has_in_dom_panel = pruned.0.iter().any(|gate| {
+            gate.items
+                .iter()
+                .any(|item| matches!(item, PendingGateItem::InDom { .. }))
         });
-
-        match targets {
-            Some(panel_ids) if !panel_ids.is_empty() => {
-                // Height-only table previews already render all rows. Keep
-                // real hidden panels (including hidden rows) eligible.
-                if panel_ids.iter().all(|pid| {
-                    let pm = &state.nodes[pid];
-                    pm.panel_style == PanelStyle::Collapsed
-                        && pm.has_table
-                        && pm.visibility == ElementVisibility::Visible
-                        && pm.nearest_hidden_ancestor.is_none()
-                        && complete_previews
-                            .get_or_insert_with(|| {
-                                super::dom::surviving_preview_nodes(doc, mode, baseline_root_id)
-                            })
-                            .contains(pid)
-                }) {
-                    continue;
-                }
-                let all_eligible = panel_ids.iter().all(|pid| {
-                    let Some(pm) = state.nodes.get(pid) else {
-                        return false;
-                    };
-                    let chain_ok = hidden_ancestors_all_rescued(pm, &state.nodes, &rescued_panels);
-                    let hidden_or_collapsed = pm.visibility
-                        == ElementVisibility::StructuralDisclosureHidden
-                        || pm.nearest_hidden_ancestor.is_some()
-                        || pm.panel_style == PanelStyle::Collapsed
-                        || (pm.panel_style == PanelStyle::Clipped && reserved.contains(pid))
-                        || (!doc_has_landmark && !pm.heading_or_landmark);
-                    !pm.ancestor_hard_excluded
-                        && pm.visibility != ElementVisibility::HardExcluded
-                        && chain_ok
-                        && pm.structural_text_bytes >= 1
-                        && hidden_or_collapsed
-                });
-
-                if all_eligible {
-                    if effective_reveal.reveals_disclosures()
-                        && rescued_hidden_count + panel_ids.len() <= MAX_EXPANDED_PANELS
-                    {
-                        let lvl = (disc.heading_level + 1).clamp(2, 6);
-                        for (idx, &pid) in panel_ids.iter().enumerate() {
-                            rescued_hidden_count += 1;
-                            claimed_panels.insert(pid);
-                            let panel_label = if idx == 0 {
-                                label.clone()
-                            } else {
-                                format!("{label} ({})", idx + 1)
-                            };
-                            rescued_panels.insert(
-                                pid,
-                                RescuedPanelMeta {
-                                    kind: RescuedPanelKind::Disclosure,
-                                    label: panel_label,
-                                    was_hidden: true,
-                                    heading_level: lvl,
-                                },
-                            );
-                        }
-                        group
-                            .items
-                            .push(PendingGateItem::Expanded { panel_ids, label });
-                    } else {
-                        if effective_reveal.reveals_disclosures() {
-                            group.capped = true;
-                        }
-                        group.items.push(PendingGateItem::InDom { label });
-                    }
-                } else if label.chars().filter(|c| c.is_alphabetic()).count() >= 3 {
-                    group.items.push(PendingGateItem::Unmounted { label });
-                } else {
-                    unresolved_trigger |= effective_reveal.reveals_disclosures();
-                }
+        let mut trial = ledger.clone();
+        match has_in_dom_panel.then(|| resolve_disclosures(scope, true, &mut trial)) {
+            Some((gates, _))
+                if hidden_disclosures_dominate(&state, baseline_root_id, &trial.rescued_panels) =>
+            {
+                ledger = trial;
+                (gates, false)
             }
-            _ => {
-                if label.chars().filter(|c| c.is_alphabetic()).count() >= 3 {
-                    group.items.push(PendingGateItem::Unmounted { label });
-                } else {
-                    unresolved_trigger |= effective_reveal.reveals_disclosures();
-                }
-            }
+            _ => pruned,
         }
-    }
-    if let Some(g) = pending_disclosures.take() {
-        if !g.items.is_empty() {
-            pending_gates.push(g);
-        }
-    }
+    } else {
+        resolve_disclosures(scope, effective_reveal.reveals_disclosures(), &mut ledger)
+    };
+    pending_gates.extend(disclosure_gates);
+    unresolved_trigger |= disclosure_unresolved;
+    let rescued_panels = ledger.rescued_panels;
 
     // Switches are descriptive only. Never treat them as clickable disclosures.
     for switch in &state.switches {
@@ -1216,6 +1085,246 @@ pub(crate) fn plan_disclosures_and_gates(
         rescued_panels,
         pending_gates,
     }
+}
+
+/// Panels rescued or claimed so far while planning.
+#[derive(Clone)]
+struct RescueLedger {
+    rescued_panels: HashMap<NodeId, RescuedPanelMeta>,
+    claimed_panels: HashSet<NodeId>,
+    hidden_count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct DisclosureScope<'s, 'd> {
+    doc: &'d Html,
+    mode: ExtractionScope,
+    state: &'s AnalyzerState<'d>,
+    baseline_root_id: NodeId,
+    doc_has_landmark: bool,
+}
+
+/// Hidden disclosure text below this size never triggers the `auto` reveal.
+const AUTO_REVEAL_MIN_HIDDEN_BYTES: usize = 400;
+
+/// Whether the text hidden in the rescued disclosure panels is at least as large as the
+/// text the baseline root already shows. Nested panels count once, through their outermost.
+fn hidden_disclosures_dominate(
+    state: &AnalyzerState<'_>,
+    baseline_root_id: NodeId,
+    rescued_panels: &HashMap<NodeId, RescuedPanelMeta>,
+) -> bool {
+    let Some(root) = state.nodes.get(&baseline_root_id) else {
+        return false;
+    };
+    let mut spans: Vec<(u32, u32, usize)> = rescued_panels
+        .iter()
+        .filter(|(_, meta)| meta.kind == RescuedPanelKind::Disclosure)
+        .filter_map(|(id, _)| state.nodes.get(id))
+        .map(|m| {
+            (
+                m.enter,
+                m.exit,
+                m.structural_text_bytes.saturating_sub(m.visible_text_bytes),
+            )
+        })
+        .collect();
+    spans.sort_unstable();
+    let mut hidden = 0usize;
+    let mut covered_exit = None;
+    for (enter, exit, bytes) in spans {
+        if covered_exit.is_none_or(|covered| enter > covered) {
+            hidden += bytes;
+            covered_exit = Some(exit);
+        }
+    }
+    hidden >= AUTO_REVEAL_MIN_HIDDEN_BYTES && hidden >= root.visible_text_bytes
+}
+
+/// Resolves disclosure buttons (`aria-expanded="false"`, no `aria-haspopup`) into gates
+/// grouped by section heading. `reveal` expands eligible panels into `ledger`. The flag
+/// reports a requested control that only a browser can resolve.
+fn resolve_disclosures(
+    scope: DisclosureScope<'_, '_>,
+    reveal: bool,
+    ledger: &mut RescueLedger,
+) -> (Vec<PendingUiGate>, bool) {
+    let DisclosureScope {
+        doc,
+        mode,
+        state,
+        baseline_root_id,
+        doc_has_landmark,
+    } = scope;
+    let mut gates = Vec::new();
+    let mut unresolved = false;
+    // Explicit references win regardless of document order. Count all plausible
+    // implicit owners, even if one control itself has two neighbors.
+    let mut reserved = HashSet::new();
+    let mut owners = HashMap::new();
+    for disc in &state.disclosure_buttons {
+        let Some(node) = doc.tree.get(disc.node_id) else {
+            continue;
+        };
+        if let Some(ids) = node
+            .value()
+            .as_element()
+            .and_then(|e| e.attr("aria-controls"))
+        {
+            reserved.extend(
+                ids.split_whitespace()
+                    .filter_map(|id| state.unique_id_to_node.get(id).copied()),
+            );
+        } else if state.nodes.get(&disc.node_id).is_some_and(|meta| {
+            is_visible_in_landmark_control(meta, baseline_root_id, doc_has_landmark, &state.nodes)
+        }) {
+            for panel in disclosure_neighbors(node, state).into_iter().flatten() {
+                *owners.entry(panel).or_insert(0usize) += 1;
+            }
+        }
+    }
+    reserved.extend(
+        owners
+            .into_iter()
+            .filter_map(|(id, count)| (count > 1).then_some(id)),
+    );
+    let mut complete_previews = None;
+    let mut pending_disclosures: Option<PendingUiGate> = None;
+    for disc in &state.disclosure_buttons {
+        let Some(c_meta) = state.nodes.get(&disc.node_id) else {
+            continue;
+        };
+        if !is_visible_in_landmark_control(c_meta, baseline_root_id, doc_has_landmark, &state.nodes)
+        {
+            continue;
+        }
+        let Some(c_node) = doc.tree.get(disc.node_id) else {
+            continue;
+        };
+        let Some(label) = extract_bounded_visible_text(c_node, MAX_UI_GATE_LABEL_BYTES) else {
+            unresolved |= reveal;
+            continue;
+        };
+        let targets = resolve_disclosure_targets(
+            c_node,
+            c_meta,
+            baseline_root_id,
+            doc_has_landmark,
+            state,
+            &ledger.claimed_panels,
+            &reserved,
+        );
+
+        let mut flush_group = false;
+        if let Some(ref current) = pending_disclosures {
+            if current.section_heading != disc.section_heading {
+                flush_group = true;
+            }
+        }
+        if flush_group {
+            if let Some(g) = pending_disclosures.take() {
+                if !g.items.is_empty() {
+                    gates.push(g);
+                }
+            }
+        }
+        let group = pending_disclosures.get_or_insert_with(|| PendingUiGate {
+            kind: UiGateKind::Disclosure,
+            section_heading: disc.section_heading.clone(),
+            active_label: None,
+            capped: false,
+            opaque_only: false,
+            items: Vec::new(),
+        });
+
+        match targets {
+            Some(panel_ids) if !panel_ids.is_empty() => {
+                // Height-only table previews already render all rows. Keep
+                // real hidden panels (including hidden rows) eligible.
+                if panel_ids.iter().all(|pid| {
+                    let pm = &state.nodes[pid];
+                    pm.panel_style == PanelStyle::Collapsed
+                        && pm.has_table
+                        && pm.visibility == ElementVisibility::Visible
+                        && pm.nearest_hidden_ancestor.is_none()
+                        && complete_previews
+                            .get_or_insert_with(|| {
+                                super::dom::surviving_preview_nodes(doc, mode, baseline_root_id)
+                            })
+                            .contains(pid)
+                }) {
+                    continue;
+                }
+                let all_eligible = panel_ids.iter().all(|pid| {
+                    let Some(pm) = state.nodes.get(pid) else {
+                        return false;
+                    };
+                    let chain_ok =
+                        hidden_ancestors_all_rescued(pm, &state.nodes, &ledger.rescued_panels);
+                    let hidden_or_collapsed = pm.visibility
+                        == ElementVisibility::StructuralDisclosureHidden
+                        || pm.nearest_hidden_ancestor.is_some()
+                        || pm.panel_style == PanelStyle::Collapsed
+                        || (pm.panel_style == PanelStyle::Clipped && reserved.contains(pid))
+                        || (!doc_has_landmark && !pm.heading_or_landmark);
+                    !pm.ancestor_hard_excluded
+                        && pm.visibility != ElementVisibility::HardExcluded
+                        && chain_ok
+                        && pm.structural_text_bytes >= 1
+                        && hidden_or_collapsed
+                });
+
+                if all_eligible {
+                    if reveal && ledger.hidden_count + panel_ids.len() <= MAX_EXPANDED_PANELS {
+                        let lvl = (disc.heading_level + 1).clamp(2, 6);
+                        for (idx, &pid) in panel_ids.iter().enumerate() {
+                            ledger.hidden_count += 1;
+                            ledger.claimed_panels.insert(pid);
+                            let panel_label = if idx == 0 {
+                                label.clone()
+                            } else {
+                                format!("{label} ({})", idx + 1)
+                            };
+                            ledger.rescued_panels.insert(
+                                pid,
+                                RescuedPanelMeta {
+                                    kind: RescuedPanelKind::Disclosure,
+                                    label: panel_label,
+                                    was_hidden: true,
+                                    heading_level: lvl,
+                                },
+                            );
+                        }
+                        group
+                            .items
+                            .push(PendingGateItem::Expanded { panel_ids, label });
+                    } else {
+                        if reveal {
+                            group.capped = true;
+                        }
+                        group.items.push(PendingGateItem::InDom { label });
+                    }
+                } else if label.chars().filter(|c| c.is_alphabetic()).count() >= 3 {
+                    group.items.push(PendingGateItem::Unmounted { label });
+                } else {
+                    unresolved |= reveal;
+                }
+            }
+            _ => {
+                if label.chars().filter(|c| c.is_alphabetic()).count() >= 3 {
+                    group.items.push(PendingGateItem::Unmounted { label });
+                } else {
+                    unresolved |= reveal;
+                }
+            }
+        }
+    }
+    if let Some(g) = pending_disclosures.take() {
+        if !g.items.is_empty() {
+            gates.push(g);
+        }
+    }
+    (gates, unresolved)
 }
 
 impl DisclosurePlan {
@@ -2543,4 +2652,158 @@ fn round10_capped_reveal_marks_source_incomplete_and_refuses_false_certified_abs
         !many_fr.complete && !many_fr.certified_absent,
         "{many_fr:?}"
     );
+}
+
+#[cfg(test)]
+fn auto_accordion_page(visible_words: usize, panels: &[(&str, usize)]) -> String {
+    let mut html = String::from("<main><h1>Passes</h1><p>");
+    html.push_str(&"visible ".repeat(visible_words));
+    html.push_str("</p>");
+    for (idx, (label, words)) in panels.iter().enumerate() {
+        html.push_str(&format!(
+            "<button aria-expanded=false aria-controls=p{idx}>{label}</button>\
+             <div id=p{idx} hidden><p>{}</p></div>",
+            "concealed ".repeat(*words)
+        ));
+    }
+    html.push_str("</main>");
+    html
+}
+
+#[cfg(test)]
+fn extract_default(html: &str) -> crate::extract::ExtractedDocument {
+    crate::extract::extract_document_parsed(
+        html,
+        None,
+        &url::Url::parse("https://example.org/passes").unwrap(),
+        Some("text/html"),
+        &crate::extract::ExtractOptions::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn auto_reveals_disclosures_only_when_hidden_text_dominates() {
+    // 2 x 60 hidden words (1,080 bytes) against 40 visible words: the panels are the page.
+    let dominant = extract_default(&auto_accordion_page(
+        40,
+        &[("Day pass", 60), ("Annual", 60)],
+    ));
+    assert_eq!(dominant.content.matches("concealed").count(), 120);
+    assert!(dominant.content.contains("Disclosure: Day pass"));
+    assert!(dominant.ui_gates.is_empty(), "{:?}", dominant.ui_gates);
+    assert!(!dominant.is_source_incomplete());
+
+    // The same panels under four times as much visible text stay pruned and cued.
+    let minor = extract_default(&auto_accordion_page(
+        400,
+        &[("Day pass", 60), ("Annual", 60)],
+    ));
+    assert!(!minor.content.contains("concealed"), "{}", minor.content);
+    assert_eq!(minor.ui_gates.len(), 1);
+    assert_eq!(minor.ui_gates[0].presence, UiGatePresence::InDom);
+    assert_eq!(minor.ui_gates[0].in_dom_labels, ["Day pass", "Annual"]);
+}
+
+#[test]
+fn auto_reveal_ignores_small_or_explicitly_refused_panels() {
+    // 40 hidden words (360 bytes) dominate a near-empty page but stay under the floor.
+    let small = auto_accordion_page(2, &[("Details", 40)]);
+    assert!(!extract_default(&small).content.contains("concealed"));
+
+    let dominant = auto_accordion_page(40, &[("Day pass", 120)]);
+    for (reveal, revealed) in [
+        (RevealPolicy::None, false),
+        (RevealPolicy::Tabs, false),
+        (RevealPolicy::Auto, true),
+        (RevealPolicy::Disclosures, true),
+    ] {
+        let doc = crate::extract::extract_document_parsed(
+            &dominant,
+            None,
+            &url::Url::parse("https://example.org/passes").unwrap(),
+            Some("text/html"),
+            &crate::extract::ExtractOptions {
+                reveal,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(doc.content.contains("concealed"), revealed, "{reveal:?}");
+    }
+    // HTML output keeps the page's own markup under every policy.
+    let html_with = |reveal| {
+        crate::extract::extract_document_parsed(
+            &dominant,
+            None,
+            &url::Url::parse("https://example.org/passes").unwrap(),
+            Some("text/html"),
+            &crate::extract::ExtractOptions {
+                format: OutputFormat::Html,
+                reveal,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .content
+    };
+    assert_eq!(html_with(RevealPolicy::Auto), html_with(RevealPolicy::None));
+    assert!(!html_with(RevealPolicy::Auto).contains("Disclosure:"));
+}
+
+#[test]
+fn auto_reveal_counts_nested_panels_once_and_leaves_tabs_alone() {
+    // The inner panel's 50 words sit inside the outer panel's 50 + 50. Counted once the
+    // hidden text is 900 bytes, below the 1,120 visible bytes; counted twice it would win.
+    let nested = format!(
+        "<main><h1>Guide</h1><p>{}</p>\
+         <button aria-expanded=false aria-controls=outer>Outer</button>\
+         <div id=outer hidden><p>{}</p>\
+         <button aria-expanded=false aria-controls=inner>Inner</button>\
+         <div id=inner hidden><p>{}</p></div></div></main>",
+        "visible ".repeat(160),
+        "concealed ".repeat(50),
+        "concealed ".repeat(50),
+    );
+    assert!(!extract_default(&nested).content.contains("concealed"));
+
+    let tabs = format!(
+        "<main><h1>SDK</h1><div role=tablist>\
+         <button role=tab id=t1 aria-selected=true aria-controls=js>JS</button>\
+         <button role=tab id=t2 aria-selected=false aria-controls=rs>Rust</button></div>\
+         <div role=tabpanel id=js aria-labelledby=t1><p>npm install</p></div>\
+         <div role=tabpanel id=rs aria-labelledby=t2 hidden><p>{}</p></div></main>",
+        "concealed ".repeat(200),
+    );
+    let doc = extract_default(&tabs);
+    assert!(!doc.content.contains("concealed"), "{}", doc.content);
+    assert_eq!(doc.ui_gates[0].kind, UiGateKind::Tablist);
+}
+
+#[test]
+fn auto_reveal_never_requests_a_browser() {
+    use crate::extract::{ExtractOptions, ParsedHtml};
+    assert_eq!(RevealPolicy::default(), RevealPolicy::Auto);
+    for policy in [RevealPolicy::Auto, RevealPolicy::None] {
+        assert!(!policy.is_explicit());
+        assert_eq!(policy.browser(), RevealPolicy::None);
+    }
+    for policy in [
+        RevealPolicy::Tabs,
+        RevealPolicy::Disclosures,
+        RevealPolicy::All,
+    ] {
+        assert!(policy.is_explicit());
+        assert_eq!(policy.browser(), policy);
+    }
+    assert!(!crate::fetch::FetchOptions::default().has_browser_actions());
+    // A control whose panel is not in the DOM would escalate a named request. `auto` does not.
+    let unmounted =
+        "<main><h1>FAQ</h1><button aria-expanded=false aria-controls=gone>Returns</button></main>";
+    let named = ExtractOptions {
+        reveal: RevealPolicy::Disclosures,
+        ..Default::default()
+    };
+    assert!(!ParsedHtml::parse(unmounted).satisfies_reveal(&named));
+    assert!(ParsedHtml::parse(unmounted).satisfies_reveal(&ExtractOptions::default()));
 }

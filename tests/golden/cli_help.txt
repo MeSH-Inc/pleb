@@ -192,12 +192,13 @@ Options:
           Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM.
 
           Possible values:
+          - auto:        Disclosures in the DOM, only when they hold most of the page's text. Never clicks
           - none:        Keep hidden and collapsed panels pruned
           - tabs:        In-landmark `[role="tabpanel"]` tabs
           - disclosures: Collapsed disclosures with explicit targets or an unambiguous hidden sibling
           - all:         Tabs and disclosures
           
-          [default: none]
+          [default: auto]
 
       --no-images
           Drop images
@@ -403,12 +404,13 @@ Options:
           Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM.
 
           Possible values:
+          - auto:        Disclosures in the DOM, only when they hold most of the page's text. Never clicks
           - none:        Keep hidden and collapsed panels pruned
           - tabs:        In-landmark `[role="tabpanel"]` tabs
           - disclosures: Collapsed disclosures with explicit targets or an unambiguous hidden sibling
           - all:         Tabs and disclosures
           
-          [default: none]
+          [default: auto]
 
       --no-images
           Drop images

@@ -1527,7 +1527,7 @@ mod challenge_tests {
             wait_for_selector: None,
             proxy: None,
             timeout_ms: 5_000,
-            reveal: crate::extract::RevealPolicy::default(),
+            reveal: crate::extract::RevealPolicy::None,
             scroll_steps: 0,
             expected_protocol_version: Some(PROTOCOL_VERSION),
             expected_build_id: Some("old".into()),

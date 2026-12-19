@@ -112,8 +112,10 @@ impl ExtractionScope {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum RevealPolicy {
-    /// Keep hidden and collapsed panels pruned.
+    /// Disclosures in the DOM, only when they hold most of the page's text. Never clicks.
     #[default]
+    Auto,
+    /// Keep hidden and collapsed panels pruned.
     None,
     /// In-landmark `[role="tabpanel"]` tabs.
     Tabs,
@@ -127,6 +129,7 @@ impl RevealPolicy {
     /// Canonical lowercase token shared with CEF `v6-meta` and the CLI and MCP contracts.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::None => "none",
             Self::Tabs => "tabs",
             Self::Disclosures => "disclosures",
@@ -142,6 +145,20 @@ impl RevealPolicy {
     /// Whether paired in-landmark disclosures are revealed.
     pub const fn reveals_disclosures(self) -> bool {
         matches!(self, Self::Disclosures | Self::All)
+    }
+
+    /// Whether the caller named panels to reveal. Only a named request drives a browser.
+    pub const fn is_explicit(self) -> bool {
+        matches!(self, Self::Tabs | Self::Disclosures | Self::All)
+    }
+
+    /// The policy a browser render acts on. `auto` rescues statically and never clicks.
+    pub const fn browser(self) -> Self {
+        if self.is_explicit() {
+            self
+        } else {
+            Self::None
+        }
     }
 }
 
@@ -173,7 +190,7 @@ impl Default for ExtractOptions {
             raw_available: false,
             format: OutputFormat::Markdown,
             scope: ExtractionScope::Clean,
-            reveal: RevealPolicy::None,
+            reveal: RevealPolicy::default(),
             include_images: true,
             include_links: true,
             max_bytes: None,

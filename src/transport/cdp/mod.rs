@@ -173,7 +173,7 @@ impl CdpRenderer {
 
         let deadline = Instant::now() + timeout;
         let is_page_endpoint = cdp_url.path().starts_with("/devtools/page/");
-        let needs_layout = options.reveal != RevealPolicy::None || options.scroll_steps > 0;
+        let needs_layout = options.reveal.is_explicit() || options.scroll_steps > 0;
         let ws_url = prepare_cdp_ws_url(&cdp_url, needs_layout, is_page_endpoint);
 
         let (ws_stream, peer_ip, port) = self

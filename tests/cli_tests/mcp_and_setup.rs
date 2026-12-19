@@ -1702,7 +1702,7 @@ async fn mcp_fetch_supports_reveal_no_navigate_optional_url_and_ui_gated_headers
     let fetch_schema = &list_resp["result"]["tools"][0]["inputSchema"];
     assert_eq!(
         fetch_schema["properties"]["reveal"]["enum"],
-        json!(["none", "tabs", "disclosures", "all"])
+        json!(["auto", "none", "tabs", "disclosures", "all"])
     );
     assert_eq!(fetch_schema["properties"]["no_navigate"]["type"], "boolean");
     assert!(
@@ -1893,7 +1893,7 @@ async fn mcp_pleb_fetch_exposes_reveal_and_scroll_and_enforces_validation() {
     let props = &fetch_tool["inputSchema"]["properties"];
     assert_eq!(
         props["reveal"]["enum"],
-        json!(["none", "tabs", "disclosures", "all"])
+        json!(["auto", "none", "tabs", "disclosures", "all"])
     );
     assert_eq!(props["scroll"]["minimum"], json!(0));
     assert_eq!(props["scroll"]["maximum"], json!(20));

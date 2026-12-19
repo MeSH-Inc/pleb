@@ -5465,9 +5465,14 @@
             "type": "string"
           },
           "reveal": {
-            "default": "none",
+            "default": "auto",
             "description": "Panels to reveal.\n\nBrowser renders click matching controls before capture; every path then rescues\nmatching panels already present in the DOM.",
             "oneOf": [
+              {
+                "const": "auto",
+                "description": "Disclosures in the DOM, only when they hold most of the page's text. Never clicks.",
+                "type": "string"
+              },
               {
                 "const": "none",
                 "description": "Keep hidden and collapsed panels pruned.",
@@ -7813,9 +7818,14 @@
             "type": "string"
           },
           "reveal": {
-            "default": "none",
+            "default": "auto",
             "description": "Panels to reveal.\n\nBrowser renders click matching controls before capture; every path then rescues\nmatching panels already present in the DOM.",
             "oneOf": [
+              {
+                "const": "auto",
+                "description": "Disclosures in the DOM, only when they hold most of the page's text. Never clicks.",
+                "type": "string"
+              },
               {
                 "const": "none",
                 "description": "Keep hidden and collapsed panels pruned.",

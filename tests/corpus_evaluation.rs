@@ -411,7 +411,8 @@ fn variant_options(v: &VariantSpec, path: &Path) -> ExtractOptions {
         "full" => ExtractionScope::Full,
         _ => ExtractionScope::Clean,
     };
-    let reveal = match v.reveal.as_deref().unwrap_or("none") {
+    let reveal = match v.reveal.as_deref().unwrap_or("auto") {
+        "auto" => RevealPolicy::Auto,
         "none" => RevealPolicy::None,
         "tabs" => RevealPolicy::Tabs,
         "disclosures" => RevealPolicy::Disclosures,

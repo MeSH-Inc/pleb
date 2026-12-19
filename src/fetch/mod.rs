@@ -274,8 +274,7 @@ impl FetchOptions {
     /// Reveal clicks controls only under a browser render; `--render cronet` rescues statically.
     pub fn has_browser_actions(&self) -> bool {
         self.scroll_steps > 0
-            || (self.extract.reveal != crate::extract::RevealPolicy::None
-                && self.render != RenderMode::Cronet)
+            || (self.extract.reveal.is_explicit() && self.render != RenderMode::Cronet)
     }
 
     /// Returns a conflict message if this fetch's render or browser options are incompatible
@@ -1765,7 +1764,7 @@ async fn fetch_navigated_with_links(
     let authorized_origin = validate_authenticated_origin(ctx, &effective)?;
 
     let browser_reveal = if matches!(effective_render, RenderMode::Cef | RenderMode::Cdp) {
-        options.extract.reveal
+        options.extract.reveal.browser()
     } else {
         crate::extract::RevealPolicy::None
     };
@@ -1898,8 +1897,12 @@ async fn fetch_navigated_with_links(
                     "cef"
                 });
             }
-            let mut page =
-                acquire_page(ctx, build_request(render, options.extract.reveal), trace).await?;
+            let mut page = acquire_page(
+                ctx,
+                build_request(render, options.extract.reveal.browser()),
+                trace,
+            )
+            .await?;
             page.escalated = true;
             page
         }

@@ -1,0 +1,92 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://parks.example.org/larkspur-ridge/passes","content_type":"text/html; charset=utf-8","expected_title":"Passes and Permits - Larkspur Ridge Recreation Area","variants":[{"name":"default_md","expected_substrings":["# Passes and Permits","Most developed sites at Larkspur Ridge charge a fee.","Disclosure: Day-use pass","A day-use pass costs 7 credits per vehicle","Disclosure: Annual pass","The annual pass costs 45 credits","Disclosure: Overnight permits","no more than 14 nights in any 30-day period","Disclosure: Group and event permits","Groups of 25 or more need a special-use permit"],"forbidden_substrings":["Secure sites use an encrypted connection","Seasonal road closure notices"],"expected_ui_gate_count":0,"minimum_output_bytes":1700},{"name":"default_text","format":"text","expected_substrings":["Most developed sites at Larkspur Ridge charge a fee.","A day-use pass costs 7 credits per vehicle","Groups of 25 or more need a special-use permit"],"forbidden_substrings":["Secure sites use an encrypted connection","Seasonal road closure notices"],"expected_ui_gate_count":0},{"name":"reveal_none","reveal":"none","expected_substrings":["# Passes and Permits","Most developed sites at Larkspur Ridge charge a fee."],"forbidden_substrings":["A day-use pass costs 7 credits per vehicle","The annual pass costs 45 credits","no more than 14 nights in any 30-day period","Groups of 25 or more need a special-use permit","Secure sites use an encrypted connection","Disclosure:"],"expected_ui_gate_count":4,"maximum_output_bytes":700},{"name":"reveal_disclosures","reveal":"disclosures","expected_substrings":["Disclosure: Day-use pass","A day-use pass costs 7 credits per vehicle","Groups of 25 or more need a special-use permit"],"forbidden_substrings":["Secure sites use an encrypted connection","Seasonal road closure notices"],"expected_ui_gate_count":0}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Passes and Permits - Larkspur Ridge Recreation Area</title>
+</head>
+<body>
+<header class="site-banner">
+  <div class="site-banner__inner">
+    <p class="site-banner__text">An official example parks website</p>
+    <button type="button" class="accordion__button site-banner__button" aria-expanded="false" aria-controls="site-banner-detail">
+      <span>Here is how you know</span>
+    </button>
+  </div>
+  <div class="site-banner__content accordion__content" id="site-banner-detail" hidden>
+    <p>Secure sites use an encrypted connection. Share sensitive information only on official, secure websites.</p>
+  </div>
+  <div class="accordion alert-bar">
+    <div class="accordion__heading">
+      <button type="button" id="alert-button" class="accordion__button" aria-expanded="false" aria-controls="alert-block">
+        <span>Alerts and notices</span>
+      </button>
+    </div>
+    <div id="alert-block" class="accordion__content" hidden>
+      <p>Seasonal road closure notices are posted here when gates are locked for snow.</p>
+    </div>
+  </div>
+  <nav aria-label="Primary">
+    <ul>
+      <li><a href="/larkspur-ridge/">Home</a></li>
+      <li><a href="/larkspur-ridge/visit">Visit</a></li>
+      <li><a href="/larkspur-ridge/passes">Passes</a></li>
+      <li><a href="/larkspur-ridge/contact">Contact</a></li>
+    </ul>
+  </nav>
+</header>
+<main class="main-content" role="main">
+  <h1>Passes and Permits</h1>
+  <p>Most developed sites at Larkspur Ridge charge a fee. Open a section below for prices, where to buy, and the rules that apply.</p>
+  <div class="accordion accordion--bordered">
+    <h3 class="accordion__heading">
+      <button type="button" class="accordion__button" aria-expanded="false" aria-controls="pass-day">Day-use pass</button>
+    </h3>
+    <div id="pass-day" class="accordion__content prose" hidden>
+      <p>A day-use pass costs 7 credits per vehicle and is valid until 10 p.m. on the day of purchase. It covers parking at every trailhead, picnic ground and boat launch inside the recreation area.</p>
+      <p>Buy the pass at the self-pay station at each entrance, at the Cedar Fork visitor centre, or online before you leave home. Display the printed stub on the dashboard with the date facing up.</p>
+      <ul>
+        <li>Motorcycles pay 4 credits.</li>
+        <li>Walkers and cyclists enter free of charge.</li>
+        <li>Buses carrying 16 or more passengers pay 30 credits.</li>
+      </ul>
+    </div>
+    <h3 class="accordion__heading">
+      <button type="button" class="accordion__button" aria-expanded="false" aria-controls="pass-annual">Annual pass</button>
+    </h3>
+    <div id="pass-annual" class="accordion__content prose" hidden>
+      <p>The annual pass costs 45 credits and is valid for twelve months from the month of purchase. It admits one private vehicle and everyone travelling in it.</p>
+      <p>A second pass for another vehicle registered at the same address costs 15 credits. Passes are not transferable between households and are not refunded once the hang tag has been issued.</p>
+      <p>Residents aged 62 or older may buy a lifetime pass for 80 credits with proof of age.</p>
+    </div>
+    <h3 class="accordion__heading">
+      <button type="button" class="accordion__button" aria-expanded="false" aria-controls="pass-overnight">Overnight permits</button>
+    </h3>
+    <div id="pass-overnight" class="accordion__content prose" hidden>
+      <p>Camping outside the three developed campgrounds requires a free overnight permit. Permits are issued at the visitor centre and at the Juniper Gap ranger station.</p>
+      <p>A party may stay no more than 14 nights in any 30-day period and must move at least 5 kilometres between stays. Camp at least 60 metres from lakes, streams and trails.</p>
+      <table>
+        <thead>
+          <tr><th>Campground</th><th>Nightly fee</th><th>Season</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Cedar Fork</td><td>18 credits</td><td>May to October</td></tr>
+          <tr><td>Juniper Gap</td><td>12 credits</td><td>June to September</td></tr>
+          <tr><td>Heron Flat</td><td>10 credits</td><td>Open all year</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h3 class="accordion__heading">
+      <button type="button" class="accordion__button" aria-expanded="false" aria-controls="pass-group">Group and event permits</button>
+    </h3>
+    <div id="pass-group" class="accordion__content prose" hidden>
+      <p>Groups of 25 or more need a special-use permit, as do weddings, races and any event that charges an entry fee. Apply at least 45 days before the event date.</p>
+      <p>The application fee is 60 credits and is not refunded if the permit is refused. Organisers must carry liability cover and name the recreation area on the certificate.</p>
+    </div>
+  </div>
+</main>
+<footer>
+  <p>Larkspur Ridge Recreation Area is a fictional place used for testing.</p>
+</footer>
+</body>
+</html>

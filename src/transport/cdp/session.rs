@@ -17,7 +17,7 @@ use super::{
 };
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::auth::SecretString;
-use crate::extract::{is_html_content_type, RevealPolicy};
+use crate::extract::is_html_content_type;
 use crate::policy::classify::detect_interstitial_challenge_with_parsed;
 use crate::policy::{
     classify_response_with_headers, is_local_or_private_host, is_safe_redirect_url,
@@ -1210,7 +1210,7 @@ impl CdpSession {
     }
 
     pub(super) async fn execute(&mut self, options: &CdpRenderOptions) -> Result<CdpRenderResult> {
-        let needs_layout = options.reveal != RevealPolicy::None || options.scroll_steps > 0;
+        let needs_layout = options.reveal.is_explicit() || options.scroll_steps > 0;
         let auth_seed = self.auth_seed.clone();
         if let Some(ref auth) = auth_seed {
             // 1. Create a disposable BrowserContext so imported credentials never
@@ -1554,8 +1554,7 @@ impl CdpSession {
         let mut outer_html = self.read_bounded_outer_html(max_bytes).await?;
 
         let mut capture_meta = BrowserCaptureMetadata::default();
-        let needs_reveal_or_scroll =
-            options.reveal != RevealPolicy::None || options.scroll_steps > 0;
+        let needs_reveal_or_scroll = options.reveal.is_explicit() || options.scroll_steps > 0;
         let mut pre_parsed = None;
         if needs_reveal_or_scroll {
             let pre_state_final_url = self.state.final_url.clone();
