@@ -666,6 +666,7 @@ pub(super) fn evidence_tool_error(budget: WireBudget<'_>, error: &EvidenceError)
     });
     if let EvidenceError::Fetch(error) = error {
         set_optional(&mut payload, "block_reason", error.block_reason());
+        set_optional(&mut payload, "hint", crate::fetch::fetch_error_hint(error));
     }
     let message = error.to_string();
     // The canonical envelope and request ID are bounded. Only the diagnostic varies.

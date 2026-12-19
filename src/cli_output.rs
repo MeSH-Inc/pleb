@@ -42,8 +42,7 @@ impl CliError {
         Self::invalid_input(error.render(surface))
     }
 
-    pub(crate) const AUTH_LOGIN_WALL_HINT: &'static str =
-        "Session cookies expired or rejected; refresh --storage-state or --cookie-header.";
+    pub(crate) const AUTH_LOGIN_WALL_HINT: &'static str = fetch::AUTH_LOGIN_WALL_HINT;
 
     pub(crate) fn from_fetch(err: FetchError) -> Self {
         Self::from_fetch_with_auth(err, false)
@@ -51,22 +50,7 @@ impl CliError {
 
     pub(crate) fn from_fetch_with_auth(err: FetchError, authenticated: bool) -> Self {
         let block_reason = err.block_reason();
-        let hint = if authenticated && block_reason == Some(pleb::policy::BlockReason::LoginWall) {
-            Some(Self::AUTH_LOGIN_WALL_HINT)
-        } else {
-            match &err {
-                FetchError::HttpError { status: 404, .. } => crate::fetch::fetch_error_hint(&err),
-                FetchError::UnsupportedContentType { reason, .. }
-                    if reason.is_download_rejection() =>
-                {
-                    None
-                }
-                FetchError::UnsupportedContentType { .. } => Some(
-                    "Use --stage to save this asset or --raw -o <path> to download the response.",
-                ),
-                _ => None,
-            }
-        };
+        let hint = fetch::fetch_error_hint_for(&err, authenticated, Surface::CliFetch);
         Self {
             hint,
             kind: err.kind(),
@@ -1003,6 +987,50 @@ mod tests {
             fetch::recovery_hint("blocked")
         );
         assert!(!plain_cli_error(&waf).contains("refresh --storage-state"));
+    }
+
+    #[test]
+    fn cli_error_json_surfaces_typed_transport_hints_and_keeps_exits_frozen() {
+        use pleb::transport::{TransportError, TransportErrorKind};
+
+        for (kind, expected_exit, expected_hint) in [
+            (
+                TransportErrorKind::InvalidSelector,
+                1u8,
+                fetch::CLI_INVALID_SELECTOR_HINT,
+            ),
+            (
+                TransportErrorKind::RedirectBlocked,
+                1u8,
+                fetch::REDIRECT_BLOCKED_HINT,
+            ),
+            (TransportErrorKind::Canceled, 1u8, fetch::CANCELED_HINT),
+            (
+                TransportErrorKind::Network,
+                7u8,
+                fetch::recovery_hint("transport"),
+            ),
+        ] {
+            let err = CliError::from_fetch(FetchError::Transport(anyhow::Error::new(
+                TransportError::new(kind, "synthetic"),
+            )));
+            assert_eq!(err.exit_code, expected_exit);
+            let json = cli_error_json(&err);
+            assert_eq!(json["kind"], "transport");
+            assert_eq!(json["exit_code"], expected_exit);
+            assert_eq!(json["hint"], expected_hint);
+            assert!(!plain_cli_error(&err).contains("hint:"));
+        }
+
+        let mismatch = CliError::from_fetch(FetchError::DigestMismatch {
+            expected: "aaa".into(),
+            actual: "bbb".into(),
+        });
+        assert_eq!(mismatch.exit_code, 8);
+        assert_eq!(
+            cli_error_json(&mismatch)["hint"],
+            fetch::recovery_hint("digest_mismatch")
+        );
     }
 
     #[test]

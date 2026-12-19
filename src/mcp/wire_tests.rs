@@ -708,4 +708,45 @@ fn not_found_error_points_at_the_url_not_the_tool_arguments() {
     };
     let payload = &tool_error_from_fetch(true, &failing)["structuredContent"];
     assert_eq!(payload["hint"], crate::fetch::recovery_hint("http_error"));
+
+    // Typed transport causes emit specific recovery hints instead of generic connectivity advice.
+    for (kind, expected_hint) in [
+        (
+            crate::transport::TransportErrorKind::InvalidSelector,
+            crate::fetch::MCP_INVALID_SELECTOR_HINT,
+        ),
+        (
+            crate::transport::TransportErrorKind::RedirectBlocked,
+            crate::fetch::REDIRECT_BLOCKED_HINT,
+        ),
+        (
+            crate::transport::TransportErrorKind::Canceled,
+            crate::fetch::CANCELED_HINT,
+        ),
+        (
+            crate::transport::TransportErrorKind::ProtocolMismatch,
+            crate::fetch::PROTOCOL_MISMATCH_HINT,
+        ),
+    ] {
+        let err = FetchError::Transport(anyhow::Error::new(crate::transport::TransportError::new(
+            kind,
+            "synthetic diagnostic",
+        )));
+        let structured = tool_error_from_fetch(true, &err);
+        let sp = &structured["structuredContent"];
+        assert_eq!(sp["kind"], "transport");
+        assert!(sp.get("exit_code").is_none());
+        assert_eq!(sp["hint"], expected_hint);
+        assert!(structured["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with(expected_hint));
+
+        let legacy = tool_error_from_fetch(false, &err);
+        let lp: serde_json::Value =
+            serde_json::from_str(legacy["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(lp["kind"], "transport");
+        assert_eq!(lp["exit_code"], 1);
+        assert_eq!(lp["hint"], expected_hint);
+    }
 }

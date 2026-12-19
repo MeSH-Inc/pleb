@@ -1060,12 +1060,85 @@ pub enum FetchTarget {
 pub const NOT_FOUND_HINT: &str =
     "Check the URL or use pleb map on the site root to find available pages.";
 
-/// The hint for one fetch error when its kind alone would mislead.
-pub fn fetch_error_hint(err: &FetchError) -> Option<&'static str> {
+/// Recovery hint when an authenticated session hits a login wall.
+pub const AUTH_LOGIN_WALL_HINT: &str =
+    "Session cookies expired or rejected; refresh --storage-state or --cookie-header.";
+
+/// Recovery hint for CLI unsupported binary/non-text responses that can be staged or downloaded.
+pub const CLI_UNSUPPORTED_CONTENT_HINT: &str =
+    "Use --stage to save this asset or --raw -o <path> to download the response.";
+
+/// Recovery hint when a CLI `--wait-for-selector` CSS selector is rejected.
+pub const CLI_INVALID_SELECTOR_HINT: &str = "Check the CSS selector passed to --wait-for-selector.";
+
+/// Recovery hint when an MCP `wait_for_selector` CSS selector is rejected.
+pub const MCP_INVALID_SELECTOR_HINT: &str = "Check the CSS selector passed to wait_for_selector.";
+
+/// Recovery hint when a redirect is blocked by host/origin/SSRF policy.
+pub const REDIRECT_BLOCKED_HINT: &str =
+    "Redirect target is blocked by host or origin policy; use a direct allowed URL.";
+
+/// Recovery hint when a request was canceled before completion.
+pub const CANCELED_HINT: &str = "Request was canceled before completion.";
+
+/// Recovery hint when public capture rejects a response (private, cookies, or no-store).
+pub const PUBLIC_CAPTURE_DISALLOWED_HINT: &str =
+    "Response is ineligible for public capture (private, cookies, or no-store); use a public cacheable source or authorized local import.";
+
+/// Recovery hint when daemon/renderer IPC protocol versions disagree.
+pub const PROTOCOL_MISMATCH_HINT: &str =
+    "Restart the pleb daemon or reinstall matching renderer binaries and retry.";
+
+/// Specific recovery hint for one fetch error when its `kind` alone would mislead or omit
+/// surface-appropriate next steps. Returns `None` when [`recovery_hint`] for `err.kind()`
+/// is already accurate.
+pub fn fetch_error_hint_for(
+    err: &FetchError,
+    authenticated: bool,
+    surface: crate::arguments::Surface,
+) -> Option<&'static str> {
+    if authenticated && err.block_reason() == Some(BlockReason::LoginWall) {
+        return Some(AUTH_LOGIN_WALL_HINT);
+    }
     match err {
         FetchError::HttpError { status: 404, .. } => Some(NOT_FOUND_HINT),
+        FetchError::UnsupportedContentType { reason, .. }
+            if surface.is_command_line() && !reason.is_download_rejection() =>
+        {
+            Some(CLI_UNSUPPORTED_CONTENT_HINT)
+        }
+        FetchError::Transport(inner) => match transport_error_kind(inner) {
+            Some(TransportErrorKind::InvalidSelector) => Some(if surface.is_command_line() {
+                CLI_INVALID_SELECTOR_HINT
+            } else {
+                MCP_INVALID_SELECTOR_HINT
+            }),
+            Some(TransportErrorKind::RedirectBlocked) => Some(REDIRECT_BLOCKED_HINT),
+            Some(TransportErrorKind::Canceled) => Some(CANCELED_HINT),
+            Some(TransportErrorKind::PublicCaptureDisallowed) => {
+                Some(PUBLIC_CAPTURE_DISALLOWED_HINT)
+            }
+            Some(TransportErrorKind::ProtocolMismatch) => Some(PROTOCOL_MISMATCH_HINT),
+            Some(TransportErrorKind::ResponseTooLarge) => Some(recovery_hint("response_too_large")),
+            Some(TransportErrorKind::ChallengeBlocked) => Some(recovery_hint("challenge")),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+/// Specific recovery hint for one unauthenticated MCP fetch error when its kind alone would mislead.
+pub fn fetch_error_hint(err: &FetchError) -> Option<&'static str> {
+    fetch_error_hint_for(err, false, crate::arguments::Surface::McpFetch)
+}
+
+/// Final recovery advice string for a [`FetchError`] on `surface`.
+pub fn fetch_error_advice(
+    err: &FetchError,
+    authenticated: bool,
+    surface: crate::arguments::Surface,
+) -> &'static str {
+    fetch_error_hint_for(err, authenticated, surface).unwrap_or_else(|| recovery_hint(err.kind()))
 }
 
 pub fn recovery_hint(kind: &str) -> &'static str {
@@ -1081,6 +1154,18 @@ pub fn recovery_hint(kind: &str) -> &'static str {
         }
         "timeout" | "network" | "transport" => "Check connectivity and retry later.",
         "robots_disallowed" => "Choose a source that permits access.",
+        "digest_mismatch" => {
+            "The document changed since pinning; inspect a fresh outline and retry with the new acquired_sha256."
+        }
+        "response_too_large" => {
+            "Response exceeded the byte limit; raise the response size limit or fetch a smaller resource."
+        }
+        "cef_unavailable" => {
+            "CEF renderer is unavailable; verify installation with pleb status or retry without browser rendering."
+        }
+        "cdp_unavailable" => {
+            "CDP renderer is unavailable; check the configured CDP endpoint with pleb status or retry without CDP."
+        }
         _ => "Check the tool arguments and access permissions.",
     }
 }
@@ -5503,5 +5588,312 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn unified_fetch_error_advice_table_preserves_exits_kinds_and_typed_transport_hints() {
+        use crate::arguments::Surface;
+        use crate::transport::{
+            PublicCaptureDisallowedError, ResponseTooLargeError, TransportError, TransportErrorKind,
+        };
+
+        type AdviceCase<'a> = (
+            FetchError,
+            i32,
+            &'a str,
+            Option<BlockReason>,
+            &'a str,
+            &'a str,
+        );
+        let cases: Vec<AdviceCase<'_>> = vec![
+            (
+                FetchError::InvalidInput("bad arg".into()),
+                6,
+                "invalid_input",
+                None,
+                recovery_hint("invalid_input"),
+                recovery_hint("invalid_input"),
+            ),
+            (
+                FetchError::InvalidUrl("bad url".into()),
+                6,
+                "invalid_url",
+                None,
+                recovery_hint("invalid_url"),
+                recovery_hint("invalid_url"),
+            ),
+            (
+                FetchError::RobotsDisallowed {
+                    host: "example.com".into(),
+                    url: "https://example.com/private".into(),
+                },
+                2,
+                "robots_disallowed",
+                None,
+                recovery_hint("robots_disallowed"),
+                recovery_hint("robots_disallowed"),
+            ),
+            (
+                FetchError::Blocked {
+                    url: "https://example.com/app".into(),
+                    status: 401,
+                    reason: BlockReason::LoginWall,
+                    detail: "login required".into(),
+                },
+                2,
+                "blocked",
+                Some(BlockReason::LoginWall),
+                recovery_hint("blocked"),
+                recovery_hint("blocked"),
+            ),
+            (
+                FetchError::Challenge {
+                    url: "https://example.com/".into(),
+                    status: 403,
+                    block_reason: BlockReason::BotChallenge,
+                    reason: "turnstile".into(),
+                },
+                2,
+                "challenge",
+                Some(BlockReason::BotChallenge),
+                recovery_hint("challenge"),
+                recovery_hint("challenge"),
+            ),
+            (
+                FetchError::HttpError {
+                    url: "https://example.com/missing".into(),
+                    status: 404,
+                },
+                3,
+                "http_error",
+                None,
+                NOT_FOUND_HINT,
+                NOT_FOUND_HINT,
+            ),
+            (
+                FetchError::HttpError {
+                    url: "https://example.com/err".into(),
+                    status: 500,
+                },
+                3,
+                "http_error",
+                None,
+                recovery_hint("http_error"),
+                recovery_hint("http_error"),
+            ),
+            (
+                FetchError::UnsupportedContentType {
+                    url: "https://example.com/file.bin".into(),
+                    content_type: Some("application/octet-stream".into()),
+                    byte_count: 100,
+                    reason: UnsupportedContentReason::BinaryPayload,
+                },
+                5,
+                "unsupported_content_type",
+                None,
+                CLI_UNSUPPORTED_CONTENT_HINT,
+                recovery_hint("unsupported_content_type"),
+            ),
+            (
+                FetchError::UnsupportedContentType {
+                    url: "https://example.com/file.bin".into(),
+                    content_type: Some("text/html".into()),
+                    byte_count: 100,
+                    reason: UnsupportedContentReason::DownloadTypeMismatch,
+                },
+                5,
+                "unsupported_content_type",
+                None,
+                recovery_hint("unsupported_content_type"),
+                recovery_hint("unsupported_content_type"),
+            ),
+            (
+                FetchError::DigestMismatch {
+                    expected: "aaa".into(),
+                    actual: "bbb".into(),
+                },
+                8,
+                "digest_mismatch",
+                None,
+                recovery_hint("digest_mismatch"),
+                recovery_hint("digest_mismatch"),
+            ),
+            (
+                FetchError::ResponseTooLarge {
+                    url: "https://example.com/big".into(),
+                    limit_bytes: 1024,
+                },
+                8,
+                "response_too_large",
+                None,
+                recovery_hint("response_too_large"),
+                recovery_hint("response_too_large"),
+            ),
+            (
+                FetchError::CefUnavailable("missing".into()),
+                8,
+                "cef_unavailable",
+                None,
+                recovery_hint("cef_unavailable"),
+                recovery_hint("cef_unavailable"),
+            ),
+            (
+                FetchError::CdpUnavailable("unreachable".into()),
+                8,
+                "cdp_unavailable",
+                None,
+                recovery_hint("cdp_unavailable"),
+                recovery_hint("cdp_unavailable"),
+            ),
+            (
+                FetchError::Timeout {
+                    url: "https://example.com/slow".into(),
+                    detail: "timed out".into(),
+                },
+                7,
+                "timeout",
+                None,
+                recovery_hint("timeout"),
+                recovery_hint("timeout"),
+            ),
+            // Typed TransportErrorKind overrides: never misguide with generic connectivity advice.
+            (
+                FetchError::Transport(anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::InvalidSelector,
+                    "arbitrary message text",
+                ))),
+                1,
+                "transport",
+                None,
+                CLI_INVALID_SELECTOR_HINT,
+                MCP_INVALID_SELECTOR_HINT,
+            ),
+            (
+                FetchError::Transport(anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::RedirectBlocked,
+                    "arbitrary message text",
+                ))),
+                1,
+                "transport",
+                None,
+                REDIRECT_BLOCKED_HINT,
+                REDIRECT_BLOCKED_HINT,
+            ),
+            (
+                FetchError::Transport(anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::Canceled,
+                    "arbitrary message text",
+                ))),
+                1,
+                "transport",
+                None,
+                CANCELED_HINT,
+                CANCELED_HINT,
+            ),
+            (
+                FetchError::Transport(anyhow::Error::new(PublicCaptureDisallowedError::new(
+                    crate::policy::page_cache::PublicCaptureRefusal::Private,
+                    Some("text/html"),
+                ))),
+                1,
+                "transport",
+                None,
+                PUBLIC_CAPTURE_DISALLOWED_HINT,
+                PUBLIC_CAPTURE_DISALLOWED_HINT,
+            ),
+            (
+                FetchError::Transport(anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::ProtocolMismatch,
+                    "version mismatch",
+                ))),
+                1,
+                "transport",
+                None,
+                PROTOCOL_MISMATCH_HINT,
+                PROTOCOL_MISMATCH_HINT,
+            ),
+            (
+                FetchError::Transport(anyhow::Error::new(ResponseTooLargeError {
+                    limit_bytes: 512,
+                })),
+                8,
+                "transport",
+                None,
+                recovery_hint("response_too_large"),
+                recovery_hint("response_too_large"),
+            ),
+            (
+                FetchError::Transport(anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::Network,
+                    "connection reset",
+                ))),
+                7,
+                "transport",
+                None,
+                recovery_hint("transport"),
+                recovery_hint("transport"),
+            ),
+            (
+                FetchError::Transport(anyhow::anyhow!("untyped internal error")),
+                1,
+                "transport",
+                None,
+                recovery_hint("transport"),
+                recovery_hint("transport"),
+            ),
+        ];
+
+        for (err, expected_exit, expected_kind, expected_reason, expected_cli, expected_mcp) in
+            cases
+        {
+            assert_eq!(err.exit_code(), expected_exit, "exit_code for {err:?}");
+            assert_eq!(err.kind(), expected_kind, "kind for {err:?}");
+            assert_eq!(err.block_reason(), expected_reason, "reason for {err:?}");
+            assert_eq!(
+                fetch_error_advice(&err, false, Surface::CliFetch),
+                expected_cli,
+                "cli advice for {err:?}"
+            );
+            assert_eq!(
+                fetch_error_advice(&err, false, Surface::McpFetch),
+                expected_mcp,
+                "mcp advice for {err:?}"
+            );
+        }
+
+        // Changing diagnostic text while holding TransportErrorKind fixed never alters advice or exit.
+        let sel_a = FetchError::Transport(anyhow::Error::new(TransportError::new(
+            TransportErrorKind::InvalidSelector,
+            "connection timed out pretending to be network",
+        )));
+        let sel_b = FetchError::Transport(anyhow::Error::new(TransportError::new(
+            TransportErrorKind::InvalidSelector,
+            "completely different text",
+        )));
+        assert_eq!(sel_a.exit_code(), sel_b.exit_code());
+        assert_eq!(
+            fetch_error_advice(&sel_a, false, Surface::McpFetch),
+            MCP_INVALID_SELECTOR_HINT
+        );
+        assert_eq!(
+            fetch_error_advice(&sel_b, false, Surface::McpFetch),
+            MCP_INVALID_SELECTOR_HINT
+        );
+
+        // Authenticated LoginWall switches to AUTH_LOGIN_WALL_HINT; other authenticated blocks do not.
+        let login = FetchError::Blocked {
+            url: "https://app.example.com".into(),
+            status: 401,
+            reason: BlockReason::LoginWall,
+            detail: "expired".into(),
+        };
+        assert_eq!(
+            fetch_error_advice(&login, true, Surface::CliFetch),
+            AUTH_LOGIN_WALL_HINT
+        );
+        assert_eq!(
+            fetch_error_advice(&login, false, Surface::CliFetch),
+            recovery_hint("blocked")
+        );
     }
 }
