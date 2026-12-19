@@ -1,0 +1,41 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://rentals.example.net/listings/north-quay","content_type":"text/html","variants":[{"name":"markdown_clean","expected_warning":"no body text was extracted","forbidden_substrings":["Tenancy deposits are held","Browse by district"],"maximum_output_bytes":80},{"name":"text_clean","format":"text","expected_warning":"no body text was extracted","forbidden_substrings":["Tenancy deposits are held"],"maximum_output_bytes":80},{"name":"markdown_full","scope":"full","expected_substrings":["Browse by district","Tenancy deposits are held with the national deposit scheme"],"minimum_output_bytes":600}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Flats to rent in North Quay - Tidewater Lettings</title>
+<link rel="stylesheet" href="/static/site.css">
+</head>
+<body>
+<header>
+  <nav aria-label="Main">
+    <p>Browse by district</p>
+    <ul>
+      <li><a href="/listings/north-quay">North Quay</a></li>
+      <li><a href="/listings/old-town">Old Town</a></li>
+      <li><a href="/listings/mill-island">Mill Island</a></li>
+      <li><a href="/listings/station-quarter">Station Quarter</a></li>
+      <li><a href="/listings/harbour-heights">Harbour Heights</a></li>
+      <li><a href="/landlords">For landlords</a></li>
+      <li><a href="/tenants/guide">Tenant guide</a></li>
+      <li><a href="/account">Sign in</a></li>
+    </ul>
+  </nav>
+</header>
+<main>
+  <div id="listing-results" data-district="north-quay" data-page="1"></div>
+</main>
+<footer>
+  <p>Tidewater Lettings manages 640 homes across the city. Viewings run Monday to Saturday and can be booked from any listing.</p>
+  <p>Tenancy deposits are held with the national deposit scheme and returned within ten days of the end of a tenancy. Holding deposits never exceed one week of rent.</p>
+  <ul>
+    <li><a href="/fees">Fees and charges</a></li>
+    <li><a href="/complaints">Complaints procedure</a></li>
+    <li><a href="/legal/privacy">Privacy notice</a></li>
+    <li><a href="/legal/terms">Terms of use</a></li>
+  </ul>
+  <p>Member of the Property Redress Scheme. Client money protection provided through the Lettings Guild.</p>
+</footer>
+<script src="/static/listings.bundle.js"></script>
+</body>
+</html>

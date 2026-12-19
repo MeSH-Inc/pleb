@@ -1381,7 +1381,7 @@ fn extract_document_parsed_inner(
                 .to_string(),
         )
     } else {
-        None
+        no_body_text_warning(body, &raw_content, title.as_deref(), options)
     };
     Ok(ExtractedDocument {
         title,
@@ -1464,6 +1464,52 @@ fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocum
         parts.join("\n\n")
     };
     Some(ExtractedDocument::plain(title, content, false).into())
+}
+
+/// The least page text that makes an extraction without body text worth a
+/// warning. A script page that shows less is reported as an unrendered shell.
+const NO_BODY_TEXT_WARNING_BYTES: usize = 200;
+
+/// Warns when a page has text and none of it reached the extraction.
+fn no_body_text_warning(
+    body: &str,
+    content: &str,
+    title: Option<&str>,
+    options: &ExtractOptions,
+) -> Option<String> {
+    // Full scope prunes no text, and raw HTML is not an extraction.
+    if options.format == OutputFormat::Html
+        || options.scope == ExtractionScope::Full
+        || !has_no_body_text(content, title)
+    {
+        return None;
+    }
+    // This is rare, so the page is parsed again here and not measured on
+    // every extraction.
+    let page_text = ParsedHtml::parse(body).text_metrics().visible_text_len;
+    if page_text < NO_BODY_TEXT_WARNING_BYTES {
+        return None;
+    }
+    Some(format!(
+        "no body text was extracted: {page_text} bytes of page text were pruned as \
+         navigation, boilerplate or hidden — try --render cef (render=cef) if scripts build \
+         the content, or --scope full (scope=full) to keep the pruned text"
+    ))
+}
+
+/// Whether an extraction is empty or is one line that only names the page.
+fn has_no_body_text(content: &str, title: Option<&str>) -> bool {
+    let mut lines = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    match (lines.next(), lines.next()) {
+        (None, _) => true,
+        (Some(line), None) => {
+            line.starts_with('#') || title.is_some_and(|title| heading_matches_title(line, title))
+        }
+        _ => false,
+    }
 }
 
 fn looks_paywall_truncated(content: &str) -> bool {
@@ -2819,6 +2865,61 @@ mod document_tests {
             None
         );
     }
+}
+
+#[test]
+fn no_body_text_warning_needs_pruned_page_text_and_an_empty_extraction() {
+    let url = ::url::Url::parse("https://example.net/listings").unwrap();
+    let chrome = "Tenancy deposits are held with the national deposit scheme. ".repeat(6);
+    let page = |main: &str, footer: &str| {
+        format!(
+            "<html><head><title>Flats to rent - Tidewater</title></head><body>\
+             <main>{main}</main><footer><p>{footer}</p></footer>\
+             <script src=/app.js></script></body></html>"
+        )
+    };
+    let warning = |html: &str, format: OutputFormat, scope: ExtractionScope| {
+        let options = ExtractOptions {
+            format,
+            scope,
+            ..Default::default()
+        };
+        extract_document(html, &url, Some("text/html"), &options)
+            .unwrap()
+            .warning
+    };
+    use ExtractionScope::{Clean, Full};
+    use OutputFormat::{Html, Markdown, Text};
+
+    // Nothing but the title, or a heading that repeats it, came out.
+    for main in ["<div id=results></div>", "<h1>Flats to rent</h1>"] {
+        let html = page(main, &chrome);
+        for format in [Markdown, Text] {
+            let warning = warning(&html, format, Clean).unwrap();
+            assert!(warning.contains("no body text was extracted"), "{warning}");
+            assert!(warning.contains("--scope full"), "{warning}");
+        }
+    }
+
+    let body = "The flat has two bedrooms and faces the harbour. ".repeat(6);
+    for (html, format, scope) in [
+        // The page has body text.
+        (page(&format!("<p>{body}</p>"), &chrome), Markdown, Clean),
+        (page("<p>Two bedrooms.</p>", &chrome), Markdown, Clean),
+        (page("<p>Two bedrooms.</p>", &chrome), Text, Clean),
+        // The page has almost no text at all, which is the shell case.
+        (page("<div id=results></div>", "Terms"), Markdown, Clean),
+        // Full scope keeps the footer, and raw HTML is not an extraction.
+        (page("<div id=results></div>", &chrome), Markdown, Full),
+        (page("<div id=results></div>", &chrome), Html, Clean),
+    ] {
+        assert_eq!(warning(&html, format, scope), None, "{html}");
+    }
+
+    // Hidden text counts as page text that did not come out.
+    let hidden = format!("<title>Flats</title><body><div hidden><p>{body}</p></div></body>");
+    assert!(warning(&hidden, Markdown, Clean).is_some());
+    assert_eq!(warning(&hidden, Markdown, Full), None);
 }
 
 #[test]

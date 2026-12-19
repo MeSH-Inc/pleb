@@ -85,6 +85,12 @@ Both run in [repair.rs](../src/extract/dom/repair.rs), before pruning, and only 
 
 Each fix has a fixture ([noscript](../tests/corpus/frontier_noscript_main_fallback.html), [footer role](../tests/corpus/frontier_contentinfo_inside_main.html)) that failed before the change, and unit tests for the cases that must stay out.
 
+### A warning for the rest of the class
+
+The two fixes cover two causes. Any other cause would still have returned a bare title marked `complete`. A `clean` or `article` extraction that holds no body text now carries a warning when the page has at least 200 bytes of text. The warning gives the number of bytes pruned and names `--render cef` and `--scope full` as the next steps. The outcome stays `complete`.
+
+The warning fires on its own [fixture](../tests/corpus/frontier_no_body_text_warning.html) and on no other corpus fixture. It fires on none of the 102 frozen real pages. With one attribute edited in each of the two defective pages so that the repair no longer applies, both return the title alone and both carry the warning (11,980 and 15,291 bytes pruned).
+
 ## 5. Limits
 
 - 36 pairs in English, collected on one day. The 18% bound is the most this sample can say about recall.
