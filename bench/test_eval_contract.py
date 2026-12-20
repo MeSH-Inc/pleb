@@ -368,8 +368,10 @@ class TestEvalContractMutations(unittest.TestCase):
 
     def test_durable_tmpdir_rejected(self) -> None:
         old = os.environ.get("TMPDIR")
+        old_tempdir = tempfile.tempdir
         with tempfile.TemporaryDirectory(prefix="pleb-t-dur-", dir="/tmp") as td:
             os.environ["TMPDIR"] = td
+            tempfile.tempdir = None
             try:
                 self.assertTrue(ec.is_ephemeral_path(Path(td) / "blind"))
                 issues = ec.validate_custody(
@@ -379,10 +381,14 @@ class TestEvalContractMutations(unittest.TestCase):
                 )
                 self.assertTrue(issues)
             finally:
+                tempfile.tempdir = old_tempdir
                 if old is None:
                     os.environ.pop("TMPDIR", None)
                 else:
                     os.environ["TMPDIR"] = old
+        # Confirm subsequent TemporaryDirectory calls do not inherit the deleted dir.
+        with tempfile.TemporaryDirectory(prefix="pleb-t-after-"):
+            pass
 
 
 class TestStatisticsHelpers(unittest.TestCase):
