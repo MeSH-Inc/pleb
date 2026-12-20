@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use super::dom::{
     classify_element_visibility, doc_has_content_landmark, extract_bounded_visible_text,
-    has_boilerplate_pattern_attr, has_class_token, has_h1_descendant, is_heading_tag, is_inert_tag,
-    is_landmark_element, parse_html_dimension, select_root_id, should_emit_rescued_heading,
-    ElementVisibility, NodeMetrics, PanelStyle, RescuedPanelKind, RescuedPanelMeta,
+    has_boilerplate_pattern_attr, has_class_token, has_h1_descendant, is_closed_block,
+    is_heading_tag, is_inert_tag, is_landmark_element, parse_html_dimension, select_root_id,
+    should_emit_rescued_heading, ElementVisibility, NodeMetrics, PanelStyle, RescuedPanelKind,
+    RescuedPanelMeta, StaticStylesheet,
 };
 use super::{floor_char_boundary, ExtractionScope, OutputFormat, RevealPolicy};
 
@@ -481,6 +482,9 @@ struct DisclosureCandidate {
     node_id: NodeId,
     heading_level: u8,
     section_heading: Option<String>,
+    /// A plain button with no ARIA state. It is a trigger only if a closed
+    /// panel directly follows it.
+    implicit: bool,
 }
 
 struct ControlCandidate {
@@ -500,6 +504,7 @@ struct CanvasCandidate {
 }
 
 struct AnalyzerState<'a> {
+    stylesheet: &'a StaticStylesheet,
     id_counts: HashMap<&'a str, usize>,
     unique_id_to_node: HashMap<&'a str, NodeId>,
     aria_labelledby_panels: HashMap<&'a str, Vec<NodeId>>,
@@ -527,6 +532,9 @@ struct WalkContext {
     nearest_hidden_ancestor: Option<NodeId>,
     in_boilerplate: bool,
     in_form: bool,
+    /// Inside a form that starts within the content landmark. A form that
+    /// wraps the whole page, as server-side frameworks emit, does not count.
+    in_content_form: bool,
     in_radio: bool,
     ancestor_hard_excluded: bool,
     in_link: bool,
@@ -540,6 +548,7 @@ pub(crate) fn plan_disclosures_and_gates(
     mode: ExtractionScope,
     reveal: RevealPolicy,
     format: OutputFormat,
+    stylesheet: &StaticStylesheet,
 ) -> DisclosurePlan {
     if !matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
         return DisclosurePlan {
@@ -558,6 +567,7 @@ pub(crate) fn plan_disclosures_and_gates(
     };
 
     let mut state = AnalyzerState {
+        stylesheet,
         id_counts: HashMap::new(),
         unique_id_to_node: HashMap::new(),
         aria_labelledby_panels: HashMap::new(),
@@ -584,6 +594,7 @@ pub(crate) fn plan_disclosures_and_gates(
         nearest_hidden_ancestor: None,
         in_boilerplate: false,
         in_form: false,
+        in_content_form: false,
         in_radio: false,
         ancestor_hard_excluded: false,
         in_link: false,
@@ -1247,7 +1258,10 @@ fn resolve_disclosures(
         } else if state.nodes.get(&disc.node_id).is_some_and(|meta| {
             is_visible_in_landmark_control(meta, baseline_root_id, doc_has_landmark, &state.nodes)
         }) {
-            for panel in disclosure_neighbors(node, state).into_iter().flatten() {
+            for panel in disclosure_neighbors(node, state, disc.implicit)
+                .into_iter()
+                .flatten()
+            {
                 *owners.entry(panel).or_insert(0usize) += 1;
             }
         }
@@ -1270,19 +1284,27 @@ fn resolve_disclosures(
         let Some(c_node) = doc.tree.get(disc.node_id) else {
             continue;
         };
+        // An ordinary button is a trigger only for a closed panel right after it.
+        if disc.implicit
+            && disclosure_neighbors(c_node, state, true).is_none_or(|panels| panels.is_empty())
+        {
+            continue;
+        }
         let Some(label) = extract_bounded_visible_text(c_node, MAX_UI_GATE_LABEL_BYTES) else {
-            unresolved |= reveal;
+            unresolved |= reveal && !disc.implicit;
             continue;
         };
         let targets = resolve_disclosure_targets(
             c_node,
             c_meta,
-            baseline_root_id,
-            doc_has_landmark,
-            state,
+            scope,
             &ledger.claimed_panels,
             &reserved,
+            disc.implicit,
         );
+        if disc.implicit && targets.is_none() {
+            continue;
+        }
 
         let mut flush_group = false;
         if let Some(ref current) = pending_disclosures {
@@ -1318,7 +1340,12 @@ fn resolve_disclosures(
                         && pm.nearest_hidden_ancestor.is_none()
                         && complete_previews
                             .get_or_insert_with(|| {
-                                super::dom::surviving_preview_nodes(doc, mode, baseline_root_id)
+                                super::dom::surviving_preview_nodes(
+                                    doc,
+                                    mode,
+                                    baseline_root_id,
+                                    state.stylesheet,
+                                )
                             })
                             .contains(pid)
                 }) {
@@ -1795,7 +1822,16 @@ fn analyze_tree<'a>(
                     {
                         ElementVisibility::HardExcluded
                     } else {
-                        classify_element_visibility(el)
+                        match classify_element_visibility(el) {
+                            // A panel closed by the page's stylesheet is closed
+                            // just as one closed by an attribute is.
+                            ElementVisibility::Visible
+                                if state.stylesheet.structurally_hides(el) =>
+                            {
+                                ElementVisibility::StructuralDisclosureHidden
+                            }
+                            visibility => visibility,
+                        }
                     };
                     let saved_heading_state = if is_landmark {
                         let prev = (
@@ -1946,7 +1982,28 @@ fn analyze_tree<'a>(
                     let is_button_ctrl =
                         tag == "button" || role.is_some_and(|r| r.eq_ignore_ascii_case("button"));
                     if is_button_ctrl && !is_disabled {
-                        if el
+                        if tag == "button"
+                            && role.is_none()
+                            && !ctx.in_content_form
+                            && [
+                                "aria-expanded",
+                                "aria-controls",
+                                "aria-haspopup",
+                                "aria-pressed",
+                            ]
+                            .iter()
+                            .all(|name| el.attr(name).is_none())
+                            && el
+                                .attr("type")
+                                .is_none_or(|t| t.trim().eq_ignore_ascii_case("button"))
+                        {
+                            state.disclosure_buttons.push(DisclosureCandidate {
+                                node_id: node.id(),
+                                heading_level: state.current_heading_level,
+                                section_heading: state.current_section_heading.clone(),
+                                implicit: true,
+                            });
+                        } else if el
                             .attr("aria-expanded")
                             .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
                             && el.attr("aria-haspopup").is_none()
@@ -1970,6 +2027,7 @@ fn analyze_tree<'a>(
                                 node_id: node.id(),
                                 heading_level: state.current_heading_level,
                                 section_heading: state.current_section_heading.clone(),
+                                implicit: false,
                             });
                         }
                         let is_submit = ctx.in_form
@@ -2008,6 +2066,7 @@ fn analyze_tree<'a>(
                         nearest_hidden_ancestor: child_hidden_ancestor,
                         in_boilerplate: ctx.in_boilerplate || is_bp_el,
                         in_form: ctx.in_form || tag == "form",
+                        in_content_form: (ctx.in_content_form && !is_landmark) || tag == "form",
                         in_radio: ctx.in_radio || role == Some("radio"),
                         ancestor_hard_excluded: ctx.ancestor_hard_excluded
                             || visibility == ElementVisibility::HardExcluded,
@@ -2199,7 +2258,71 @@ fn resolve_tab_panel(
     Some(candidate_id)
 }
 
-fn disclosure_neighbors(ctrl_node: NodeRef<'_>, state: &AnalyzerState<'_>) -> Option<Vec<NodeId>> {
+/// A button, or a bare wrapper that holds nothing but one.
+fn is_lone_button(node: NodeRef<'_>) -> bool {
+    let Some(el) = node.value().as_element() else {
+        return false;
+    };
+    if el.name() == "button" {
+        return true;
+    }
+    if !matches!(el.name(), "div" | "span") || el.attr("role").is_some() {
+        return false;
+    }
+    let mut buttons = 0usize;
+    node.children().all(|child| match child.value() {
+        Node::Text(text) => text.trim().is_empty(),
+        Node::Element(child) => {
+            buttons += 1;
+            child.name() == "button"
+        }
+        _ => true,
+    }) && buttons == 1
+}
+
+/// Which way a flat run of sibling buttons and closed blocks pairs up.
+/// `Some(true)`: the run opens with a button and ends with a block, so each
+/// button owns the block after it. `Some(false)`: the reverse. `None`: the
+/// run does not say, as with a single block between two buttons.
+fn flat_run_pairs_forward(
+    anchor: NodeRef<'_>,
+    closed: impl Fn(&NodeRef<'_>) -> bool,
+) -> Option<bool> {
+    // true = button, false = closed block; a run alternates between them.
+    let end_of_run = |siblings: &mut dyn Iterator<Item = NodeRef<'_>>| {
+        let mut end = true;
+        for sibling in siblings.filter(|n| n.value().is_element()) {
+            let kind = if closed(&sibling) {
+                false
+            } else if is_lone_button(sibling) {
+                true
+            } else {
+                break;
+            };
+            if kind == end {
+                break;
+            }
+            end = kind;
+        }
+        end
+    };
+    let first = end_of_run(&mut anchor.prev_siblings());
+    let last = end_of_run(&mut anchor.next_siblings());
+    match (first, last) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// Sibling panels a disclosure button with no `aria-controls` may own. An
+/// `implicit` button carries no ARIA state, so only a closed block directly
+/// after it counts.
+fn disclosure_neighbors(
+    ctrl_node: NodeRef<'_>,
+    state: &AnalyzerState<'_>,
+    implicit: bool,
+) -> Option<Vec<NodeId>> {
     // Ignore one presentational wrapper whose only content is the button.
     let parent = ctrl_node.parent()?;
     let el = parent.value().as_element()?;
@@ -2222,10 +2345,30 @@ fn disclosure_neighbors(ctrl_node: NodeRef<'_>, state: &AnalyzerState<'_>) -> Op
     {
         return None;
     }
-    // Never guess between two plausible adjacent panels.
+    let closed = |node: &NodeRef<'_>| {
+        node.value()
+            .as_element()
+            .is_some_and(|el| is_closed_block(el, state.stylesheet))
+    };
+    // Never guess between two plausible adjacent panels. A flat run of
+    // button, panel, button, panel pairs one way only, so there a closed
+    // block that belongs to the neighbouring button is not a candidate.
+    let pairs_forward = flat_run_pairs_forward(anchor, closed);
     let siblings = [
-        anchor.prev_siblings().find(|n| n.value().is_element()),
-        anchor.next_siblings().find(|n| n.value().is_element()),
+        anchor
+            .prev_siblings()
+            .find(|n| n.value().is_element())
+            .filter(|panel| !implicit && !(closed(panel) && pairs_forward == Some(true))),
+        anchor
+            .next_siblings()
+            .find(|n| n.value().is_element())
+            .filter(|panel| {
+                if implicit {
+                    pairs_forward == Some(true)
+                } else {
+                    !(closed(panel) && pairs_forward == Some(false))
+                }
+            }),
     ];
     Some(
         siblings
@@ -2245,12 +2388,20 @@ fn disclosure_neighbors(ctrl_node: NodeRef<'_>, state: &AnalyzerState<'_>) -> Op
                 {
                     return false;
                 }
-                if el.attr("hidden").is_some() || el.attr("inert").is_some() {
+                // Closed outright by CSS, a class or `hidden`: enough text to be a panel.
+                let closed_panel = closed(s)
+                    && !content_root
+                    && meta.structural_text_bytes >= 32
+                    && meta.visibility != ElementVisibility::HardExcluded;
+                if implicit {
+                    closed_panel
+                } else if el.attr("hidden").is_some() || el.attr("inert").is_some() {
                     !content_root && meta.structural_text_bytes >= 32
                 } else {
-                    meta.panel_style == PanelStyle::Collapsed
-                        && meta.structural_text_bytes > 0
-                        && !(el.name() == "section" && meta.heading_or_landmark)
+                    closed_panel
+                        || (meta.panel_style == PanelStyle::Collapsed
+                            && meta.structural_text_bytes > 0
+                            && !(el.name() == "section" && meta.heading_or_landmark))
                 }
             })
             .map(|s| s.id())
@@ -2261,19 +2412,24 @@ fn disclosure_neighbors(ctrl_node: NodeRef<'_>, state: &AnalyzerState<'_>) -> Op
 fn resolve_disclosure_targets(
     ctrl_node: NodeRef<'_>,
     ctrl_meta: &NodeAnalysis,
-    baseline_root_id: NodeId,
-    doc_has_landmark: bool,
-    state: &AnalyzerState<'_>,
+    scope: DisclosureScope<'_, '_>,
     claimed_panels: &HashSet<NodeId>,
     reserved: &HashSet<NodeId>,
+    implicit: bool,
 ) -> Option<Vec<NodeId>> {
+    let DisclosureScope {
+        state,
+        baseline_root_id,
+        doc_has_landmark,
+        ..
+    } = scope;
     let ctrl_el = ctrl_node.value().as_element()?;
     let candidates = if let Some(ids) = ctrl_el.attr("aria-controls") {
         ids.split_whitespace()
             .map(|tok| state.unique_id_to_node.get(tok).copied())
             .collect::<Option<Vec<_>>>()?
     } else {
-        let mut possible = disclosure_neighbors(ctrl_node, state)?.into_iter();
+        let mut possible = disclosure_neighbors(ctrl_node, state, implicit)?.into_iter();
         let panel = possible.next()?;
         if possible.next().is_some() || reserved.contains(&panel) {
             return None;
@@ -3012,4 +3168,270 @@ fn headings_in_a_panel_that_stays_hidden_do_not_deepen_the_revealed_ones() {
         ],
         "{content}"
     );
+}
+
+#[cfg(test)]
+fn gate_labels(doc: &crate::extract::ExtractedDocument) -> (Vec<&str>, Vec<&str>) {
+    let labels = |pick: fn(&UiGateDescriptor) -> &Vec<String>| {
+        doc.ui_gates
+            .iter()
+            .flat_map(pick)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    };
+    (
+        labels(|gate| &gate.in_dom_labels),
+        labels(|gate| &gate.unmounted_labels),
+    )
+}
+
+#[cfg(test)]
+fn styled_page(style: &str, visible_words: usize, body: &str) -> String {
+    format!(
+        "<html><head><title>Borrowing</title><style>{style}</style></head><body><main>\
+         <h1>Borrowing</h1><p>{}</p><div class=wrap>{body}</div></main></body></html>",
+        "visible ".repeat(visible_words)
+    )
+}
+
+#[test]
+fn a_plain_button_owns_the_closed_block_right_after_it() {
+    for (style, attrs) in [
+        (".body { display: none }", "class=body"),
+        (".body { visibility: hidden }", "class=body"),
+        (".body { max-height: 0; overflow: hidden }", "class=body"),
+        (
+            ".body { display: none } @media (min-width: 99999px) { .body { display: block } }",
+            "class=body",
+        ),
+        ("", "style='display:none'"),
+        ("", "hidden"),
+        ("", "class=hidden"),
+    ] {
+        let folds = format!(
+            "<button class=fold>Renew a loan</button>\
+             <div {attrs}><p>RENEW-TEXT the renewal steps set out in full for readers.</p></div>\
+             <button class=fold type=button>Reserve a title</button>\
+             <div {attrs}><p>RESERVE-TEXT the reservation steps set out in full for readers.</p></div>"
+        );
+        let html = styled_page(style, 200, &folds);
+
+        let doc = extract_default(&html);
+        assert!(!doc.content.contains("-TEXT"), "{style} {attrs}");
+        assert_eq!(
+            gate_labels(&doc),
+            (vec!["Renew a loan", "Reserve a title"], vec![]),
+            "{style} {attrs}"
+        );
+
+        let revealed = extract_revealing(&html, RevealPolicy::Disclosures);
+        for expected in [
+            "Disclosure: Renew a loan",
+            "RENEW-TEXT",
+            "Disclosure: Reserve a title",
+            "RESERVE-TEXT",
+        ] {
+            assert!(revealed.contains(expected), "{style} {attrs} {expected}");
+        }
+        assert!(!extract_revealing(&html, RevealPolicy::None).contains("-TEXT"));
+
+        // Hidden text that outweighs the visible text is revealed by default.
+        let dominant = extract_default(&styled_page(style, 5, &folds.repeat(4)));
+        assert!(dominant.content.contains("RENEW-TEXT"), "{style} {attrs}");
+        assert!(dominant.ui_gates.is_empty(), "{style} {attrs}");
+    }
+}
+
+#[test]
+fn a_plain_button_is_not_a_trigger_without_a_closed_block_after_it() {
+    let hidden = "<p>SECRET-TEXT a block that stays out of the output in every mode.</p>";
+    for (style, body, kept) in [
+        // The block after the button is open.
+        (
+            "",
+            "<button>Print</button><div><p>SHOWN-TEXT opening hours for every branch.</p></div>"
+                .to_owned(),
+            true,
+        ),
+        // `aria-hidden` alone does not close a block.
+        (
+            "",
+            format!("<button>Share</button><div aria-hidden=true>{hidden}</div>"),
+            false,
+        ),
+        // The closed block comes before the button, or is not adjacent.
+        (
+            ".body { display: none }",
+            format!("<div class=body>{hidden}</div><button>Close</button>"),
+            false,
+        ),
+        (
+            ".body { display: none }",
+            format!(
+                "<button>Open</button><p>A note between them.</p><div class=body>{hidden}</div>"
+            ),
+            false,
+        ),
+        // Too little text to be a panel.
+        (
+            ".body { display: none }",
+            "<button>Open</button><div class=body>SECRET-TEXT</div>".to_owned(),
+            false,
+        ),
+        // Buttons that do something else.
+        (
+            ".body { display: none }",
+            format!("<form><button>Send</button><div class=body>{hidden}</div></form>"),
+            false,
+        ),
+        (
+            ".body { display: none }",
+            format!("<button type=submit>Send</button><div class=body>{hidden}</div>"),
+            false,
+        ),
+        (
+            ".body { display: none }",
+            format!("<button aria-pressed=false>Mute</button><div class=body>{hidden}</div>"),
+            false,
+        ),
+        (
+            ".body { display: none }",
+            format!("<button disabled>Open</button><div class=body>{hidden}</div>"),
+            false,
+        ),
+        // Cloaked rather than closed: never a panel, never revealed.
+        (
+            ".body { opacity: 0 }",
+            format!("<button>Open</button><div class=body>{hidden}</div>"),
+            false,
+        ),
+        (
+            ".body { position: absolute; left: -9999px }",
+            format!("<button>Open</button><div class=body>{hidden}</div>"),
+            false,
+        ),
+    ] {
+        let html = styled_page(style, 60, &body);
+        let doc = extract_default(&html);
+        assert!(doc.ui_gates.is_empty(), "{body}: {:?}", doc.ui_gates);
+        assert_eq!(doc.content.contains("SHOWN-TEXT"), kept, "{body}");
+        for reveal in [
+            RevealPolicy::Auto,
+            RevealPolicy::Disclosures,
+            RevealPolicy::All,
+        ] {
+            let content = extract_revealing(&html, reveal);
+            assert!(!content.contains("SECRET-TEXT"), "{body} {reveal:?}");
+            assert!(!content.contains("Disclosure:"), "{body} {reveal:?}");
+        }
+    }
+    // A form that wraps the whole page is not the button's form.
+    let wrapped = format!(
+        "<html><head><style>.body {{ display: none }}</style></head><body><form><main><h1>Borrowing</h1>\
+         <p>{}</p><div><button>Renew a loan</button><div class=body>\
+         <p>RENEW-TEXT the renewal steps set out in full for readers.</p></div></div></main></form></body></html>",
+        "visible ".repeat(60)
+    );
+    assert_eq!(
+        gate_labels(&extract_default(&wrapped)),
+        (vec!["Renew a loan"], vec![])
+    );
+    assert!(extract_revealing(&wrapped, RevealPolicy::Disclosures).contains("RENEW-TEXT"));
+
+    // Directly inside the content root there is no wrapper to tie the two together.
+    let html = format!(
+        "<html><head><style>.body {{ display: none }}</style></head><body><main><h1>Borrowing</h1>\
+         <p>{}</p><button>Open</button><div class=body>{hidden}</div></main></body></html>",
+        "visible ".repeat(60)
+    );
+    assert!(extract_default(&html).ui_gates.is_empty());
+    assert!(!extract_revealing(&html, RevealPolicy::All).contains("SECRET-TEXT"));
+}
+
+#[test]
+fn a_flat_run_of_buttons_and_closed_panels_pairs_each_button_with_the_panel_after_it() {
+    let answers = [
+        "FIRST-ANSWER the car park is behind the main building.",
+        "SECOND-ANSWER the cafe serves hot food until three.",
+    ];
+    let html = styled_page(
+        "",
+        120,
+        &format!(
+            "<button aria-expanded=false>Where do I park?</button><div hidden><p>{}</p></div>\
+             <button aria-expanded=false>Is there a cafe?</button><div hidden><p>{}</p></div>",
+            answers[0], answers[1]
+        ),
+    );
+    let doc = extract_default(&html);
+    assert_eq!(
+        gate_labels(&doc),
+        (vec!["Where do I park?", "Is there a cafe?"], vec![])
+    );
+    let revealed = extract_revealing(&html, RevealPolicy::Disclosures);
+    let first = revealed.find("FIRST-ANSWER").expect("first answer");
+    let second = revealed.find("SECOND-ANSWER").expect("second answer");
+    assert!(revealed.find("Disclosure: Where do I park?").unwrap() < first);
+    assert!(revealed[first..]
+        .find("Disclosure: Is there a cafe?")
+        .is_some());
+    assert!(first < second);
+
+    // A closed block before the button is still its panel when no other button owns it.
+    let read_more = styled_page(
+        "",
+        120,
+        "<div hidden><p>MORE-TEXT the rest of the notice continues here.</p></div>\
+         <button aria-expanded=false>Read more</button>",
+    );
+    assert!(extract_revealing(&read_more, RevealPolicy::Disclosures).contains("MORE-TEXT"));
+
+    // Two closed blocks with no button between them remain a guess, so neither is taken.
+    let ambiguous = styled_page(
+        "",
+        120,
+        "<div hidden><p>BEFORE-TEXT one closed block of reasonable length.</p></div>\
+         <button aria-expanded=false>Toggle</button>\
+         <div hidden><p>AFTER-TEXT another closed block of reasonable length.</p></div>",
+    );
+    let doc = extract_default(&ambiguous);
+    assert_eq!(gate_labels(&doc), (vec![], vec!["Toggle"]));
+}
+
+#[test]
+fn panels_closed_by_the_stylesheet_are_gated_and_revealed_like_any_closed_panel() {
+    let faq = styled_page(
+        ".answer--closed { display: none }",
+        200,
+        "<div class=item><h3><button aria-expanded=true aria-controls=a1>Who can join?</button></h3>\
+         <div class=answer id=a1><p>OPEN-ANSWER anyone who lives in the county can join.</p></div></div>\
+         <div class=item><h3><button aria-expanded=false aria-controls=a2>How long does a card last?</button></h3>\
+         <div class='answer answer--closed' id=a2><p>CLOSED-ANSWER a card lasts three years.</p></div></div>",
+    );
+    let doc = extract_default(&faq);
+    assert!(doc.content.contains("OPEN-ANSWER"));
+    assert!(!doc.content.contains("CLOSED-ANSWER"));
+    assert_eq!(
+        gate_labels(&doc),
+        (vec!["How long does a card last?"], vec![])
+    );
+    let revealed = extract_revealing(&faq, RevealPolicy::Disclosures);
+    assert!(revealed.contains("Disclosure: How long does a card last?"));
+    assert!(revealed.contains("CLOSED-ANSWER"));
+
+    let tabs = styled_page(
+        ".pane { display: none } .pane.is-active { display: block }",
+        200,
+        "<div role=tablist><button role=tab aria-selected=true aria-controls=t1>Adults</button>\
+         <button role=tab aria-selected=false aria-controls=t2>Children</button></div>\
+         <div role=tabpanel id=t1 class='pane is-active'><p>ADULT-PANEL twenty items at a time.</p></div>\
+         <div role=tabpanel id=t2 class=pane><p>CHILD-PANEL ten items at a time.</p></div>",
+    );
+    let doc = extract_default(&tabs);
+    assert!(doc.content.contains("ADULT-PANEL"));
+    assert!(!doc.content.contains("CHILD-PANEL"));
+    assert_eq!(gate_labels(&doc), (vec!["Children"], vec![]));
+    let revealed = extract_revealing(&tabs, RevealPolicy::Tabs);
+    assert!(revealed.contains("Tab: Children"));
+    assert!(revealed.contains("CHILD-PANEL"));
 }

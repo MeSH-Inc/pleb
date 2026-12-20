@@ -498,6 +498,17 @@ pub(super) fn element_visibility(el: &Element, inherit_font: bool) -> ElementVis
     ElementVisibility::Visible
 }
 
+/// Whether CSS, a hiding class or the `hidden` attribute closes the element.
+/// `aria-hidden` alone only keeps it from assistive technology.
+pub(crate) fn is_closed_block(el: &Element, stylesheet: &StaticStylesheet) -> bool {
+    el.attr("hidden").is_some()
+        || stylesheet.structurally_hides(el)
+        || el.attr("style").is_some_and(|style| {
+            style_visibility(el, style, false) == ElementVisibility::StructuralDisclosureHidden
+        })
+        || (el.attr("class").is_some_and(has_disclosure_hidden_class) && !warning_class(el))
+}
+
 pub(crate) fn is_element_hidden_or_inert(el: &Element) -> bool {
     classify_element_visibility(el) != ElementVisibility::Visible
 }
@@ -1301,7 +1312,7 @@ fn compare_px(left: f32, op: &str, right: f32) -> Option<bool> {
 /// conditional `@`-rules (`@supports`, `@container`, `@layer`, `@keyframes`, etc.), pseudo-class
 /// selectors, attribute selectors, combinators, and bare tag selectors are skipped.
 #[derive(Default)]
-pub(super) struct StaticStylesheet {
+pub(crate) struct StaticStylesheet {
     rules: Vec<StyleRule>,
     by_class: HashMap<String, Vec<usize>>,
     by_id: HashMap<String, Vec<usize>>,
@@ -1363,7 +1374,16 @@ fn strip_css_comments(input: &str, budget: &mut usize) -> String {
 }
 
 impl StaticStylesheet {
-    pub(super) fn from_doc(doc: &Html) -> Self {
+    /// The sheet for a scope that removes hidden content; empty for full scope, which keeps it.
+    pub(crate) fn for_scope(doc: &Html, mode: ExtractionScope) -> Self {
+        if matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
+            Self::from_doc(doc)
+        } else {
+            Self::default()
+        }
+    }
+
+    fn from_doc(doc: &Html) -> Self {
         let mut sheet = Self::default();
         let mut budget = MAX_STYLE_TOTAL_BYTES;
         let mut order = 0usize;
@@ -1497,6 +1517,12 @@ impl StaticStylesheet {
                 *order += 1;
             }
         }
+    }
+
+    /// Whether the sheet takes the element out of the page the way a closed
+    /// panel is (`display: none`, `visibility: hidden`, a clipped zero height).
+    pub(crate) fn structurally_hides(&self, el: &Element) -> bool {
+        self.classify_element(el, false) == Some(ElementVisibility::StructuralDisclosureHidden)
     }
 
     pub(super) fn classify_element(

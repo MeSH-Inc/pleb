@@ -1,0 +1,79 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://library.example.org/ashcombe/borrowing","content_type":"text/html; charset=utf-8","expected_title":"Borrowing - Ashcombe County Library","variants":[{"name":"default_md","expected_substrings":["# Borrowing from the library","## Loan periods","Books and audiobooks go out for three weeks","## Charges","## How do I","## Membership questions","Anyone who lives, works or studies in Ashcombe County can join","## Visiting","The central branch opens at nine on weekdays"],"forbidden_substrings":["FOLD-RENEW","FOLD-RESERVE","FOLD-LOST","FAQ-CARD-LIFE","FAQ-CHILDREN","Disclosure:"],"expected_ui_gates":[{"kind":"disclosure","presence":"in_dom","in_dom_labels":["Renew a loan","Reserve a title","Report a lost item"]},{"kind":"disclosure","presence":"in_dom","in_dom_labels":["How long does a card last?"]},{"kind":"disclosure","presence":"in_dom","in_dom_labels":["Can children have their own card?"]}],"expected_ui_gate_count":3,"minimum_output_bytes":1500},{"name":"reveal_disclosures","reveal":"disclosures","expected_substrings":["## How do I","Disclosure: Renew a loan","FOLD-RENEW","Disclosure: Reserve a title","FOLD-RESERVE","Disclosure: Report a lost item","FOLD-LOST","## Membership questions","Anyone who lives, works or studies in Ashcombe County can join","Disclosure: How long does a card last?","FAQ-CARD-LIFE","Disclosure: Can children have their own card?","FAQ-CHILDREN","The central branch opens at nine on weekdays"],"forbidden_substrings":["Disclosure: Print this page","Disclosure: Who can join?"],"expected_ui_gate_count":0},{"name":"reveal_none","reveal":"none","expected_substrings":["Books and audiobooks go out for three weeks","The central branch opens at nine on weekdays"],"forbidden_substrings":["FOLD-RENEW","FAQ-CARD-LIFE","Disclosure:"],"expected_ui_gate_count":3},{"name":"default_text","format":"text","expected_substrings":["Borrowing from the library","Books and audiobooks go out for three weeks","The central branch opens at nine on weekdays"],"forbidden_substrings":["FOLD-RENEW","FOLD-RESERVE","FOLD-LOST","FAQ-CARD-LIFE","FAQ-CHILDREN"],"expected_ui_gate_count":3}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Borrowing - Ashcombe County Library</title>
+<style>
+.fold { background-color: #eee; color: #333; cursor: pointer; padding: 18px; width: 100%; border: none; text-align: left; font-size: 15px; }
+.fold:hover, .fold.open { background-color: #ccc; }
+.fold-body { padding: 0 18px; display: none; overflow: hidden; background-color: white; }
+.faq-answer--closed { display: none; }
+.hours { padding: 12px; border: 1px solid #ccc; }
+</style>
+</head>
+<body>
+<header>
+<nav><a href="/ashcombe/">Ashcombe County Library</a> <a href="/ashcombe/borrowing">Borrowing</a> <a href="/ashcombe/branches">Branches</a></nav>
+</header>
+<main>
+<h1>Borrowing from the library</h1>
+<p>A library card lets you borrow from any of the eleven branches in the county and return items to whichever branch is nearest. Cards are free. You can have twenty items on loan at one time, of which no more than six may be films or music, and you can keep a further ten titles on reserve.</p>
+
+<h2>Loan periods</h2>
+<p>Books and audiobooks go out for three weeks. Films, music and magazines go out for one week. Items from the local history collection are for use in the reading room at the central branch and cannot be taken home. A loan ends at closing time on the due date, and the due date is printed on the receipt and shown in your online account.</p>
+<p>Loans renew themselves up to three times unless another reader is waiting for the item. When a loan cannot be renewed we send a reminder by email three days before it is due, so that you have time to bring it back or to ask at the desk for a short extension.</p>
+
+<h2>Charges</h2>
+<p>The library does not charge for late returns. An item that is more than six weeks overdue is treated as lost, and its replacement cost is added to your account until the item comes back. Printing costs ten cents a page in black and white. Requests from libraries outside the county carry the postage charged by the lending library.</p>
+
+<h2>How do I</h2>
+<div class="folds">
+<button class="fold">Renew a loan</button>
+<div class="fold-body">
+<p>FOLD-RENEW Sign in to your account, open the list of loans and choose the items to renew. You can also renew at any self-service kiosk by scanning your card, or by telephone during opening hours.</p>
+</div>
+<button class="fold">Reserve a title</button>
+<div class="fold-body">
+<p>FOLD-RESERVE Search the catalogue, open the title and choose a branch to collect it from. We hold a reserved item on the collection shelf for seven days after telling you it has arrived.</p>
+</div>
+<button class="fold">Report a lost item</button>
+<div class="fold-body">
+<p>FOLD-LOST Tell staff at any branch or send a message from your account. If the item turns up within a year, bring it back with the receipt and the replacement cost is refunded.</p>
+</div>
+</div>
+
+<h2>Membership questions</h2>
+<div class="faq-item">
+<div class="faq-question"><h3><button type="button" class="faq-button active" id="faq-button-1" aria-expanded="true" aria-controls="faq-answer-1">Who can join?</button></h3></div>
+<div class="faq-answer" role="region" aria-labelledby="faq-button-1" id="faq-answer-1"><p>Anyone who lives, works or studies in Ashcombe County can join. Bring proof of your address to any branch, or apply online and collect the card within thirty days.</p></div>
+</div>
+<div class="faq-item">
+<div class="faq-question"><h3><button type="button" class="faq-button" id="faq-button-2" aria-expanded="false" aria-controls="faq-answer-2">How long does a card last?</button></h3></div>
+<div class="faq-answer faq-answer--closed" role="region" aria-labelledby="faq-button-2" id="faq-answer-2"><p>FAQ-CARD-LIFE A card lasts three years. We write to you a month before it runs out, and renewing it takes a minute at any desk.</p></div>
+</div>
+<div class="faq-item">
+<div class="faq-question"><h3><button type="button" class="faq-button" id="faq-button-3" aria-expanded="false" aria-controls="faq-answer-3">Can children have their own card?</button></h3></div>
+<div class="faq-answer faq-answer--closed" role="region" aria-labelledby="faq-button-3" id="faq-answer-3"><p>FAQ-CHILDREN Yes. A parent or guardian signs the form for anyone under sixteen, and a child's card can borrow from every part of the collection except films rated for adults.</p></div>
+</div>
+
+<h2>Visiting</h2>
+<button class="print-button" type="button">Print this page</button>
+<div class="hours">
+<p>The central branch opens at nine on weekdays and at ten on Saturdays. Every branch has step-free access, a quiet study room and free wireless internet.</p>
+</div>
+</main>
+<footer>
+<p>Ashcombe County Library is run by the county council.</p>
+</footer>
+<script>
+document.querySelectorAll(".fold").forEach(function (button) {
+  button.addEventListener("click", function () {
+    this.classList.toggle("open");
+    var body = this.nextElementSibling;
+    body.style.display = body.style.display === "block" ? "none" : "block";
+  });
+});
+</script>
+</body>
+</html>

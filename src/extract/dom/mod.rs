@@ -807,10 +807,13 @@ impl ParsedHtml {
         HashSet<NodeId>,
     ) {
         repair::repair_misplaced_content(doc);
-        let mut plan = plan_disclosures_and_gates(doc, mode, reveal, format);
+        // One reading of the page's styles decides both what counts as a closed
+        // panel and what is removed, so nothing is dropped that a gate cannot name.
+        let stylesheet = StaticStylesheet::for_scope(doc, mode);
+        let mut plan = plan_disclosures_and_gates(doc, mode, reveal, format, &stylesheet);
         let rescued_ids: HashSet<NodeId> = plan.rescued_panels.keys().copied().collect();
         let mut hints = RenderHints::default();
-        let metrics = prune_dom(doc, mode, &rescued_ids, &mut hints, page_url);
+        let metrics = prune_dom(doc, mode, &rescued_ids, &mut hints, page_url, &stylesheet);
 
         let doc_root_id = doc.root_element().id();
         let body_id = doc

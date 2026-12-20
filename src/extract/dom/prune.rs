@@ -885,6 +885,7 @@ pub(in crate::extract) fn surviving_preview_nodes(
     doc: &Html,
     mode: ExtractionScope,
     root: NodeId,
+    stylesheet: &StaticStylesheet,
 ) -> HashSet<NodeId> {
     let mut clean = doc.clone();
     prune_dom(
@@ -893,6 +894,7 @@ pub(in crate::extract) fn surviving_preview_nodes(
         &HashSet::new(),
         &mut RenderHints::default(),
         None,
+        stylesheet,
     );
     let Some(root) = clean.root_element().descendants().find(|n| n.id() == root) else {
         return HashSet::new();
@@ -1790,6 +1792,7 @@ pub(super) fn prune_dom(
     rescued_ids: &HashSet<NodeId>,
     hints: &mut RenderHints,
     page_url: Option<&Url>,
+    stylesheet: &StaticStylesheet,
 ) -> HashMap<NodeId, NodeMetrics> {
     let clean_or_article = matches!(mode, ExtractionScope::Clean | ExtractionScope::Article);
     let mut to_detach: Vec<NodeId> = Vec::new();
@@ -1808,11 +1811,6 @@ pub(super) fn prune_dom(
     let mut h1_desc_memo: HashMap<NodeId, bool> = HashMap::new();
     let mut tabs = Vec::new();
     let doc_root_id = doc.root_element().id();
-    let stylesheet = if clean_or_article {
-        StaticStylesheet::from_doc(doc)
-    } else {
-        StaticStylesheet::default()
-    };
 
     if let Some(root) = doc.tree.get(doc.root_element().id()) {
         let collapsed_ids = if clean_or_article {
