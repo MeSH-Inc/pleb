@@ -624,6 +624,7 @@ fn paints_text(el: &Element) -> bool {
 
 const MAX_STYLE_TOTAL_BYTES: usize = 128 * 1024;
 const MAX_STYLE_RULES: usize = 512;
+const MAX_MEDIA_NESTING: u8 = 4;
 const MAX_STYLE_SELECTORS_PER_RULE: usize = 16;
 const MAX_STYLE_DECL_BYTES: usize = 4096;
 
@@ -1115,11 +1116,190 @@ struct StyleRule {
     decls: Vec<(String, String, bool)>,
 }
 
+/// The screen the static stylesheet is read for: the size pleb's own browser renders at.
+const SCREEN_WIDTH_PX: f32 = 1920.0;
+const SCREEN_HEIGHT_PX: f32 = 1080.0;
+
+/// True when every part holds, false when one fails, `None` when the rest hold but one is undecided.
+fn all_hold(parts: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let mut undecided = false;
+    for part in parts {
+        match part {
+            Some(false) => return Some(false),
+            None => undecided = true,
+            Some(true) => {}
+        }
+    }
+    (!undecided).then_some(true)
+}
+
+fn any_holds(parts: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    all_hold(parts.map(|part| part.map(|held| !held))).map(|none_held| !none_held)
+}
+
+/// Split on `sep` where it sits outside every pair of parentheses.
+fn split_outside_parens<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
+    let (bytes, sep_bytes) = (s.as_bytes(), sep.as_bytes());
+    let mut parts = Vec::new();
+    let (mut depth, mut start, mut i) = (0usize, 0usize, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && bytes[i..].starts_with(sep_bytes) {
+            parts.push(&s[start..i]);
+            i += sep_bytes.len();
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Whether an `@media` prelude holds on that screen. `None` when it turns on a
+/// feature this reader does not model (hover, colour scheme, motion and so on).
+fn media_query_matches(prelude: &str) -> Option<bool> {
+    let prelude = prelude.to_ascii_lowercase();
+    let prelude = prelude
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    any_holds(
+        split_outside_parens(&prelude, ",")
+            .into_iter()
+            .map(|query| {
+                let query = query.trim();
+                match query.strip_prefix("not ") {
+                    Some(negated) => media_condition(negated).map(|held| !held),
+                    None => media_condition(query.strip_prefix("only ").unwrap_or(query)),
+                }
+            }),
+    )
+}
+
+fn media_condition(condition: &str) -> Option<bool> {
+    let alternatives = split_outside_parens(condition, " or ");
+    if alternatives.len() > 1 {
+        return any_holds(alternatives.into_iter().map(media_condition));
+    }
+    all_hold(
+        split_outside_parens(condition, " and ")
+            .into_iter()
+            .map(media_term),
+    )
+}
+
+fn media_term(term: &str) -> Option<bool> {
+    let term = term.trim();
+    let Some(inner) = term.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
+        return match term {
+            "" | "all" | "screen" => Some(true),
+            "print" | "speech" | "tty" | "tv" | "projection" | "handheld" | "braille"
+            | "embossed" | "aural" => Some(false),
+            _ => None,
+        };
+    };
+    let inner = inner.trim();
+    if let Some(negated) = inner.strip_prefix("not ") {
+        media_condition(negated).map(|held| !held)
+    } else if inner.starts_with('(') {
+        media_condition(inner)
+    } else {
+        media_feature(inner)
+    }
+}
+
+fn media_feature(feature: &str) -> Option<bool> {
+    if feature.contains(['<', '>', '=']) {
+        return media_range(feature);
+    }
+    let Some((name, value)) = feature.split_once(':') else {
+        return screen_dimension(feature.trim()).map(|size| size > 0.0);
+    };
+    let (name, value) = (name.trim(), value.trim());
+    if name == "orientation" {
+        let landscape = SCREEN_WIDTH_PX >= SCREEN_HEIGHT_PX;
+        return match value {
+            "landscape" => Some(landscape),
+            "portrait" => Some(!landscape),
+            _ => None,
+        };
+    }
+    let (op, name) = if let Some(name) = name.strip_prefix("min-") {
+        (">=", name)
+    } else if let Some(name) = name.strip_prefix("max-") {
+        ("<=", name)
+    } else {
+        ("=", name)
+    };
+    compare_px(screen_dimension(name)?, op, css_length_px(value)?)
+}
+
+/// Range syntax: `width >= 64rem`, `64rem <= width`, `400px <= width <= 700px`.
+fn media_range(feature: &str) -> Option<bool> {
+    let (mut operands, mut ops, mut rest) = (Vec::new(), Vec::new(), feature);
+    while let Some(at) = rest.find(['<', '>', '=']) {
+        operands.push(rest[..at].trim());
+        let len = 1 + usize::from(rest[at + 1..].starts_with('='));
+        ops.push(&rest[at..at + len]);
+        rest = &rest[at + len..];
+    }
+    operands.push(rest.trim());
+    all_hold(ops.iter().enumerate().map(|(i, op)| {
+        // One side names the screen dimension and the other is a length.
+        let (left, right) = (operands[i], operands[i + 1]);
+        match (screen_dimension(left), screen_dimension(right)) {
+            (Some(screen), None) => compare_px(screen, op, css_length_px(right)?),
+            (None, Some(screen)) => compare_px(css_length_px(left)?, op, screen),
+            _ => None,
+        }
+    }))
+}
+
+fn screen_dimension(name: &str) -> Option<f32> {
+    match name {
+        "width" | "device-width" => Some(SCREEN_WIDTH_PX),
+        "height" | "device-height" => Some(SCREEN_HEIGHT_PX),
+        _ => None,
+    }
+}
+
+fn css_length_px(value: &str) -> Option<f32> {
+    let unit_at = value
+        .find(|c: char| c.is_ascii_alphabetic() || c == '%')
+        .unwrap_or(value.len());
+    let number: f32 = value[..unit_at].trim().parse().ok()?;
+    let scale = match &value[unit_at..] {
+        "px" => 1.0,
+        "em" | "rem" => 16.0,
+        "" if number == 0.0 => 1.0,
+        _ => return None,
+    };
+    number.is_finite().then_some(number * scale)
+}
+
+fn compare_px(left: f32, op: &str, right: f32) -> Option<bool> {
+    match op {
+        "<" => Some(left < right),
+        "<=" => Some(left <= right),
+        ">" => Some(left > right),
+        ">=" => Some(left >= right),
+        "=" => Some(left == right),
+        _ => None,
+    }
+}
+
 /// Bounded, strictly static class/id stylesheet rule index extracted from active `<style>` blocks.
 ///
-/// Conditional `@`-rules (`@media`, `@supports`, `@container`, `@keyframes`, etc.), pseudo-class
-/// selectors, attribute selectors, combinators, and bare tag selectors are skipped to avoid false
-/// positives on print/responsive/interactive CSS.
+/// `@media` blocks whose condition holds on the screen above take part like any other rule, so a
+/// mobile-first sheet that hides an element and shows it again on wide screens reads as a desktop
+/// browser shows it. Blocks that do not hold, blocks that turn on an unmodelled feature, other
+/// conditional `@`-rules (`@supports`, `@container`, `@layer`, `@keyframes`, etc.), pseudo-class
+/// selectors, attribute selectors, combinators, and bare tag selectors are skipped.
 #[derive(Default)]
 pub(super) struct StaticStylesheet {
     rules: Vec<StyleRule>,
@@ -1211,12 +1391,12 @@ impl StaticStylesheet {
                 }
             }
             let cleaned = strip_css_comments(&raw, &mut budget);
-            sheet.parse_sheet(&cleaned, &mut order);
+            sheet.parse_sheet(&cleaned, &mut order, 0);
         }
         sheet
     }
 
-    fn parse_sheet(&mut self, css: &str, order: &mut usize) {
+    fn parse_sheet(&mut self, css: &str, order: &mut usize, media_nesting: u8) {
         let bytes = css.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() && self.rules.len() < MAX_STYLE_RULES {
@@ -1226,14 +1406,17 @@ impl StaticStylesheet {
             if i >= bytes.len() {
                 break;
             }
-            // Skip all top-level @-rules (@media print/responsive, @supports, @keyframes, etc.).
+            // Read `@media` blocks that hold on the screen; skip every other @-rule.
             if bytes[i] == b'@' {
+                let prelude_start = i;
                 while i < bytes.len() && bytes[i] != b'{' && bytes[i] != b';' {
                     i += 1;
                 }
                 if i < bytes.len() && bytes[i] == b';' {
                     i += 1;
                 } else if i < bytes.len() && bytes[i] == b'{' {
+                    let prelude = &css[prelude_start..i];
+                    let body_start = i + 1;
                     let mut depth = 1usize;
                     i += 1;
                     while i < bytes.len() && depth > 0 {
@@ -1243,6 +1426,13 @@ impl StaticStylesheet {
                             _ => {}
                         }
                         i += 1;
+                    }
+                    if depth == 0
+                        && media_nesting < MAX_MEDIA_NESTING
+                        && strip_prefix_ci(prelude, "@media")
+                            .is_some_and(|query| media_query_matches(query) == Some(true))
+                    {
+                        self.parse_sheet(&css[body_start..i - 1], order, media_nesting + 1);
                     }
                 }
                 continue;
@@ -1532,4 +1722,54 @@ pub(super) fn contains_word_prefix_ci(haystack: &str, needle: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod media_query_tests {
+    use super::media_query_matches;
+
+    #[test]
+    fn media_queries_are_decided_for_the_screen_pleb_renders_at() {
+        for (prelude, expected) in [
+            ("", Some(true)),
+            (" screen", Some(true)),
+            (" ALL", Some(true)),
+            (" print", Some(false)),
+            (" not print", Some(true)),
+            (" only screen and (min-width: 48em)", Some(true)),
+            ("(min-width:52.5rem)", Some(true)),
+            (" (max-width: 600px)", Some(false)),
+            (" (min-width: 99999px)", Some(false)),
+            (" (width >= 64rem)", Some(true)),
+            (" (width < 768px)", Some(false)),
+            (" (1920px = width)", Some(true)),
+            (" (400px <= width <= 3000px)", Some(true)),
+            (" (400px <= width <= 700px)", Some(false)),
+            (" (min-height: 1081px)", Some(false)),
+            (" (max-device-width: 480px)", Some(false)),
+            (" (orientation: landscape)", Some(true)),
+            (" (orientation: portrait)", Some(false)),
+            (" (width)", Some(true)),
+            (" print, (min-width: 1px)", Some(true)),
+            (" (min-width: 1px) and (max-width: 2px)", Some(false)),
+            (" (min-width: 1px) or (hover: hover)", Some(true)),
+            (" not (min-width: 1px)", Some(false)),
+            (" screen and (not (max-width: 600px))", Some(true)),
+            (" ((min-width: 1px) and (max-width: 99999px))", Some(true)),
+            // Undecided: the feature is not modelled, or the length has no fixed size.
+            (" (hover: hover)", None),
+            (" (prefers-reduced-motion: reduce)", None),
+            (" not (prefers-color-scheme: dark)", None),
+            (" (min-width: 50vw)", None),
+            (" (min-width: calc(1px + 1em))", None),
+            (" (width == 1920px)", None),
+            (" screen and (hover: hover)", None),
+            (" hologram", None),
+            // A part that fails settles it whatever an undecided part says.
+            (" print and (hover: hover)", Some(false)),
+            (" (hover: hover) and (max-width: 10px)", Some(false)),
+        ] {
+            assert_eq!(media_query_matches(prelude), expected, "{prelude:?}");
+        }
+    }
 }

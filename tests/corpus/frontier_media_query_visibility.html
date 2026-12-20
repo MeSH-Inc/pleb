@@ -1,0 +1,72 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://museum.example.org/wetherby/visit","content_type":"text/html; charset=utf-8","expected_title":"Plan your visit - Wetherby Hall Museum","variants":[{"name":"default_md","expected_substrings":["# Plan your visit","## Opening times","Tuesday to Friday","10:00 to 17:00","Saturday and Sunday","11:00 to 16:00","## Tickets","Adults pay 12 credits, and children under sixteen enter free.","Screen text stays where a rule only applies off screen.","## Getting here"],"forbidden_substrings":["MOBILE-ONLY","PRINT-ONLY","NARROW-ONLY","TRAP-WIDE","TRAP-FEATURE","RANGE-HIDDEN"],"minimum_output_bytes":700},{"name":"default_text","format":"text","expected_substrings":["Plan your visit","Tuesday to Friday","Adults pay 12 credits, and children under sixteen enter free."],"forbidden_substrings":["MOBILE-ONLY","PRINT-ONLY","NARROW-ONLY","TRAP-WIDE","TRAP-FEATURE","RANGE-HIDDEN"]}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Plan your visit - Wetherby Hall Museum</title>
+<style>
+/* Mobile first: hidden by default, shown from tablet width up. */
+.desktop-table { display: none; }
+@media (min-width: 52.5rem) { .desktop-table { display: block; } }
+
+/* Atomic classes: one hides, another on the same element shows it on wide screens. */
+._hide { display: none; }
+@media (width >= 64rem) { ._lg-contents { display: contents; } }
+
+/* Shown by default, hidden on wide screens. */
+.mobile-summary { display: block; }
+@media screen and (min-width: 48em) { .mobile-summary { display: none; } }
+
+.print-note { display: none; }
+@media print { .print-note { display: block; } }
+
+.narrow-only { display: none; }
+@media (max-width: 40rem) { .narrow-only { display: block; } }
+
+/* Neither of these conditions holds in a desktop browser. */
+.trap-wide { display: none; }
+@media (min-width: 99999px) { .trap-wide { display: block; } }
+.trap-feature { display: none; }
+@media (prefers-reduced-motion: reduce) { .trap-feature { display: block; } }
+
+@media not screen { .screen-text { display: none; } }
+@media (400px <= width <= 3000px) and (orientation: landscape) { .range-hide { display: none; } }
+</style>
+</head>
+<body>
+<header>
+<nav><a href="/wetherby/">Wetherby Hall Museum</a> <a href="/wetherby/visit">Visit</a> <a href="/wetherby/collection">Collection</a></nav>
+</header>
+<main>
+<h1>Plan your visit</h1>
+<p>Wetherby Hall Museum keeps the working rooms of a nineteenth century wool merchant, from the counting house to the dye cellar. Allow two hours for the house and another for the walled garden.</p>
+
+<h2>Opening times</h2>
+<p class="mobile-summary">MOBILE-ONLY summary of the opening times for narrow screens.</p>
+<div class="desktop-table">
+<table>
+<thead><tr><th>Days</th><th>Hours</th></tr></thead>
+<tbody>
+<tr><td>Tuesday to Friday</td><td>10:00 to 17:00</td></tr>
+<tr><td>Saturday and Sunday</td><td>11:00 to 16:00</td></tr>
+</tbody>
+</table>
+</div>
+<p class="narrow-only">NARROW-ONLY link to the opening times as a list.</p>
+<p class="print-note">PRINT-ONLY note about bringing this page with you.</p>
+
+<h2>Tickets</h2>
+<p>Adults pay <span class="_hide _lg-contents">12 credits, and</span> children under sixteen enter free. Tickets are sold at the gatehouse and last all day, so you can leave for lunch in the village and come back.</p>
+<p class="screen-text">Screen text stays where a rule only applies off screen.</p>
+<p class="trap-wide">TRAP-WIDE text shown only on a screen nobody has.</p>
+<p class="trap-feature">TRAP-FEATURE text shown only under a setting most visitors do not use.</p>
+<p class="range-hide">RANGE-HIDDEN text removed on every ordinary landscape screen.</p>
+
+<h2>Getting here</h2>
+<p>The museum is a ten minute walk from Wetherby Halt station. Follow the towpath signs to the mill bridge, then turn left at the weighbridge. There is no parking at the hall itself.</p>
+</main>
+<footer>
+<p>Wetherby Hall Museum is cared for by the Wetherby Heritage Society.</p>
+</footer>
+</body>
+</html>

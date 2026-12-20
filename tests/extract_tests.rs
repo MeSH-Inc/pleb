@@ -7883,3 +7883,86 @@ fn text_in_a_hidden_colour_and_media_hidden_another_way_are_still_removed() {
     assert!(doc.content.contains("Visible sentence beside it."));
     assert!(doc.content.contains("reopens the next working day"));
 }
+
+#[test]
+fn a_media_block_that_holds_on_a_desktop_screen_takes_part_in_the_cascade() {
+    let url = Url::parse("https://example.com/plans").unwrap();
+    let html = r#"<!doctype html><html><head><title>Plans - Example</title><style>
+        .wide-only { display: none; }
+        ._hide { display: none; }
+        .late { display: none; }
+        .nested { visibility: hidden; }
+        .compact { display: block; }
+        @MEDIA (min-width: 62em) { .wide-only { display: block; } }
+        @media (width >= 64rem) { ._show-wide { display: contents; } }
+        @media screen { @media (min-width: 1200px) { .nested { visibility: visible; } } }
+        @media (min-width: 992px) { .compact { display: none !important; } }
+        .late { display: block; }
+        </style></head><body><main>
+        <h1>Plans</h1>
+        <p>Every plan includes the shared calendar and the weekly summary by email.</p>
+        <div class="wide-only"><p>The comparison table lists storage for each plan.</p></div>
+        <p>Storage starts at <span class="_hide _show-wide">five gigabytes on</span> the free plan.</p>
+        <p class="nested">Nested rule text is shown on a wide screen.</p>
+        <p class="late">A later rule outside any block still shows this.</p>
+        <p class="compact">COMPACT-ONLY text for narrow screens.</p>
+        </main></body></html>"#;
+
+    let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    for shown in [
+        "The comparison table lists storage for each plan.",
+        "Storage starts at five gigabytes on the free plan.",
+        "Nested rule text is shown on a wide screen.",
+        "A later rule outside any block still shows this.",
+    ] {
+        assert!(
+            doc.content.contains(shown),
+            "missing {shown:?} in:\n{}",
+            doc.content
+        );
+    }
+    assert!(
+        !doc.content.contains("COMPACT-ONLY"),
+        "got:\n{}",
+        doc.content
+    );
+}
+
+#[test]
+fn a_media_block_that_cannot_hold_does_not_show_hidden_text() {
+    let url = Url::parse("https://example.com/terms").unwrap();
+    let deep = "@media screen { ".repeat(6) + ".deep { display: block; }" + &" }".repeat(6);
+    let html = format!(
+        r#"<!doctype html><html><head><title>Terms - Example</title><style>
+        .a, .b, .c, .d, .e, .deep {{ display: none; }}
+        @media (min-width: 99999px) {{ .a {{ display: block; }} }}
+        @media (prefers-reduced-motion: reduce) {{ .b {{ display: block; }} }}
+        @media print {{ .c {{ display: block; }} }}
+        @media (max-width: 600px) {{ @media screen {{ .d {{ display: block; }} }} }}
+        @supports (display: grid) {{ .e {{ display: block; }} }}
+        {deep}
+        @media (max-width: 600px) {{ .kept {{ display: none; }} }}
+        @media (hover: none) {{ .kept {{ display: none; }} }}
+        </style></head><body><main>
+        <h1>Terms</h1>
+        <p>These terms apply to every booking made through the box office.</p>
+        <p class="a">HIDDEN-NEVER-MATCHING-WIDTH</p>
+        <p class="b">HIDDEN-UNMODELLED-FEATURE</p>
+        <p class="c">HIDDEN-PRINT-ONLY</p>
+        <p class="d">HIDDEN-INSIDE-A-BLOCK-THAT-FAILS</p>
+        <p class="e">HIDDEN-SUPPORTS-BLOCK</p>
+        <p class="deep">HIDDEN-TOO-DEEPLY-NESTED</p>
+        <p class="kept">Refunds are paid to the card used for the booking.</p>
+        </main></body></html>"#
+    );
+
+    let doc = extract_document(&html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert!(
+        !doc.content.contains("HIDDEN-"),
+        "hidden text leaked:\n{}",
+        doc.content
+    );
+    assert!(doc
+        .content
+        .contains("Refunds are paid to the card used for the booking."));
+}
