@@ -860,6 +860,23 @@ pub fn eval_linux_seccomp_allowlist_for_test(filter_arch: u32, input_arch: u32, 
     eval_seccomp_bpf(&prog, input_arch, nr)
 }
 
+/// Classifies an errno returned by `prctl(PR_GET_SECCOMP, 0, 0, 0, 0)` prior to filter install.
+/// Linux returns `EINVAL` when `CONFIG_SECCOMP` is disabled or when an ISA translator (such as
+/// Rosetta for Linux running `x86_64` binaries on an `aarch64` kernel) refuses seccomp on the
+/// translated ABI, and `ENOSYS` when blocked by policy; both degrade cleanly to `DegradedEnosys`
+/// matching `probe_pdf_worker_sandbox_status`. All other errnos fail closed.
+#[doc(hidden)]
+pub fn classify_pr_get_seccomp_errno(errno: i32) -> Result<PdfSandboxPosture> {
+    if matches!(errno, libc::EINVAL | libc::ENOSYS) {
+        Ok(PdfSandboxPosture::DegradedEnosys)
+    } else {
+        bail!(
+            "prctl(PR_GET_SECCOMP) failed closed: {}",
+            std::io::Error::from_raw_os_error(errno)
+        );
+    }
+}
+
 /// Classifies an errno returned by `seccomp(SECCOMP_SET_MODE_FILTER, ...)`.
 /// `ENOSYS` degrades cleanly to `DegradedEnosys`; `EINVAL` and all other errors fail closed.
 #[doc(hidden)]
@@ -1057,6 +1074,13 @@ fn apply_linux_seccomp_allowlist() -> Result<PdfSandboxPosture> {
     };
 
     unsafe {
+        if libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(code) => classify_pr_get_seccomp_errno(code),
+                None => bail!("prctl(PR_GET_SECCOMP) failed closed: {err}"),
+            };
+        }
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
             let err = std::io::Error::last_os_error();
             return match err.raw_os_error() {
@@ -1169,7 +1193,7 @@ pub fn probe_pdf_worker_sandbox_status() -> PdfSandboxStatus {
                 posture: PdfSandboxPosture::DegradedEnosys,
                 kernel_enforced: false,
                 rlimits_enforced: true,
-                detail: "Linux kernel lacks CONFIG_SECCOMP; degraded to Layer 1 POSIX containment (chdir /, FD closure, zero rlimits)".to_string(),
+                detail: "Linux kernel or runtime lacks seccomp support (PR_GET_SECCOMP unavailable); degraded to Layer 1 POSIX containment (chdir /, FD closure, zero rlimits)".to_string(),
             };
         }
         // Non-mutating probe with a NULL filter pointer: returns EACCES/EFAULT when
@@ -2172,6 +2196,22 @@ mod tests {
             assert!(
                 classify_seccomp_install_errno(fatal).is_err(),
                 "errno {fatal} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn pr_get_seccomp_errno_degrades_on_einval_or_enosys_and_fails_closed_otherwise() {
+        for unavailable in [libc::EINVAL, libc::ENOSYS] {
+            assert_eq!(
+                classify_pr_get_seccomp_errno(unavailable).unwrap(),
+                PdfSandboxPosture::DegradedEnosys
+            );
+        }
+        for fatal in [libc::EPERM, libc::EACCES, libc::EFAULT] {
+            assert!(
+                classify_pr_get_seccomp_errno(fatal).is_err(),
+                "PR_GET_SECCOMP errno {fatal} must fail closed"
             );
         }
     }
