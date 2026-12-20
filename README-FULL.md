@@ -851,6 +851,7 @@ On non-JSON fetches, `pleb` prints `Sections (...): ...` on `stderr` for large M
 | `UI-Gated: ... in DOM (pass --render cronet --reveal tabs)` | Stay in `pleb`: re-run with the suggested `--reveal` value (`tabs`, `disclosures`, or `all`) plus `--focus` or `--section`. |
 | `UI-Gated: ... unmounted` or `visual canvas` / `modal` | Re-run with `--reveal tabs\|disclosures\|all` / `--scroll <0..=20>` inside `pleb` for unmounted tabs/disclosures or lazy lists; use Playwright / interactive browser subagent for `visual canvas`, `modal`, or login flows. |
 | `warning` beginning `no body text was extracted` | The page has at least `200` bytes of text and none of it reached a `clean` or `article` extraction. Re-run with `--render cef` if scripts build the content, or with `--scope full` to read the pruned text. |
+| `warning` containing `bytes of text that the page keeps hidden were left out` | The content area holds at least `400` non-whitespace bytes that the page closes with CSS, a hiding class or `hidden`, and that no `ui_gates` entry names. `--reveal` cannot reach it. Re-run with `--scope full` if the answer may be in an overlay, a wizard step or another state of the page. |
 | Returning from Playwright with dense post-interaction DOM | Pipe `page.content()` to `pleb extract --url <url> --reveal tabs --focus "<query>"`, or snapshot the open tab via `pleb fetch --render cdp --cdp-url ws://127.0.0.1:<port>/devtools/page/<id> --no-navigate --focus "<query>"`. |
 
 ### `pleb extract`

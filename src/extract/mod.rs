@@ -1332,11 +1332,16 @@ fn extract_document_parsed_inner(
         sanitize_title_field(&mut title);
     }
 
-    let (raw_content, resources, ui_gates, reveal_capped) = match options.format {
+    let (raw_content, resources, ui_gates, gate_notes) = match options.format {
         OutputFormat::Html => {
             let (resources, ui_gates) =
                 doc.extract_resources_and_gates(options.scope, OutputFormat::Html, &effective_base);
-            (body.to_string(), resources, ui_gates, false)
+            (
+                body.to_string(),
+                resources,
+                ui_gates,
+                ui_gates::GateNotes::default(),
+            )
         }
         OutputFormat::Text => {
             doc.into_plain_text_with_gates(options.scope, options.reveal, Some(&effective_base))
@@ -1346,7 +1351,7 @@ fn extract_document_parsed_inner(
             if strip_concealed {
                 sanitize_title_field(&mut masthead);
             }
-            let (md, resources, ui_gates, reveal_capped) = doc.into_markdown_with_gates(
+            let (md, resources, ui_gates, gate_notes) = doc.into_markdown_with_gates(
                 options.scope,
                 options.reveal,
                 &effective_base,
@@ -1383,7 +1388,7 @@ fn extract_document_parsed_inner(
                 _ if trimmed_md.len() == md.len() => md,
                 _ => trimmed_md.to_string(),
             };
-            (raw_content, resources, ui_gates, reveal_capped)
+            (raw_content, resources, ui_gates, gate_notes)
         }
     };
     let warning = if meta.is_paid_content
@@ -1397,6 +1402,13 @@ fn extract_document_parsed_inner(
     } else {
         no_body_text_warning(body, &raw_content, title.as_deref(), options)
     };
+    let warning = match (
+        warning,
+        withheld_hidden_text_warning(gate_notes.withheld_hidden_bytes),
+    ) {
+        (Some(first), Some(hidden)) => Some(format!("{first}; {hidden}")),
+        (first, hidden) => first.or(hidden),
+    };
     Ok(ExtractedDocument {
         title,
         author: meta.author,
@@ -1405,7 +1417,7 @@ fn extract_document_parsed_inner(
         warning,
         resources,
         ui_gates,
-        completeness: if reveal_capped {
+        completeness: if gate_notes.reveal_capped {
             CompletenessFlags::REVEAL_CAPPED
         } else {
             CompletenessFlags::empty()
@@ -1509,6 +1521,21 @@ fn no_body_text_warning(
          navigation, boilerplate or hidden — try --render cef (render=cef) if scripts build \
          the content, or --scope full (scope=full) to keep the pruned text"
     ))
+}
+
+/// Hidden text below this size is not worth a warning: icon labels, a
+/// dismissed notice, a form's error line. It is the floor `--reveal auto` uses.
+const WITHHELD_HIDDEN_WARNING_BYTES: usize = 400;
+
+/// Tell the reader about text the page keeps hidden that no gate names, so
+/// its absence is not mistaken for the page not saying it.
+fn withheld_hidden_text_warning(bytes: usize) -> Option<String> {
+    (bytes >= WITHHELD_HIDDEN_WARNING_BYTES).then(|| {
+        format!(
+            "{bytes} bytes of text that the page keeps hidden were left out and --reveal \
+             (reveal) cannot reach them — use --scope full (scope=full) to include hidden text"
+        )
+    })
 }
 
 /// Whether an extraction is empty or is one line that only names the page.

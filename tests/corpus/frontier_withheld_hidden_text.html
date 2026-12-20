@@ -1,0 +1,40 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://shop.example.com/help/returns","content_type":"text/html; charset=utf-8","expected_title":"Returns - Harrowgate Outdoor","variants":[{"name":"default_md","expected_substrings":["# Returns","You can return most items within thirty days of delivery","## How to send an item back","## When refunds arrive","Refunds go back to the card or account you paid with"],"forbidden_substrings":["OVERLAY-FAULTY","OVERLAY-EXCHANGE","OVERLAY-GIFT","TOOLTIP-TEXT"],"expected_warning":"bytes of text that the page keeps hidden were left out","expected_ui_gate_count":0,"minimum_output_bytes":500},{"name":"full_scope","scope":"full","expected_substrings":["You can return most items within thirty days of delivery","OVERLAY-FAULTY","OVERLAY-EXCHANGE","OVERLAY-GIFT"],"expected_ui_gate_count":0},{"name":"reveal_all","reveal":"all","expected_substrings":["You can return most items within thirty days of delivery"],"forbidden_substrings":["OVERLAY-FAULTY","OVERLAY-EXCHANGE","OVERLAY-GIFT"],"expected_warning":"bytes of text that the page keeps hidden were left out","expected_ui_gate_count":0},{"name":"default_text","format":"text","expected_substrings":["Returns","Refunds go back to the card or account you paid with"],"forbidden_substrings":["OVERLAY-FAULTY","OVERLAY-EXCHANGE","OVERLAY-GIFT"],"expected_warning":"bytes of text that the page keeps hidden were left out","expected_ui_gate_count":0}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Returns - Harrowgate Outdoor</title>
+<style>
+.help-overlay { display: none; position: fixed; inset: 0; background: #fff; overflow: auto; }
+.tip { display: none; }
+</style>
+</head>
+<body>
+<header>
+<nav><a href="/">Harrowgate Outdoor</a> <a href="/help">Help</a> <a href="/help/returns">Returns</a></nav>
+</header>
+<main>
+<h1>Returns</h1>
+<p>You can return most items within thirty days of delivery for a refund. The item must be unused, with its tags attached, and in the packaging it arrived in. Footwear must be tried on indoors only.</p>
+
+<h2>How to send an item back</h2>
+<p>Start a return from your order history and print the prepaid label. Drop the parcel at any collection point shown on the label. Keep the receipt until the refund arrives. <span class="tip">TOOLTIP-TEXT Collection points are open late.</span></p>
+
+<h2>When refunds arrive</h2>
+<p>Refunds go back to the card or account you paid with. We send the refund within three working days of the parcel reaching our warehouse, and your bank may take a further five days to show it.</p>
+
+<div class="help-overlay" id="more-help">
+<h2>More about returns</h2>
+<h3>Faulty items</h3>
+<p>OVERLAY-FAULTY If an item develops a fault within two years, send us a photograph of the fault and the order number. We repair or replace it and pay the postage both ways, whatever the reason the fault appeared.</p>
+<h3>Exchanges</h3>
+<p>OVERLAY-EXCHANGE We do not swap sizes directly. Return the item for a refund and place a new order for the size you want, so that the new size is reserved for you straight away.</p>
+<h3>Gifts</h3>
+<p>OVERLAY-GIFT A gift can be returned with the gift receipt for a voucher of the same value. Without a receipt we refund the person who placed the order.</p>
+</div>
+</main>
+<footer>
+<p>Harrowgate Outdoor Ltd, registered in the Dales.</p>
+</footer>
+</body>
+</html>

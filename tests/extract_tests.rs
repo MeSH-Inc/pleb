@@ -7966,3 +7966,112 @@ fn a_media_block_that_cannot_hold_does_not_show_hidden_text() {
         .content
         .contains("Refunds are paid to the card used for the booking."));
 }
+
+fn hidden_text_warning(html: &str, options: &ExtractOptions) -> Option<String> {
+    let url = Url::parse("https://example.com/help").unwrap();
+    extract_document(html, &url, Some("text/html"), options)
+        .unwrap()
+        .warning
+        .filter(|warning| warning.contains("bytes of text that the page keeps hidden"))
+}
+
+fn help_page(style: &str, body: &str) -> String {
+    format!(
+        "<html><head><title>Help - Example</title><style>{style}</style></head><body>\
+         <header><nav><a href=/>Example</a></nav></header><main><h1>Help</h1>\
+         <p>{}</p>{body}</main></body></html>",
+        "Visible guidance for every visitor. ".repeat(20)
+    )
+}
+
+#[test]
+fn hidden_text_that_no_gate_names_is_reported_with_its_size() {
+    let hidden = "Withheld help text that only a script would show. ".repeat(12);
+    let bytes: usize = hidden.split_whitespace().map(str::len).sum();
+    for (style, block) in [
+        (".overlay { display: none }", format!("<div class=overlay><p>{hidden}</p></div>")),
+        (".overlay { visibility: hidden }", format!("<div class=overlay><p>{hidden}</p></div>")),
+        ("", format!("<div hidden><p>{hidden}</p></div>")),
+        ("", format!("<div style='display:none'><p>{hidden}</p></div>")),
+        ("", format!("<div class=hidden><p>{hidden}</p></div>")),
+        // A control pleb cannot tie to the block does not make it reachable.
+        (".overlay { display: none }", format!("<button aria-expanded=false>More help</button><p>A note in between.</p><div class=overlay><p>{hidden}</p></div>")),
+    ] {
+        let html = help_page(style, &block);
+        for reveal in [
+            pleb::extract::RevealPolicy::Auto,
+            pleb::extract::RevealPolicy::None,
+            pleb::extract::RevealPolicy::All,
+        ] {
+            for format in [OutputFormat::Markdown, OutputFormat::Text] {
+                let options = ExtractOptions {
+                    reveal,
+                    format,
+                    ..Default::default()
+                };
+                let warning = hidden_text_warning(&html, &options)
+                    .unwrap_or_else(|| panic!("no warning for {style:?} {block:.60} {reveal:?}"));
+                assert!(warning.starts_with(&format!("{bytes} bytes of text")), "{warning}");
+                assert!(warning.contains("--scope full (scope=full)"), "{warning}");
+            }
+        }
+        // Full scope keeps the text, so there is nothing to report.
+        let full = ExtractOptions {
+            scope: ExtractionScope::Full,
+            ..Default::default()
+        };
+        assert_eq!(hidden_text_warning(&html, &full), None);
+        let url = Url::parse("https://example.com/help").unwrap();
+        let kept = extract_document(&html, &url, Some("text/html"), &full).unwrap();
+        assert!(kept.content.contains("Withheld help text"), "{style:?}");
+    }
+}
+
+#[test]
+fn hidden_text_is_not_reported_when_it_is_small_reachable_or_not_content() {
+    let hidden = "Withheld help text that only a script would show. ".repeat(12);
+    let small = "A short hidden note. ".repeat(4);
+    let default = ExtractOptions::default();
+    for (style, body) in [
+        // Below the floor.
+        (".overlay { display: none }", format!("<div class=overlay><p>{small}</p></div>")),
+        // A gate names the panel, whether or not it is revealed.
+        ("", format!("<div><button aria-expanded=false aria-controls=more>More help</button><div id=more hidden><p>{hidden}</p></div></div>")),
+        (".fold { display: none }", format!("<div><button>More help</button><div class=fold><p>{hidden}</p></div></div>")),
+        // Site chrome inside the content root.
+        (".menu { display: none }", format!("<nav><div class=menu><p>{hidden}</p></div></nav>")),
+        (".menu { display: none }", format!("<div id=cookie-banner class=menu><p>{hidden}</p></div>")),
+        // Kept from assistive technology only, cloaked, or never rendered.
+        ("", format!("<div aria-hidden=true><p>{hidden}</p></div>")),
+        (".cloak { opacity: 0 }", format!("<div class=cloak><p>{hidden}</p></div>")),
+        ("", format!("<p style='color:transparent'>{hidden}</p>")),
+        ("", format!("<template><p>{hidden}</p></template>")),
+        // Shown on the screen pleb reads the page for.
+        (".wide { display: none } @media (min-width: 60em) { .wide { display: block } }", format!("<div class=wide><p>{hidden}</p></div>")),
+    ] {
+        let html = help_page(style, &body);
+        assert_eq!(hidden_text_warning(&html, &default), None, "{style:?} {body:.70}");
+    }
+
+    // Revealing the panel leaves nothing withheld either.
+    let html = help_page(
+        ".fold { display: none }",
+        &format!("<div><button>More help</button><div class=fold><p>{hidden}</p></div></div>"),
+    );
+    let revealed = ExtractOptions {
+        reveal: pleb::extract::RevealPolicy::Disclosures,
+        ..Default::default()
+    };
+    assert_eq!(hidden_text_warning(&html, &revealed), None);
+
+    // Raw HTML output is not an extraction.
+    let overlay = help_page(
+        ".overlay { display: none }",
+        &format!("<div class=overlay><p>{hidden}</p></div>"),
+    );
+    let raw = ExtractOptions {
+        format: OutputFormat::Html,
+        ..Default::default()
+    };
+    assert_eq!(hidden_text_warning(&overlay, &raw), None);
+}

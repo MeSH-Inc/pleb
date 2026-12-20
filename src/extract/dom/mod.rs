@@ -7,7 +7,7 @@ use crate::contains_ascii_ci;
 use super::html_tree::{has_ancestor_tag, Element, Html, Node, NodeId, NodeRef};
 
 use super::resources::{index_resources_in_subtree, ResourceDescriptor};
-use super::ui_gates::{finalize_ui_gates, plan_disclosures_and_gates, UiGateDescriptor};
+use super::ui_gates::{finalize_ui_gates, plan_disclosures_and_gates, GateNotes, UiGateDescriptor};
 use super::url::{normalize_crawl_url, resolve_and_clean_url, ResolvedUrl};
 use super::{ExtractionScope, OutputFormat, RevealPolicy};
 
@@ -884,10 +884,15 @@ impl ParsedHtml {
         format: OutputFormat,
         resources_base: Option<&Url>,
         render: impl FnOnce(NodeRef<'_>, &HashMap<NodeId, RescuedPanelMeta>, &RenderHints, &mut String),
-    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>, bool) {
+    ) -> (
+        String,
+        Vec<ResourceDescriptor>,
+        Vec<UiGateDescriptor>,
+        GateNotes,
+    ) {
         let (plan, root_id, hints, surviving_rescued) =
             Self::prune_with_gates(&mut self.doc, mode, reveal, format, resources_base);
-        let reveal_capped = plan.reveal_capped;
+        let notes = plan.notes;
         let ui_gates = finalize_ui_gates(&plan.pending_gates, &surviving_rescued);
 
         let mut out = String::new();
@@ -898,7 +903,7 @@ impl ParsedHtml {
             }
             render(root, &plan.rescued_panels, &hints, &mut out);
         }
-        (out, resources, ui_gates, reveal_capped)
+        (out, resources, ui_gates, notes)
     }
 
     pub(crate) fn into_markdown_with_gates(
@@ -908,14 +913,19 @@ impl ParsedHtml {
         base_url: &Url,
         include_images: bool,
         include_links: bool,
-    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>, bool) {
+    ) -> (
+        String,
+        Vec<ResourceDescriptor>,
+        Vec<UiGateDescriptor>,
+        GateNotes,
+    ) {
         let opts = super::html_markdown::MarkdownRenderOptions {
             full: mode == ExtractionScope::Full,
             base_url,
             include_images,
             include_links,
         };
-        let (raw, resources, ui_gates, reveal_capped) = self.prune_and_render_with_gates(
+        let (raw, resources, ui_gates, notes) = self.prune_and_render_with_gates(
             mode,
             reveal,
             OutputFormat::Markdown,
@@ -928,7 +938,7 @@ impl ParsedHtml {
             super::markdown::compact_html_markdown(&raw, opts.full),
             resources,
             ui_gates,
-            reveal_capped,
+            notes,
         )
     }
 
@@ -956,20 +966,20 @@ impl ParsedHtml {
         mode: ExtractionScope,
         reveal: RevealPolicy,
         base_url: Option<&Url>,
-    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>, bool) {
-        let (raw, resources, ui_gates, reveal_capped) = self.prune_and_render_with_gates(
+    ) -> (
+        String,
+        Vec<ResourceDescriptor>,
+        Vec<UiGateDescriptor>,
+        GateNotes,
+    ) {
+        let (raw, resources, ui_gates, notes) = self.prune_and_render_with_gates(
             mode,
             reveal,
             OutputFormat::Text,
             base_url,
             |r, rescued, hints, o| collect_plain_text(r, false, false, rescued, hints, o),
         );
-        (
-            normalize_plain_text(&raw),
-            resources,
-            ui_gates,
-            reveal_capped,
-        )
+        (normalize_plain_text(&raw), resources, ui_gates, notes)
     }
 
     pub(crate) fn extract_resources_and_gates(

@@ -412,9 +412,19 @@ pub fn format_ui_gates_cue_with_details(
 
 // ── Single-pass O(N) disclosure & UI-gate analyzer ─────────────
 
+/// What gate planning found beyond the gates themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GateNotes {
+    /// `MAX_EXPANDED_PANELS` stopped a requested reveal short.
+    pub(crate) reveal_capped: bool,
+    /// Bytes of text inside the content root that the page closes with CSS, a
+    /// hiding class or `hidden`, and that no gate names and no reveal reached.
+    pub(crate) withheld_hidden_bytes: usize,
+}
+
 pub(crate) struct DisclosurePlan {
     unresolved_trigger: bool,
-    pub(crate) reveal_capped: bool,
+    pub(crate) notes: GateNotes,
     pub(crate) baseline_root_id: Option<NodeId>,
     pub(crate) baseline_root_bytes: usize,
     pub(crate) rescued_panels: HashMap<NodeId, RescuedPanelMeta>,
@@ -461,6 +471,8 @@ struct NodeAnalysis {
     nearest_hidden_ancestor: Option<NodeId>,
     visible_text_bytes: usize,
     structural_text_bytes: usize,
+    /// Text under a block the page closes outright, boilerplate and cloaked text aside.
+    closed_text_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -541,6 +553,7 @@ struct WalkContext {
     in_code: bool,
     in_visible_subtree: bool,
     in_structural_subtree: bool,
+    in_closed_block: bool,
 }
 
 pub(crate) fn plan_disclosures_and_gates(
@@ -553,7 +566,7 @@ pub(crate) fn plan_disclosures_and_gates(
     if !matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
         return DisclosurePlan {
             unresolved_trigger: false,
-            reveal_capped: false,
+            notes: GateNotes::default(),
             baseline_root_id: None,
             baseline_root_bytes: 0,
             rescued_panels: HashMap::new(),
@@ -601,6 +614,7 @@ pub(crate) fn plan_disclosures_and_gates(
         in_code: false,
         in_visible_subtree: true,
         in_structural_subtree: true,
+        in_closed_block: false,
     };
 
     if let Some(root) = doc.tree.get(doc.root_element().id()) {
@@ -635,6 +649,8 @@ pub(crate) fn plan_disclosures_and_gates(
 
     let mut rescued_panels: HashMap<NodeId, RescuedPanelMeta> = HashMap::new();
     let mut claimed_panels: HashSet<NodeId> = HashSet::new();
+    // Closed panels a gate reports as recoverable with `--reveal`.
+    let mut named_panels: HashSet<NodeId> = HashSet::new();
     let mut rescued_hidden_count = 0usize;
     let mut pending_gates: Vec<PendingUiGate> = Vec::new();
 
@@ -827,6 +843,7 @@ pub(crate) fn plan_disclosures_and_gates(
                 if effective_reveal.reveals_tabs() {
                     group_capped = true;
                 }
+                named_panels.insert(p_id);
                 items.push(PendingGateItem::InDom {
                     label: label.clone(),
                 });
@@ -872,6 +889,7 @@ pub(crate) fn plan_disclosures_and_gates(
     let mut ledger = RescueLedger {
         rescued_panels,
         claimed_panels,
+        named_panels,
         hidden_count: rescued_hidden_count,
     };
     let (disclosure_gates, disclosure_unresolved) = if effective_reveal == RevealPolicy::Auto {
@@ -896,6 +914,15 @@ pub(crate) fn plan_disclosures_and_gates(
     };
     pending_gates.extend(disclosure_gates);
     unresolved_trigger |= disclosure_unresolved;
+    let withheld_hidden_bytes = unnamed_closed_text_bytes(
+        &state,
+        baseline_root_id,
+        ledger
+            .rescued_panels
+            .keys()
+            .chain(&ledger.named_panels)
+            .copied(),
+    );
     let rescued_panels = ledger.rescued_panels;
 
     // Switches are descriptive only. Never treat them as clickable disclosures.
@@ -1095,7 +1122,10 @@ pub(crate) fn plan_disclosures_and_gates(
 
     DisclosurePlan {
         unresolved_trigger,
-        reveal_capped,
+        notes: GateNotes {
+            reveal_capped,
+            withheld_hidden_bytes,
+        },
         baseline_root_id: Some(baseline_root_id),
         baseline_root_bytes,
         rescued_panels,
@@ -1172,7 +1202,36 @@ fn nest_inner_headings(
 struct RescueLedger {
     rescued_panels: HashMap<NodeId, RescuedPanelMeta>,
     claimed_panels: HashSet<NodeId>,
+    named_panels: HashSet<NodeId>,
     hidden_count: usize,
+}
+
+/// Text the page closes inside the content root that lies outside every
+/// `accounted` panel: nothing names it and no reveal reaches it. Nested panels
+/// count once, through their outermost.
+fn unnamed_closed_text_bytes(
+    state: &AnalyzerState<'_>,
+    baseline_root_id: NodeId,
+    accounted: impl Iterator<Item = NodeId>,
+) -> usize {
+    let Some(root) = state.nodes.get(&baseline_root_id) else {
+        return 0;
+    };
+    let mut spans: Vec<(u32, u32, usize)> = accounted
+        .filter_map(|id| state.nodes.get(&id))
+        .filter(|meta| node_inside(meta, baseline_root_id, &state.nodes))
+        .map(|meta| (meta.enter, meta.exit, meta.closed_text_bytes))
+        .collect();
+    spans.sort_unstable();
+    let mut covered = 0usize;
+    let mut covered_exit = None;
+    for (enter, exit, bytes) in spans {
+        if covered_exit.is_none_or(|end| enter > end) {
+            covered += bytes;
+            covered_exit = Some(exit);
+        }
+    }
+    root.closed_text_bytes.saturating_sub(covered)
 }
 
 #[derive(Clone, Copy)]
@@ -1399,6 +1458,7 @@ fn resolve_disclosures(
                         if reveal {
                             group.capped = true;
                         }
+                        ledger.named_panels.extend(&panel_ids);
                         group.items.push(PendingGateItem::InDom { label });
                     }
                 } else if label.chars().filter(|c| c.is_alphabetic()).count() >= 3 {
@@ -1652,6 +1712,7 @@ fn analyze_tree<'a>(
         metrics: NodeMetrics,
         vis_bytes: usize,
         struct_bytes: usize,
+        closed_bytes: usize,
         propagate_metrics: bool,
     }
 
@@ -1687,6 +1748,7 @@ fn analyze_tree<'a>(
         metrics: NodeMetrics::default(),
         vis_bytes: 0,
         struct_bytes: 0,
+        closed_bytes: 0,
         propagate_metrics: true,
     }];
     let mut stack: Vec<Step<'a>> = vec![Step::Enter {
@@ -1730,6 +1792,7 @@ fn analyze_tree<'a>(
                         nearest_hidden_ancestor: frame.nearest_hidden_ancestor,
                         visible_text_bytes: acc.vis_bytes,
                         structural_text_bytes: acc.struct_bytes,
+                        closed_text_bytes: acc.closed_bytes,
                     },
                 );
 
@@ -1741,6 +1804,7 @@ fn analyze_tree<'a>(
                 parent.has_table |= acc.has_table;
                 parent.vis_bytes += acc.vis_bytes;
                 parent.struct_bytes += acc.struct_bytes;
+                parent.closed_bytes += acc.closed_bytes;
             }
             Step::Enter {
                 node,
@@ -1756,12 +1820,21 @@ fn analyze_tree<'a>(
                     };
                     let vis_bytes = if ctx.in_visible_subtree { bytes } else { 0 };
                     let struct_bytes = if ctx.in_structural_subtree { bytes } else { 0 };
+                    let closed_bytes = if ctx.in_closed_block
+                        && ctx.in_structural_subtree
+                        && !ctx.in_boilerplate
+                    {
+                        bytes
+                    } else {
+                        0
+                    };
                     let parent = &mut accs[parent_acc_idx];
                     if parent.propagate_metrics {
                         parent.metrics.accumulate(m);
                     }
                     parent.vis_bytes += vis_bytes;
                     parent.struct_bytes += struct_bytes;
+                    parent.closed_bytes += closed_bytes;
                 }
                 Node::Element(el) => {
                     let tag = el.name();
@@ -2074,6 +2147,9 @@ fn analyze_tree<'a>(
                         in_code: ctx.in_code || matches!(tag, "pre" | "code"),
                         in_visible_subtree: child_in_visible,
                         in_structural_subtree: child_in_structural,
+                        in_closed_block: ctx.in_closed_block
+                            || (visibility == ElementVisibility::StructuralDisclosureHidden
+                                && is_closed_block(el, state.stylesheet)),
                     };
 
                     let init_metrics = if child_in_visible {
@@ -2088,6 +2164,7 @@ fn analyze_tree<'a>(
                         metrics: init_metrics,
                         vis_bytes: 0,
                         struct_bytes: 0,
+                        closed_bytes: 0,
                         propagate_metrics: child_in_visible,
                     });
                     stack.push(Step::Exit(ExitElement {
