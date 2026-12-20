@@ -18,6 +18,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -492,6 +493,48 @@ class TestE1aMutations(unittest.TestCase):
         elig, reason = e1b_evidence_replay.classify_capture_eligibility({"vary": "Accept-Language"})
         self.assertFalse(elig)
         self.assertEqual(reason, "unsupported_vary")
+
+    def test_e1c_main_exit_code_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = str(Path(tmp) / "e1c.json")
+            # Non-veto quality failure must exit 0 (matching e1a, e3, e5).
+            non_veto = {
+                "schema_version": "pleb-eval-v1",
+                "arms": [
+                    {
+                        "cases": [{"case_id": "d1", "status": "fail", "tier0_vetoes": []}],
+                        "summary": {"tier0_checks": {"V1": "inapplicable", "V2": "inapplicable", "V3": "inapplicable", "V4": "inapplicable"}},
+                    }
+                ],
+            }
+            with mock.patch.object(e1c_discovery_and_conflicts, "run_e1c", return_value=non_veto):
+                self.assertEqual(e1c_discovery_and_conflicts.main(["--json-out", out_path]), 0)
+
+            # Tier 0 veto on a case must exit 1.
+            case_veto = {
+                "schema_version": "pleb-eval-v1",
+                "arms": [
+                    {
+                        "cases": [{"case_id": "d1", "status": "fail", "tier0_vetoes": ["V1"]}],
+                        "summary": {"tier0_checks": {"V1": "inapplicable", "V2": "inapplicable", "V3": "inapplicable", "V4": "inapplicable"}},
+                    }
+                ],
+            }
+            with mock.patch.object(e1c_discovery_and_conflicts, "run_e1c", return_value=case_veto):
+                self.assertEqual(e1c_discovery_and_conflicts.main(["--json-out", out_path]), 1)
+
+            # Tier 0 veto in summary tier0_checks must exit 1.
+            summary_veto = {
+                "schema_version": "pleb-eval-v1",
+                "arms": [
+                    {
+                        "cases": [{"case_id": "d1", "status": "pass", "tier0_vetoes": []}],
+                        "summary": {"tier0_checks": {"V1": "inapplicable", "V2": "fail", "V3": "inapplicable", "V4": "inapplicable"}},
+                    }
+                ],
+            }
+            with mock.patch.object(e1c_discovery_and_conflicts, "run_e1c", return_value=summary_veto):
+                self.assertEqual(e1c_discovery_and_conflicts.main(["--json-out", out_path]), 1)
 
     def test_stats_helpers(self) -> None:
         ci = clopper_pearson_ci(0, 60)

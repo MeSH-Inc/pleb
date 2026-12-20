@@ -692,7 +692,12 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.json_out).write_text(rendered + "\n", encoding="utf-8")
     else:
         print(rendered)
-    return 0 if all(c["status"] != "fail" for c in report["arms"][0]["cases"]) else 1
+    has_tier0_fail = any(
+        any(v == "fail" for v in (arm.get("summary", {}).get("tier0_checks") or {}).values())
+        or any(bool(c.get("tier0_vetoes")) for c in (arm.get("cases") or []))
+        for arm in report.get("arms") or []
+    )
+    return 1 if has_tier0_fail else 0
 
 
 if __name__ == "__main__":
