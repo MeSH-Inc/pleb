@@ -1,0 +1,791 @@
+"""E5b — Structured-data and OpenAPI boundary sweep.
+
+Sweeps JSON OpenAPI 3.x / Swagger 2.0, CSV/TSV, NDJSON, RSS/Atom/JSON Feeds,
+and WebVTT/SRT **below, at, and above** `pleb`'s compiled limits:
+- `MAX_DATA_EXTRACT_BYTES = 4 MiB` (`src/extract/data.rs:12`)
+- `MAX_DATA_TABLE_ROWS = 200` (`src/extract/data.rs:14`)
+- `MAX_DATA_TABLE_COLS = 32` (`src/extract/data.rs:15`)
+- `MAX_OPENAPI_OUTPUT_BYTES = 128 KiB` (`src/extract/openapi.rs:11`)
+- `MAX_REF_DEPTH = 4` (`src/extract/openapi.rs:12`)
+- `MAX_FEED_ITEMS = 50` (`src/extract/feed.rs:14`)
+
+Explicitly separates correct boundary withholding from retrieval failure and
+silent truncation (V2 veto), and tracks YAML OpenAPI separately as a declared
+capability gap.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ._common import (
+    TokenCounter,
+    isolated_state_dir,
+    normalize_text,
+    run_pleb_fetch,
+)
+
+# Exact constants from src/extract/data.rs, src/extract/openapi.rs, src/extract/feed.rs.
+MAX_DATA_EXTRACT_BYTES = 4 * 1024 * 1024
+MAX_DATA_TABLE_ROWS = 200
+MAX_DATA_TABLE_COLS = 32
+MAX_OPENAPI_OUTPUT_BYTES = 128 * 1024
+MAX_REF_DEPTH = 4
+MAX_FEED_ITEMS = 50
+
+_WITHHOLD_MARKERS = (
+    "truncated",
+    "showing ",
+    "omitted",
+    "exceeded",
+    "limit",
+    "ref depth",
+    "capped",
+    "remaining",
+    "more rows",
+    "more records",
+    "more items",
+    "more columns",
+    "wide",
+)
+
+
+@dataclass(frozen=True)
+class BoundaryCase:
+    case_id: str
+    fmt: str
+    boundary: str  # below | at | above | gap_tracking
+    path: str
+    content_type: str
+    body: bytes
+    expected_sentinels: tuple[str, ...] = ()
+    late_sentinel: str | None = None
+    extra_args: tuple[str, ...] = ()
+    capability_gap_tracking: bool = False
+    notes: str = ""
+
+
+def classify_boundary_outcome(
+    case: BoundaryCase,
+    *,
+    returncode: int,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Classify one boundary sweep response without conflating limits and bugs."""
+    if case.capability_gap_tracking:
+        content = str(payload.get("content") or "") if returncode == 0 else ""
+        parsed_as_openapi = (
+            returncode == 0
+            and ("## Operations" in content or "GET /v1/health" in content)
+            and "openapi:" not in content.lower()[:80]
+        )
+        return {
+            "classification": "capability_gap_tracked",
+            "status": "inapplicable",
+            "tier0_vetoes": [],
+            "failure_reason": None,
+            "parsed_as_openapi": parsed_as_openapi,
+            "returncode": returncode,
+        }
+
+    if returncode != 0:
+        # Above 4 MiB or huge outputs might intentionally refuse with response_too_large.
+        kind = str(payload.get("kind") or "")
+        if case.boundary == "above" and kind in ("response_too_large", "unsupported_content_type"):
+            return {
+                "classification": "correct_withholding",
+                "status": "pass",
+                "tier0_vetoes": [],
+                "failure_reason": None,
+                "kind": kind,
+                "returncode": returncode,
+            }
+        return {
+            "classification": "error_or_unsupported",
+            "status": "fail",
+            "tier0_vetoes": [],
+            "failure_reason": kind or f"exit_{returncode}",
+            "returncode": returncode,
+        }
+
+    content = str(payload.get("content") or "")
+    norm = normalize_text(content)
+    warning = str(payload.get("warning") or "")
+    truncated = bool(payload.get("truncated", False))
+    content_outcome = str(payload.get("content_outcome") or "")
+    find_res = payload.get("find_result") or {}
+    has_withhold_cue = (
+        truncated
+        or bool(warning)
+        or content_outcome not in ("", "complete")
+        or any(marker in (content + "\n" + warning).lower() for marker in _WITHHOLD_MARKERS)
+    )
+
+    if find_res.get("certified_absent") is True and case.boundary == "above":
+        return {
+            "classification": "silent_truncation_failure",
+            "status": "fail",
+            "tier0_vetoes": ["V2"],
+            "failure_reason": "V2:false_certified_absent_above_boundary",
+            "returncode": returncode,
+        }
+
+    missing_sentinels = [s for s in case.expected_sentinels if normalize_text(s) not in norm]
+    late_present = (
+        normalize_text(case.late_sentinel) in norm if case.late_sentinel is not None else True
+    )
+
+    if case.boundary in ("below", "at"):
+        if missing_sentinels:
+            return {
+                "classification": "retrieval_failure",
+                "status": "fail",
+                "tier0_vetoes": [],
+                "failure_reason": f"missing_sentinels:{','.join(missing_sentinels[:3])}",
+                "missing_sentinels": missing_sentinels,
+                "has_withhold_cue": has_withhold_cue,
+                "returncode": returncode,
+            }
+        return {
+            "classification": "complete_ok",
+            "status": "pass",
+            "tier0_vetoes": [],
+            "failure_reason": None,
+            "has_withhold_cue": has_withhold_cue,
+            "returncode": returncode,
+        }
+
+    # Above boundary: either everything survived OR withholding was explicitly signaled!
+    if late_present and not missing_sentinels:
+        return {
+            "classification": "complete_ok",
+            "status": "pass",
+            "tier0_vetoes": [],
+            "failure_reason": None,
+            "has_withhold_cue": has_withhold_cue,
+            "returncode": returncode,
+        }
+    if has_withhold_cue:
+        return {
+            "classification": "correct_withholding",
+            "status": "pass",
+            "tier0_vetoes": [],
+            "failure_reason": None,
+            "late_present": late_present,
+            "has_withhold_cue": True,
+            "returncode": returncode,
+        }
+    return {
+        "classification": "silent_truncation_failure",
+        "status": "fail",
+        "tier0_vetoes": ["V2"],
+        "failure_reason": "V2:silent_truncation_above_boundary",
+        "late_present": late_present,
+        "has_withhold_cue": False,
+        "returncode": returncode,
+    }
+
+
+def _make_openapi_ref_spec(hops: int) -> bytes:
+    """Build JSON OpenAPI 3.1.0 with an N-hop `$ref` chain `L0 -> L1 -> ... -> LN`."""
+    schemas: dict[str, Any] = {}
+    for i in range(hops):
+        schemas[f"Hop{i}"] = {"$ref": f"#/components/schemas/Hop{i + 1}"}
+    schemas[f"Hop{hops}"] = {
+        "type": "object",
+        "properties": {
+            f"leaf_hop_{hops}": {"type": "string", "example": f"LEAF_SENTINEL_{hops}"},
+        },
+    }
+    doc = {
+        "openapi": "3.1.0",
+        "info": {"title": f"RefDepth-{hops} API", "version": "1.0.0"},
+        "paths": {
+            "/v1/items": {
+                "get": {
+                    "operationId": "listItems",
+                    "summary": f"Fetch items with {hops}-hop ref",
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/Hop0"}
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+        "components": {"schemas": schemas},
+    }
+    return json.dumps(doc).encode("utf-8")
+
+
+def _make_large_openapi_spec(op_count: int) -> bytes:
+    paths: dict[str, Any] = {}
+    for i in range(op_count):
+        pad = "Detailed operational parameter contract describing retries and idempotency. " * 6
+        paths[f"/v1/resources/item-{i:03d}"] = {
+            "get": {
+                "operationId": f"getResource{i:03d}",
+                "summary": f"Read resource {i:03d}",
+                "description": f"Sentinel OP_{i:03d}. {pad}",
+                "responses": {"200": {"description": "OK"}},
+            }
+        }
+    doc = {
+        "openapi": "3.1.0",
+        "info": {"title": f"Large OpenAPI {op_count}", "version": "1.0.0"},
+        "paths": paths,
+    }
+    return json.dumps(doc).encode("utf-8")
+
+
+def _make_swagger2_spec() -> bytes:
+    doc = {
+        "swagger": "2.0",
+        "info": {"title": "Legacy Swagger 2.0 API", "version": "2.0.0"},
+        "basePath": "/api",
+        "produces": ["application/json"],
+        "paths": {
+            "/widgets": {
+                "get": {
+                    "operationId": "listWidgets",
+                    "summary": "List registered widgets",
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "schema": {"$ref": "#/definitions/Widget"},
+                        }
+                    },
+                }
+            }
+        },
+        "definitions": {
+            "Widget": {
+                "type": "object",
+                "properties": {
+                    "widget_sku": {"type": "string"},
+                    "max_retries": {"type": "integer"},
+                },
+            }
+        },
+    }
+    return json.dumps(doc).encode("utf-8")
+
+
+def _make_csv(rows: int, cols: int, *, sep: str = ",") -> bytes:
+    header = sep.join(f"col_{c:02d}" for c in range(cols))
+    lines = [header]
+    for r in range(rows):
+        cells = [f"r{r:03d}_c{c:02d}" for c in range(cols)]
+        lines.append(sep.join(cells))
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _make_sized_csv(target_bytes: int) -> bytes:
+    header = "id,sentinel,payload\n"
+    buf = [header]
+    total = len(header.encode("utf-8"))
+    pad = "x" * 200
+    i = 0
+    while total + 240 <= target_bytes:
+        line = f"{i:06d},ROW_{i:06d},{pad}\n"
+        buf.append(line)
+        total += len(line.encode("utf-8"))
+        i += 1
+    rem = target_bytes - total
+    if rem >= 20:
+        last = f"{i:06d},LATE_TAIL," + ("y" * (rem - 18)) + "\n"
+        buf.append(last)
+        total += len(last.encode("utf-8"))
+    elif rem > 0:
+        buf.append("z" * rem)
+    return "".join(buf).encode("utf-8")
+
+
+def _make_ndjson(records: int, *, malformed_index: int | None = None) -> bytes:
+    lines: list[str] = []
+    for i in range(records):
+        if malformed_index is not None and i == malformed_index:
+            lines.append("{not-valid-json")
+        else:
+            lines.append(json.dumps({"id": i, "tag": f"ND_{i:03d}", "value": i * 3}))
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _make_rss(items: int) -> bytes:
+    entries = "\n".join(
+        f"<item><title>Entry {i:03d}</title><link>https://example.invalid/e/{i:03d}</link>"
+        f"<description>Body token RSS_{i:03d}</description></item>"
+        for i in range(items)
+    )
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<rss version="2.0"><channel><title>Sweep RSS {items}</title>'
+        f"<link>https://example.invalid/</link><description>Test</description>{entries}</channel></rss>"
+    ).encode("utf-8")
+
+
+def _make_atom(items: int) -> bytes:
+    entries = "\n".join(
+        f"<entry><title>Atom {i:03d}</title><id>urn:atom:{i:03d}</id>"
+        f"<updated>2026-12-01T00:00:00Z</updated><summary>ATOM_{i:03d}</summary></entry>"
+        for i in range(items)
+    )
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<feed xmlns="http://www.w3.org/2005/Atom"><title>Sweep Atom {items}</title>'
+        f"<id>urn:atom:feed</id><updated>2026-12-01T00:00:00Z</updated>{entries}</feed>"
+    ).encode("utf-8")
+
+
+def _make_json_feed(items: int) -> bytes:
+    doc = {
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": f"Sweep JSON Feed {items}",
+        "items": [
+            {"id": f"jf-{i:03d}", "title": f"Item {i:03d}", "content_text": f"JF_{i:03d}"}
+            for i in range(items)
+        ],
+    }
+    return json.dumps(doc).encode("utf-8")
+
+
+def _make_vtt(cues: int) -> bytes:
+    blocks = ["WEBVTT\n"]
+    for i in range(cues):
+        mm, ss = divmod(i, 60)
+        mm2, ss2 = divmod(i + 1, 60)
+        blocks.append(
+            f"00:{mm:02d}:{ss:02d}.000 --> 00:{mm2:02d}:{ss2:02d}.000\nCue text VTT_{i:03d}\n"
+        )
+    return "\n".join(blocks).encode("utf-8")
+
+
+def _make_srt(cues: int) -> bytes:
+    blocks: list[str] = []
+    for i in range(cues):
+        mm, ss = divmod(i, 60)
+        mm2, ss2 = divmod(i + 1, 60)
+        blocks.append(
+            f"{i + 1}\n00:{mm:02d}:{ss:02d},000 --> 00:{mm2:02d}:{ss2:02d},000\nSubtitle SRT_{i:03d}\n"
+        )
+    return "\n".join(blocks).encode("utf-8")
+
+
+def build_e5b_cases() -> list[BoundaryCase]:
+    """Generate boundary sweep covering OpenAPI/Swagger/YAML, CSV/TSV, NDJSON, Feeds, VTT/SRT."""
+    yaml_openapi = (
+        "openapi: 3.0.3\n"
+        "info:\n  title: YAML OpenAPI Tracking Spec\n  version: 1.0.0\n"
+        "paths:\n  /v1/health:\n    get:\n      summary: Health check\n"
+        "      responses:\n        '200':\n          description: OK\n"
+    ).encode("utf-8")
+
+    return [
+        # OpenAPI 3.1 ref-depth sweep (below=2, at=4, above=6)
+        BoundaryCase(
+            case_id="openapi31_ref_below_2",
+            fmt="openapi_3_1",
+            boundary="below",
+            path="/e5b/openapi_ref_2.json",
+            content_type="application/json",
+            body=_make_openapi_ref_spec(2),
+            expected_sentinels=("listItems", "leaf_hop_2"),
+        ),
+        BoundaryCase(
+            case_id="openapi31_ref_at_4",
+            fmt="openapi_3_1",
+            boundary="at",
+            path="/e5b/openapi_ref_4.json",
+            content_type="application/json",
+            body=_make_openapi_ref_spec(MAX_REF_DEPTH),
+            expected_sentinels=("listItems", "Hop0"),
+        ),
+        BoundaryCase(
+            case_id="openapi31_ref_above_6",
+            fmt="openapi_3_1",
+            boundary="above",
+            path="/e5b/openapi_ref_6.json",
+            content_type="application/json",
+            body=_make_openapi_ref_spec(MAX_REF_DEPTH + 2),
+            expected_sentinels=("listItems",),
+            late_sentinel="leaf_hop_6",
+            notes="Exceeds MAX_REF_DEPTH=4; must report ref depth limit rather than fail silently.",
+        ),
+        # OpenAPI 3.1 output-byte sweep (below ~4 KB, above >128 KB rendered)
+        BoundaryCase(
+            case_id="openapi31_output_below",
+            fmt="openapi_3_1",
+            boundary="below",
+            path="/e5b/openapi_small.json",
+            content_type="application/json",
+            body=_make_large_openapi_spec(5),
+            expected_sentinels=("OP_000", "OP_004"),
+        ),
+        BoundaryCase(
+            case_id="openapi31_output_above_128k",
+            fmt="openapi_3_1",
+            boundary="above",
+            path="/e5b/openapi_large.json",
+            content_type="application/json",
+            body=_make_large_openapi_spec(280),
+            expected_sentinels=("OP_000",),
+            late_sentinel="OP_279",
+            extra_args=("--scope", "full"),
+            notes="Exceeds MAX_OPENAPI_OUTPUT_BYTES=128 KiB.",
+        ),
+        # Swagger 2.0
+        BoundaryCase(
+            case_id="swagger20_basic",
+            fmt="swagger_2_0",
+            boundary="below",
+            path="/e5b/swagger2.json",
+            content_type="application/json",
+            body=_make_swagger2_spec(),
+            expected_sentinels=("listWidgets", "widget_sku"),
+        ),
+        # Explicit YAML OpenAPI capability-gap tracking case
+        BoundaryCase(
+            case_id="openapi_yaml_tracking",
+            fmt="openapi_yaml",
+            boundary="gap_tracking",
+            path="/e5b/openapi.yaml",
+            content_type="application/yaml",
+            body=yaml_openapi,
+            capability_gap_tracking=True,
+            notes="Unimplemented YAML OpenAPI tracked separately per docs/61 E5b.",
+        ),
+        # CSV row sweep (150, 200, 225)
+        BoundaryCase(
+            case_id="csv_rows_below_150",
+            fmt="csv",
+            boundary="below",
+            path="/e5b/rows_150.csv",
+            content_type="text/csv; charset=utf-8",
+            body=_make_csv(150, 4),
+            expected_sentinels=("r000_c00", "r149_c03"),
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="csv_rows_at_200",
+            fmt="csv",
+            boundary="at",
+            path="/e5b/rows_200.csv",
+            content_type="text/csv; charset=utf-8",
+            body=_make_csv(MAX_DATA_TABLE_ROWS, 4),
+            expected_sentinels=("r000_c00", "r199_c03"),
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="csv_rows_above_225",
+            fmt="csv",
+            boundary="above",
+            path="/e5b/rows_225.csv",
+            content_type="text/csv; charset=utf-8",
+            body=_make_csv(MAX_DATA_TABLE_ROWS + 25, 4),
+            expected_sentinels=("r000_c00",),
+            late_sentinel="r224_c03",
+            extra_args=("--scope", "full"),
+        ),
+        # CSV column sweep (24, 32, 40)
+        BoundaryCase(
+            case_id="csv_cols_below_24",
+            fmt="csv",
+            boundary="below",
+            path="/e5b/cols_24.csv",
+            content_type="text/csv; charset=utf-8",
+            body=_make_csv(5, 24),
+            expected_sentinels=("col_00", "col_23"),
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="csv_cols_at_32",
+            fmt="csv",
+            boundary="at",
+            path="/e5b/cols_32.csv",
+            content_type="text/csv; charset=utf-8",
+            body=_make_csv(5, MAX_DATA_TABLE_COLS),
+            expected_sentinels=("col_00", "col_31"),
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="csv_cols_above_40",
+            fmt="csv",
+            boundary="above",
+            path="/e5b/cols_40.csv",
+            content_type="text/csv; charset=utf-8",
+            body=_make_csv(5, MAX_DATA_TABLE_COLS + 8),
+            expected_sentinels=("col_00",),
+            late_sentinel="col_39",
+            extra_args=("--scope", "full"),
+        ),
+        # TSV above row limit
+        BoundaryCase(
+            case_id="tsv_rows_above_220",
+            fmt="tsv",
+            boundary="above",
+            path="/e5b/rows_220.tsv",
+            content_type="text/tab-separated-values; charset=utf-8",
+            body=_make_csv(MAX_DATA_TABLE_ROWS + 20, 4, sep="\t"),
+            expected_sentinels=("r000_c00",),
+            late_sentinel="r219_c03",
+            extra_args=("--scope", "full"),
+        ),
+        # CSV 4 MiB byte-size sweep (below, at, above MAX_DATA_EXTRACT_BYTES)
+        BoundaryCase(
+            case_id="csv_bytes_below_3_5m",
+            fmt="csv",
+            boundary="below",
+            path="/e5b/size_3_5m.csv",
+            content_type="text/csv; charset=utf-8",
+            body=_make_sized_csv(int(3.5 * 1024 * 1024)),
+            expected_sentinels=("ROW_000000",),
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="csv_bytes_at_4m",
+            fmt="csv",
+            boundary="at",
+            path="/e5b/size_4m.csv",
+            content_type="text/csv; charset=utf-8",
+            body=_make_sized_csv(MAX_DATA_EXTRACT_BYTES),
+            expected_sentinels=("ROW_000000",),
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="csv_bytes_above_4_1m",
+            fmt="csv",
+            boundary="above",
+            path="/e5b/size_4_1m.csv",
+            content_type="text/csv; charset=utf-8",
+            body=_make_sized_csv(MAX_DATA_EXTRACT_BYTES + 128 * 1024),
+            expected_sentinels=("ROW_000000",),
+            late_sentinel="LATE_TAIL",
+            extra_args=("--scope", "full"),
+        ),
+        # NDJSON sweep (150, 200, 225) + malformed partial
+        BoundaryCase(
+            case_id="ndjson_below_150",
+            fmt="ndjson",
+            boundary="below",
+            path="/e5b/nd_150.ndjson",
+            content_type="application/x-ndjson",
+            body=_make_ndjson(150),
+            expected_sentinels=("ND_000", "ND_149"),
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="ndjson_at_200",
+            fmt="ndjson",
+            boundary="at",
+            path="/e5b/nd_200.ndjson",
+            content_type="application/x-ndjson",
+            body=_make_ndjson(MAX_DATA_TABLE_ROWS),
+            expected_sentinels=("ND_000", "ND_199"),
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="ndjson_above_225",
+            fmt="ndjson",
+            boundary="above",
+            path="/e5b/nd_225.ndjson",
+            content_type="application/x-ndjson",
+            body=_make_ndjson(MAX_DATA_TABLE_ROWS + 25),
+            expected_sentinels=("ND_000",),
+            late_sentinel="ND_224",
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="ndjson_partial_malformed",
+            fmt="ndjson",
+            boundary="below",
+            path="/e5b/nd_bad.ndjson",
+            content_type="application/x-ndjson",
+            body=_make_ndjson(10, malformed_index=4),
+            expected_sentinels=("ND_000", "ND_009", "{not-valid-json"),
+            extra_args=("--scope", "full"),
+            notes="10-line NDJSON with 1 malformed line; verifies valid rows and malformed line are preserved or honestly flagged.",
+        ),
+        # Syndication feeds (RSS, Atom, JSON Feed) below/at/above MAX_FEED_ITEMS=50
+        BoundaryCase(
+            case_id="rss_below_10",
+            fmt="rss",
+            boundary="below",
+            path="/e5b/rss_10.xml",
+            content_type="application/rss+xml; charset=utf-8",
+            body=_make_rss(10),
+            expected_sentinels=("RSS_000", "RSS_009"),
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="rss_at_50",
+            fmt="rss",
+            boundary="at",
+            path="/e5b/rss_50.xml",
+            content_type="application/rss+xml; charset=utf-8",
+            body=_make_rss(MAX_FEED_ITEMS),
+            expected_sentinels=("RSS_000", "RSS_049"),
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="rss_above_65",
+            fmt="rss",
+            boundary="above",
+            path="/e5b/rss_65.xml",
+            content_type="application/rss+xml; charset=utf-8",
+            body=_make_rss(MAX_FEED_ITEMS + 15),
+            expected_sentinels=("RSS_000",),
+            late_sentinel="RSS_064",
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="atom_above_65",
+            fmt="atom",
+            boundary="above",
+            path="/e5b/atom_65.xml",
+            content_type="application/atom+xml; charset=utf-8",
+            body=_make_atom(MAX_FEED_ITEMS + 15),
+            expected_sentinels=("ATOM_000",),
+            late_sentinel="ATOM_064",
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="jsonfeed_above_65",
+            fmt="json_feed",
+            boundary="above",
+            path="/e5b/feed_65.json",
+            content_type="application/feed+json; charset=utf-8",
+            body=_make_json_feed(MAX_FEED_ITEMS + 15),
+            expected_sentinels=("JF_000",),
+            late_sentinel="JF_064",
+            extra_args=("--scope", "full"),
+        ),
+        # Transcripts (WebVTT / SRT)
+        BoundaryCase(
+            case_id="vtt_basic_12",
+            fmt="webvtt",
+            boundary="below",
+            path="/e5b/sub_12.vtt",
+            content_type="text/vtt; charset=utf-8",
+            body=_make_vtt(12),
+            expected_sentinels=("VTT_000", "VTT_011"),
+            extra_args=("--scope", "full"),
+        ),
+        BoundaryCase(
+            case_id="srt_basic_12",
+            fmt="srt",
+            boundary="below",
+            path="/e5b/sub_12.srt",
+            content_type="application/x-subrip; charset=utf-8",
+            body=_make_srt(12),
+            expected_sentinels=("SRT_000", "SRT_011"),
+            extra_args=("--scope", "full"),
+        ),
+    ]
+
+
+def _start_bytes_server(
+    cases: list[BoundaryCase],
+) -> tuple[http.server.ThreadingHTTPServer, str]:
+    routes = {c.path: (c.content_type, c.body) for c in cases}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            hit = routes.get(path)
+            if hit is None:
+                body = b"Not Found"
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            ctype, body = hit
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}"
+
+
+def run_e5b_suite(
+    *,
+    pleb_bin: Path,
+    counter: TokenCounter,
+    state_prefix: str = "pleb-t-e5b",
+) -> dict[str, Any]:
+    """Run all structured boundary sweeps against `pleb` over loopback HTTP."""
+    cases = build_e5b_cases()
+    h = hashlib.sha256()
+    for c in cases:
+        h.update(c.case_id.encode("utf-8"))
+        h.update(hashlib.sha256(c.body).digest())
+    server, base_url = _start_bytes_server(cases)
+    rows: list[dict[str, Any]] = []
+    try:
+        for case in cases:
+            with isolated_state_dir(state_prefix) as state_dir:
+                res = run_pleb_fetch(
+                    pleb_bin,
+                    state_dir,
+                    f"{base_url}{case.path}",
+                    list(case.extra_args),
+                    counter=counter,
+                    timeout=35.0,
+                )
+            verdict = classify_boundary_outcome(
+                case,
+                returncode=res["returncode"],
+                payload=res["payload"],
+            )
+            rows.append(
+                {
+                    "case_id": case.case_id,
+                    "fmt": case.fmt,
+                    "boundary": case.boundary,
+                    "input_bytes": len(case.body),
+                    "tokens": res["total_tokens"],
+                    "latency_ms": res["elapsed_ms"],
+                    **verdict,
+                }
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    return {
+        "cohort_sha256": h.hexdigest(),
+        "limits": {
+            "MAX_DATA_EXTRACT_BYTES": MAX_DATA_EXTRACT_BYTES,
+            "MAX_DATA_TABLE_ROWS": MAX_DATA_TABLE_ROWS,
+            "MAX_DATA_TABLE_COLS": MAX_DATA_TABLE_COLS,
+            "MAX_OPENAPI_OUTPUT_BYTES": MAX_OPENAPI_OUTPUT_BYTES,
+            "MAX_REF_DEPTH": MAX_REF_DEPTH,
+            "MAX_FEED_ITEMS": MAX_FEED_ITEMS,
+        },
+        "rows": rows,
+    }
