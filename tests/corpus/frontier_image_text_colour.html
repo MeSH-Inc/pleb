@@ -1,0 +1,40 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://canal.example.org/fenwater/boat-hire","content_type":"text/html; charset=utf-8","expected_title":"Boat hire - Fenwater Canal Trust","variants":[{"name":"default_md","expected_substrings":["# Boat hire","![Narrowboat moored below Fenwater lock](https://canal.example.org/photos/lock.jpg)","## Day boats","![Day boat with a red canopy](https://canal.example.org/photos/day-boat.jpg)","Day boats seat eight people","## Holiday boats","![Galley of a four-berth holiday boat](https://canal.example.org/photos/galley.jpg)","Holiday boats sleep four to six"],"forbidden_substrings":["CLOAK-INLINE-TRANSPARENT","CLOAK-CLASS-MATCH","CLOAK-IMG-OPACITY","CLOAK-IMG-DISPLAY"],"expected_ui_gate_count":0,"minimum_output_bytes":900},{"name":"default_text","format":"text","expected_substrings":["Boat hire","Day boats seat eight people","Holiday boats sleep four to six"],"forbidden_substrings":["CLOAK-INLINE-TRANSPARENT","CLOAK-CLASS-MATCH"],"expected_ui_gate_count":0}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Boat hire - Fenwater Canal Trust</title>
+<style>
+.photo { color: transparent; max-width: 100%; height: auto; }
+.frame { position: relative; aspect-ratio: 3 / 2; }
+.ghost { color: #ffffff; background-color: #fff; }
+</style>
+</head>
+<body>
+<header>
+<nav><a href="/fenwater/">Fenwater Canal Trust</a> <a href="/fenwater/boat-hire">Boat hire</a> <a href="/fenwater/moorings">Moorings</a></nav>
+</header>
+<main>
+<h1>Boat hire</h1>
+<p>The trust hires boats from the wharf beside Fenwater lock between April and October. Every hire includes a short lesson at the tiller, buoyancy aids for the whole crew and a map of the winding holes along the first six miles.</p>
+<img alt="Narrowboat moored below Fenwater lock" loading="lazy" width="1200" height="800" decoding="async" data-nimg="1" style="color:transparent" src="/photos/lock.jpg">
+
+<h2>Day boats</h2>
+<div class="frame">
+<img alt="Day boat with a red canopy" loading="lazy" decoding="async" data-nimg="fill" style="position:absolute;height:100%;width:100%;left:0;top:0;right:0;bottom:0;color:transparent" src="/photos/day-boat.jpg">
+</div>
+<p>Day boats seat eight people and go out at nine in the morning. They must be back at the wharf by five, which is enough time to reach the aqueduct at Marlow Fen, eat lunch on the bank and return without hurrying.</p>
+<p style="color:transparent">CLOAK-INLINE-TRANSPARENT text that no visitor can see.</p>
+
+<h2>Holiday boats</h2>
+<img class="photo" alt="Galley of a four-berth holiday boat" loading="lazy" width="900" height="600" src="/photos/galley.jpg">
+<p>Holiday boats sleep four to six and are hired by the week, Saturday to Saturday. Each has a gas hob, a shower, a solid fuel stove and bedding for the full crew. Bring your own towels.</p>
+<p><span class="ghost">CLOAK-CLASS-MATCH text painted in the background colour.</span></p>
+<img alt="CLOAK-IMG-OPACITY" style="opacity:0" src="/photos/hidden-a.jpg">
+<img alt="CLOAK-IMG-DISPLAY" style="display:none" src="/photos/hidden-b.jpg">
+</main>
+<footer>
+<p>Fenwater Canal Trust is a registered charity run by volunteers.</p>
+</footer>
+</body>
+</html>

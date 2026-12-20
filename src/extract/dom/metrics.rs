@@ -471,7 +471,9 @@ pub(super) fn element_visibility(el: &Element, inherit_font: bool) -> ElementVis
         return ElementVisibility::HardExcluded;
     }
 
-    let style_vis = el.attr("style").map(|s| style_visibility(s, inherit_font));
+    let style_vis = el
+        .attr("style")
+        .map(|s| style_visibility(el, s, inherit_font));
     if style_vis == Some(ElementVisibility::HardExcluded) {
         return ElementVisibility::HardExcluded;
     }
@@ -605,10 +607,19 @@ fn zero_height(style: &str, mut zero: [bool; 2]) -> bool {
     zero[0] || zero[1]
 }
 
-pub(super) fn style_visibility(style: &str, inherit_font: bool) -> ElementVisibility {
+pub(super) fn style_visibility(el: &Element, style: &str, inherit_font: bool) -> ElementVisibility {
     let mut state = CssDeclState::default();
     state.apply_inline(style);
-    state.visibility(inherit_font)
+    state.visibility(inherit_font, paints_text(el))
+}
+
+/// `color` paints an element's own text. Embedded media draws none, so a
+/// transparent or background-matching colour hides nothing there.
+fn paints_text(el: &Element) -> bool {
+    !matches!(
+        el.name(),
+        "img" | "picture" | "video" | "audio" | "canvas" | "iframe" | "embed" | "object"
+    )
 }
 
 const MAX_STYLE_TOTAL_BYTES: usize = 128 * 1024;
@@ -963,13 +974,14 @@ impl CssDeclState {
         }
     }
 
-    fn visibility(self, inherit_font: bool) -> ElementVisibility {
+    fn visibility(self, inherit_font: bool, paints_text: bool) -> ElementVisibility {
         let fg = self.fg_color.value.flatten();
         let bg = self.bg_color.value.flatten();
         let bg_clip_text = self.bg_clip_text.value.unwrap_or(false);
-        let color_cloaked = fg.is_some_and(|f| {
-            (f.is_transparent() && !bg_clip_text) || bg.is_some_and(|b| f.visually_matches(b))
-        });
+        let color_cloaked = paints_text
+            && fg.is_some_and(|f| {
+                (f.is_transparent() && !bg_clip_text) || bg.is_some_and(|b| f.visually_matches(b))
+            });
 
         let overflow = self.overflow_hidden.value.unwrap_or(false)
             || self.overflow_x_hidden.value.unwrap_or(false)
@@ -1365,7 +1377,7 @@ impl StaticStylesheet {
                 }
             }
         }
-        Some(state.visibility(inherit_font))
+        Some(state.visibility(inherit_font, paints_text(el)))
     }
 }
 

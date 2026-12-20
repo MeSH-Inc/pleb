@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::extract::{ExtractOptions, ExtractionScope, OutputFormat, RevealPolicy};
 use crate::fetch::FetchError;
 
-pub const EXTRACTOR_EPOCH: u32 = 5;
+pub const EXTRACTOR_EPOCH: u32 = 6;
 
 pub fn current_extractor_version() -> String {
     format!("pleb-extract-e{EXTRACTOR_EPOCH}")

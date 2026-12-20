@@ -7826,3 +7826,60 @@ fn rules_outside_headings_stay_thematic_breaks() {
     }
     assert_eq!(doc.content.matches("* * *").count(), 3);
 }
+
+#[test]
+fn embedded_media_stays_when_only_its_text_colour_is_hidden() {
+    let url = Url::parse("https://example.com/gallery").unwrap();
+    let html = r#"<!doctype html><html><head><title>Gallery - Example</title>
+      <style>.photo { color: transparent; } .matched { color: #fff; background-color: #ffffff; }</style>
+      </head><body><main>
+      <h1>Gallery</h1>
+      <p>Photographs from the spring open day, taken by volunteers around the site.</p>
+      <img alt="Inline styled photo" style="color:transparent" src="/a.jpg">
+      <img class="photo" alt="Class styled photo" src="/b.jpg">
+      <img class="matched" alt="Colour matched photo" src="/c.jpg">
+      <picture style="color: transparent"><source srcset="/d.webp" type="image/webp"><img alt="Picture photo" src="/d.jpg"></picture>
+      <p>Each photograph links to a larger copy on the archive site.</p>
+    </main></body></html>"#;
+
+    let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    for image in [
+        "![Inline styled photo](https://example.com/a.jpg)",
+        "![Class styled photo](https://example.com/b.jpg)",
+        "![Colour matched photo](https://example.com/c.jpg)",
+        "![Picture photo](https://example.com/d.webp)",
+    ] {
+        assert!(
+            doc.content.contains(image),
+            "missing {image:?} in:\n{}",
+            doc.content
+        );
+    }
+}
+
+#[test]
+fn text_in_a_hidden_colour_and_media_hidden_another_way_are_still_removed() {
+    let url = Url::parse("https://example.com/notice").unwrap();
+    let html = r#"<!doctype html><html><head><title>Notice - Example</title>
+      <style>.ghost { color: #ffffff; background-color: #fff; } .clear { color: transparent; }</style>
+      </head><body><main>
+      <h1>Notice</h1>
+      <p>The office is closed on public holidays and reopens the next working day.</p>
+      <p style="color:transparent">HIDDEN-INLINE-TRANSPARENT</p>
+      <p class="clear">HIDDEN-CLASS-TRANSPARENT</p>
+      <p><span class="ghost">HIDDEN-COLOUR-MATCH</span> Visible sentence beside it.</p>
+      <a class="clear" href="/trap">HIDDEN-LINK</a>
+      <img alt="HIDDEN-IMG-OPACITY" style="opacity:0" src="/x.jpg">
+      <img alt="HIDDEN-IMG-DISPLAY" style="display:none" src="/y.jpg">
+      <img alt="HIDDEN-IMG-CLIP" style="position:absolute;clip:rect(0,0,0,0)" src="/z.jpg">
+    </main></body></html>"#;
+
+    let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert!(
+        !doc.content.contains("HIDDEN-"),
+        "hidden content leaked:\n{}",
+        doc.content
+    );
+    assert!(doc.content.contains("Visible sentence beside it."));
+    assert!(doc.content.contains("reopens the next working day"));
+}

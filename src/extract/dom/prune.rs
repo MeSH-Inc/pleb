@@ -2000,7 +2000,7 @@ pub(super) fn prune_dom(
                         .classify_element(el, ctx.in_foreign_object)
                         .or_else(|| {
                             el.attr("style")
-                                .map(|style| style_visibility(style, ctx.in_foreign_object))
+                                .map(|style| style_visibility(el, style, ctx.in_foreign_object))
                         });
                     match eff_vis {
                         None | Some(ElementVisibility::Visible) => {}
