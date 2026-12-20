@@ -7751,3 +7751,78 @@ fn article_keeps_surviving_baseline_root_when_fallback_is_not_substantially_larg
     );
     assert!(!doc.content.contains("Studio Example"));
 }
+
+#[test]
+fn a_rule_inside_a_heading_separates_words_and_never_becomes_the_heading() {
+    let url = Url::parse("https://example.com/help").unwrap();
+    let html = r#"<!doctype html><html><head><title>Help centre - Example</title></head><body><main>
+      <h1>Help centre</h1>
+      <p>Answers to the questions the support desk hears most often each week.</p>
+      <h2><hr>Before you travel</h2>
+      <p>Check the departure board the evening before.</p>
+      <h2>Lost<hr>property</h2>
+      <p>Hand found items to the crew.</p>
+      <h3><div class="divider"><hr></div><span></span></h3>
+      <h3><strong><hr></strong>Refunds</h3>
+      <p>Refunds take five working days.</p>
+    </main></body></html>"#;
+
+    let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    let headings: Vec<&str> = doc
+        .content
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .collect();
+    assert_eq!(
+        headings,
+        [
+            "# Help centre",
+            "## Before you travel",
+            "## Lost property",
+            "### Refunds"
+        ],
+        "got:\n{}",
+        doc.content
+    );
+    assert!(!doc.content.contains("* * *"), "got:\n{}", doc.content);
+}
+
+#[test]
+fn rules_outside_headings_stay_thematic_breaks() {
+    let url = Url::parse("https://example.com/notes").unwrap();
+    let html = r#"<!doctype html><html><head><title>Release notes - Example</title></head><body><main>
+      <h1>Release notes</h1>
+      <p>The first section is long enough to count as the prose of this page.</p>
+      <hr>
+      <h2>Second</h2>
+      <blockquote><p>Quoted line.</p><hr><p>Quoted reply.</p></blockquote>
+      <h2>Third</h2>
+      <hr>
+      <p>Closing text.</p>
+    </main></body></html>"#;
+
+    let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    let headings: Vec<&str> = doc
+        .content
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .collect();
+    assert_eq!(
+        headings,
+        ["# Release notes", "## Second", "## Third"],
+        "got:\n{}",
+        doc.content
+    );
+    for kept in [
+        "prose of this page.\n\n* * *\n\n## Second",
+        "> Quoted line.\n>\n> * * *\n>\n> Quoted reply.",
+        "## Third\n\n* * *\n\nClosing text.",
+    ] {
+        assert!(
+            doc.content.contains(kept),
+            "missing {kept:?} in:\n{}",
+            doc.content
+        );
+    }
+    assert_eq!(doc.content.matches("* * *").count(), 3);
+}

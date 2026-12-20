@@ -675,7 +675,14 @@ fn handle_element<'a>(
     }
 
     if tag == "hr" {
-        push_block_output(frames, "\n\n* * *\n\n");
+        if in_heading(frames) {
+            // A heading is one line of text. As a block, a rule nested in one
+            // becomes the heading and pushes the title into a paragraph, so
+            // there it only separates words.
+            emit_text_node(" ", frames, false, opts);
+        } else {
+            push_block_output(frames, "\n\n* * *\n\n");
+        }
         return;
     }
 
@@ -2747,6 +2754,13 @@ fn push_block_output(frames: &mut [Frame], s: &str) {
     top.trim_leading_spaces = !top.is_pre;
 }
 
+fn in_heading(frames: &[Frame]) -> bool {
+    frames
+        .iter()
+        .rev()
+        .any(|frame| matches!(frame.kind, FrameKind::Heading(_)))
+}
+
 fn emit_text_node(
     text: &str,
     frames: &mut [Frame],
@@ -2758,11 +2772,7 @@ fn emit_text_node(
     if text.is_empty() {
         return;
     }
-    let heading = text.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        && frames
-            .iter()
-            .rev()
-            .any(|f| matches!(f.kind, FrameKind::Heading(_)));
+    let heading = text.as_bytes().first().is_some_and(u8::is_ascii_digit) && in_heading(frames);
     let frame = frames.last_mut().expect("active frame");
     if frame.is_pre {
         frame.flush_pending_block_break();

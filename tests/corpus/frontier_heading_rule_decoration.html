@@ -1,0 +1,52 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://ferry.example.org/tarnwick/luggage","content_type":"text/html; charset=utf-8","expected_title":"Luggage and vehicles - Tarnwick Ferry","variants":[{"name":"default_md","expected_substrings":["# Luggage and vehicles","## What you can bring","Each foot passenger may bring two bags","## Common questions","Tap a question to read the answer.","* * *","## Vehicle sizes","Cars up to 5 metres long"],"forbidden_substrings":["# * * *","## Vehicle sizes * * *","Disclosure:","Bicycles travel free"],"expected_ui_gate_count":3,"minimum_output_bytes":900},{"name":"reveal_all","reveal":"all","expected_substrings":["## Common questions","Tap a question to read the answer.","#### Disclosure: Can I bring a bicycle?","Bicycles travel free on every sailing","#### Disclosure: Are dogs allowed on board?","#### Disclosure: What happens to items left behind?","Lost items are kept at the Tarnwick ticket office","* * *","## Vehicle sizes"],"forbidden_substrings":["# * * *","## Vehicle sizes * * *","##### Disclosure:"],"expected_ui_gate_count":0},{"name":"default_text","format":"text","expected_substrings":["Luggage and vehicles","Common questions","Tap a question to read the answer.","Vehicle sizes","Cars up to 5 metres long"],"forbidden_substrings":["Bicycles travel free"],"expected_ui_gate_count":3}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Luggage and vehicles - Tarnwick Ferry</title>
+<style>
+.divider hr { border: 0; border-top: 1px solid #c8d0d8; margin: 0; }
+.accordion button { background: none; border: 0; font: inherit; padding: 12px 0; width: 100%; text-align: left; }
+</style>
+</head>
+<body>
+<header>
+<nav><a href="/tarnwick/">Tarnwick Ferry</a> <a href="/tarnwick/timetable">Timetable</a> <a href="/tarnwick/fares">Fares</a></nav>
+</header>
+<main>
+<h1>Luggage and vehicles</h1>
+<p>This page covers what you can take on the Tarnwick to Skerry Head crossing. Foot passengers board from the east ramp twenty minutes before departure, and the deck crew will help with heavy items if you ask at the gate.</p>
+
+<h2>What you can bring</h2>
+<p>Each foot passenger may bring two bags of up to 20 kg each, plus one small item that fits on your lap. Larger loads travel on the freight deck and must be booked a day ahead at the ticket office.</p>
+<p>Prams, wheelchairs and mobility scooters are carried free and do not count towards the two bags. Fuel cans, gas bottles and fireworks are not carried on any sailing.</p>
+<p>Keep medicines, travel documents and anything fragile with you in the lounge. The luggage racks on the car deck are locked while the ferry is under way.</p>
+
+<h2><hr>Common questions</h2>
+<p>Tap a question to read the answer.</p>
+<div class="accordion">
+<h3 id="q-bicycle-heading"><div class="divider"><hr></div><button type="button" aria-expanded="false" aria-controls="q-bicycle"><span>Can I bring a bicycle?</span><span aria-hidden="true"></span></button></h3>
+<div id="q-bicycle" role="region" aria-labelledby="q-bicycle-heading" hidden>
+<p>Yes. Bicycles travel free on every sailing and are tied to the rail on the car deck.</p>
+</div>
+<h3 id="q-dogs-heading"><div class="divider"><hr></div><button type="button" aria-expanded="false" aria-controls="q-dogs"><span>Are dogs allowed on board?</span><span aria-hidden="true"></span></button></h3>
+<div id="q-dogs" role="region" aria-labelledby="q-dogs-heading" hidden>
+<p>Dogs on a lead are welcome on the open deck and in the aft lounge.</p>
+</div>
+<h3 id="q-lost-heading"><div class="divider"><hr></div><button type="button" aria-expanded="false" aria-controls="q-lost"><span>What happens to items left behind?</span><span aria-hidden="true"></span></button></h3>
+<div id="q-lost" role="region" aria-labelledby="q-lost-heading" hidden>
+<p>Lost items are kept at the Tarnwick ticket office for thirty days.</p>
+</div>
+</div>
+
+<hr>
+
+<h2>Vehicle sizes<hr></h2>
+<p>Cars up to 5 metres long and 2 metres high fit the standard lanes. Vans, trailers and motorhomes use the high lane, which has room for six vehicles on each sailing.</p>
+<p>Motorcycles are strapped down by the crew. Bring your own cover if you want one, since spray reaches the forward end of the car deck in a westerly wind.</p>
+</main>
+<footer>
+<p>Tarnwick Ferry is run by the Skerry Head Harbour Trust.</p>
+</footer>
+</body>
+</html>
