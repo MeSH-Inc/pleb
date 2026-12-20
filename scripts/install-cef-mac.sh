@@ -85,6 +85,11 @@ if [[ -z "$RENDERER_POLICY" ]]; then
     echo "Error: failed to parse PLEB_RENDERER_POLICY_REVISION from $PROTOCOL_HEADER" >&2
     exit 1
 fi
+RENDERER_LIFECYCLE="$(sed -n 's/^#define[[:space:]]\{1,\}PLEB_RENDERER_LIFECYCLE_CAPABILITY[[:space:]]\{1,\}"\([^"]*\)"/\1/p' "$PROTOCOL_HEADER" | head -n 1)"
+if [[ -z "$RENDERER_LIFECYCLE" ]]; then
+    echo "Error: failed to parse PLEB_RENDERER_LIFECYCLE_CAPABILITY from $PROTOCOL_HEADER" >&2
+    exit 1
+fi
 MACOS_MIN_VERSION="13.0"
 
 STATE_HOME="${PLEB_HOME:-$HOME/.pleb}"
@@ -136,8 +141,9 @@ if [[ "$FORCE" -eq 0 && -f "$RENDERER_BIN" ]] && \
    has_exact_marker "$RENDERER_BIN" "PLEB_RENDERER_PROTOCOL=${RENDERER_PROTOCOL}" && \
    has_exact_marker "$RENDERER_BIN" "PLEB_RENDERER_SANDBOX=${RENDERER_SANDBOX}" && \
    has_exact_marker "$RENDERER_BIN" "PLEB_RENDERER_POLICY=${RENDERER_POLICY}" && \
+   has_exact_marker "$RENDERER_BIN" "PLEB_RENDERER_LIFECYCLE=${RENDERER_LIFECYCLE}" && \
    codesign --verify --deep --strict "$APP_DIR" >/dev/null 2>&1; then
-    echo "CEF renderer (${RENDERER_PROTOCOL}, ${RENDERER_SANDBOX}, ${RENDERER_POLICY}) already installed at $APP_DIR (use --force to rebuild)."
+    echo "CEF renderer (${RENDERER_PROTOCOL}, ${RENDERER_SANDBOX}, ${RENDERER_POLICY}, ${RENDERER_LIFECYCLE}) already installed at $APP_DIR (use --force to rebuild)."
     exit 0
 fi
 
@@ -349,8 +355,9 @@ fi
 if ! STAGED_PROTOCOL="$("$STAGED_BIN" --protocol-version)" ||
    [[ "$STAGED_PROTOCOL" != "$RENDERER_PROTOCOL" ]] ||
    ! has_exact_marker "$STAGED_BIN" "PLEB_RENDERER_SANDBOX=${RENDERER_SANDBOX}" ||
-   ! has_exact_marker "$STAGED_BIN" "PLEB_RENDERER_POLICY=${RENDERER_POLICY}"; then
-    echo "Error: staged CEF renderer did not report ${RENDERER_PROTOCOL}/${RENDERER_SANDBOX}/${RENDERER_POLICY}." >&2
+   ! has_exact_marker "$STAGED_BIN" "PLEB_RENDERER_POLICY=${RENDERER_POLICY}" ||
+   ! has_exact_marker "$STAGED_BIN" "PLEB_RENDERER_LIFECYCLE=${RENDERER_LIFECYCLE}"; then
+    echo "Error: staged CEF renderer did not report ${RENDERER_PROTOCOL}/${RENDERER_SANDBOX}/${RENDERER_POLICY}/${RENDERER_LIFECYCLE}." >&2
     exit 1
 fi
 

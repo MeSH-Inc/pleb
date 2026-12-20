@@ -8,9 +8,12 @@ use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::fetch::{fetch_document, FetchError, FetchOptions};
 use pleb::policy::RenderMode;
 use pleb::transport::cef::{
-    expected_platform_sandbox, find_renderer_in, probe_renderer_binary, probe_renderer_in,
-    CefProtocolError, CefRenderOptions, CefRenderer, CefSandboxError, CefStartupError,
-    CefStartupFailureKind, CefTimeoutError, RendererProbe, EXPECTED_PROTOCOL,
+    clamp_disk_cache_size_bytes, expected_platform_sandbox, find_renderer_in,
+    probe_renderer_binary, probe_renderer_capabilities, probe_renderer_in, CefProtocolError,
+    CefRenderOptions, CefRenderer, CefSandboxError, CefStartupError, CefStartupFailureKind,
+    CefTimeoutError, RendererCapabilities, RendererProbe, DEFAULT_DISK_CACHE_SIZE_BYTES,
+    EXPECTED_LIFECYCLE_CAPABILITY, EXPECTED_POLICY_REVISION, EXPECTED_PROTOCOL,
+    EXPECTED_SANDBOX_CAPABILITY, MAX_DISK_CACHE_SIZE_BYTES, MIN_DISK_CACHE_SIZE_BYTES,
 };
 use pleb::transport::{transport_error_kind, TransportError, TransportErrorKind};
 use std::fs;
@@ -448,6 +451,7 @@ int main(void) {
     assert(too_long == 0 && strstr(rline, "\"ready\":true") != NULL);
     assert(strstr(rline, "\"sandbox_capability\":\"sandbox-v1\"") != NULL);
     assert(strstr(rline, "\"policy_revision\":\"egress-v1\"") != NULL);
+    assert(strstr(rline, "\"lifecycle_capability\":\"lifecycle-v1\"") != NULL);
     assert(strstr(rline, "\"verified\":true") != NULL);
     assert(strstr(rline, "\"platform\":\"macos_seatbelt\"") != NULL);
     free(rline);
@@ -787,20 +791,34 @@ fn chromium_cronet_cef_version_and_keyring_parity() {
     let renderer_mac = fs::read_to_string(root.join("cef/renderer.m")).unwrap();
     let renderer_linux = fs::read_to_string(root.join("cef/renderer_linux.c")).unwrap();
     let renderer_core = fs::read_to_string(root.join("cef/renderer_core.h")).unwrap();
+    let ssrf_h = fs::read_to_string(root.join("cef/ssrf.h")).unwrap();
     let helper_core = fs::read_to_string(root.join("cef/helper_core.h")).unwrap();
+    assert!(
+        !ssrf_h.contains("include/capi/") && !ssrf_h.contains("cef_"),
+        "cef/ssrf.h must remain a pure zero-CEF-SDK header"
+    );
     assert!(
         renderer_mac.contains("--use-mock-keychain")
             && renderer_mac.contains("--password-store=basic")
+            && renderer_mac.contains("--disk-cache-size=")
+            && renderer_mac.contains("pleb_close_inherited_fds")
+            && renderer_mac.contains("pleb_start_parent_watcher")
             && renderer_mac.contains("cef_initialize(&main_args, &settings, &g_app, NULL)"),
-        "cef/renderer.m must pass --use-mock-keychain, --password-store=basic, and &g_app to prevent headless macOS Keychain hangs"
+        "cef/renderer.m must pass --use-mock-keychain, --password-store=basic, --disk-cache-size=, startup FD hygiene, parent watcher, and &g_app"
     );
     assert!(
         renderer_linux.contains("--password-store=basic")
+            && renderer_linux.contains("--disk-cache-size=")
+            && renderer_linux.contains("pleb_close_inherited_fds")
+            && renderer_linux.contains("pleb_start_parent_watcher")
             && renderer_linux.contains("cef_initialize(&main_args, &settings, &g_app, NULL)"),
-        "cef/renderer_linux.c must pass --password-store=basic and &g_app to prevent headless keyring hangs"
+        "cef/renderer_linux.c must pass --password-store=basic, --disk-cache-size=, startup FD hygiene, parent watcher, and &g_app"
     );
     assert!(
-        renderer_core.contains("on_before_command_line_processing")
+        renderer_core.contains("#include \"ssrf.h\"")
+            && renderer_core.contains("pleb_close_browser_and_shutdown")
+            && renderer_core.contains("pleb_parent_is_dead")
+            && renderer_core.contains("on_before_command_line_processing")
             && renderer_core.contains("on_before_child_process_launch")
             && renderer_core.contains("on_context_initialized")
             && renderer_core.contains("component_updates.component_updates_enabled")
@@ -815,11 +833,14 @@ fn chromium_cronet_cef_version_and_keyring_parity() {
             && renderer_core.contains("NetworkTimeServiceQuerying")
             && renderer_core.contains("PreconnectToSearch")
             && renderer_core.contains("pleb_merge_csv_switch"),
-        "cef/renderer_core.h must enforce keyring isolation, zero-egress suppression, verified pref names, feature merging, and disk cache cap"
+        "cef/renderer_core.h must enforce ssrf.h include, native lifecycle shutdown, keyring isolation, zero-egress suppression, verified pref names, feature merging, and disk cache cap"
     );
     assert!(
-        cef_mac.contains("PLEB_RENDERER_POLICY=") && cef_linux.contains("PLEB_RENDERER_POLICY="),
-        "macOS and Linux CEF installers must enforce PLEB_RENDERER_POLICY marker parity"
+        cef_mac.contains("PLEB_RENDERER_POLICY=")
+            && cef_linux.contains("PLEB_RENDERER_POLICY=")
+            && cef_mac.contains("PLEB_RENDERER_LIFECYCLE=")
+            && cef_linux.contains("PLEB_RENDERER_LIFECYCLE="),
+        "macOS and Linux CEF installers must enforce PLEB_RENDERER_POLICY and PLEB_RENDERER_LIFECYCLE marker parity"
     );
     assert!(
         helper_core.contains("on_before_command_line_processing")
@@ -900,28 +921,52 @@ fn chromium_cronet_cef_version_and_keyring_parity() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires installed v6-meta CEF renderer; run explicitly via --ignored"]
-async fn live_cef_renderer_cold_start_static_and_spa_hydration() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
+fn require_live_cef_renderer_path() -> PathBuf {
+    let no_home_cef =
+        std::env::var("PLEB_NO_HOME_CEF").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let renderer_path = std::env::var_os("PLEB_CEF_RENDERER")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .filter(|p| p.is_file())
         .or_else(|| {
+            if no_home_cef {
+                return None;
+            }
             let home = std::env::var_os("HOME").map(PathBuf::from)?;
             find_renderer_in(&home.join(".pleb"))
         })
         .expect(
-            "installed v6-meta CEF renderer not found; build with `bash scripts/install-cef-mac.sh --force` or set PLEB_CEF_RENDERER",
+            "staged live CEF renderer not found; set PLEB_CEF_RENDERER (e.g. via `bash scripts/install-cef-mac.sh --force --prefix /tmp/pleb-cef-test`)",
         );
+    assert!(
+        renderer_path.is_file(),
+        "PLEB_CEF_RENDERER does not exist at {}",
+        renderer_path.display()
+    );
     assert_eq!(
         probe_renderer_binary(&renderer_path),
         RendererProbe::Ready(renderer_path.clone()),
-        "installed renderer at {} must match {EXPECTED_PROTOCOL}",
+        "staged renderer at {} must match {EXPECTED_PROTOCOL}/{EXPECTED_SANDBOX_CAPABILITY}/{EXPECTED_POLICY_REVISION}",
         renderer_path.display()
     );
+    let caps = probe_renderer_capabilities(&renderer_path)
+        .expect("staged renderer binary must be readable for capability inspection");
+    assert!(
+        caps.supports_lifecycle_and_cache_budget(),
+        "staged renderer at {} lacks {EXPECTED_LIFECYCLE_CAPABILITY} (found {:?}); rebuild with --force",
+        renderer_path.display(),
+        caps
+    );
+    renderer_path
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires staged v6-meta/lifecycle-v1 CEF renderer; run explicitly via --ignored"]
+async fn live_cef_renderer_cold_start_static_and_spa_hydration() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let renderer_path = require_live_cef_renderer_path();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -969,7 +1014,9 @@ async fn live_cef_renderer_cold_start_static_and_spa_hydration() {
 
     let renderer = CefRenderer::new_direct(state_dir.path().to_path_buf(), None, false)
         .with_cache_dir(cache_dir)
-        .with_renderer_executable(Some(renderer_path));
+        .with_renderer_executable(Some(renderer_path))
+        .with_disk_cache_size_bytes(32 * 1024 * 1024)
+        .with_require_lifecycle_capability(true);
 
     let static_url = format!("http://{addr}/static");
     let static_res = renderer
@@ -1866,10 +1913,12 @@ async fn cef_renderer_blocks_non_http_userinfo_and_unsafe_final_url() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires built local ~/.pleb/cef renderer"]
+#[ignore = "requires staged v6-meta/lifecycle-v1 CEF renderer; run explicitly via --ignored"]
 async fn live_cef_renderer_blocks_imds_ssrf_redirect() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let renderer_path = require_live_cef_renderer_path();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1884,7 +1933,9 @@ async fn live_cef_renderer_blocks_imds_ssrf_redirect() {
     });
 
     let state = TempStateDir::new();
-    let renderer = CefRenderer::new_direct(state.path().to_path_buf(), None, false);
+    let renderer = CefRenderer::new_direct(state.path().to_path_buf(), None, false)
+        .with_renderer_executable(Some(renderer_path))
+        .with_require_lifecycle_capability(true);
     let url = format!("http://127.0.0.1:{}/redir-imds", addr.port());
     let err = renderer
         .render(&url, &CefRenderOptions::default(), Duration::from_secs(20))
@@ -2057,4 +2108,1254 @@ async fn cef_renderer_rejects_escaped_or_symlinked_cache_dir_without_launching_c
             );
         }
     }
+}
+
+#[cfg(unix)]
+fn cc_supports_asan_ubsan(scratch_dir: &Path) -> bool {
+    let probe_src = scratch_dir.join("asan_probe.c");
+    let probe_bin = scratch_dir.join("asan_probe");
+    if fs::write(&probe_src, "int main(void) { return 0; }\n").is_err() {
+        return false;
+    }
+    let compiled = std::process::Command::new("cc")
+        .args([
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+        ])
+        .arg(&probe_src)
+        .arg("-o")
+        .arg(&probe_bin)
+        .output();
+    let Ok(out) = compiled else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let mut run = std::process::Command::new(&probe_bin);
+    if cfg!(target_os = "macos") {
+        run.env("ASAN_OPTIONS", "detect_leaks=0");
+    }
+    run.output().is_ok_and(|o| o.status.success())
+}
+
+#[cfg(unix)]
+#[test]
+fn differential_c_ssrf_header_matches_rust_policy_and_passes_sanitizers() {
+    use pleb::policy::is_local_or_private_host;
+    use std::io::Write;
+
+    let c_harness = r#"
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ssrf.h"
+
+static void run_parse_http_host_unit_checks(void) {
+    char host[256];
+    int has_userinfo = 0;
+
+    assert(pleb_parse_http_host("https://Example.COM.:443/path?q=1#f", &has_userinfo, host, sizeof(host)) == 1);
+    assert(has_userinfo == 0);
+    assert(strcmp(host, "example.com") == 0);
+
+    assert(pleb_parse_http_host("http://[2606:4700:4700::1111]:8080/ok", &has_userinfo, host, sizeof(host)) == 1);
+    assert(has_userinfo == 0);
+    assert(strcmp(host, "2606:4700:4700::1111") == 0);
+
+    assert(pleb_parse_http_host("http://[::1]:8080/", &has_userinfo, host, sizeof(host)) == 1);
+    assert(strcmp(host, "::1") == 0);
+    assert(pleb_is_local_or_private_host(host) == 1);
+
+    // Embedded userinfo rejected.
+    assert(pleb_parse_http_host("https://user:pass@example.com/", &has_userinfo, host, sizeof(host)) == 0);
+    assert(has_userinfo == 1);
+
+    // Non-HTTP(S) schemes rejected.
+    assert(pleb_parse_http_host("file:///etc/passwd", &has_userinfo, host, sizeof(host)) == 0);
+    assert(pleb_parse_http_host("javascript:alert(1)", &has_userinfo, host, sizeof(host)) == 0);
+
+    // Malformed / repeated / non-IPv6 bracketed hosts rejected.
+    assert(pleb_parse_http_host("http://[[::1]]/", &has_userinfo, host, sizeof(host)) == 0);
+    assert(pleb_parse_http_host("http://[::1]evil.com/", &has_userinfo, host, sizeof(host)) == 0);
+    assert(pleb_parse_http_host("http://[example.com]/", &has_userinfo, host, sizeof(host)) == 0);
+    assert(pleb_parse_http_host("http://[1.1.1.1]/", &has_userinfo, host, sizeof(host)) == 0);
+    assert(pleb_parse_http_host("http://[::1/", &has_userinfo, host, sizeof(host)) == 0);
+    assert(pleb_parse_http_host("http:///", &has_userinfo, host, sizeof(host)) == 0);
+}
+
+int main(void) {
+    run_parse_http_host_unit_checks();
+
+    // Read NUL-free lines from stdin and print "0" or "1" for each input host.
+    char buf[1024];
+    while (fgets(buf, (int)sizeof(buf), stdin) != NULL) {
+        size_t len = strlen(buf);
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+            buf[--len] = '\0';
+        }
+        printf("%d\n", pleb_is_local_or_private_host(buf));
+    }
+    return 0;
+}
+"#;
+
+    let dir = TempStateDir::new();
+    let src = dir.path().join("diff_ssrf.c");
+    let bin = dir.path().join("diff_ssrf");
+    fs::write(&src, c_harness).unwrap();
+
+    let use_sanitizers = cc_supports_asan_ubsan(dir.path());
+    if cfg!(target_os = "macos") {
+        assert!(
+            use_sanitizers,
+            "ASan/UBSan toolchain must be available on macOS"
+        );
+    }
+
+    let cef_inc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cef");
+    let mut cc = std::process::Command::new("cc");
+    cc.args(["-std=c99", "-Wall", "-Wextra", "-Werror"]);
+    if use_sanitizers {
+        cc.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+    }
+    let compile = cc
+        .arg("-I")
+        .arg(&cef_inc)
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("cc compiler must be available");
+    assert!(
+        compile.status.success(),
+        "C SSRF differential harness failed to compile:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let oversized = format!("{}.com", "a".repeat(260));
+    let mut cases: Vec<(&str, Option<bool>)> = vec![
+        // Empty, dot-only, whitespace/control -> private (fail closed)
+        ("", Some(true)),
+        (".", Some(true)),
+        ("...", Some(true)),
+        (" ", Some(true)),
+        (" 127.0.0.1", Some(true)),
+        ("example.com ", Some(true)),
+        ("example.com\t", Some(true)),
+        // Bracket edge cases (repeated, nested, unmatched, non-IPv6)
+        ("[", Some(true)),
+        ("]", Some(true)),
+        ("[]", Some(true)),
+        ("[::1", Some(true)),
+        ("::1]", Some(true)),
+        ("[[::1]]", Some(true)),
+        ("[[[localhost]]]", Some(true)),
+        ("[[127.0.0.1]]", Some(true)),
+        ("[[example.com]]", Some(true)),
+        ("[[2606:4700:4700::1111]]", Some(true)),
+        ("[127.0.0.1]", Some(true)),
+        ("[1.1.1.1]", Some(true)),
+        ("[example.com]", Some(true)),
+        ("[::1].", Some(true)),
+        ("[2606:4700:4700::1111].", Some(true)),
+        // Local/reserved names & trailing dots
+        ("localhost", Some(true)),
+        ("LOCALHOST", Some(true)),
+        ("localhost.", Some(true)),
+        ("LOCALHOST..", Some(true)),
+        ("api.localhost", Some(true)),
+        ("api.localhost.", Some(true)),
+        ("printer.local", Some(true)),
+        ("printer.LOCAL.", Some(true)),
+        ("metadata.internal", Some(true)),
+        ("metadata.google.internal", Some(true)),
+        // Bare decimal, hex, octal, shorthand IPv4 encodings
+        ("0", Some(true)),
+        ("2130706433", Some(true)),
+        ("134744072", Some(true)),
+        ("0x7f000001", Some(true)),
+        ("0X7F000001", Some(true)),
+        ("0x7f.0.0.1", Some(true)),
+        ("0x7f.1", Some(true)),
+        ("0x7f.0x0.0x0.0x1", Some(true)),
+        ("127.0.0.0x1", Some(true)),
+        ("0xa9fea9fe", Some(true)),
+        ("0x08080808", Some(true)),
+        ("0177.0.0.1", Some(true)),
+        ("017700000001", Some(true)),
+        ("127.0.0.01", Some(true)),
+        ("01.1.1.1", Some(true)),
+        ("127.1", Some(true)),
+        ("10.1", Some(true)),
+        ("169.254.43518", Some(true)),
+        ("127..1", Some(true)),
+        ("999.999.999.999", Some(true)),
+        // Private / special IPv4 ranges (including 192.88.99.0/24!)
+        ("0.0.0.0", Some(true)),
+        ("0.12.34.56", Some(true)),
+        ("10.0.0.1", Some(true)),
+        ("100.64.0.1", Some(true)),
+        ("100.127.255.254", Some(true)),
+        ("127.0.0.1", Some(true)),
+        ("127.0.0.1.", Some(true)),
+        ("169.254.169.254", Some(true)),
+        ("172.16.0.1", Some(true)),
+        ("172.31.255.254", Some(true)),
+        ("192.0.0.1", Some(true)),
+        ("192.0.2.1", Some(true)),
+        ("192.88.99.1", Some(true)),
+        ("192.168.1.1", Some(true)),
+        ("198.18.0.1", Some(true)),
+        ("198.19.255.254", Some(true)),
+        ("198.51.100.1", Some(true)),
+        ("203.0.113.1", Some(true)),
+        ("224.0.0.1", Some(true)),
+        ("240.0.0.1", Some(true)),
+        ("255.255.255.255", Some(true)),
+        // Public IPv4 boundaries
+        ("1.1.1.1", Some(false)),
+        ("8.8.8.8", Some(false)),
+        ("93.184.216.34", Some(false)),
+        ("100.63.255.255", Some(false)),
+        ("100.128.0.1", Some(false)),
+        ("172.15.255.255", Some(false)),
+        ("172.32.0.1", Some(false)),
+        ("192.88.98.1", Some(false)),
+        ("192.88.100.1", Some(false)),
+        ("198.20.0.1", Some(false)),
+        ("223.255.255.254", Some(false)),
+        // IPv6 private, special, mapped, zone IDs, and public
+        ("::", Some(true)),
+        ("::1", Some(true)),
+        ("[::1]", Some(true)),
+        ("[::ffff:127.0.0.1]", Some(true)),
+        ("::ffff:93.184.216.34", Some(true)),
+        ("::93.184.216.34", Some(true)),
+        ("64:ff9b::1", Some(true)),
+        ("64:ff9b:1::1", Some(true)),
+        ("100::1", Some(true)),
+        ("2001::1", Some(true)),
+        ("2001:1::1", Some(false)),
+        ("2001:1::3", Some(false)),
+        ("2001:1::4", Some(true)),
+        ("2001:2::1", Some(true)),
+        ("2001:3::1", Some(false)),
+        ("2001:4:112::1", Some(false)),
+        ("2001:30::1", Some(false)),
+        ("2001:db8::1", Some(true)),
+        ("[2001:db8::1]", Some(true)),
+        ("2002::1", Some(true)),
+        ("3fff::1", Some(true)),
+        ("fc00::1", Some(true)),
+        ("fe80::1", Some(true)),
+        ("ff02::1", Some(true)),
+        ("fe80::1%en0", Some(true)),
+        ("[fe80::1%25en0]", Some(true)),
+        ("127.0.0.1:8080", Some(true)),
+        ("example.com:443", Some(true)),
+        ("2606:4700:4700::1111", Some(false)),
+        ("[2606:4700:4700::1111]", Some(false)),
+        ("[2606:2800:220:1:248:1893:25c8:1946]", Some(false)),
+        ("2606:4700::0177.0.0.1", Some(true)),
+        ("[2606:4700::0177.0.0.1]", Some(true)),
+        // Public domains (including hex-character domains & hyphenated IP-like names)
+        ("example.com", Some(false)),
+        ("example.com.", Some(false)),
+        ("dead.cafe", Some(false)),
+        ("ab.cd", Some(false)),
+        ("0x-cdn.example.com", Some(false)),
+        ("127-0-0-1.example.com", Some(false)),
+        ("xn--bcher-kva.example", Some(false)),
+    ];
+    cases.push((oversized.as_str(), Some(true)));
+
+    let mut child = std::process::Command::new(&bin);
+    if use_sanitizers && cfg!(target_os = "macos") {
+        child.env("ASAN_OPTIONS", "detect_leaks=0");
+    }
+    let mut spawned = child
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to execute C SSRF harness");
+
+    {
+        let stdin = spawned.stdin.as_mut().unwrap();
+        for (host, _) in &cases {
+            stdin.write_all(host.as_bytes()).unwrap();
+            stdin.write_all(b"\n").unwrap();
+        }
+    }
+
+    let out = spawned.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "C SSRF harness failed (status={:?}):\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let results: Vec<bool> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| match l.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("unexpected C SSRF output line: {other:?}"),
+        })
+        .collect();
+    assert_eq!(results.len(), cases.len(), "output line count mismatch");
+
+    for ((host, expected), c_private) in cases.iter().zip(results) {
+        let rust_private = is_local_or_private_host(host);
+        assert_eq!(
+            c_private, rust_private,
+            "C/Rust SSRF drift for host={host:?}: c={c_private}, rust={rust_private}"
+        );
+        if let Some(exp) = expected {
+            assert_eq!(
+                rust_private, *exp,
+                "unexpected SSRF classification for host={host:?}: got={rust_private}, expected={exp}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn c_protocol_browser_env_and_ssrf_pass_asan_ubsan() {
+    let c_harness = r#"
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
+#define PLEB_WITH_LIFECYCLE 1
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "protocol.h"
+#include "ssrf.h"
+
+int main(void) {
+    // 1. protocol.h JSON edge cases (truncation, surrogates, NUL escape, huge timeout, unknown keys).
+    PlebRenderRequest req = {0};
+    char err[256] = {0};
+
+    assert(pleb_parse_request_line("{\"url\":\"https://example.com\",\"timeout_ms\":999999999999}", &req, err, sizeof(err)) == 0);
+    assert(req.timeout_ms == 600000);
+    pleb_render_request_free(&req);
+
+    const char* bad_requests[] = {
+        "",
+        "[]",
+        "{}",
+        "{\"url\":\"\"}",
+        "{\"url\":\"https://a.com\\\"",
+        "{\"url\":\"https://a.com\\",
+        "{\"url\":\"https://a.com\\u12\"}",
+        "{\"url\":\"https://a.com\\u0000\"}",
+        "{\"url\":\"https://a.com\\uD800\"}",
+        "{\"url\":\"https://a.com\\uDC00\"}",
+        "{\"url\":\"https://a.com\\uD800\\u0041\"}",
+        "{\"url\":\"https://a.com\",\"timeout_ms\":0}",
+        "{\"url\":\"https://a.com\",\"timeout_ms\":-5}",
+        "{\"url\":\"https://a.com\",\"unknown\":1}",
+        "{\"url\":\"https://a.com\"} trailing",
+    };
+    for (size_t i = 0; i < sizeof(bad_requests) / sizeof(bad_requests[0]); i++) {
+        assert(pleb_parse_request_line(bad_requests[i], &req, err, sizeof(err)) != 0);
+    }
+
+    // 2. browser_environment.h JS string escaping edge cases (truncated UTF-8, U+2028/U+2029, controls).
+    const char* js_inputs[] = {
+        "",
+        "plain selector [data-id='1']",
+        "line\nbreak\r\t\"quote\"\\'slash\\",
+        "\x01\x1f\x7f",
+        "\xE2\x80\xA8\xE2\x80\xA9",
+        "trunc1:\xE2",
+        "trunc2:\xE2\x80",
+    };
+    for (size_t i = 0; i < sizeof(js_inputs) / sizeof(js_inputs[0]); i++) {
+        char* esc = pleb_escape_js_string(js_inputs[i]);
+        assert(esc != NULL);
+        free(esc);
+    }
+    char* u2028 = pleb_escape_js_string("a\xE2\x80\xA8" "b\xE2\x80\xA9" "c");
+    assert(u2028 != NULL);
+    assert(strcmp(u2028, "a\\u2028b\\u2029c") == 0);
+    free(u2028);
+
+    char* poller = pleb_build_poller_js("div[data-x='1']", "M:", "E:", NULL, NULL, "all", 99, 5000, 999999);
+    assert(poller != NULL);
+    free(poller);
+
+    // 3. Disk cache size parsing & safe positive clamping.
+    uint64_t parsed = 0;
+    assert(pleb_parse_disk_cache_size("134217728", &parsed) == 1 && parsed == 134217728ULL);
+    assert(pleb_parse_disk_cache_size("0", &parsed) == 1 && parsed == PLEB_MIN_DISK_CACHE_SIZE_BYTES);
+    assert(pleb_parse_disk_cache_size("1024", &parsed) == 1 && parsed == PLEB_MIN_DISK_CACHE_SIZE_BYTES);
+    assert(pleb_parse_disk_cache_size("99999999999999999999999999", &parsed) == 1 &&
+           parsed == PLEB_MAX_DISK_CACHE_SIZE_BYTES);
+    assert(pleb_parse_disk_cache_size("", &parsed) == 0);
+    assert(pleb_parse_disk_cache_size("-10", &parsed) == 0);
+    assert(pleb_parse_disk_cache_size("128mb", &parsed) == 0);
+    assert(pleb_parse_disk_cache_size("99999999999999999999999999x", &parsed) == 0);
+
+    // 4. pleb_close_inherited_fds closes FDs > 2 while keeping 0, 1, 2 intact.
+    int extra_pipe[2] = {-1, -1};
+    assert(pipe(extra_pipe) == 0);
+    assert(extra_pipe[0] > 2 && extra_pipe[1] > 2);
+    pleb_close_inherited_fds();
+    assert(fcntl(extra_pipe[0], F_GETFD) == -1 && errno == EBADF);
+    assert(fcntl(extra_pipe[1], F_GETFD) == -1 && errno == EBADF);
+    assert(fcntl(STDOUT_FILENO, F_GETFD) != -1);
+
+    // 5. PlebFdLineReader multi-line buffering, CRLF stripping, and oversized line draining.
+    int line_pipe[2] = {-1, -1};
+    assert(pipe(line_pipe) == 0);
+    const char* payload = "first\r\n0123456789abcdef\nthird\n";
+    assert(write(line_pipe[1], payload, strlen(payload)) == (ssize_t)strlen(payload));
+    close(line_pipe[1]);
+
+    PlebFdLineReader lr;
+    pleb_fd_line_reader_init(&lr, line_pipe[0]);
+    char* line = NULL;
+    int too_long = 0;
+
+    assert(pleb_read_line_interruptible(&lr, -1, &line, 10, &too_long) == 1);
+    assert(too_long == 0 && line != NULL && strcmp(line, "first") == 0);
+    free(line);
+
+    assert(pleb_read_line_interruptible(&lr, -1, &line, 10, &too_long) == 1);
+    assert(too_long == 1 && line == NULL);
+
+    assert(pleb_read_line_interruptible(&lr, -1, &line, 10, &too_long) == 1);
+    assert(too_long == 0 && line != NULL && strcmp(line, "third") == 0);
+    free(line);
+
+    assert(pleb_read_line_interruptible(&lr, -1, &line, 10, &too_long) == 0);
+    close(line_pipe[0]);
+
+    // 6. ssrf.h spot checks under ASan/UBSan.
+    assert(pleb_is_local_or_private_host("") == 1);
+    assert(pleb_is_local_or_private_host("192.88.99.1") == 1);
+    assert(pleb_is_local_or_private_host("[[::1]]") == 1);
+    assert(pleb_is_local_or_private_host("2130706433") == 1);
+    assert(pleb_is_local_or_private_host("0x7f000001") == 1);
+    assert(pleb_is_local_or_private_host("[2606:4700:4700::1111]") == 0);
+    assert(pleb_is_local_or_private_host("example.com") == 0);
+
+    return 0;
+}
+"#;
+
+    let dir = TempStateDir::new();
+    let src = dir.path().join("test_sanitizers.c");
+    let bin = dir.path().join("test_sanitizers");
+    fs::write(&src, c_harness).unwrap();
+    generate_reveal_header(dir.path());
+
+    let use_sanitizers = cc_supports_asan_ubsan(dir.path());
+    if cfg!(target_os = "macos") {
+        assert!(
+            use_sanitizers,
+            "ASan/UBSan toolchain must be available on macOS"
+        );
+    }
+
+    let cef_inc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cef");
+    let mut cc = std::process::Command::new("cc");
+    cc.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-pthread"]);
+    if use_sanitizers {
+        cc.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+    }
+    let compile = cc
+        .arg("-I")
+        .arg(dir.path())
+        .arg("-I")
+        .arg(&cef_inc)
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("cc compiler must be available");
+    assert!(
+        compile.status.success(),
+        "C ASan/UBSan harness failed to compile:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let mut run = std::process::Command::new(&bin);
+    if use_sanitizers && cfg!(target_os = "macos") {
+        run.env("ASAN_OPTIONS", "detect_leaks=0");
+    }
+    let out = run.output().expect("failed to run C ASan/UBSan harness");
+    assert!(
+        out.status.success(),
+        "C ASan/UBSan harness failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cef_capability_marker_and_disk_cache_size_contract() {
+    // 1. Clamping bounds prevent 0 (Chromium unbounded default) and huge values.
+    assert_eq!(clamp_disk_cache_size_bytes(0), MIN_DISK_CACHE_SIZE_BYTES);
+    assert_eq!(
+        clamp_disk_cache_size_bytes(u64::MAX),
+        MAX_DISK_CACHE_SIZE_BYTES
+    );
+    assert_eq!(
+        clamp_disk_cache_size_bytes(32 * 1024 * 1024),
+        32 * 1024 * 1024
+    );
+
+    // 2. Stale renderer lacking PLEB_RENDERER_LIFECYCLE is NOT misidentified as supporting
+    //    lifecycle/cache budget, and fails closed with rebuild hint when custom budget or
+    //    lifecycle capability is requested (with zero launches).
+    let stale_dir = state_dir_with_cef();
+    let stale_bin = stale_dir.path().join("cef/pleb-renderer");
+    let stale_launch_log = stale_dir.path().join("stale-launches.log");
+    write_executable(
+        &stale_bin,
+        &format!(
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\necho launch >> {:?}\nexit 0\n",
+            stale_launch_log
+        ),
+    );
+    let stale_caps = probe_renderer_capabilities(&stale_bin).unwrap();
+    assert_eq!(
+        stale_caps,
+        RendererCapabilities {
+            protocol: Some(EXPECTED_PROTOCOL.to_string()),
+            sandbox: Some(EXPECTED_SANDBOX_CAPABILITY.to_string()),
+            policy: Some(EXPECTED_POLICY_REVISION.to_string()),
+            lifecycle: None,
+        }
+    );
+    assert!(!stale_caps.supports_lifecycle_and_cache_budget());
+    assert_eq!(
+        probe_renderer_binary(&stale_bin),
+        RendererProbe::Ready(stale_bin.clone())
+    );
+
+    let stale_with_budget = CefRenderer::new_direct(stale_dir.path().to_path_buf(), None, false)
+        .with_disk_cache_size_bytes(32 * 1024 * 1024);
+    assert!(!stale_with_budget.supports_lifecycle_and_cache_budget());
+    let err = stale_with_budget
+        .render(
+            "https://mock.example/stale-budget",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is::<CefProtocolError>(), "got {err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains(EXPECTED_LIFECYCLE_CAPABILITY), "{msg}");
+    assert!(msg.contains("install-cef-"), "{msg}");
+    assert!(
+        !stale_launch_log.exists(),
+        "stale renderer must never be launched when custom disk-cache-size is requested"
+    );
+
+    // 3. Mismatched lifecycle marker is rejected by probe_renderer_binary directly.
+    let mismatch_bin = stale_dir.path().join("cef/mismatch-renderer");
+    write_executable(
+        &mismatch_bin,
+        "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n# PLEB_RENDERER_POLICY=egress-v1\n# PLEB_RENDERER_LIFECYCLE=lifecycle-v0\nexit 0\n",
+    );
+    assert!(matches!(
+        probe_renderer_binary(&mismatch_bin),
+        RendererProbe::ProtocolMismatch {
+            found: Some(ref f),
+            ..
+        } if f.contains("lifecycle-v0")
+    ));
+
+    // 4. Updated lifecycle-v1 renderer receives default 128 MiB and custom clamped --disk-cache-size.
+    let updated_dir = state_dir_with_cef();
+    let updated_bin = updated_dir.path().join("cef/pleb-renderer");
+    let argv_log = updated_dir.path().join("argv.log");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v1
+import json, sys
+
+with open({argv_log:?}, "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+
+sys.stdout.write(json.dumps({{
+    "ready": True,
+    "protocol": "v6-meta",
+    "sandbox_capability": "sandbox-v1",
+    "policy_revision": "egress-v1",
+    "lifecycle_capability": "lifecycle-v1",
+    "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}},
+    "error": None,
+    "error_kind": None,
+}}) + "\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        break
+    req = json.loads(line)
+    html = b"<html><body><p>ok</p></body></html>"
+    hdr = {{"status_code": 200, "final_url": req["url"], "html_bytes": len(html), "error": None}}
+    sys.stdout.write(json.dumps(hdr) + "\n")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(html)
+    sys.stdout.buffer.flush()
+"#,
+        argv_log = argv_log,
+        platform = expected_platform_sandbox(),
+    );
+    write_executable(&updated_bin, &script);
+    assert!(probe_renderer_capabilities(&updated_bin)
+        .unwrap()
+        .supports_lifecycle_and_cache_budget());
+
+    let default_renderer = CefRenderer::new_direct(updated_dir.path().to_path_buf(), None, false);
+    assert!(default_renderer.supports_lifecycle_and_cache_budget());
+    assert_eq!(
+        default_renderer.effective_disk_cache_size_bytes(),
+        DEFAULT_DISK_CACHE_SIZE_BYTES
+    );
+    default_renderer
+        .render(
+            "https://mock.example/default-cache",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    drop(default_renderer);
+
+    let custom_renderer = CefRenderer::new_direct(updated_dir.path().to_path_buf(), None, false)
+        .with_disk_cache_size_bytes(32 * 1024 * 1024)
+        .with_require_lifecycle_capability(true);
+    custom_renderer
+        .render(
+            "https://mock.example/custom-cache",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    drop(custom_renderer);
+
+    let argv_lines: Vec<Vec<String>> = fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(argv_lines.len(), 2);
+    assert!(
+        argv_lines[0]
+            .iter()
+            .any(|a| a == &format!("--disk-cache-size={DEFAULT_DISK_CACHE_SIZE_BYTES}")),
+        "default launch missing 128 MiB disk-cache-size: {:?}",
+        argv_lines[0]
+    );
+    assert!(
+        argv_lines[1]
+            .iter()
+            .any(|a| a == "--disk-cache-size=33554432"),
+        "custom launch missing 32 MiB disk-cache-size: {:?}",
+        argv_lines[1]
+    );
+
+    // 5. Updated binary whose ready banner omits lifecycle_capability fails closed.
+    let bad_banner_dir = state_dir_with_cef();
+    let bad_banner_bin = bad_banner_dir.path().join("cef/pleb-renderer");
+    write_executable(
+        &bad_banner_bin,
+        &format!(
+            r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v1
+import json, sys
+sys.stdout.write(json.dumps({{
+    "ready": True,
+    "protocol": "v6-meta",
+    "sandbox_capability": "sandbox-v1",
+    "policy_revision": "egress-v1",
+    "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}
+}}) + "\n")
+sys.stdout.flush()
+sys.stdin.read()
+"#,
+            platform = expected_platform_sandbox(),
+        ),
+    );
+    let r_bad = CefRenderer::new_direct(bad_banner_dir.path().to_path_buf(), None, false);
+    let err = r_bad
+        .render(
+            "https://mock.example/missing-lc-banner",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is::<CefProtocolError>(), "got {err:?}");
+    assert!(err.to_string().contains(EXPECTED_LIFECYCLE_CAPABILITY));
+}
+
+#[cfg(unix)]
+fn list_process_group_pids(pgid: i32) -> Vec<i32> {
+    let output = std::process::Command::new("ps")
+        .args(["-eo", "pid=,pgid="])
+        .output()
+        .expect("ps must be available");
+    assert!(output.status.success(), "ps command failed");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid: i32 = parts.next()?.parse().ok()?;
+            let grp: i32 = parts.next()?.parse().ok()?;
+            (grp == pgid).then_some(pid)
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn kill_process_group(pgid: i32) {
+    if pgid > 1 {
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn deterministic_owner_sigkill_native_c_watcher_leaves_zero_orphans() {
+    // Compiles a native C mock renderer using the real cef/protocol.h lifecycle
+    // machinery (FD closure + OS-native kqueue/pidfd parent watcher + interruptible
+    // stdin reader + bounded hard-exit escalation) and verifies zero surviving
+    // renderer/helper PIDs after owner SIGKILL across idle, leaked-pipe, mid-render,
+    // and wedged-teardown modes.
+    let mock_c = r#"
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
+#define PLEB_WITH_LIFECYCLE 1
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "protocol.h"
+
+int main(int argc, char* argv[]) {
+    int grace_ms = 600;
+    for (int i = 1; i < argc; i++) {
+        if (strncmp(argv[i], "--grace-ms=", 11) == 0) {
+            grace_ms = atoi(argv[i] + 11);
+        }
+    }
+
+    pleb_close_inherited_fds();
+    pleb_start_parent_watcher(grace_ms);
+    if (pleb_parent_is_dead()) {
+        pleb_stop_parent_watcher();
+        return 0;
+    }
+
+    // Spawn a simulated Chromium helper child in the same process group.
+    pid_t helper = fork();
+    if (helper == 0) {
+        for (;;) {
+            sleep(30);
+        }
+        _exit(0);
+    }
+
+    PlebSandboxStatus sb = {0};
+    sb.verified = 1;
+    snprintf(sb.platform, sizeof(sb.platform), "mock_native");
+    snprintf(sb.detail, sizeof(sb.detail), "helper=%d", (int)helper);
+    pleb_write_ready_detailed(stdout, 1, &sb, NULL, NULL);
+
+    PlebFdLineReader reader;
+    pleb_fd_line_reader_init(&reader, STDIN_FILENO);
+    char* line = NULL;
+    int too_long = 0;
+    while (!pleb_parent_is_dead() &&
+           pleb_read_line_interruptible(
+               &reader,
+               pleb_parent_dead_notify_fd(),
+               &line,
+               PLEB_MAX_REQUEST_LINE_BYTES,
+               &too_long)) {
+        if (too_long) continue;
+        if (strcmp(line, "midrender") == 0) {
+            // Simulate render_url_v6 tick loop polling pleb_parent_is_dead().
+            for (int i = 0; i < 600 && !pleb_parent_is_dead(); i++) {
+                usleep(25000);
+            }
+        } else if (strcmp(line, "wedged") == 0) {
+            // Simulate a wedged main thread stuck in cef_shutdown(); bounded
+            // watcher grace escalation must hard-kill the process group.
+            sleep(30);
+        }
+        free(line);
+        line = NULL;
+    }
+
+    if (helper > 0) {
+        kill(helper, SIGTERM);
+        waitpid(helper, NULL, 0);
+    }
+    pleb_stop_parent_watcher();
+    return 0;
+}
+"#;
+
+    let dir = TempStateDir::new();
+    let src = dir.path().join("mock_native_renderer.c");
+    let bin = dir.path().join("mock_native_renderer");
+    fs::write(&src, mock_c).unwrap();
+    generate_reveal_header(dir.path());
+
+    let cef_inc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cef");
+    let compile = std::process::Command::new("cc")
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-pthread"])
+        .arg("-I")
+        .arg(dir.path())
+        .arg("-I")
+        .arg(&cef_inc)
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("cc compiler must be available");
+    assert!(
+        compile.status.success(),
+        "native mock renderer failed to compile:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let owner_driver = r#"
+import json, os, subprocess, sys, time
+
+bin_path = sys.argv[1]
+mode = sys.argv[2]
+
+# Pass an extra inherited pipe FD > 2 to verify startup FD hygiene closes it.
+extra_r, extra_w = os.pipe()
+os.set_inheritable(extra_w, True)
+
+p = subprocess.Popen(
+    [bin_path, "--grace-ms=500"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    pass_fds=(extra_w,),
+    start_new_session=True,
+)
+os.close(extra_w)
+banner_line = p.stdout.readline().decode("utf-8", "replace").strip()
+os.set_blocking(extra_r, False)
+try:
+    fd_closed = (os.read(extra_r, 16) == b"")
+except BlockingIOError:
+    fd_closed = False
+os.close(extra_r)
+
+holder = None
+if mode == "pipe_leak":
+    holder = subprocess.Popen(["sleep", "30"], pass_fds=(p.stdin.fileno(),), start_new_session=True)
+elif mode in ("midrender", "wedged"):
+    p.stdin.write((mode + "\n").encode())
+    p.stdin.flush()
+    time.sleep(0.15)
+
+print(json.dumps({
+    "child_pid": p.pid,
+    "holder_pid": holder.pid if holder else None,
+    "fd_closed": fd_closed,
+    "banner": json.loads(banner_line),
+}), flush=True)
+time.sleep(60)
+"#;
+
+    for mode in ["idle", "pipe_leak", "midrender", "wedged"] {
+        let mut owner = std::process::Command::new("python3")
+            .args(["-c", owner_driver, bin.to_str().unwrap(), mode])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3 must be available");
+
+        let mut reader = std::io::BufReader::new(owner.stdout.take().unwrap());
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        let info: serde_json::Value =
+            serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("{mode}: {e} ({line:?})"));
+        assert_eq!(
+            info["fd_closed"].as_bool(),
+            Some(true),
+            "{mode}: inherited FD > 2 was not closed at startup"
+        );
+        assert_eq!(
+            info["banner"]["lifecycle_capability"].as_str(),
+            Some(EXPECTED_LIFECYCLE_CAPABILITY),
+            "{mode}: banner missing lifecycle_capability"
+        );
+        let child_pid = info["child_pid"].as_i64().unwrap() as i32;
+        let holder_pid = info["holder_pid"].as_i64().map(|p| p as i32);
+
+        let before = list_process_group_pids(child_pid);
+        assert!(
+            before.len() >= 2,
+            "{mode}: expected renderer + helper PIDs in pgrp {child_pid}, found {before:?}"
+        );
+
+        // SIGKILL the owner immediately.
+        let owner_pid = owner.id() as i32;
+        unsafe {
+            libc::kill(owner_pid, libc::SIGKILL);
+        }
+        let _ = owner.wait();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut surviving = list_process_group_pids(child_pid);
+        while !surviving.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            surviving = list_process_group_pids(child_pid);
+        }
+
+        if let Some(hpid) = holder_pid {
+            unsafe {
+                let _ = libc::kill(hpid, libc::SIGKILL);
+            }
+        }
+        if !surviving.is_empty() {
+            kill_process_group(child_pid);
+        }
+        assert!(
+            surviving.is_empty(),
+            "{mode}: surviving child/helper PIDs after owner SIGKILL: {surviving:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires staged v6-meta/lifecycle-v1 CEF renderer; run explicitly via --ignored"]
+async fn live_cef_renderer_owner_sigkill_leaves_zero_orphans() {
+    use tokio::net::TcpListener;
+
+    let renderer_path = require_live_cef_renderer_path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Hold accepted sockets open without replying so mid-render stays inside render_url_v6.
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let owner_driver = r#"
+import json, os, subprocess, sys, time
+
+bin_path, cache_dir, mode, port = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+extra_r, extra_w = os.pipe()
+os.set_inheritable(extra_w, True)
+
+p = subprocess.Popen(
+    [bin_path, f"--cache-dir={cache_dir}", "--disk-cache-size=33554432"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    pass_fds=(extra_w,),
+    start_new_session=True,
+)
+os.close(extra_w)
+banner_line = p.stdout.readline().decode("utf-8", "replace").strip()
+os.set_blocking(extra_r, False)
+try:
+    fd_closed = (os.read(extra_r, 16) == b"")
+except BlockingIOError:
+    fd_closed = False
+os.close(extra_r)
+
+holder = None
+if mode == "pipe_leak":
+    holder = subprocess.Popen(["sleep", "30"], pass_fds=(p.stdin.fileno(),), start_new_session=True)
+elif mode == "midrender":
+    req = json.dumps({"url": f"http://127.0.0.1:{port}/stall", "timeout_ms": 20000, "reveal": "none", "scroll": 0}) + "\n"
+    p.stdin.write(req.encode())
+    p.stdin.flush()
+    time.sleep(0.5)
+
+print(json.dumps({
+    "child_pid": p.pid,
+    "holder_pid": holder.pid if holder else None,
+    "fd_closed": fd_closed,
+    "banner": json.loads(banner_line),
+}), flush=True)
+time.sleep(60)
+"#;
+
+    for mode in ["idle", "midrender", "pipe_leak"] {
+        let state = TempStateDir::new();
+        let cache = state.path().join("cef-cache");
+        fs::create_dir_all(&cache).unwrap();
+
+        let mut owner = std::process::Command::new("python3")
+            .args([
+                "-c",
+                owner_driver,
+                renderer_path.to_str().unwrap(),
+                cache.to_str().unwrap(),
+                mode,
+                &port.to_string(),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3 must be available");
+
+        let mut reader = std::io::BufReader::new(owner.stdout.take().unwrap());
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        let info: serde_json::Value =
+            serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("{mode}: {e} ({line:?})"));
+        assert_eq!(info["banner"]["ready"].as_bool(), Some(true), "{mode}");
+        assert_eq!(
+            info["banner"]["lifecycle_capability"].as_str(),
+            Some(EXPECTED_LIFECYCLE_CAPABILITY),
+            "{mode}"
+        );
+        assert_eq!(
+            info["fd_closed"].as_bool(),
+            Some(true),
+            "{mode}: live pleb-renderer must close inherited FDs > 2"
+        );
+
+        let child_pid = info["child_pid"].as_i64().unwrap() as i32;
+        let holder_pid = info["holder_pid"].as_i64().map(|p| p as i32);
+        let before = list_process_group_pids(child_pid);
+        assert!(
+            before.len() >= 2,
+            "{mode}: expected browser + Chromium helpers in pgrp {child_pid}, found {before:?}"
+        );
+
+        let owner_pid = owner.id() as i32;
+        unsafe {
+            libc::kill(owner_pid, libc::SIGKILL);
+        }
+        let _ = owner.wait();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut surviving = list_process_group_pids(child_pid);
+        while !surviving.is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            surviving = list_process_group_pids(child_pid);
+        }
+
+        if let Some(hpid) = holder_pid {
+            unsafe {
+                let _ = libc::kill(hpid, libc::SIGKILL);
+            }
+        }
+        if !surviving.is_empty() {
+            kill_process_group(child_pid);
+        }
+        assert!(
+            surviving.is_empty(),
+            "{mode}: live CEF surviving PIDs after owner SIGKILL: {surviving:?}"
+        );
+    }
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires staged v6-meta/lifecycle-v1 CEF renderer; run explicitly via --ignored"]
+async fn live_cef_renderer_egress_v1_netlog_has_zero_unexpected_egress() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::process::CommandExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let renderer_path = require_live_cef_renderer_path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = b"<!DOCTYPE html><html><head><title>NetLog</title></head><body><main><p>Zero egress probe ok.</p></main></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+            });
+        }
+    });
+
+    let state = TempStateDir::new();
+    let cache = state.path().join("cef-cache");
+    fs::create_dir_all(&cache).unwrap();
+    let netlog_path = state.path().join("netlog.json");
+    let state_path = state.path().to_path_buf();
+    let netlog_for_thread = netlog_path.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(&renderer_path);
+        cmd.process_group(0)
+            .arg(format!("--cache-dir={}", cache.display()))
+            .arg("--disk-cache-size=33554432")
+            .arg(format!("--log-net-log={}", netlog_for_thread.display()))
+            .env("PLEB_HOME", &state_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().expect("failed to launch live pleb-renderer");
+        let pgid = child.id() as i32;
+        struct GroupGuard(Option<i32>);
+        impl Drop for GroupGuard {
+            fn drop(&mut self) {
+                if let Some(pgid) = self.0.take() {
+                    kill_process_group(pgid);
+                }
+            }
+        }
+        let mut guard = GroupGuard(Some(pgid));
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let mut banner_line = String::new();
+        stdout.read_line(&mut banner_line).unwrap();
+        let banner: serde_json::Value = serde_json::from_str(banner_line.trim()).unwrap();
+        assert_eq!(banner["ready"].as_bool(), Some(true), "{banner}");
+        assert_eq!(
+            banner["policy_revision"].as_str(),
+            Some(EXPECTED_POLICY_REVISION)
+        );
+        assert_eq!(
+            banner["lifecycle_capability"].as_str(),
+            Some(EXPECTED_LIFECYCLE_CAPABILITY)
+        );
+
+        let req = serde_json::json!({
+            "url": format!("http://{addr}/netlog"),
+            "timeout_ms": 15000,
+            "reveal": "none",
+            "scroll": 0
+        });
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+
+        let mut hdr_line = String::new();
+        stdout.read_line(&mut hdr_line).unwrap();
+        let hdr: serde_json::Value = serde_json::from_str(hdr_line.trim()).unwrap();
+        assert_eq!(hdr["status_code"].as_u64(), Some(200), "{hdr}");
+        let html_bytes = hdr["html_bytes"].as_u64().unwrap() as usize;
+        let mut html_buf = vec![0u8; html_bytes];
+        stdout.read_exact(&mut html_buf).unwrap();
+        assert!(String::from_utf8_lossy(&html_buf).contains("Zero egress probe ok."));
+
+        drop(stdin);
+        let status = child.wait().unwrap();
+        guard.0 = None;
+        assert!(
+            status.success(),
+            "live pleb-renderer exited abnormally: {status}"
+        );
+    })
+    .await;
+    server.abort();
+    result.unwrap();
+
+    let raw_netlog = fs::read_to_string(&netlog_path).expect("NetLog file must exist");
+    let netlog: serde_json::Value =
+        serde_json::from_str(&raw_netlog).expect("NetLog must be valid JSON after clean shutdown");
+    let event_types = netlog["constants"]["logEventTypes"]
+        .as_object()
+        .expect("NetLog constants.logEventTypes");
+    let type_names: std::collections::HashMap<u64, &str> = event_types
+        .iter()
+        .filter_map(|(name, id)| Some((id.as_u64()?, name.as_str())))
+        .collect();
+
+    let mut unexpected = Vec::new();
+    if let Some(events) = netlog["events"].as_array() {
+        for ev in events {
+            let Some(ty_id) = ev.get("type").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let Some(name) = type_names.get(&ty_id).copied() else {
+                continue;
+            };
+            if matches!(
+                name,
+                "HOST_RESOLVER_MANAGER_REQUEST"
+                    | "HOST_RESOLVER_IMPL_JOB"
+                    | "TCP_CONNECT"
+                    | "QUIC_SESSION"
+                    | "URL_REQUEST_START_JOB"
+            ) {
+                let params = &ev["params"];
+                if let Some(host) = params.get("host").and_then(|v| v.as_str()) {
+                    let is_allowed_host = host == "http://127.0.0.1:0"
+                        || host == "127.0.0.1"
+                        || host.starts_with("127.0.0.1:")
+                        || host == "[::1]"
+                        || host.starts_with("[::1]:")
+                        || host == "localhost"
+                        || host.starts_with("localhost:");
+                    if !is_allowed_host {
+                        unexpected.push(format!("{name}: host={host}"));
+                    }
+                }
+                if let Some(url) = params.get("url").and_then(|v| v.as_str()) {
+                    let allowed_origin = format!("http://{addr}");
+                    let allowed_origin_slash = format!("http://{addr}/");
+                    if (url.starts_with("http://") || url.starts_with("https://"))
+                        && url != allowed_origin
+                        && !url.starts_with(&allowed_origin_slash)
+                        && url != "http://127.0.0.1:0"
+                        && !url.starts_with("http://127.0.0.1:0/")
+                    {
+                        unexpected.push(format!("{name}: url={url}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "egress-v1 NetLog observed unexpected external network activity: {unexpected:?}"
+    );
 }

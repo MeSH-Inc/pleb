@@ -578,12 +578,51 @@ pub fn resolved_addresses_are_public(addresses: &[std::net::SocketAddr]) -> bool
             .all(|addr| !is_local_or_private_ip(addr.ip()))
 }
 
+fn is_ambiguous_numeric_ipv4(norm: &str) -> bool {
+    if norm.is_empty() {
+        return false;
+    }
+    let all_num_or_dot = norm
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f' | b'x' | b'.'));
+    if !all_num_or_dot {
+        return false;
+    }
+    let tld = norm.rsplit_once('.').map_or(norm, |(_, tail)| tail);
+    tld.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
 pub fn is_local_or_private_host(host: &str) -> bool {
-    let normalized = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    if host.is_empty() {
+        return true;
+    }
+    let (inner, bracketed) = if host.len() >= 2 && host.starts_with('[') && host.ends_with(']') {
+        (&host[1..host.len() - 1], true)
+    } else {
+        (host, false)
+    };
+    // Fail closed on repeated, nested, or unmatched brackets (e.g. "[[::1]]", "[::1").
+    if inner.as_bytes().iter().any(|&b| b == b'[' || b == b']') {
+        return true;
+    }
+    let trimmed = if bracketed {
+        inner
+    } else {
+        inner.trim_end_matches('.')
+    };
+    if trimmed.is_empty() || trimmed.len() >= 256 {
+        return true;
+    }
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return true;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if bracketed {
+        return match normalized.parse::<std::net::Ipv6Addr>() {
+            Ok(v6) => is_local_or_private_ip(IpAddr::V6(v6)),
+            Err(_) => true,
+        };
+    }
     if normalized == "localhost"
         || normalized.ends_with(".localhost")
         || normalized.ends_with(".local")
@@ -594,7 +633,11 @@ pub fn is_local_or_private_host(host: &str) -> bool {
     if let Ok(ip) = normalized.parse::<IpAddr>() {
         return is_local_or_private_ip(ip);
     }
-    false
+    if normalized.contains(':') {
+        // Unparsed colon (e.g. IPv6 zone ID or unstripped host:port) fails closed.
+        return true;
+    }
+    is_ambiguous_numeric_ipv4(&normalized)
 }
 
 pub(crate) fn canonical_url_host(url: &Url) -> Option<String> {

@@ -18,7 +18,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#define PLEB_WITH_LIFECYCLE 1
 #include "protocol.h"
+#include "ssrf.h"
 #include "include/capi/cef_app_capi.h"
 #include "include/capi/cef_browser_capi.h"
 #include "include/capi/cef_browser_process_handler_capi.h"
@@ -40,6 +42,8 @@
 // ── Shared renderer state ─────────────────────────────────────
 
 static cef_browser_t* g_browser = NULL;
+static int g_browser_closed = 0;
+static uint64_t g_disk_cache_size_bytes = PLEB_DEFAULT_DISK_CACHE_SIZE_BYTES;
 static int g_load_done = 0;
 static int g_source_done = 0;
 static int g_status_code = 0;
@@ -367,61 +371,70 @@ static cef_render_handler_t g_render_handler;
 
 // ── Life span handler ─────────────────────────────────────────
 
+static void pleb_set_disk_cache_size_bytes(uint64_t bytes) {
+    if (bytes < PLEB_MIN_DISK_CACHE_SIZE_BYTES) bytes = PLEB_MIN_DISK_CACHE_SIZE_BYTES;
+    if (bytes > PLEB_MAX_DISK_CACHE_SIZE_BYTES) bytes = PLEB_MAX_DISK_CACHE_SIZE_BYTES;
+    g_disk_cache_size_bytes = bytes;
+}
+
 static void CEF_CALLBACK on_after_created(
     cef_life_span_handler_t* self, cef_browser_t* browser) {
     (void)self;
+    g_browser_closed = 0;
     g_browser = browser;
 }
 
 static int CEF_CALLBACK do_close(
     cef_life_span_handler_t* self, cef_browser_t* browser) {
-    (void)self; (void)browser;
+    (void)self;
+    if (browser) {
+        browser->base.release(&browser->base);
+    }
     return 0;
 }
 
 static void CEF_CALLBACK on_before_close(
     cef_life_span_handler_t* self, cef_browser_t* browser) {
-    (void)self; (void)browser;
+    (void)self;
+    if (g_browser) {
+        g_browser->base.release(&g_browser->base);
+        g_browser = NULL;
+    }
+    if (browser) {
+        browser->base.release(&browser->base);
+    }
+    g_browser_closed = 1;
     g_source_done = 1;
+}
+
+static void pleb_close_browser_and_shutdown(void) {
+    if (g_browser && !g_browser_closed) {
+        if (g_browser->stop_load) {
+            g_browser->stop_load(g_browser);
+        }
+        cef_browser_host_t* host = g_browser->get_host ? g_browser->get_host(g_browser) : NULL;
+        if (host) {
+            if (host->close_browser) {
+                host->close_browser(host, 1);
+            }
+            host->base.release(&host->base);
+        }
+        for (int i = 0; i < 150 && !g_browser_closed; i++) {
+            cef_do_message_loop_work();
+            usleep(10000);
+        }
+    }
+    if (g_browser) {
+        g_browser->base.release(&g_browser->base);
+        g_browser = NULL;
+    }
+    cef_shutdown();
 }
 
 static cef_life_span_handler_t g_life_span_handler;
 
 // ── Request / Resource handler — SSRF & scheme parity + in-flight tracking ─
-
-static int pleb_ascii_lower(unsigned char c) {
-    return (c >= 'A' && c <= 'Z') ? (int)(c + ('a' - 'A')) : (int)c;
-}
-
-static int pleb_streq_ascii_ci(const char* a, const char* b) {
-    if (!a || !b) return a == b;
-    while (*a && *b) {
-        if (pleb_ascii_lower((unsigned char)*a) != pleb_ascii_lower((unsigned char)*b)) return 0;
-        a++;
-        b++;
-    }
-    return *a == *b;
-}
-
-static int pleb_starts_with_ascii_ci(const char* s, const char* prefix) {
-    if (!s || !prefix) return 0;
-    while (*prefix) {
-        if (!*s || pleb_ascii_lower((unsigned char)*s) != pleb_ascii_lower((unsigned char)*prefix)) {
-            return 0;
-        }
-        s++;
-        prefix++;
-    }
-    return 1;
-}
-
-static int pleb_ends_with_ascii_ci(const char* s, const char* suffix) {
-    if (!s || !suffix) return 0;
-    size_t slen = strlen(s);
-    size_t suflen = strlen(suffix);
-    if (slen < suflen) return 0;
-    return pleb_streq_ascii_ci(s + (slen - suflen), suffix);
-}
+// Pure URL/IP/SSRF predicates live in cef/ssrf.h (zero CEF SDK includes).
 
 static char* pleb_cef_string_ref_to_cstr(const cef_string_t* s) {
     if (!s || !s->str || s->length == 0) return NULL;
@@ -437,163 +450,6 @@ static char* pleb_cef_string_ref_to_cstr(const cef_string_t* s) {
     }
     cef_string_utf8_clear(&utf8);
     return out;
-}
-
-static int pleb_is_private_ipv4(const struct in_addr* addr) {
-    uint32_t ip = ntohl(addr->s_addr);
-    unsigned int a = (ip >> 24) & 0xffu;
-    unsigned int b = (ip >> 16) & 0xffu;
-    unsigned int c = (ip >> 8) & 0xffu;
-    if (a == 0 || a == 10 || a == 127) return 1;
-    if (a == 100 && (b & 0xc0u) == 64) return 1; // 100.64.0.0/10
-    if (a == 169 && b == 254) return 1;          // 169.254.0.0/16 (IMDS/link-local)
-    if (a == 172 && b >= 16 && b <= 31) return 1;
-    if (a == 192 && b == 0 && (c == 0 || c == 2)) return 1;
-    if (a == 192 && b == 168) return 1;
-    if (a == 198 && (b == 18 || b == 19)) return 1;
-    if (a == 198 && b == 51 && c == 100) return 1;
-    if (a == 203 && b == 0 && c == 113) return 1;
-    if (a >= 224) return 1;                      // multicast + reserved + broadcast
-    return 0;
-}
-
-static int pleb_is_private_ipv6(const struct in6_addr* addr) {
-    uint16_t s[8];
-    for (int i = 0; i < 8; i++) {
-        s[i] = (uint16_t)(((uint16_t)addr->s6_addr[i * 2] << 8) |
-                          (uint16_t)addr->s6_addr[i * 2 + 1]);
-    }
-    if ((s[0] & 0xe000u) != 0x2000u) {
-        return 1;
-    }
-    if (s[0] == 0x2001u && s[1] == 0x0001u && s[2] == 0 && s[3] == 0 &&
-        s[4] == 0 && s[5] == 0 && s[6] == 0 && (s[7] >= 1 && s[7] <= 3)) {
-        return 0;
-    }
-    if (s[0] == 0x2001u && s[1] == 0x0003u) return 0;
-    if (s[0] == 0x2001u && s[1] == 0x0004u && s[2] == 0x0112u) return 0;
-    if (s[0] == 0x2001u && s[1] >= 0x0030u && s[1] <= 0x003fu) return 0;
-    if (s[0] == 0x2001u && (s[1] <= 0x01ffu || s[1] == 0x0db8u)) return 1;
-    if (s[0] == 0x2002u) return 1;
-    if (s[0] == 0x3fffu && s[1] <= 0x0fffu) return 1;
-    return 0;
-}
-
-static int pleb_is_local_or_private_host(const char* raw_host) {
-    if (!raw_host || !raw_host[0]) return 1;
-    char norm[256];
-    const char* start = raw_host;
-    size_t len = strlen(raw_host);
-    if (len > 0 && *start == '[') {
-        start++;
-        len--;
-    }
-    if (len > 0 && start[len - 1] == ']') {
-        len--;
-    }
-    while (len > 0 && start[len - 1] == '.') {
-        len--;
-    }
-    if (len == 0 || len >= sizeof(norm)) return 1;
-    for (size_t i = 0; i < len; i++) {
-        norm[i] = (char)pleb_ascii_lower((unsigned char)start[i]);
-    }
-    norm[len] = '\0';
-
-    if (strcmp(norm, "localhost") == 0 ||
-        pleb_ends_with_ascii_ci(norm, ".localhost") ||
-        pleb_ends_with_ascii_ci(norm, ".local") ||
-        pleb_ends_with_ascii_ci(norm, ".internal")) {
-        return 1;
-    }
-
-    struct in_addr v4;
-    if (inet_pton(AF_INET, norm, &v4) == 1) {
-        return pleb_is_private_ipv4(&v4);
-    }
-    struct in6_addr v6;
-    if (inet_pton(AF_INET6, norm, &v6) == 1) {
-        return pleb_is_private_ipv6(&v6);
-    }
-
-    // Reject ambiguous numeric/hex/octal IPv4 encodings (e.g., 2130706433, 0x7f000001).
-    int all_num_or_dot = 1;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char ch = (unsigned char)norm[i];
-        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || ch == 'x' || ch == '.')) {
-            all_num_or_dot = 0;
-            break;
-        }
-    }
-    if (all_num_or_dot) {
-        const char* last_dot = strrchr(norm, '.');
-        const char* tld = last_dot ? (last_dot + 1) : norm;
-        if (tld[0] >= '0' && tld[0] <= '9') {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int pleb_parse_http_host(
-    const char* url,
-    int* out_has_userinfo,
-    char* host_out,
-    size_t host_cap) {
-    if (out_has_userinfo) *out_has_userinfo = 0;
-    if (host_out && host_cap > 0) host_out[0] = '\0';
-    if (!url || !host_out || host_cap < 2) return 0;
-
-    const char* rest = NULL;
-    if (pleb_starts_with_ascii_ci(url, "http://")) {
-        rest = url + 7;
-    } else if (pleb_starts_with_ascii_ci(url, "https://")) {
-        rest = url + 8;
-    } else {
-        return 0;
-    }
-
-    const char* auth_end = rest;
-    while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') {
-        auth_end++;
-    }
-    if (auth_end == rest) return 0;
-
-    const char* at = NULL;
-    for (const char* p = rest; p < auth_end; p++) {
-        if (*p == '@') at = p;
-    }
-    if (at != NULL) {
-        if (out_has_userinfo) *out_has_userinfo = 1;
-        return 0;
-    }
-
-    const char* host_start = rest;
-    const char* host_end = auth_end;
-    if (*host_start == '[') {
-        const char* close = memchr(host_start, ']', (size_t)(auth_end - host_start));
-        if (!close) return 0;
-        host_start++;
-        host_end = close;
-    } else {
-        for (const char* p = host_start; p < auth_end; p++) {
-            if (*p == ':') {
-                host_end = p;
-                break;
-            }
-        }
-    }
-
-    while (host_end > host_start && host_end[-1] == '.') {
-        host_end--;
-    }
-    size_t hlen = (size_t)(host_end - host_start);
-    if (hlen == 0 || hlen >= host_cap) return 0;
-    for (size_t i = 0; i < hlen; i++) {
-        host_out[i] = (char)pleb_ascii_lower((unsigned char)host_start[i]);
-    }
-    host_out[hlen] = '\0';
-    return 1;
 }
 
 static int pleb_set_active_request_origin(const char* url, char* err_out, size_t err_cap) {
@@ -805,22 +661,6 @@ static int CEF_CALLBACK on_before_browse(
             pleb_record_blocked_redirect(reason);
         }
         return 1; // cancel navigation
-    }
-    return 0;
-}
-
-static int pleb_contains_ascii_ci(const char* haystack, const char* needle) {
-    if (!haystack || !needle) return 0;
-    if (!needle[0]) return 1;
-    size_t nlen = strlen(needle);
-    for (const char* p = haystack; *p; p++) {
-        size_t i = 0;
-        while (i < nlen && p[i] &&
-               pleb_ascii_lower((unsigned char)p[i]) == pleb_ascii_lower((unsigned char)needle[i])) {
-            i++;
-        }
-        if (i == nlen) return 1;
-        if (!p[i]) break;
     }
     return 0;
 }
@@ -1449,8 +1289,17 @@ static void pleb_append_egress_and_cache_switches(cef_command_line_t* cmd) {
         "component-updater",
         "disable-background-downloads,disable-pings,url-source=http://127.0.0.1:0");
     pleb_append_switch_value_if_missing(cmd, "gaia-url", "http://127.0.0.1:0");
-    // Bound Chromium's HTTP/code disk cache sizing (128 MiB positive ceiling; 0 selects default).
-    pleb_append_switch_value_if_missing(cmd, "disk-cache-size", "134217728");
+    // Bound Chromium's HTTP/code disk cache sizing (positive clamped ceiling; 0 selects default).
+    char disk_cache_buf[32];
+    snprintf(disk_cache_buf, sizeof(disk_cache_buf), "%llu",
+             (unsigned long long)g_disk_cache_size_bytes);
+    if (cmd->remove_switch) {
+        cef_string_t dc_sw = {};
+        cef_string_utf8_to_utf16("disk-cache-size", 15, &dc_sw);
+        cmd->remove_switch(cmd, &dc_sw);
+        cef_string_clear(&dc_sw);
+    }
+    pleb_append_switch_value_if_missing(cmd, "disk-cache-size", disk_cache_buf);
 
     const char* disabled_features =
 #ifdef __APPLE__
@@ -1600,7 +1449,7 @@ static void force_dump_dom(void) {
     execute_js_on_main_frame(dump_js);
     free(dump_js);
 
-    for (int i = 0; i < 100 && !g_source_done; i++) {
+    for (int i = 0; i < 100 && !g_source_done && !pleb_parent_is_dead(); i++) {
         cef_do_message_loop_work();
         usleep(10000);
     }
@@ -1830,17 +1679,26 @@ static void render_url_v6(const PlebRenderRequest* req) {
         cef_string_utf8_to_utf16("about:blank", 11, &blank_url);
         frame->load_url(frame, &blank_url);
         cef_string_clear(&blank_url);
-        for (int i = 0; i < 40 && !g_load_done; i++) {
+        for (int i = 0; i < 40 && !g_load_done && !pleb_parent_is_dead(); i++) {
             cef_do_message_loop_work();
             usleep(10000);
         }
         pthread_mutex_lock(&g_nav_policy_mutex);
         g_allow_blank_reset = 0;
         pthread_mutex_unlock(&g_nav_policy_mutex);
+        if (pleb_parent_is_dead()) {
+            frame->base.release(&frame->base);
+            return;
+        }
         g_load_done = 0;
         g_source_done = 0;
         g_committed_main_frame = 0;
         g_load_error = 0;
+    }
+
+    if (pleb_parent_is_dead()) {
+        frame->base.release(&frame->base);
+        return;
     }
 
     cef_string_t cef_url = {};
@@ -1863,12 +1721,18 @@ static void render_url_v6(const PlebRenderRequest* req) {
     int timed_out_uncommitted = 0;
     char* saved_final_url = NULL;
 
-    while (!g_source_done) {
+    while (!g_source_done && !pleb_parent_is_dead()) {
         if (pleb_check_blocked_redirect(NULL, 0)) {
             break;
         }
         cef_do_message_loop_work();
+        if (pleb_parent_is_dead()) {
+            break;
+        }
         usleep(tick_ms * 1000);
+        if (pleb_parent_is_dead()) {
+            break;
+        }
         total_ms += tick_ms;
 
         if (g_nav_count != last_nav) {
@@ -1945,6 +1809,14 @@ static void render_url_v6(const PlebRenderRequest* req) {
                 break;
             }
         }
+    }
+
+    if (pleb_parent_is_dead()) {
+        free(saved_final_url);
+        if (g_browser && g_browser->stop_load) {
+            g_browser->stop_load(g_browser);
+        }
+        return;
     }
 
     if (g_render_process_terminated) {
@@ -2130,8 +2002,12 @@ __attribute__((unused)) static int pleb_verify_initial_sandbox(
     int probe_sent = 0;
     int wait_limit = timeout_ms > 0 ? timeout_ms : 10000;
 
-    while (elapsed_ms < wait_limit && !g_sandbox_report_received && !g_render_process_terminated) {
+    while (elapsed_ms < wait_limit && !g_sandbox_report_received && !g_render_process_terminated &&
+           !pleb_parent_is_dead()) {
         cef_do_message_loop_work();
+        if (pleb_parent_is_dead()) {
+            break;
+        }
         if (!probe_sent && g_browser && g_committed_main_frame && g_load_error == 0) {
             cef_frame_t* frame = g_browser->get_main_frame(g_browser);
             if (frame) {
@@ -2164,13 +2040,20 @@ __attribute__((unused)) static int pleb_verify_initial_sandbox(
         if (g_load_error != 0) {
             break;
         }
-        if (!g_sandbox_report_received && !g_render_process_terminated) {
+        if (!g_sandbox_report_received && !g_render_process_terminated && !pleb_parent_is_dead()) {
             usleep((useconds_t)(tick_ms * 1000));
             elapsed_ms += tick_ms;
         }
     }
 
     unlink(probe_path);
+
+    if (pleb_parent_is_dead()) {
+        snprintf(out->error_kind, sizeof(out->error_kind), "renderer_startup_failed");
+        snprintf(out->error, sizeof(out->error),
+                 "parent process exited during sandbox verification");
+        return 0;
+    }
 
     if (g_sandbox_report_received) {
         *out = g_sandbox_status;
@@ -2224,9 +2107,17 @@ static void pleb_resolve_cache_path(const char* cache_dir_arg, char* out, size_t
 }
 
 static void pleb_run_request_loop(void) {
+    PlebFdLineReader reader;
+    pleb_fd_line_reader_init(&reader, STDIN_FILENO);
     char* line = NULL;
     int too_long = 0;
-    while (pleb_read_line(stdin, &line, PLEB_MAX_REQUEST_LINE_BYTES, &too_long)) {
+    while (!pleb_parent_is_dead() &&
+           pleb_read_line_interruptible(
+               &reader,
+               pleb_parent_dead_notify_fd(),
+               &line,
+               PLEB_MAX_REQUEST_LINE_BYTES,
+               &too_long)) {
         if (too_long) {
             pleb_write_response(stdout, 0, "", NULL, 0, NULL, 0,
                                 "request line exceeds 64 KiB limit",
@@ -2252,9 +2143,9 @@ static void pleb_run_request_loop(void) {
 
         render_url_v6(&req);
         pleb_render_request_free(&req);
-        if (g_render_process_terminated) {
-            // Exit immediately after reporting a render-process crash so the caller
-            // spawns a fresh, sandbox-verified browser process instead of reusing a poisoned slot.
+        if (g_render_process_terminated || pleb_parent_is_dead()) {
+            // Exit immediately after reporting a render-process crash or observing parent death
+            // so the main thread runs graceful browser close + cef_shutdown().
             break;
         }
     }

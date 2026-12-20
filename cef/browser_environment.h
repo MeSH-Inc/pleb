@@ -46,7 +46,9 @@ __attribute__((unused)) static const char* OSR_ENVIRONMENT_JS =
 // Caller owns returned buffer and must free().
 __attribute__((unused)) static char* pleb_escape_js_string(const char* src) {
     if (!src) return NULL;
-    size_t cap = strlen(src) * 6 + 1;
+    size_t slen = strlen(src);
+    if (slen > ((size_t)-1 - 1) / 6) return NULL;
+    size_t cap = slen * 6 + 1;
     char* out = (char*)malloc(cap);
     if (!out) return NULL;
 

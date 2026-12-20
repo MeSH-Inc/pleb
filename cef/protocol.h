@@ -2,9 +2,28 @@
 #define PLEB_PROTOCOL_H
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef PLEB_WITH_LIFECYCLE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/types.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#include <sys/time.h>
+#elif defined(__linux__)
+#include <sys/syscall.h>
+#endif
+#endif
 
 #include "browser_environment.h"
 #include "reveal_script.h"
@@ -12,9 +31,14 @@
 #define PLEB_RENDERER_PROTOCOL_VERSION "v6-meta"
 #define PLEB_RENDERER_SANDBOX_CAPABILITY "sandbox-v1"
 #define PLEB_RENDERER_POLICY_REVISION "egress-v1"
+#define PLEB_RENDERER_LIFECYCLE_CAPABILITY "lifecycle-v1"
 #define PLEB_MAX_REQUEST_LINE_BYTES (64 * 1024)
 #define PLEB_MAX_SCROLL_STEPS 20
 #define PLEB_MAX_REVEAL_META_BYTES (4 * 1024 * 1024)
+#define PLEB_DEFAULT_DISK_CACHE_SIZE_BYTES (128ULL * 1024ULL * 1024ULL)
+#define PLEB_MIN_DISK_CACHE_SIZE_BYTES (1ULL * 1024ULL * 1024ULL)
+#define PLEB_MAX_DISK_CACHE_SIZE_BYTES (512ULL * 1024ULL * 1024ULL)
+#define PLEB_PARENT_DEATH_GRACE_MS 3000
 
 __attribute__((used)) static const char PLEB_RENDERER_PROTOCOL[] =
     "PLEB_RENDERER_PROTOCOL=" PLEB_RENDERER_PROTOCOL_VERSION;
@@ -24,6 +48,30 @@ __attribute__((used)) static const char PLEB_RENDERER_SANDBOX_MARKER[] =
 
 __attribute__((used)) static const char PLEB_RENDERER_POLICY_MARKER[] =
     "PLEB_RENDERER_POLICY=" PLEB_RENDERER_POLICY_REVISION;
+
+__attribute__((used)) static const char PLEB_RENDERER_LIFECYCLE_MARKER[] =
+    "PLEB_RENDERER_LIFECYCLE=" PLEB_RENDERER_LIFECYCLE_CAPABILITY;
+
+static inline int pleb_parse_disk_cache_size(const char* raw, uint64_t* out_bytes) {
+    if (!raw || !raw[0] || !out_bytes) return 0;
+    uint64_t val = 0;
+    for (const char* p = raw; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (val > (UINT64_MAX - d) / 10ULL) {
+            val = PLEB_MAX_DISK_CACHE_SIZE_BYTES;
+            for (p++; *p; p++) {
+                if (*p < '0' || *p > '9') return 0;
+            }
+            break;
+        }
+        val = val * 10ULL + d;
+    }
+    if (val < PLEB_MIN_DISK_CACHE_SIZE_BYTES) val = PLEB_MIN_DISK_CACHE_SIZE_BYTES;
+    if (val > PLEB_MAX_DISK_CACHE_SIZE_BYTES) val = PLEB_MAX_DISK_CACHE_SIZE_BYTES;
+    *out_bytes = val;
+    return 1;
+}
 
 typedef struct {
     int verified;
@@ -80,7 +128,7 @@ static char* pleb_strdup(const char* s) {
 
 // Reads one line up to `max_bytes`. Returns 1 if a line was read (or exceeded
 // `max_bytes`, setting *out_too_long = 1 and consuming through '\n'), 0 on EOF.
-static int pleb_read_line(FILE* in, char** out_buf, size_t max_bytes, int* out_too_long) {
+__attribute__((unused)) static int pleb_read_line(FILE* in, char** out_buf, size_t max_bytes, int* out_too_long) {
     *out_buf = NULL;
     *out_too_long = 0;
 
@@ -221,6 +269,11 @@ static int pleb_parse_json_string(const char** cursor, char** out_str, char* err
         }
 
         p++;
+        if (*p == '\0') {
+            free(buf);
+            snprintf(err_buf, err_cap, "unterminated JSON escape");
+            return -1;
+        }
         char esc = *p++;
         switch (esc) {
             case '"': buf[out_len++] = '"'; break;
@@ -278,7 +331,7 @@ static int pleb_parse_json_string(const char** cursor, char** out_str, char* err
     return -1;
 }
 
-static int pleb_parse_request_line(
+__attribute__((unused)) static int pleb_parse_request_line(
     const char* line,
     PlebRenderRequest* out,
     char* err_buf,
@@ -465,11 +518,12 @@ static void pleb_write_ready_detailed(
     const char* error_kind
 ) {
     fprintf(out,
-            "{\"ready\":%s,\"protocol\":\"%s\",\"sandbox_capability\":\"%s\",\"policy_revision\":\"%s\"",
+            "{\"ready\":%s,\"protocol\":\"%s\",\"sandbox_capability\":\"%s\",\"policy_revision\":\"%s\",\"lifecycle_capability\":\"%s\"",
             ok ? "true" : "false",
             PLEB_RENDERER_PROTOCOL_VERSION,
             PLEB_RENDERER_SANDBOX_CAPABILITY,
-            PLEB_RENDERER_POLICY_REVISION);
+            PLEB_RENDERER_POLICY_REVISION,
+            PLEB_RENDERER_LIFECYCLE_CAPABILITY);
     if (sandbox && sandbox->platform[0]) {
         fprintf(out, ",\"renderer_sandbox\":{\"verified\":%s,\"platform\":",
                 sandbox->verified ? "true" : "false");
@@ -540,7 +594,7 @@ static void pleb_write_response_ext(
     fflush(out);
 }
 
-static void pleb_write_response(
+__attribute__((unused)) static void pleb_write_response(
     FILE* out,
     int status_code,
     const char* final_url,
@@ -565,7 +619,7 @@ static void pleb_write_response(
     );
 }
 
-static void pleb_clamp_timeouts(
+__attribute__((unused)) static void pleb_clamp_timeouts(
     int timeout_ms,
     int has_selector,
     int has_reveal,
@@ -590,7 +644,7 @@ static void pleb_clamp_timeouts(
     *js_cap = eff_js;
 }
 
-static char* pleb_build_poller_js(
+__attribute__((unused)) static char* pleb_build_poller_js(
     const char* selector_or_null,
     const char* marker,
     const char* sel_err_prefix,
@@ -751,15 +805,524 @@ static char* pleb_build_poller_js(
         r_budget,
         meta_marker ? meta_marker : "",
         pre_reveal_marker ? pre_reveal_marker : "",
-        marker,
-        marker,
-        marker,
+        marker ? marker : "",
+        marker ? marker : "",
+        marker ? marker : "",
         js_cap_ms,
-        sel_err_prefix
+        sel_err_prefix ? sel_err_prefix : ""
     );
 
     free(quoted_sel);
     return js;
 }
+
+#ifdef PLEB_WITH_LIFECYCLE
+
+static inline int pleb_has_subprocess_type_arg(int argc, char* const argv[]) {
+    for (int i = 1; i < argc; i++) {
+        if (argv[i] && strncmp(argv[i], "--type=", 7) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+__attribute__((unused)) static void pleb_close_inherited_fds(void) {
+#ifdef __linux__
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3u, ~0u, 0u) == 0) {
+        return;
+    }
+#endif
+    const char* fd_dir = "/proc/self/fd";
+#elif defined(__APPLE__)
+    const char* fd_dir = "/dev/fd";
+#else
+    const char* fd_dir = NULL;
+#endif
+
+    if (fd_dir) {
+        int closed_any = 1;
+        for (int pass = 0; pass < 64 && closed_any; pass++) {
+            DIR* dir = opendir(fd_dir);
+            if (!dir) break;
+            int dfd = dirfd(dir);
+            int batch[256];
+            size_t count = 0;
+            struct dirent* ent;
+            while ((ent = readdir(dir)) != NULL && count < 256) {
+                if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+                char* endp = NULL;
+                long fd_val = strtol(ent->d_name, &endp, 10);
+                if (!endp || *endp != '\0' || fd_val <= 2 || fd_val == (long)dfd ||
+                    fd_val > 2147483647L) {
+                    continue;
+                }
+                batch[count++] = (int)fd_val;
+            }
+            closedir(dir);
+            closed_any = (count > 0) ? 1 : 0;
+            for (size_t i = 0; i < count; i++) {
+                close(batch[i]);
+            }
+            if (count < 256) {
+                return;
+            }
+        }
+    }
+
+    struct rlimit rl;
+    int max_fd = 1024;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        if (rl.rlim_cur > 65536) {
+            max_fd = 65536;
+        } else if (rl.rlim_cur > 3) {
+            max_fd = (int)rl.rlim_cur;
+        }
+    }
+    for (int fd = 3; fd < max_fd; fd++) {
+        close(fd);
+    }
+}
+
+static volatile int g_pleb_parent_dead = 0;
+static int g_pleb_watcher_started = 0;
+static pthread_t g_pleb_watcher_thread;
+static int g_pleb_watcher_stop_pipe[2] = {-1, -1};
+static int g_pleb_parent_dead_pipe[2] = {-1, -1};
+static pid_t g_pleb_watched_ppid = 0;
+static int g_pleb_watch_fd = -1;
+static int g_pleb_grace_ms = PLEB_PARENT_DEATH_GRACE_MS;
+
+static int pleb_set_fd_cloexec(int fd) {
+    if (fd < 0) return -1;
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0) return -1;
+    return fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+static int pleb_set_fd_nonblock(int fd) {
+    if (fd < 0) return -1;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return -1;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static int pleb_make_cloexec_pipe(int fds[2]) {
+    if (pipe(fds) != 0) {
+        fds[0] = -1;
+        fds[1] = -1;
+        return -1;
+    }
+    if (pleb_set_fd_cloexec(fds[0]) != 0 || pleb_set_fd_cloexec(fds[1]) != 0 ||
+        pleb_set_fd_nonblock(fds[1]) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        fds[0] = -1;
+        fds[1] = -1;
+        return -1;
+    }
+    return 0;
+}
+
+static inline int pleb_parent_is_dead(void) {
+    return __atomic_load_n(&g_pleb_parent_dead, __ATOMIC_ACQUIRE);
+}
+
+static inline int pleb_parent_dead_notify_fd(void) {
+    return g_pleb_parent_dead_pipe[0];
+}
+
+static void pleb_signal_parent_dead(void) {
+    __atomic_store_n(&g_pleb_parent_dead, 1, __ATOMIC_RELEASE);
+    int wfd = __atomic_load_n(&g_pleb_parent_dead_pipe[1], __ATOMIC_ACQUIRE);
+    if (wfd >= 0) {
+        char b = 1;
+        ssize_t ignored = write(wfd, &b, 1);
+        (void)ignored;
+    }
+}
+
+static void pleb_wait_grace_or_escalate(int stop_read_fd, int grace_ms) {
+    if (grace_ms <= 0) {
+        return;
+    }
+    struct pollfd pfd;
+    pfd.fd = stop_read_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+
+    int remaining = grace_ms;
+    while (remaining > 0) {
+        int rc = poll(&pfd, 1, remaining);
+        if (rc > 0) {
+            return;
+        }
+        if (rc == 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            remaining = (remaining > 50) ? (remaining - 50) : 0;
+            continue;
+        }
+        break;
+    }
+
+    // Graceful main-thread teardown stalled past grace budget: hard-exit and
+    // terminate our own process group if we are its leader.
+    pid_t self_pid = getpid();
+    if (self_pid > 1 && getpgrp() == self_pid) {
+        kill(-self_pid, SIGKILL);
+    }
+    _exit(1);
+}
+
+static void* pleb_parent_watcher_main(void* arg) {
+    (void)arg;
+    int stop_fd = g_pleb_watcher_stop_pipe[0];
+    int watch_fd = g_pleb_watch_fd;
+    pid_t watched_ppid = g_pleb_watched_ppid;
+    int grace_ms = g_pleb_grace_ms;
+    int parent_died = 0;
+
+#ifdef __APPLE__
+    if (watch_fd >= 0) {
+        struct kevent events[2];
+        for (;;) {
+            int n = kevent(watch_fd, NULL, 0, events, 2, NULL);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (getppid() != watched_ppid) {
+                    parent_died = 1;
+                }
+                break;
+            }
+            int stop_requested = 0;
+            for (int i = 0; i < n; i++) {
+                if (events[i].filter == EVFILT_PROC) {
+                    parent_died = 1;
+                } else if (events[i].filter == EVFILT_READ &&
+                           (int)events[i].ident == stop_fd) {
+                    stop_requested = 1;
+                }
+            }
+            if (parent_died || stop_requested) break;
+        }
+    } else if (pleb_parent_is_dead()) {
+        parent_died = 1;
+    } else {
+        struct pollfd spfd;
+        spfd.fd = stop_fd;
+        spfd.events = POLLIN;
+        for (;;) {
+            if (getppid() != watched_ppid || (kill(watched_ppid, 0) != 0 && errno == ESRCH)) {
+                parent_died = 1;
+                break;
+            }
+            spfd.revents = 0;
+            int rc = poll(&spfd, 1, 100);
+            if (rc > 0) {
+                break;
+            }
+            if (rc < 0 && errno != EINTR) {
+                break;
+            }
+        }
+    }
+#elif defined(__linux__)
+    if (watch_fd >= 0) {
+        struct pollfd pfds[2];
+        pfds[0].fd = watch_fd;
+        pfds[0].events = POLLIN;
+        pfds[1].fd = stop_fd;
+        pfds[1].events = POLLIN;
+        for (;;) {
+            pfds[0].revents = 0;
+            pfds[1].revents = 0;
+            int rc = poll(pfds, 2, -1);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                if (getppid() != watched_ppid) {
+                    parent_died = 1;
+                }
+                break;
+            }
+            if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                parent_died = 1;
+                break;
+            }
+            if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                break;
+            }
+        }
+    } else if (pleb_parent_is_dead()) {
+        parent_died = 1;
+    } else {
+        struct pollfd spfd;
+        spfd.fd = stop_fd;
+        spfd.events = POLLIN;
+        for (;;) {
+            if (getppid() != watched_ppid || (kill(watched_ppid, 0) != 0 && errno == ESRCH)) {
+                parent_died = 1;
+                break;
+            }
+            spfd.revents = 0;
+            int rc = poll(&spfd, 1, 100);
+            if (rc > 0) {
+                break;
+            }
+            if (rc < 0 && errno != EINTR) {
+                break;
+            }
+        }
+    }
+#else
+    (void)watch_fd;
+    (void)watched_ppid;
+#endif
+
+    if (parent_died) {
+        pleb_signal_parent_dead();
+        pleb_wait_grace_or_escalate(stop_fd, grace_ms);
+    }
+    return NULL;
+}
+
+__attribute__((unused)) static void pleb_stop_parent_watcher(void) {
+    if (g_pleb_watcher_started) {
+        if (g_pleb_watcher_stop_pipe[1] >= 0) {
+            char b = 1;
+            ssize_t ignored = write(g_pleb_watcher_stop_pipe[1], &b, 1);
+            (void)ignored;
+        }
+        pthread_join(g_pleb_watcher_thread, NULL);
+        g_pleb_watcher_started = 0;
+    }
+    if (g_pleb_watch_fd >= 0) {
+        close(g_pleb_watch_fd);
+        g_pleb_watch_fd = -1;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (g_pleb_watcher_stop_pipe[i] >= 0) {
+            close(g_pleb_watcher_stop_pipe[i]);
+            g_pleb_watcher_stop_pipe[i] = -1;
+        }
+        if (g_pleb_parent_dead_pipe[i] >= 0) {
+            close(g_pleb_parent_dead_pipe[i]);
+            g_pleb_parent_dead_pipe[i] = -1;
+        }
+    }
+}
+
+__attribute__((unused)) static void pleb_start_parent_watcher(int grace_ms) {
+    __atomic_store_n(&g_pleb_parent_dead, 0, __ATOMIC_RELEASE);
+    g_pleb_grace_ms = grace_ms;
+    g_pleb_watched_ppid = getppid();
+    g_pleb_watch_fd = -1;
+
+    if (pleb_make_cloexec_pipe(g_pleb_watcher_stop_pipe) != 0 ||
+        pleb_make_cloexec_pipe(g_pleb_parent_dead_pipe) != 0) {
+        pleb_stop_parent_watcher();
+        return;
+    }
+
+    int already_dead = 0;
+    pid_t ppid = g_pleb_watched_ppid;
+    if (ppid <= 1) {
+        already_dead = 1;
+    } else {
+#ifdef __APPLE__
+        int kq = kqueue();
+        if (kq >= 0) {
+            pleb_set_fd_cloexec(kq);
+            struct kevent kev_stop;
+            struct kevent kev_proc;
+            EV_SET(&kev_stop, (uintptr_t)g_pleb_watcher_stop_pipe[0], EVFILT_READ,
+                   EV_ADD | EV_ENABLE, 0, 0, NULL);
+            EV_SET(&kev_proc, (uintptr_t)ppid, EVFILT_PROC,
+                   EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+            if (kevent(kq, &kev_stop, 1, NULL, 0, NULL) != 0) {
+                close(kq);
+                kq = -1;
+            } else if (kevent(kq, &kev_proc, 1, NULL, 0, NULL) != 0) {
+                int err = errno;
+                close(kq);
+                kq = -1;
+                if (err == ESRCH) {
+                    already_dead = 1;
+                }
+            } else if (getppid() != ppid) {
+                close(kq);
+                kq = -1;
+                already_dead = 1;
+            }
+        }
+        g_pleb_watch_fd = kq;
+#elif defined(__linux__)
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+        int pfd = (int)syscall(SYS_pidfd_open, ppid, 0u);
+        if (pfd >= 0) {
+            pleb_set_fd_cloexec(pfd);
+            if (getppid() != ppid) {
+                close(pfd);
+                pfd = -1;
+                already_dead = 1;
+            }
+        } else if (errno == ESRCH) {
+            already_dead = 1;
+        }
+        g_pleb_watch_fd = pfd;
+#endif
+    }
+
+    if (already_dead) {
+        pleb_signal_parent_dead();
+        return;
+    }
+
+    if (pthread_create(&g_pleb_watcher_thread, NULL, pleb_parent_watcher_main, NULL) == 0) {
+        g_pleb_watcher_started = 1;
+    } else {
+        pleb_stop_parent_watcher();
+    }
+}
+
+typedef struct {
+    int fd;
+    char buf[4096];
+    size_t pos;
+    size_t len;
+    int eof;
+} PlebFdLineReader;
+
+__attribute__((unused)) static void pleb_fd_line_reader_init(PlebFdLineReader* r, int fd) {
+    r->fd = fd;
+    r->pos = 0;
+    r->len = 0;
+    r->eof = 0;
+}
+
+static int pleb_fd_wait_readable(int fd, int parent_dead_fd) {
+    for (;;) {
+        if (pleb_parent_is_dead()) return 0;
+        struct pollfd pfds[2];
+        nfds_t nfds = 1;
+        pfds[0].fd = fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        if (parent_dead_fd >= 0) {
+            pfds[1].fd = parent_dead_fd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
+        int rc = poll(pfds, nfds, 250);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (pleb_parent_is_dead()) return 0;
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            return 0;
+        }
+        if (rc > 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            return 1;
+        }
+    }
+}
+
+__attribute__((unused)) static int pleb_read_line_interruptible(
+    PlebFdLineReader* r,
+    int parent_dead_fd,
+    char** out_buf,
+    size_t max_bytes,
+    int* out_too_long
+) {
+    *out_buf = NULL;
+    *out_too_long = 0;
+    if (!r || r->eof || pleb_parent_is_dead()) return 0;
+
+    size_t cap = 512;
+    size_t len = 0;
+    char* line = (char*)malloc(cap);
+    if (!line) return 0;
+    int draining_long = 0;
+
+    for (;;) {
+        if (r->pos == r->len) {
+            if (!pleb_fd_wait_readable(r->fd, parent_dead_fd)) {
+                free(line);
+                return 0;
+            }
+            ssize_t n = read(r->fd, r->buf, sizeof(r->buf));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                free(line);
+                return 0;
+            }
+            if (n == 0) {
+                r->eof = 1;
+                break;
+            }
+            r->pos = 0;
+            r->len = (size_t)n;
+        }
+
+        while (r->pos < r->len) {
+            char ch = r->buf[r->pos++];
+            if (ch == '\n') {
+                if (draining_long) {
+                    free(line);
+                    return 1;
+                }
+                while (len > 0 && line[len - 1] == '\r') {
+                    len--;
+                }
+                line[len] = '\0';
+                *out_buf = line;
+                return 1;
+            }
+            if (draining_long) {
+                continue;
+            }
+            if (len >= max_bytes) {
+                *out_too_long = 1;
+                draining_long = 1;
+                continue;
+            }
+            if (len + 2 > cap) {
+                size_t next_cap = cap * 2;
+                if (next_cap > max_bytes + 1) next_cap = max_bytes + 1;
+                char* grown = (char*)realloc(line, next_cap);
+                if (!grown) {
+                    free(line);
+                    return 0;
+                }
+                line = grown;
+                cap = next_cap;
+            }
+            line[len++] = ch;
+        }
+    }
+
+    if (draining_long) {
+        free(line);
+        return 1;
+    }
+    if (len == 0) {
+        free(line);
+        return 0;
+    }
+    while (len > 0 && line[len - 1] == '\r') {
+        len--;
+    }
+    line[len] = '\0';
+    *out_buf = line;
+    return 1;
+}
+
+#endif
 
 #endif

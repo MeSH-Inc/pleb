@@ -87,6 +87,11 @@ if [[ -z "$RENDERER_POLICY" ]]; then
     echo "Error: failed to parse PLEB_RENDERER_POLICY_REVISION from $PROTOCOL_HEADER" >&2
     exit 1
 fi
+RENDERER_LIFECYCLE="$(sed -n 's/^#define[[:space:]]\{1,\}PLEB_RENDERER_LIFECYCLE_CAPABILITY[[:space:]]\{1,\}"\([^"]*\)"/\1/p' "$PROTOCOL_HEADER" | head -n 1)"
+if [[ -z "$RENDERER_LIFECYCLE" ]]; then
+    echo "Error: failed to parse PLEB_RENDERER_LIFECYCLE_CAPABILITY from $PROTOCOL_HEADER" >&2
+    exit 1
+fi
 
 STATE_HOME="${PLEB_HOME:-$HOME/.pleb}"
 if [[ "$PREFIX_EXPLICIT" -eq 0 ]]; then
@@ -154,8 +159,9 @@ if [[ "$FORCE" -eq 0 && -x "$RENDERER_BIN" ]]; then
           && -f "$INSTALLED_RUNTIME/resources.pak" ]] && \
        has_exact_marker "$INSTALLED_BIN" "PLEB_RENDERER_PROTOCOL=${RENDERER_PROTOCOL}" && \
        has_exact_marker "$INSTALLED_BIN" "PLEB_RENDERER_SANDBOX=${RENDERER_SANDBOX}" && \
-       has_exact_marker "$INSTALLED_BIN" "PLEB_RENDERER_POLICY=${RENDERER_POLICY}"; then
-        echo "CEF renderer (${RENDERER_PROTOCOL}, ${RENDERER_SANDBOX}, ${RENDERER_POLICY}) already installed at $INSTALL_DIR (use --force to rebuild)."
+       has_exact_marker "$INSTALLED_BIN" "PLEB_RENDERER_POLICY=${RENDERER_POLICY}" && \
+       has_exact_marker "$INSTALLED_BIN" "PLEB_RENDERER_LIFECYCLE=${RENDERER_LIFECYCLE}"; then
+        echo "CEF renderer (${RENDERER_PROTOCOL}, ${RENDERER_SANDBOX}, ${RENDERER_POLICY}, ${RENDERER_LIFECYCLE}) already installed at $INSTALL_DIR (use --force to rebuild)."
         exit 0
     fi
 fi
@@ -303,8 +309,9 @@ chmod +x pleb-renderer pleb-helper
 if ! STAGED_PROTOCOL="$("$STAGE_DIR/pleb-renderer" --protocol-version)" ||
    [[ "$STAGED_PROTOCOL" != "$RENDERER_PROTOCOL" ]] ||
    ! has_exact_marker "$STAGE_DIR/pleb-renderer" "PLEB_RENDERER_SANDBOX=${RENDERER_SANDBOX}" ||
-   ! has_exact_marker "$STAGE_DIR/pleb-renderer" "PLEB_RENDERER_POLICY=${RENDERER_POLICY}"; then
-    echo "Error: staged CEF renderer did not report ${RENDERER_PROTOCOL}/${RENDERER_SANDBOX}/${RENDERER_POLICY}." >&2
+   ! has_exact_marker "$STAGE_DIR/pleb-renderer" "PLEB_RENDERER_POLICY=${RENDERER_POLICY}" ||
+   ! has_exact_marker "$STAGE_DIR/pleb-renderer" "PLEB_RENDERER_LIFECYCLE=${RENDERER_LIFECYCLE}"; then
+    echo "Error: staged CEF renderer did not report ${RENDERER_PROTOCOL}/${RENDERER_SANDBOX}/${RENDERER_POLICY}/${RENDERER_LIFECYCLE}." >&2
     exit 1
 fi
 

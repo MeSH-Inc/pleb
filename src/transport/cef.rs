@@ -15,13 +15,44 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 pub const EXPECTED_PROTOCOL: &str = "v6-meta";
 pub const EXPECTED_SANDBOX_CAPABILITY: &str = "sandbox-v1";
 pub const EXPECTED_POLICY_REVISION: &str = "egress-v1";
+pub const EXPECTED_LIFECYCLE_CAPABILITY: &str = "lifecycle-v1";
+pub const DEFAULT_DISK_CACHE_SIZE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MIN_DISK_CACHE_SIZE_BYTES: u64 = 1024 * 1024;
+pub const MAX_DISK_CACHE_SIZE_BYTES: u64 = 512 * 1024 * 1024;
 const PROTOCOL_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_PROTOCOL=";
 const SANDBOX_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_SANDBOX=";
 const POLICY_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_POLICY=";
+const LIFECYCLE_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_LIFECYCLE=";
 const MAX_READY_LINE_BYTES: usize = 64 * 1024;
 const MAX_RENDER_HEADER_LINE_BYTES: usize = 64 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 64 * 1024;
 const MAX_HTML_BYTES: usize = 64 * 1024 * 1024;
+
+/// Clamps a requested CEF HTTP/code disk-cache ceiling to safe positive bounds
+/// (`1 MiB..=512 MiB`, matching `cef/protocol.h` so `0` can never disable capping).
+pub fn clamp_disk_cache_size_bytes(bytes: u64) -> u64 {
+    bytes.clamp(MIN_DISK_CACHE_SIZE_BYTES, MAX_DISK_CACHE_SIZE_BYTES)
+}
+
+/// Binary capability markers extracted from a `pleb-renderer` executable on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RendererCapabilities {
+    pub protocol: Option<String>,
+    pub sandbox: Option<String>,
+    pub policy: Option<String>,
+    pub lifecycle: Option<String>,
+}
+
+impl RendererCapabilities {
+    /// Returns `true` only when the renderer binary advertises full protocol,
+    /// sandbox, egress policy, and native lifecycle / `--disk-cache-size` support.
+    pub fn supports_lifecycle_and_cache_budget(&self) -> bool {
+        self.protocol.as_deref() == Some(EXPECTED_PROTOCOL)
+            && self.sandbox.as_deref() == Some(EXPECTED_SANDBOX_CAPABILITY)
+            && self.policy.as_deref() == Some(EXPECTED_POLICY_REVISION)
+            && self.lifecycle.as_deref() == Some(EXPECTED_LIFECYCLE_CAPABILITY)
+    }
+}
 
 pub fn expected_platform_sandbox() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -176,6 +207,8 @@ struct ReadyBanner {
     #[serde(default)]
     policy_revision: Option<String>,
     #[serde(default)]
+    lifecycle_capability: Option<String>,
+    #[serde(default)]
     renderer_sandbox: Option<RendererSandboxEvidence>,
     #[serde(default)]
     error: Option<String>,
@@ -248,6 +281,8 @@ pub struct CefRenderer {
     cache_dir: Option<PathBuf>,
     daemon_executable: Option<PathBuf>,
     renderer_executable: Option<PathBuf>,
+    disk_cache_size_bytes: Option<u64>,
+    require_lifecycle_capability: bool,
     proxy: crate::transport::ProxyPolicy,
     idle_timeout: Duration,
     use_daemon: bool,
@@ -265,6 +300,8 @@ impl CefRenderer {
             cache_dir: None,
             daemon_executable: None,
             renderer_executable: None,
+            disk_cache_size_bytes: None,
+            require_lifecycle_capability: false,
             proxy: crate::transport::ProxyPolicy::Direct,
             idle_timeout: Duration::ZERO,
             use_daemon: false,
@@ -306,6 +343,8 @@ impl CefRenderer {
             cache_dir: None,
             daemon_executable: None,
             renderer_executable: None,
+            disk_cache_size_bytes: None,
+            require_lifecycle_capability: false,
             proxy,
             idle_timeout,
             use_daemon,
@@ -334,6 +373,33 @@ impl CefRenderer {
     pub fn with_renderer_executable(mut self, renderer_executable: Option<PathBuf>) -> Self {
         self.renderer_executable = renderer_executable;
         self
+    }
+
+    /// Configures a bounded Chromium HTTP/code disk cache ceiling (`--disk-cache-size`)
+    /// for this renderer instance. Requires a renderer advertising `EXPECTED_LIFECYCLE_CAPABILITY`.
+    pub fn with_disk_cache_size_bytes(mut self, bytes: u64) -> Self {
+        self.disk_cache_size_bytes = Some(clamp_disk_cache_size_bytes(bytes));
+        self
+    }
+
+    /// Requires the renderer binary and ready banner to advertise `EXPECTED_LIFECYCLE_CAPABILITY`.
+    pub fn with_require_lifecycle_capability(mut self, require: bool) -> Self {
+        self.require_lifecycle_capability = require;
+        self
+    }
+
+    pub fn effective_disk_cache_size_bytes(&self) -> u64 {
+        self.disk_cache_size_bytes
+            .unwrap_or(DEFAULT_DISK_CACHE_SIZE_BYTES)
+    }
+
+    pub fn supports_lifecycle_and_cache_budget(&self) -> bool {
+        if self.disabled {
+            return false;
+        }
+        self.renderer_path()
+            .and_then(|p| probe_renderer_capabilities(&p))
+            .is_some_and(|caps| caps.supports_lifecycle_and_cache_budget())
     }
 
     pub fn probe(&self) -> RendererProbe {
@@ -543,6 +609,26 @@ impl CefRenderer {
             }
         };
 
+        let caps = probe_renderer_capabilities(&renderer_path);
+        let supports_lifecycle = caps
+            .as_ref()
+            .is_some_and(RendererCapabilities::supports_lifecycle_and_cache_budget);
+        let require_lifecycle =
+            self.require_lifecycle_capability || self.disk_cache_size_bytes.is_some();
+        if require_lifecycle && !supports_lifecycle {
+            let found_cap = caps
+                .as_ref()
+                .and_then(|c| c.lifecycle.as_deref())
+                .unwrap_or("none");
+            return Err(anyhow::Error::new(CefProtocolError(format!(
+                "pleb-renderer at {} lacks lifecycle/cache capability '{}' (found '{}'); rebuild with: {}",
+                renderer_path.display(),
+                EXPECTED_LIFECYCLE_CAPABILITY,
+                found_cap,
+                rebuild_command_hint()
+            ))));
+        }
+
         let resolved_renderer =
             std::fs::canonicalize(&renderer_path).unwrap_or_else(|_| renderer_path.clone());
         let renderer_dir = resolved_renderer
@@ -570,6 +656,13 @@ impl CefRenderer {
         prepare_cef_cache_dirs(&self.state_dir, self.cache_dir.as_deref())?;
         if let Some(ref cache_dir) = self.cache_dir {
             cmd.arg(format!("--cache-dir={}", cache_dir.display()));
+        }
+
+        if supports_lifecycle {
+            cmd.arg(format!(
+                "--disk-cache-size={}",
+                self.effective_disk_cache_size_bytes()
+            ));
         }
 
         if let Some(sanitized) = sanitized_proxy {
@@ -623,11 +716,12 @@ impl CefRenderer {
 
         let mut kill_guard = KillOnDrop(Some(child));
         let mut stderr = RendererStderr::start(stderr, self.verbose)?;
+        let expect_lifecycle_banner = require_lifecycle || supports_lifecycle;
         let (tx, rx) = oneshot::channel();
         std::thread::Builder::new()
             .name("pleb-cef-ready".into())
             .spawn(move || {
-                let res = read_ready_banner(&mut stdout);
+                let res = read_ready_banner(&mut stdout, expect_lifecycle_banner);
                 let _ = tx.send((stdout, res));
             })
             .map_err(|e| anyhow::anyhow!("failed to spawn CEF ready reader: {}", e))?;
@@ -772,7 +866,10 @@ fn read_bounded_sync_line(
     })
 }
 
-fn read_ready_banner(stdout: &mut BufReader<ChildStdout>) -> Result<()> {
+fn read_ready_banner(
+    stdout: &mut BufReader<ChildStdout>,
+    require_lifecycle_capability: bool,
+) -> Result<()> {
     let Some(line) = read_bounded_sync_line(stdout, MAX_READY_LINE_BYTES, "ready banner")? else {
         return Err(anyhow::Error::new(ReadyEarlyEofError));
     };
@@ -806,6 +903,25 @@ fn read_ready_banner(stdout: &mut BufReader<ChildStdout>) -> Result<()> {
             EXPECTED_POLICY_REVISION,
             rebuild_command_hint()
         ))));
+    }
+    if require_lifecycle_capability {
+        if banner.lifecycle_capability.as_deref() != Some(EXPECTED_LIFECYCLE_CAPABILITY) {
+            return Err(anyhow::Error::new(CefProtocolError(format!(
+                "pleb-renderer reported lifecycle capability '{}' (expected {}); rebuild with: {}",
+                banner.lifecycle_capability.as_deref().unwrap_or("none"),
+                EXPECTED_LIFECYCLE_CAPABILITY,
+                rebuild_command_hint()
+            ))));
+        }
+    } else if let Some(ref found_lc) = banner.lifecycle_capability {
+        if found_lc != EXPECTED_LIFECYCLE_CAPABILITY {
+            return Err(anyhow::Error::new(CefProtocolError(format!(
+                "pleb-renderer reported lifecycle capability '{}' (expected {}); rebuild with: {}",
+                found_lc,
+                EXPECTED_LIFECYCLE_CAPABILITY,
+                rebuild_command_hint()
+            ))));
+        }
     }
     if !banner.ready {
         let detail = banner
@@ -1105,33 +1221,52 @@ pub fn probe_renderer_with_override(
     }
 }
 
+pub fn probe_renderer_capabilities(path: &Path) -> Option<RendererCapabilities> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(RendererCapabilities {
+        protocol: extract_marker_value(&bytes, PROTOCOL_MARKER_PREFIX),
+        sandbox: extract_marker_value(&bytes, SANDBOX_MARKER_PREFIX),
+        policy: extract_marker_value(&bytes, POLICY_MARKER_PREFIX),
+        lifecycle: extract_marker_value(&bytes, LIFECYCLE_MARKER_PREFIX),
+    })
+}
+
 pub fn probe_renderer_binary(path: &Path) -> RendererProbe {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Some(caps) = probe_renderer_capabilities(path) else {
         return RendererProbe::NotInstalled;
     };
 
-    let found_protocol = extract_marker_value(&bytes, PROTOCOL_MARKER_PREFIX);
-    let found_sandbox = extract_marker_value(&bytes, SANDBOX_MARKER_PREFIX);
-    let found_policy = extract_marker_value(&bytes, POLICY_MARKER_PREFIX);
+    let found_protocol = caps.protocol;
+    let found_sandbox = caps.sandbox;
+    let found_policy = caps.policy;
+    let found_lifecycle = caps.lifecycle;
     match found_protocol {
         Some(ref ver)
             if ver == EXPECTED_PROTOCOL
                 && found_sandbox.as_deref() == Some(EXPECTED_SANDBOX_CAPABILITY)
-                && found_policy.as_deref() == Some(EXPECTED_POLICY_REVISION) =>
+                && found_policy.as_deref() == Some(EXPECTED_POLICY_REVISION)
+                && found_lifecycle
+                    .as_deref()
+                    .is_none_or(|lc| lc == EXPECTED_LIFECYCLE_CAPABILITY) =>
         {
             RendererProbe::Ready(path.to_path_buf())
         }
         Some(ver) if ver == EXPECTED_PROTOCOL => RendererProbe::ProtocolMismatch {
             path: path.to_path_buf(),
-            found: Some(match (found_sandbox, found_policy) {
-                (Some(cap), Some(pol)) if cap == EXPECTED_SANDBOX_CAPABILITY => {
+            found: Some(match (found_sandbox, found_policy, found_lifecycle) {
+                (Some(cap), Some(pol), Some(lc))
+                    if cap == EXPECTED_SANDBOX_CAPABILITY && pol == EXPECTED_POLICY_REVISION =>
+                {
+                    format!("{ver} ({cap}, {pol}, {lc})")
+                }
+                (Some(cap), Some(pol), _) if cap == EXPECTED_SANDBOX_CAPABILITY => {
                     format!("{ver} ({cap}, {pol})")
                 }
-                (Some(cap), None) if cap == EXPECTED_SANDBOX_CAPABILITY => {
+                (Some(cap), None, _) if cap == EXPECTED_SANDBOX_CAPABILITY => {
                     format!("{ver} ({cap}, legacy-egress)")
                 }
-                (Some(cap), _) => format!("{ver} ({cap})"),
-                (None, _) => format!("{ver} (unsandboxed)"),
+                (Some(cap), _, _) => format!("{ver} ({cap})"),
+                (None, _, _) => format!("{ver} (unsandboxed)"),
             }),
             expected: EXPECTED_PROTOCOL,
         },
