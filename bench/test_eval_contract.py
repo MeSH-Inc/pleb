@@ -336,6 +336,36 @@ class TestEvalContractMutations(unittest.TestCase):
                 issues = ec.validate_envelope(env, env_secrets={"MY_API_KEY": fake_env_secret})
                 self.assertTrue(issues, f"custody leak {label!r} was NOT rejected")
 
+    def test_check_env_secrets_false_skips_os_environ(self) -> None:
+        key = "TEST_PLEB_DUMMY_API_KEY"
+        ambient_val = "ambient-secret-token-value-112233"
+        explicit_val = "explicit-secret-token-value-445566"
+        old = os.environ.get(key)
+        os.environ[key] = ambient_val
+        try:
+            payload = {"notes": ambient_val}
+            self.assertEqual(
+                ec.validate_custody(
+                    payload,
+                    env_secrets={"EXPLICIT_KEY": explicit_val},
+                    check_env_secrets=False,
+                ),
+                [],
+            )
+            self.assertTrue(
+                ec.validate_custody(
+                    {"notes": explicit_val},
+                    env_secrets={"EXPLICIT_KEY": explicit_val},
+                    check_env_secrets=False,
+                )
+            )
+            self.assertTrue(ec.validate_custody(payload, check_env_secrets=True))
+        finally:
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+
     def test_durable_tmpdir_rejected(self) -> None:
         old = os.environ.get("TMPDIR")
         with tempfile.TemporaryDirectory(prefix="pleb-t-dur-", dir="/tmp") as td:

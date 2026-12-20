@@ -465,6 +465,8 @@ def is_ephemeral_path(path: str | Path) -> bool:
 
 def _collect_ambient_env_secrets(
     extra: Mapping[str, str] | None = None,
+    *,
+    scan_ambient: bool = True,
 ) -> list[tuple[str, str]]:
     secrets: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -473,6 +475,8 @@ def _collect_ambient_env_secrets(
             if isinstance(val, str) and len(val) >= 8 and not _is_redacted(val) and not _is_synthetic_value(val):
                 secrets.append((name, val))
                 seen.add(val)
+    if not scan_ambient:
+        return secrets
     for name, val in os.environ.items():
         up = name.upper()
         if any(up.endswith(s) for s in _SECRET_ENV_SUFFIXES) or any(
@@ -640,9 +644,7 @@ def validate_custody(
     cohort_storage_path: str | Path | None = None,
 ) -> list[str]:
     """Validate custody, redaction, and durable-storage rules on a manifest or report."""
-    secrets = _collect_ambient_env_secrets(env_secrets) if check_env_secrets else (
-        _collect_ambient_env_secrets(env_secrets) if env_secrets else []
-    )
+    secrets = _collect_ambient_env_secrets(env_secrets, scan_ambient=check_env_secrets)
     violations: list[str] = []
     _scan_custody(payload, "$", secrets, violations)
     if is_durable_cohort:

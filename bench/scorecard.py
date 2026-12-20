@@ -880,7 +880,15 @@ def build_scorecard(
         "internal_gate_status": (
             "fail"
             if any(v["status"] == "fail" for v in tier0_matrix.values())
-            else ("pass" if any(v["status"] == "pass" for v in tier0_matrix.values()) else "unknown")
+            else (
+                "unknown"
+                if any(v["status"] == "unknown" for v in tier0_matrix.values())
+                else (
+                    "pass"
+                    if any(v["status"] == "pass" for v in tier0_matrix.values())
+                    else "unknown"
+                )
+            )
         ),
     }
 

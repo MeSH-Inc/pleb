@@ -269,6 +269,19 @@ class TestScorecardMutations(unittest.TestCase):
         self.assertEqual(card["internal_gate_status"], "fail")
         self.assertEqual(card["tier0_veto_matrix"]["V3"]["status"], "fail")
 
+    def test_unknown_tier0_veto_blocks_pass_gate(self) -> None:
+        envs = _sample_envelopes()
+        envs[2]["arms"][0]["summary"]["tier0_checks"]["V1"] = "unknown"
+        card = sc.build_scorecard(envs, now_utc=NOW)
+        self.assertEqual(card["tier0_veto_matrix"]["V1"]["status"], "unknown")
+        self.assertEqual(card["tier0_veto_matrix"]["V2"]["status"], "pass")
+        self.assertEqual(card["internal_gate_status"], "unknown")
+
+        envs[2]["arms"][0]["cases"][0]["tier0_vetoes"] = ["V3"]
+        envs[2]["arms"][0]["summary"]["tier0_checks"]["V3"] = "fail"
+        card_fail = sc.build_scorecard(envs, now_utc=NOW)
+        self.assertEqual(card_fail["internal_gate_status"], "fail")
+
     def test_reject_conflicting_cohort_sha(self) -> None:
         envs = _sample_envelopes()
         envs[1]["run"]["cohort_id"] = envs[0]["run"]["cohort_id"]
