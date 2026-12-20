@@ -40,7 +40,6 @@ from bench.eval_e3.scope_and_risk import (  # noqa: E402
     StageDecision,
     UnanswerableObservation,
     compute_per_stage_risk_tables,
-    e_aurc,
     score_scope_coupling,
     score_unanswerable_strata,
     summarize_scope_coupling,
@@ -437,10 +436,12 @@ def run_suite(
     unanswerable_summary = score_unanswerable_strata(unanswerable_obs)
     scope_summary = summarize_scope_coupling(scope_records)
 
-    # Include compact example E-AURC diagnostic check (internal diagnostic only).
-    diag_conf = [1.0 if (d.accepted and not d.error) or (not d.accepted and d.error) else 0.0 for d in stage_decisions]
-    diag_err = [d.error for d in stage_decisions]
-    e_aurc_diag = e_aurc(diag_conf, diag_err) if stage_decisions else None
+    # Continuous E-AURC requires internal BM25 margins not emitted on the frozen
+    # 1.0 public JSON surface; never synthesize confidence from ground-truth labels.
+    e_aurc_diag: dict[str, Any] = {
+        "status": "unavailable_without_internal_margins",
+        "diagnostic_scope": "internal_diagnostic_only",
+    }
 
     arm = collect_arm_provenance(
         None if skip_live_pleb else pleb_bin,

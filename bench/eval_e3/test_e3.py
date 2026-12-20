@@ -339,6 +339,13 @@ class TestScopeAndRisk(unittest.TestCase):
         self.assertIn("aueb", summary["metrics"])
         self.assertIn("per_stage_selective_risk", summary["metrics"])
         self.assertIn("unanswerable_strata", summary["metrics"])
+        self.assertEqual(
+            summary["metrics"]["e_aurc_internal_diagnostic"],
+            {
+                "status": "unavailable_without_internal_margins",
+                "diagnostic_scope": "internal_diagnostic_only",
+            },
+        )
         # Note: compute_discrete_selective_risk handles empty cleanly.
         self.assertEqual(compute_discrete_selective_risk([])["n"], 0)
 
