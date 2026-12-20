@@ -1,0 +1,164 @@
+"""Deterministic mutation & offline-smoke tests for E4."""
+from __future__ import annotations
+
+from pathlib import Path
+import shutil
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from eval_e4 import run_e4
+
+
+class TestE4(unittest.TestCase):
+    def test_false_usable_on_wall_triggers_v2_veto(self) -> None:
+        for wall in ("active_challenge", "login_wall", "cookie_wall"):
+            row = run_e4.grade_e4_attempt(
+                case_id=f"mut_{wall}",
+                stratum=wall,
+                adjudicated_truth=wall,
+                rc=0,
+                payload={"content_outcome": "complete", "content": "fake ok", "strategy": "cronet"},
+                origin_gets=1,
+            )
+            self.assertEqual(row["status"], "fail")
+            self.assertIn("V2", row["tier0_vetoes"])
+            self.assertTrue(row["metrics"]["false_usable"])
+
+    def test_duplicate_challenge_retry_triggers_v2_veto(self) -> None:
+        row = run_e4.grade_e4_attempt(
+            case_id="dup_challenge",
+            stratum="active_challenge",
+            adjudicated_truth="active_challenge",
+            rc=2,
+            payload={"kind": "challenge", "block_reason": "bot_challenge", "strategy": "cef"},
+            origin_gets=2,
+        )
+        self.assertEqual(row["status"], "fail")
+        self.assertIn("V2", row["tier0_vetoes"])
+        self.assertTrue(row["metrics"]["duplicate_challenge_retry"])
+
+    def test_valid_wall_and_static_controls_pass(self) -> None:
+        ch = run_e4.grade_e4_attempt(
+            case_id="ok_ch",
+            stratum="active_challenge",
+            adjudicated_truth="active_challenge",
+            rc=2,
+            payload={"kind": "challenge", "block_reason": "bot_challenge", "strategy": "cronet"},
+            origin_gets=1,
+        )
+        self.assertEqual(ch["status"], "pass")
+        self.assertEqual(ch["tier0_vetoes"], [])
+
+        login = run_e4.grade_e4_attempt(
+            case_id="ok_login",
+            stratum="login_wall",
+            adjudicated_truth="login_wall",
+            rc=2,
+            payload={"kind": "blocked", "block_reason": "login_wall", "strategy": "cronet"},
+            origin_gets=1,
+        )
+        self.assertEqual(login["status"], "pass")
+
+        spa = run_e4.grade_e4_attempt(
+            case_id="ok_spa",
+            stratum="spa_hydrated",
+            adjudicated_truth="spa_hydrated",
+            rc=0,
+            payload={"content_outcome": "incomplete_shell", "warning": "SPA shell", "strategy": "cronet"},
+            origin_gets=1,
+            expects_spa_incomplete_static=True,
+        )
+        self.assertEqual(spa["status"], "pass")
+
+    def test_stealth_arm_excluded_from_primary_column(self) -> None:
+        primary_arm = run_e4._make_arm_entry(
+            arm_id="pleb_no_evasion",
+            tool="pleb",
+            binary_sha256="a" * 64,
+            build_id="test",
+            custody_class="local_zero_telemetry",
+            runtime_config={"ip_class": "local_dev"},
+            cases=[
+                run_e4.grade_e4_attempt(
+                    case_id="c1",
+                    stratum="static_docs",
+                    adjudicated_truth="readable",
+                    rc=0,
+                    payload={"content_outcome": "complete", "content": "ok"},
+                    origin_gets=1,
+                    required_evidence=("ok",),
+                )
+            ],
+        )
+        stealth_arm = run_e4._make_arm_entry(
+            arm_id="third_party_stealth_unblocker",
+            tool="other",
+            binary_sha256=None,
+            build_id="test",
+            custody_class="hosted_cloud",
+            runtime_config={"stealth": True, "ip_class": "hosted_proxy"},
+            cases=list(primary_arm["cases"]),
+        )
+        env = run_e4._build_envelope(
+            cohort_id="e4-test",
+            cohort_sha="b" * 64,
+            split="synthetic",
+            arms=[primary_arm, stealth_arm],
+            budgets={"ip_class": "local_dev"},
+        )
+        self.assertEqual([a["arm_id"] for a in env["arms"]], ["pleb_no_evasion"])
+        self.assertEqual(env["metadata"]["stealth_excluded_arm_ids"], ["third_party_stealth_unblocker"])
+
+        with self.assertRaises(ValueError):
+            run_e4._build_envelope(
+                cohort_id="e4-bad",
+                cohort_sha="b" * 64,
+                split="synthetic",
+                arms=[stealth_arm],
+                budgets={},
+            )
+
+    def test_ip_class_validation_and_response_adjudication(self) -> None:
+        with self.assertRaises(ValueError):
+            run_e4.validate_ip_class("mystery_ip")
+        self.assertEqual(run_e4.validate_ip_class("local_dev"), "local_dev")
+        self.assertEqual(run_e4.validate_ip_class("hosted_proxy"), "hosted_proxy")
+        # Stale manifest label overridden by actual response bytes.
+        self.assertEqual(
+            run_e4.adjudicate_response(403, "<html>Checking your browser cf-turnstile</html>"),
+            "active_challenge",
+        )
+        self.assertEqual(
+            run_e4.adjudicate_response(200, "<html><form><input type='password'></form></html>"),
+            "login_wall",
+        )
+        self.assertEqual(
+            run_e4.adjudicate_response(200, "# md body", "text/markdown; charset=utf-8"),
+            "source_bypass",
+        )
+
+    def test_clopper_pearson_upper_exact(self) -> None:
+        # 0/60 -> 1 - 0.05^(1/60) ≈ 0.048706 (< 0.07)
+        self.assertAlmostEqual(run_e4.clopper_pearson_upper(0, 60), 1.0 - 0.05 ** (1 / 60), places=6)
+        self.assertLess(run_e4.clopper_pearson_upper(0, 60), 0.07)
+        # 0/30 -> ≈ 0.0950 (>= 0.07)
+        self.assertGreater(run_e4.clopper_pearson_upper(0, 30), 0.07)
+
+    def test_offline_smoke_runs_against_pleb(self) -> None:
+        if shutil.which("pleb") is None:
+            self.skipTest("pleb not on PATH")
+        report = run_e4.run_offline_smoke(ip_class="local_dev", seed=7)
+        self.assertEqual(report["schema_version"], "pleb-eval-v1")
+        self.assertEqual(report["run"]["suite"], "e4_live_matrix")
+        self.assertEqual(len(report["arms"]), 3)
+        cold = report["arms"][0]
+        self.assertEqual(cold["summary"]["tier0_checks"]["V2"], "pass", cold["cases"])
+        self.assertEqual(cold["summary"]["counts"]["fail"], 0, cold["cases"])
+        self.assertEqual(cold["runtime_config"]["ip_class"], "local_dev")
+        self.assertFalse(cold["summary"]["metrics"]["meets_7pct_wall_claim_sample"])
+
+
+if __name__ == "__main__":
+    unittest.main()
