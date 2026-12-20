@@ -18,14 +18,33 @@ use super::protocol::{
     MAX_SEARCH_REQUEST_BODY_BYTES, PROTOCOL_VERSION,
 };
 use crate::context::{ensure_cache_dir_tag, ensure_private_dir};
-use crate::transport::cef::{cef_startup_failure_kind, CefRenderOptions, CefRenderer};
+use crate::transport::cef::{
+    cef_startup_failure_kind, clamp_disk_cache_size_bytes, CefRenderOptions, CefRenderer,
+    DEFAULT_DISK_CACHE_SIZE_BYTES,
+};
 use crate::transport::{
     is_retryable_network_error, transport_error_kind, ChallengeTransportError,
     RequestHeaderOptions, ResponseTooLargeError, TransportClient, TransportErrorKind,
 };
 
 const MAX_PROXY_SLOTS: usize = 4;
+const DEFAULT_CEF_MAX_SLOTS: usize = 2;
+const MAX_CEF_SLOTS: usize = 4;
+const CEF_SECONDARY_IDLE_REAP_INTERVAL: Duration = Duration::from_secs(10);
+const CEF_SECONDARY_SLOT_IDLE_REAP: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+fn configured_cef_max_slots() -> usize {
+    std::env::var("PLEB_CEF_MAX_SLOTS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_CEF_MAX_SLOTS, |n| n.clamp(1, MAX_CEF_SLOTS))
+}
+
+fn cef_slot_disk_cache_bytes(max_slots: usize) -> u64 {
+    let divisor = max_slots.clamp(1, MAX_CEF_SLOTS) as u64;
+    clamp_disk_cache_size_bytes(DEFAULT_DISK_CACHE_SIZE_BYTES / divisor)
+}
 const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -233,11 +252,56 @@ impl Drop for SlotLease {
     }
 }
 
-struct ProxySlot {
-    client: Arc<TransportClient>,
-    cef: Arc<CefRenderer>,
+struct CefWorkerSlot {
+    slot_idx: usize,
+    renderer: Arc<CefRenderer>,
     in_flight: Arc<AtomicUsize>,
     last_used: Mutex<Instant>,
+}
+
+impl CefWorkerSlot {
+    fn touch(&self) {
+        if let Ok(mut ts) = self.last_used.lock() {
+            *ts = Instant::now();
+        }
+    }
+
+    fn last_used_at(&self) -> Instant {
+        self.last_used
+            .lock()
+            .map(|ts| *ts)
+            .unwrap_or_else(|_| Instant::now())
+    }
+}
+
+struct CefWorkerLease {
+    worker: Arc<CefWorkerSlot>,
+    _in_flight: SlotLease,
+}
+
+impl Drop for CefWorkerLease {
+    fn drop(&mut self) {
+        self.worker.touch();
+    }
+}
+
+struct ProxySlot {
+    client: Arc<TransportClient>,
+    cef_workers: Mutex<Vec<Arc<CefWorkerSlot>>>,
+    in_flight: Arc<AtomicUsize>,
+    last_used: Mutex<Instant>,
+}
+
+impl ProxySlot {
+    fn live_cef_count(&self) -> usize {
+        let Ok(workers) = self.cef_workers.lock() else {
+            return 0;
+        };
+        workers
+            .iter()
+            .filter(|w| w.renderer.has_live_process())
+            .count()
+    }
 }
 
 #[derive(Default)]
@@ -263,15 +327,32 @@ impl SearchHttpPool {
     }
 }
 
-#[derive(Default)]
 struct SlotPool {
     slots: Mutex<HashMap<String, Arc<ProxySlot>>>,
-    /// Serializes slot construction/eviction asynchronously so two concurrent requests
+    /// Serializes `ProxySlot` construction/eviction asynchronously so two concurrent requests
     /// never start duplicate Cronet engines on the same `storage_path` directory.
     init_lock: tokio::sync::Mutex<()>,
+    /// Serializes CEF worker selection/creation/eviction across all proxy keys so
+    /// aggregate live browsers never exceed `cef_max_slots`.
+    cef_init_lock: tokio::sync::Mutex<()>,
+    cef_max_slots: usize,
+    cef_slot_disk_cache_bytes: u64,
+    cef_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl SlotPool {
+    fn new(cef_max_slots: usize) -> Self {
+        let clamped = cef_max_slots.clamp(1, MAX_CEF_SLOTS);
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            init_lock: tokio::sync::Mutex::new(()),
+            cef_init_lock: tokio::sync::Mutex::new(()),
+            cef_max_slots: clamped,
+            cef_slot_disk_cache_bytes: cef_slot_disk_cache_bytes(clamped),
+            cef_semaphore: Arc::new(tokio::sync::Semaphore::new(clamped)),
+        }
+    }
+
     fn try_get_existing(&self, key: &str) -> Result<Option<(Arc<ProxySlot>, SlotLease)>> {
         let guard = self
             .slots
@@ -292,7 +373,6 @@ impl SlotPool {
         state_dir: &Path,
         proxy: Option<&str>,
         default_timeout: Duration,
-        verbose: bool,
     ) -> Result<(Arc<ProxySlot>, SlotLease)> {
         let normalized_proxy = proxy.map(str::trim).filter(|s| !s.is_empty());
         let key = storage_key(normalized_proxy);
@@ -340,7 +420,6 @@ impl SlotPool {
         }
 
         let data_dir = state_dir.join("data").join(&key);
-        let cef_cache_dir = state_dir.join("cef-cache").join(&key);
         let proxy_owned = normalized_proxy.map(str::to_string);
         let state_dir_owned = state_dir.to_path_buf();
         let new_slot = tokio::task::spawn_blocking(move || -> Result<Arc<ProxySlot>> {
@@ -357,13 +436,9 @@ impl SlotPool {
                 proxy_owned.as_deref(),
                 default_timeout,
             )?);
-            let cef = Arc::new(
-                CefRenderer::new_direct(state_dir_owned, proxy_owned, verbose)
-                    .with_cache_dir(cef_cache_dir),
-            );
             Ok(Arc::new(ProxySlot {
                 client,
-                cef,
+                cef_workers: Mutex::new(Vec::new()),
                 in_flight: Arc::new(AtomicUsize::new(0)),
                 last_used: Mutex::new(Instant::now()),
             }))
@@ -382,15 +457,166 @@ impl SlotPool {
         Ok((new_slot, lease))
     }
 
+    async fn acquire_cef_worker(
+        &self,
+        state_dir: &Path,
+        proxy_key: &str,
+        proxy_slot: &Arc<ProxySlot>,
+        proxy: Option<&str>,
+        verbose: bool,
+    ) -> Result<CefWorkerLease> {
+        let _init_guard = self.cef_init_lock.lock().await;
+
+        // 1. Reuse an idle worker already warm on this proxy key, preferring slot 0.
+        {
+            let workers = proxy_slot
+                .cef_workers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("daemon CEF worker pool lock poisoned"))?;
+            if let Some(worker) = workers
+                .iter()
+                .filter(|w| w.in_flight.load(Ordering::Acquire) == 0)
+                .min_by_key(|w| w.slot_idx)
+            {
+                worker.touch();
+                let lease = SlotLease::acquire(&worker.in_flight);
+                return Ok(CefWorkerLease {
+                    worker: Arc::clone(worker),
+                    _in_flight: lease,
+                });
+            }
+        }
+
+        // 2. Enforce the daemon-wide CEF worker ceiling across ALL proxy keys by
+        //    evicting the LRU idle worker (preferring secondary slots > 0 and other
+        //    proxy keys on ties) before allocating another browser slot.
+        let evicted_worker = {
+            let slots_guard = self
+                .slots
+                .lock()
+                .map_err(|_| anyhow::anyhow!("daemon slot pool lock poisoned"))?;
+            let mut total_workers = 0usize;
+            let mut victim: Option<(String, usize, bool, bool, Instant)> = None;
+            for (slot_key, slot) in slots_guard.iter() {
+                let Ok(workers) = slot.cef_workers.lock() else {
+                    continue;
+                };
+                total_workers += workers.len();
+                for (vec_idx, w) in workers.iter().enumerate() {
+                    if w.in_flight.load(Ordering::Acquire) != 0 {
+                        continue;
+                    }
+                    let same_proxy = slot_key == proxy_key;
+                    let is_primary = w.slot_idx == 0;
+                    let cand_key = (same_proxy, is_primary, w.last_used_at());
+                    if victim
+                        .as_ref()
+                        .is_none_or(|(_, _, sp, ip, lu)| cand_key < (*sp, *ip, *lu))
+                    {
+                        victim = Some((
+                            slot_key.clone(),
+                            vec_idx,
+                            same_proxy,
+                            is_primary,
+                            cand_key.2,
+                        ));
+                    }
+                }
+            }
+            if total_workers >= self.cef_max_slots {
+                if let Some((evict_proxy_key, evict_idx, _, _, _)) = victim {
+                    slots_guard.get(&evict_proxy_key).and_then(|slot| {
+                        let mut workers = slot.cef_workers.lock().ok()?;
+                        if evict_idx < workers.len()
+                            && workers[evict_idx].in_flight.load(Ordering::Acquire) == 0
+                        {
+                            Some(workers.swap_remove(evict_idx))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    bail!(
+                        "all {} global CEF renderer slots are busy; retry after active renders finish",
+                        self.cef_max_slots
+                    );
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(discarded) = evicted_worker {
+            let _ = tokio::task::spawn_blocking(move || drop(discarded)).await;
+        }
+
+        // 3. Allocate the lowest unused `(proxy_key, slot_idx)` worker. Leaving
+        //    `cache_dir = None` lets `CefRenderer` atomically lease
+        //    `cef-cache/<proxy_key>/slot-<k>` via private flock so it also avoids
+        //    colliding with concurrent `--no-daemon` processes.
+        let proxy_owned = proxy.map(str::to_string);
+        let mut workers = proxy_slot
+            .cef_workers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("daemon CEF worker pool lock poisoned"))?;
+        let slot_idx = (0..self.cef_max_slots)
+            .find(|idx| workers.iter().all(|w| w.slot_idx != *idx))
+            .unwrap_or(workers.len());
+        let renderer = Arc::new(
+            CefRenderer::new_direct(state_dir.to_path_buf(), proxy_owned, verbose)
+                .with_disk_cache_budget_if_supported(self.cef_slot_disk_cache_bytes),
+        );
+        let worker = Arc::new(CefWorkerSlot {
+            slot_idx,
+            renderer,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            last_used: Mutex::new(Instant::now()),
+        });
+        let lease = SlotLease::acquire(&worker.in_flight);
+        workers.push(Arc::clone(&worker));
+        Ok(CefWorkerLease {
+            worker,
+            _in_flight: lease,
+        })
+    }
+
+    async fn reap_idle_secondary_cef_slots(&self, max_idle: Duration) -> usize {
+        let reaped = {
+            let Ok(slots_guard) = self.slots.lock() else {
+                return 0;
+            };
+            let mut collected = Vec::new();
+            for slot in slots_guard.values() {
+                let Ok(mut workers) = slot.cef_workers.lock() else {
+                    continue;
+                };
+                let mut i = 0;
+                while i < workers.len() {
+                    let is_idle_secondary = workers[i].slot_idx > 0
+                        && workers[i].in_flight.load(Ordering::Acquire) == 0
+                        && workers[i].last_used_at().elapsed() >= max_idle;
+                    if is_idle_secondary {
+                        collected.push(workers.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            collected
+        };
+        let count = reaped.len();
+        if count > 0 {
+            let _ = tokio::task::spawn_blocking(move || drop(reaped)).await;
+        }
+        count
+    }
+
     fn stats(&self) -> (usize, usize) {
         let Ok(guard) = self.slots.lock() else {
             return (0, 0);
         };
         let cronet_slots = guard.len();
-        let cef_alive = guard
-            .values()
-            .filter(|slot| slot.cef.has_live_process())
-            .count();
+        let cef_alive = guard.values().map(|slot| slot.live_cef_count()).sum();
         (cronet_slots, cef_alive)
     }
 }
@@ -519,7 +745,8 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
 
     crate::daemon::record_startup_executable_identity();
     let started_at = Instant::now();
-    let pool = Arc::new(SlotPool::default());
+    let cef_max_slots = configured_cef_max_slots();
+    let pool = Arc::new(SlotPool::new(cef_max_slots));
     let search_pool = Arc::new(SearchHttpPool::default());
     let digest_buffer = Arc::new(DigestBuffer::default());
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
@@ -530,17 +757,23 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
     let mut tasks = JoinSet::new();
 
     crate::log::info!(
-        "daemon ready pid={} version={} build_id={} protocol={} idle_timeout_secs={} cronet={}",
+        "daemon ready pid={} version={} build_id={} protocol={} idle_timeout_secs={} cronet={} cef_max_slots={} cef_slot_cache_bytes={}",
         std::process::id(),
         env!("CARGO_PKG_VERSION"),
         BUILD_ID,
         PROTOCOL_VERSION,
         idle_timeout.as_secs(),
         cfg!(feature = "cronet"),
+        pool.cef_max_slots,
+        pool.cef_slot_disk_cache_bytes,
     );
 
     let idle_sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle_sleep);
+    let mut cef_reap_interval = tokio::time::interval(CEF_SECONDARY_IDLE_REAP_INTERVAL);
+    cef_reap_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate initial tick so reaping starts after one interval.
+    cef_reap_interval.tick().await;
 
     let stop_reason = loop {
         while tasks.try_join_next().is_some() {}
@@ -560,6 +793,9 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                 if active_requests.load(Ordering::Acquire) == 0 {
                     idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                 }
+            }
+            _ = cef_reap_interval.tick() => {
+                let _ = pool.reap_idle_secondary_cef_slots(CEF_SECONDARY_SLOT_IDLE_REAP).await;
             }
             _ = &mut idle_sleep, if is_idle => {
                 break "idle_timeout";
@@ -785,10 +1021,7 @@ async fn handle_connection(
             requests_served.fetch_add(1, Ordering::Relaxed);
             let _active = ActiveRequestGuard::new(active_requests, idle_notify);
             let timeout = Duration::from_millis(timeout_ms.max(1));
-            let (slot, _lease) = match pool
-                .acquire(&state_dir, proxy.as_deref(), timeout, verbose)
-                .await
-            {
+            let (slot, _lease) = match pool.acquire(&state_dir, proxy.as_deref(), timeout).await {
                 Ok(pair) => pair,
                 Err(err) => {
                     let hdr = DaemonResponseHeader::err(err.to_string(), None, None);
@@ -873,12 +1106,57 @@ async fn handle_connection(
             let _active = ActiveRequestGuard::new(active_requests, idle_notify);
             let timeout = Duration::from_millis(timeout_ms.max(1));
             let deadline = tokio::time::Instant::now() + timeout;
+            let normalized_proxy = proxy.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let proxy_key = storage_key(normalized_proxy);
 
-            let (slot, _lease) = match pool
-                .acquire(&state_dir, proxy.as_deref(), timeout, verbose)
+            // Acquire global daemon-wide CEF permit first (outer lock order) so queued
+            // CEF renders never saturate `MAX_PROXY_SLOTS` or multiply past `cef_max_slots`.
+            let permit_wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let _cef_permit = tokio::select! {
+                biased;
+                _ = wait_for_client_disconnect(&mut reader) => {
+                    return Ok(());
+                }
+                res = tokio::time::timeout(
+                    permit_wait,
+                    Arc::clone(&pool.cef_semaphore).acquire_owned(),
+                ) => match res {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => {
+                        let hdr = DaemonResponseHeader::err(
+                            "CEF renderer pool is shutting down",
+                            Some(TransportErrorKind::Canceled),
+                            None,
+                        );
+                        let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        let hdr = DaemonResponseHeader::err(
+                            format!("CEF render timed out waiting for global slot after {:?}", timeout),
+                            Some(TransportErrorKind::Timeout),
+                            None,
+                        );
+                        let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                        return Ok(());
+                    }
+                }
+            };
+
+            let (slot, _lease) = match pool.acquire(&state_dir, normalized_proxy, timeout).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let hdr = DaemonResponseHeader::err(err.to_string(), None, None);
+                    let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                    return Ok(());
+                }
+            };
+
+            let worker_lease = match pool
+                .acquire_cef_worker(&state_dir, &proxy_key, &slot, normalized_proxy, verbose)
                 .await
             {
-                Ok(pair) => pair,
+                Ok(lease) => lease,
                 Err(err) => {
                     let hdr = DaemonResponseHeader::err(err.to_string(), None, None);
                     let _ = write_frame(&mut write_half, &hdr, &[]).await;
@@ -902,7 +1180,7 @@ async fn handle_connection(
                 reveal,
                 scroll_steps,
             };
-            let render_fut = slot.cef.render(&url, &opts, remaining);
+            let render_fut = worker_lease.worker.renderer.render(&url, &opts, remaining);
             tokio::select! {
                 biased;
                 _ = wait_for_client_disconnect(&mut reader) => {
@@ -1415,5 +1693,77 @@ mod digest_buffer_tests {
         let k2 = key("direct", "https://example.com/big", "c1", '2');
         assert!(!buf.store(k2.clone(), vec![0u8; 2048], b"{}".to_vec(), base));
         assert!(!buf.store(k2, b"ok".to_vec(), Vec::new(), base));
+    }
+}
+
+#[cfg(test)]
+mod cef_pool_tests {
+    use super::*;
+
+    #[test]
+    fn cef_slot_disk_cache_budget_splits_aggregate_128_mib_ceiling() {
+        assert_eq!(cef_slot_disk_cache_bytes(0), 128 * 1024 * 1024);
+        assert_eq!(cef_slot_disk_cache_bytes(1), 128 * 1024 * 1024);
+        assert_eq!(cef_slot_disk_cache_bytes(2), 64 * 1024 * 1024);
+        assert_eq!(cef_slot_disk_cache_bytes(3), (128 * 1024 * 1024) / 3);
+        assert_eq!(cef_slot_disk_cache_bytes(4), 32 * 1024 * 1024);
+        assert_eq!(cef_slot_disk_cache_bytes(99), 32 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn reap_idle_secondary_cef_slots_keeps_primary_and_busy_secondary() {
+        let pool = SlotPool::new(3);
+        let dir = std::env::temp_dir().join(format!(
+            "pleb-cef-reap-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ensure_private_dir(&dir).unwrap();
+        let data_dir = dir.join("data").join("direct");
+        ensure_private_dir(&data_dir).unwrap();
+
+        let client =
+            Arc::new(TransportClient::new_direct(&data_dir, None, Duration::from_secs(5)).unwrap());
+        let old = Instant::now() - Duration::from_secs(120);
+        let mk_worker = |slot_idx: usize, busy: bool| {
+            let in_flight = Arc::new(AtomicUsize::new(usize::from(busy)));
+            Arc::new(CefWorkerSlot {
+                slot_idx,
+                renderer: Arc::new(CefRenderer::disabled()),
+                in_flight,
+                last_used: Mutex::new(old),
+            })
+        };
+        let slot = Arc::new(ProxySlot {
+            client,
+            cef_workers: Mutex::new(vec![
+                mk_worker(0, false),
+                mk_worker(1, false),
+                mk_worker(2, true),
+            ]),
+            in_flight: Arc::new(AtomicUsize::new(1)),
+            last_used: Mutex::new(old),
+        });
+        pool.slots
+            .lock()
+            .unwrap()
+            .insert("direct".to_string(), Arc::clone(&slot));
+
+        let reaped = pool
+            .reap_idle_secondary_cef_slots(Duration::from_secs(60))
+            .await;
+        assert_eq!(reaped, 1, "only idle secondary slot 1 should be reaped");
+        let remaining_idxs: Vec<usize> = slot
+            .cef_workers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|w| w.slot_idx)
+            .collect();
+        assert_eq!(remaining_idxs, vec![0, 2]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

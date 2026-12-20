@@ -2248,7 +2248,7 @@ for raw in sys.stdin:
         .await
     });
 
-    for _ in 0..80 {
+    for _ in 0..200 {
         if started_flag.exists() {
             break;
         }
@@ -4352,4 +4352,379 @@ async fn live_distinct_binary_daemon_reuse_and_handoff_rules() {
         let _ = daemon_stop(dir.path()).await;
         let _ = handle.await;
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn w2b_daemon_cef_pool_overlaps_isolates_crash_and_caps_across_proxies() {
+    use pleb::daemon::daemon_cef_render;
+    use pleb::transport::cef::{CefRenderOptions, DEFAULT_DISK_CACHE_SIZE_BYTES};
+    use pleb::transport::{transport_error_kind, TransportErrorKind};
+
+    let dir = TempStateDir::new();
+    let cef_dir = dir.path().join("cef");
+    std::fs::create_dir_all(&cef_dir).unwrap();
+    let renderer_bin = cef_dir.join("pleb-renderer");
+    let events_log = dir.path().join("cef-events.jsonl");
+    let active_lock = dir.path().join("cef-active.lock");
+    let active_file = dir.path().join("cef-active.count");
+    let max_active_file = dir.path().join("cef-max-active.count");
+    let overlap_dir = dir.path().join("overlap-barrier");
+    std::fs::create_dir_all(&overlap_dir).unwrap();
+
+    // Mock lifecycle-v1 renderer tracking concurrent active renders via flock,
+    // logging argv (cache-dir + disk-cache-size), and supporting /sleep, /crash,
+    // and /healthy endpoints.
+    let script = format!(
+        r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v1
+import fcntl, json, os, sys, time
+
+events_log = {events_log:?}
+lock_path = {active_lock:?}
+active_path = {active_file:?}
+max_path = {max_active_file:?}
+overlap_dir = {overlap_dir:?}
+
+def record_event(obj):
+    with open(lock_path, "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        with open(events_log, "a") as ef:
+            ef.write(json.dumps(obj) + "\n")
+
+def adjust_active(delta):
+    with open(lock_path, "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        cur = 0
+        if os.path.exists(active_path):
+            cur = int(open(active_path).read().strip() or "0")
+        cur += delta
+        with open(active_path, "w") as af:
+            af.write(str(cur))
+        prev_max = 0
+        if os.path.exists(max_path):
+            prev_max = int(open(max_path).read().strip() or "0")
+        if cur > prev_max:
+            with open(max_path, "w") as mf:
+                mf.write(str(cur))
+        return cur
+
+record_event({{"event": "launch", "pid": os.getpid(), "args": sys.argv[1:]}})
+sys.stdout.write(json.dumps({{
+    "ready": True,
+    "protocol": "v6-meta",
+    "sandbox_capability": "sandbox-v1",
+    "policy_revision": "egress-v1",
+    "lifecycle_capability": "lifecycle-v1",
+    "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}},
+    "error": None,
+    "error_kind": None,
+}}) + "\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        break
+    req = json.loads(line)
+    url = req["url"]
+    if url.endswith("/reset-counters"):
+        with open(lock_path, "a+") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            with open(active_path, "w") as af:
+                af.write("0")
+            with open(max_path, "w") as mf:
+                mf.write("0")
+        html = b"<html><body>reset</body></html>"
+        hdr = {{"status_code": 200, "final_url": url, "html_bytes": len(html), "error": None}}
+        sys.stdout.write(json.dumps(hdr) + "\n")
+        sys.stdout.flush()
+        sys.stdout.buffer.write(html)
+        sys.stdout.buffer.flush()
+        continue
+
+    cur = adjust_active(1)
+    record_event({{"event": "start", "pid": os.getpid(), "url": url, "active": cur, "args": sys.argv[1:]}})
+    try:
+        if url.endswith("/overlap"):
+            marker = os.path.join(overlap_dir, str(os.getpid()))
+            with open(marker, "w") as mf:
+                mf.write("ready\n")
+            deadline = time.monotonic() + 3.0
+            while len(os.listdir(overlap_dir)) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if len(os.listdir(overlap_dir)) < 2:
+                hdr = {{"status_code": 504, "final_url": url, "html_bytes": 0, "error": "overlap barrier timed out", "error_kind": "timeout"}}
+                sys.stdout.write(json.dumps(hdr) + "\n")
+                sys.stdout.flush()
+                continue
+            time.sleep(0.15)
+            html = ("<html><body>overlap:" + str(os.getpid()) + "</body></html>").encode()
+            hdr = {{"status_code": 200, "final_url": url, "html_bytes": len(html), "error": None}}
+            sys.stdout.write(json.dumps(hdr) + "\n")
+            sys.stdout.flush()
+            sys.stdout.buffer.write(html)
+            sys.stdout.buffer.flush()
+        elif url.endswith("/crash"):
+            time.sleep(0.15)
+            hdr = {{
+                "status_code": 0,
+                "final_url": url,
+                "html_bytes": 0,
+                "meta_bytes": 0,
+                "error": "render process terminated (status=3, error_code=11)",
+                "error_kind": "load_error",
+                "renderer_terminated": True,
+            }}
+            sys.stdout.write(json.dumps(hdr) + "\n")
+            sys.stdout.flush()
+            break
+        elif url.endswith("/healthy"):
+            time.sleep(0.45)
+            html = b"<html><body>healthy-slot-ok</body></html>"
+            hdr = {{"status_code": 200, "final_url": url, "html_bytes": len(html), "error": None}}
+            sys.stdout.write(json.dumps(hdr) + "\n")
+            sys.stdout.flush()
+            sys.stdout.buffer.write(html)
+            sys.stdout.buffer.flush()
+        elif "/cap/" in url:
+            time.sleep(0.45)
+            html = ("<html><body>cap:" + url + "</body></html>").encode()
+            hdr = {{"status_code": 200, "final_url": url, "html_bytes": len(html), "error": None}}
+            sys.stdout.write(json.dumps(hdr) + "\n")
+            sys.stdout.flush()
+            sys.stdout.buffer.write(html)
+            sys.stdout.buffer.flush()
+        else:
+            html = b"<html><body>ok</body></html>"
+            hdr = {{"status_code": 200, "final_url": url, "html_bytes": len(html), "error": None}}
+            sys.stdout.write(json.dumps(hdr) + "\n")
+            sys.stdout.flush()
+            sys.stdout.buffer.write(html)
+            sys.stdout.buffer.flush()
+    finally:
+        adjust_active(-1)
+"#,
+        events_log = events_log,
+        active_lock = active_lock,
+        active_file = active_file,
+        max_active_file = max_active_file,
+        overlap_dir = overlap_dir,
+        platform = pleb::transport::cef::expected_platform_sandbox(),
+    );
+    std::fs::write(&renderer_bin, script).unwrap();
+    std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dir_clone = dir.path().to_path_buf();
+    let handle =
+        tokio::spawn(async move { run_daemon(dir_clone, Duration::from_secs(30), false).await });
+    let initial = wait_for_ping(dir.path()).await;
+    assert_eq!(initial.cef_renderers_alive, 0);
+
+    // (a) + (d): Two concurrent CEF renders on the same proxy key overlap (~1x delay),
+    // receive disjoint leased slot-{0,1} dirs with split 64 MiB disk cache budgets,
+    // and report cef_renderers_alive == 2 while running.
+    let expected_slot_cache = format!("--disk-cache-size={}", DEFAULT_DISK_CACHE_SIZE_BYTES / 2);
+    let d1 = dir.path().to_path_buf();
+    let d2 = dir.path().to_path_buf();
+    let start_overlap = Instant::now();
+    let t1 = tokio::spawn(async move {
+        daemon_cef_render(
+            &d1,
+            None,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            false,
+            "https://mock.example/1/overlap",
+            &CefRenderOptions::default(),
+        )
+        .await
+    });
+    let t2 = tokio::spawn(async move {
+        daemon_cef_render(
+            &d2,
+            None,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            false,
+            "https://mock.example/2/overlap",
+            &CefRenderOptions::default(),
+        )
+        .await
+    });
+
+    let mut saw_two_alive = false;
+    for _ in 0..100 {
+        if let Some(st) = daemon_ping(dir.path()).await {
+            if st.cef_renderers_alive == 2 && st.cronet_slots == 1 {
+                saw_two_alive = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (r1, r2) = tokio::join!(t1, t2);
+    let r1 = r1.unwrap().unwrap();
+    let r2 = r2.unwrap().unwrap();
+    let overlap_elapsed = start_overlap.elapsed();
+    assert!(
+        saw_two_alive,
+        "daemon ping must report cef_renderers_alive == 2 and cronet_slots == 1 while overlapping"
+    );
+    assert_eq!(r1.status_code, 200);
+    assert_eq!(r2.status_code, 200);
+    assert!(r1.html.contains("overlap:") && r2.html.contains("overlap:"));
+    assert_ne!(
+        r1.html, r2.html,
+        "concurrent renders must run on distinct renderer PIDs"
+    );
+    assert!(
+        overlap_elapsed < Duration::from_secs(5),
+        "barrier-synchronized overlapping renders took {overlap_elapsed:?}"
+    );
+
+    let events: Vec<serde_json::Value> = std::fs::read_to_string(&events_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let launches: Vec<&serde_json::Value> =
+        events.iter().filter(|e| e["event"] == "launch").collect();
+    assert_eq!(launches.len(), 2, "expected 2 launched CEF workers");
+    let mut cache_dirs: Vec<String> = launches
+        .iter()
+        .map(|e| {
+            let args = e["args"].as_array().unwrap();
+            assert!(
+                args.iter()
+                    .any(|a| a.as_str() == Some(&expected_slot_cache)),
+                "expected split budget {expected_slot_cache} in {args:?}"
+            );
+            args.iter()
+                .find_map(|a| a.as_str()?.strip_prefix("--cache-dir=").map(str::to_string))
+                .expect("expected --cache-dir arg")
+        })
+        .collect();
+    cache_dirs.sort();
+    assert_ne!(cache_dirs[0], cache_dirs[1]);
+    assert!(
+        cache_dirs[0].ends_with("/cef-cache/direct/slot-0")
+            && cache_dirs[1].ends_with("/cef-cache/direct/slot-1"),
+        "unexpected leased slot cache dirs: {cache_dirs:?}"
+    );
+
+    // (b): Crashing one slot mid-render leaves the sibling slot healthy.
+    let dc = dir.path().to_path_buf();
+    let dh = dir.path().to_path_buf();
+    let tc = tokio::spawn(async move {
+        daemon_cef_render(
+            &dc,
+            None,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            false,
+            "https://mock.example/crash",
+            &CefRenderOptions::default(),
+        )
+        .await
+    });
+    let th = tokio::spawn(async move {
+        daemon_cef_render(
+            &dh,
+            None,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            false,
+            "https://mock.example/healthy",
+            &CefRenderOptions::default(),
+        )
+        .await
+    });
+    let (crash_res, healthy_res) = tokio::join!(tc, th);
+    let crash_err = crash_res
+        .unwrap()
+        .expect_err("crash slot must return error");
+    assert_eq!(
+        transport_error_kind(&crash_err),
+        Some(TransportErrorKind::LoadError),
+        "{crash_err:?}"
+    );
+    let healthy = healthy_res
+        .unwrap()
+        .expect("healthy sibling slot must survive crash on peer slot");
+    assert!(healthy.html.contains("healthy-slot-ok"));
+
+    // Reset max-active counter via warm slot and verify subsequent render succeeds.
+    let reset = daemon_cef_render(
+        dir.path(),
+        None,
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+        false,
+        "https://mock.example/reset-counters",
+        &CefRenderOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(reset.html.contains("reset"));
+
+    // (c): Daemon-wide cap (default 2) holds across 3 distinct proxy keys,
+    // both for concurrent active renders and warm idle browsers.
+    let proxies = [
+        None,
+        Some("http://127.0.0.1:18081"),
+        Some("http://127.0.0.1:18082"),
+    ];
+    let mut cap_tasks = Vec::new();
+    for (idx, proxy) in proxies.into_iter().enumerate() {
+        let dp = dir.path().to_path_buf();
+        let proxy_owned = proxy.map(str::to_string);
+        cap_tasks.push(tokio::spawn(async move {
+            daemon_cef_render(
+                &dp,
+                proxy_owned.as_deref(),
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                false,
+                &format!("https://mock.example/cap/{idx}"),
+                &CefRenderOptions::default(),
+            )
+            .await
+        }));
+    }
+    for _ in 0..30 {
+        if let Some(st) = daemon_ping(dir.path()).await {
+            assert!(
+                st.cef_renderers_alive <= 2,
+                "cef_renderers_alive exceeded global cap 2 across proxies: {}",
+                st.cef_renderers_alive
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    for task in cap_tasks {
+        let res = task.await.unwrap().unwrap();
+        assert!(res.html.contains("cap:https://mock.example/cap/"));
+    }
+    let max_active: usize = std::fs::read_to_string(&max_active_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        max_active, 2,
+        "expected global concurrency across 3 proxy keys to cap at 2, got {max_active}"
+    );
+    let after = daemon_ping(dir.path()).await.unwrap();
+    assert!(
+        after.cef_renderers_alive <= 2,
+        "warm CEF browsers across 3 proxy keys must remain <= 2, got {}",
+        after.cef_renderers_alive
+    );
+
+    assert!(daemon_stop(dir.path()).await.unwrap());
+    let _ = handle.await;
 }

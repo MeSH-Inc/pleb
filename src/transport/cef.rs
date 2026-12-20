@@ -27,6 +27,8 @@ const MAX_READY_LINE_BYTES: usize = 64 * 1024;
 const MAX_RENDER_HEADER_LINE_BYTES: usize = 64 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 64 * 1024;
 const MAX_HTML_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DIRECT_SLOT_LEASES: usize = 16;
+const CEF_SLOT_LOCK_NAME: &str = ".pleb-cef-slot.lock";
 
 /// Clamps a requested CEF HTTP/code disk-cache ceiling to safe positive bounds
 /// (`1 MiB..=512 MiB`, matching `cef/protocol.h` so `0` can never disable capping).
@@ -242,6 +244,9 @@ struct DaemonProcess {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr: RendererStderr,
+    /// Cross-process lock held for the lifetime of the child when using an
+    /// owned `cef-cache/` directory so Chromium's `SingletonLock` never collides.
+    _cache_lock: Option<std::fs::File>,
 }
 
 fn kill_child_process_group(child: &mut Child) -> Option<std::process::ExitStatus> {
@@ -259,11 +264,36 @@ fn kill_child_process_group(child: &mut Child) -> Option<std::process::ExitStatu
     child.wait().ok()
 }
 
-struct KillOnDrop(Option<Child>);
+fn shutdown_daemon_process(mut proc: DaemonProcess) {
+    // Close stdin first so pleb-renderer observes EOF and runs cef_shutdown().
+    drop(proc.stdin);
+    let deadline = Instant::now() + Duration::from_millis(300);
+    loop {
+        match proc.child.try_wait() {
+            Ok(Some(_)) => {
+                drop(proc._cache_lock);
+                return;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
+    let _ = kill_child_process_group(&mut proc.child);
+    drop(proc._cache_lock);
+}
+
+struct KillOnDrop {
+    child: Option<Child>,
+    // Field order guarantees `_cache_lock` drops strictly after `Drop::drop`
+    // has killed and waited on `child`.
+    _cache_lock: Option<std::fs::File>,
+}
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        if let Some(mut child) = self.child.take() {
             let _ = kill_child_process_group(&mut child);
         }
     }
@@ -282,6 +312,7 @@ pub struct CefRenderer {
     daemon_executable: Option<PathBuf>,
     renderer_executable: Option<PathBuf>,
     disk_cache_size_bytes: Option<u64>,
+    preferred_disk_cache_size_bytes: Option<u64>,
     require_lifecycle_capability: bool,
     proxy: crate::transport::ProxyPolicy,
     idle_timeout: Duration,
@@ -301,6 +332,7 @@ impl CefRenderer {
             daemon_executable: None,
             renderer_executable: None,
             disk_cache_size_bytes: None,
+            preferred_disk_cache_size_bytes: None,
             require_lifecycle_capability: false,
             proxy: crate::transport::ProxyPolicy::Direct,
             idle_timeout: Duration::ZERO,
@@ -344,6 +376,7 @@ impl CefRenderer {
             daemon_executable: None,
             renderer_executable: None,
             disk_cache_size_bytes: None,
+            preferred_disk_cache_size_bytes: None,
             require_lifecycle_capability: false,
             proxy,
             idle_timeout,
@@ -382,6 +415,14 @@ impl CefRenderer {
         self
     }
 
+    /// Configures a bounded Chromium HTTP/code disk cache ceiling passed whenever
+    /// the renderer advertises `EXPECTED_LIFECYCLE_CAPABILITY`, while remaining
+    /// compatible with older `egress-v1` renderers that predate the flag.
+    pub fn with_disk_cache_budget_if_supported(mut self, bytes: u64) -> Self {
+        self.preferred_disk_cache_size_bytes = Some(clamp_disk_cache_size_bytes(bytes));
+        self
+    }
+
     /// Requires the renderer binary and ready banner to advertise `EXPECTED_LIFECYCLE_CAPABILITY`.
     pub fn with_require_lifecycle_capability(mut self, require: bool) -> Self {
         self.require_lifecycle_capability = require;
@@ -390,6 +431,7 @@ impl CefRenderer {
 
     pub fn effective_disk_cache_size_bytes(&self) -> u64 {
         self.disk_cache_size_bytes
+            .or(self.preferred_disk_cache_size_bytes)
             .unwrap_or(DEFAULT_DISK_CACHE_SIZE_BYTES)
     }
 
@@ -509,9 +551,13 @@ impl CefRenderer {
             mut stdin,
             mut stdout,
             stderr,
+            _cache_lock,
         } = proc;
 
-        let mut kill_guard = KillOnDrop(Some(child));
+        let mut kill_guard = KillOnDrop {
+            child: Some(child),
+            _cache_lock,
+        };
         let clean_url = url.to_string();
         let clean_selector = opts.wait_for_selector.clone();
         let reveal = opts.reveal;
@@ -539,19 +585,21 @@ impl CefRenderer {
         match tokio::time::timeout(remaining, rx).await {
             Ok(Ok((stdin, stdout, Ok(page_res)))) => {
                 let child_exited = kill_guard
-                    .0
+                    .child
                     .as_mut()
                     .and_then(|c| c.try_wait().ok().flatten())
                     .is_some();
                 if child_exited {
                     drop(kill_guard);
                 } else {
-                    let child = kill_guard.0.take().expect("child still owned");
+                    let child = kill_guard.child.take().expect("child still owned");
+                    let _cache_lock = kill_guard._cache_lock.take();
                     *guard = Some(DaemonProcess {
                         child,
                         stdin,
                         stdout,
                         stderr,
+                        _cache_lock,
                     });
                 }
                 page_res
@@ -653,8 +701,12 @@ impl CefRenderer {
             .stderr(Stdio::piped())
             .env("PLEB_HOME", &self.state_dir);
 
-        prepare_cef_cache_dirs(&self.state_dir, self.cache_dir.as_deref())?;
-        if let Some(ref cache_dir) = self.cache_dir {
+        let (leased_cache_dir, cache_lock) = resolve_and_lock_cef_cache_dir(
+            &self.state_dir,
+            self.cache_dir.as_deref(),
+            sanitized_proxy,
+        )?;
+        if let Some(ref cache_dir) = leased_cache_dir {
             cmd.arg(format!("--cache-dir={}", cache_dir.display()));
         }
 
@@ -714,7 +766,10 @@ impl CefRenderer {
             .take()
             .ok_or_else(|| anyhow::anyhow!("CEF renderer stderr unavailable"))?;
 
-        let mut kill_guard = KillOnDrop(Some(child));
+        let mut kill_guard = KillOnDrop {
+            child: Some(child),
+            _cache_lock: cache_lock,
+        };
         let mut stderr = RendererStderr::start(stderr, self.verbose)?;
         let expect_lifecycle_banner = require_lifecycle || supports_lifecycle;
         let (tx, rx) = oneshot::channel();
@@ -728,12 +783,14 @@ impl CefRenderer {
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok((stdout, Ok(())))) => {
-                let child = kill_guard.0.take().expect("child still owned");
+                let child = kill_guard.child.take().expect("child still owned");
+                let _cache_lock = kill_guard._cache_lock.take();
                 Ok(DaemonProcess {
                     child,
                     stdin,
                     stdout,
                     stderr,
+                    _cache_lock,
                 })
             }
             Ok(Ok((_, Err(e)))) => {
@@ -772,20 +829,8 @@ impl CefRenderer {
 
 impl Drop for CefRenderer {
     fn drop(&mut self) {
-        if let Some(mut proc) = self.daemon.get_mut().take() {
-            // Close stdin first so pleb-renderer observes EOF and runs cef_shutdown().
-            drop(proc.stdin);
-            let deadline = Instant::now() + Duration::from_millis(300);
-            loop {
-                match proc.child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    _ => break,
-                }
-            }
-            let _ = kill_child_process_group(&mut proc.child);
+        if let Some(proc) = self.daemon.get_mut().take() {
+            shutdown_daemon_process(proc);
         }
     }
 }
@@ -794,7 +839,7 @@ async fn reap_child_status(mut guard: KillOnDrop, stderr: &mut RendererStderr) -
     // Share the existing exit grace with the pipe reader. A descendant can
     // keep stderr open after the renderer closes stdout and exits.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-    let child = guard.0.as_mut()?;
+    let child = guard.child.as_mut()?;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -807,7 +852,9 @@ async fn reap_child_status(mut guard: KillOnDrop, stderr: &mut RendererStderr) -
             _ => break kill_child_process_group(child),
         }
     };
-    guard.0.take();
+    guard.child.take();
+    // Release `_cache_lock` only after the child has fully exited.
+    drop(guard);
     let _ = tokio::time::timeout_at(deadline, &mut stderr.reader).await;
     let status = status?;
     #[cfg(unix)]
@@ -1409,7 +1456,7 @@ fn is_owned_cef_cache_dir(cache_root: &Path, candidate: &Path) -> bool {
     true
 }
 
-fn prepare_cef_cache_dirs(state_dir: &Path, cache_dir: Option<&Path>) -> Result<()> {
+fn prepare_cef_cache_dirs(state_dir: &Path, cache_dir: Option<&Path>) -> Result<bool> {
     let cache_root = state_dir.join("cef-cache");
     crate::context::ensure_private_dir(&cache_root)?;
     crate::context::ensure_cache_dir_tag(&cache_root);
@@ -1444,7 +1491,7 @@ fn prepare_cef_cache_dirs(state_dir: &Path, cache_dir: Option<&Path>) -> Result<
         };
         if let Some(root) = matched_root {
             if cache_dir == root {
-                return Ok(());
+                return Ok(true);
             }
             if !is_owned_cef_cache_dir(root, cache_dir) {
                 anyhow::bail!(
@@ -1455,9 +1502,61 @@ fn prepare_cef_cache_dirs(state_dir: &Path, cache_dir: Option<&Path>) -> Result<
             }
             crate::context::ensure_private_dir(cache_dir)?;
             crate::context::ensure_cache_dir_tag(cache_dir);
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
+}
+
+fn resolve_and_lock_cef_cache_dir(
+    state_dir: &Path,
+    explicit_cache_dir: Option<&Path>,
+    sanitized_proxy: Option<&str>,
+) -> Result<(Option<PathBuf>, Option<std::fs::File>)> {
+    if let Some(cache_dir) = explicit_cache_dir {
+        let is_owned_subpath = prepare_cef_cache_dirs(state_dir, Some(cache_dir))?;
+        let lock = if is_owned_subpath {
+            let lock_path = cache_dir.join(CEF_SLOT_LOCK_NAME);
+            match crate::fs_private::try_acquire_private_lock(&lock_path).map_err(|e| {
+                anyhow::anyhow!("failed to lock CEF cache slot {}: {e}", cache_dir.display())
+            })? {
+                Some(file) => Some(file),
+                None => bail!(
+                    "CEF cache slot {} is currently held by another process",
+                    cache_dir.display()
+                ),
+            }
+        } else {
+            None
+        };
+        return Ok((Some(cache_dir.to_path_buf()), lock));
+    }
+
+    // Dynamically lease `cef-cache/<proxy_key>/slot-<k>` across processes via
+    // private flock so concurrent daemon workers and `--no-daemon` processes
+    // never collide on Chromium's `SingletonLock`.
+    let cache_root = state_dir.join("cef-cache");
+    let proxy_key = crate::daemon::storage_key(sanitized_proxy);
+    let proxy_dir = cache_root.join(&proxy_key);
+    let _ = prepare_cef_cache_dirs(state_dir, Some(&proxy_dir))?;
+    for slot_idx in 0..MAX_DIRECT_SLOT_LEASES {
+        let slot_dir = proxy_dir.join(format!("slot-{slot_idx}"));
+        let _ = prepare_cef_cache_dirs(state_dir, Some(&slot_dir))?;
+        let lock_path = slot_dir.join(CEF_SLOT_LOCK_NAME);
+        match crate::fs_private::try_acquire_private_lock(&lock_path).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to lock direct CEF cache slot {}: {e}",
+                slot_dir.display()
+            )
+        })? {
+            Some(file) => return Ok((Some(slot_dir), Some(file))),
+            None => continue,
+        }
+    }
+    bail!(
+        "all {MAX_DIRECT_SLOT_LEASES} direct CEF cache slots are busy under {}; retry after active renders finish",
+        proxy_dir.display()
+    )
 }
 
 #[cfg(test)]

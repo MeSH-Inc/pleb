@@ -3359,3 +3359,131 @@ async fn live_cef_renderer_egress_v1_netlog_has_zero_unexpected_egress() {
         "egress-v1 NetLog observed unexpected external network activity: {unexpected:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w2b_direct_mode_leases_disjoint_cef_cache_slots_and_releases_on_drop() {
+    let dir = state_dir_with_cef();
+    let renderer_bin = dir.path().join("cef/pleb-renderer");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v1
+import json, sys
+
+cache_dir = ""
+for arg in sys.argv[1:]:
+    if arg.startswith("--cache-dir="):
+        cache_dir = arg[len("--cache-dir="):]
+
+sys.stdout.write(json.dumps({{
+    "ready": True,
+    "protocol": "v6-meta",
+    "sandbox_capability": "sandbox-v1",
+    "policy_revision": "egress-v1",
+    "lifecycle_capability": "lifecycle-v1",
+    "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}},
+    "error": None,
+    "error_kind": None,
+}}) + "\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        break
+    req = json.loads(line)
+    html = cache_dir.encode("utf-8")
+    hdr = {{"status_code": 200, "final_url": req["url"], "html_bytes": len(html), "error": None}}
+    sys.stdout.write(json.dumps(hdr) + "\n")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(html)
+    sys.stdout.buffer.flush()
+"#,
+        platform = expected_platform_sandbox(),
+    );
+    write_executable(&renderer_bin, &script);
+
+    // Hold slot-0 lock externally before spawning renderer 1 to prove direct mode
+    // skips externally occupied slots without collision.
+    let slot0_dir = dir.path().join("cef-cache/direct/slot-0");
+    fs::create_dir_all(&slot0_dir).unwrap();
+    let ext_lock =
+        pleb::fs_private::try_acquire_private_lock(&slot0_dir.join(".pleb-cef-slot.lock"))
+            .unwrap()
+            .expect("slot-0 lock must be free initially");
+
+    let r1 = CefRenderer::new_direct(dir.path().to_path_buf(), None, false);
+    let r2 = CefRenderer::new_direct(dir.path().to_path_buf(), None, false);
+
+    let res1 = r1
+        .render(
+            "https://mock.example/direct-1",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let res2 = r2
+        .render(
+            "https://mock.example/direct-2",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        res1.html.ends_with("/cef-cache/direct/slot-1"),
+        "expected r1 to skip locked slot-0 and lease slot-1, got {}",
+        res1.html
+    );
+    assert!(
+        res2.html.ends_with("/cef-cache/direct/slot-2"),
+        "expected r2 to lease disjoint slot-2 while r1 holds slot-1, got {}",
+        res2.html
+    );
+    assert!(Path::new(&res1.html).join("CACHEDIR.TAG").is_file());
+    assert!(Path::new(&res2.html).join("CACHEDIR.TAG").is_file());
+
+    // Dropping external lock releases slot-0 so a new direct renderer claims it while
+    // r1 and r2 still hold slot-1 and slot-2.
+    drop(ext_lock);
+    let r3 = CefRenderer::new_direct(dir.path().to_path_buf(), None, false);
+    let res3 = r3
+        .render(
+            "https://mock.example/direct-3",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(
+        res3.html.ends_with("/cef-cache/direct/slot-0"),
+        "expected r3 to reclaim released slot-0, got {}",
+        res3.html
+    );
+
+    // Dropping r1 releases slot-1 strictly after child exit so r4 reclaims slot-1.
+    drop(r1);
+    let r4 = CefRenderer::new_direct(dir.path().to_path_buf(), None, false);
+    let res4 = r4
+        .render(
+            "https://mock.example/direct-4",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(
+        res4.html.ends_with("/cef-cache/direct/slot-1"),
+        "expected r4 to reclaim slot-1 after r1 drop, got {}",
+        res4.html
+    );
+
+    drop(r2);
+    drop(r3);
+    drop(r4);
+}
