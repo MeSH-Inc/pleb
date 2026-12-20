@@ -46,6 +46,8 @@ TOOL_NEUTRAL_AXIS_METRICS: dict[str, tuple[str, ...]] = {
         "verified_rate",
         "counterfactual_accuracy",
         "aueb",
+        "aueb_shipped_default",
+        "aueb_explicit_max_bytes",
         "qa_accuracy",
         "claim_support_rate",
         "conflict_preservation_rate",
@@ -55,22 +57,42 @@ TOOL_NEUTRAL_AXIS_METRICS: dict[str, tuple[str, ...]] = {
         "cost_weighted_risk",
         "selective_risk",
         "coverage",
+        "acquisition_selective_risk",
+        "acquisition_coverage",
+        "certified_absent_selective_risk",
+        "certified_absent_coverage",
         "triage_precision",
         "triage_recall",
         "recovery_2call",
+        "recovery_2call_focus_first",
+        "recovery_2call_outline_first",
+        "recovery_2call_literal_first",
         "u_scope",
     ),
     "axis3_structural_fidelity": (
         "table_cell_f1",
         "table_raw_f1",
+        "table_raw_grid_f1",
         "table_span_f1",
+        "table_span_expanded_f1",
+        "table_context_binding_f1",
+        "table_empty_carry_f1",
         "link_exact_f1",
+        "link_exact_href_f1",
+        "link_relative_resolution_accuracy",
+        "link_presigned_integrity_f1",
         "code_ordered_f1",
+        "code_ordered_token_alignment",
         "code_indent_match",
+        "code_leading_indent_exact_match",
+        "code_syntax_valid_rate",
+        "code_language_tag_f1",
         "math_ast_f1",
+        "math_ast_structural_f1",
         "pdf_reading_order",
         "pdf_cell_retention",
         "openapi_queryability",
+        "structured_boundary_pass_rate",
     ),
     "axis4_broad_dom_generalization": (
         "wmb_renorm_f1",
@@ -596,14 +618,194 @@ def compute_optional_composite(
 # --------------------------------------------------------------- aggregator
 
 
+def _percentile(values: Sequence[float], pct: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, math.ceil(pct * len(ordered)) - 1))
+    return ordered[idx]
+
+
+def _extract_nested_metrics(
+    raw: Mapping[str, Any],
+    cases: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Flatten known nested suite shapes from E1–E7 without fabricating absent metrics."""
+    out: dict[str, Any] = {}
+
+    def _put(key: str, val: Any) -> None:
+        if key not in out and key not in raw and _is_finite_num(val):
+            out[key] = round(float(val), 6)
+
+    def _dict_get(d: Any, *keys: str) -> Any:
+        cur = d
+        for k in keys:
+            if not isinstance(cur, Mapping):
+                return None
+            cur = cur.get(k)
+        return cur
+
+    # E1a: joint verified CI, counterfactual edit, entailment precision, tokens/verified.
+    _put("verified_rate", _dict_get(raw, "joint_verified_ci", "rate"))
+    _put("counterfactual_accuracy", _dict_get(raw, "anti_memorization_controls", "counterfactual_edit", "rate"))
+    entails = [
+        float(c["metrics"]["entailment_precision"])
+        for c in cases
+        if _is_finite_num((c.get("metrics") or {}).get("entailment_precision"))
+    ]
+    if entails:
+        _put("claim_support_rate", sum(entails) / len(entails))
+    tok_cases = [c for c in cases if _is_finite_num((c.get("metrics") or {}).get("total_tokens"))]
+    if tok_cases:
+        verified_n = sum(1 for c in tok_cases if (c.get("metrics") or {}).get("verified") is True)
+        if verified_n > 0:
+            total_tok = sum(float(c["metrics"]["total_tokens"]) for c in tok_cases)
+            _put("tokens_per_verified_answer", total_tok / verified_n)
+
+    # E1b: evidence replay & eligibility (pleb-only ledger).
+    slice_vals = [
+        bool((c.get("metrics") or {}).get("slice_replay_ok"))
+        for c in cases
+        if isinstance((c.get("metrics") or {}).get("slice_replay_ok"), bool)
+    ]
+    if slice_vals:
+        _put("cite_replay_rate", sum(slice_vals) / len(slice_vals))
+    blob_vals = [
+        bool((c.get("metrics") or {}).get("acquired_sha256_match"))
+        for c in cases
+        if isinstance((c.get("metrics") or {}).get("acquired_sha256_match"), bool)
+    ]
+    if blob_vals:
+        _put("verify_blob_rate", sum(blob_vals) / len(blob_vals))
+    elig_p = raw.get("eligibility_checks_passed")
+    elig_t = raw.get("eligibility_checks_total")
+    if _is_finite_num(elig_p) and _is_finite_num(elig_t) and float(elig_t) > 0:
+        _put("eligibility_rate", float(elig_p) / float(elig_t))
+
+    # E1c: conflict preservation, discovery credits/answer, origin requests.
+    _put("conflict_preservation_rate", _dict_get(raw, "conflict_preservation_ci", "rate"))
+    disc_cases = [c for c in cases if c.get("status") in ("pass", "fail")]
+    credit_cases = [
+        c for c in disc_cases if _is_finite_num((c.get("metrics") or {}).get("provider_credits"))
+    ]
+    if credit_cases:
+        credit_pass = sum(1 for c in credit_cases if c.get("status") == "pass")
+        if credit_pass > 0:
+            _put(
+                "discovery_credits_per_answer",
+                sum(float(c["metrics"]["provider_credits"]) for c in credit_cases) / credit_pass,
+            )
+    orig_reqs = [
+        float((c.get("metrics") or {}).get("origin_requests", (c.get("metrics") or {}).get("origin_gets")))
+        for c in cases
+        if _is_finite_num((c.get("metrics") or {}).get("origin_requests"))
+        or _is_finite_num((c.get("metrics") or {}).get("origin_gets"))
+    ]
+    if orig_reqs:
+        _put("origin_gets", sum(orig_reqs) / len(orig_reqs))
+
+    # E2: tracking-parameter hygiene preference metric (pleb-only ledger).
+    _put("tracking_param_hygiene", raw.get("tracking_hygiene_stripped_rate_preference"))
+
+    # E3: AUEB, legal 2-hop recovery, scope utility, per-stage selective risk & coverage.
+    _put("aueb_shipped_default", _dict_get(raw, "aueb", "curves", "pleb_focus_shipped_default", "aueb_log2"))
+    _put("aueb_explicit_max_bytes", _dict_get(raw, "aueb", "curves", "pleb_focus_explicit_max_bytes", "aueb_log2"))
+    _put("recovery_2call_focus_first", _dict_get(raw, "navigation_2hop", "focus-first", "unconditional_2call_verified_rate"))
+    _put("recovery_2call_outline_first", _dict_get(raw, "navigation_2hop", "outline-first", "unconditional_2call_verified_rate"))
+    _put("recovery_2call_literal_first", _dict_get(raw, "navigation_2hop", "literal-first", "unconditional_2call_verified_rate"))
+    _put("recovery_2call", _dict_get(raw, "navigation_2hop", "focus-first", "unconditional_2call_verified_rate"))
+    _put("tokens_per_verified_answer", _dict_get(raw, "navigation_2hop", "focus-first", "tokens_per_verified_success"))
+    _put("u_scope", _dict_get(raw, "scope_coupling", "mean_u_scope"))
+    _put("selective_risk", _dict_get(raw, "per_stage_selective_risk", "passage_sufficiency", "selective_risk"))
+    _put("coverage", _dict_get(raw, "per_stage_selective_risk", "passage_sufficiency", "coverage"))
+    _put("acquisition_selective_risk", _dict_get(raw, "per_stage_selective_risk", "acquisition", "selective_risk"))
+    _put("acquisition_coverage", _dict_get(raw, "per_stage_selective_risk", "acquisition", "coverage"))
+    _put("certified_absent_selective_risk", _dict_get(raw, "per_stage_selective_risk", "certified_absent", "selective_risk"))
+    _put("certified_absent_coverage", _dict_get(raw, "per_stage_selective_risk", "certified_absent", "coverage"))
+
+    # E4: wall-triage recall from wall_total / wall_failures.
+    wall_t = raw.get("wall_total")
+    wall_f = raw.get("wall_failures")
+    if _is_finite_num(wall_t) and _is_finite_num(wall_f) and float(wall_t) > 0:
+        _put("triage_recall", (float(wall_t) - float(wall_f)) / float(wall_t))
+
+    # E5a / E5b / E5c: mirror parity, structured boundaries, plain-text PDF fidelity & latency.
+    e5a_rows = _dict_get(raw, "e5a_representation_parity", "rows")
+    if isinstance(e5a_rows, list):
+        recalls = [
+            float(r["modes"]["auto"]["fact_recall"])
+            for r in e5a_rows
+            if isinstance(r, Mapping)
+            and _is_finite_num(_dict_get(r, "modes", "auto", "fact_recall"))
+        ]
+        if recalls:
+            _put("mirror_parity_recall", sum(recalls) / len(recalls))
+    e5b_counts = _dict_get(raw, "e5b_structured_boundaries", "classification_counts")
+    if isinstance(e5b_counts, Mapping):
+        ok_n = float(e5b_counts.get("complete_ok", 0)) + float(e5b_counts.get("correct_withholding", 0))
+        fail_n = sum(
+            float(v)
+            for k, v in e5b_counts.items()
+            if k not in ("complete_ok", "correct_withholding", "capability_gap_tracked") and _is_finite_num(v)
+        )
+        if ok_n + fail_n > 0:
+            _put("structured_boundary_pass_rate", ok_n / (ok_n + fail_n))
+    e5c_rows = _dict_get(raw, "e5c_pdf_fidelity", "rows")
+    if isinstance(e5c_rows, list):
+        taus = [
+            float(r["reading_order"]["kendall_tau"])
+            for r in e5c_rows
+            if isinstance(r, Mapping) and _is_finite_num(_dict_get(r, "reading_order", "kendall_tau"))
+        ]
+        if taus:
+            _put("pdf_reading_order", sum(taus) / len(taus))
+        rets: list[float] = []
+        for r in e5c_rows:
+            if not isinstance(r, Mapping):
+                continue
+            val = _dict_get(r, "plain_text_cell_retention", "cell_retention")
+            if not _is_finite_num(val):
+                val = _dict_get(r, "plain_text_retention", "cell_retention")
+            if _is_finite_num(val):
+                rets.append(float(val))
+        if rets:
+            _put("pdf_cell_retention", sum(rets) / len(rets))
+        lats = [
+            float(r["latency_ms"])
+            for r in e5c_rows
+            if isinstance(r, Mapping) and _is_finite_num(r.get("latency_ms"))
+        ]
+        if lats:
+            _put("latency_p50_ms", _percentile(lats, 0.50))
+            _put("latency_p95_ms", _percentile(lats, 0.95))
+
+    # E7a: non-filtered twin recall; E7b: diff churn & real-edit sensitivity.
+    twin_recalls = [
+        float(c["metrics"]["twin_recall"])
+        for c in cases
+        if _is_finite_num((c.get("metrics") or {}).get("twin_recall"))
+        and not (c.get("metrics") or {}).get("filtered_out_length_ratio")
+    ]
+    if twin_recalls:
+        _put("twin_recall", sum(twin_recalls) / len(twin_recalls))
+    _put("reextract_false_churn", raw.get("false_churn_count"))
+    sens = raw.get("real_edit_sensitivity_passed")
+    if isinstance(sens, bool):
+        _put("reextract_real_edit_sensitivity", 1.0 if sens else 0.0)
+
+    return out
+
+
 def _extract_arm_metrics(arm: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     summary = arm.get("summary")
-    if isinstance(summary, dict) and isinstance(summary.get("metrics"), dict):
-        out.update(summary["metrics"])
+    raw_summary = summary["metrics"] if isinstance(summary, dict) and isinstance(summary.get("metrics"), dict) else {}
+    out.update(raw_summary)
+    cases = arm.get("cases", [])
+    out.update(_extract_nested_metrics(raw_summary, cases))
     # Also compute mean across cases for numeric metrics not already summarized.
     per_key: dict[str, list[float]] = defaultdict(list)
-    for case in arm.get("cases", []):
+    for case in cases:
         for k, v in (case.get("metrics") or {}).items():
             if _is_finite_num(v) and k not in out:
                 per_key[k].append(float(v))
@@ -755,7 +957,7 @@ def build_scorecard(
                 if axis is not None:
                     tier1_vector[arm_id][axis][f"{suite}.{mk}"] = mv
 
-            acc = metrics.get("verified_rate", metrics.get("qa_accuracy"))
+            acc = metrics.get("verified_rate", metrics.get("qa_accuracy", metrics.get("recovery_2call_focus_first")))
             tok = metrics.get("tokens_per_verified_answer")
             if _is_finite_num(acc) and _is_finite_num(tok):
                 acc_tokens_points.append(
@@ -839,16 +1041,40 @@ def build_scorecard(
         else:
             entry["status"] = "inapplicable"
 
-    # Compute Pareto frontiers.
+    # Compute Pareto frontiers strictly within each suite (avoid cross-suite apples-to-oranges dominance).
+    def _grouped_pareto(
+        pts: Sequence[Mapping[str, Any]],
+        *,
+        x_key: str,
+        y_key: str,
+        x_maximize: bool,
+        y_maximize: bool,
+    ) -> list[dict[str, Any]]:
+        by_suite: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+        for p in pts:
+            by_suite[str(p.get("suite", ""))].append(p)
+        combined: list[dict[str, Any]] = []
+        for sname in sorted(by_suite):
+            combined.extend(
+                compute_pareto_frontier(
+                    by_suite[sname],
+                    x_key=x_key,
+                    y_key=y_key,
+                    x_maximize=x_maximize,
+                    y_maximize=y_maximize,
+                )
+            )
+        return combined
+
     pareto = {
-        "accuracy_vs_tokens_per_answer": compute_pareto_frontier(
+        "accuracy_vs_tokens_per_answer": _grouped_pareto(
             acc_tokens_points,
             x_key="tokens_per_verified_answer",
             y_key="accuracy",
             x_maximize=False,
             y_maximize=True,
         ),
-        "risk_vs_coverage": compute_pareto_frontier(
+        "risk_vs_coverage": _grouped_pareto(
             risk_coverage_points,
             x_key="coverage",
             y_key="selective_risk",

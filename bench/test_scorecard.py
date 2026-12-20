@@ -342,6 +342,297 @@ class TestScorecardMutations(unittest.TestCase):
         self.assertEqual(summary["defects_observed"], summary["expected_defects"])
         self.assertFalse(report["metadata"]["dataset_files_touched"])
 
+    def test_real_nested_suite_shapes_populate_all_axes_ledger_and_pareto(self) -> None:
+        def _env(suite: str, cohort: str, sha: str, arms: list[dict], split: str = "synthetic") -> dict:
+            cids = [c["case_id"] for c in arms[0]["cases"]]
+            return ec.make_envelope(
+                suite=suite,
+                cohort_id=cohort,
+                cohort_sha256=sha,
+                split=split,
+                scorer_version="1.0.0",
+                tokenizer="tiktoken:o200k_base",
+                budgets={},
+                expected_case_ids=cids,
+                arms=arms,
+            )
+
+        e1a = _env(
+            "e1a_reader",
+            "c-e1a",
+            "a" * 64,
+            [
+                ec.make_arm(
+                    arm_id="e1a-static_2turn",
+                    tool="pleb",
+                    custody_class="local_zero_telemetry",
+                    binary_sha256=SHA_PLEB,
+                    git_rev="170e94f",
+                    recorded_at_utc="2026-12-19T00:00:00Z",
+                    cases=[
+                        ec.make_case(
+                            "q1",
+                            "pass",
+                            metrics={"entailment_precision": 1.0, "total_tokens": 180, "verified": True},
+                        ),
+                        ec.make_case(
+                            "q2",
+                            "fail",
+                            metrics={"entailment_precision": 0.5, "total_tokens": 220, "verified": False},
+                        ),
+                    ],
+                    summary_metrics={
+                        "joint_verified_ci": {"rate": 0.5, "k": 1, "n": 2},
+                        "anti_memorization_controls": {"counterfactual_edit": {"rate": 0.5, "k": 1, "n": 2}},
+                    },
+                )
+            ],
+            split="dev",
+        )
+        e1b = _env(
+            "e1b_evidence_replay",
+            "c-e1b",
+            "b" * 64,
+            [
+                ec.make_arm(
+                    arm_id="e1b-evidence-replay",
+                    tool="pleb",
+                    custody_class="local_zero_telemetry",
+                    binary_sha256=SHA_PLEB,
+                    git_rev="170e94f",
+                    recorded_at_utc="2026-12-19T00:00:00Z",
+                    cases=[
+                        ec.make_case("b1", "pass", metrics={"acquired_sha256_match": True, "slice_replay_ok": True}),
+                    ],
+                    summary_metrics={"eligibility_checks_passed": 5, "eligibility_checks_total": 5},
+                )
+            ],
+        )
+        e1c = _env(
+            "e1c_discovery_and_conflicts",
+            "c-e1c",
+            "c" * 64,
+            [
+                ec.make_arm(
+                    arm_id="e1c-discovery-conflicts",
+                    tool="pleb",
+                    custody_class="local_zero_telemetry",
+                    binary_sha256=SHA_PLEB,
+                    git_rev="170e94f",
+                    recorded_at_utc="2026-12-19T00:00:00Z",
+                    cases=[
+                        ec.make_case("d1", "pass", metrics={"provider_credits": 2, "origin_requests": 1}),
+                    ],
+                    summary_metrics={"conflict_preservation_ci": {"rate": 1.0}},
+                )
+            ],
+        )
+        e2 = _env(
+            "e2_structural",
+            "c-e2",
+            "d" * 64,
+            [
+                ec.make_arm(
+                    arm_id="pleb-clean-md",
+                    tool="pleb",
+                    custody_class="local_zero_telemetry",
+                    binary_sha256=SHA_PLEB,
+                    git_rev="170e94f",
+                    recorded_at_utc="2026-12-19T00:00:00Z",
+                    cases=[ec.make_case("s1", "pass")],
+                    summary_metrics={
+                        "table_raw_grid_f1": 0.79,
+                        "link_exact_href_f1": 0.83,
+                        "code_ordered_token_alignment": 1.0,
+                        "math_ast_structural_f1": 1.0,
+                        "tracking_hygiene_stripped_rate_preference": 1.0,
+                    },
+                ),
+                ec.make_arm(
+                    arm_id="html-identity-oracle",
+                    tool="html_identity",
+                    custody_class="local_zero_telemetry",
+                    runtime_config={"adapter": "oracle"},
+                    git_rev="oracle",
+                    recorded_at_utc="2026-12-19T00:00:00Z",
+                    cases=[ec.make_case("s1", "pass")],
+                    summary_metrics={
+                        "table_raw_grid_f1": 1.0,
+                        "link_exact_href_f1": 1.0,
+                        "tracking_hygiene_stripped_rate_preference": 0.0,
+                    },
+                ),
+            ],
+            split="dev",
+        )
+        e3 = _env(
+            "e3_selective_risk_and_disclosure",
+            "c-e3",
+            "e" * 64,
+            [
+                ec.make_arm(
+                    arm_id="pleb_e3",
+                    tool="pleb",
+                    custody_class="local_zero_telemetry",
+                    binary_sha256=SHA_PLEB,
+                    git_rev="170e94f",
+                    recorded_at_utc="2026-12-19T00:00:00Z",
+                    cases=[ec.make_case("r1", "pass")],
+                    summary_metrics={
+                        "aueb": {
+                            "curves": {
+                                "pleb_focus_shipped_default": {"aueb_log2": 0.79},
+                                "pleb_focus_explicit_max_bytes": {"aueb_log2": 1.0},
+                            }
+                        },
+                        "e_aurc_internal_diagnostic": {
+                            "diagnostic_scope": "internal_diagnostic_only",
+                            "status": "unavailable_without_internal_margins",
+                        },
+                        "navigation_2hop": {
+                            "focus-first": {
+                                "unconditional_2call_verified_rate": 1.0,
+                                "tokens_per_verified_success": 202.6,
+                            }
+                        },
+                        "scope_coupling": {"mean_u_scope": 1.0},
+                        "per_stage_selective_risk": {
+                            "passage_sufficiency": {"selective_risk": 0.5, "coverage": 0.666667},
+                            "acquisition": {"selective_risk": 0.0, "coverage": 0.333333},
+                            "certified_absent": {"selective_risk": 0.0, "coverage": 0.333333},
+                        },
+                    },
+                )
+            ],
+        )
+        e4 = _env(
+            "e4_live_matrix",
+            "c-e4",
+            "f" * 64,
+            [
+                ec.make_arm(
+                    arm_id="pleb_no_evasion_cold",
+                    tool="pleb",
+                    custody_class="local_zero_telemetry",
+                    binary_sha256=SHA_PLEB,
+                    git_rev="170e94f",
+                    recorded_at_utc="2026-12-19T00:00:00Z",
+                    cases=[ec.make_case("w1", "pass", metrics={"origin_gets": 1})],
+                    summary_metrics={"wall_total": 5, "wall_failures": 0},
+                )
+            ],
+        )
+        e5 = _env(
+            "e5_multiformat_and_representation_parity",
+            "c-e5",
+            "0" * 64,
+            [
+                ec.make_arm(
+                    arm_id="pleb_e5",
+                    tool="pleb",
+                    custody_class="local_zero_telemetry",
+                    binary_sha256=SHA_PLEB,
+                    git_rev="170e94f",
+                    recorded_at_utc="2026-12-19T00:00:00Z",
+                    cases=[ec.make_case("m1", "pass")],
+                    summary_metrics={
+                        "e5a_representation_parity": {
+                            "rows": [
+                                {"modes": {"auto": {"fact_recall": 1.0}}},
+                                {"modes": {"auto": {"fact_recall": 0.5}}},
+                            ]
+                        },
+                        "e5b_structured_boundaries": {
+                            "classification_counts": {
+                                "complete_ok": 26,
+                                "correct_withholding": 1,
+                                "capability_gap_tracked": 1,
+                            }
+                        },
+                        "e5c_pdf_fidelity": {
+                            "rows": [
+                                {"reading_order": {"kendall_tau": 1.0}, "latency_ms": 40.0},
+                                {"plain_text_cell_retention": {"cell_retention": 0.8}, "latency_ms": 60.0},
+                            ]
+                        },
+                    },
+                )
+            ],
+        )
+        e7a = _env(
+            "e7_twins_and_templates",
+            "c-e7a",
+            "9" * 64,
+            [
+                ec.make_arm(
+                    arm_id="e7_twins_templates",
+                    tool="e7_oracle",
+                    custody_class="local_zero_telemetry",
+                    runtime_config={"adapter": "oracle"},
+                    git_rev="oracle",
+                    recorded_at_utc="2026-12-19T00:00:00Z",
+                    cases=[
+                        ec.make_case("t1", "pass", metrics={"twin_recall": 0.9, "filtered_out_length_ratio": False}),
+                        ec.make_case("t2", "pass", metrics={"twin_recall": 0.1, "filtered_out_length_ratio": True}),
+                    ],
+                )
+            ],
+        )
+        e7b = _env(
+            "e7_diff_stability",
+            "c-e7b",
+            "8" * 64,
+            [
+                ec.make_arm(
+                    arm_id="e7_diff_stability",
+                    tool="pleb",
+                    custody_class="local_zero_telemetry",
+                    binary_sha256=SHA_PLEB,
+                    git_rev="170e94f",
+                    recorded_at_utc="2026-12-19T00:00:00Z",
+                    cases=[ec.make_case("df1", "pass")],
+                    summary_metrics={"false_churn_count": 0, "real_edit_sensitivity_passed": True},
+                )
+            ],
+        )
+
+        card = sc.build_scorecard([e1a, e1b, e1c, e2, e3, e4, e5, e7a, e7b], now_utc=NOW)
+        covered_axes = {ax for axes in card["tier1_tool_neutral_vector"].values() for ax in axes}
+        self.assertEqual(covered_axes, set(sc.TOOL_NEUTRAL_AXIS_METRICS))
+
+        # E1a tokens/verified counts failed attempt tokens in numerator: (180 + 220) / 1 = 400.0
+        self.assertEqual(
+            card["tier1_tool_neutral_vector"]["e1a-static_2turn"]["axis5_economics_stability"][
+                "e1a_reader.tokens_per_verified_answer"
+            ],
+            400.0,
+        )
+        # E7a excludes length-ratio-filtered twin rows.
+        self.assertEqual(
+            card["tier1_tool_neutral_vector"]["e7_twins_templates"]["axis4_broad_dom_generalization"][
+                "e7_twins_and_templates.twin_recall"
+            ],
+            0.9,
+        )
+        # E3 unavailable e_aurc is NOT fabricated into pleb_only_capability_ledger.
+        self.assertNotIn("e3_selective_risk_and_disclosure", card["pleb_only_capability_ledger"])
+        # All other pleb-only suites populated; non-pleb oracle excluded.
+        ledger = card["pleb_only_capability_ledger"]
+        self.assertEqual(ledger["e1b_evidence_replay"]["e1b-evidence-replay.cite_replay_rate"], 1.0)
+        self.assertEqual(ledger["e1c_discovery_and_conflicts"]["e1c-discovery-conflicts.discovery_credits_per_answer"], 2.0)
+        self.assertIn("pleb-clean-md.tracking_param_hygiene", ledger["e2_structural"])
+        self.assertNotIn("html-identity-oracle.tracking_param_hygiene", ledger["e2_structural"])
+        self.assertEqual(ledger["e5_multiformat_and_representation_parity"]["pleb_e5.mirror_parity_recall"], 0.75)
+        self.assertEqual(ledger["e7_diff_stability"]["e7_diff_stability.reextract_real_edit_sensitivity"], 1.0)
+
+        # Pareto frontiers populated AND dominance stays suite-scoped (e1a not dominated by e3).
+        acc_pts = {p["suite"]: p for p in card["pareto_frontiers"]["accuracy_vs_tokens_per_answer"]}
+        self.assertFalse(acc_pts["e1a_reader"]["dominated"])
+        self.assertFalse(acc_pts["e3_selective_risk_and_disclosure"]["dominated"])
+        rc_pts = card["pareto_frontiers"]["risk_vs_coverage"]
+        self.assertEqual(len(rc_pts), 1)
+        self.assertFalse(rc_pts[0]["dominated"])
+
 
 if __name__ == "__main__":
     unittest.main()
