@@ -8075,3 +8075,146 @@ fn hidden_text_is_not_reported_when_it_is_small_reachable_or_not_content() {
     };
     assert_eq!(hidden_text_warning(&overlay, &raw), None);
 }
+
+fn plan_table(style: &str, cell: &str, format: OutputFormat) -> String {
+    let html = format!(
+        "<html><head><title>Plans - Example</title><style>{style}</style></head><body><main>\
+         <h1>Plans</h1><p>{}</p><table><thead><tr><th>Feature</th><th>Basic</th><th>Plus</th></tr>\
+         </thead><tbody><tr><th>Exports</th><td>{cell}</td><td>Daily</td></tr></tbody></table>\
+         </main></body></html>",
+        "Each plan is billed monthly and can be changed at any time. ".repeat(6)
+    );
+    let url = Url::parse("https://example.com/plans").unwrap();
+    let options = ExtractOptions {
+        format,
+        ..Default::default()
+    };
+    let content = extract_document(&html, &url, Some("text/html"), &options)
+        .unwrap()
+        .content;
+    match format {
+        // Plain text breaks lines at blocks inside a cell; compare by words.
+        OutputFormat::Text => content.split_whitespace().collect::<Vec<_>>().join(" "),
+        _ => content,
+    }
+}
+
+const TICK: &str = "<svg viewBox='0 0 8 8'><title>Included</title><path d='M1 4l2 2 4-4'/></svg>";
+
+#[test]
+fn a_cell_that_shows_only_an_icon_reads_as_the_icons_label() {
+    let cells = [
+        // Kept from assistive technology, still on the screen.
+        format!("<div aria-hidden=true><span><span>{TICK}</span></span></div>"),
+        "<svg aria-hidden=true aria-label=Included><path d='M1 4l2 2 4-4'/></svg>".to_string(),
+        format!("<div><div aria-hidden=true><div><div><div>{TICK}</div></div></div></div></div>"),
+        // The label is on the wrapper, not on what draws the icon.
+        "<span role=img aria-label=Included><svg aria-hidden=true><path d='M1 4l2 2'/></svg></span>"
+            .to_string(),
+        "<span role=img aria-label=Included aria-hidden=true><i class=tick></i></span>".to_string(),
+        "<div role=img><span role=img aria-label=Included></span></div>".to_string(),
+        // The same icon twice is still one value.
+        format!("<span aria-hidden=true>{TICK}</span><span aria-hidden=true>{TICK}</span>"),
+    ];
+    for cell in &cells {
+        let md = plan_table("", cell, OutputFormat::Markdown);
+        assert!(
+            md.contains("| **Exports** | Included | Daily |"),
+            "{cell}\n{md}"
+        );
+        let text = plan_table("", cell, OutputFormat::Text);
+        assert!(text.contains("Exports Included Daily"), "{cell}\n{text}");
+    }
+
+    // A label that only a narrow screen shows does not stand in for the icon.
+    let responsive = ".only-narrow { display: none } \
+                      @media (max-width: 40em) { .only-narrow { display: inline } }";
+    let cell = format!("<span class=only-narrow>Basic</span><div aria-hidden=true>{TICK}</div>");
+    let md = plan_table(responsive, &cell, OutputFormat::Markdown);
+    assert!(md.contains("| **Exports** | Included | Daily |"), "{md}");
+    let text = plan_table(responsive, &cell, OutputFormat::Text);
+    assert!(text.contains("Exports Included Daily"), "{text}");
+
+    // The label is text, so Markdown syntax in it is escaped.
+    let md = plan_table(
+        "",
+        "<span role=img aria-label='CSV | *JSON*'></span>",
+        OutputFormat::Markdown,
+    );
+    assert!(
+        md.contains(r"| **Exports** | CSV &#124; \*JSON\* | Daily |"),
+        "{md}"
+    );
+}
+
+#[test]
+fn an_icon_label_does_not_replace_or_join_other_cell_content() {
+    // Each cell keeps what it printed before: its own text, or nothing.
+    let cases = [
+        // Visible text is the value; the icon beside it is decoration.
+        (format!("Weekly <span aria-hidden=true>{TICK}</span>"), "Weekly"),
+        ("Weekly <span role=img aria-label=Included></span>".to_string(), "Weekly"),
+        // Screen-reader text is the author's own wording for the icon.
+        (
+            format!("<span aria-hidden=true>{TICK}</span><span class=sr-only>Yes, weekly</span>"),
+            "Yes, weekly",
+        ),
+        // Text hidden from assistive technology is not an icon label.
+        (format!("<div aria-hidden=true>{TICK}<span>Soon</span></div>"), ""),
+        // Two different icons are not one value.
+        (
+            format!(
+                "<span aria-hidden=true>{TICK}</span>\
+                 <span role=img aria-label=Beta><i></i></span>"
+            ),
+            "",
+        ),
+        // Controls and their icons.
+        (format!("<button type=button aria-label=Details><span aria-hidden=true>{TICK}</span></button>"), ""),
+        (format!("<span role=button aria-hidden=true>{TICK}</span>"), ""),
+        (format!("<span aria-hidden=true>{TICK}</span><input type=checkbox>"), ""),
+        // Decoration, control names and long descriptions.
+        ("<svg role=presentation aria-hidden=true><title>Included</title></svg>".to_string(), ""),
+        ("<span aria-hidden=true><svg><title>Menu</title></svg></span>".to_string(), ""),
+        (
+            "<span role=img aria-label='A long description of a chart that compares every plan'></span>"
+                .to_string(),
+            "",
+        ),
+        // Off the screen, not only hidden from assistive technology.
+        (format!("<div hidden>{TICK}</div>"), ""),
+        (format!("<div style='display:none'>{TICK}</div>"), ""),
+        (format!("<div class=sr-only>{TICK}</div>"), ""),
+        (format!("<div class=gone aria-hidden=true>{TICK}</div>"), ""),
+        ("<span role=img aria-label=Included class=gone></span>".to_string(), ""),
+        // No label anywhere.
+        ("<span aria-hidden=true><svg><path d='M1 4l2 2'/></svg></span>".to_string(), ""),
+        ("<span role=img><i class=tick></i></span>".to_string(), ""),
+    ];
+    for (cell, value) in &cases {
+        let md = plan_table(".gone { display: none }", cell, OutputFormat::Markdown);
+        let row = format!("| **Exports** | {value} | Daily |");
+        assert!(md.contains(&row), "{cell}\n{md}");
+        assert!(!md.contains("Included"), "{cell}\n{md}");
+        let text = plan_table(".gone { display: none }", cell, OutputFormat::Text);
+        let line = if value.is_empty() {
+            "Exports Daily".to_string()
+        } else {
+            format!("Exports {value} Daily")
+        };
+        assert!(text.contains(&line), "{cell}\n{text}");
+        assert!(!text.contains("Included"), "{cell}\n{text}");
+    }
+
+    // Outside a table an icon label is not content.
+    let url = Url::parse("https://example.com/plans").unwrap();
+    let html = format!(
+        "<html><head><title>Plans - Example</title></head><body><main><h1>Plans</h1><p>{}</p>\
+         <p>Rated <span role=img aria-label='Four of five'><i></i></span> by members.\
+         <span aria-hidden=true>{TICK}</span></p></main></body></html>",
+        "Each plan is billed monthly and can be changed at any time. ".repeat(6)
+    );
+    let doc = extract_document(&html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert!(doc.content.contains("Rated by members."), "{}", doc.content);
+    assert!(!doc.content.contains("Four of five") && !doc.content.contains("Included"));
+}

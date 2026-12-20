@@ -217,6 +217,8 @@ pub(in crate::extract) struct RenderHints {
     pub(super) cells: HashSet<NodeId>,
     pub(super) empty_cells: HashSet<NodeId>,
     pub(super) comparison_cells: HashSet<NodeId>,
+    /// The label of the one icon a cell shows, for a cell that renders nothing.
+    pub(in crate::extract) cell_icon_labels: HashMap<NodeId, String>,
 }
 
 fn orphan_navigation(node: NodeRef<'_>) -> bool {
@@ -1877,6 +1879,9 @@ pub(super) fn prune_dom(
             let cell = if hints.cells.contains(&id) {
                 if !cell_has_visible_text(node) {
                     hints.empty_cells.insert(id);
+                }
+                if let Some(label) = lone_cell_icon_label(node, stylesheet) {
+                    hints.cell_icon_labels.insert(id, label);
                 }
                 Some(id)
             } else if is_table_cell(el) {

@@ -1,0 +1,45 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://larkfield.example.com/pricing","content_type":"text/html; charset=utf-8","expected_title":"Plans and pricing - Larkfield Notes","variants":[{"name":"default_md","expected_substrings":["# Plans and pricing","| Feature | Starter | Team | Studio |","| **Offline editing** | Included | Included | Included |","| **Shared notebooks** |  | Included | Included |","| **Single sign-on** |  |  | Included |","| **Storage** | 2 GB | 50 GB | Unlimited |","| **Support** | Email | Email and chat | Named contact |"],"forbidden_substrings":["| **Offline editing** | Starter","Storage symbol","About single sign-on","Sort column"],"expected_ui_gate_count":0},{"name":"default_text","format":"text","expected_substrings":["Plans and pricing","Offline editing Included Included Included","Shared notebooks Included Included","Audit log Included","Storage 2 GB 50 GB Unlimited"],"forbidden_substrings":["Offline editing Starter","Storage symbol","About single sign-on","Sort column"],"expected_ui_gate_count":0}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Plans and pricing - Larkfield Notes</title>
+<style>
+.plan-label { display: none; font-weight: 600; }
+@media (max-width: 47.99rem) { .plan-label { display: inline; } }
+.mark { display: flex; justify-content: center; }
+.tick { background: #2d6a1f; border-radius: 50%; color: #fff; }
+</style>
+</head>
+<body>
+<header>
+<nav><a href="/">Larkfield Notes</a> <a href="/pricing">Pricing</a> <a href="/help">Help</a></nav>
+</header>
+<main>
+<h1>Plans and pricing</h1>
+<p>Every plan includes unlimited notes and the mobile apps. Pick the plan that matches how many people write together, and change it at any time from the workspace settings.</p>
+
+<h2>Compare plans</h2>
+<table>
+<thead>
+<tr><th scope="col">Feature <span class="sorter" aria-hidden="true"><svg viewBox="0 0 8 8" width="8" height="8"><title>Sort column</title><path d="M0 3l4-3 4 3"/></svg></span></th><th scope="col">Starter</th><th scope="col">Team</th><th scope="col">Studio</th></tr>
+</thead>
+<tbody>
+<tr><th scope="row">Offline editing</th><td><span class="plan-label">Starter</span><div class="mark" aria-hidden="true"><span class="tick"><span class="glyph"><svg viewBox="0 0 16 16" width="16" height="16"><title>Included</title><path d="M3 8l3 3 7-7"/></svg></span></span></div></td><td><span class="plan-label">Team</span><div class="mark" aria-hidden="true"><span class="tick"><span class="glyph"><svg viewBox="0 0 16 16" width="16" height="16"><title>Included</title><path d="M3 8l3 3 7-7"/></svg></span></span></div></td><td><span class="plan-label">Studio</span><div class="mark" aria-hidden="true"><span class="tick"><span class="glyph"><svg viewBox="0 0 16 16" width="16" height="16"><title>Included</title><path d="M3 8l3 3 7-7"/></svg></span></span></div></td></tr>
+<tr><th scope="row">Shared notebooks</th><td><span class="plan-label">Starter</span></td><td><span class="plan-label">Team</span><div class="mark" aria-hidden="true"><span class="tick"><span class="glyph"><svg viewBox="0 0 16 16" width="16" height="16"><title>Included</title><path d="M3 8l3 3 7-7"/></svg></span></span></div></td><td><span class="plan-label">Studio</span><div class="mark" aria-hidden="true"><span class="tick"><span class="glyph"><svg viewBox="0 0 16 16" width="16" height="16"><title>Included</title><path d="M3 8l3 3 7-7"/></svg></span></span></div></td></tr>
+<tr><th scope="row">Version history</th><td><span class="plan-label">Starter</span></td><td><span class="plan-label">Team</span><div class="mark" aria-hidden="true"><span class="tick"><span class="glyph"><svg viewBox="0 0 16 16" width="16" height="16"><title>Included</title><path d="M3 8l3 3 7-7"/></svg></span></span></div></td><td><span class="plan-label">Studio</span><div class="mark" aria-hidden="true"><span class="tick"><span class="glyph"><svg viewBox="0 0 16 16" width="16" height="16"><title>Included</title><path d="M3 8l3 3 7-7"/></svg></span></span></div></td></tr>
+<tr><th scope="row">Single sign-on</th><td><span class="plan-label">Starter</span></td><td><span class="plan-label">Team</span></td><td><span class="plan-label">Studio</span><div class="mark" aria-hidden="true"><span class="tick"><span class="glyph"><svg viewBox="0 0 16 16" width="16" height="16"><title>Included</title><path d="M3 8l3 3 7-7"/></svg></span></span></div></td></tr>
+<tr><th scope="row">Audit log</th><td><span class="plan-label">Starter</span></td><td><span class="plan-label">Team</span></td><td><span class="plan-label">Studio</span><div class="mark" aria-hidden="true"><span class="tick"><span class="glyph"><svg viewBox="0 0 16 16" width="16" height="16"><title>Included</title><path d="M3 8l3 3 7-7"/></svg></span></span></div></td></tr>
+<tr><th scope="row">Storage <span aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12"><title>Storage symbol</title><path d="M2 4h12v8H2z"/></svg></span></th><td><span class="plan-label">Starter</span>2 GB</td><td><span class="plan-label">Team</span>50 GB</td><td><span class="plan-label">Studio</span>Unlimited</td></tr>
+<tr><th scope="row">Support</th><td><span class="plan-label">Starter</span>Email</td><td><span class="plan-label">Team</span>Email and chat</td><td><span class="plan-label">Studio</span>Named contact <button type="button" aria-label="About single sign-on"><span aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12"><title>About single sign-on</title><circle cx="8" cy="8" r="7"/></svg></span></button></td></tr>
+</tbody>
+</table>
+
+<h2>Billing</h2>
+<p>Plans are billed per member each month. Annual billing takes two months off the yearly total, and unused seats are credited when a member leaves the workspace.</p>
+</main>
+<footer>
+<p>Larkfield Notes is made by Larkfield Software.</p>
+</footer>
+</body>
+</html>

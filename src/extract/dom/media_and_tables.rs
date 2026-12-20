@@ -453,33 +453,104 @@ pub(in crate::extract) fn extract_cell_svg_label(
             _ => {}
         }
     }
-    if label.chars().count() > 48 {
-        return None;
+    is_value_icon_label(&label).then_some(label)
+}
+
+/// Whether an icon's label can stand in a cell as its value: short, and not
+/// the name of a control or a decoration.
+fn is_value_icon_label(label: &str) -> bool {
+    label.chars().count() <= 48
+        && !eq_any_ci(
+            label.trim(),
+            &[
+                "icon",
+                "close",
+                "menu",
+                "chevron",
+                "arrow",
+                "caret",
+                "sort",
+                "edit",
+                "delete",
+                "more",
+                "copy",
+                "external link",
+                "info",
+                "tooltip",
+                "loading",
+                "spinner",
+            ],
+        )
+}
+
+/// The label of the one icon a table cell shows when it shows nothing else:
+/// an `<svg>` with an `aria-label` or a title, or a `role="img"` element with
+/// an `aria-label`. `aria-hidden` keeps an icon from assistive technology,
+/// not from the screen, so it does not hide the icon here.
+pub(super) fn lone_cell_icon_label(
+    cell: NodeRef<'_>,
+    stylesheet: &StaticStylesheet,
+) -> Option<String> {
+    let mut found: Option<String> = None;
+    let mut stack: Vec<_> = cell.children().collect();
+    while let Some(node) = stack.pop() {
+        let el = match node.value() {
+            Node::Text(text)
+                if text
+                    .chars()
+                    .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}')) =>
+            {
+                return None
+            }
+            Node::Element(el) => el,
+            _ => continue,
+        };
+        if hidden_from_screen(el, stylesheet) {
+            continue;
+        }
+        let label = match el.name() {
+            // A control, media or a nested table is content of its own.
+            "a" | "button" | "form" | "input" | "select" | "textarea" | "table" | "img"
+            | "picture" | "video" | "audio" | "canvas" | "iframe" | "object" | "embed" | "math" => {
+                return None
+            }
+            "svg" if has_role_token(el, &["presentation", "none", "button"]) => continue,
+            "svg" if !collect_svg_text_segments(node, false).is_empty() => return None,
+            "svg" => el
+                .attr("aria-label")
+                .and_then(collapse_non_empty)
+                .or_else(|| {
+                    node.children()
+                    .filter(|child| {
+                        matches!(child.value(), Node::Element(e) if e.name() == "title")
+                    })
+                    .find_map(collapsed_node_text)
+                }),
+            _ if has_role_token(el, &["button", "link", "checkbox", "switch", "radio"]) => {
+                return None
+            }
+            _ if has_role_token(el, &["img"]) => {
+                match el.attr("aria-label").and_then(collapse_non_empty) {
+                    // The label names the image; what draws it is presentation.
+                    Some(label) => Some(label),
+                    None => {
+                        stack.extend(node.children());
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                stack.extend(node.children());
+                continue;
+            }
+        };
+        let Some(label) = label else { continue };
+        if found.as_ref().is_some_and(|seen| *seen != label) {
+            return None;
+        }
+        found = Some(label);
     }
-    if eq_any_ci(
-        label.trim(),
-        &[
-            "icon",
-            "close",
-            "menu",
-            "chevron",
-            "arrow",
-            "caret",
-            "sort",
-            "edit",
-            "delete",
-            "more",
-            "copy",
-            "external link",
-            "info",
-            "tooltip",
-            "loading",
-            "spinner",
-        ],
-    ) {
-        return None;
-    }
-    Some(label)
+    found.filter(|label| is_value_icon_label(label))
 }
 
 pub(super) fn cell_has_visible_text(node: NodeRef<'_>) -> bool {
@@ -518,7 +589,9 @@ pub(in crate::extract) fn subtree_has_table_content(
             if is_inert_tag(tag) {
                 return false;
             }
-            if matches!(tag, "img" | "picture" | "math") {
+            if matches!(tag, "img" | "picture" | "math")
+                || hints.cell_icon_labels.contains_key(&node.id())
+            {
                 return true;
             }
             if tag == "svg" {
@@ -1040,6 +1113,11 @@ pub(super) fn collect_plain_text(
             in_math_only: bool,
         },
         AfterCell,
+        /// A cell that printed nothing since `start` takes its lone icon's label.
+        LoneCellIcon {
+            start: usize,
+            cell: NodeId,
+        },
         AfterBlock,
     }
 
@@ -1053,6 +1131,16 @@ pub(super) fn collect_plain_text(
             Step::AfterCell => {
                 if !out.is_empty() && !out.ends_with([' ', '\n']) {
                     out.push(' ');
+                }
+                continue;
+            }
+            Step::LoneCellIcon { start, cell } => {
+                let printed = out.get(start..).is_some_and(|cell| !cell.trim().is_empty());
+                if let Some(label) = hints.cell_icon_labels.get(&cell).filter(|_| !printed) {
+                    if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                        out.push(' ');
+                    }
+                    out.push_str(label);
                 }
                 continue;
             }
@@ -1262,6 +1350,12 @@ pub(super) fn collect_plain_text(
 
                 if is_cell {
                     stack.push(Step::AfterCell);
+                    if hints.cell_icon_labels.contains_key(&node.id()) {
+                        stack.push(Step::LoneCellIcon {
+                            start: out.trim_end().len(),
+                            cell: node.id(),
+                        });
+                    }
                 } else if is_block {
                     stack.push(Step::AfterBlock);
                 }

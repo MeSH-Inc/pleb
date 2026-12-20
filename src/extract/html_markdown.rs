@@ -2620,7 +2620,15 @@ fn render_markdown_table<'a>(
                 opts,
                 seen_hrefs,
             );
-            let normalized_cell = normalize_table_cell(&cell_md);
+            let mut normalized_cell = normalize_table_cell(&cell_md);
+            if normalized_cell.is_empty() {
+                // A cell that shows only an icon reads as the icon's label.
+                if let Some(label) = hooks.hints.cell_icon_labels.get(&cell.node.id()) {
+                    let label = opts.sanitize_text(label);
+                    normalized_cell =
+                        normalize_table_cell(&escape_prose_keeping_tex(&label, false, false));
+                }
+            }
             let bold_row_hdr = cell.is_th && !column_header;
             for offset in 0..cell.colspan {
                 let text = if offset == 0 {

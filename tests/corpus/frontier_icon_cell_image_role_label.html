@@ -1,0 +1,39 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://tidewater.example.com/plans","content_type":"text/html; charset=utf-8","expected_title":"Plans - Tidewater Radio","variants":[{"name":"default_md","expected_substrings":["# Choose a plan","| What you get | Free | Solo | Household |","| **Ad-free listening** | No | Yes | Yes |","| **Play any station in any order** | Yes | Yes | Yes |","| **Lossless audio** | No | No | Yes |","| **Accounts** | 1 | 1 | Up to 6 |","| **Ways to pay** |  | Card or voucher | Card or voucher |"],"forbidden_substrings":["Household symbol","Open the plan menu","Rated 4 out of 5"],"expected_ui_gate_count":0},{"name":"default_text","format":"text","expected_substrings":["Choose a plan","Ad-free listening No Yes Yes","Lossless audio No No Yes","Accounts 1 1 Up to 6"],"forbidden_substrings":["Household symbol","Open the plan menu","Rated 4 out of 5"],"expected_ui_gate_count":0},{"name":"full_scope","scope":"full","expected_substrings":["| **Ad-free listening** | No | Yes | Yes |","| **Lossless audio** | No | No | Yes |"],"forbidden_substrings":["Household symbol"]}]} -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Plans - Tidewater Radio</title>
+</head>
+<body>
+<header>
+<nav><a href="/">Tidewater Radio</a> <a href="/plans">Plans</a> <a href="/stations">Stations</a></nav>
+</header>
+<main>
+<h1>Choose a plan</h1>
+<p>Listen free with adverts, or pick a paid plan to skip them. Paid plans renew each month and can be cancelled from your account page before the next renewal date.</p>
+<p>Listeners rate the apps highly <span role="img" aria-label="Rated 4 out of 5"><svg aria-hidden="true" viewBox="0 0 80 16" width="80" height="16"><path d="M0 0h64v16H0z"/></svg></span> across both stores.</p>
+
+<h2>What each plan includes</h2>
+<table>
+<thead>
+<tr><th scope="col">What you get</th><th scope="col">Free</th><th scope="col">Solo</th><th scope="col">Household</th></tr>
+</thead>
+<tbody>
+<tr><th id="b1" scope="row">Ad-free listening</th><td aria-labelledby="b1"><span role="img" aria-label="No"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M4 4l8 8M12 4l-8 8"/></svg></span></td><td aria-labelledby="b1"><span role="img" aria-label="Yes"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M3 8l3 3 7-7"/></svg></span></td><td aria-labelledby="b1"><span role="img" aria-label="Yes"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M3 8l3 3 7-7"/></svg></span></td></tr>
+<tr><th id="b2" scope="row">Download to listen offline</th><td aria-labelledby="b2"><span role="img" aria-label="No"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M4 4l8 8M12 4l-8 8"/></svg></span></td><td aria-labelledby="b2"><span role="img" aria-label="Yes"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M3 8l3 3 7-7"/></svg></span></td><td aria-labelledby="b2"><span role="img" aria-label="Yes"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M3 8l3 3 7-7"/></svg></span></td></tr>
+<tr><th id="b3" scope="row">Play any station in any order</th><td aria-labelledby="b3"><span role="img" aria-label="Yes"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M3 8l3 3 7-7"/></svg></span></td><td aria-labelledby="b3"><span role="img" aria-label="Yes"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M3 8l3 3 7-7"/></svg></span></td><td aria-labelledby="b3"><span role="img" aria-label="Yes"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M3 8l3 3 7-7"/></svg></span></td></tr>
+<tr><th id="b4" scope="row">Lossless audio</th><td aria-labelledby="b4"><span role="img" aria-label="No"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M4 4l8 8M12 4l-8 8"/></svg></span></td><td aria-labelledby="b4"><span role="img" aria-label="No"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M4 4l8 8M12 4l-8 8"/></svg></span></td><td aria-labelledby="b4"><span role="img" aria-label="Yes"><svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M3 8l3 3 7-7"/></svg></span></td></tr>
+<tr><th scope="row">Accounts</th><td>1</td><td>1</td><td>Up to 6 <span role="img" aria-label="Household symbol"><svg aria-hidden="true" viewBox="0 0 16 16" width="12" height="12"><path d="M2 14V7l6-5 6 5v7z"/></svg></span></td></tr>
+<tr><th scope="row">Ways to pay</th><td><button type="button"><span role="img" aria-label="Open the plan menu"><svg aria-hidden="true" viewBox="0 0 16 16" width="12" height="12"><path d="M2 4h12M2 8h12M2 12h12"/></svg></span></button></td><td>Card or voucher</td><td>Card or voucher</td></tr>
+</tbody>
+</table>
+
+<h2>Changing plans</h2>
+<p>You can move between plans at any time. An upgrade starts straight away and the difference is charged for the rest of the month. A downgrade starts on the next renewal date.</p>
+</main>
+<footer>
+<p>Tidewater Radio is a listener-funded service.</p>
+</footer>
+</body>
+</html>

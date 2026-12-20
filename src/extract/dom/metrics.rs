@@ -509,6 +509,24 @@ pub(crate) fn is_closed_block(el: &Element, stylesheet: &StaticStylesheet) -> bo
         || (el.attr("class").is_some_and(has_disclosure_hidden_class) && !warning_class(el))
 }
 
+/// Whether the element is off the screen: closed or cloaked by CSS, a class
+/// or an attribute, or visually hidden. `aria-hidden` alone is not.
+pub(super) fn hidden_from_screen(el: &Element, stylesheet: &StaticStylesheet) -> bool {
+    match element_visibility(el, false) {
+        ElementVisibility::HardExcluded => true,
+        ElementVisibility::StructuralDisclosureHidden
+            if is_closed_block(el, stylesheet)
+                || el.attr("inert").is_some()
+                || hidden_warning(el) =>
+        {
+            true
+        }
+        _ => stylesheet
+            .classify_element(el, false)
+            .is_some_and(|visibility| visibility != ElementVisibility::Visible),
+    }
+}
+
 pub(crate) fn is_element_hidden_or_inert(el: &Element) -> bool {
     classify_element_visibility(el) != ElementVisibility::Visible
 }
