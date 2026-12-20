@@ -169,7 +169,7 @@ def _code_html(lang: str, code: str, *, with_gutter: bool) -> str:
 def _make_presigned_url(slug: str, idx: int) -> str:
     # Strictly synthetic fixture URL (`files.example.com` + `SYNTHETIC_EXAMPLE_*` + AWS doc example key).
     sig = f"SYNTHETIC_EXAMPLE_{idx:04x}_0000deadbeef"
-    cred = f"AKIAIOSFODNN7EXAMPLE%2F20261219%2Fus-east-1%2Fs3%2Faws4_request"
+    cred = f"SYNTHETIC_ACCESS_KEY_EXAMPLE%2F20261219%2Fus-east-1%2Fs3%2Faws4_request"
     return (
         f"https://files.example.com/releases/{slug}/bundle-{idx}.tar.gz"
         f"?X-Amz-Algorithm=AWS4-HMAC-SHA256"

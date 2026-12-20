@@ -78,29 +78,76 @@ def _git_rev() -> str:
 
 
 def _clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> dict[str, Any]:
-    """Exact two-sided Clopper-Pearson binomial CI using stdlib beta CDF."""
+    """Exact two-sided Clopper-Pearson binomial CI (delegates to eval_contract when available)."""
+    try:
+        from bench import eval_contract  # type: ignore[attr-defined]
+
+        ci = eval_contract.clopper_pearson_ci(k, n, alpha=alpha)
+        if isinstance(ci, dict):
+            return ci
+    except ImportError:
+        pass
+
     if n <= 0:
         return {"k": k, "n": n, "alpha": alpha, "lower": 0.0, "upper": 1.0}
+    if k < 0 or k > n:
+        raise ValueError(f"invalid binomial counts: k={k}, n={n}")
+
+    def _betacf(a: float, b: float, x: float) -> float:
+        max_iter = 200
+        eps = 3.0e-12
+        fpmin = 1.0e-30
+        qab = a + b
+        qap = a + 1.0
+        qam = a - 1.0
+        c = 1.0
+        d = 1.0 - qab * x / qap
+        if abs(d) < fpmin:
+            d = fpmin
+        d = 1.0 / d
+        h = d
+        for m in range(1, max_iter + 1):
+            m2 = 2 * m
+            aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+            d = 1.0 + aa * d
+            if abs(d) < fpmin:
+                d = fpmin
+            c = 1.0 + aa / c
+            if abs(c) < fpmin:
+                c = fpmin
+            d = 1.0 / d
+            h *= d * c
+            aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+            d = 1.0 + aa * d
+            if abs(d) < fpmin:
+                d = fpmin
+            c = 1.0 + aa / c
+            if abs(c) < fpmin:
+                c = fpmin
+            d = 1.0 / d
+            delta = d * c
+            h *= delta
+            if abs(delta - 1.0) < eps:
+                break
+        return h
 
     def _betai(a: float, b: float, x: float) -> float:
+        """Regularized incomplete beta function I_x(a, b) = P(Binomial(a+b-1, x) >= a)."""
         if x <= 0.0:
             return 0.0
         if x >= 1.0:
             return 1.0
-        # Exact finite binomial sum for small/moderate n (always exact for E2 cohorts).
-        if n <= 500:
-            # I_x(k, n - k + 1) = P(Binomial(n, x) >= k)
-            kk = int(round(a))
-            nn = int(round(a + b - 1.0))
-            log_x = math.log(x)
-            log_1mx = math.log1p(-x)
-            total = 0.0
-            lg_n = math.lgamma(nn + 1)
-            for j in range(kk, nn + 1):
-                lp = lg_n - math.lgamma(j + 1) - math.lgamma(nn - j + 1) + j * log_x + (nn - j) * log_1mx
-                total += math.exp(lp)
-            return min(1.0, max(0.0, total))
-        return 0.5
+        log_bt = (
+            math.lgamma(a + b)
+            - math.lgamma(a)
+            - math.lgamma(b)
+            + a * math.log(x)
+            + b * math.log1p(-x)
+        )
+        bt = math.exp(log_bt)
+        if x < (a + 1.0) / (a + b + 2.0):
+            return min(1.0, max(0.0, bt * _betacf(a, b, x) / a))
+        return min(1.0, max(0.0, 1.0 - bt * _betacf(b, a, 1.0 - x) / b))
 
     if k == 0:
         lo = 0.0

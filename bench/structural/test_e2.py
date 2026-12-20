@@ -30,7 +30,7 @@ from bench.structural.math import (
     score_formula_lists,
     score_math_documents,
 )
-from bench.structural.run_e2 import load_wmb_dev_only, main as run_e2_main
+from bench.structural.run_e2 import _clopper_pearson_ci, load_wmb_dev_only, main as run_e2_main
 from bench.structural.tables import extract_tables, score_table_documents
 
 
@@ -293,7 +293,7 @@ class TestLinkScorer(unittest.TestCase):
         good_url = (
             "https://files.example.com/pkg.tar.gz"
             "?X-Amz-Algorithm=AWS4-HMAC-SHA256"
-            "&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261219%2Fus-east-1%2Fs3%2Faws4_request"
+            "&X-Amz-Credential=SYNTHETIC_ACCESS_KEY_EXAMPLE%2F20261219%2Fus-east-1%2Fs3%2Faws4_request"
             "&X-Amz-SignedHeaders=host"
             "&X-Amz-Signature=SYNTHETIC_EXAMPLE_deadbeef00"
         )
@@ -303,7 +303,7 @@ class TestLinkScorer(unittest.TestCase):
             "https://files.example.com/pkg.tar.gz"
             "?X-Amz-Signature=SYNTHETIC_EXAMPLE_deadbeef00"
             "&X-Amz-Algorithm=AWS4-HMAC-SHA256"
-            "&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261219%2Fus-east-1%2Fs3%2Faws4_request"
+            "&X-Amz-Credential=SYNTHETIC_ACCESS_KEY_EXAMPLE%2F20261219%2Fus-east-1%2Fs3%2Faws4_request"
             "&X-Amz-SignedHeaders=host"
         )
         html = f"<h2>Download</h2><a href='{good_url.replace('&', '&amp;')}'>Archive</a>"
@@ -317,7 +317,7 @@ class TestLinkScorer(unittest.TestCase):
         real_looking = (
             "https://prod-bucket.s3.amazonaws.com/secret.pdf"
             "?X-Amz-Algorithm=AWS4-HMAC-SHA256"
-            "&X-Amz-Credential=AKIA REALKEY999999%2F20261219%2Fus-east-1%2Fs3%2Faws4_request"
+            "&X-Amz-Credential=NONSYNTH_CRED_999999%2F20261219%2Fus-east-1%2Fs3%2Faws4_request"
             "&X-Amz-Signature=9f3a7c2b1e4d5a6f8c0b2e4d6a8f1c3e5b7d9a0c2e4f6a8b1c3d5e7f9a0b2c4d"
         ).replace(" ", "")
         ok, viols = verify_presigned_custody([real_looking])
@@ -499,6 +499,22 @@ class TestPanelAndCLI(unittest.TestCase):
         for p in all_pages:
             ok, viols = verify_presigned_custody(re.findall(r'https?://[^\s"\'<>]+', p.html))
             self.assertTrue(ok, f"custody failed on {p.case_id}: {viols}")
+
+    def test_clopper_pearson_large_n_exact(self) -> None:
+        # WMB dev split size (n = 1497 > 500) must return exact CIs, never 0.5 fallback.
+        ci0 = _clopper_pearson_ci(0, 1497)
+        self.assertEqual(ci0["lower"], 0.0)
+        self.assertAlmostEqual(ci0["upper"], 0.002461, places=4)
+
+        cin = _clopper_pearson_ci(1497, 1497)
+        self.assertAlmostEqual(cin["lower"], 0.997539, places=4)
+        self.assertEqual(cin["upper"], 1.0)
+
+        cim = _clopper_pearson_ci(1000, 1497)
+        self.assertGreater(cim["lower"], 0.64)
+        self.assertLess(cim["lower"], 0.66)
+        self.assertGreater(cim["upper"], 0.68)
+        self.assertLess(cim["upper"], 0.70)
 
     def test_wmb_dev_only_refuses_non_dev_and_skips_non_zero_buckets(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pleb-t-e2-wmb-", dir="/tmp") as td:
