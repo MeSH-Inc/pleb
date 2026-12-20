@@ -167,6 +167,7 @@ impl ReadOnlyPdf {
             if let Some(stream) = page.page_stream() {
                 ex.run_stream(stream, page.resources(), 0);
             }
+            ex.resolve_invisible_spans();
             for key in margin_lines(&ex.spans, page.render_dimensions().1, i).into_keys() {
                 *counts.entry(key).or_insert(0usize) += 1;
             }
@@ -180,6 +181,7 @@ impl ReadOnlyPdf {
             if let Some(stream) = page.page_stream() {
                 ex.run_stream(stream, page.resources(), 0);
             }
+            ex.resolve_invisible_spans();
             let (width, height) = page.render_dimensions();
             strip_margins(&mut ex.spans, height, i, &running);
             let layout = layout_lines(ex.spans, width);
@@ -284,11 +286,21 @@ impl ReadOnlyPdf {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn extract_page(
         &self,
         page_idx: usize,
         markdown: bool,
     ) -> Result<(String, Option<String>), ()> {
+        self.extract_page_checked(page_idx, markdown)
+            .map(|(text, title, _)| (text, title))
+    }
+
+    pub(super) fn extract_page_checked(
+        &self,
+        page_idx: usize,
+        markdown: bool,
+    ) -> Result<(String, Option<String>, bool), ()> {
         let page = self.pdf.pages().get(page_idx).ok_or(())?;
         let running = self.learn_margins(self.page_count());
         let mut font_cache = self.font_cache.borrow_mut();
@@ -296,6 +308,8 @@ impl ReadOnlyPdf {
         if let Some(stream) = page.page_stream() {
             extractor.run_stream(stream, page.resources(), 0);
         }
+        extractor.resolve_invisible_spans();
+        let suppressed_invisible = extractor.suppressed_concealed;
         let (page_w, height) = page.render_dimensions();
         strip_margins(&mut extractor.spans, height, page_idx, running);
         let analysis = self.analysis.get().expect("learned document margins");
@@ -347,7 +361,7 @@ impl ReadOnlyPdf {
                 }
             }
         }
-        Ok((text, title))
+        Ok((text, title, suppressed_invisible))
     }
 
     pub(super) fn extract_document_extras(&self, pages_to_inspect: usize) -> DocumentExtras {
@@ -401,6 +415,21 @@ impl ReadOnlyPdf {
                 };
                 let subtype = read_pdf_name(&dict, b"Subtype").unwrap_or_default();
                 if matches!(subtype.as_str(), "Link" | "Popup") {
+                    continue;
+                }
+                // ISO 32000-1 Table 165: bit 2 (mask 2) = Hidden, bit 6 (mask 32) = NoView.
+                let annot_flags = dict
+                    .get::<f32>(b"F")
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.trunc() as i64)
+                    .unwrap_or(0);
+                if (annot_flags & (2 | 32)) != 0 {
+                    if subtype == "Widget" {
+                        if let Some(id) = obj_id {
+                            seen_widget_ids.insert(id);
+                        }
+                    }
+                    extras.has_unresolved_annotations = true;
                     continue;
                 }
                 if subtype == "Widget" {
@@ -1971,10 +2000,76 @@ impl Matrix {
         (a * x + c * y + e, b * x + d * y + f)
     }
 
-    fn scale_y(self) -> f32 {
-        self.0[2].hypot(self.0[3]).max(0.1)
+    fn raw_scale_x(self) -> f32 {
+        self.0[0].hypot(self.0[1])
+    }
+
+    fn raw_scale_y(self) -> f32 {
+        self.0[2].hypot(self.0[3])
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PdfColorSpace {
+    DeviceGray,
+    DeviceRgb,
+    DeviceCmyk,
+    Other,
+}
+
+impl PdfColorSpace {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "DeviceGray" | "CalGray" => Self::DeviceGray,
+            "DeviceRGB" | "CalRGB" => Self::DeviceRgb,
+            "DeviceCMYK" => Self::DeviceCmyk,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PdfColor {
+    Gray(f32),
+    Rgb(f32, f32, f32),
+    Cmyk(f32, f32, f32, f32),
+    NonWhite,
+}
+
+impl PdfColor {
+    fn from_components(cs: PdfColorSpace, vals: &[f32]) -> Self {
+        match (cs, vals) {
+            (PdfColorSpace::DeviceGray, [g]) if g.is_finite() => Self::Gray(*g),
+            (PdfColorSpace::DeviceRgb, [r, g, b])
+                if r.is_finite() && g.is_finite() && b.is_finite() =>
+            {
+                Self::Rgb(*r, *g, *b)
+            }
+            (PdfColorSpace::DeviceCmyk, [c, m, y, k])
+                if c.is_finite() && m.is_finite() && y.is_finite() && k.is_finite() =>
+            {
+                Self::Cmyk(*c, *m, *y, *k)
+            }
+            _ => Self::NonWhite,
+        }
+    }
+
+    fn is_white(self) -> bool {
+        match self {
+            Self::Gray(g) => g >= 0.99,
+            Self::Rgb(r, g, b) => r >= 0.99 && g >= 0.99 && b >= 0.99,
+            Self::Cmyk(c, m, y, k) => c <= 0.01 && m <= 0.01 && y <= 0.01 && k <= 0.01,
+            Self::NonWhite => false,
+        }
+    }
+}
+
+const MIN_VISIBLE_FONT_SIZE_PT: f32 = 0.01;
+const MIN_VISIBLE_ALPHA: f32 = 0.01;
+const MAX_TRACKED_RASTER_RECTS: usize = 256;
+const MAX_TRACKED_PAINTED_RECTS: usize = 512;
+const RASTER_GRID_DIM: usize = 16;
+const RASTER_FULL_PAGE_CELL_THRESHOLD: usize = (RASTER_GRID_DIM * RASTER_GRID_DIM) / 2;
 
 #[derive(Clone)]
 struct GraphicsState {
@@ -1985,6 +2080,13 @@ struct GraphicsState {
     leading: f32,
     font_size: f32,
     text_rise: f32,
+    text_render_mode: i32,
+    fill_cs: PdfColorSpace,
+    stroke_cs: PdfColorSpace,
+    fill_color: PdfColor,
+    stroke_color: PdfColor,
+    fill_alpha: f32,
+    stroke_alpha: f32,
     current_font: Option<Arc<FontInfo>>,
 }
 
@@ -1998,6 +2100,13 @@ impl Default for GraphicsState {
             leading: 0.0,
             font_size: 12.0,
             text_rise: 0.0,
+            text_render_mode: 0,
+            fill_cs: PdfColorSpace::DeviceGray,
+            stroke_cs: PdfColorSpace::DeviceGray,
+            fill_color: PdfColor::Gray(0.0),
+            stroke_color: PdfColor::Gray(0.0),
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
             current_font: None,
         }
     }
@@ -2086,6 +2195,12 @@ fn margin_lines(spans: &[Span], height: f32, page: usize) -> HashMap<MarginKey, 
     lines
 }
 
+struct InvisibleSpan {
+    span: Span,
+    is_vertical: bool,
+    raw_bbox: (f32, f32, f32, f32),
+}
+
 struct PageTextExtractor<'a> {
     state: GraphicsState,
     state_stack: Vec<GraphicsState>,
@@ -2096,11 +2211,34 @@ struct PageTextExtractor<'a> {
     rotation: Rotation,
     crop_x0: f32,
     crop_y0: f32,
+    clip_x0: f32,
+    clip_y0: f32,
+    clip_x1: f32,
+    clip_y1: f32,
     page_w: f32,
     page_h: f32,
     spans: Vec<Span>,
     vertical_spans: Vec<Span>,
     figure_spans: Vec<Span>,
+    /// Deferred `3 Tr` / `7 Tr` spans with `(is_vertical, raw_user_bbox)`.
+    ///
+    /// Resolution policy after the full page stream executes:
+    /// - **Pure OCR scan** (raster imagery covers >= 50% of the effective `/CropBox` or
+    ///   `/MediaBox` AND zero visible non-whitespace text spans exist on the page): keep
+    ///   invisible spans whose bbox overlaps a drawn raster image (preserving Tesseract /
+    ///   OCRmyPDF searchable scans while still enforcing CropBox bounds).
+    /// - **Born-digital page** (< 50% raster coverage, blocking small logos / 1x1 tracking
+    ///   pixels) **OR hybrid page** (>= 50% raster coverage AND visible vector text spans
+    ///   present): suppress ALL `3 Tr` / `7 Tr` spans and set `suppressed_concealed = true`
+    ///   so callers emit `PdfWarningKind::InvisibleTextSuppressed` and keep
+    ///   `certified_absent: false`. This prevents silent prompt injection on slides or
+    ///   documents with full-bleed background images.
+    invisible_spans: Vec<InvisibleSpan>,
+    raster_grid: [bool; RASTER_GRID_DIM * RASTER_GRID_DIM],
+    raster_rects: Vec<(f32, f32, f32, f32)>,
+    painted_rects: Vec<((f32, f32, f32, f32), bool)>,
+    pending_rect: Option<(f32, f32, f32, f32)>,
+    suppressed_concealed: bool,
     visited_forms: HashSet<ObjectIdentifier>,
 }
 
@@ -2108,6 +2246,26 @@ impl<'a> PageTextExtractor<'a> {
     fn new(page: &Page<'_>, font_cache: &'a mut HashMap<ObjectIdentifier, Arc<FontInfo>>) -> Self {
         let crop = page.intersected_crop_box();
         let (page_w, page_h) = page.base_dimensions();
+        let (clip_x0, clip_y0, clip_x1, clip_y1) = if crop.width() > 0.0 && crop.height() > 0.0 {
+            (
+                crop.x0 as f32,
+                crop.y0 as f32,
+                crop.x1 as f32,
+                crop.y1 as f32,
+            )
+        } else {
+            let media = page.media_box();
+            if media.width() > 0.0 && media.height() > 0.0 {
+                (
+                    media.x0 as f32,
+                    media.y0 as f32,
+                    media.x1 as f32,
+                    media.y1 as f32,
+                )
+            } else {
+                (0.0, 0.0, page_w, page_h)
+            }
+        };
         Self {
             state: GraphicsState::default(),
             state_stack: Vec::new(),
@@ -2116,14 +2274,140 @@ impl<'a> PageTextExtractor<'a> {
             font_cache,
             inline_fonts: HashMap::new(),
             rotation: page.rotation(),
-            crop_x0: crop.x0 as f32,
-            crop_y0: crop.y0 as f32,
+            crop_x0: clip_x0,
+            crop_y0: clip_y0,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
             page_w,
             page_h,
             spans: Vec::new(),
             vertical_spans: Vec::new(),
             figure_spans: Vec::new(),
+            invisible_spans: Vec::new(),
+            raster_grid: [false; RASTER_GRID_DIM * RASTER_GRID_DIM],
+            raster_rects: Vec::new(),
+            painted_rects: Vec::new(),
+            pending_rect: None,
+            suppressed_concealed: false,
             visited_forms: HashSet::new(),
+        }
+    }
+
+    fn transformed_rect_bbox(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> (f32, f32, f32, f32) {
+        let corners = [
+            self.state.ctm.point(x0, y0),
+            self.state.ctm.point(x1, y0),
+            self.state.ctm.point(x0, y1),
+            self.state.ctm.point(x1, y1),
+        ];
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (cx, cy) in corners {
+            min_x = min_x.min(cx);
+            min_y = min_y.min(cy);
+            max_x = max_x.max(cx);
+            max_y = max_y.max(cy);
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+
+    fn record_raster_unit_square(&mut self) {
+        let (x0, y0, x1, y1) = self.transformed_rect_bbox(0.0, 0.0, 1.0, 1.0);
+        let ix0 = x0.max(self.clip_x0);
+        let iy0 = y0.max(self.clip_y0);
+        let ix1 = x1.min(self.clip_x1);
+        let iy1 = y1.min(self.clip_y1);
+        if !ix0.is_finite()
+            || !iy0.is_finite()
+            || !ix1.is_finite()
+            || !iy1.is_finite()
+            || ix1 <= ix0
+            || iy1 <= iy0
+        {
+            return;
+        }
+        if self.raster_rects.len() < MAX_TRACKED_RASTER_RECTS {
+            self.raster_rects.push((ix0, iy0, ix1, iy1));
+        }
+        let cw = self.clip_x1 - self.clip_x0;
+        let ch = self.clip_y1 - self.clip_y0;
+        if cw <= 0.0 || ch <= 0.0 {
+            return;
+        }
+        let g = RASTER_GRID_DIM as f32;
+        let gx0 = (((ix0 - self.clip_x0) / cw) * g)
+            .floor()
+            .clamp(0.0, (RASTER_GRID_DIM - 1) as f32) as usize;
+        let gx1 = (((ix1 - self.clip_x0) / cw) * g)
+            .ceil()
+            .clamp(1.0, RASTER_GRID_DIM as f32) as usize;
+        let gy0 = (((iy0 - self.clip_y0) / ch) * g)
+            .floor()
+            .clamp(0.0, (RASTER_GRID_DIM - 1) as f32) as usize;
+        let gy1 = (((iy1 - self.clip_y0) / ch) * g)
+            .ceil()
+            .clamp(1.0, RASTER_GRID_DIM as f32) as usize;
+        for gy in gy0..gy1 {
+            for gx in gx0..gx1 {
+                self.raster_grid[gy * RASTER_GRID_DIM + gx] = true;
+            }
+        }
+    }
+
+    fn bbox_overlaps_raster(&self, b: (f32, f32, f32, f32)) -> bool {
+        self.raster_rects
+            .iter()
+            .any(|r| b.2 >= r.0 && b.0 <= r.2 && b.3 >= r.1 && b.1 <= r.3)
+    }
+
+    fn is_on_non_white_bg(&self, cx: f32, cy: f32) -> bool {
+        for &(rect, is_white) in self.painted_rects.iter().rev() {
+            if cx >= rect.0 && cx <= rect.2 && cy >= rect.1 && cy <= rect.3 {
+                return !is_white;
+            }
+        }
+        false
+    }
+
+    fn flush_pending_fill(&mut self) {
+        if let Some(rect) = self.pending_rect.take() {
+            if self.state.fill_alpha > MIN_VISIBLE_ALPHA
+                && self.painted_rects.len() < MAX_TRACKED_PAINTED_RECTS
+            {
+                self.painted_rects
+                    .push((rect, self.state.fill_color.is_white()));
+            }
+        }
+    }
+
+    fn resolve_invisible_spans(&mut self) {
+        if self.invisible_spans.is_empty() {
+            return;
+        }
+        let covered_cells = self.raster_grid.iter().filter(|&&c| c).count();
+        let is_raster_backed = covered_cells >= RASTER_FULL_PAGE_CELL_THRESHOLD;
+        let has_visible_text = self
+            .spans
+            .iter()
+            .chain(&self.vertical_spans)
+            .chain(&self.figure_spans)
+            .any(|s| s.text.chars().any(|c| !c.is_whitespace()));
+        let allow_ocr = is_raster_backed && !has_visible_text;
+        let pending = std::mem::take(&mut self.invisible_spans);
+        for item in pending {
+            if allow_ocr && self.bbox_overlaps_raster(item.raw_bbox) {
+                if item.is_vertical {
+                    self.vertical_spans.push(item.span);
+                } else {
+                    self.spans.push(item.span);
+                }
+            } else if item.span.text.chars().any(|c| !c.is_whitespace()) {
+                self.suppressed_concealed = true;
+            }
         }
     }
 
@@ -2162,29 +2446,109 @@ impl<'a> PageTextExtractor<'a> {
             * tz;
 
         if !text.is_empty() {
+            let has_non_ws = text.chars().any(|c| !c.is_whitespace());
             let combined = self.tm.mul(self.state.ctm);
+            let raw_eff_y = fs * combined.raw_scale_y();
+            let raw_eff_x = fs * self.state.horiz_scaling.abs() * combined.raw_scale_x();
+            if !raw_eff_y.is_finite()
+                || raw_eff_y <= MIN_VISIBLE_FONT_SIZE_PT
+                || !raw_eff_x.is_finite()
+                || raw_eff_x <= MIN_VISIBLE_FONT_SIZE_PT
+            {
+                if has_non_ws {
+                    self.suppressed_concealed = true;
+                }
+                self.tm = Matrix::translate(advance, 0.0).mul(self.tm);
+                return;
+            }
+
+            let y_lo_local = self.state.text_rise - 0.25 * fs;
+            let y_hi_local = self.state.text_rise + 0.9 * fs;
+            let corners = [
+                combined.point(0.0, y_lo_local),
+                combined.point(advance, y_lo_local),
+                combined.point(0.0, y_hi_local),
+                combined.point(advance, y_hi_local),
+            ];
+            let mut bmin_x = f32::INFINITY;
+            let mut bmin_y = f32::INFINITY;
+            let mut bmax_x = f32::NEG_INFINITY;
+            let mut bmax_y = f32::NEG_INFINITY;
+            for (cx, cy) in corners {
+                bmin_x = bmin_x.min(cx);
+                bmin_y = bmin_y.min(cy);
+                bmax_x = bmax_x.max(cx);
+                bmax_y = bmax_y.max(cy);
+            }
+            if !bmin_x.is_finite()
+                || !bmin_y.is_finite()
+                || !bmax_x.is_finite()
+                || !bmax_y.is_finite()
+                || bmax_x < self.clip_x0
+                || bmin_x > self.clip_x1
+                || bmax_y < self.clip_y0
+                || bmin_y > self.clip_y1
+            {
+                if has_non_ws {
+                    self.suppressed_concealed = true;
+                }
+                self.tm = Matrix::translate(advance, 0.0).mul(self.tm);
+                return;
+            }
+
             let (rx0, ry0) = combined.point(0.0, self.state.text_rise);
             let (rx1, ry1) = combined.point(advance, self.state.text_rise);
             let (x0, y) = self.map_page_point(rx0, ry0);
             let (x1, y1) = self.map_page_point(rx1, ry1);
             // Test orientation after both CTM and /Rotate. Normalize the writing
             // direction so the same line assembler groups glyphs along shared x.
-            let (spans, x0, x1, y) = if (y1 - y).abs() > (x1 - x0).abs() * 2.0 {
+            let (is_vertical, sx0, sx1, sy) = if (y1 - y).abs() > (x1 - x0).abs() * 2.0 {
                 let direction = (y1 - y).signum();
-                (&mut self.vertical_spans, direction * y, direction * y1, -x0)
+                (true, direction * y, direction * y1, -x0)
             } else {
-                (&mut self.spans, x0, x1, y)
+                (false, x0, x1, y)
             };
-            let eff_size = (fs * combined.scale_y()).max(1.0);
-            let (lo_x, hi_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
-            spans.push(Span {
+            let eff_size = raw_eff_y.max(1.0);
+            let (lo_x, hi_x) = if sx0 <= sx1 { (sx0, sx1) } else { (sx1, sx0) };
+            let span = Span {
                 x0: lo_x,
                 x1: hi_x,
-                y,
+                y: sy,
                 font_size: eff_size,
                 is_bold,
                 text: expand_ligatures(text),
-            });
+            };
+            let raw_bbox = (bmin_x, bmin_y, bmax_x, bmax_y);
+            let mode = self.state.text_render_mode;
+            if mode == 3 || mode == 7 {
+                self.invisible_spans.push(InvisibleSpan {
+                    span,
+                    is_vertical,
+                    raw_bbox,
+                });
+            } else {
+                let cx = 0.5 * (bmin_x + bmax_x);
+                let cy = 0.5 * (bmin_y + bmax_y);
+                let on_dark = self.is_on_non_white_bg(cx, cy);
+                let fill_hidden = self.state.fill_alpha <= MIN_VISIBLE_ALPHA
+                    || (self.state.fill_color.is_white() && !on_dark);
+                let stroke_hidden = self.state.stroke_alpha <= MIN_VISIBLE_ALPHA
+                    || (self.state.stroke_color.is_white() && !on_dark);
+                let hidden = match mode {
+                    1 | 5 => stroke_hidden,
+                    2 | 6 => fill_hidden && stroke_hidden,
+                    _ => fill_hidden,
+                };
+                if hidden {
+                    if has_non_ws {
+                        self.suppressed_concealed = true;
+                    }
+                } else if is_vertical {
+                    self.vertical_spans.push(span);
+                } else {
+                    self.spans.push(span);
+                }
+            }
         }
 
         self.tm = Matrix::translate(advance, 0.0).mul(self.tm);
@@ -2218,7 +2582,136 @@ impl<'a> PageTextExtractor<'a> {
                         }
                     }
                 }
-                TypedInstruction::StrokePath(_) => overbar = line,
+                TypedInstruction::RectPath(r) => {
+                    let x = r.0.as_f32();
+                    let y = r.1.as_f32();
+                    let w = r.2.as_f32();
+                    let h = r.3.as_f32();
+                    if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() {
+                        self.pending_rect = Some(self.transformed_rect_bbox(x, y, x + w, y + h));
+                    }
+                }
+                TypedInstruction::FillPathNonZero(_)
+                | TypedInstruction::FillPathNonZeroCompatibility(_)
+                | TypedInstruction::FillPathEvenOdd(_)
+                | TypedInstruction::FillAndStrokeNonZero(_)
+                | TypedInstruction::FillAndStrokeEvenOdd(_)
+                | TypedInstruction::CloseFillAndStrokeNonZero(_)
+                | TypedInstruction::CloseFillAndStrokeEvenOdd(_) => {
+                    self.flush_pending_fill();
+                }
+                TypedInstruction::EndPath(_) => {
+                    self.pending_rect = None;
+                }
+                TypedInstruction::StrokePath(_) => {
+                    self.pending_rect = None;
+                    overbar = line;
+                }
+                TypedInstruction::ColorSpaceNonStroke(cs) => {
+                    self.state.fill_cs = PdfColorSpace::from_name(cs.0.as_str());
+                    self.state.fill_color = PdfColor::NonWhite;
+                }
+                TypedInstruction::ColorSpaceStroke(cs) => {
+                    self.state.stroke_cs = PdfColorSpace::from_name(cs.0.as_str());
+                    self.state.stroke_color = PdfColor::NonWhite;
+                }
+                TypedInstruction::NonStrokeColorDeviceGray(g) => {
+                    self.state.fill_cs = PdfColorSpace::DeviceGray;
+                    let v = g.0.as_f32();
+                    self.state.fill_color = if v.is_finite() {
+                        PdfColor::Gray(v)
+                    } else {
+                        PdfColor::NonWhite
+                    };
+                }
+                TypedInstruction::StrokeColorDeviceGray(g) => {
+                    self.state.stroke_cs = PdfColorSpace::DeviceGray;
+                    let v = g.0.as_f32();
+                    self.state.stroke_color = if v.is_finite() {
+                        PdfColor::Gray(v)
+                    } else {
+                        PdfColor::NonWhite
+                    };
+                }
+                TypedInstruction::NonStrokeColorDeviceRgb(rgb) => {
+                    self.state.fill_cs = PdfColorSpace::DeviceRgb;
+                    self.state.fill_color = PdfColor::from_components(
+                        PdfColorSpace::DeviceRgb,
+                        &[rgb.0.as_f32(), rgb.1.as_f32(), rgb.2.as_f32()],
+                    );
+                }
+                TypedInstruction::StrokeColorDeviceRgb(rgb) => {
+                    self.state.stroke_cs = PdfColorSpace::DeviceRgb;
+                    self.state.stroke_color = PdfColor::from_components(
+                        PdfColorSpace::DeviceRgb,
+                        &[rgb.0.as_f32(), rgb.1.as_f32(), rgb.2.as_f32()],
+                    );
+                }
+                TypedInstruction::NonStrokeColorCmyk(cmyk) => {
+                    self.state.fill_cs = PdfColorSpace::DeviceCmyk;
+                    self.state.fill_color = PdfColor::from_components(
+                        PdfColorSpace::DeviceCmyk,
+                        &[
+                            cmyk.0.as_f32(),
+                            cmyk.1.as_f32(),
+                            cmyk.2.as_f32(),
+                            cmyk.3.as_f32(),
+                        ],
+                    );
+                }
+                TypedInstruction::StrokeColorCmyk(cmyk) => {
+                    self.state.stroke_cs = PdfColorSpace::DeviceCmyk;
+                    self.state.stroke_color = PdfColor::from_components(
+                        PdfColorSpace::DeviceCmyk,
+                        &[
+                            cmyk.0.as_f32(),
+                            cmyk.1.as_f32(),
+                            cmyk.2.as_f32(),
+                            cmyk.3.as_f32(),
+                        ],
+                    );
+                }
+                TypedInstruction::NonStrokeColor(sc) => {
+                    let vals: Vec<f32> = sc.0.iter().map(|n| n.as_f32()).collect();
+                    self.state.fill_color = PdfColor::from_components(self.state.fill_cs, &vals);
+                }
+                TypedInstruction::NonStrokeColorNamed(scn) => {
+                    if scn.1.is_some() {
+                        self.state.fill_color = PdfColor::NonWhite;
+                    } else {
+                        let vals: Vec<f32> = scn.0.iter().map(|n| n.as_f32()).collect();
+                        self.state.fill_color =
+                            PdfColor::from_components(self.state.fill_cs, &vals);
+                    }
+                }
+                TypedInstruction::StrokeColor(sc) => {
+                    let vals: Vec<f32> = sc.0.iter().map(|n| n.as_f32()).collect();
+                    self.state.stroke_color =
+                        PdfColor::from_components(self.state.stroke_cs, &vals);
+                }
+                TypedInstruction::StrokeColorNamed(scn) => {
+                    if scn.1.is_some() {
+                        self.state.stroke_color = PdfColor::NonWhite;
+                    } else {
+                        let vals: Vec<f32> = scn.0.iter().map(|n| n.as_f32()).collect();
+                        self.state.stroke_color =
+                            PdfColor::from_components(self.state.stroke_cs, &vals);
+                    }
+                }
+                TypedInstruction::SetGraphicsState(gs) => {
+                    if let Some(gs_dict) = resources.get_ext_g_state(gs.0) {
+                        if let Some(ca) = gs_dict.get::<f32>(b"ca").filter(|v| v.is_finite()) {
+                            self.state.fill_alpha = ca.clamp(0.0, 1.0);
+                        }
+                        if let Some(ca_stroke) = gs_dict.get::<f32>(b"CA").filter(|v| v.is_finite())
+                        {
+                            self.state.stroke_alpha = ca_stroke.clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                TypedInstruction::InlineImage(_) => {
+                    self.record_raster_unit_square();
+                }
                 TypedInstruction::SaveState(_) => {
                     self.state_stack.push(self.state.clone());
                 }
@@ -2251,8 +2744,17 @@ impl<'a> PageTextExtractor<'a> {
                 }
                 TypedInstruction::HorizontalScaling(tz) => {
                     let v = tz.0.as_f32() / 100.0;
-                    if v.is_finite() && v.abs() > 0.01 {
+                    if v.is_finite() {
                         self.state.horiz_scaling = v;
+                    }
+                }
+                TypedInstruction::TextRenderingMode(tr) => {
+                    let v = tr.0.as_f32();
+                    if v.is_finite() {
+                        let mode = v.round() as i32;
+                        if (0..=7).contains(&mode) {
+                            self.state.text_render_mode = mode;
+                        }
                     }
                 }
                 TypedInstruction::TextRise(ts) => {
@@ -2339,11 +2841,12 @@ impl<'a> PageTextExtractor<'a> {
                 }
                 TypedInstruction::XObject(xobj) => {
                     if let Some(stream) = resources.get_x_object(xobj.0) {
-                        let is_form = stream
-                            .dict()
-                            .get::<Name<'_>>(keys::SUBTYPE)
-                            .is_some_and(|n| n.as_str() == "Form");
-                        if is_form {
+                        let subtype = stream.dict().get::<Name<'_>>(keys::SUBTYPE);
+                        let is_form = subtype.as_ref().is_some_and(|n| n.as_str() == "Form");
+                        let is_image = subtype.as_ref().is_some_and(|n| n.as_str() == "Image");
+                        if is_image {
+                            self.record_raster_unit_square();
+                        } else if is_form {
                             let form_id = stream.dict().obj_id();
                             if let Some(id) = form_id {
                                 if !self.visited_forms.insert(id) {

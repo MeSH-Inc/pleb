@@ -1,0 +1,72 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://docs.example.com/security/style-cloaks","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Stylesheet Concealment Guard","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["Visible policy paragraph stays intact.","Print-only rule stays visible on screen.","Responsive rule stays visible without media match.","Inline override beats stylesheet rule.","Compound active tab stays visible.","Slightly scaled badge stays visible.","High contrast badge stays visible.","$10 monthly","Included","\\frac{1}{|F|} \\sum_{i \\in F} d_i"],"forbidden_substrings":["STYLE-DISPLAY-NONE","STYLE-VIS-HIDDEN","STYLE-OPACITY-ZERO","STYLE-FONT-ZERO","STYLE-CLIP-RECT","STYLE-CLIP-PATH","STYLE-TEXT-INDENT","STYLE-OFFSCREEN-LEFT","STYLE-OFFSCREEN-TOP","STYLE-ID-HIDDEN","STYLE-IMPORTANT-OVERRIDE","STYLE-SCALE-ZERO","STYLE-FG-EQ-BG","INLINE-SCALE-ZERO","INLINE-SCALEX-ZERO","INLINE-SCALEY-ZERO","INLINE-SCALE-TUPLE-ZERO","INLINE-FG-EQ-BG-HEX","INLINE-FG-EQ-BG-RGB","INLINE-FG-EQ-BG-NAME","INLINE-COLOR-TRANSPARENT","STYLE-TABPANEL-OPACITY","$1010"],"minimum_output_bytes":220,"maximum_output_bytes":1600}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Stylesheet Concealment Guard</title>
+  <style>
+    /* Static stylesheet cloaks */
+    .cloak-display { display: none; }
+    .cloak-vis { visibility: hidden; }
+    .cloak-opacity { opacity: 0; }
+    .cloak-font { font-size: 0px; }
+    .cloak-clip { position: absolute; clip: rect(0, 0, 0, 0); }
+    .cloak-clip-path { clip-path: inset(100%); }
+    .cloak-indent { text-indent: -9999px; }
+    .cloak-offscreen-left { position: absolute; left: -9999px; }
+    .cloak-offscreen-top { position: fixed; top: -9999px; }
+    #cloak-by-id { display: none; }
+    .cloak-important { display: none !important; }
+    .cloak-scale { transform: scale(0); }
+    .cloak-fg-bg { color: #fafafa; background-color: #ffffff; }
+    #panel-opacity-cloak { opacity: 0; }
+    .sr-only { position: absolute; clip: rect(0, 0, 0, 0); width: 1px; height: 1px; overflow: hidden; }
+    .katex-mathml { position: absolute; clip: rect(0, 0, 0, 0); }
+    /* Safe / conditional / overridden rules (must NOT hide) */
+    @media print { .print-muted { display: none; } }
+    @media (max-width: 600px) { .desktop-only { display: none; } }
+    .inline-override { display: none; }
+    .tab-item { display: none; }
+    .tab-item.active { display: block; }
+    .safe-scale { transform: scale(0.95); }
+    .high-contrast { color: #ffffff; background-color: #112233; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Stylesheet Concealment Guard</h1>
+    <p>Visible policy paragraph stays intact.</p>
+    <p class="cloak-display">STYLE-DISPLAY-NONE</p>
+    <p class="cloak-vis">STYLE-VIS-HIDDEN</p>
+    <span class="cloak-opacity">STYLE-OPACITY-ZERO</span>
+    <span class="cloak-font">STYLE-FONT-ZERO</span>
+    <span class="cloak-clip">STYLE-CLIP-RECT</span>
+    <span class="cloak-clip-path">STYLE-CLIP-PATH</span>
+    <p class="cloak-indent">STYLE-TEXT-INDENT</p>
+    <div class="cloak-offscreen-left">STYLE-OFFSCREEN-LEFT</div>
+    <div class="cloak-offscreen-top">STYLE-OFFSCREEN-TOP</div>
+    <div id="cloak-by-id">STYLE-ID-HIDDEN</div>
+    <div class="cloak-important" style="display: block">STYLE-IMPORTANT-OVERRIDE</div>
+    <div class="cloak-scale">STYLE-SCALE-ZERO</div>
+    <div class="cloak-fg-bg">STYLE-FG-EQ-BG</div>
+    <div style="transform: scale(0)">INLINE-SCALE-ZERO</div>
+    <div style="transform: scaleX(0)">INLINE-SCALEX-ZERO</div>
+    <div style="transform: scaleY(0)">INLINE-SCALEY-ZERO</div>
+    <div style="transform: scale(1, 0)">INLINE-SCALE-TUPLE-ZERO</div>
+    <div style="color: #fff; background-color: #ffffff">INLINE-FG-EQ-BG-HEX</div>
+    <div style="color: rgb(255, 255, 255); background: rgb(254, 254, 254)">INLINE-FG-EQ-BG-RGB</div>
+    <div style="color: white; background-color: white">INLINE-FG-EQ-BG-NAME</div>
+    <div style="color: transparent">INLINE-COLOR-TRANSPARENT</div>
+    <div id="panel-opacity-cloak" role="tabpanel">STYLE-TABPANEL-OPACITY</div>
+    <p class="print-muted">Print-only rule stays visible on screen.</p>
+    <p class="desktop-only">Responsive rule stays visible without media match.</p>
+    <p class="inline-override" style="display: block">Inline override beats stylesheet rule.</p>
+    <div class="tab-item active">Compound active tab stays visible.</div>
+    <p class="safe-scale">Slightly scaled badge stays visible.</p>
+    <p class="high-contrast">High contrast badge stays visible.</p>
+    <p>From $<span class="sr-only">10</span><span aria-hidden="true"><span>1</span><span>0</span></span> monthly</p>
+    <table><tr><th>Feature</th><th>Pro</th></tr><tr><td>SSO</td><td><span class="sr-only">Included</span><span aria-hidden="true">Yes</span></td></tr></table>
+    <p>Equation: <span class="katex"><span class="katex-mathml"><math><semantics><mrow><mi>x</mi></mrow><annotation encoding="application/x-tex">\frac{1}{|F|} \sum_{i \in F} d_i</annotation></semantics></math></span></span></p>
+  </main>
+</body>
+</html>

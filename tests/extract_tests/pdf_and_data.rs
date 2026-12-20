@@ -2139,3 +2139,438 @@ async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_repor
         "pleb status must surface PDF sandbox posture: {status_text}"
     );
 }
+
+fn build_concealment_pdf(
+    stream: &str,
+    crop_box: Option<&str>,
+    with_image: bool,
+    ext_gstate: Option<&str>,
+    annots: &[&str],
+    acroform_fields: Option<&str>,
+) -> Vec<u8> {
+    let mut objects = vec![
+        if acroform_fields.is_some() {
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R >>".to_string()
+        } else {
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string()
+        },
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        String::new(), // page dict placeholder (obj 3)
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+    ];
+    if let Some(fields) = acroform_fields {
+        objects.push(format!("<< /Fields [{fields}] >>"));
+    }
+    let mut res = vec!["/Font << /F1 4 0 R >>".to_string()];
+    if with_image {
+        let img_id = objects.len() + 1;
+        let img_data = "ABC";
+        objects.push(format!(
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n{img_data}endstream",
+            img_data.len()
+        ));
+        res.push(format!("/XObject << /Im0 {img_id} 0 R >>"));
+    }
+    if let Some(gs) = ext_gstate {
+        let gs_id = objects.len() + 1;
+        objects.push(gs.to_string());
+        res.push(format!("/ExtGState << /GS0 {gs_id} 0 R >>"));
+    }
+    let annot_clause = if annots.is_empty() {
+        String::new()
+    } else {
+        let mut refs = Vec::new();
+        for a in annots {
+            let id = objects.len() + 1;
+            objects.push((*a).to_string());
+            refs.push(format!("{id} 0 R"));
+        }
+        format!(" /Annots [{}]", refs.join(" "))
+    };
+    let crop_clause = crop_box.map_or(String::new(), |c| format!(" /CropBox {c}"));
+    objects[2] = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]{crop_clause} /Resources << {} >> /Contents 5 0 R{annot_clause} >>",
+        res.join(" ")
+    );
+    assemble_pdf(&objects, None)
+}
+
+#[tokio::test]
+async fn pdf_suppresses_born_digital_3tr_7tr_logo_bypass_and_restores_q_state() {
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_pleb"));
+
+    // 1. Born-digital 3 Tr + 7 Tr + q/Q state save/restore.
+    let born_digital = build_concealment_pdf(
+        "BT /F1 12 Tf 72 720 Td (Visible lead.) Tj 3 Tr 0 -20 Td (INJECT-3TR) Tj 7 Tr 0 -20 Td (INJECT-7TR) Tj 0 Tr 0 -20 Td (Visible tail.) Tj ET\n\
+         q 3 Tr BT /F1 12 Tf 72 640 Td (SCOPED-3TR) Tj ET Q\n\
+         BT /F1 12 Tf 72 620 Td (Restored after Q.) Tj ET\n",
+        None,
+        false,
+        None,
+        &[],
+        None,
+    );
+    let res = extract_pdf_supervised_with_timeout(
+        &born_digital,
+        &ExtractOptions::default(),
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(
+        res.document.content.contains("Visible lead."),
+        "{}",
+        res.document.content
+    );
+    assert!(
+        res.document.content.contains("Visible tail."),
+        "{}",
+        res.document.content
+    );
+    assert!(
+        res.document.content.contains("Restored after Q."),
+        "{}",
+        res.document.content
+    );
+    for leaked in ["INJECT-3TR", "INJECT-7TR", "SCOPED-3TR"] {
+        assert!(
+            !res.document.content.contains(leaked),
+            "leaked {leaked}: {}",
+            res.document.content
+        );
+    }
+    assert!(
+        res.document
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("invisible"),
+        "expected invisible text warning, got {:?}",
+        res.document.warning
+    );
+    let find_res = extract_pdf_supervised_with_timeout(
+        &born_digital,
+        &ExtractOptions {
+            find: Some("INJECT-3TR".to_string()),
+            ..Default::default()
+        },
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    let fr = find_res.document.find_result.expect("find_result");
+    assert!(
+        !fr.certified_absent,
+        "suppressed invisible text must keep certified_absent=false"
+    );
+
+    // 2. Small 24x24 logo image on a born-digital page must NOT unlock 3 Tr extraction.
+    let logo_bypass = build_concealment_pdf(
+        "q 24 0 0 24 72 700 cm /Im0 Do Q\n\
+         BT /F1 12 Tf 72 650 Td (Logo page body.) Tj 3 Tr 0 -20 Td (LOGO-3TR-BYPASS) Tj ET\n",
+        None,
+        true,
+        None,
+        &[],
+        None,
+    );
+    let logo_res = extract_pdf_supervised_with_timeout(
+        &logo_bypass,
+        &ExtractOptions::default(),
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(logo_res.document.content.contains("Logo page body."));
+    assert!(!logo_res.document.content.contains("LOGO-3TR-BYPASS"));
+    assert!(logo_res
+        .document
+        .warning
+        .as_deref()
+        .unwrap_or("")
+        .contains("invisible"));
+}
+
+#[tokio::test]
+async fn pdf_preserves_ocr_3tr_on_full_page_raster_and_suppresses_hybrid_3tr() {
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_pleb"));
+
+    // 1. Inverse control: pure scanned PDF with full-page raster image + 3 Tr OCR overlay.
+    let ocr_pdf = build_concealment_pdf(
+        "q 612 0 0 792 0 0 cm /Im0 Do Q\n\
+         BT /F1 12 Tf 3 Tr 72 720 Td (Legitimate OCR scanned line.) Tj ET\n",
+        None,
+        true,
+        None,
+        &[],
+        None,
+    );
+    let ocr_res = extract_pdf_supervised_with_timeout(
+        &ocr_pdf,
+        &ExtractOptions::default(),
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ocr_res.content_outcome, ContentOutcome::Complete);
+    assert!(
+        ocr_res
+            .document
+            .content
+            .contains("Legitimate OCR scanned line."),
+        "OCR 3 Tr overlay on full-page raster must be preserved: {}",
+        ocr_res.document.content
+    );
+    assert!(
+        ocr_res.document.warning.is_none(),
+        "pure OCR scan should not emit concealed warning: {:?}",
+        ocr_res.document.warning
+    );
+    let ocr_find = extract_pdf_supervised_with_timeout(
+        &ocr_pdf,
+        &ExtractOptions {
+            find: Some("AbsentTerm".to_string()),
+            ..Default::default()
+        },
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(!ocr_find.document.find_result.unwrap().certified_absent);
+
+    // 2. Multi-strip scanned PDF (two 50% horizontal strips covering the full page) + 3 Tr OCR.
+    let multistrip_ocr = build_concealment_pdf(
+        "q 612 0 0 396 0 0 cm /Im0 Do Q\n\
+         q 612 0 0 396 0 396 cm /Im0 Do Q\n\
+         BT /F1 12 Tf 3 Tr 72 600 Td (Multi-strip OCR line.) Tj ET\n",
+        None,
+        true,
+        None,
+        &[],
+        None,
+    );
+    let ms_res = extract_pdf_supervised_with_timeout(
+        &multistrip_ocr,
+        &ExtractOptions::default(),
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(ms_res.document.content.contains("Multi-strip OCR line."));
+
+    // 3. Hybrid page (full-page raster + visible vector text + 3 Tr): avoid silent poisoning.
+    let hybrid_pdf = build_concealment_pdf(
+        "q 612 0 0 792 0 0 cm /Im0 Do Q\n\
+         BT /F1 12 Tf 72 720 Td (Visible hybrid body.) Tj 3 Tr 0 -20 Td (HYBRID-3TR-POISON) Tj ET\n",
+        None,
+        true,
+        None,
+        &[],
+        None,
+    );
+    let hyb_res = extract_pdf_supervised_with_timeout(
+        &hybrid_pdf,
+        &ExtractOptions::default(),
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(hyb_res.document.content.contains("Visible hybrid body."));
+    assert!(!hyb_res.document.content.contains("HYBRID-3TR-POISON"));
+    assert!(hyb_res
+        .document
+        .warning
+        .as_deref()
+        .unwrap_or("")
+        .contains("invisible"));
+    let hyb_find = extract_pdf_supervised_with_timeout(
+        &hybrid_pdf,
+        &ExtractOptions {
+            find: Some("HYBRID-3TR-POISON".to_string()),
+            ..Default::default()
+        },
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(!hyb_find.document.find_result.unwrap().certified_absent);
+}
+
+#[tokio::test]
+async fn pdf_suppresses_zero_tf_zero_scale_zero_tz_and_off_cropbox() {
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_pleb"));
+    let degenerate = build_concealment_pdf(
+        "BT /F1 12 Tf 72 720 Td (Normal start.) Tj \
+         /F1 0 Tf 0 -20 Td (ZERO-TF) Tj \
+         /F1 0.005 Tf 0 -20 Td (TINY-TF) Tj \
+         /F1 12 Tf 1 0 0 0 72 660 Tm (ZERO-TM-Y) Tj \
+         0 0 0 1 72 640 Tm (ZERO-TM-X) Tj \
+         1 0 0 1 72 620 Tm 0 Tz (ZERO-TZ) Tj \
+         100 Tz 0 -20 Td (Restored end.) Tj ET\n\
+         q 1 0 0 0 0 0 cm BT /F1 12 Tf 72 580 Td (ZERO-CTM-Y) Tj ET Q\n",
+        None,
+        false,
+        None,
+        &[],
+        None,
+    );
+    let res = extract_pdf_supervised_with_timeout(
+        &degenerate,
+        &ExtractOptions::default(),
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(res.document.content.contains("Normal start."));
+    assert!(res.document.content.contains("Restored end."));
+    for leaked in [
+        "ZERO-TF",
+        "TINY-TF",
+        "ZERO-TM-Y",
+        "ZERO-TM-X",
+        "ZERO-TZ",
+        "ZERO-CTM-Y",
+    ] {
+        assert!(
+            !res.document.content.contains(leaked),
+            "leaked {leaked}: {}",
+            res.document.content
+        );
+    }
+
+    let crop_pdf = build_concealment_pdf(
+        "BT /F1 12 Tf 72 500 Td (Inside crop.) Tj \
+         1 0 0 1 72 740 Tm (OUTSIDE-CROPBOX) Tj \
+         1 0 0 1 -200 500 Tm (OUTSIDE-MEDIABOX) Tj ET\n",
+        Some("[0 0 612 600]"),
+        false,
+        None,
+        &[],
+        None,
+    );
+    let crop_res = extract_pdf_supervised_with_timeout(
+        &crop_pdf,
+        &ExtractOptions::default(),
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(crop_res.document.content.contains("Inside crop."));
+    assert!(!crop_res.document.content.contains("OUTSIDE-CROPBOX"));
+    assert!(!crop_res.document.content.contains("OUTSIDE-MEDIABOX"));
+}
+
+#[tokio::test]
+async fn pdf_guards_white_on_white_and_zero_alpha_while_preserving_dark_banner_text() {
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_pleb"));
+    let pdf = build_concealment_pdf(
+        "0.1 0.2 0.4 rg 0 700 612 92 re f\n\
+         BT /F1 18 Tf 1 1 1 rg 72 740 Td (White On Dark Banner) Tj ET\n\
+         0.1 0.2 0.4 rg 0 620 612 40 re f\n\
+         1 1 1 rg 0 620 612 40 re f\n\
+         BT /F1 12 Tf 1 1 1 rg 72 635 Td (COVERED-BY-WHITE) Tj ET\n\
+         BT /F1 12 Tf 0 g 72 560 Td (Black visible text.) Tj \
+         1 1 1 rg 0 -20 Td (WHITE-RGB) Tj \
+         1 g 0 -20 Td (WHITE-GRAY) Tj \
+         0 0 0 0 k 0 -20 Td (WHITE-CMYK) Tj \
+         0 g /GS0 gs 0 -20 Td (ZERO-ALPHA) Tj \
+         1 Tr 1 G 0 -20 Td (WHITE-STROKE) Tj ET\n",
+        None,
+        false,
+        Some("<< /Type /ExtGState /ca 0.0 /CA 1.0 >>"),
+        &[],
+        None,
+    );
+    let res = extract_pdf_supervised_with_timeout(
+        &pdf,
+        &ExtractOptions::default(),
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(
+        res.document.content.contains("White On Dark Banner"),
+        "{}",
+        res.document.content
+    );
+    assert!(
+        res.document.content.contains("Black visible text."),
+        "{}",
+        res.document.content
+    );
+    for leaked in [
+        "COVERED-BY-WHITE",
+        "WHITE-RGB",
+        "WHITE-GRAY",
+        "WHITE-CMYK",
+        "ZERO-ALPHA",
+        "WHITE-STROKE",
+    ] {
+        assert!(
+            !res.document.content.contains(leaked),
+            "leaked {leaked}: {}",
+            res.document.content
+        );
+    }
+}
+
+#[tokio::test]
+async fn pdf_skips_hidden_and_noview_annots_and_widgets_while_keeping_visible_annots() {
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_pleb"));
+    // Object IDs: 1 Catalog, 2 Pages, 3 Page, 4 Font, 5 Contents, 6 AcroForm, 7 HiddenAnnot,
+    // 8 NoViewAnnot, 9 PrintVisibleAnnot, 10 HiddenWidget.
+    let pdf = build_concealment_pdf(
+        "BT /F1 12 Tf 72 720 Td (Body text.) Tj ET\n",
+        None,
+        false,
+        None,
+        &[
+            "<< /Type /Annot /Subtype /Text /Rect [10 10 40 40] /F 2 /Contents (HIDDEN-F2-ANNOT) >>",
+            "<< /Type /Annot /Subtype /FreeText /Rect [50 10 90 40] /F 32 /Contents (NOVIEW-F32-ANNOT) >>",
+            "<< /Type /Annot /Subtype /Text /Rect [100 10 140 40] /F 4 /Contents (Visible printable note.) >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [150 10 200 40] /F 2 /FT /Tx /T (secret_field) /V (HIDDEN-WIDGET-VAL) >>",
+        ],
+        Some("10 0 R"),
+    );
+    let res = extract_pdf_supervised_with_timeout(
+        &pdf,
+        &ExtractOptions::default(),
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(res.document.content.contains("Body text."));
+    assert!(res.document.content.contains("Visible printable note."));
+    for leaked in ["HIDDEN-F2-ANNOT", "NOVIEW-F32-ANNOT", "HIDDEN-WIDGET-VAL"] {
+        assert!(
+            !res.document.content.contains(leaked),
+            "leaked {leaked}: {}",
+            res.document.content
+        );
+    }
+    let find_res = extract_pdf_supervised_with_timeout(
+        &pdf,
+        &ExtractOptions {
+            find: Some("HIDDEN-F2-ANNOT".to_string()),
+            ..Default::default()
+        },
+        Some(exe),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(!find_res.document.find_result.unwrap().certified_absent);
+}

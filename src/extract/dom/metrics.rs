@@ -606,62 +606,766 @@ fn zero_height(style: &str, mut zero: [bool; 2]) -> bool {
 }
 
 pub(super) fn style_visibility(style: &str, inherit_font: bool) -> ElementVisibility {
-    let (mut overflow_hidden, mut zero_box, mut positioned, mut offscreen) =
-        (false, false, false, false);
-    let mut saw_structural = false;
+    let mut state = CssDeclState::default();
+    state.apply_inline(style);
+    state.visibility(inherit_font)
+}
 
-    for decl in style.split(';') {
-        let Some((prop, raw)) = decl.split_once(':') else {
-            continue;
-        };
-        let (prop, trimmed) = (prop.trim(), raw.trim());
-        let (val, _) = css_priority(trimmed);
-        let zero_clip = prop.eq_ignore_ascii_case("clip")
-            && strip_prefix_ci(val, "rect(")
-                .and_then(|s| s.strip_suffix(')'))
-                .is_some_and(|inner| {
-                    let mut n = 0usize;
-                    inner
-                        .split(|c: char| c == ',' || c.is_ascii_whitespace())
-                        .filter(|s| !s.is_empty())
-                        .all(|p| {
-                            n += 1;
-                            parse_css_zero(p)
-                        })
-                        && n == 4
-                });
-        if ((prop.eq_ignore_ascii_case("opacity")
-            || (!inherit_font && prop.eq_ignore_ascii_case("font-size")))
-            && parse_css_zero(val))
-            || (prop.eq_ignore_ascii_case("text-indent") && is_offscreen_px(val))
-            || zero_clip
-            || (prop.eq_ignore_ascii_case("clip-path")
-                && ["inset(50%", "inset(100%", "circle(0"]
-                    .iter()
-                    .any(|p| strip_prefix_ci(val, p).is_some()))
-        {
-            return ElementVisibility::HardExcluded;
-        }
-        if (prop.eq_ignore_ascii_case("display") && val.eq_ignore_ascii_case("none"))
-            || (prop.eq_ignore_ascii_case("visibility") && eq_any_ci(val, &["hidden", "collapse"]))
-        {
-            saw_structural = true;
-        }
-        overflow_hidden |= eq_any_ci(prop, &["overflow", "overflow-x", "overflow-y"])
-            && val.eq_ignore_ascii_case("hidden");
-        zero_box |= eq_any_ci(prop, &["width", "max-width"]) && parse_css_zero(val);
+const MAX_STYLE_TOTAL_BYTES: usize = 128 * 1024;
+const MAX_STYLE_RULES: usize = 512;
+const MAX_STYLE_SELECTORS_PER_RULE: usize = 16;
+const MAX_STYLE_DECL_BYTES: usize = 4096;
 
-        positioned |=
-            prop.eq_ignore_ascii_case("position") && eq_any_ci(val, &["absolute", "fixed"]);
-        offscreen |= eq_any_ci(prop, &["left", "top"]) && is_offscreen_px(val);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CssColor {
+    r: u8,
+    g: u8,
+    b: u8,
+    a_milli: u16, // 0..=1000
+}
+
+impl CssColor {
+    const fn rgba(r: u8, g: u8, b: u8, a_milli: u16) -> Self {
+        Self { r, g, b, a_milli }
     }
 
-    if (overflow_hidden && zero_box) || (positioned && offscreen) {
-        ElementVisibility::HardExcluded
-    } else if saw_structural || (overflow_hidden && zero_height(style, [false; 2])) {
-        ElementVisibility::StructuralDisclosureHidden
+    fn is_opaque(self) -> bool {
+        self.a_milli >= 990
+    }
+
+    fn is_transparent(self) -> bool {
+        self.a_milli <= 10
+    }
+
+    fn visually_matches(self, other: Self) -> bool {
+        self.is_opaque()
+            && other.is_opaque()
+            && self.r.abs_diff(other.r) <= 8
+            && self.g.abs_diff(other.g) <= 8
+            && self.b.abs_diff(other.b) <= 8
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_css_channel(tok: &str) -> Option<u8> {
+    let t = tok.trim();
+    if let Some(pct) = t.strip_suffix('%') {
+        let v = pct.trim().parse::<f32>().ok()?;
+        v.is_finite()
+            .then(|| ((v / 100.0).clamp(0.0, 1.0) * 255.0).round() as u8)
     } else {
-        ElementVisibility::Visible
+        let v = t.parse::<f32>().ok()?;
+        v.is_finite().then(|| v.clamp(0.0, 255.0).round() as u8)
+    }
+}
+
+fn parse_css_alpha(tok: &str) -> Option<u16> {
+    let t = tok.trim();
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f32>().ok()? / 100.0
+    } else {
+        t.parse::<f32>().ok()?
+    };
+    v.is_finite()
+        .then(|| (v.clamp(0.0, 1.0) * 1000.0).round() as u16)
+}
+
+fn parse_css_color(raw: &str) -> Option<CssColor> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        let b = hex.as_bytes();
+        return match b.len() {
+            3 => {
+                let r = hex_nibble(b[0])? * 17;
+                let g = hex_nibble(b[1])? * 17;
+                let bl = hex_nibble(b[2])? * 17;
+                Some(CssColor::rgba(r, g, bl, 1000))
+            }
+            4 => {
+                let r = hex_nibble(b[0])? * 17;
+                let g = hex_nibble(b[1])? * 17;
+                let bl = hex_nibble(b[2])? * 17;
+                let a = ((hex_nibble(b[3])? * 17) as f32 / 255.0 * 1000.0).round() as u16;
+                Some(CssColor::rgba(r, g, bl, a))
+            }
+            6 => {
+                let r = hex_nibble(b[0])? * 16 + hex_nibble(b[1])?;
+                let g = hex_nibble(b[2])? * 16 + hex_nibble(b[3])?;
+                let bl = hex_nibble(b[4])? * 16 + hex_nibble(b[5])?;
+                Some(CssColor::rgba(r, g, bl, 1000))
+            }
+            8 => {
+                let r = hex_nibble(b[0])? * 16 + hex_nibble(b[1])?;
+                let g = hex_nibble(b[2])? * 16 + hex_nibble(b[3])?;
+                let bl = hex_nibble(b[4])? * 16 + hex_nibble(b[5])?;
+                let a = ((hex_nibble(b[6])? * 16 + hex_nibble(b[7])?) as f32 / 255.0 * 1000.0)
+                    .round() as u16;
+                Some(CssColor::rgba(r, g, bl, a))
+            }
+            _ => None,
+        };
+    }
+    if let Some(inner) = strip_prefix_ci(s, "rgb(")
+        .or_else(|| strip_prefix_ci(s, "rgba("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let (rgb_part, slash_alpha) = match inner.split_once('/') {
+            Some((l, r)) => (l, Some(r)),
+            None => (inner, None),
+        };
+        let parts: Vec<&str> = if rgb_part.contains(',') {
+            rgb_part.split(',').collect()
+        } else {
+            rgb_part.split_ascii_whitespace().collect()
+        };
+        if parts.len() < 3 || parts.len() > 4 {
+            return None;
+        }
+        let r = parse_css_channel(parts[0])?;
+        let g = parse_css_channel(parts[1])?;
+        let bl = parse_css_channel(parts[2])?;
+        let a = if let Some(alpha_tok) = slash_alpha.or_else(|| parts.get(3).copied()) {
+            parse_css_alpha(alpha_tok)?
+        } else {
+            1000
+        };
+        return Some(CssColor::rgba(r, g, bl, a));
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "transparent" => Some(CssColor::rgba(0, 0, 0, 0)),
+        "white" | "ivory" | "snow" | "ghostwhite" => Some(CssColor::rgba(255, 255, 255, 1000)),
+        "whitesmoke" => Some(CssColor::rgba(245, 245, 245, 1000)),
+        "black" => Some(CssColor::rgba(0, 0, 0, 1000)),
+        "red" => Some(CssColor::rgba(255, 0, 0, 1000)),
+        "green" => Some(CssColor::rgba(0, 128, 0, 1000)),
+        "lime" => Some(CssColor::rgba(0, 255, 0, 1000)),
+        "blue" => Some(CssColor::rgba(0, 0, 255, 1000)),
+        "navy" => Some(CssColor::rgba(0, 0, 128, 1000)),
+        "yellow" => Some(CssColor::rgba(255, 255, 0, 1000)),
+        "cyan" | "aqua" => Some(CssColor::rgba(0, 255, 255, 1000)),
+        "magenta" | "fuchsia" => Some(CssColor::rgba(255, 0, 255, 1000)),
+        "gray" | "grey" => Some(CssColor::rgba(128, 128, 128, 1000)),
+        "silver" => Some(CssColor::rgba(192, 192, 192, 1000)),
+        "lightgray" | "lightgrey" => Some(CssColor::rgba(211, 211, 211, 1000)),
+        "darkgray" | "darkgrey" => Some(CssColor::rgba(169, 169, 169, 1000)),
+        "dimgray" | "dimgrey" => Some(CssColor::rgba(105, 105, 105, 1000)),
+        "gainsboro" => Some(CssColor::rgba(220, 220, 220, 1000)),
+        "maroon" => Some(CssColor::rgba(128, 0, 0, 1000)),
+        "olive" => Some(CssColor::rgba(128, 128, 0, 1000)),
+        "purple" => Some(CssColor::rgba(128, 0, 128, 1000)),
+        "teal" => Some(CssColor::rgba(0, 128, 128, 1000)),
+        "orange" => Some(CssColor::rgba(255, 165, 0, 1000)),
+        "beige" => Some(CssColor::rgba(245, 245, 220, 1000)),
+        "linen" => Some(CssColor::rgba(250, 240, 230, 1000)),
+        "aliceblue" => Some(CssColor::rgba(240, 248, 255, 1000)),
+        _ => None,
+    }
+}
+
+fn parse_transform_hides(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+            i += 1;
+        }
+        let name = &val[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let args_start = i + 1;
+        let mut depth = 1usize;
+        i += 1;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            break;
+        }
+        let args = &val[args_start..i - 1];
+        let parsed: Vec<f32> = args
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .collect();
+        if name.eq_ignore_ascii_case("scale")
+            && (parsed.first().is_some_and(|&x| x == 0.0)
+                || parsed.get(1).is_some_and(|&y| y == 0.0))
+            || (name.eq_ignore_ascii_case("scaleX") || name.eq_ignore_ascii_case("scaleY"))
+                && parsed.first().is_some_and(|&v| v == 0.0)
+            || name.eq_ignore_ascii_case("scale3d")
+                && (parsed.first().is_some_and(|&x| x == 0.0)
+                    || parsed.get(1).is_some_and(|&y| y == 0.0))
+            || name.eq_ignore_ascii_case("matrix")
+                && parsed.len() == 6
+                && ((parsed[0] == 0.0 && parsed[1] == 0.0)
+                    || (parsed[2] == 0.0 && parsed[3] == 0.0))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_zero_clip_rect(val: &str) -> bool {
+    strip_prefix_ci(val, "rect(")
+        .and_then(|s| s.strip_suffix(')'))
+        .is_some_and(|inner| {
+            let mut n = 0usize;
+            inner
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|s| !s.is_empty())
+                .all(|p| {
+                    n += 1;
+                    parse_css_zero(p)
+                })
+                && n == 4
+        })
+}
+
+#[derive(Clone, Copy, Default)]
+struct CssSlot<T> {
+    value: Option<T>,
+    important: bool,
+}
+
+impl<T> CssSlot<T> {
+    fn set(&mut self, value: T, important: bool) {
+        if important || !self.important {
+            self.value = Some(value);
+            self.important = important;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CssDeclState {
+    display_none: CssSlot<bool>,
+    vis_hidden: CssSlot<bool>,
+    opacity_zero: CssSlot<bool>,
+    font_size_zero: CssSlot<bool>,
+    text_indent_offscreen: CssSlot<bool>,
+    clip_zero: CssSlot<bool>,
+    clip_path_zero: CssSlot<bool>,
+    transform_hidden: CssSlot<bool>,
+    overflow_hidden: CssSlot<bool>,
+    overflow_x_hidden: CssSlot<bool>,
+    overflow_y_hidden: CssSlot<bool>,
+    width_zero: CssSlot<bool>,
+    max_width_zero: CssSlot<bool>,
+    height_zero: CssSlot<bool>,
+    max_height_zero: CssSlot<bool>,
+    positioned: CssSlot<bool>,
+    left_offscreen: CssSlot<bool>,
+    top_offscreen: CssSlot<bool>,
+    fg_color: CssSlot<Option<CssColor>>,
+    bg_color: CssSlot<Option<CssColor>>,
+    bg_clip_text: CssSlot<bool>,
+}
+
+impl CssDeclState {
+    fn apply_decl(&mut self, prop: &str, raw_val: &str, force_important: bool) {
+        let (val, val_imp) = css_priority(raw_val);
+        let imp = force_important || val_imp;
+        if prop.eq_ignore_ascii_case("display") {
+            self.display_none.set(val.eq_ignore_ascii_case("none"), imp);
+        } else if prop.eq_ignore_ascii_case("visibility") {
+            self.vis_hidden
+                .set(eq_any_ci(val, &["hidden", "collapse"]), imp);
+        } else if prop.eq_ignore_ascii_case("opacity") {
+            self.opacity_zero.set(parse_css_zero(val), imp);
+        } else if prop.eq_ignore_ascii_case("font-size") {
+            self.font_size_zero.set(parse_css_zero(val), imp);
+        } else if prop.eq_ignore_ascii_case("text-indent") {
+            self.text_indent_offscreen.set(is_offscreen_px(val), imp);
+        } else if prop.eq_ignore_ascii_case("clip") {
+            self.clip_zero.set(is_zero_clip_rect(val), imp);
+        } else if prop.eq_ignore_ascii_case("clip-path") {
+            self.clip_path_zero.set(
+                ["inset(50%", "inset(100%", "circle(0"]
+                    .iter()
+                    .any(|p| strip_prefix_ci(val, p).is_some()),
+                imp,
+            );
+        } else if prop.eq_ignore_ascii_case("transform") {
+            self.transform_hidden.set(parse_transform_hides(val), imp);
+        } else if prop.eq_ignore_ascii_case("overflow") {
+            let h = val.eq_ignore_ascii_case("hidden");
+            self.overflow_hidden.set(h, imp);
+            self.overflow_x_hidden.set(h, imp);
+            self.overflow_y_hidden.set(h, imp);
+        } else if prop.eq_ignore_ascii_case("overflow-x") {
+            self.overflow_x_hidden
+                .set(val.eq_ignore_ascii_case("hidden"), imp);
+        } else if prop.eq_ignore_ascii_case("overflow-y") {
+            self.overflow_y_hidden
+                .set(val.eq_ignore_ascii_case("hidden"), imp);
+        } else if prop.eq_ignore_ascii_case("width") {
+            self.width_zero.set(parse_css_zero(val), imp);
+        } else if prop.eq_ignore_ascii_case("max-width") {
+            self.max_width_zero.set(parse_css_zero(val), imp);
+        } else if prop.eq_ignore_ascii_case("height") {
+            self.height_zero.set(parse_css_zero(val), imp);
+        } else if prop.eq_ignore_ascii_case("max-height") {
+            self.max_height_zero.set(parse_css_zero(val), imp);
+        } else if prop.eq_ignore_ascii_case("position") {
+            self.positioned
+                .set(eq_any_ci(val, &["absolute", "fixed"]), imp);
+        } else if prop.eq_ignore_ascii_case("left") {
+            self.left_offscreen.set(is_offscreen_px(val), imp);
+        } else if prop.eq_ignore_ascii_case("top") {
+            self.top_offscreen.set(is_offscreen_px(val), imp);
+        } else if prop.eq_ignore_ascii_case("color") {
+            self.fg_color.set(parse_css_color(val), imp);
+        } else if prop.eq_ignore_ascii_case("background-color") {
+            self.bg_color.set(parse_css_color(val), imp);
+        } else if prop.eq_ignore_ascii_case("background") {
+            if let Some(c) = parse_css_color(val) {
+                self.bg_color.set(Some(c), imp);
+            } else {
+                // Non-solid background (gradient/image/shorthand) resets known flat color.
+                self.bg_color.set(None, imp);
+            }
+        } else if eq_any_ci(prop, &["background-clip", "-webkit-background-clip"]) {
+            self.bg_clip_text.set(val.eq_ignore_ascii_case("text"), imp);
+        }
+    }
+
+    fn apply_inline(&mut self, style: &str) {
+        for decl in style.split(';') {
+            if let Some((prop, raw)) = decl.split_once(':') {
+                self.apply_decl(prop.trim(), raw.trim(), false);
+            }
+        }
+    }
+
+    fn visibility(self, inherit_font: bool) -> ElementVisibility {
+        let fg = self.fg_color.value.flatten();
+        let bg = self.bg_color.value.flatten();
+        let bg_clip_text = self.bg_clip_text.value.unwrap_or(false);
+        let color_cloaked = fg.is_some_and(|f| {
+            (f.is_transparent() && !bg_clip_text) || bg.is_some_and(|b| f.visually_matches(b))
+        });
+
+        let overflow = self.overflow_hidden.value.unwrap_or(false)
+            || self.overflow_x_hidden.value.unwrap_or(false)
+            || self.overflow_y_hidden.value.unwrap_or(false);
+        let zero_width =
+            self.width_zero.value.unwrap_or(false) || self.max_width_zero.value.unwrap_or(false);
+        let zero_height =
+            self.height_zero.value.unwrap_or(false) || self.max_height_zero.value.unwrap_or(false);
+        let positioned = self.positioned.value.unwrap_or(false);
+        let offscreen =
+            self.left_offscreen.value.unwrap_or(false) || self.top_offscreen.value.unwrap_or(false);
+
+        let hard = self.opacity_zero.value.unwrap_or(false)
+            || (!inherit_font && self.font_size_zero.value.unwrap_or(false))
+            || self.text_indent_offscreen.value.unwrap_or(false)
+            || self.clip_zero.value.unwrap_or(false)
+            || self.clip_path_zero.value.unwrap_or(false)
+            || self.transform_hidden.value.unwrap_or(false)
+            || color_cloaked
+            || (overflow && zero_width)
+            || (positioned && offscreen);
+        if hard {
+            return ElementVisibility::HardExcluded;
+        }
+        let structural = self.display_none.value.unwrap_or(false)
+            || self.vis_hidden.value.unwrap_or(false)
+            || (overflow && zero_height);
+        if structural {
+            ElementVisibility::StructuralDisclosureHidden
+        } else {
+            ElementVisibility::Visible
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SimpleSelector {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+    specificity: (u16, u16, u16),
+}
+
+impl SimpleSelector {
+    fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty()
+            || s.bytes().any(|b| {
+                matches!(
+                    b,
+                    b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'+' | b'~' | b':' | b'[' | b']' | b'*'
+                )
+            })
+        {
+            return None;
+        }
+        let mut tag: Option<String> = None;
+        let mut id: Option<String> = None;
+        let mut classes: Vec<String> = Vec::new();
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let marker = bytes[i];
+            if marker == b'#' || marker == b'.' {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'#' && bytes[i] != b'.' {
+                    i += 1;
+                }
+                let ident = &s[start..i];
+                if ident.is_empty() {
+                    return None;
+                }
+                if marker == b'#' {
+                    id = Some(ident.to_string());
+                } else {
+                    classes.push(ident.to_string());
+                }
+            } else {
+                if tag.is_some() || id.is_some() || !classes.is_empty() {
+                    return None;
+                }
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'#' && bytes[i] != b'.' {
+                    i += 1;
+                }
+                let ident = &s[start..i];
+                if ident.is_empty() {
+                    return None;
+                }
+                tag = Some(ident.to_ascii_lowercase());
+            }
+        }
+        // Only track explicit class/id selectors (skip bare tag selectors like `body`).
+        if id.is_none() && classes.is_empty() {
+            return None;
+        }
+        let specificity = (
+            u16::from(id.is_some()),
+            classes.len() as u16,
+            u16::from(tag.is_some()),
+        );
+        Some(Self {
+            tag,
+            id,
+            classes,
+            specificity,
+        })
+    }
+
+    fn matches(&self, el: &Element) -> bool {
+        if let Some(ref t) = self.tag {
+            if !el.name().eq_ignore_ascii_case(t) {
+                return false;
+            }
+        }
+        if let Some(ref id) = self.id {
+            if el.attr("id") != Some(id.as_str()) {
+                return false;
+            }
+        }
+        self.classes
+            .iter()
+            .all(|cls| el.classes().any(|c| c == cls.as_str()))
+    }
+}
+
+struct StyleRule {
+    selector: SimpleSelector,
+    order: usize,
+    decls: Vec<(String, String, bool)>,
+}
+
+/// Bounded, strictly static class/id stylesheet rule index extracted from active `<style>` blocks.
+///
+/// Conditional `@`-rules (`@media`, `@supports`, `@container`, `@keyframes`, etc.), pseudo-class
+/// selectors, attribute selectors, combinators, and bare tag selectors are skipped to avoid false
+/// positives on print/responsive/interactive CSS.
+#[derive(Default)]
+pub(super) struct StaticStylesheet {
+    rules: Vec<StyleRule>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_id: HashMap<String, Vec<usize>>,
+}
+
+fn is_tracked_css_prop(prop: &str) -> bool {
+    eq_any_ci(
+        prop,
+        &[
+            "display",
+            "visibility",
+            "opacity",
+            "font-size",
+            "text-indent",
+            "clip",
+            "clip-path",
+            "transform",
+            "overflow",
+            "overflow-x",
+            "overflow-y",
+            "width",
+            "max-width",
+            "height",
+            "max-height",
+            "position",
+            "left",
+            "top",
+            "color",
+            "background-color",
+            "background",
+            "background-clip",
+            "-webkit-background-clip",
+        ],
+    )
+}
+
+fn strip_css_comments(input: &str, budget: &mut usize) -> String {
+    let take = input.len().min(*budget);
+    let slice = &input[..crate::extract::floor_char_boundary(input, take)];
+    *budget = budget.saturating_sub(slice.len());
+    let mut out = String::with_capacity(slice.len());
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+        } else {
+            let ch = slice[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+impl StaticStylesheet {
+    pub(super) fn from_doc(doc: &Html) -> Self {
+        let mut sheet = Self::default();
+        let mut budget = MAX_STYLE_TOTAL_BYTES;
+        let mut order = 0usize;
+        for (node, el) in doc.elements() {
+            if budget == 0 || sheet.rules.len() >= MAX_STYLE_RULES {
+                break;
+            }
+            if el.name() != "style" {
+                continue;
+            }
+            if node.ancestors().any(|a| {
+                a.value()
+                    .as_element()
+                    .is_some_and(|e| matches!(e.name(), "template" | "noscript" | "svg"))
+            }) {
+                continue;
+            }
+            let mut raw = String::new();
+            for child in node.children() {
+                if let Some(t) = child.value().as_text() {
+                    raw.push_str(t);
+                    if raw.len() >= budget {
+                        break;
+                    }
+                }
+            }
+            let cleaned = strip_css_comments(&raw, &mut budget);
+            sheet.parse_sheet(&cleaned, &mut order);
+        }
+        sheet
+    }
+
+    fn parse_sheet(&mut self, css: &str, order: &mut usize) {
+        let bytes = css.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && self.rules.len() < MAX_STYLE_RULES {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            // Skip all top-level @-rules (@media print/responsive, @supports, @keyframes, etc.).
+            if bytes[i] == b'@' {
+                while i < bytes.len() && bytes[i] != b'{' && bytes[i] != b';' {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b';' {
+                    i += 1;
+                } else if i < bytes.len() && bytes[i] == b'{' {
+                    let mut depth = 1usize;
+                    i += 1;
+                    while i < bytes.len() && depth > 0 {
+                        match bytes[i] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            let sel_start = i;
+            while i < bytes.len() && bytes[i] != b'{' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let sel_str = &css[sel_start..i];
+            let body_start = i + 1;
+            let mut depth = 1usize;
+            i += 1;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if depth != 0 {
+                break;
+            }
+            let body = &css[body_start..i - 1];
+            let bounded_body = &body
+                [..crate::extract::floor_char_boundary(body, body.len().min(MAX_STYLE_DECL_BYTES))];
+            let mut decls = Vec::new();
+            for item in bounded_body.split(';') {
+                if let Some((k, v)) = item.split_once(':') {
+                    let prop = k.trim();
+                    if is_tracked_css_prop(prop) {
+                        let (val, imp) = css_priority(v.trim());
+                        decls.push((prop.to_ascii_lowercase(), val.to_string(), imp));
+                    }
+                }
+            }
+            if decls.is_empty() {
+                continue;
+            }
+            for raw_sel in sel_str.split(',').take(MAX_STYLE_SELECTORS_PER_RULE) {
+                if self.rules.len() >= MAX_STYLE_RULES {
+                    break;
+                }
+                let Some(selector) = SimpleSelector::parse(raw_sel) else {
+                    continue;
+                };
+                let idx = self.rules.len();
+                if let Some(ref id) = selector.id {
+                    self.by_id.entry(id.clone()).or_default().push(idx);
+                }
+                for cls in &selector.classes {
+                    self.by_class.entry(cls.clone()).or_default().push(idx);
+                }
+                self.rules.push(StyleRule {
+                    selector,
+                    order: *order,
+                    decls: decls.clone(),
+                });
+                *order += 1;
+            }
+        }
+    }
+
+    pub(super) fn classify_element(
+        &self,
+        el: &Element,
+        inherit_font: bool,
+    ) -> Option<ElementVisibility> {
+        if self.by_class.is_empty() && self.by_id.is_empty() {
+            return None;
+        }
+        let mut matched: Vec<usize> = Vec::new();
+        if let Some(id) = el.attr("id") {
+            if let Some(idxs) = self.by_id.get(id) {
+                matched.extend_from_slice(idxs);
+            }
+        }
+        for cls in el.classes() {
+            if let Some(idxs) = self.by_class.get(cls) {
+                matched.extend_from_slice(idxs);
+            }
+        }
+        if matched.is_empty() {
+            return None;
+        }
+        matched.sort_unstable();
+        matched.dedup();
+        matched.retain(|&i| self.rules[i].selector.matches(el));
+        if matched.is_empty() {
+            return None;
+        }
+        matched.sort_by_key(|&i| (self.rules[i].selector.specificity, self.rules[i].order));
+        let mut state = CssDeclState::default();
+        // Normal stylesheet declarations ordered by (specificity, source order).
+        for &i in &matched {
+            for (prop, val, imp) in &self.rules[i].decls {
+                if !imp {
+                    state.apply_decl(prop, val, false);
+                }
+            }
+        }
+        // Inline normal declarations beat author stylesheet normal declarations.
+        if let Some(inline) = el.attr("style") {
+            for decl in inline.split(';') {
+                if let Some((prop, raw)) = decl.split_once(':') {
+                    let (_, imp) = css_priority(raw.trim());
+                    if !imp {
+                        state.apply_decl(prop.trim(), raw.trim(), false);
+                    }
+                }
+            }
+        }
+        // Author stylesheet `!important` declarations beat inline normal declarations.
+        for &i in &matched {
+            for (prop, val, imp) in &self.rules[i].decls {
+                if *imp {
+                    state.apply_decl(prop, val, true);
+                }
+            }
+        }
+        // Inline `!important` beats author stylesheet `!important`.
+        if let Some(inline) = el.attr("style") {
+            for decl in inline.split(';') {
+                if let Some((prop, raw)) = decl.split_once(':') {
+                    let (_, imp) = css_priority(raw.trim());
+                    if imp {
+                        state.apply_decl(prop.trim(), raw.trim(), true);
+                    }
+                }
+            }
+        }
+        Some(state.visibility(inherit_font))
     }
 }
 

@@ -1808,6 +1808,11 @@ pub(super) fn prune_dom(
     let mut h1_desc_memo: HashMap<NodeId, bool> = HashMap::new();
     let mut tabs = Vec::new();
     let doc_root_id = doc.root_element().id();
+    let stylesheet = if clean_or_article {
+        StaticStylesheet::from_doc(doc)
+    } else {
+        StaticStylesheet::default()
+    };
 
     if let Some(root) = doc.tree.get(doc.root_element().id()) {
         let collapsed_ids = if clean_or_article {
@@ -1924,6 +1929,7 @@ pub(super) fn prune_dom(
                                 || (!ctx.in_landmark && is_chrome_header(node, &mut landmarks))));
 
                 let mut mark_math_only = false;
+                let mut is_sr_rescued = false;
                 let is_rescued = !detach_self && rescued_ids.contains(&id);
 
                 if !detach_self
@@ -1948,15 +1954,16 @@ pub(super) fn prune_dom(
                 {
                     let has_sr = el.attr("class").is_some_and(has_sr_only_class);
                     // Consume the empty slot once, in document order.
-                    if has_sr
-                        && counter.is_none()
-                        && !cell.is_some_and(|id| {
-                            hints.empty_cells.contains(&id)
-                                && collapsed_node_text(node).is_some_and(|s| s.len() <= 64)
-                                && hints.empty_cells.remove(&id)
-                        })
-                    {
-                        if is_math_container(el) && find_tex_annotation(node).is_some() {
+                    if has_sr {
+                        if counter.is_some()
+                            || cell.is_some_and(|id| {
+                                hints.empty_cells.contains(&id)
+                                    && collapsed_node_text(node).is_some_and(|s| s.len() <= 64)
+                                    && hints.empty_cells.remove(&id)
+                            })
+                        {
+                            is_sr_rescued = true;
+                        } else if is_math_container(el) && find_tex_annotation(node).is_some() {
                             mark_math_only = true;
                         } else {
                             detach_self = true;
@@ -1988,25 +1995,30 @@ pub(super) fn prune_dom(
                     }
                 }
 
-                if !detach_self && !is_root_tag && !is_rescued {
-                    if let Some(style) = el.attr("style") {
-                        match style_visibility(style, ctx.in_foreign_object) {
-                            ElementVisibility::Visible => {}
-                            ElementVisibility::HardExcluded => {
-                                if is_math_container(el) && find_tex_annotation(node).is_some() {
-                                    mark_math_only = true;
-                                } else {
-                                    detach_self = true;
-                                }
-                            }
-                            ElementVisibility::StructuralDisclosureHidden => {
-                                if find_tex_annotation(node).is_some() {
-                                    mark_math_only = true;
-                                } else {
-                                    detach_self = true;
-                                }
+                if !detach_self && !is_root_tag && !is_sr_rescued {
+                    let eff_vis = stylesheet
+                        .classify_element(el, ctx.in_foreign_object)
+                        .or_else(|| {
+                            el.attr("style")
+                                .map(|style| style_visibility(style, ctx.in_foreign_object))
+                        });
+                    match eff_vis {
+                        None | Some(ElementVisibility::Visible) => {}
+                        Some(ElementVisibility::HardExcluded) => {
+                            if is_math_container(el) && find_tex_annotation(node).is_some() {
+                                mark_math_only = true;
+                            } else {
+                                detach_self = true;
                             }
                         }
+                        Some(ElementVisibility::StructuralDisclosureHidden) if !is_rescued => {
+                            if find_tex_annotation(node).is_some() {
+                                mark_math_only = true;
+                            } else {
+                                detach_self = true;
+                            }
+                        }
+                        Some(ElementVisibility::StructuralDisclosureHidden) => {}
                     }
                 }
 

@@ -49,6 +49,7 @@ pub enum PdfWarningKind {
     PartialPageErrors,
     ImageOnly,
     NoExtractableText,
+    InvisibleTextSuppressed,
 }
 
 impl PdfWarningKind {
@@ -68,6 +69,9 @@ impl PdfWarningKind {
             }
             Self::NoExtractableText => {
                 "PDF contained no extractable text in inspected pages"
+            }
+            Self::InvisibleTextSuppressed => {
+                "suppressed invisible or concealed PDF text (e.g., 3 Tr, 0 Tf, off-CropBox, or white-on-white) on one or more pages; verify visually if this document contains scanned OCR overlays"
             }
         }
     }
@@ -1615,6 +1619,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     let mut extracted_text_chars = 0usize;
     let mut failed_pages = 0usize;
     let mut has_unextracted_image_page = false;
+    let mut has_suppressed_invisible_text = false;
     let mut page_starts = Vec::new();
 
     let extras = doc.extract_document_extras(pages_to_inspect);
@@ -1624,16 +1629,18 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     doc.learn_margins(pages_to_inspect);
     for page_idx in 0..pages_to_inspect {
         inspected_pages += 1;
-        let (mut page_text, heading) = match doc.extract_page(page_idx, is_md) {
-            Ok(text) => text,
-            Err(()) => {
-                failed_pages += 1;
-                if page_count <= 1 {
-                    return error_response(PdfWorkerError::ParseError);
+        let (mut page_text, heading, suppressed_invisible) =
+            match doc.extract_page_checked(page_idx, is_md) {
+                Ok(text) => text,
+                Err(()) => {
+                    failed_pages += 1;
+                    if page_count <= 1 {
+                        return error_response(PdfWorkerError::ParseError);
+                    }
+                    continue;
                 }
-                continue;
-            }
-        };
+            };
+        has_suppressed_invisible_text = has_suppressed_invisible_text || suppressed_invisible;
         title = title.or(heading);
         if req.strip_concealed_unicode {
             super::strip_concealed_unicode(&mut page_text);
@@ -1737,12 +1744,17 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             warning_kind = Some(PdfWarningKind::PageCapExceeded);
         } else if warning_kind.is_none() && failed_pages > 0 {
             warning_kind = Some(PdfWarningKind::PartialPageErrors);
+        } else if warning_kind.is_none() && has_suppressed_invisible_text {
+            warning_kind = Some(PdfWarningKind::InvisibleTextSuppressed);
         }
         ContentOutcome::Complete
     } else if all_pages_inspected {
         if has_unextracted_image_page {
             warning_kind = Some(PdfWarningKind::ImageOnly);
             ContentOutcome::ImageOnlyDocument
+        } else if has_suppressed_invisible_text {
+            warning_kind = Some(PdfWarningKind::InvisibleTextSuppressed);
+            ContentOutcome::IncompleteShell
         } else {
             warning_kind = Some(PdfWarningKind::NoExtractableText);
             ContentOutcome::IncompleteShell
@@ -1775,7 +1787,8 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             truncated,
             has_incomplete_pages: failed_pages > 0
                 || has_unextracted_image_page
-                || has_unresolved_annotations,
+                || has_unresolved_annotations
+                || has_suppressed_invisible_text,
             outcome: Some(outcome),
             warning_kind,
             page_starts,
