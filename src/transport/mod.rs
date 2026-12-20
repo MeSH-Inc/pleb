@@ -7,6 +7,8 @@ mod cronet_ffi;
 pub(crate) mod encoding;
 pub(crate) mod http1;
 #[doc(hidden)]
+pub use encoding::fuzz_decode_encoding;
+#[doc(hidden)]
 pub use http1::fuzz_parse_http1_bytes;
 pub mod proxy;
 pub mod reveal;
@@ -1077,7 +1079,7 @@ fn request_header_pairs(
     let accept_encoding = if include_zstd {
         "gzip, deflate, br, zstd"
     } else {
-        "gzip, deflate"
+        "gzip, deflate, br"
     };
     let mut pairs = if let Some(dest) = opts.subresource_dest {
         let (accept, sec_fetch_dest) = match dest {
@@ -1138,7 +1140,7 @@ fn chrome_header_pairs(include_zstd: bool) -> Vec<(&'static str, String)> {
     let accept_encoding = if include_zstd {
         "gzip, deflate, br, zstd"
     } else {
-        "gzip, deflate"
+        "gzip, deflate, br"
     };
     vec![
         (

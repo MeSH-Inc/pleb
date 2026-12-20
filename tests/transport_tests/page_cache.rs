@@ -1981,7 +1981,7 @@ fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
         std::fs::set_permissions(&entry_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     };
 
-    // 1. Legacy schema_version 2, 3, and 4 records fail safely to Miss.
+    // 1. Legacy schema_version 2, 3, 4, and 5 records fail safely to Miss (v6 invalidated pre-br entries).
     let body = b"<html><body>old legacy record</body></html>";
     let mut legacy_hdr = serde_json::json!({
         "schema_version": 2,
@@ -1998,7 +1998,7 @@ fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
         "stored_at_unix": 1000,
         "expires_at_unix": 9999999999u64
     });
-    for legacy_version in [2u32, 3u32, 4u32] {
+    for legacy_version in [2u32, 3u32, 4u32, 5u32] {
         legacy_hdr["schema_version"] = serde_json::json!(legacy_version);
         write_framed(&serde_json::to_vec(&legacy_hdr).unwrap(), body);
         assert!(

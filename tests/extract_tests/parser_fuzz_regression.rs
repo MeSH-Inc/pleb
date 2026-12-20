@@ -626,9 +626,10 @@ fn tracked_fuzz_regression_corpus_covers_every_target_and_passes_oracles() {
         fuzz_parse_http1_bytes(&bytes);
     }
 
-    // 2. fuzz_encoding (exercises StreamingDecoder + decode_single_layer + unsupported br/zstd)
+    // 2. fuzz_encoding (direct hook + HTTP/1.1 framing across gzip/deflate/br/zstd)
     for (_, bytes) in load_tracked_seed_files("fuzz_encoding") {
-        for enc in ["gzip", "deflate", "gzip, deflate", "br", "zstd"] {
+        pleb::transport::fuzz_decode_encoding(&bytes);
+        for enc in ["gzip", "deflate", "br", "gzip, deflate", "gzip, br", "zstd"] {
             let mut framed = Vec::with_capacity(64 + bytes.len());
             framed.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Encoding: ");
             framed.extend_from_slice(enc.as_bytes());
@@ -676,6 +677,7 @@ fn tracked_fuzz_regression_corpus_covers_every_target_and_passes_oracles() {
         let b = focus_document(&text, "overview details", 2048, true);
         assert_eq!(a, b);
         assert_citation_utf8_resolution_oracle(&text);
+        pleb::policy::page_cache::fuzz_page_cache_record(&bytes);
     }
 
     // 7. fuzz_pdf_worker

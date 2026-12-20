@@ -1,14 +1,38 @@
 use super::http1::header::{HeaderMap, CONTENT_ENCODING};
 use super::http1::{Http1Error, Http1Response};
+use brotli_decompressor::{
+    Allocator, BrotliDecoderErrorCode, BrotliDecoderParameter, BrotliDecompressStream,
+    BrotliResult, BrotliState, HuffmanCode, SliceWrapper, StandardAlloc,
+};
 use flate2::write::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use std::io::{self, Write};
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
+// Cap memory-heavy decoders (`br`, and future `zstd`) to at most 1 layer to prevent
+// multi-layer sliding-window amplification within `MAX_CONTENT_ENCODING_LAYERS`.
+const MAX_HEAVY_CONTENT_ENCODING_LAYERS: usize = 1;
+// RFC 7932 standard maximum Brotli window is 2^24 (16 MiB). Large-window Brotli (up to 1 GiB)
+// is explicitly disabled via `BROTLI_DECODER_PARAM_LARGE_WINDOW = 0`.
+const MAX_BROTLI_SINGLE_ALLOC_BYTES: usize = 16 * 1024 * 1024 + 4096;
+// `BrotliEnsureRingBuffer` allocates the new ring buffer before freeing the previous one, so
+// an 8 MiB -> 16 MiB resize briefly holds ~24 MiB plus small Huffman/block-tree tables.
+const MAX_BROTLI_TOTAL_LIVE_BYTES: usize = 26 * 1024 * 1024;
+const BROTLI_OUTPUT_SCRATCH_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContentEncoding {
     Gzip,
     Deflate,
+    Brotli,
+}
+
+impl ContentEncoding {
+    const fn is_heavy_window(self) -> bool {
+        matches!(self, Self::Brotli)
+    }
 }
 
 #[derive(Debug)]
@@ -56,10 +80,15 @@ impl Write for BoundedVecWriter {
 /// Returns `Ok(None)` when no decoding is required (absent header or `identity` only),
 /// and `Err(BodyReadError::UnsupportedEncoding(_))` for unknown or non-ASCII encodings so
 /// raw compressed bytes are never passed unmodified to downstream extractors.
+///
+/// Note on `zstd`: intentionally kept fail-closed until a patched `ruzstd >= 0.9.1` (fixing
+/// `RUSTSEC-2026-0344` OOM bomb advisory affecting cached `0.8.3`) is evaluated with strict
+/// pre-allocation `<= 8 MiB` RFC 9659 §3 window enforcement and measured binary-size delta.
 pub(crate) fn parse_content_encodings(
     headers: &HeaderMap,
 ) -> Result<Option<Vec<ContentEncoding>>, BodyReadError> {
     let mut encodings = Vec::new();
+    let mut heavy_layers = 0usize;
     for value in headers.get_all(CONTENT_ENCODING) {
         let Ok(raw) = value.to_str() else {
             return Err(BodyReadError::UnsupportedEncoding(
@@ -71,16 +100,27 @@ pub(crate) fn parse_content_encodings(
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("identity") {
                 continue;
             }
-            let enc =
-                if trimmed.eq_ignore_ascii_case("gzip") || trimmed.eq_ignore_ascii_case("x-gzip") {
-                    ContentEncoding::Gzip
-                } else if trimmed.eq_ignore_ascii_case("deflate") {
-                    ContentEncoding::Deflate
-                } else {
-                    return Err(BodyReadError::UnsupportedEncoding(format!(
-                    "unsupported Content-Encoding '{trimmed}' (supported: gzip, deflate, identity)"
+            let enc = if trimmed.eq_ignore_ascii_case("gzip")
+                || trimmed.eq_ignore_ascii_case("x-gzip")
+            {
+                ContentEncoding::Gzip
+            } else if trimmed.eq_ignore_ascii_case("deflate") {
+                ContentEncoding::Deflate
+            } else if trimmed.eq_ignore_ascii_case("br") {
+                ContentEncoding::Brotli
+            } else {
+                return Err(BodyReadError::UnsupportedEncoding(format!(
+                    "unsupported Content-Encoding '{trimmed}' (supported: gzip, deflate, br, identity)"
                 )));
-                };
+            };
+            if enc.is_heavy_window() {
+                heavy_layers += 1;
+                if heavy_layers > MAX_HEAVY_CONTENT_ENCODING_LAYERS {
+                    return Err(BodyReadError::Decode(format!(
+                        "Content-Encoding exceeded {MAX_HEAVY_CONTENT_ENCODING_LAYERS} brotli/zstd layer"
+                    )));
+                }
+            }
             encodings.push(enc);
             if encodings.len() > MAX_CONTENT_ENCODING_LAYERS {
                 return Err(BodyReadError::Decode(format!(
@@ -96,6 +136,258 @@ pub(crate) fn parse_content_encodings(
     }
 }
 
+struct BrotliAllocBudget {
+    live_bytes: AtomicUsize,
+    peak_bytes: AtomicUsize,
+    exceeded: AtomicBool,
+    single_limit: usize,
+    total_limit: usize,
+}
+
+impl BrotliAllocBudget {
+    fn new(single_limit: usize, total_limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            live_bytes: AtomicUsize::new(0),
+            peak_bytes: AtomicUsize::new(0),
+            exceeded: AtomicBool::new(false),
+            single_limit,
+            total_limit,
+        })
+    }
+
+    fn reserve(&self, bytes: usize) -> bool {
+        if bytes > self.single_limit {
+            self.exceeded.store(true, Ordering::Release);
+            return false;
+        }
+        let mut current = self.live_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                self.exceeded.store(true, Ordering::Release);
+                return false;
+            };
+            if next > self.total_limit {
+                self.exceeded.store(true, Ordering::Release);
+                return false;
+            }
+            match self.live_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.peak_bytes.fetch_max(next, Ordering::AcqRel);
+                    return true;
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        self.live_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+struct BoundedBrotliAlloc<T> {
+    inner: StandardAlloc,
+    budget: Arc<BrotliAllocBudget>,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> BoundedBrotliAlloc<T> {
+    fn new(budget: Arc<BrotliAllocBudget>) -> Self {
+        Self {
+            inner: StandardAlloc::default(),
+            budget,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T: Clone + Default> Allocator<T> for BoundedBrotliAlloc<T> {
+    type AllocatedMemory = <StandardAlloc as Allocator<T>>::AllocatedMemory;
+
+    fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
+        let Some(bytes) = len.checked_mul(std::mem::size_of::<T>()) else {
+            self.budget.exceeded.store(true, Ordering::Release);
+            return Self::AllocatedMemory::default();
+        };
+        if bytes == 0 {
+            return Self::AllocatedMemory::default();
+        }
+        if !self.budget.reserve(bytes) {
+            return Self::AllocatedMemory::default();
+        }
+        self.inner.alloc_cell(len)
+    }
+
+    fn free_cell(&mut self, data: Self::AllocatedMemory) {
+        let bytes = data.slice().len().saturating_mul(std::mem::size_of::<T>());
+        if bytes > 0 {
+            self.budget.release(bytes);
+        }
+        self.inner.free_cell(data);
+    }
+}
+
+struct BrotliStreamDecoder {
+    state: BrotliState<
+        BoundedBrotliAlloc<u8>,
+        BoundedBrotliAlloc<u32>,
+        BoundedBrotliAlloc<HuffmanCode>,
+    >,
+    writer: BoundedVecWriter,
+    budget: Arc<BrotliAllocBudget>,
+    scratch: Vec<u8>,
+    total_out: usize,
+    finished: bool,
+}
+
+impl BrotliStreamDecoder {
+    fn new(limit: usize) -> Self {
+        Self::with_memory_limits(
+            limit,
+            MAX_BROTLI_SINGLE_ALLOC_BYTES,
+            MAX_BROTLI_TOTAL_LIVE_BYTES,
+        )
+    }
+
+    fn with_memory_limits(limit: usize, single_limit: usize, total_limit: usize) -> Self {
+        let budget = BrotliAllocBudget::new(single_limit, total_limit);
+        let mut state = BrotliState::new(
+            BoundedBrotliAlloc::new(Arc::clone(&budget)),
+            BoundedBrotliAlloc::new(Arc::clone(&budget)),
+            BoundedBrotliAlloc::new(Arc::clone(&budget)),
+        );
+        // `BrotliState::new` enables large_window (up to 1 GiB) by default; force RFC 7932 <= 16 MiB.
+        let accepted =
+            state.set_parameter(BrotliDecoderParameter::BROTLI_DECODER_PARAM_LARGE_WINDOW, 0);
+        debug_assert!(accepted);
+        Self {
+            state,
+            writer: BoundedVecWriter::new(limit),
+            budget,
+            scratch: vec![0u8; BROTLI_OUTPUT_SCRATCH_BYTES],
+            total_out: 0,
+            finished: false,
+        }
+    }
+
+    fn map_failure(&self) -> BodyReadError {
+        if self.budget.exceeded.load(Ordering::Acquire) {
+            return BodyReadError::Decode(format!(
+                "brotli decoder exceeded {} byte memory limit",
+                self.budget.total_limit
+            ));
+        }
+        let code = self.state.error_code;
+        match code {
+            BrotliDecoderErrorCode::BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS => {
+                BodyReadError::Decode(
+                    "brotli response stream window size exceeded 16 MiB limit".to_string(),
+                )
+            }
+            other => BodyReadError::Decode(format!(
+                "failed to decompress brotli response body: {other:?}"
+            )),
+        }
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8], limit: usize) -> Result<(), BodyReadError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if self.finished {
+            return Err(BodyReadError::Decode(
+                "trailing bytes after brotli response body".to_string(),
+            ));
+        }
+        let mut avail_in = chunk.len();
+        let mut input_offset = 0usize;
+        loop {
+            let mut avail_out = self.scratch.len();
+            let mut output_offset = 0usize;
+            let result = BrotliDecompressStream(
+                &mut avail_in,
+                &mut input_offset,
+                chunk,
+                &mut avail_out,
+                &mut output_offset,
+                &mut self.scratch,
+                &mut self.total_out,
+                &mut self.state,
+            );
+            if output_offset > 0
+                && (self
+                    .writer
+                    .write_all(&self.scratch[..output_offset])
+                    .is_err()
+                    || self.writer.exceeded)
+            {
+                return Err(BodyReadError::TooLarge { limit_bytes: limit });
+            }
+            match result {
+                BrotliResult::NeedsMoreInput => break,
+                BrotliResult::NeedsMoreOutput => continue,
+                BrotliResult::ResultSuccess => {
+                    self.finished = true;
+                    if avail_in > 0 {
+                        return Err(BodyReadError::Decode(
+                            "trailing bytes after brotli response body".to_string(),
+                        ));
+                    }
+                    break;
+                }
+                BrotliResult::ResultFailure => return Err(self.map_failure()),
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, limit: usize) -> Result<Vec<u8>, BodyReadError> {
+        if self.finished {
+            return Ok(self.writer.buf);
+        }
+        loop {
+            let mut avail_in = 0usize;
+            let mut input_offset = 0usize;
+            let mut avail_out = self.scratch.len();
+            let mut output_offset = 0usize;
+            let result = BrotliDecompressStream(
+                &mut avail_in,
+                &mut input_offset,
+                &[],
+                &mut avail_out,
+                &mut output_offset,
+                &mut self.scratch,
+                &mut self.total_out,
+                &mut self.state,
+            );
+            if output_offset > 0
+                && (self
+                    .writer
+                    .write_all(&self.scratch[..output_offset])
+                    .is_err()
+                    || self.writer.exceeded)
+            {
+                return Err(BodyReadError::TooLarge { limit_bytes: limit });
+            }
+            match result {
+                BrotliResult::ResultSuccess => return Ok(self.writer.buf),
+                BrotliResult::NeedsMoreOutput => continue,
+                BrotliResult::NeedsMoreInput => {
+                    return Err(BodyReadError::Decode(
+                        "truncated brotli response body".to_string(),
+                    ));
+                }
+                BrotliResult::ResultFailure => return Err(self.map_failure()),
+            }
+        }
+    }
+}
+
 fn looks_like_zlib_header(b0: u8, b1: u8) -> bool {
     (b0 & 0x0F) == 8 && (b0 >> 4) <= 7 && (((u16::from(b0) << 8) | u16::from(b1)) % 31 == 0)
 }
@@ -105,6 +397,7 @@ enum StreamingDecoder {
     DeflatePending { pending: Vec<u8>, limit: usize },
     Zlib(ZlibDecoder<BoundedVecWriter>),
     RawDeflate(DeflateDecoder<BoundedVecWriter>),
+    Brotli(Box<BrotliStreamDecoder>),
 }
 
 impl StreamingDecoder {
@@ -115,12 +408,16 @@ impl StreamingDecoder {
                 pending: Vec::with_capacity(2),
                 limit,
             },
+            ContentEncoding::Brotli => Self::Brotli(Box::new(BrotliStreamDecoder::new(limit))),
         }
     }
 
     fn write_chunk(&mut self, chunk: &[u8], limit: usize) -> Result<(), BodyReadError> {
         if chunk.is_empty() {
             return Ok(());
+        }
+        if let Self::Brotli(d) = self {
+            return d.write_chunk(chunk, limit);
         }
         if let Self::DeflatePending {
             pending,
@@ -149,7 +446,7 @@ impl StreamingDecoder {
             Self::Gzip(d) => d.write_all(chunk),
             Self::Zlib(d) => d.write_all(chunk),
             Self::RawDeflate(d) => d.write_all(chunk),
-            Self::DeflatePending { .. } => unreachable!(),
+            Self::DeflatePending { .. } | Self::Brotli(_) => unreachable!(),
         };
         if let Err(err) = res {
             if self.inner_exceeded() {
@@ -167,12 +464,14 @@ impl StreamingDecoder {
             Self::Gzip(d) => d.get_ref().exceeded,
             Self::Zlib(d) => d.get_ref().exceeded,
             Self::RawDeflate(d) => d.get_ref().exceeded,
+            Self::Brotli(d) => d.writer.exceeded,
             Self::DeflatePending { .. } => false,
         }
     }
 
     fn finish(self, limit: usize) -> Result<Vec<u8>, BodyReadError> {
         match self {
+            Self::Brotli(d) => d.finish(limit),
             Self::Gzip(mut d) => {
                 if let Err(err) = d.try_finish() {
                     if d.get_ref().exceeded {
@@ -402,7 +701,6 @@ pub(crate) fn fuzz_decode_layers(layers: &[ContentEncoding], input: &[u8]) {
 /// `parse_content_encodings` across `gzip`, `deflate`, `br`, and `zstd` with strict output
 /// and layer-depth bounds (W6b / prerequisite to W4).
 #[doc(hidden)]
-#[allow(dead_code)] // Re-exported from `src/transport/mod.rs` once Wave 1 `arch-cache` lands.
 pub fn fuzz_decode_encoding(data: &[u8]) {
     use super::http1::header::HeaderValue;
     use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
@@ -422,10 +720,15 @@ pub fn fuzz_decode_encoding(data: &[u8]) {
                     layers.len() <= MAX_CONTENT_ENCODING_LAYERS,
                     "parsed layer count exceeded MAX_CONTENT_ENCODING_LAYERS"
                 );
+                assert!(
+                    layers.iter().filter(|e| e.is_heavy_window()).count()
+                        <= MAX_HEAVY_CONTENT_ENCODING_LAYERS,
+                    "parsed heavy window layer count exceeded {MAX_HEAVY_CONTENT_ENCODING_LAYERS}"
+                );
             }
         }
     }
-    for unsupported in ["br", "zstd", "gzip, br", "deflate, zstd"] {
+    for unsupported in ["zstd", "gzip, zstd", "br, zstd"] {
         let mut headers = HeaderMap::new();
         headers.append(CONTENT_ENCODING, HeaderValue::from_static(unsupported));
         assert!(
@@ -434,6 +737,17 @@ pub fn fuzz_decode_encoding(data: &[u8]) {
                 Err(BodyReadError::UnsupportedEncoding(_))
             ),
             "unsupported encoding {unsupported:?} must fail closed"
+        );
+    }
+    for too_heavy in ["br, br", "br, gzip, br"] {
+        let mut headers = HeaderMap::new();
+        headers.append(CONTENT_ENCODING, HeaderValue::from_static(too_heavy));
+        assert!(
+            matches!(
+                parse_content_encodings(&headers),
+                Err(BodyReadError::Decode(_))
+            ),
+            "stacked heavy encoding {too_heavy:?} must fail closed"
         );
     }
     let mut too_many = HeaderMap::new();
@@ -449,10 +763,12 @@ pub fn fuzz_decode_encoding(data: &[u8]) {
         "more than {MAX_CONTENT_ENCODING_LAYERS} stacked encoding layers must fail closed"
     );
 
-    // 2. Fuzz raw untrusted bytes through gzip, deflate (zlib + raw), and stacked decoders.
+    // 2. Fuzz raw untrusted bytes through gzip, deflate, brotli, and stacked decoders.
     fuzz_decode_layers(&[ContentEncoding::Gzip], bounded);
     fuzz_decode_layers(&[ContentEncoding::Deflate], bounded);
+    fuzz_decode_layers(&[ContentEncoding::Brotli], bounded);
     fuzz_decode_layers(&[ContentEncoding::Gzip, ContentEncoding::Deflate], bounded);
+    fuzz_decode_layers(&[ContentEncoding::Gzip, ContentEncoding::Brotli], bounded);
 
     // 3. Round-trip and exact limit-minus-one bomb enforcement on a bounded slice of `data`.
     let sample = &bounded[..bounded.len().min(4096)];
@@ -589,9 +905,23 @@ mod tests {
 
         let mut brotli = HeaderMap::new();
         brotli.append(CONTENT_ENCODING, HeaderValue::from_static("br"));
+        assert_eq!(
+            parse_content_encodings(&brotli).unwrap(),
+            Some(vec![ContentEncoding::Brotli])
+        );
+
+        let mut stacked_ok = HeaderMap::new();
+        stacked_ok.append(CONTENT_ENCODING, HeaderValue::from_static("gzip, br"));
+        assert_eq!(
+            parse_content_encodings(&stacked_ok).unwrap(),
+            Some(vec![ContentEncoding::Gzip, ContentEncoding::Brotli])
+        );
+
+        let mut double_br = HeaderMap::new();
+        double_br.append(CONTENT_ENCODING, HeaderValue::from_static("br, br"));
         assert!(matches!(
-            parse_content_encodings(&brotli),
-            Err(BodyReadError::UnsupportedEncoding(_))
+            parse_content_encodings(&double_br),
+            Err(BodyReadError::Decode(_))
         ));
 
         let mut too_deep = HeaderMap::new();
@@ -639,5 +969,73 @@ mod tests {
             let bytes = std::fs::read(&seed).expect("read regression seed");
             fuzz_decode_encoding(&bytes);
         }
+    }
+
+    #[test]
+    fn decodes_brotli_streaming_and_enforces_output_window_and_memory_caps() {
+        let seed_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fuzz_regressions/fuzz_encoding");
+        let valid_br = std::fs::read(seed_dir.join("valid_brotli_hello.bin")).unwrap();
+        let bomb_br = std::fs::read(seed_dir.join("brotli_bomb_100k.bin")).unwrap();
+        let lw_br = std::fs::read(seed_dir.join("brotli_large_window_25.bin")).unwrap();
+        let trunc_br = std::fs::read(seed_dir.join("brotli_corrupt_truncated.bin")).unwrap();
+
+        // 1. Valid Brotli round-trips identically single-shot and chunked.
+        let expected = b"pleb synthetic brotli regression payload";
+        assert_eq!(
+            decode_single_layer(&valid_br, ContentEncoding::Brotli, 1024).unwrap(),
+            expected
+        );
+        assert_eq!(
+            decode_streaming_chunked(&valid_br, ContentEncoding::Brotli, 1024).unwrap(),
+            expected
+        );
+
+        // 2. Trailing bytes after Brotli stream EOF fail closed.
+        let mut with_trailing = valid_br.clone();
+        with_trailing.extend_from_slice(b"junk");
+        assert!(matches!(
+            decode_single_layer(&with_trailing, ContentEncoding::Brotli, 1024),
+            Err(BodyReadError::Decode(msg)) if msg.contains("trailing")
+        ));
+
+        // 3. Truncated Brotli stream fails closed.
+        assert!(matches!(
+            decode_single_layer(&trunc_br, ContentEncoding::Brotli, 1024),
+            Err(BodyReadError::Decode(_))
+        ));
+
+        // 4. 100 KiB Brotli bomb (14 bytes on wire) aborts strictly at output cap AND keeps peak
+        //    decoder heap well below the 26 MiB ceiling.
+        assert!(bomb_br.len() <= 64);
+        let err = decode_single_layer(&bomb_br, ContentEncoding::Brotli, 4096).unwrap_err();
+        assert!(matches!(err, BodyReadError::TooLarge { limit_bytes: 4096 }));
+        let mut d = BrotliStreamDecoder::new(100_000);
+        d.write_chunk(&bomb_br, 100_000).unwrap();
+        let peak = d.budget.peak_bytes.load(Ordering::Acquire);
+        let decoded = d.finish(100_000).unwrap();
+        assert_eq!(decoded.len(), 100_000);
+        assert!(
+            peak <= MAX_BROTLI_TOTAL_LIVE_BYTES,
+            "brotli peak allocations {peak} exceeded {MAX_BROTLI_TOTAL_LIVE_BYTES}"
+        );
+
+        // 5. Large-window Brotli (WBITS=25, > 16 MiB) is rejected pre-allocation.
+        let lw_err = decode_single_layer(&lw_br, ContentEncoding::Brotli, 1024 * 1024).unwrap_err();
+        assert!(
+            matches!(lw_err, BodyReadError::Decode(msg) if msg.contains("16 MiB")),
+            "expected 16 MiB window rejection"
+        );
+
+        // 6. Tight allocator ceiling fails closed cleanly without panicking.
+        let mut capped = BrotliStreamDecoder::with_memory_limits(100_000, 1024, 1024);
+        let cap_err = capped
+            .write_chunk(&bomb_br, 100_000)
+            .and_then(|()| capped.finish(100_000))
+            .unwrap_err();
+        assert!(
+            matches!(cap_err, BodyReadError::Decode(msg) if msg.contains("memory limit")),
+            "expected allocator ceiling rejection"
+        );
     }
 }

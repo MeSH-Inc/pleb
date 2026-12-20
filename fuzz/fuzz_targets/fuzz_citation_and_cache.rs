@@ -198,4 +198,7 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
+
+    // Semantic oracle 5: pure in-memory PLEBPGC1 record decode + single-bit SHA-256 tamper rejection.
+    pleb::policy::page_cache::fuzz_page_cache_record(data);
 });

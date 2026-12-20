@@ -30,7 +30,8 @@ pub const PAGE_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const PAGE_CACHE_MAX_ENTRIES: usize = 256;
 
 const RECORD_MAGIC: &[u8; 8] = b"PLEBPGC1";
-const RECORD_SCHEMA_VERSION: u32 = 5;
+// Bumped to 6 for W4 HTTP/1.1 `br` negotiation (RFC 9111 §4.1 clean invalidation).
+const RECORD_SCHEMA_VERSION: u32 = 6;
 const MAX_RECORD_HEADER_BYTES: usize = 64 * 1024;
 const TRAILER_SHA256_BYTES: usize = 32;
 const PAGE_CACHE_DIR_NAME: &str = "page-cache";
@@ -63,6 +64,11 @@ pub struct PageCacheStats {
 }
 
 /// All cacheable requests are anonymous, and bodies are stored decoded.
+///
+/// `Vary: Accept-Encoding` is safe without including encoding in `PageCacheKey` because
+/// compressed wire responses (`gzip`, `deflate`, `br`, and Cronet `zstd`) are decoded prior
+/// to cache admission; bumping `RECORD_SCHEMA_VERSION` cleanly invalidates prior records
+/// whenever negotiated `Accept-Encoding` changes.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcceptClass {

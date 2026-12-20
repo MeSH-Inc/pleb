@@ -190,12 +190,25 @@ async fn http1_reuses_pooled_keepalive_and_recovers_from_stale_idle_socket() {
 }
 
 #[tokio::test]
-async fn http1_rejects_unsupported_content_encoding_instead_of_passing_raw_compressed_bytes() {
+async fn http1_decodes_brotli_advertises_br_and_rejects_unsupported_zstd() {
+    let valid_br = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fuzz_regressions/fuzz_encoding/valid_brotli_hello.bin"),
+    )
+    .unwrap();
+    let lw_br = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fuzz_regressions/fuzz_encoding/brotli_large_window_25.bin"),
+    )
+    .unwrap();
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
     let server = tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
+            let valid_br = valid_br.clone();
+            let lw_br = lw_br.clone();
             tokio::spawn(async move {
                 let req = read_request_head(&mut sock).await;
                 let path = req
@@ -203,36 +216,108 @@ async fn http1_rejects_unsupported_content_encoding_instead_of_passing_raw_compr
                     .next()
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/");
-                let enc = if path == "/zstd" { "zstd" } else { "br" };
-                let fake_compressed = b"\x28\xb5\x2f\xfd\x00\x58\x19\x00\x00binary-compressed";
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: {enc}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    fake_compressed.len()
-                );
-                let _ = sock.write_all(head.as_bytes()).await;
-                let _ = sock.write_all(fake_compressed).await;
+                match path {
+                    "/echo-ae" => {
+                        let ae = req
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("accept-encoding")
+                                    .then(|| v.trim().to_string())
+                            })
+                            .unwrap_or_default();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            ae.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(ae.as_bytes()).await;
+                    }
+                    "/br-ok" => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            valid_br.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&valid_br).await;
+                    }
+                    "/br-large-window" => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            lw_br.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&lw_br).await;
+                    }
+                    "/br-corrupt" => {
+                        let bad = b"not-a-valid-brotli-payload";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bad.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(bad).await;
+                    }
+                    _ => {
+                        let fake_compressed =
+                            b"\x28\xb5\x2f\xfd\x00\x58\x19\x00\x00binary-compressed";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            fake_compressed.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(fake_compressed).await;
+                    }
+                }
             });
         }
     });
 
     let client = TransportClient::new_http1(None, Duration::from_secs(5)).unwrap();
 
-    for (path, token) in [("/br", "br"), ("/zstd", "zstd")] {
-        let err = client
-            .get(&format!("http://{addr}{path}"))
-            .await
-            .unwrap_err();
-        assert_eq!(
-            transport_error_kind(&err),
-            Some(TransportErrorKind::ProtocolMismatch),
-            "expected typed ProtocolMismatch for Content-Encoding: {token}, got: {err:#}"
-        );
-        assert!(
-            err.to_string().contains("unsupported Content-Encoding")
-                && err.to_string().contains(token),
-            "unexpected error message: {err:#}"
-        );
-    }
+    // 1. Negotiated Accept-Encoding advertises gzip, deflate, br (not zstd).
+    let ae = client.get(&format!("http://{addr}/echo-ae")).await.unwrap();
+    assert_eq!(ae.text(), "gzip, deflate, br");
+
+    // 2. Valid Brotli response decodes cleanly.
+    let br_ok = client.get(&format!("http://{addr}/br-ok")).await.unwrap();
+    assert_eq!(br_ok.status, 200);
+    assert_eq!(br_ok.text(), "pleb synthetic brotli regression payload");
+
+    // 3. Large-window (>16 MiB) and corrupt Brotli responses fail closed (Decode -> Network).
+    let br_lw = client
+        .get(&format!("http://{addr}/br-large-window"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&br_lw),
+        Some(TransportErrorKind::Network)
+    );
+    let br_bad = client
+        .get(&format!("http://{addr}/br-corrupt"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&br_bad),
+        Some(TransportErrorKind::Network)
+    );
+
+    // 4. Unsupported zstd still fails closed with typed ProtocolMismatch.
+    let err = client
+        .get(&format!("http://{addr}/zstd"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&err),
+        Some(TransportErrorKind::ProtocolMismatch),
+        "expected typed ProtocolMismatch for Content-Encoding: zstd, got: {err:#}"
+    );
+    assert!(
+        err.to_string().contains("unsupported Content-Encoding")
+            && err.to_string().contains("zstd"),
+        "unexpected error message: {err:#}"
+    );
 
     server.abort();
 }

@@ -40,6 +40,7 @@ cronet = []
 anyhow = "1.0"
 base64 = "0.22"
 bitflags = "2"
+brotli-decompressor = { version = "6.4.2", default-features = false, features = ["std"] }
 thiserror = "2"
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 flate2 = "1.0"
