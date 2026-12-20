@@ -33,10 +33,10 @@ Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_render
    Or download `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` from GitHub Releases (Linux archives colocate `bin/libcronet.so` beside `bin/pleb` with `RUNPATH=$ORIGIN` and a `GLIBC_2.34` floor).
 2. **Quick source install from `crates.io` (pure-Rust `http1`/`rustls` default, works anywhere without a repo checkout):**
    ```bash
-   cargo install pleb --version '=1.0.0-rc.10' --locked
+   cargo install pleb --version '=1.0.0-rc.11' --locked
    pleb skill install
    ```
-3. **Build rc.10 from this checkout with Chromium 154 Cronet**
+3. **Build rc.11 from this checkout with Chromium 154 Cronet**
    ```bash
    ./scripts/download-cronet-macos.sh   # or ./scripts/download-cronet-linux.sh
    cargo install --path . --features cronet --locked
@@ -422,6 +422,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_NO_KEYCHAIN=1` | Disables macOS Keychain reads/writes (uses `<state_dir>/credentials.json` under `--storage auto`). |
 | `PLEB_FAILURE_LOG` | Overrides `stats/config.json` recent failure diagnostic log mode: `on` (origin+path without query/fragment, default), `host` (origin only), or `off` (disabled). |
 | `PLEB_CEF_RENDERER` | Explicit path to a `v6-meta` `pleb-renderer` binary. |
+| `PLEB_CEF_MAX_SLOTS` | Global daemon-wide CEF renderer concurrency cap (`1..=4`, default `2`), splitting the `128 MiB` aggregate disk cache across active slots. |
 | `PLEB_NO_HOME_CEF=1` | Disables fallback discovery of `~/.pleb/cef`. |
 | `PLEB_DAEMON_EXECUTABLE` | Explicit `pleb` executable path spawned for `daemon.sock`. |
 | `PLEB_CLAUDE_SETTINGS` | Optional override for Claude Code `settings.json` path edited by `pleb setup --hooks`. |
@@ -440,7 +441,7 @@ Use a distinct ID for each outstanding request and match replies by ID. A `ping`
 
 Numeric `2` and string `"2"` differ. A cancelled call has no reply if cancellation wins. An already ready result or a dispatched evidence deletion can still return. Cancellation cannot undo provider charges, committed writes or work that has already begun on a blocking thread. Initialization is unaffected.
 
-Tools run serially. While one waits, pleb queues up to 32 ordinary requests totaling at most 8 MiB of input (4 MiB per line). Overflow returns JSON-RPC error `-32000` on the rejected ID without starting it. Closing stdin drains accepted work. A client that stops reading replies can stall the session once the output buffer fills.
+Up to 4 tool calls run concurrently per MCP session while sharing runtime per-origin politeness (`cap = 2` and `robots.txt` `Crawl-delay` spacing) and rejecting duplicate active IDs (`-32600`). `initialize` stays strictly serialized, `ping` responds immediately, mutating `pleb_evidence` calls enforce atomic commit boundaries (`delete` waits for earlier same-collection reads), and up to 32 additional requests totaling at most 8 MiB of input (4 MiB per line) queue behind active calls. Overflow returns JSON-RPC error `-32000` on the rejected ID without starting it. Closing stdin drains accepted work. A client that stops reading replies can stall the session once the output buffer fills.
 
 MCP sessions that negotiate version `2025-11-25` or `2025-06-18` receive non-redundant `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` (omitting `exit_code`) alongside a one-line `content[0].text` summary. Status text summarizes the structured report in one line. Document bodies remain clean in `content[i].text` without duplicated prose headers. Older clients (`2024-11-05` / `2025-03-26`) receive text-only prose with headers. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Pass `pleb mcp --public-only` (or `PLEB_MCP_PUBLIC_ONLY=1`) to enforce DNS-pinned public-only egress on single-URL `pleb_fetch`. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
 

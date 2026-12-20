@@ -48,15 +48,18 @@ Chromium Cronet embeds BoringSSL (ISC/OpenSSL/SSLeay permissive licenses) and st
 
 ## 3. Rust Crate Dependencies (Pinned in `Cargo.lock`)
 
-All 139 direct and transitive Rust crates pinned in `Cargo.lock` are distributed under permissive licenses audited by `deny.toml` (`cargo-deny`):
+All 142 direct and transitive Rust crates pinned in `Cargo.lock` are distributed under permissive licenses audited by `deny.toml` (`cargo-deny`):
 
 | Crate | Version | License | Source |
 | :--- | :--- | :--- | :--- |
 | `adler2` | `2.0.1` | `0BSD OR MIT OR Apache-2.0` | https://github.com/oyvindln/adler2 |
+| `alloc-no-stdlib` | `3.0.0` | `BSD-3-Clause` | https://github.com/dropbox/rust-alloc-no-stdlib |
+| `alloc-stdlib` | `0.3.0` | `BSD-3-Clause` | https://github.com/dropbox/rust-alloc-no-stdlib |
 | `anstyle` | `1.0.14` | `MIT OR Apache-2.0` | https://github.com/rust-cli/anstyle.git |
 | `anyhow` | `1.0.105` | `MIT OR Apache-2.0` | https://github.com/dtolnay/anyhow |
 | `base64` | `0.22.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
 | `bitflags` | `2.11.0` | `MIT OR Apache-2.0` | https://github.com/bitflags/bitflags |
+| `brotli-decompressor` | `6.4.2` | `BSD-3-Clause/MIT` | https://github.com/dropbox/rust-brotli-decompressor |
 | `bytes` | `1.11.1` | `MIT` | https://github.com/tokio-rs/bytes |
 | `cc` | `1.2.57` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cc-rs |
 | `cfg-if` | `1.0.4` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cfg-if |

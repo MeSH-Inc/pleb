@@ -108,13 +108,13 @@ Methodology notes:
   ```
 - **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz`, `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz`, or `pleb-v<VERSION>-aarch64-unknown-linux-gnu.tar.gz` (plus `.sha256` / `SHA256SUMS` and SPDX 2.3 SBOM) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum (see [SECURITY.md](SECURITY.md)), and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
 
-To install rc.10 from `crates.io` with `http1` and `rustls`, run the following command.
+To install rc.11 from `crates.io` with `http1` and `rustls`, run the following command.
 
 ```bash
-cargo install pleb --version '=1.0.0-rc.10' --locked
+cargo install pleb --version '=1.0.0-rc.11' --locked
 ```
 
-For the same transport from this checkout, run `cargo install --path . --locked`. Confirm `pleb --version` reports `1.0.0-rc.10`.
+For the same transport from this checkout, run `cargo install --path . --locked`. Confirm `pleb --version` reports `1.0.0-rc.11`.
 
 From a repository checkout with Cronet on macOS Apple Silicon (recommended for Chrome TLS/HTTP2/QUIC):
 
@@ -272,7 +272,7 @@ CLI / Library Call
 
 ### Primary HTTP Transport (Cronet and `http1`)
 
-When compiled with `--features cronet`, `pleb` links a prebuilt static/shared Chromium `154.0.8037.49` Cronet library (`darwin_arm64`, `linux_amd64`, or `linux_arm64`) to produce browser-identical TLS, HTTP/2, and QUIC fingerprints, paired with matching Chrome `154` `User-Agent`, greased `Sec-Ch-Ua`, `Accept-Encoding` (`gzip, deflate, br, zstd`), and navigation/subresource `Sec-Fetch-*` headers. Without `--features cronet`, `pleb` falls back to its owned pure-Rust `http1` client (`rustls` with a bounded RFC 6265 session cookie jar for first-party redirect cookies) and includes a rebuild hint in `pleb status` and block diagnostics when non-Chrome TLS fingerprints encounter `403`s.
+When compiled with `--features cronet`, `pleb` links a prebuilt static/shared Chromium `154.0.8037.49` Cronet library (`darwin_arm64`, `linux_amd64`, or `linux_arm64`) to produce browser-identical TLS, HTTP/2, and QUIC fingerprints, paired with matching Chrome `154` `User-Agent`, greased `Sec-Ch-Ua`, `Accept-Encoding` (`gzip, deflate, br, zstd`), and navigation/subresource `Sec-Fetch-*` headers. Without `--features cronet` (and on DNS-pinned `public_only`, public evidence capture, proxied, and search paths across all builds), `pleb` uses its owned pure-Rust `http1` client (`rustls`, streaming `gzip`/`deflate`/`br` with RFC 7932 `<= 16 MiB` bounded Brotli decompression, and a bounded RFC 6265 session cookie jar for first-party redirect cookies) and includes a rebuild hint in `pleb status` and block diagnostics when non-Chrome TLS fingerprints encounter `403`s.
 
 Both Cronet (`on_redirect_received`) and `http1` enforce redirect-time SSRF protection: `3xx` hops must remain on `http`/`https`, public origins cannot pivot to loopback, RFC 1918, link-local/IMDS, or `.local`/`.internal` targets, and local origins are restricted to same-host hops. Disallowed redirects cancel immediately with a typed `redirect_blocked` transport error.
 
@@ -1008,7 +1008,7 @@ Use a distinct ID for each outstanding request and match replies by ID. A `ping`
 
 Numeric `2` and string `"2"` differ. A cancelled call has no reply if cancellation wins. An already ready result or a dispatched evidence deletion can still return. Cancellation cannot undo provider charges, committed writes or work that has already begun on a blocking thread. Initialization is unaffected.
 
-Tools run serially. While one waits, pleb queues up to 32 ordinary requests totaling at most 8 MiB of input (4 MiB per line). Overflow returns JSON-RPC error `-32000` on the rejected ID without starting it. Closing stdin drains accepted work. A client that stops reading replies can stall the session once the output buffer fills.
+Up to 4 tool calls run concurrently per MCP session while sharing runtime per-origin politeness (`cap = 2` and `robots.txt` `Crawl-delay` spacing) and rejecting duplicate active IDs (`-32600`). `initialize` stays strictly serialized, `ping` responds immediately, mutating `pleb_evidence` calls enforce atomic commit boundaries (`delete` waits for earlier same-collection reads), and up to 32 additional requests totaling at most 8 MiB of input (4 MiB per line) queue behind active calls. Overflow returns JSON-RPC error `-32000` on the rejected ID without starting it. Closing stdin drains accepted work. A client that stops reading replies can stall the session once the output buffer fills.
 
 MCP sessions that negotiate version `2025-11-25` or `2025-06-18` receive non-redundant `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` (omitting `exit_code`) alongside a one-line `content[0].text` summary. Status text summarizes the structured report in one line. Document bodies remain clean in `content[i].text` without duplicated prose headers. Older clients (`2024-11-05` / `2025-03-26`) receive text-only prose with headers. Pass `pleb mcp --public-only` (or `PLEB_MCP_PUBLIC_ONLY=1`) to enforce public-host validation on single-URL `pleb_fetch` calls and reject passive `no_navigate` CDP attach as well as explicit `--proxy`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
 
@@ -1076,6 +1076,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_FAILURE_LOG` | Overrides persisted `stats/config.json` failure-log mode: `on` (origin+path without query/fragment, default), `host` (origin only), or `off` (disabled). |
 | `PLEB_NO_KEYCHAIN=1` | Disables macOS Keychain reads/writes (forces `credentials.json` under `--storage auto`; required for hermetic tests). |
 | `PLEB_CEF_RENDERER` | Explicit path to a `v6-meta` `pleb-renderer` binary (overrides `<state_dir>/cef` discovery). |
+| `PLEB_CEF_MAX_SLOTS` | Global daemon-wide CEF renderer concurrency cap (`1..=4`, default `2`), splitting the `128 MiB` aggregate disk cache across active slots. |
 | `PLEB_NO_HOME_CEF=1` | Disables fallback discovery of `~/.pleb/cef` (used in hermetic tests). |
 | `PLEB_DAEMON_EXECUTABLE` | Explicit path to the `pleb` executable spawned when auto-starting the background daemon. |
 | `PLEB_CLAUDE_SETTINGS` | Optional override for Claude Code's `settings.json` path edited by `pleb setup --hooks`. |

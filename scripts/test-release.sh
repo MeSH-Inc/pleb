@@ -114,6 +114,7 @@ for required in \
     "${ROOT_NAME}/SECURITY.md" \
     "${ROOT_NAME}/share/pleb/skills/pleb/SKILL.md" \
     "${ROOT_NAME}/share/pleb/cef/protocol.h" \
+    "${ROOT_NAME}/share/pleb/cef/ssrf.h" \
     "${ROOT_NAME}/share/pleb/cef/reveal_script.js" \
     "${ROOT_NAME}/share/pleb/scripts/generate-reveal-header.py" \
     "${ROOT_NAME}/share/pleb/scripts/install-cef-mac.sh" \
@@ -467,27 +468,30 @@ def check_catalog(profile, limit, expected_tools, calls=()):
     wire = output.stdout.splitlines(keepends=True)
     assert len(wire) == len(requests) and all(line.endswith(b"\n") for line in wire), profile
     lines = [json.loads(line) for line in wire]
-    assert [line["id"] for line in lines] == [r[0] for r in requests], profile
-    info = lines[0]["result"]
+    assert lines[0]["id"] == requests[0][0], profile
+    by_id = {line["id"]: line for line in lines}
+    assert set(by_id.keys()) == {r[0] for r in requests}, profile
+    info = by_id[1]["result"]
     assert info["protocolVersion"] == "2025-11-25", info
     assert info["serverInfo"]["name"] == "pleb", info
     assert info["serverInfo"]["version"] == expected_ver, info
-    size = len(wire[1])
+    tools_wire_idx = next(i for i, line in enumerate(lines) if line["id"] == max_id)
+    size = len(wire[tools_wire_idx])
     print(f"MCP {profile} tools/list, 1024-byte ID including quotes, response including LF: {size} B")
     assert size < limit, f"{profile} tools/list response is {size} bytes (limit < {limit})"
-    tools = lines[1]["result"]["tools"]
+    tools = by_id[max_id]["result"]["tools"]
     assert len(tools) == len(expected_tools) and {t["name"] for t in tools} == expected_tools, profile
-    return lines
+    return by_id
 
 
 core = {"pleb_fetch", "pleb_search", "pleb_status"}
 check_catalog("core", 4096, core)
-lines = check_catalog("full", 12288, core | {"pleb_crawl", "pleb_map", "pleb_extract", "pleb_evidence"}, [
+by_id = check_catalog("full", 12288, core | {"pleb_crawl", "pleb_map", "pleb_extract", "pleb_evidence"}, [
     (3, "tools/call", {"name": "pleb_extract", "arguments": {
         "content": "<main><p>Release smoke.</p></main>", "content_type": "text/html"}}),
     (4, "tools/call", {"name": "pleb_evidence", "arguments": {"action": "list"}}),
 ])
-tools = lines[1]["result"]["tools"]
+tools = by_id[max_id]["result"]["tools"]
 catalog_bytes = len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 assert catalog_bytes < 12288, f"MCP tool catalog is {catalog_bytes} bytes"
 assert all("outputSchema" not in tool for tool in tools), tools
@@ -498,10 +502,10 @@ assert evidence_bytes <= 1536, f"MCP evidence descriptor is {evidence_bytes} byt
 properties = evidence_tool["inputSchema"]["properties"]
 assert len(properties) == 15 and all(isinstance(prop["type"], str) for prop in properties.values())
 assert isinstance(properties["action"]["enum"], list)
-extract = lines[2]["result"]
+extract = by_id[3]["result"]
 assert extract["structuredContent"]["content_outcome"] == "complete", extract
 assert extract["content"][0]["text"].strip(), extract
-evidence = lines[3]["result"]
+evidence = by_id[4]["result"]
 assert evidence["isError"] is False, evidence
 assert evidence["structuredContent"] == {"action": "list", "collections": []}, evidence
 PY
