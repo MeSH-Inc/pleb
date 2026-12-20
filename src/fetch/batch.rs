@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Read};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::mpsc;
 use tokio::task::{Id, JoinSet};
 
 use super::{
@@ -549,8 +549,7 @@ async fn run_batch(
     let mut summary = BatchSummary::default();
     let mut next_index = 0;
     let mut workers = JoinSet::new();
-    let mut pending: HashMap<Id, (usize, Arc<String>, String)> = HashMap::new();
-    let mut host_sems: HashMap<String, (Arc<Semaphore>, usize)> = HashMap::new();
+    let mut pending: HashMap<Id, (usize, Arc<String>)> = HashMap::new();
     let mut input_closed = false;
 
     let result = loop {
@@ -564,12 +563,7 @@ async fn run_batch(
                     Ok((id, item)) => (id, Some(item)),
                     Err(error) => (error.id(), None),
                 };
-                let (index, url, host) = pending.remove(&id).expect("worker has an input");
-                let host_entry = host_sems.get_mut(&host).expect("worker has a host");
-                host_entry.1 -= 1;
-                if host_entry.1 == 0 {
-                    host_sems.remove(&host);
-                }
+                let (index, url) = pending.remove(&id).expect("worker has an input");
                 let item = item.unwrap_or_else(|| BatchItemResult::Failure(BatchItemFailure {
                     url: failure_url(&url),
                     ok: false,
@@ -594,12 +588,7 @@ async fn run_batch(
                     }
                 };
                 let ctx = Arc::clone(&ctx);
-                let host = batch_host_key(&ctx, &request.url, request.fetch.applies_rewrites());
-                let host_entry = host_sems
-                    .entry(host.clone())
-                    .or_insert_with(|| (Arc::new(Semaphore::new(2)), 0));
-                host_entry.1 += 1;
-                let semaphore = Arc::clone(&host_entry.0);
+                let origin = batch_origin_key(&ctx, &request.url, request.fetch.applies_rewrites());
                 let diagnostic_url = Arc::new(if ctx.is_authenticated() {
                     sanitize_diagnostic_origin(&request.url)
                 } else {
@@ -607,11 +596,11 @@ async fn run_batch(
                 });
                 let failure_url = Arc::clone(&diagnostic_url);
                 let worker = workers.spawn(async move {
-                    let _permit = semaphore.acquire_owned().await.expect("host semaphore is open");
+                    let _permit = ctx.politeness.acquire(&origin).await;
                     let result = fetch_document(&ctx, &request.url, &request.fetch).await;
                     BatchItemResult::from_result(&diagnostic_url, result, request.metadata_only)
                 });
-                pending.insert(worker.id(), (next_index, failure_url, host));
+                pending.insert(worker.id(), (next_index, failure_url));
                 next_index += 1;
             }
         }
@@ -621,14 +610,12 @@ async fn run_batch(
     result
 }
 
-fn batch_host_key(ctx: &RuntimeContext, raw_url: &str, apply_rewrites: bool) -> String {
+fn batch_origin_key(ctx: &RuntimeContext, raw_url: &str, apply_rewrites: bool) -> String {
     let Ok(parsed) = parse_http_url(raw_url) else {
         return "__invalid__".to_string();
     };
     let effective = resolve_target_url(ctx, &parsed, apply_rewrites);
-    effective
-        .host_str()
-        .map(str::to_ascii_lowercase)
+    crate::politeness::OriginPoliteness::origin_key_for_url(&effective)
         .unwrap_or_else(|| "__invalid__".to_string())
 }
 

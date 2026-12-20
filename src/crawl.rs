@@ -405,10 +405,21 @@ async fn resolve_polite_spacing(
         let Ok(robots_client) = ctx.robots_client() else {
             return DEFAULT_POLITE_SPACING;
         };
-        ctx.robots
+        match ctx
+            .robots
             .crawl_delay_with_policy(&robots_client, seed_url.as_str(), public_only)
             .await
-            .unwrap_or(DEFAULT_POLITE_SPACING)
+        {
+            Some(delay) => {
+                if let Some(origin) =
+                    crate::politeness::OriginPoliteness::origin_key_for_url(seed_url)
+                {
+                    ctx.politeness.record_crawl_delay(&origin, delay);
+                }
+                delay
+            }
+            None => DEFAULT_POLITE_SPACING,
+        }
     } else {
         DEFAULT_POLITE_SPACING
     }
@@ -611,6 +622,7 @@ async fn crawl_inner(
         seed_page_max_bytes,
         true,
         None,
+        Duration::ZERO,
     )
     .await
     .map_err(anyhow::Error::new)?
@@ -688,7 +700,6 @@ async fn crawl_inner(
     } else {
         DEFAULT_CRAWL_CONCURRENCY
     };
-    let mut next_dispatch_at = tokio::time::Instant::now() + polite_spacing;
     let mut depth: u32 = 1;
     let mut next_wave_remaining: usize = 0;
 
@@ -720,17 +731,10 @@ async fn crawl_inner(
                 reserved_slots += 1;
                 attempts_used += 1;
 
-                let now = tokio::time::Instant::now();
-                let dispatch_at = next_dispatch_at.max(now);
-                next_dispatch_at = dispatch_at + polite_spacing;
-
                 let opts_ref = &options;
                 let policy = &policy;
                 let url_for_log = url.clone();
                 in_flight.push(Box::pin(async move {
-                    if dispatch_at > tokio::time::Instant::now() {
-                        tokio::time::sleep_until(dispatch_at).await;
-                    }
                     match fetch_and_extract_page(
                         ctx,
                         url,
@@ -740,6 +744,7 @@ async fn crawl_inner(
                         per_page_max_bytes,
                         true,
                         Some(policy),
+                        polite_spacing,
                     )
                     .await
                     {
@@ -922,7 +927,12 @@ async fn fetch_and_extract_page(
     per_page_max_bytes: usize,
     collect_links: bool,
     policy: Option<&DiscoveryPolicy<'_>>,
+    requested_spacing: Duration,
 ) -> std::result::Result<Option<FetchedCrawlPage>, FetchError> {
+    let _origin_guard = ctx
+        .politeness
+        .acquire_for_url_with_spacing(&url, requested_spacing)
+        .await;
     let fetch_opts = FetchOptions {
         render: if ctx.is_authenticated() {
             RenderMode::Cronet
@@ -1599,9 +1609,15 @@ async fn map_inner(
             break;
         };
 
-        if pages_attempted > 0 {
-            tokio::time::sleep(polite_spacing).await;
-        }
+        let spacing = if pages_attempted == 0 {
+            Duration::ZERO
+        } else {
+            polite_spacing
+        };
+        let _origin_guard = ctx
+            .politeness
+            .acquire_for_url_with_spacing(&url, spacing)
+            .await;
         pages_attempted += 1;
 
         let nav = match fetch::fetch_document_with_links(ctx, &url, &map_fetch_opts, true).await {

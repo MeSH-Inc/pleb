@@ -16,6 +16,7 @@ pub use plan::{
     ToolCall, ToolCallError,
 };
 
+use session::CommitBoundary;
 pub use session::{serve_io, serve_stdio};
 
 use evidence::{
@@ -270,6 +271,7 @@ async fn call_tool(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     call: ToolCall,
+    commit_boundary: CommitBoundary,
 ) -> std::result::Result<Value, RpcError> {
     match call {
         ToolCall::Fetch(plan) => call_fetch(ctx, budget, plan).await,
@@ -297,9 +299,11 @@ async fn call_tool(
                 }),
             )),
         },
-        ToolCall::Evidence(arguments) => Ok(call_evidence(ctx, budget, *arguments)
-            .await
-            .unwrap_or_else(|error| evidence_tool_error(budget, &error))),
+        ToolCall::Evidence(arguments) => {
+            Ok(call_evidence(ctx, budget, *arguments, commit_boundary)
+                .await
+                .unwrap_or_else(|error| evidence_tool_error(budget, &error)))
+        }
     }
 }
 

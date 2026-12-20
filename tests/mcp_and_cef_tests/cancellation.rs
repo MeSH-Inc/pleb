@@ -160,7 +160,13 @@ async fn cancel_held_fetch_keeps_session_usable_and_drains_the_transport() {
                     std::io::ErrorKind::WouldBlock
                 );
                 s.send(fetch(&origin, json!("2"), "/never")).await;
+                let never = accept(&origin, "/never").await;
                 s.send(cancel(json!("2"))).await;
+                disconnected(never).await;
+                assert_eq!(
+                    held.try_read(&mut [0]).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
                 s.send(cancel(json!(2))).await;
                 s.send(cancel(json!(2))).await;
                 s.send(ping(4)).await;
@@ -206,18 +212,23 @@ async fn partial_frame_survives_completion_and_eof_drains_accepted_work() {
     s.send(fetch(&origin, json!("first"), "/first")).await;
     let first = accept(&origin, "/first").await;
     s.send(fetch(&origin, json!("next"), "/next")).await;
+    let next = accept(&origin, "/next").await;
     s.send(ping(1)).await;
     s.receive(json!(1)).await;
     let line = format!("{}\n", ping(2));
     s.input.write_all(&line.as_bytes()[..10]).await.unwrap();
     answer(first).await;
-    s.receive(json!("first")).await;
-    let next = accept(&origin, "/next").await;
     s.input.write_all(&line.as_bytes()[10..]).await.unwrap();
     s.input.shutdown().await.unwrap();
-    s.receive(json!(2)).await;
     answer(next).await;
-    s.receive(json!("next")).await;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..3 {
+        let reply = s.read_reply().await;
+        seen.insert(reply["id"].clone());
+    }
+    assert!(seen.contains(&json!("first")));
+    assert!(seen.contains(&json!("next")));
+    assert!(seen.contains(&json!(2)));
     s.finish().await;
 }
 
@@ -229,31 +240,46 @@ async fn control_messages_survive_saturated_queue_and_slow_output() {
     // This line cannot fit in the 128-byte reply pipe until we read it.
     s.send(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
         .await;
+    // Occupy all 4 concurrent active call slots (distinct origins so per-origin cap of 2 does not block).
+    let origin2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     s.send(fetch(&origin, json!("active"), "/active")).await;
     let active = accept(&origin, "/active").await;
-    for id in 2..=34 {
+    s.send(fetch(&origin, json!(2), "/active2")).await;
+    let active2 = accept(&origin, "/active2").await;
+    s.send(fetch(&origin2, json!(3), "/active3")).await;
+    let active3 = accept(&origin2, "/active3").await;
+    s.send(fetch(&origin2, json!(4), "/active4")).await;
+    let active4 = accept(&origin2, "/active4").await;
+    // Fill MAX_PENDING (32) queued requests (5..=36), then overflow on 37.
+    for id in 5..=37 {
         s.send(fetch(&origin, json!(id), "/queued")).await;
     }
-    s.send(cancel(json!(2))).await;
-    s.send(ping(35)).await;
-    s.send(fetch(&origin, json!(36), "/queued")).await;
-    for id in 3..=33 {
+    s.send(cancel(json!(5))).await;
+    s.send(ping(38)).await;
+    s.send(fetch(&origin, json!(39), "/queued")).await;
+    for id in 6..=36 {
         s.send(cancel(json!(id))).await;
     }
-    s.send(cancel(json!(36))).await;
-    s.send(cancel(json!("active"))).await;
-    disconnected(active).await;
+    s.send(cancel(json!(39))).await;
+    for id in [json!("active"), json!(2), json!(3), json!(4)] {
+        s.send(cancel(id)).await;
+    }
+    for sock in [active, active2, active3, active4] {
+        disconnected(sock).await;
+    }
+    let mut got = std::collections::HashMap::new();
+    for _ in 0..3 {
+        let reply = s.read_reply().await;
+        got.insert(reply["id"].clone(), reply);
+    }
     assert_eq!(
-        s.receive(json!(1)).await["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
+        got[&json!(1)]["result"]["tools"].as_array().unwrap().len(),
         7
     );
-    assert_eq!(s.receive(json!(34)).await["error"]["code"], -32000);
-    s.receive(json!(35)).await;
-    s.send(ping(37)).await;
-    s.receive(json!(37)).await;
+    assert_eq!(got[&json!(37)]["error"]["code"], -32000);
+    assert_eq!(got[&json!(38)]["result"], json!({}));
+    s.send(ping(40)).await;
+    s.receive(json!(40)).await;
     s.finish().await;
 }
 
@@ -315,6 +341,8 @@ async fn cancellation_is_local_to_one_session_even_when_ids_match() {
 async fn cancelling_search_preserves_only_the_dispatched_reservation() {
     let state = TempStateDir::new();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hold_origin_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hold_origin_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut child = mcp_command(&state)
         .env(
             "SEARXNG_URL",
@@ -334,7 +362,27 @@ async fn cancelling_search_preserves_only_the_dispatched_reservation() {
         .await
         .unwrap();
     let socket = accept(&origin, "/search").await;
-    for message in [search(2), cancel(json!(2)), cancel(json!(1))] {
+    // Occupy the remaining 3 active call slots so `search(2)` is queued behind active work.
+    let mut held = Vec::new();
+    for (id, listener, path) in [
+        (10, &hold_origin_a, "/h1"),
+        (11, &hold_origin_a, "/h2"),
+        (12, &hold_origin_b, "/h3"),
+    ] {
+        input
+            .write_all(format!("{}\n", fetch(listener, json!(id), path)).as_bytes())
+            .await
+            .unwrap();
+        held.push(accept(listener, path).await);
+    }
+    for message in [
+        search(2),
+        cancel(json!(2)),
+        cancel(json!(1)),
+        cancel(json!(10)),
+        cancel(json!(11)),
+        cancel(json!(12)),
+    ] {
         input
             .write_all(format!("{message}\n").as_bytes())
             .await
@@ -345,6 +393,9 @@ async fn cancelling_search_preserves_only_the_dispatched_reservation() {
         .unwrap();
     assert_eq!(pong["id"], 3, "{pong}");
     disconnected(socket).await;
+    for s in held {
+        disconnected(s).await;
+    }
     drop(input);
     assert!(timeout(LIMIT, child.wait())
         .await
@@ -361,9 +412,19 @@ async fn cancelling_search_preserves_only_the_dispatched_reservation() {
 async fn queued_wire_bytes_are_bounded_and_reclaimed_on_cancel() {
     let state = TempStateDir::new();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut s = Session::new(&state, false, McpProfile::Full);
-    s.send(fetch(&origin, json!(1), "/held")).await;
-    let socket = accept(&origin, "/held").await;
+    // Fill all 4 active slots before testing queued byte accounting.
+    let mut held = Vec::new();
+    for (id, listener, path) in [
+        (1, &origin, "/held1"),
+        (10, &origin, "/held2"),
+        (11, &origin2, "/held3"),
+        (12, &origin2, "/held4"),
+    ] {
+        s.send(fetch(listener, json!(id), path)).await;
+        held.push(accept(listener, path).await);
+    }
     let padding = vec![b' '; 3 * 1024 * 1024];
     for id in 2..=5 {
         s.input.write_all(&padding).await.unwrap();
@@ -373,10 +434,12 @@ async fn queued_wire_bytes_are_bounded_and_reclaimed_on_cancel() {
             s.send(cancel(json!(2))).await;
         }
     }
-    for id in [3, 5, 1] {
+    for id in [3, 5, 1, 10, 11, 12] {
         s.send(cancel(json!(id))).await;
     }
-    disconnected(socket).await;
+    for socket in held {
+        disconnected(socket).await;
+    }
     s.finish().await;
 }
 
@@ -410,26 +473,63 @@ async fn batch_cancel_drops_all_active_workers_and_never_dispatches_the_tail() {
 }
 
 #[tokio::test]
-async fn racing_cancel_and_completion_have_at_most_one_result_before_the_barrier() {
+async fn racing_cancel_and_completion_have_at_most_one_result_per_id() {
     let state = TempStateDir::new();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut s = Session::new(&state, false, McpProfile::Core);
-    for n in 0..5 {
+    let mut fetch_counts = std::collections::HashMap::<i64, usize>::new();
+    let mut list_seen = std::collections::HashSet::<i64>::new();
+    let mut ping_seen = std::collections::HashSet::<i64>::new();
+    for n in 0..5i64 {
+        let fetch_id = 10 + n;
+        let list_id = 100 + n;
+        let ping_id = 200 + n;
         let path = format!("/race{n}");
-        s.send(fetch(&origin, json!(1), &path)).await;
+        s.send(fetch(&origin, json!(fetch_id), &path)).await;
         answer(accept(&origin, &path).await).await;
-        s.send(cancel(json!(1))).await;
-        s.send(json!({"jsonrpc":"2.0","method":"tools/list","id":2}))
+        s.send(cancel(json!(fetch_id))).await;
+        s.send(json!({"jsonrpc":"2.0","method":"tools/list","id":list_id}))
             .await;
-        let mut reply = s.read_reply().await;
-        if reply["id"] == 1 {
-            assert_eq!(reply["result"]["isError"], false);
-            reply = s.read_reply().await;
+        s.send(ping(ping_id as u64)).await;
+        while !list_seen.contains(&list_id) || !ping_seen.contains(&ping_id) {
+            let reply = s.read_reply().await;
+            let id = reply["id"].as_i64().unwrap();
+            if id == fetch_id {
+                assert_eq!(reply["result"]["isError"], false, "{reply}");
+                *fetch_counts.entry(id).or_default() += 1;
+                assert!(fetch_counts[&id] <= 1, "duplicate reply for {id}");
+            } else if id == list_id {
+                assert!(reply["result"]["tools"].is_array());
+                assert!(list_seen.insert(id));
+            } else if id == ping_id {
+                assert!(ping_seen.insert(id));
+            } else if (10..15).contains(&id) {
+                assert_eq!(reply["result"]["isError"], false, "{reply}");
+                *fetch_counts.entry(id).or_default() += 1;
+                assert!(fetch_counts[&id] <= 1, "duplicate reply for {id}");
+            } else {
+                panic!("unexpected reply: {reply}");
+            }
         }
-        assert_eq!(reply["id"], 2);
-        assert!(reply["result"]["tools"].is_array());
     }
-    s.finish().await;
+    s.input.shutdown().await.unwrap();
+    loop {
+        let mut line = String::new();
+        let n = timeout(LIMIT, s.output.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let id = reply["id"].as_i64().unwrap();
+        assert!((10..15).contains(&id), "unexpected late reply: {reply}");
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        *fetch_counts.entry(id).or_default() += 1;
+        assert!(fetch_counts[&id] <= 1, "duplicate reply for {id}");
+    }
+    s.task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

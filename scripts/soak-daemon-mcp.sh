@@ -143,13 +143,15 @@ proc = subprocess.run(
 wire = proc.stdout.splitlines(keepends=True)
 assert all(line.endswith(b"\n") for line in wire)
 lines = [json.loads(line) for line in wire]
-assert [line["id"] for line in lines] == [1, 2, 3, 4]
-assert lines[0]["result"]["protocolVersion"] == "2025-11-25"
-assert len(wire[1]) < 12288 and len(lines[1]["result"]["tools"]) == 7
-assert lines[2]["result"]["isError"] is False
-assert f"Soak Test /mcp-{seq}" in lines[2]["result"]["content"][0]["text"]
-assert lines[3]["result"]["isError"] is False
-assert lines[3]["result"]["structuredContent"]["daemon"]["pid"] == int(sys.argv[5])
+assert len(lines) == 4
+by_id = {line["id"]: (raw, line) for raw, line in zip(wire, lines)}
+assert set(by_id.keys()) == {1, 2, 3, 4}
+assert by_id[1][1]["result"]["protocolVersion"] == "2025-11-25"
+assert len(by_id[2][0]) < 12288 and len(by_id[2][1]["result"]["tools"]) == 7
+assert by_id[3][1]["result"]["isError"] is False
+assert f"Soak Test /mcp-{seq}" in by_id[3][1]["result"]["content"][0]["text"]
+assert by_id[4][1]["result"]["isError"] is False
+assert by_id[4][1]["result"]["structuredContent"]["daemon"]["pid"] == int(sys.argv[5])
 PY
     MCP_CALLS=$((MCP_CALLS + 1))
 done

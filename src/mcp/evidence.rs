@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use super::explore::fitting_item_count;
 use super::fetch::{set_omission, set_optional};
 use super::plan::{EvidenceActionKind, EvidenceToolArguments, ToolCallError};
+use super::session::CommitBoundary;
 use super::{
     clamp_meta_field, json_line_len, tool_error, tool_ok, tool_success, WireBudget,
     MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_SINGLE_STRUCTURED_BYTES,
@@ -34,6 +35,7 @@ pub(super) async fn call_evidence(
     ctx: &RuntimeContext,
     budget: WireBudget<'_>,
     args: EvidenceToolArguments,
+    commit_boundary: CommitBoundary,
 ) -> Result<Value, EvidenceError> {
     let op = match args.action {
         EvidenceActionKind::Capture => crate::stats::EvidenceOpKind::Capture,
@@ -44,7 +46,7 @@ pub(super) async fn call_evidence(
         EvidenceActionKind::List => crate::stats::EvidenceOpKind::List,
         EvidenceActionKind::Delete => crate::stats::EvidenceOpKind::Delete,
     };
-    let result = call_evidence_inner(ctx, budget, args).await;
+    let result = call_evidence_inner(ctx, budget, args, commit_boundary).await;
     crate::stats::record_for_context(
         ctx,
         crate::stats::StatsEvent::Evidence {
@@ -60,6 +62,7 @@ async fn call_evidence_inner(
     ctx: &RuntimeContext,
     budget: WireBudget<'_>,
     args: EvidenceToolArguments,
+    commit_boundary: CommitBoundary,
 ) -> Result<Value, EvidenceError> {
     use EvidenceActionKind::*;
     let state_dir = &ctx.config.state_dir;
@@ -69,11 +72,16 @@ async fn call_evidence_inner(
         Capture => {
             let collection = args.collection.expect("validated collection");
             let url = args.url.expect("validated URL");
+            let _origin_guard = ctx.politeness.acquire_for_url(url.as_str()).await;
             let preflight = |record: &crate::evidence::SnapshotRecord| {
                 let receipt = CaptureOutput::receipt(record);
                 let mut metadata = evidence_metadata(Capture, &receipt);
                 set_omission(&mut metadata, "omitted_units", receipt.unit_count);
-                preflight_evidence_receipt(budget, &metadata)
+                preflight_evidence_receipt(budget, &metadata)?;
+                // `preflight` executes synchronously inside `EvidenceStore::commit_with_initial_manifest`
+                // after network fetch and projection complete, immediately before disk writes.
+                commit_boundary.mark_committed();
+                Ok(())
             };
             let receipt = ops::capture_mcp_snapshot(
                 ctx,
@@ -181,6 +189,9 @@ async fn call_evidence_inner(
                 total_bytes: u64::MAX,
             };
             preflight_evidence_receipt(budget, &evidence_metadata(Delete, &receipt))?;
+            // Transition atomically before handing the delete commit to `spawn_blocking`
+            // so cancellation can no longer drop the future or suppress its actual outcome.
+            commit_boundary.mark_committed();
             let state_dir = state_dir.to_path_buf();
             let collection = receipt.collection;
             let snapshot_id = receipt.deleted_snapshot_id.expect("validated snapshot ID");

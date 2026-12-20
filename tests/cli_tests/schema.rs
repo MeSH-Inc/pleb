@@ -1568,8 +1568,8 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
         .write_all(format!("{initialize}\n").as_bytes())
         .await
         .unwrap();
-    for urls_only in [true, false] {
-        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+    for (id, urls_only) in [(1, true), (2, false)] {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": "pleb_search", "arguments": {"query": "manual", "provider": "searxng", "urls_only": urls_only}}});
         stdin
             .write_all(format!("{request}\n").as_bytes())
@@ -2108,7 +2108,12 @@ fn offline_evidence_outputs_validate_against_their_schema() {
         ),
     );
     assert_eq!(responses.len(), requests.len() + 1);
-    for (response, arguments) in responses[1..responses.len() - 1].iter().zip(requests) {
+    let by_id: std::collections::BTreeMap<u64, &Value> = responses[1..]
+        .iter()
+        .map(|response| (response["id"].as_u64().unwrap(), response))
+        .collect();
+    for (index, arguments) in requests[..requests.len() - 1].iter().enumerate() {
+        let response = by_id[&(index as u64 + 1)];
         let result = &response["result"];
         assert_eq!(result["isError"], false, "{response}");
         let metadata = &result["structuredContent"];
@@ -2118,7 +2123,7 @@ fn offline_evidence_outputs_validate_against_their_schema() {
             check_evidence_search_output(&catalog, "mcp_structured", metadata);
         }
     }
-    let result = &responses.last().unwrap()["result"];
+    let result = &by_id[&(requests.len() as u64)]["result"];
     assert_eq!(result["isError"], true, "{result}");
     let error = result["structuredContent"].clone();
     assert!(error["hint"].is_string() && error.get("exit_code").is_none());

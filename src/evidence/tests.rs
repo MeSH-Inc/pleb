@@ -2022,3 +2022,186 @@ fn evidence_search_demotes_toc_units_and_dot_leader_snippets_with_exact_replay()
     assert_eq!(out.matches[1].heading, "Table of Contents");
     assert!(out.matches[0].score > out.matches[1].score);
 }
+
+#[test]
+fn crash_consistency_recovers_idempotently_across_every_publication_and_delete_stage() {
+    fn write_private(path: &Path, bytes: &[u8]) {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    let state = StateDirectory::new();
+    let (store, name, col_dir) = initialize(&state, 8);
+    let locks_dir = state.path().join("evidence/.locks");
+    let proj1 = document("# Doc One\n\nCommitted first body.");
+    let proj2 = document("# Doc Two\n\nCommitted second body sharing blob.");
+    let proj3 = document("# Doc Three\n\nPost-recovery body.");
+    let shared_raw = b"shared-raw-bytes-v1";
+    let first = store
+        .commit_snapshot(&name, local_snapshot(shared_raw, &proj1))
+        .unwrap();
+    let shared = store
+        .commit_snapshot(&name, local_snapshot(shared_raw, &proj2))
+        .unwrap();
+    let first_citation = handle(&name, &first);
+    let shared_citation = handle(&name, &shared);
+    let expected_first_bytes = store.read_citation(&first_citation, true).unwrap();
+    let expected_shared_bytes = store.read_citation(&shared_citation, true).unwrap();
+
+    // Stage 1: interrupted sequence advance (sequence file ahead + leftover .tmp-*.sequence).
+    let seq_path = locks_dir.join(format!("{name}.sequence"));
+    let seq_tmp = locks_dir.join(format!(".tmp-{name}.sequence"));
+    let old_seq = u64::from_be_bytes(fs::read(&seq_path).unwrap().try_into().unwrap());
+    let bumped_seq = old_seq + 17;
+    write_private(&seq_path, &bumped_seq.to_be_bytes());
+    write_private(&seq_tmp, &999u64.to_be_bytes());
+
+    // Stage 2: interrupted blob publish/sync (orphan blob + leftover blob .tmp-*).
+    let orphan_blob = col_dir.join(format!("blobs/{}.blob", "a".repeat(64)));
+    let orphan_blob_tmp = col_dir.join("blobs/.tmp-interrupted-blob");
+    write_private(&orphan_blob, b"partial-blob-data");
+    write_private(&orphan_blob_tmp, b"partial-blob-tmp");
+
+    // Stage 3: interrupted snapshot publish/sync (projection-only, projection+record, and .tmp-*).
+    let orphan_md_only = col_dir.join("snapshots/ev_1111111111111111.md");
+    let orphan_pair_md = col_dir.join("snapshots/ev_2222222222222222.md");
+    let orphan_pair_json = col_dir.join("snapshots/ev_2222222222222222.json");
+    let orphan_snap_tmp = col_dir.join("snapshots/.tmp-interrupted-snap");
+    write_private(&orphan_md_only, b"# Unreferenced projection");
+    write_private(&orphan_pair_md, b"# Unreferenced pair");
+    write_private(&orphan_pair_json, b"{truncated");
+    write_private(&orphan_snap_tmp, b"partial-snap-tmp");
+
+    // Stage 4: interrupted manifest replacement (leftover corrupt .tmp-manifest.json).
+    let manifest_tmp = col_dir.join(".tmp-manifest.json");
+    write_private(&manifest_tmp, b"{corrupt-partial-manifest");
+
+    // Reopen read-only: committed snapshots remain byte-identical and intact.
+    let reopened = EvidenceStore::open_existing(state.path()).unwrap().unwrap();
+    let list_before = reopened.list_snapshots(&name).unwrap();
+    assert_eq!(list_before.snapshots.len(), 2);
+    assert_eq!(
+        reopened
+            .read_citation(&first_citation, true)
+            .unwrap()
+            .passage(),
+        expected_first_bytes.passage()
+    );
+    assert_eq!(
+        reopened
+            .read_citation(&shared_citation, true)
+            .unwrap()
+            .passage(),
+        expected_shared_bytes.passage()
+    );
+
+    // Committing after reopen cleans all publication orphans and advances sequence past high-water mark.
+    let third = reopened
+        .commit_snapshot(&name, local_snapshot(b"unique-raw-v3", &proj3))
+        .unwrap();
+    let new_seq = u64::from_be_bytes(fs::read(&seq_path).unwrap().try_into().unwrap());
+    assert!(
+        new_seq > bumped_seq,
+        "sequence {new_seq} must strictly advance past interrupted high-water mark {bumped_seq}"
+    );
+    for stale in [
+        &orphan_blob,
+        &orphan_blob_tmp,
+        &orphan_md_only,
+        &orphan_pair_md,
+        &orphan_pair_json,
+        &orphan_snap_tmp,
+        &manifest_tmp,
+    ] {
+        assert!(
+            !stale.exists(),
+            "recovery must collect orphan {}",
+            stale.display()
+        );
+    }
+
+    // Stage 5: interrupted post-manifest delete unlink.
+    // (a) Remove `third` (unique blob) from manifest only, leaving .json, .md, and .blob behind.
+    // (b) Also verify deleting `first` (shared blob) removes its snapshot files while preserving the shared blob.
+    let manifest_path = col_dir.join("manifest.json");
+    let mut after_third = reopened.list_snapshots(&name).unwrap();
+    let third_entry = after_third
+        .snapshots
+        .remove(third.snapshot_id.as_str())
+        .unwrap();
+    after_third.total_bytes = after_third
+        .total_bytes
+        .saturating_sub(third_entry.bytes_on_disk)
+        .saturating_sub(third.source_bytes);
+    write_private(&manifest_path, &serde_json::to_vec(&after_third).unwrap());
+
+    let third_json = col_dir.join(format!("snapshots/{}.json", third.snapshot_id));
+    let third_md = col_dir.join(format!("snapshots/{}.md", third.snapshot_id));
+    let third_blob = col_dir.join(format!("blobs/{}.blob", third.acquired_sha256));
+    assert!(third_json.exists() && third_md.exists() && third_blob.exists());
+
+    let reopened2 = EvidenceStore::open_existing(state.path()).unwrap().unwrap();
+    assert_eq!(
+        reopened2
+            .read_citation(&handle(&name, &third), false)
+            .unwrap_err()
+            .kind(),
+        "not_found"
+    );
+    assert_eq!(reopened2.list_snapshots(&name).unwrap().snapshots.len(), 2);
+
+    // Deleting `first` (which shares `shared_raw` with `shared`) triggers orphan collection
+    // for `third`'s leftover files while strictly preserving the still-referenced shared blob.
+    let post_delete = reopened2
+        .delete_snapshot(&name, &first.snapshot_id)
+        .unwrap();
+    assert_eq!(post_delete.snapshots.len(), 1);
+    assert!(!third_json.exists() && !third_md.exists() && !third_blob.exists());
+    let shared_blob = col_dir.join(format!("blobs/{}.blob", shared.acquired_sha256));
+    assert!(
+        shared_blob.exists(),
+        "shared blob still referenced by remaining snapshot must survive recovery"
+    );
+    assert_eq!(
+        reopened2
+            .read_citation(&shared_citation, true)
+            .unwrap()
+            .passage(),
+        expected_shared_bytes.passage()
+    );
+
+    // Stage 6: interrupted retired collection deletion leaves residue that clears idempotently.
+    let gone = CollectionName::parse("gone").unwrap();
+    reopened2
+        .init_collection(&gone, DEFAULT_MAX_TOTAL_BYTES, 4, McpAccess::None)
+        .unwrap();
+    let gone_dir = state.path().join("evidence/gone");
+    let retired_name_dir = state.path().join("evidence/.tmp-delete-gone");
+    fs::rename(&gone_dir, &retired_name_dir).unwrap();
+    write_private(
+        &retired_name_dir.join("snapshots/ev_deadbeefdeadbeef.md"),
+        b"stale",
+    );
+    reopened2.delete_collection(&gone).unwrap();
+    assert!(!retired_name_dir.exists());
+
+    // Idempotency: repeated init + list + read converges to identical state and accounting.
+    let converged_a = reopened2
+        .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 8, McpAccess::None)
+        .unwrap();
+    let converged_b = reopened2
+        .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 8, McpAccess::None)
+        .unwrap();
+    assert_eq!(converged_a.total_bytes, converged_b.total_bytes);
+    assert_eq!(converged_a.snapshots.len(), 1);
+    assert_eq!(converged_a.total_bytes, post_delete.total_bytes);
+    // Stage-1 leftover `.tmp-<col>.sequence` is also cleaned automatically by `replace()`.
+    assert!(!seq_tmp.exists());
+}

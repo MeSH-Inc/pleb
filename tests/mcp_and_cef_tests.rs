@@ -2280,3 +2280,806 @@ async fn mcp_reveal_rescues_in_dom_panels_without_a_browser() {
     }
     handle.abort();
 }
+
+#[tokio::test]
+async fn w2a_mcp_concurrent_fast_overtakes_slow_and_targeted_cancel_preserves_sibling() {
+    let slow_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fast_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_base = format!("http://{}", slow_origin.local_addr().unwrap());
+    let fast_base = format!("http://{}", fast_origin.local_addr().unwrap());
+
+    let dir = TempStateDir::new();
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+    let init = send_rpc(
+        &mut writer,
+        &mut reader,
+        &initialize_request(0, "2025-11-25"),
+    )
+    .await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+
+    // 1. Send slow request #1 (held open) and slow request #2 (held open), then fast request #3.
+    async fn send_raw(w: &mut tokio::io::DuplexStream, v: Value) {
+        w.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+    }
+    send_raw(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"pleb_fetch","arguments":{"url":format!("{slow_base}/held-1"),"no_cache":true}
+        }}),
+    )
+    .await;
+    send_raw(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"pleb_fetch","arguments":{"url":format!("{slow_base}/held-2"),"no_cache":true}
+        }}),
+    )
+    .await;
+    async fn accept_with_path(listener: &TcpListener) -> (tokio::net::TcpStream, String) {
+        let (mut sock, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0u8; 2048];
+        let mut read = 0usize;
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf[read..]))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP request headers");
+            read += n;
+            if buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let req = String::from_utf8_lossy(&buf[..read]);
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/")
+            .to_owned();
+        (sock, path)
+    }
+    let (sock_a, path_a) = accept_with_path(&slow_origin).await;
+    let (sock_b, path_b) = accept_with_path(&slow_origin).await;
+    let (mut held1, mut held2) = if path_a == "/held-1" {
+        assert_eq!(path_b, "/held-2");
+        (sock_a, sock_b)
+    } else {
+        assert_eq!(path_a, "/held-2");
+        assert_eq!(path_b, "/held-1");
+        (sock_b, sock_a)
+    };
+
+    // Fast request #3 hits a different origin and MUST finish BEFORE #1 and #2.
+    send_raw(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+            "name":"pleb_fetch","arguments":{"url":format!("{fast_base}/fast"),"no_cache":true}
+        }}),
+    )
+    .await;
+    let (mut fast_sock, _) = tokio::time::timeout(Duration::from_secs(5), fast_origin.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut req_buf = [0u8; 1024];
+    let _ = fast_sock.read(&mut req_buf).await.unwrap();
+    let fast_body = "<html><body><main><h1>Fast Reply</h1></main></body></html>";
+    fast_sock
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{fast_body}",
+                fast_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let fast_reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        fast_reply["id"], 3,
+        "fast origin must overtake slow: {fast_reply}"
+    );
+    assert_eq!(fast_reply["result"]["isError"], false);
+
+    // 2. Cancel held #1 ONLY; held #2 must stay open and complete cleanly.
+    send_raw(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}),
+    )
+    .await;
+    let mut probe = [0u8; 1];
+    let eof = tokio::time::timeout(Duration::from_secs(5), held1.read(&mut probe))
+        .await
+        .unwrap();
+    assert!(
+        matches!(eof, Ok(0) | Err(_)),
+        "held1 must close on cancel: {eof:?}"
+    );
+    assert_eq!(
+        held2.try_read(&mut probe).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "cancelling #1 must leave sibling #2 alive"
+    );
+    let _ = req_buf;
+    let slow_body = "<html><body><main><h1>Slow Two Survived</h1></main></body></html>";
+    held2
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{slow_body}",
+                slow_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let reply2: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply2["id"], 2, "{reply2}");
+    assert!(reply2["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Slow Two Survived"));
+
+    drop(writer);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn w2a_mcp_duplicate_active_id_rejected_and_distinct_id_types_coexist() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", origin.local_addr().unwrap());
+    let dir = TempStateDir::new();
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+    let req = |id: Value, path: &str| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"pleb_fetch","arguments":{"url":format!("{base}{path}"),"no_cache":true}
+        }})
+    };
+    writer
+        .write_all(format!("{}\n", req(json!(2), "/num")).as_bytes())
+        .await
+        .unwrap();
+    let (mut num_sock, _) = tokio::time::timeout(Duration::from_secs(5), origin.accept())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Exact duplicate numeric 2 must be rejected with -32600 without cancelling active numeric 2.
+    let dup = send_rpc(&mut writer, &mut reader, &req(json!(2), "/dup")).await;
+    assert_eq!(dup["id"], 2);
+    assert_eq!(dup["error"]["code"], -32600, "{dup}");
+
+    // String "2" is a distinct CanonicalRequestId and runs concurrently alongside numeric 2.
+    writer
+        .write_all(format!("{}\n", req(json!("2"), "/str")).as_bytes())
+        .await
+        .unwrap();
+    let (mut str_sock, _) = tokio::time::timeout(Duration::from_secs(5), origin.accept())
+        .await
+        .unwrap()
+        .unwrap();
+
+    for (sock, label) in [(&mut num_sock, "NumOK"), (&mut str_sock, "StrOK")] {
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf).await.unwrap();
+        let body = format!("<html><body><main><h1>{label}</h1></main></body></html>");
+        sock.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut replies = Vec::new();
+    for _ in 0..2 {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        replies.push(serde_json::from_str::<Value>(&line).unwrap());
+    }
+    assert!(replies
+        .iter()
+        .any(|r| r["id"] == json!(2) && r["result"]["isError"] == false));
+    assert!(replies
+        .iter()
+        .any(|r| r["id"] == json!("2") && r["result"]["isError"] == false));
+
+    drop(writer);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn w2a_mcp_initialize_serializes_against_active_and_subsequent_calls() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", origin.local_addr().unwrap());
+    let dir = TempStateDir::new();
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+    writer
+        .write_all(
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                    "name":"pleb_fetch","arguments":{"url":format!("{base}/before"),"no_cache":true}
+                }}),
+                initialize_request(2, "2024-11-05"),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+                    "name":"pleb_fetch","arguments":{"url":format!("{base}/after"),"no_cache":true}
+                }}),
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    let (mut before_sock, _) = tokio::time::timeout(Duration::from_secs(5), origin.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // Neither initialize (2) nor /after (3) may overtake active /before (1).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), origin.accept())
+            .await
+            .is_err(),
+        "/after must wait for initialize to drain /before"
+    );
+    let mut buf = [0u8; 1024];
+    let _ = before_sock.read(&mut buf).await.unwrap();
+    let b1 = "<html><body><main><h1>Before</h1></main></body></html>";
+    before_sock
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b1}",
+                b1.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let r1: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(r1["id"], 1);
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    let r2: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(r2["id"], 2);
+    assert_eq!(r2["result"]["protocolVersion"], "2024-11-05");
+
+    let (mut after_sock, _) = tokio::time::timeout(Duration::from_secs(5), origin.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = after_sock.read(&mut buf).await.unwrap();
+    after_sock
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b1}",
+                b1.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    let r3: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(r3["id"], 3);
+    // 2024-11-05 omits structuredContent, proving initialize took effect before /after.
+    assert!(r3["result"].get("structuredContent").is_none());
+
+    drop(writer);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn w2a_mcp_evidence_delete_commit_boundary_never_drops_committed_outcome() {
+    use pleb::evidence::{ops, CollectionName, EvidenceStore, McpAccess, DEFAULT_MAX_TOTAL_BYTES};
+
+    let dir = TempStateDir::new();
+    let store = EvidenceStore::new(dir.path()).unwrap();
+    let col = CollectionName::parse("audit").unwrap();
+    store
+        .init_collection(&col, DEFAULT_MAX_TOTAL_BYTES, 16, McpAccess::ReadWrite)
+        .unwrap();
+
+    let mut snap_ids = Vec::new();
+    for i in 0..5 {
+        let md_path = dir.path().join(format!("snap-{i}.md"));
+        std::fs::write(
+            &md_path,
+            format!("# Snapshot {i}\n\nDurable content {i}.\n"),
+        )
+        .unwrap();
+        let imported = ops::import_local_snapshot(
+            dir.path(),
+            None,
+            &col,
+            ops::ImportOptions {
+                source: ops::ImportSource::Path(md_path),
+                url: None,
+                content_type: Some("text/markdown".into()),
+                expected_sha256: None,
+                allow_mcp_exposure: true,
+                max_collection_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+        snap_ids.push(imported.snapshot_id);
+    }
+
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+    send_rpc(
+        &mut writer,
+        &mut reader,
+        &initialize_request(0, "2025-11-25"),
+    )
+    .await;
+
+    for (idx, snap_id) in snap_ids.iter().enumerate() {
+        let del_id = 10 + idx as i64;
+        let ping_id = 100 + idx as i64;
+        writer
+            .write_all(
+                format!(
+                    "{}\n{}\n{}\n",
+                    json!({"jsonrpc":"2.0","id":del_id,"method":"tools/call","params":{
+                        "name":"pleb_evidence","arguments":{
+                            "action":"delete","collection":"audit","snapshot_id":snap_id.as_str()
+                        }
+                    }}),
+                    json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":del_id}}),
+                    json!({"jsonrpc":"2.0","id":ping_id,"method":"ping"}),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let mut got_del = None;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["id"] == json!(del_id) {
+                got_del = Some(reply);
+            } else if reply["id"] == json!(ping_id) {
+                break;
+            }
+        }
+        // Barrier: wait briefly in case the committed delete finishes right after ping.
+        let still_exists = store
+            .list_snapshots(&col)
+            .unwrap()
+            .snapshots
+            .contains_key(snap_id.as_str());
+        if got_del.is_none() && !still_exists {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .expect("committed delete MUST deliver its reply even after cancel")
+                .unwrap();
+            got_del = Some(serde_json::from_str(&line).unwrap());
+        }
+        if let Some(reply) = got_del {
+            assert_eq!(reply["id"], del_id);
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            assert_eq!(
+                reply["result"]["structuredContent"]["deleted_snapshot_id"],
+                snap_id.as_str()
+            );
+        }
+    }
+
+    drop(writer);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn w2a_mcp_shared_per_origin_politeness_enforces_crawl_delay_and_concurrency_cap() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", origin.local_addr().unwrap());
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let page_times = Arc::new(Mutex::new(Vec::<std::time::Instant>::new()));
+
+    let active_c = Arc::clone(&active);
+    let max_active_c = Arc::clone(&max_active);
+    let times_c = Arc::clone(&page_times);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = origin.accept().await else {
+                break;
+            };
+            let active_c = Arc::clone(&active_c);
+            let max_active_c = Arc::clone(&max_active_c);
+            let times_c = Arc::clone(&times_c);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/robots.txt" {
+                    let body = "User-agent: *\nAllow: /\nCrawl-delay: 0.2\n";
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    return;
+                }
+                let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active_c.fetch_max(cur, Ordering::SeqCst);
+                if path.starts_with("/p") {
+                    times_c.lock().unwrap().push(std::time::Instant::now());
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                active_c.fetch_sub(1, Ordering::SeqCst);
+                let body = if path == "/seed" {
+                    "<html><body><main><h1>Seed</h1><a href=\"/p1\">P1</a><a href=\"/p2\">P2</a></main></body></html>"
+                } else {
+                    "<html><body><main><h1>Page</h1><p>Content</p></main></body></html>"
+                };
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let dir = TempStateDir::new();
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            allow_local_mcp_batch_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+    send_rpc(
+        &mut writer,
+        &mut reader,
+        &initialize_request(0, "2025-11-25"),
+    )
+    .await;
+
+    // Issue a crawl (which learns Crawl-delay: 0.2 from robots.txt) followed immediately
+    // by 2 concurrent single-URL pleb_fetch calls against the same origin.
+    let crawl_resp = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"pleb_crawl","arguments":{"url":format!("{base}/seed"),"depth":1,"max_pages":3,"robots":"respect","no_cache":true}
+        }}),
+    )
+    .await;
+    assert_eq!(crawl_resp["result"]["isError"], false, "{crawl_resp}");
+    page_times.lock().unwrap().clear();
+
+    for id in 2..=4 {
+        writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                        "name":"pleb_fetch","arguments":{"url":format!("{base}/p{id}"),"no_cache":true}
+                    }})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+    for _ in 0..3 {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+    assert!(
+        max_active.load(Ordering::SeqCst) <= 2,
+        "shared per-origin cap of 2 must never be exceeded across concurrent MCP calls"
+    );
+    let mut times = page_times.lock().unwrap().clone();
+    times.sort();
+    assert_eq!(times.len(), 3);
+    let span = times[2].duration_since(times[0]);
+    assert!(
+        span >= Duration::from_millis(340),
+        "expected 3 concurrent MCP fetches to obey shared Crawl-delay (0.2s -> >=340ms span), got {span:?}"
+    );
+
+    drop(writer);
+    handle.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn w2a_mcp_evidence_capture_cancel_during_fetch_aborts_cleanly_and_race_is_atomic() {
+    use pleb::evidence::{CollectionName, EvidenceStore, McpAccess, DEFAULT_MAX_TOTAL_BYTES};
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", origin.local_addr().unwrap());
+
+    let dir = TempStateDir::new();
+    let store = EvidenceStore::new(dir.path()).unwrap();
+    let col = CollectionName::parse("cap").unwrap();
+    store
+        .init_collection(&col, DEFAULT_MAX_TOTAL_BYTES, 8, McpAccess::ReadWrite)
+        .unwrap();
+
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            allow_local_mcp_batch_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+    send_rpc(
+        &mut writer,
+        &mut reader,
+        &initialize_request(0, "2025-11-25"),
+    )
+    .await;
+
+    async fn read_path(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buf = [0u8; 2048];
+        let n = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        req.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/")
+            .to_owned()
+    }
+
+    // 1. Start Capture (id 1) on /held. Answer /robots.txt, hold /held open.
+    writer
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                    "name":"pleb_evidence","arguments":{
+                        "action":"capture","collection":"cap","url":format!("{base}/held")
+                    }
+                }})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    let mut held_sock = loop {
+        let (mut sock, _) = tokio::time::timeout(Duration::from_secs(5), origin.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let path = read_path(&mut sock).await;
+        if path == "/robots.txt" {
+            let body = "User-agent: *\nAllow: /\n";
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        } else {
+            assert_eq!(path, "/held");
+            break sock;
+        }
+    };
+
+    // While Capture (id 1) is held mid-fetch, same-collection List (id 2) MUST succeed immediately
+    // (proving zero session barrier / collection lock is held across Capture's network fetch).
+    let list_cap = tokio::time::timeout(
+        Duration::from_secs(5),
+        send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "name":"pleb_evidence","arguments":{"action":"list","collection":"cap"}
+            }}),
+        ),
+    )
+    .await
+    .expect("same-collection list must not block behind Capture network fetch");
+    assert_eq!(list_cap["id"], 2);
+    assert_eq!(list_cap["result"]["isError"], false, "{list_cap}");
+
+    // Cancel held Capture (id 1): socket must close and zero snapshots may be committed.
+    writer
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut probe = [0u8; 1];
+    let eof = tokio::time::timeout(Duration::from_secs(5), held_sock.read(&mut probe))
+        .await
+        .unwrap();
+    assert!(
+        matches!(eof, Ok(0) | Err(_)),
+        "held capture socket must close: {eof:?}"
+    );
+    assert_eq!(store.list_snapshots(&col).unwrap().snapshots.len(), 0);
+
+    // 2. Race cancel vs 200 OK response: committed <==> reply delivered with snapshot_id.
+    writer
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+                    "name":"pleb_evidence","arguments":{
+                        "action":"capture","collection":"cap","url":format!("{base}/commit")
+                    }
+                }})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (mut commit_sock, _) = tokio::time::timeout(Duration::from_secs(5), origin.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let path = read_path(&mut commit_sock).await;
+    assert_eq!(path, "/commit");
+    let body = "<html><body><main><h1>Committed Page</h1><p>Atomic boundary test payload.</p></main></body></html>";
+    commit_sock
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    writer
+        .write_all(
+            format!(
+                "{}\n{}\n",
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"ping"}),
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    let mut got_capture = None;
+    loop {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        if reply["id"] == 3 {
+            got_capture = Some(reply);
+        } else if reply["id"] == 4 {
+            break;
+        }
+    }
+    let committed_snaps = store.list_snapshots(&col).unwrap().snapshots;
+    if !committed_snaps.is_empty() && got_capture.is_none() {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("committed capture MUST deliver its reply even after cancel")
+            .unwrap();
+        got_capture = Some(serde_json::from_str(&line).unwrap());
+    }
+    if let Some(reply) = got_capture {
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let sid = reply["result"]["structuredContent"]["snapshot_id"]
+            .as_str()
+            .unwrap();
+        assert!(committed_snaps.contains_key(sid));
+    } else {
+        assert!(committed_snaps.is_empty());
+    }
+
+    drop(writer);
+    handle.await.unwrap();
+}

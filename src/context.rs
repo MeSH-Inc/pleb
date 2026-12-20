@@ -246,6 +246,7 @@ pub struct RuntimeContext {
     pub site_cache: SiteCache,
     pub page_cache: crate::policy::PageCache,
     pub robots: RobotsCache,
+    pub(crate) politeness: crate::politeness::OriginPoliteness,
     robots_client: Mutex<Option<Arc<TransportClient>>>,
     auth_session: Option<Arc<AuthenticatedSession>>,
     http_client: Mutex<Option<crate::transport::http1::Http1Client>>,
@@ -278,6 +279,7 @@ impl RuntimeContext {
             site_cache: SiteCache::disabled(),
             page_cache,
             robots: RobotsCache::new(),
+            politeness: crate::politeness::OriginPoliteness::new(),
             robots_client: Mutex::new(None),
             auth_session: Some(Arc::new(AuthenticatedSession::new(jar, output_dir))),
             http_client: Mutex::new(None),
@@ -432,6 +434,7 @@ impl RuntimeContext {
             site_cache,
             page_cache,
             robots,
+            politeness: crate::politeness::OriginPoliteness::new(),
             robots_client: Mutex::new(None),
             auth_session: None,
             http_client: Mutex::new(None),
@@ -542,7 +545,7 @@ pub(crate) fn build_search_http_client(
     let mut default_headers = header::HeaderMap::new();
     default_headers.insert(
         header::ACCEPT_ENCODING,
-        header::HeaderValue::from_static("gzip, deflate"),
+        header::HeaderValue::from_static("gzip, deflate, br"),
     );
     Ok(Http1Client::builder_lazy()
         .user_agent(concat!("pleb/", env!("CARGO_PKG_VERSION")))

@@ -101,6 +101,7 @@ pub mod log;
 pub mod mcp;
 #[doc(hidden)]
 pub mod policy;
+pub(crate) mod politeness;
 #[doc(hidden)]
 pub mod schema;
 #[doc(hidden)]
