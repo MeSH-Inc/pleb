@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.0.0-rc.12] - 2026-12-21
+
+The twelfth release candidate makes the first read of a page more reliable ([docs/63](docs/63-first-read-answers.md)). `--find` takes several phrases in one read and no longer certifies a search pattern as absent when it may match. A piped read now shows on stdout when a page was cut or a fetch failed.
+
 ### Added
 
 - **Several phrases in one `--find`**: Repeat `--find`, or pass a list to MCP `find`, for up to eight literal phrases in one read. Phrases without a match are named first and matches follow in document order. Under a byte cap each matched phrase gets one excerpt before any phrase gets a second. `find_result.terms` reports `total_matches` and `certified_absent` per phrase, and the top-level `certified_absent` is true only when every phrase is absent. MCP now advertises `find` as a list and still accepts a string. Output for one plain phrase is unchanged ([docs/63](docs/63-first-read-answers.md)).
@@ -13,7 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Changed
 
-- **A pipe no longer hides a failed or cut read**: when `pleb fetch` or `pleb extract` prints Markdown or text into a pipe that does not also carry stderr, a cut page now starts with `[pleb: truncated, showing bytes A-B of N; continue with --offset B]`, inside the same byte cap. A failed read or batch row prints `[pleb: failed with exit code N: ...]` on stdout as well as the error on stderr. Scripts that need the page text alone can pass `-q`. Terminals, redirected files, `2>&1 |`, JSON, `--raw`, `--stage`, `-o` and HTML output are unchanged.
+- **A pipe no longer hides a failed or cut read *(pre-1.0 breaking)***: when `pleb fetch` or `pleb extract` prints Markdown or text into a pipe that does not also carry stderr, a cut page now starts with `[pleb: truncated, showing bytes A-B of N; continue with --offset B]`, inside the same byte cap. A failed read or batch row prints `[pleb: failed with exit code N: ...]` on stdout as well as the error on stderr. Scripts that need the page text alone can pass `-q`. Terminals, redirected files, `2>&1 |`, JSON, `--raw`, `--stage`, `-o` and HTML output are unchanged.
 
 ### Fixed
 
