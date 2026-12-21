@@ -847,6 +847,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         total_matches: 0,
         expanded: false,
         matches: Vec::new(),
+        terms: Vec::new(),
     });
     let mut fetch_with_find_hits = output.clone();
     fetch_with_find_hits.sections.clear();
@@ -863,6 +864,20 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             section: Some("Manual".into()),
             snippet: "Manual content.".into(),
         }],
+        terms: vec![
+            pleb::extract::FindTerm {
+                query: "manual".into(),
+                total_matches: 1,
+                certified_absent: false,
+                caution: None,
+            },
+            pleb::extract::FindTerm {
+                query: "a|b".into(),
+                total_matches: 0,
+                certified_absent: false,
+                caution: Some(pleb::extract::FindCaution::PatternSyntax),
+            },
+        ],
     });
     let fetch_find_absent_json = serialized(&fetch_with_find_absent);
     let fetch_find_hits_json = serialized(&fetch_with_find_hits);

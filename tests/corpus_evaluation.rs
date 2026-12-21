@@ -7,7 +7,7 @@ use common::build_minimal_text_pdf;
 use pleb::extract::{
     decode_text_bytes, detect_binary_content, extract_document_bytes, extract_document_parsed,
     format_resource_manifest_markdown, format_ui_gates_cue, is_html_content_type, ExtractOptions,
-    ExtractionScope, InDomRescue, OutputFormat, ParsedHtml, ResourceKind, RevealPolicy,
+    ExtractionScope, FindTerms, InDomRescue, OutputFormat, ParsedHtml, ResourceKind, RevealPolicy,
 };
 use pleb::fetch::ContentOutcome;
 use pleb::policy::{classify_response_with_context, BlockReason, ResponseClassification};
@@ -53,6 +53,11 @@ struct VariantSpec {
     reveal: Option<String>,
     section: Option<String>,
     focus: Option<String>,
+    #[serde(default)]
+    find: Vec<String>,
+    /// One entry per find term, in order.
+    #[serde(default)]
+    expected_find: Vec<ExpectedFind>,
     expected_warning: Option<String>,
     #[serde(default)]
     outline: bool,
@@ -94,6 +99,13 @@ struct VariantSpec {
     maximum_output_bytes: Option<usize>,
     max_mcp_bytes: Option<usize>,
     expected_structure: Option<ExpectedStructure>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedFind {
+    total_matches: usize,
+    certified_absent: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -427,6 +439,7 @@ fn variant_options(v: &VariantSpec, path: &Path) -> ExtractOptions {
         include_links: v.include_links,
         max_bytes: v.max_bytes,
         focus: v.focus.clone(),
+        find: FindTerms::new(v.find.iter().cloned()),
         outline: v.outline,
         sections: v.section.clone().into_iter().collect(),
         ..Default::default()
@@ -648,6 +661,23 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
                     "{}: compact MCP reply ({bytes} bytes, cap {limit}) lost body or digest: {}",
                     v.name, reply["error"]
                 ));
+            }
+        }
+        if !v.expected_find.is_empty() {
+            let terms = doc.find_result.as_ref().map(|find| &find.terms);
+            let got: Vec<_> = terms
+                .into_iter()
+                .flatten()
+                .map(|term| (term.total_matches, term.certified_absent))
+                .collect();
+            let want: Vec<_> = v
+                .expected_find
+                .iter()
+                .map(|term| (term.total_matches, term.certified_absent))
+                .collect();
+            if got != want {
+                out.failures
+                    .push(format!("{}: find {want:?}, got {got:?}", v.name));
             }
         }
         if let Some(warning) = &v.expected_warning {

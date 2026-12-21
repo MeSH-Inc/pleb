@@ -1082,6 +1082,7 @@ mod tests {
             total_matches: 0,
             expanded: false,
             matches: Vec::new(),
+            terms: Vec::new(),
         };
         assert_eq!(
             find_result_cue(&absent_clean),
@@ -1096,6 +1097,7 @@ mod tests {
             total_matches: 0,
             expanded: false,
             matches: Vec::new(),
+            terms: Vec::new(),
         };
         assert_eq!(
             find_result_cue(&absent_incomplete),
@@ -1110,6 +1112,7 @@ mod tests {
             total_matches: 1,
             expanded: true,
             matches: Vec::new(),
+            terms: Vec::new(),
         };
         assert_eq!(find_result_cue(&one_expanded), "Find: 1 match (expanded)");
 
@@ -1121,6 +1124,7 @@ mod tests {
             total_matches: 5,
             expanded: false,
             matches: Vec::new(),
+            terms: Vec::new(),
         };
         assert_eq!(find_result_cue(&five_matches), "Find: 5 matches");
 
@@ -1132,6 +1136,7 @@ mod tests {
             total_matches: 2,
             expanded: false,
             matches: Vec::new(),
+            terms: Vec::new(),
         };
         assert_eq!(
             find_result_cue(&incomplete_match),
@@ -1146,6 +1151,7 @@ mod tests {
             total_matches: 0,
             expanded: false,
             matches: Vec::new(),
+            terms: Vec::new(),
         };
         let poisoned_cue = find_result_cue(&poisoned);
         let tty_line = format_terminal_stderr_line(&poisoned_cue, true);
@@ -1281,6 +1287,7 @@ mod tests {
             total_matches: 1,
             expanded: true,
             matches: Vec::new(),
+            terms: Vec::new(),
         });
         let find_rec = bounded_jsonl(
             1,

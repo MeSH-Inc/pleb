@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{ArgumentError, ByteCount, NonblankString, Parameter};
 use crate::extract::{
-    ExtractOptions, ExtractionScope, OutputFormat, ResourceKind, RevealPolicy,
-    MAX_SECTION_SELECTORS, RESOURCE_KIND_COUNT,
+    ExtractOptions, ExtractionScope, FindTerms, OutputFormat, ResourceKind, RevealPolicy,
+    MAX_FIND_TERMS, MAX_SECTION_SELECTORS, RESOURCE_KIND_COUNT,
 };
 
 /// How a document converts to text.
@@ -43,17 +43,21 @@ pub struct SelectionArguments {
         long_help = "Rank relevant sections with BM25 within --max-bytes (default 8,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section."
     )]
     pub focus: Option<NonblankString>,
-    /// Whole-doc phrase find.
+    /// Whole-doc literal phrases.
     ///
-    /// Exact case-insensitive phrase search across the complete extracted document,
-    /// returning matched excerpts or certifying absence on complete acquisitions.
+    /// Searches the complete extracted document for up to 8 exact case-insensitive phrases,
+    /// returning matched excerpts and certifying absence per phrase on complete acquisitions.
+    /// Phrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP
+    /// also accepts one phrase as a string.
     #[arg(
         long,
         value_name = "QUERY",
-        help = "Whole-doc phrase find",
-        long_help = "Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence"
+        help = "Whole-doc phrase find; repeat for several",
+        long_help = "Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence. Repeat --find for up to 8 phrases in one read. Phrases are literal: use --find price --find stock, not --find 'price|stock'."
     )]
-    pub find: Option<NonblankString>,
+    #[serde(deserialize_with = "super::one_or_many")]
+    #[schemars(length(max = MAX_FIND_TERMS))]
+    pub find: Vec<NonblankString>,
     /// Heading or #index.
     ///
     /// Each selector includes its subsections; several selectors return their union and
@@ -104,7 +108,7 @@ impl SelectionArguments {
         check_projection(
             format,
             self.focus.is_some(),
-            self.find.is_some(),
+            self.find.len(),
             self.sections.len(),
             self.outline,
             self.metadata_only,
@@ -130,7 +134,7 @@ impl SelectionArguments {
             max_bytes: self.max_bytes.map(ByteCount::as_usize),
             condense_focus_misses: false,
             focus: self.focus.map(NonblankString::into_string),
-            find: self.find.map(NonblankString::into_string),
+            find: FindTerms::new(self.find.into_iter().map(NonblankString::into_string)),
             sections: self
                 .sections
                 .into_iter()
@@ -147,13 +151,14 @@ const _: () = assert!(
     MAX_SECTION_SELECTORS == 16,
     "update the selector-count message"
 );
+const _: () = assert!(MAX_FIND_TERMS == 8, "update the phrase-count message");
 const _: () = assert!(RESOURCE_KIND_COUNT == 6, "update the kind-count message");
 
 /// Projection and slicing rules shared by every operation that delivers a document.
 pub(crate) fn check_projection(
     format: OutputFormat,
     has_focus: bool,
-    has_find: bool,
+    find_count: usize,
     section_count: usize,
     outline: bool,
     metadata_only: bool,
@@ -172,12 +177,19 @@ pub(crate) fn check_projection(
             [first, second],
         ))
     };
+    let has_find = find_count > 0;
     let has_sections = section_count > 0;
     let has_offset = offset > 0;
     if section_count > MAX_SECTION_SELECTORS {
         return Err(ArgumentError::rule(
             "{0} accepts at most 16 selectors",
             [sections()],
+        ));
+    }
+    if find_count > MAX_FIND_TERMS {
+        return Err(ArgumentError::rule(
+            "{0} accepts at most 8 phrases",
+            [find()],
         ));
     }
     if section_count >= 2 && has_offset {

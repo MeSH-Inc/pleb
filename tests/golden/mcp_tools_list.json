@@ -17,9 +17,13 @@
           "type": "string"
         },
         "find": {
-          "description": "Whole-doc phrase find.",
-          "pattern": "\\S",
-          "type": "string"
+          "description": "Whole-doc literal phrases.",
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "maxItems": 8,
+          "type": "array"
         },
         "focus": {
           "description": "Known term.",
@@ -94,8 +98,12 @@
                 "type": "string"
               },
               "find": {
-                "pattern": "\\S",
-                "type": "string"
+                "items": {
+                  "pattern": "\\S",
+                  "type": "string"
+                },
+                "maxItems": 8,
+                "type": "array"
               },
               "focus": {
                 "pattern": "\\S",
@@ -561,9 +569,13 @@
           "type": "string"
         },
         "find": {
-          "description": "Whole-doc phrase find.",
-          "pattern": "\\S",
-          "type": "string"
+          "description": "Whole-doc literal phrases.",
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "maxItems": 8,
+          "type": "array"
         },
         "focus": {
           "description": "Known term.",

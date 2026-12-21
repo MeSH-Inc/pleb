@@ -768,6 +768,7 @@ mod tests {
                     section: Some("Overview".to_string()),
                     snippet: "Matching paragraph content".to_string(),
                 }],
+                terms: Vec::new(),
             }),
             content: Some(long_excerpt.clone()),
             resources: Vec::new(),

@@ -1,6 +1,6 @@
 # 63 — First-read answers
 
-Date: 2026-12-21 · Baseline: `a566fec` (rc.11) · Status: proposed, nothing here is built.
+Date: 2026-12-21 · Baseline: `a566fec` (rc.11) · Status: step A built on 2026-12-21. Steps B, C and D are proposed.
 
 **Goal.** An agent gets a verified answer, or an honest "not here", from its first call to a page. Today 28% of page reads repeat a page the agent already read in the same session.
 
@@ -68,6 +68,14 @@ The page cache is a smaller matter. It served 9 of 42 second reads, one page per
 Several terms raise coverage from 39 to 179 of the 499 searches (36%). Digits and currency are the largest group left, but nearly all of the price searches come from one project. Test a small named class such as "amount" on the development tasks, and add it if plain terms miss prices there. Avoid a general regex option, which would make absence certificates hard to interpret.
 
 **Limits to respect.** The MCP catalog has 143 bytes left in the full profile and 238 in core. Additive output fields are allowed by [STABILITY.md](../STABILITY.md).
+
+**As built.**
+
+- MCP advertises a list and still accepts a string. The catalog now has 22 bytes left in the full profile and 197 in core, so step C cannot add catalog text without trimming some first.
+- A term with `|` or escaped punctuation is settled by searching for the plain text it stands for. If none of that is on the page, both readings agree and absence stays certified. A term with other pattern syntax, such as `.*`, `[0-9` or `\d`, is never certified. `^`, `$`, `?` and a lone `*` are treated as ordinary text because they are common in versions, prices and code.
+- The check outside the scope covers HTML text, JSON blocks and descriptive attributes. It ignores scripts, styles, class names and URLs. It does not change the certificate, which still covers only the checked scope.
+- On the 102 saved real pages, 816 one-term reads gave the same reply as rc.11. The focus budget gate stayed at 180 of 180.
+- The goal in §4 has not been measured yet. That needs new agent sessions.
 
 ### B. Keep the outcome visible through a pipe
 

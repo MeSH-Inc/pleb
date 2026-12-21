@@ -2938,6 +2938,10 @@ fn for_each_folded_span(text: &str, phrase: &str, on_span: impl FnMut(usize, usi
     for_each_folded_span_in(text, &folded, ascii, phrase, on_span);
 }
 
+pub(super) fn contains_folded(text: &str, phrase: &str) -> bool {
+    !collect_folded_spans(text, phrase, true).is_empty()
+}
+
 fn collect_folded_spans(text: &str, phrase: &str, stop_after_first: bool) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     for_each_folded_span(text, phrase, |s, e| {
@@ -3587,19 +3591,6 @@ fn bounded_single_match_region(
     }
 }
 
-/// Format the canonical 0-match absence message for `--find`, aligned with `certified_absent`.
-pub(super) fn format_find_absence_message(
-    query: &str,
-    scope: &str,
-    certified_absent: bool,
-) -> String {
-    if certified_absent {
-        format!("No matches for \"{query}\" (certified absent across complete {scope} document).")
-    } else {
-        format!("No matches for \"{query}\" (document incomplete; absence not certified).")
-    }
-}
-
 struct FindRegion<'a> {
     raw_label: Option<Cow<'a, str>>,
     heading: &'a str,
@@ -3736,6 +3727,7 @@ fn find_section_label_with_parent(
 }
 
 /// Whole-document case-insensitive exact phrase search (`--find`).
+#[cfg(test)]
 pub(super) fn apply_find(
     content: &str,
     query: &str,
@@ -3744,10 +3736,57 @@ pub(super) fn apply_find(
     max_bytes: Option<usize>,
     source_truncated: bool,
 ) -> FindOutcome {
-    let phrase = query.trim();
-    let budget = max_bytes.unwrap_or(DEFAULT_FIND_MAX_BYTES);
-    let complete = !source_truncated;
-    let raw_target_query = is_raw_target_query(phrase);
+    find_terms(
+        content,
+        &query.into(),
+        &[],
+        scope,
+        is_markdown,
+        max_bytes,
+        source_truncated,
+    )
+}
+
+/// A stretch of text that matched one or more terms.
+struct FindHit {
+    span: (usize, usize),
+    /// Bit `i` is set when term `i` matched here.
+    terms: u64,
+}
+
+/// One rendered excerpt and the terms it shows.
+struct FindExcerpt {
+    section: usize,
+    snippet: String,
+    line: String,
+    terms: u64,
+}
+
+/// Excerpt indices in the order they earn space: first one for each term, then the rest in
+/// document order. The second value is how many lead excerpts there are.
+fn excerpt_priority(excerpts: &[FindExcerpt]) -> (Vec<usize>, usize) {
+    let mut shown = 0u64;
+    let (mut lead, rest): (Vec<usize>, Vec<usize>) = (0..excerpts.len()).partition(|&idx| {
+        let adds = excerpts[idx].terms & !shown != 0;
+        shown |= excerpts[idx].terms;
+        adds
+    });
+    let leads = lead.len();
+    lead.extend(rest);
+    (lead, leads)
+}
+
+/// Finds every term in `content`. `elsewhere` lists terms the page source holds outside it.
+pub(super) fn find_terms(
+    content: &str,
+    queries: &super::FindTerms,
+    elsewhere: &[String],
+    scope: super::ExtractionScope,
+    is_markdown: bool,
+    max_bytes: Option<usize>,
+    source_truncated: bool,
+) -> FindOutcome {
+    let full_budget = max_bytes.unwrap_or(DEFAULT_FIND_MAX_BYTES);
     let defined_refs = is_markdown
         .then(|| collect_doc_ref_labels(content))
         .flatten();
@@ -3755,40 +3794,113 @@ pub(super) fn apply_find(
 
     // Search original `content` directly so exact newline semantics are preserved
     // (no synthetic `\n\n` reconstruction between heading and body).
-    let all_spans =
-        find_all_exact_phrase_spans_with_refs(content, phrase, is_markdown, defined_refs);
-    let total_matches = all_spans.len();
-    let outcome = |content, truncated, expanded, certified_absent, matches| FindOutcome {
-        content,
-        truncated,
+    let mut found: Vec<FindHit> = Vec::new();
+    let mut result = super::FindResult {
+        digest: None,
+        checked_scope: scope.as_str().to_string(),
+        complete: !source_truncated,
+        certified_absent: false,
+        total_matches: 0,
+        expanded: false,
+        matches: Vec::new(),
+        terms: Vec::with_capacity(queries.count()),
+    };
+    for (idx, phrase) in queries.iter().enumerate() {
+        let spans =
+            find_all_exact_phrase_spans_with_refs(content, phrase, is_markdown, defined_refs);
+        let caution = if !spans.is_empty() {
+            None
+        } else if super::find::may_match_as_pattern(phrase, content, is_markdown) {
+            Some(super::FindCaution::PatternSyntax)
+        } else {
+            elsewhere
+                .iter()
+                .any(|term| term == phrase)
+                .then_some(super::FindCaution::OutsideScope)
+        };
+        result.total_matches += spans.len();
+        result.terms.push(super::FindTerm {
+            query: phrase.to_string(),
+            total_matches: spans.len(),
+            certified_absent: false,
+            caution,
+        });
+        let terms = 1u64 << idx.min(63);
+        found.extend(spans.into_iter().map(|span| FindHit { span, terms }));
+    }
+    result.certify();
+    found.sort_by_key(|hit| hit.span);
+    // Terms can overlap (`list price`, `price`). Each stretch of text is shown once.
+    found.dedup_by(|next, kept| {
+        let overlaps = next.span.0 < kept.span.1;
+        if overlaps {
+            kept.span.1 = kept.span.1.max(next.span.1);
+            kept.terms |= next.terms;
+        }
+        overlaps
+    });
+    let raw_target = |terms: u64| {
+        queries
+            .iter()
+            .enumerate()
+            .any(|(idx, phrase)| terms & (1 << idx.min(63)) != 0 && is_raw_target_query(phrase))
+    };
+    let total_matches = result.total_matches;
+    let absence = result.absence_message();
+
+    if found.is_empty() {
+        let msg = absence.unwrap_or_default();
+        let cut = msg.floor_char_boundary(full_budget.min(msg.len()));
+        return FindOutcome {
+            truncated: cut < msg.len(),
+            content: msg[..cut].to_string(),
+            result,
+        };
+    }
+
+    // Misses lead the reply, where a reader of its first lines sees them. They may use up to
+    // half of the budget. Past that the reply only counts them.
+    let absent = result.terms.iter().filter(|t| t.total_matches == 0).count();
+    let preamble = absence.map(|full| {
+        let short = format!("No matches for {absent} of {} phrases.", queries.count());
+        [full, short, String::new()]
+            .into_iter()
+            .map(|text| if text.is_empty() { text } else { text + "\n\n" })
+            .find(|text| text.len() <= full_budget / 2)
+            .unwrap_or_default()
+    });
+    let misses_unstated = preamble.as_ref().is_some_and(String::is_empty);
+    let preamble = preamble.unwrap_or_default();
+    let budget = full_budget - preamble.len();
+    let matched_terms: Vec<String> = result
+        .terms
+        .iter()
+        .filter(|term| term.total_matches > 0)
+        .map(|term| match queries.count() {
+            1 => format!("\"{}\"", term.query),
+            _ => format!("\"{}\" ({})", term.query, term.total_matches),
+        })
+        .collect();
+    let matched_terms = match matched_terms.join(", ") {
+        long if matched_terms.len() > 1 && long.len() > budget / 4 => {
+            format!("{} phrases", matched_terms.len())
+        }
+        all => all,
+    };
+    let outcome = |content: String, truncated: bool, expanded: bool, matches| FindOutcome {
+        content: if preamble.is_empty() {
+            content
+        } else {
+            format!("{preamble}{content}")
+        },
+        truncated: truncated || misses_unstated,
         result: super::FindResult {
-            digest: None,
-            checked_scope: scope.as_str().to_string(),
-            complete,
-            certified_absent,
-            total_matches,
             expanded,
             matches,
+            ..result
         },
     };
-
-    if total_matches == 0 {
-        let certified_absent = complete;
-        let msg = format_find_absence_message(phrase, scope.as_str(), certified_absent);
-        let (out_content, out_truncated) = if msg.len() > budget {
-            let cut = msg.floor_char_boundary(budget);
-            (msg[..cut].to_string(), true)
-        } else {
-            (msg, false)
-        };
-        return outcome(
-            out_content,
-            out_truncated,
-            false,
-            certified_absent,
-            Vec::new(),
-        );
-    }
+    let all_spans: Vec<(usize, usize)> = found.iter().map(|hit| hit.span).collect();
 
     let mut regions: Vec<FindRegion<'_>> = Vec::new();
     if is_markdown {
@@ -3850,11 +3962,12 @@ pub(super) fn apply_find(
 
     let (subtree_ends, parents) = compute_heading_hierarchy(&regions);
 
-    if total_matches == 1 {
+    if let [only] = found.as_slice() {
+        let raw_target_query = raw_target(only.terms);
         let r_idx = regions
             .iter()
             .position(|r| !r.span_range.is_empty())
-            .expect("total_matches == 1 guarantees a matching region");
+            .expect("one hit guarantees a matching region");
         let span = all_spans[regions[r_idx].span_range.start];
         let mut scanner = LineBoundsScanner::new(content);
         let (snippet, _, _) = make_find_snippet(
@@ -3902,16 +4015,10 @@ pub(super) fn apply_find(
                 );
                 (trimmed, false, true)
             };
-        return outcome(
-            out_content,
-            out_truncated,
-            expanded,
-            false,
-            vec![single_match],
-        );
+        return outcome(out_content, out_truncated, expanded, vec![single_match]);
     }
 
-    // total_matches > 1: build bounded deduplicated section-anchored snippets in document order.
+    // Several hits: build bounded deduplicated section-anchored snippets in document order.
     let matching_region_indices: Vec<usize> = regions
         .iter()
         .enumerate()
@@ -3927,18 +4034,18 @@ pub(super) fn apply_find(
     let named_section_count = matching_sections.iter().filter(|s| s.is_some()).count();
     let header = if named_section_count > 0 {
         format!(
-            "Found {total_matches} matches for \"{phrase}\" across {named_section_count} section(s):"
+            "Found {total_matches} matches for {matched_terms} across {named_section_count} section(s):"
         )
     } else {
-        format!("Found {total_matches} matches for \"{phrase}\":")
+        format!("Found {total_matches} matches for {matched_terms}:")
     };
 
     let mut scanner = LineBoundsScanner::new(content);
-    let mut dedup_matches: Vec<(usize, String, String)> = Vec::new();
+    let mut excerpts: Vec<FindExcerpt> = Vec::new();
     // Deduplicate by region index (not normalized heading string) so duplicate heading names
     // (e.g. two `## Details` sections) preserve distinct snippets.
-    let mut seen_snippets: std::collections::HashSet<(usize, String, bool)> =
-        std::collections::HashSet::new();
+    let mut seen_snippets: HashMap<(usize, String, bool), usize> = HashMap::new();
+    let mut unseen_terms = found.iter().fold(0u64, |all, hit| all | hit.terms);
     let mut est_snippet_bytes = header.len().saturating_add(1);
     let mut snippets_capped = false;
     'snippet_build: for (m_pos, (&r_idx, section_label)) in matching_region_indices
@@ -3947,34 +4054,52 @@ pub(super) fn apply_find(
         .enumerate()
     {
         let mut last_covered_end = 0usize;
-        for &span in &all_spans[regions[r_idx].span_range.clone()] {
+        let mut covering = 0usize;
+        for &FindHit { span, terms } in &found[regions[r_idx].span_range.clone()] {
             if span.1 <= last_covered_end {
+                excerpts[covering].terms |= terms;
+                unseen_terms &= !terms;
                 continue;
             }
-            if dedup_matches.len() >= MAX_FIND_RESULT_MATCHES && est_snippet_bytes > budget {
+            if excerpts.len() >= MAX_FIND_RESULT_MATCHES && est_snippet_bytes > budget {
                 snippets_capped = true;
-                break 'snippet_build;
+                if unseen_terms == 0 {
+                    break 'snippet_build;
+                }
+                if terms & unseen_terms == 0 {
+                    continue;
+                }
             }
+            unseen_terms &= !terms;
             let (snippet, covered_end, is_literal) = make_find_snippet(
                 &mut scanner,
                 span,
                 MAX_FIND_SNIPPET_BYTES,
                 is_markdown,
-                raw_target_query,
+                raw_target(terms),
                 defined_refs,
             );
             last_covered_end = last_covered_end.max(covered_end);
-            let key = (r_idx, snippet.clone(), is_literal);
-            if seen_snippets.insert(key) {
-                let rendered_line = format_find_snippet_line(
-                    section_label.as_deref(),
-                    &snippet,
-                    is_markdown,
-                    is_literal,
-                );
-                est_snippet_bytes = est_snippet_bytes.saturating_add(rendered_line.len());
-                dedup_matches.push((m_pos, snippet, rendered_line));
+            covering = *seen_snippets
+                .entry((r_idx, snippet.clone(), is_literal))
+                .or_insert(excerpts.len());
+            if covering < excerpts.len() {
+                excerpts[covering].terms |= terms;
+                continue;
             }
+            let line = format_find_snippet_line(
+                section_label.as_deref(),
+                &snippet,
+                is_markdown,
+                is_literal,
+            );
+            est_snippet_bytes = est_snippet_bytes.saturating_add(line.len());
+            excerpts.push(FindExcerpt {
+                section: m_pos,
+                snippet,
+                line,
+                terms,
+            });
         }
     }
 
@@ -4037,13 +4162,19 @@ pub(super) fn apply_find(
             }
         }
     }
-    let into_matches = |dedup: Vec<(usize, String, String)>| -> Vec<super::FindMatch> {
-        dedup
-            .into_iter()
+    let (priority, leads) = excerpt_priority(&excerpts);
+    let as_matches = |chosen: &[usize]| -> Vec<super::FindMatch> {
+        let mut listed: Vec<usize> = chosen
+            .iter()
+            .copied()
             .take(MAX_FIND_RESULT_MATCHES)
-            .map(|(m_pos, snippet, _)| super::FindMatch {
-                section: matching_sections[m_pos].clone(),
-                snippet,
+            .collect();
+        listed.sort_unstable();
+        listed
+            .into_iter()
+            .map(|idx| super::FindMatch {
+                section: matching_sections[excerpts[idx].section].clone(),
+                snippet: excerpts[idx].snippet.clone(),
             })
             .collect()
     };
@@ -4075,13 +4206,7 @@ pub(super) fn apply_find(
                 .join("\n\n")
         };
         if fits_safely(&joined_sections, budget, is_markdown) {
-            return outcome(
-                joined_sections,
-                false,
-                true,
-                false,
-                into_matches(dedup_matches),
-            );
+            return outcome(joined_sections, false, true, as_matches(&priority));
         }
     }
 
@@ -4180,32 +4305,22 @@ pub(super) fn apply_find(
                 .join("\n\n")
         };
         if !joined_blocks.is_empty() && fits_safely(&joined_blocks, budget, is_markdown) {
-            return outcome(
-                joined_blocks,
-                false,
-                true,
-                false,
-                into_matches(dedup_matches),
-            );
+            return outcome(joined_blocks, false, true, as_matches(&priority));
         }
     }
 
     // 3) Snippet fallback bounded by budget with exact total_matches header.
-    let mut out = String::new();
-    let mut delivered_matches: Vec<super::FindMatch> = Vec::new();
-    let total_dedup = dedup_matches.len();
+    let total_dedup = excerpts.len();
 
     if header.len() >= budget {
         let cut = floor_char_boundary(&header, budget);
-        out.push_str(&header[..cut]);
-        return outcome(out, true, false, false, Vec::new());
+        return outcome(header[..cut].to_string(), true, false, Vec::new());
     }
 
-    out.push_str(&header);
+    let mut out = header;
     out.push('\n');
     let header_end = out.len();
 
-    let mut shown_count = 0usize;
     let mut truncated = snippets_capped;
     let total_dedup_label = if snippets_capped {
         format!("{total_dedup}+")
@@ -4215,50 +4330,54 @@ pub(super) fn apply_find(
     let footer_for = |shown: usize| -> String {
         if is_markdown {
             format!(
-                "\n_Showing {shown} of {total_dedup_label} snippets ({total_matches} total matches; truncated to {budget} bytes)._"
+                "\n_Showing {shown} of {total_dedup_label} snippets ({total_matches} total matches; truncated to {full_budget} bytes)._"
             )
         } else {
             format!(
-                "\n[Showing {shown} of {total_dedup_label} snippets ({total_matches} total matches; truncated to {budget} bytes)]"
+                "\n[Showing {shown} of {total_dedup_label} snippets ({total_matches} total matches; truncated to {full_budget} bytes)]"
             )
         }
     };
 
-    let mut line_starts: Vec<usize> = Vec::new();
-    for (m_pos, snippet, line) in dedup_matches {
-        let section = &matching_sections[m_pos];
-        if out.len() + line.len() > budget {
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut used = header_end;
+    for (rank, &idx) in priority.iter().enumerate() {
+        let len = excerpts[idx].line.len();
+        if used + len > budget {
             truncated = true;
+            // A long excerpt for one term leaves room to try the next term's.
+            if leads > 1 && rank < leads {
+                continue;
+            }
             break;
         }
-        line_starts.push(out.len());
-        out.push_str(&line);
-        shown_count += 1;
-        if delivered_matches.len() < MAX_FIND_RESULT_MATCHES {
-            delivered_matches.push(super::FindMatch {
-                section: section.clone(),
-                snippet,
-            });
-        }
+        used += len;
+        chosen.push(idx);
     }
 
+    // With several terms, one excerpt for each is worth more than the footer.
+    let kept = if leads > 1 { leads } else { 0 };
+    let mut footer = String::new();
     if truncated && header_end + footer_for(0).len() <= budget {
-        let mut footer = footer_for(shown_count);
-        while out.len() + footer.len() > budget {
-            let Some(prev_len) = line_starts.pop() else {
+        footer = footer_for(chosen.len());
+        while used + footer.len() > budget && chosen.len() > kept {
+            let Some(idx) = chosen.pop() else {
                 break;
             };
-            out.truncate(prev_len);
-            shown_count -= 1;
-            footer = footer_for(shown_count);
+            used -= excerpts[idx].line.len();
+            footer = footer_for(chosen.len());
         }
-        delivered_matches.truncate(shown_count);
-        if out.len() + footer.len() <= budget {
-            out.push_str(&footer);
+        if used + footer.len() > budget {
+            footer.clear();
         }
     }
-
-    outcome(out, truncated, false, false, delivered_matches)
+    let matches = as_matches(&chosen);
+    chosen.sort_unstable();
+    for idx in chosen {
+        out.push_str(&excerpts[idx].line);
+    }
+    out.push_str(&footer);
+    outcome(out, truncated, false, matches)
 }
 
 pub(super) fn atomic_identifier(phrase: &str) -> bool {

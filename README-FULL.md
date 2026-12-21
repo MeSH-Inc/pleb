@@ -463,6 +463,17 @@ For a public Markdown excerpt with `missing_literal`, `focus_section` can identi
 
 The literal check is a heuristic. It considers up to eight distinct anchors of up to 128 bytes, matches case-insensitively, and ignores collapsed section labels and Markdown link targets. Later output limits may shorten the excerpt. A miss alone cannot establish absence from the source. Authenticated warnings omit the query. Use a freshly inspected outline if the digest changes. For exact whole-document phrase lookup and absence certification on the CLI (`pleb fetch` and `pleb extract`), use `--find <QUERY>` (defaults to an `8 KiB` budget, auto-expands a single matching section, and sets `find_result.certified_absent` only when the full extracted document is complete).
 
+Repeat `--find` (or pass a list to MCP `find`) for up to eight phrases in one read:
+
+```bash
+pleb fetch URL --find price --find 'in stock' --find warranty
+```
+
+- Phrases without a match are named first. The matches follow in document order. Under a tight `--max-bytes`, each matched phrase gets one excerpt before any phrase gets a second, as far as the cap allows.
+- `find_result.terms` lists every phrase with its own `total_matches` and `certified_absent`. The top-level `certified_absent` is true only when every phrase is absent, and `total_matches` is the sum. `terms` is omitted for one phrase without a `caution`.
+- `caution: "pattern_syntax"` means the phrase has no literal match but reads as a search pattern that may match, such as `price|stock` on a page with a price. Its absence is not certified. Search the parts as separate phrases.
+- `caution: "outside_scope"` means the phrase is absent from the checked text, but the HTML holds it elsewhere, such as hidden text or product metadata. `certified_absent` still describes the checked scope. Try `--scope full` or `--raw`.
+
 | Control | Behavior |
 | :--- | :--- |
 | `--scope clean` *(default)* | Prunes page chrome, hidden nodes, and non-landmark link clusters across `<body>` while preserving full page structure (docs, forums, indexes, feeds, and transcripts). In every non-HTML output format, `clean` and `article` also remove invisible Unicode tag characters (`U+E0000`–`U+E007F`) and bidirectional overrides/isolates from every content type, including Markdown, plain text, feeds, transcripts, and raw source files. |
@@ -806,7 +817,7 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
 | `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
-| `--find` | `find` | string | — | Whole-doc phrase find. Exact case-insensitive phrase search across the complete extracted document, returning matched excerpts or certifying absence on complete acquisitions. |
+| `--find` | `find` | list of string, at most `8` | — | Whole-doc literal phrases. Searches the complete extracted document for up to 8 exact case-insensitive phrases, returning matched excerpts and certifying absence per phrase on complete acquisitions. Phrases are literal: list `price` and `stock` separately instead of `price\|stock`. MCP also accepts one phrase as a string. |
 | `--section` | `sections` | list of string, at most `16` | — | Heading or #index. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
 | `--outline` | `outline` | boolean | — | Inspect before sections. Lists each heading with the size of its subtree instead of the body. |
 | `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
@@ -884,7 +895,7 @@ pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
 | `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
-| `--find` | `find` | string | — | Whole-doc phrase find. Exact case-insensitive phrase search across the complete extracted document, returning matched excerpts or certifying absence on complete acquisitions. |
+| `--find` | `find` | list of string, at most `8` | — | Whole-doc literal phrases. Searches the complete extracted document for up to 8 exact case-insensitive phrases, returning matched excerpts and certifying absence per phrase on complete acquisitions. Phrases are literal: list `price` and `stock` separately instead of `price\|stock`. MCP also accepts one phrase as a string. |
 | `--section` | `sections` | list of string, at most `16` | — | Heading or #index. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
 | `--outline` | `outline` | boolean | — | Inspect before sections. Lists each heading with the size of its subtree instead of the body. |
 | `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |

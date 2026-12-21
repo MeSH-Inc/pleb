@@ -3074,7 +3074,83 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
         true
     );
 
-    // 2. Projection conflicts with find are rejected on MCP tools.
+    // 2. A list gives each phrase its own outcome, in single reads and in batch items, where a
+    //    bare string still works.
+    let extract_several = send_rpc(
+        &mut session.writer,
+        &mut session.reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_extract",
+                "arguments": {"content": html, "content_type": "text/html", "find": ["Alpha token", "Omega token"]}
+            }
+        }),
+    )
+    .await;
+    let several_terms = |first: &str, second: &str| {
+        json!([
+            {"query": first, "total_matches": 1, "certified_absent": false},
+            {"query": second, "total_matches": 0, "certified_absent": true}
+        ])
+    };
+    let several = &extract_several["result"]["structuredContent"]["find_result"];
+    assert_eq!(
+        several["terms"],
+        several_terms("Alpha token", "Omega token")
+    );
+    assert_eq!(several["certified_absent"], false);
+
+    let batch = send_rpc(
+        &mut session.writer,
+        &mut session.reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {"requests": [
+                    {"url": format!("{base}/doc"), "find": "never_appears_here"},
+                    {"url": format!("{base}/doc"), "find": ["Clean markdown", "never_appears_here"]}
+                ]}
+            }
+        }),
+    )
+    .await;
+    let items = &batch["result"]["structuredContent"]["items"];
+    assert_eq!(items[0]["find_result"]["certified_absent"], true, "{batch}");
+    assert!(items[0]["find_result"].get("terms").is_none(), "{batch}");
+    assert_eq!(
+        items[1]["find_result"]["terms"],
+        several_terms("Clean markdown", "never_appears_here"),
+        "{batch}"
+    );
+
+    for (find, message) in [
+        (json!(["Alpha", 7]), "find[1]"),
+        (json!({"any": ["Alpha"]}), "a string or a list of strings"),
+        (json!(" "), "find"),
+        (json!(vec!["q"; 9]), "'find' accepts at most 8 phrases"),
+    ] {
+        let rejected = send_rpc(
+            &mut session.writer,
+            &mut session.reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 24,
+                "method": "tools/call",
+                "params": {"name": "pleb_extract", "arguments": {"content": html, "find": find}}
+            }),
+        )
+        .await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+        assert!(rejected.to_string().contains(message), "{rejected}");
+    }
+
+    // 3. Projection conflicts with find are rejected on MCP tools.
     for bad_args in [
         json!({"url": format!("{base}/doc"), "find": "Clean", "focus": "Clean"}),
         json!({"url": format!("{base}/doc"), "find": "Clean", "outline": true}),

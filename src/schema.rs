@@ -1073,6 +1073,10 @@ fn output_definitions() -> Value {
         json!({}),
     );
     definitions["FindMatch"] = object(json!({"snippet": string}), json!({"section": string}));
+    definitions["FindTerm"] = object(
+        json!({"query": string, "total_matches": count, "certified_absent": boolean}),
+        json!({"caution": {"enum": ["pattern_syntax", "outside_scope"]}}),
+    );
     definitions["FindResult"] = object(
         json!({
             "checked_scope": string,
@@ -1084,6 +1088,7 @@ fn output_definitions() -> Value {
         json!({
             "digest": digest,
             "matches": nonempty_array(reference("FindMatch")),
+            "terms": nonempty_array(reference("FindTerm")),
         }),
     );
     structured["FallbackReason"] = json!({

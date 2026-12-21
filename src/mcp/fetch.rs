@@ -767,6 +767,7 @@ pub(super) fn fit_mcp_batch_output(
                             total_matches: find.total_matches,
                             expanded: false,
                             matches: Vec::new(),
+                            terms: find.terms.clone(),
                         })
                     } else {
                         uncut.clone()
@@ -1676,6 +1677,7 @@ mod tests {
                     section: Some("Overview".into()),
                     snippet: "exact needle hit".into(),
                 }],
+                terms: Vec::new(),
             }),
             content: Some(content),
             resources: Vec::new(),
@@ -1873,6 +1875,7 @@ mod tests {
                 section: Some(big_heading.clone()),
                 snippet: "needle hit in huge section".into(),
             }],
+            terms: Vec::new(),
         };
 
         // 1. Single-document metadata fitting drops optional matches[].section first and keeps snippet + mandatory provenance.
@@ -1925,6 +1928,7 @@ mod tests {
             total_matches: 400,
             expanded: false,
             matches: huge_snippets,
+            terms: Vec::new(),
         };
         let single_huge_matches = json!({
             "url": "https://example.org/many-matches",
@@ -1970,6 +1974,7 @@ mod tests {
                         section: Some(big_heading.clone()),
                         snippet: "needle hit in huge section".into(),
                     }],
+                    terms: Vec::new(),
                 });
                 (BatchItemResult::Success(batch_item), None)
             })

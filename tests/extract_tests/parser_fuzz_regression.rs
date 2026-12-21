@@ -439,7 +439,7 @@ fn semantic_oracle_find_certified_absent_and_concealed_html_non_leak() {
             .into_owned();
         let present_md = format!("# Sentinel\n\n{sentinel}\n\n{mutated}");
         let find_present = ExtractOptions {
-            find: Some(sentinel.to_string()),
+            find: Some(sentinel.into()),
             max_bytes: Some(512),
             ..ExtractOptions::default()
         };
@@ -455,7 +455,7 @@ fn semantic_oracle_find_certified_absent_and_concealed_html_non_leak() {
         assert!(find.total_matches >= 1);
 
         let find_absent = ExtractOptions {
-            find: Some("ZZZ_DEFINITELY_NOT_IN_SEED_9999".to_string()),
+            find: Some("ZZZ_DEFINITELY_NOT_IN_SEED_9999".into()),
             max_bytes: Some(64),
             ..ExtractOptions::default()
         };

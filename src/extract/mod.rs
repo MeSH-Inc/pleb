@@ -5,6 +5,7 @@ pub mod dom;
 pub(crate) mod edition;
 mod exceptions;
 pub mod feed;
+mod find;
 pub mod focus;
 mod html_markdown;
 pub mod html_tree;
@@ -23,6 +24,9 @@ pub mod youtube;
 
 pub use charset::{decode_text_bytes, decode_text_bytes_cow, decode_text_bytes_with_status};
 pub use dom::ParsedHtml;
+pub use find::{
+    format_find_cue, FindCaution, FindMatch, FindResult, FindTerm, FindTerms, MAX_FIND_TERMS,
+};
 pub use focus::{
     extract_outline, format_sections_cue, OutlineResult, PreSliceSections, SECTIONS_CUE_MIN_BYTES,
 };
@@ -174,8 +178,8 @@ pub struct ExtractOptions {
     pub max_bytes: Option<usize>,
     pub max_entries: Option<usize>,
     pub focus: Option<String>,
-    /// Whole-document exact case-insensitive phrase search (CLI-only `--find`).
-    pub find: Option<String>,
+    /// Whole-document exact case-insensitive phrase search.
+    pub find: Option<FindTerms>,
     /// Crawls keep page metadata but omit unrelated body text.
     pub condense_focus_misses: bool,
     pub sections: Vec<String>,
@@ -212,7 +216,7 @@ impl ExtractOptions {
         crate::arguments::document::check_projection(
             self.format,
             self.focus.is_some(),
-            self.find.is_some(),
+            self.find.as_ref().map_or(0, FindTerms::count),
             self.sections.len(),
             self.outline,
             false,
@@ -319,71 +323,6 @@ pub enum FocusOutcome {
     NoMatch,
 }
 
-/// One section-anchored match returned by CLI-only `--find`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct FindMatch {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub section: Option<String>,
-    pub snippet: String,
-}
-
-/// Whole-document exact phrase search outcome returned by `--find` / MCP `find`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct FindResult {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<String>,
-    pub checked_scope: String,
-    pub complete: bool,
-    pub certified_absent: bool,
-    pub total_matches: usize,
-    pub expanded: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub matches: Vec<FindMatch>,
-}
-
-impl FindResult {
-    /// Attach acquisition provenance and enforce completeness honesty (`certified_absent`
-    /// is true only when both extraction and upstream acquisition are complete with 0 matches).
-    pub fn finalize_provenance(&mut self, digest: String, source_complete: bool) {
-        self.digest = Some(digest);
-        self.complete &= source_complete;
-        self.certified_absent = self.complete && self.total_matches == 0;
-    }
-}
-
-/// Format a compact `Find:` summary line shared by CLI stderr and MCP text headers.
-pub fn format_find_cue(find: &FindResult) -> String {
-    if find.total_matches == 0 {
-        if find.certified_absent {
-            if find.checked_scope.is_empty() {
-                "Find: 0 matches (certified absent across complete document)".to_string()
-            } else {
-                format!(
-                    "Find: 0 matches (certified absent across complete {} document)",
-                    find.checked_scope
-                )
-            }
-        } else {
-            "Find: 0 matches (incomplete document; absence not certified)".to_string()
-        }
-    } else {
-        let noun = if find.total_matches == 1 {
-            "match"
-        } else {
-            "matches"
-        };
-        match (find.expanded, find.complete) {
-            (true, true) => format!("Find: {} {noun} (expanded)", find.total_matches),
-            (false, true) => format!("Find: {} {noun}", find.total_matches),
-            (true, false) => format!(
-                "Find: {} {noun} (expanded; incomplete document)",
-                find.total_matches
-            ),
-            (false, false) => format!("Find: {} {noun} (incomplete document)", find.total_matches),
-        }
-    }
-}
-
 /// Inputs retained when `--focus` emits a whole-document absence claim, allowing
 /// `finalize_focus_provenance` to regenerate the warning cleanly if upstream
 /// acquisition turns out to be incomplete.
@@ -423,10 +362,9 @@ pub struct ExtractedDocument {
     #[doc(hidden)]
     pub whole_doc_focus_absent: Option<WholeDocFocusSnapshot>,
     pub find_result: Option<FindResult>,
-    /// Trimmed `--find` query retained for deterministic absence-message regeneration
-    /// when acquisition provenance updates `certified_absent` after extraction.
+    /// `--find` terms the page source holds outside the extracted text.
     #[doc(hidden)]
-    pub find_query: Option<String>,
+    pub find_elsewhere: Vec<String>,
     pub title: Option<String>,
     pub author: Option<String>,
     pub published_date: Option<String>,
@@ -481,28 +419,21 @@ impl ExtractedDocument {
         }
     }
 
-    /// Attach acquisition provenance to `find_result` and keep 0-match absence
-    /// message text aligned with `certified_absent` (e.g. on `IncompleteShell` or
-    /// truncated upstream acquisitions).
+    /// Attach acquisition provenance to `find_result` and keep the absence message that leads
+    /// `content` aligned with it (e.g. on `IncompleteShell` or truncated acquisitions).
     pub fn finalize_find_provenance(&mut self, digest: String, source_complete: bool) {
         self.mark_incomplete_if(!source_complete, CompletenessFlags::INCOMPLETE_SHELL);
         let effective_complete = self.completeness.is_empty();
         if let Some(ref mut find_result) = self.find_result {
-            let prev_certified = find_result.certified_absent;
+            let before = find_result.absence_message();
             find_result.finalize_provenance(digest, effective_complete);
-            if find_result.total_matches == 0 && find_result.certified_absent != prev_certified {
-                if let Some(query) = self.find_query.as_deref() {
-                    let msg = focus::format_find_absence_message(
-                        query,
-                        &find_result.checked_scope,
-                        find_result.certified_absent,
-                    );
-                    self.content = if self.truncated && self.content.len() < msg.len() {
-                        let cut = msg.floor_char_boundary(self.content.len());
-                        msg[..cut].to_string()
-                    } else {
-                        msg
-                    };
+            let after = find_result.absence_message();
+            if let (Some(before), Some(after)) = (before, after) {
+                if let Some(matches) = self.content.strip_prefix(before.as_str()) {
+                    self.content = format!("{after}{matches}");
+                } else if before.starts_with(self.content.as_str()) {
+                    let cut = after.floor_char_boundary(self.content.len().min(after.len()));
+                    self.content = after[..cut].to_string();
                 }
             }
         }
@@ -1275,6 +1206,7 @@ pub(crate) fn extract_document_core(
             content_type,
             mime.as_deref(),
             &inner,
+            options.find.as_ref(),
         )?
     };
 
@@ -1288,6 +1220,7 @@ fn extract_document_parsed_inner(
     content_type: Option<&str>,
     mime: Option<&str>,
     options: &ExtractOptions,
+    find: Option<&FindTerms>,
 ) -> Result<ExtractedDocumentDraft> {
     if mime == Some("image/svg+xml")
         || (matches!(
@@ -1391,6 +1324,10 @@ fn extract_document_parsed_inner(
             (raw_content, resources, ui_gates, gate_notes)
         }
     };
+    let find_elsewhere = find.map_or_else(Vec::new, |terms| {
+        let is_markdown = options.format == OutputFormat::Markdown;
+        find::terms_elsewhere(terms, &raw_content, body, is_markdown)
+    });
     let warning = if meta.is_paid_content
         && options.format != OutputFormat::Html
         && looks_paywall_truncated(&raw_content)
@@ -1414,6 +1351,7 @@ fn extract_document_parsed_inner(
         author: meta.author,
         published_date: meta.published_date,
         content: raw_content,
+        find_elsewhere,
         warning,
         resources,
         ui_gates,
@@ -1773,10 +1711,11 @@ fn finalize_document(
         CompletenessFlags::ROW_CAP_TRUNCATED,
     );
     let source_truncated = doc.truncated || doc.is_source_incomplete();
-    if let Some(query) = options.find.as_deref() {
-        let outcome = focus::apply_find(
+    if let Some(terms) = &options.find {
+        let outcome = focus::find_terms(
             &doc.content,
-            query,
+            terms,
+            &doc.find_elsewhere,
             options.scope,
             is_markdown,
             options.max_bytes,
@@ -1788,7 +1727,6 @@ fn finalize_document(
         doc.feed_ends = None;
         doc.slice_origin = SliceOrigin::default();
         doc.pre_slice_sections = None;
-        doc.find_query = (outcome.result.total_matches == 0).then(|| query.trim().to_string());
         doc.find_result = Some(outcome.result);
         return;
     }

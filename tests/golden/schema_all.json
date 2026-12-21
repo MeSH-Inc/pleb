@@ -5402,14 +5402,15 @@
             ]
           },
           "find": {
-            "default": null,
-            "description": "Whole-doc phrase find.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
-            "minLength": 1,
-            "pattern": "\\S",
-            "type": [
-              "string",
-              "null"
-            ]
+            "default": [],
+            "description": "Whole-doc literal phrases.\n\nSearches the complete extracted document for up to 8 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
+            "items": {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": "array"
           },
           "focus": {
             "default": null,
@@ -5706,6 +5707,13 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "terms": {
+                  "items": {
+                    "$ref": "#/$defs/FindTerm"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "total_matches": {
                   "minimum": 0,
                   "type": "integer"
@@ -5716,6 +5724,32 @@
                 "checked_scope",
                 "complete",
                 "expanded",
+                "total_matches"
+              ],
+              "type": "object"
+            },
+            "FindTerm": {
+              "properties": {
+                "caution": {
+                  "enum": [
+                    "pattern_syntax",
+                    "outside_scope"
+                  ]
+                },
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "query",
                 "total_matches"
               ],
               "type": "object"
@@ -5925,6 +5959,13 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "terms": {
+                  "items": {
+                    "$ref": "#/$defs/FindTerm"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "total_matches": {
                   "minimum": 0,
                   "type": "integer"
@@ -5935,6 +5976,32 @@
                 "checked_scope",
                 "complete",
                 "expanded",
+                "total_matches"
+              ],
+              "type": "object"
+            },
+            "FindTerm": {
+              "properties": {
+                "caution": {
+                  "enum": [
+                    "pattern_syntax",
+                    "outside_scope"
+                  ]
+                },
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "query",
                 "total_matches"
               ],
               "type": "object"
@@ -7337,14 +7404,15 @@
             ]
           },
           "find": {
-            "default": null,
-            "description": "Whole-doc phrase find.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
-            "minLength": 1,
-            "pattern": "\\S",
-            "type": [
-              "string",
-              "null"
-            ]
+            "default": [],
+            "description": "Whole-doc literal phrases.\n\nSearches the complete extracted document for up to 8 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
+            "items": {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": "array"
           },
           "focus": {
             "default": null,
@@ -7734,14 +7802,15 @@
                   ]
                 },
                 "find": {
-                  "default": null,
-                  "description": "Whole-doc phrase find.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
-                  "minLength": 1,
-                  "pattern": "\\S",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
+                  "default": [],
+                  "description": "Whole-doc literal phrases.\n\nSearches the complete extracted document for up to 8 exact case-insensitive phrases,\nreturning matched excerpts and certifying absence per phrase on complete acquisitions.\nPhrases are literal: list `price` and `stock` separately instead of `price|stock`. MCP\nalso accepts one phrase as a string.",
+                  "items": {
+                    "minLength": 1,
+                    "pattern": "\\S",
+                    "type": "string"
+                  },
+                  "maxItems": 8,
+                  "type": "array"
                 },
                 "focus": {
                   "default": null,
@@ -8251,6 +8320,13 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "terms": {
+                  "items": {
+                    "$ref": "#/$defs/FindTerm"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "total_matches": {
                   "minimum": 0,
                   "type": "integer"
@@ -8261,6 +8337,32 @@
                 "checked_scope",
                 "complete",
                 "expanded",
+                "total_matches"
+              ],
+              "type": "object"
+            },
+            "FindTerm": {
+              "properties": {
+                "caution": {
+                  "enum": [
+                    "pattern_syntax",
+                    "outside_scope"
+                  ]
+                },
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "query",
                 "total_matches"
               ],
               "type": "object"
@@ -8634,6 +8736,13 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "terms": {
+                  "items": {
+                    "$ref": "#/$defs/FindTerm"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "total_matches": {
                   "minimum": 0,
                   "type": "integer"
@@ -8644,6 +8753,32 @@
                 "checked_scope",
                 "complete",
                 "expanded",
+                "total_matches"
+              ],
+              "type": "object"
+            },
+            "FindTerm": {
+              "properties": {
+                "caution": {
+                  "enum": [
+                    "pattern_syntax",
+                    "outside_scope"
+                  ]
+                },
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "query",
                 "total_matches"
               ],
               "type": "object"
@@ -9106,6 +9241,13 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "terms": {
+                  "items": {
+                    "$ref": "#/$defs/FindTerm"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "total_matches": {
                   "minimum": 0,
                   "type": "integer"
@@ -9116,6 +9258,32 @@
                 "checked_scope",
                 "complete",
                 "expanded",
+                "total_matches"
+              ],
+              "type": "object"
+            },
+            "FindTerm": {
+              "properties": {
+                "caution": {
+                  "enum": [
+                    "pattern_syntax",
+                    "outside_scope"
+                  ]
+                },
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "query",
                 "total_matches"
               ],
               "type": "object"
@@ -9519,6 +9687,13 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "terms": {
+                  "items": {
+                    "$ref": "#/$defs/FindTerm"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "total_matches": {
                   "minimum": 0,
                   "type": "integer"
@@ -9529,6 +9704,32 @@
                 "checked_scope",
                 "complete",
                 "expanded",
+                "total_matches"
+              ],
+              "type": "object"
+            },
+            "FindTerm": {
+              "properties": {
+                "caution": {
+                  "enum": [
+                    "pattern_syntax",
+                    "outside_scope"
+                  ]
+                },
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "query",
                 "total_matches"
               ],
               "type": "object"
@@ -9820,6 +10021,13 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "terms": {
+                  "items": {
+                    "$ref": "#/$defs/FindTerm"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "total_matches": {
                   "minimum": 0,
                   "type": "integer"
@@ -9830,6 +10038,32 @@
                 "checked_scope",
                 "complete",
                 "expanded",
+                "total_matches"
+              ],
+              "type": "object"
+            },
+            "FindTerm": {
+              "properties": {
+                "caution": {
+                  "enum": [
+                    "pattern_syntax",
+                    "outside_scope"
+                  ]
+                },
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "query",
                 "total_matches"
               ],
               "type": "object"
@@ -11601,6 +11835,13 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "terms": {
+                  "items": {
+                    "$ref": "#/$defs/FindTerm"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "total_matches": {
                   "minimum": 0,
                   "type": "integer"
@@ -11611,6 +11852,32 @@
                 "checked_scope",
                 "complete",
                 "expanded",
+                "total_matches"
+              ],
+              "type": "object"
+            },
+            "FindTerm": {
+              "properties": {
+                "caution": {
+                  "enum": [
+                    "pattern_syntax",
+                    "outside_scope"
+                  ]
+                },
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "query",
                 "total_matches"
               ],
               "type": "object"
@@ -11936,6 +12203,13 @@
                   "minItems": 1,
                   "type": "array"
                 },
+                "terms": {
+                  "items": {
+                    "$ref": "#/$defs/FindTerm"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "total_matches": {
                   "minimum": 0,
                   "type": "integer"
@@ -11946,6 +12220,32 @@
                 "checked_scope",
                 "complete",
                 "expanded",
+                "total_matches"
+              ],
+              "type": "object"
+            },
+            "FindTerm": {
+              "properties": {
+                "caution": {
+                  "enum": [
+                    "pattern_syntax",
+                    "outside_scope"
+                  ]
+                },
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "query",
                 "total_matches"
               ],
               "type": "object"

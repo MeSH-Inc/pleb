@@ -3621,7 +3621,7 @@ mod tests {
     async fn extract_offline_bytes_classifies_js_shell_and_finalizes_find_provenance() {
         let url = url::Url::parse("https://spa.example.com/app").unwrap();
         let find_opts = ExtractOptions {
-            find: Some("missing_phrase".to_string()),
+            find: Some("missing_phrase".into()),
             ..Default::default()
         };
 
@@ -3717,7 +3717,7 @@ mod tests {
         let html =
             b"<!doctype html><html><body><main><p>Visible panel text.</p></main></body></html>";
         let find_opts = ExtractOptions {
-            find: Some("hidden_tab_token".to_string()),
+            find: Some("hidden_tab_token".into()),
             ..Default::default()
         };
         let mut draft = extract::extract_document_bytes_draft(
@@ -3797,7 +3797,7 @@ mod tests {
         let target_url = format!("http://{addr}/parity");
         let parsed = url::Url::parse(&target_url).unwrap();
         let extract_opts = ExtractOptions {
-            find: Some("Linked Resources".to_string()),
+            find: Some("Linked Resources".into()),
             ..Default::default()
         };
 
@@ -3902,7 +3902,7 @@ mod tests {
         let parsed_url = url::Url::parse(&target_url).unwrap();
         let ct = "text/html; charset=windows-1251";
         let find_opts = ExtractOptions {
-            find: Some("missing_token".to_string()),
+            find: Some("missing_token".into()),
             ..Default::default()
         };
 
@@ -4018,7 +4018,7 @@ mod tests {
             &FetchOptions {
                 resources: ResourcePolicy::Diagrams,
                 extract: ExtractOptions {
-                    find: Some("Staged Resources".to_string()),
+                    find: Some("Staged Resources".into()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -4263,7 +4263,7 @@ mod tests {
             &FetchOptions {
                 resources: ResourcePolicy::Transcripts,
                 extract: ExtractOptions {
-                    find: Some("Media Transcript".to_string()),
+                    find: Some("Media Transcript".into()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -4282,7 +4282,7 @@ mod tests {
             &FetchOptions {
                 resources: ResourcePolicy::Transcripts,
                 extract: ExtractOptions {
-                    find: Some("Distributed consensus".to_string()),
+                    find: Some("Distributed consensus".into()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -4299,7 +4299,7 @@ mod tests {
             &FetchOptions {
                 resources: ResourcePolicy::Transcripts,
                 extract: ExtractOptions {
-                    find: Some("missing_phrase".to_string()),
+                    find: Some("missing_phrase".into()),
                     ..Default::default()
                 },
                 ..Default::default()

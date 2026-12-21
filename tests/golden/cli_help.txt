@@ -214,7 +214,7 @@ Options:
           Rank relevant sections with BM25 within --max-bytes (default 8,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section.
 
       --find <QUERY>
-          Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence
+          Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence. Repeat --find for up to 8 phrases in one read. Phrases are literal: use --find price --find stock, not --find 'price|stock'.
 
       --section <SELECTOR>
           Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
@@ -426,7 +426,7 @@ Options:
           Rank relevant sections with BM25 within --max-bytes (default 8,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section.
 
       --find <QUERY>
-          Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence
+          Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence. Repeat --find for up to 8 phrases in one read. Phrases are literal: use --find price --find stock, not --find 'price|stock'.
 
       --section <SELECTOR>
           Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.

@@ -133,7 +133,7 @@ fn render_parsed_feed(
     let build_outline = options.outline && markdown;
     // Fragments are compacted separately so adjacent equal entry titles survive.
     let (parts, omitted_flags) =
-        render_feed_parts(&feed, page_url, &inner, options.find.as_deref(), markdown);
+        render_feed_parts(&feed, page_url, &inner, options.find.as_ref(), markdown);
     let header = parts.len() - feed.items.len();
     let mut rendered = String::new();
     let mut ends = Vec::new();
@@ -638,11 +638,10 @@ impl BodyCoverage {
 fn select_and_render_item_body(
     item: &FeedItem,
     markdown: bool,
-    find_query: Option<&str>,
+    find: Option<&super::FindTerms>,
     mut render: impl FnMut(&FeedBody) -> String,
 ) -> (String, bool) {
-    let prefer_full_body = find_query.is_some();
-    let find_query = find_query.map(str::trim).filter(|q| !q.is_empty());
+    let prefer_full_body = find.is_some();
     let ordered: [(bool, Option<&FeedBody>); 3] = if prefer_full_body || item.prefer_content_primary
     {
         [
@@ -670,7 +669,6 @@ fn select_and_render_item_body(
 
     let mut kept: Vec<(bool, String, Option<BodyCoverage>)> = Vec::new();
     let mut primary_cov: Option<BodyCoverage> = None;
-    let mut primary_has_find_match: Option<bool> = None;
     let mut omitted = false;
 
     for (rel_idx, &(prepend_if_kept, candidate)) in ordered[primary_idx + 1..].iter().enumerate() {
@@ -690,13 +688,13 @@ fn select_and_render_item_body(
                     .is_some_and(|c| c.covers(text, &other_rendered, &other_cov))
             });
         if covered {
-            let preserve_find_match = find_query.is_some_and(|query| {
-                super::focus::has_find_match(&other_rendered, query, markdown)
-                    && !(*primary_has_find_match.get_or_insert_with(|| {
-                        super::focus::has_find_match(&primary_rendered, query, markdown)
-                    }) || kept
-                        .iter()
-                        .any(|(_, s, _)| super::focus::has_find_match(s, query, markdown)))
+            let matches = |text: &str, term| super::focus::has_find_match(text, term, markdown);
+            let preserve_find_match = find.is_some_and(|terms| {
+                terms.iter().any(|term| {
+                    matches(&other_rendered, term)
+                        && !matches(&primary_rendered, term)
+                        && !kept.iter().any(|(_, text, _)| matches(text, term))
+                })
             });
             if !preserve_find_match {
                 continue;
@@ -735,10 +733,10 @@ fn render_feed_parts(
     feed: &ParsedFeed,
     page_url: &Url,
     options: &ExtractOptions,
-    find_query: Option<&str>,
+    find: Option<&super::FindTerms>,
     markdown: bool,
 ) -> (Vec<String>, CompletenessFlags) {
-    let prefer_full_body = find_query.is_some();
+    let prefer_full_body = find.is_some();
     let strip_concealed = super::strips_concealed_unicode(options);
     let render_body = |body: &FeedBody| {
         let mut s = match body {
@@ -776,7 +774,7 @@ fn render_feed_parts(
                 ResolvedUrl::Drop | ResolvedUrl::UnwrapText => None,
             });
         let (rendered_body, omitted_full) =
-            select_and_render_item_body(item, markdown, find_query, render_body);
+            select_and_render_item_body(item, markdown, find, render_body);
         if omitted_full {
             flags |= CompletenessFlags::ALTERNATE_OMITTED;
         }

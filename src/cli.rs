@@ -167,7 +167,7 @@ fn query_switch_collisions() {
                 .selection
                 .focus
                 .as_ref()
-                .or(arguments.selection.find.as_ref())
+                .or_else(|| arguments.selection.find.first())
                 .or_else(|| arguments.selection.sections.first())
                 .unwrap();
             assert_eq!(selector.as_str(), value);

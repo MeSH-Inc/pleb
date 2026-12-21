@@ -2253,7 +2253,7 @@ async fn pdf_suppresses_born_digital_3tr_7tr_logo_bypass_and_restores_q_state() 
     let find_res = extract_pdf_supervised_with_timeout(
         &born_digital,
         &ExtractOptions {
-            find: Some("INJECT-3TR".to_string()),
+            find: Some("INJECT-3TR".into()),
             ..Default::default()
         },
         Some(exe),
@@ -2334,7 +2334,7 @@ async fn pdf_preserves_ocr_3tr_on_full_page_raster_and_suppresses_hybrid_3tr() {
     let ocr_find = extract_pdf_supervised_with_timeout(
         &ocr_pdf,
         &ExtractOptions {
-            find: Some("AbsentTerm".to_string()),
+            find: Some("AbsentTerm".into()),
             ..Default::default()
         },
         Some(exe),
@@ -2394,7 +2394,7 @@ async fn pdf_preserves_ocr_3tr_on_full_page_raster_and_suppresses_hybrid_3tr() {
     let hyb_find = extract_pdf_supervised_with_timeout(
         &hybrid_pdf,
         &ExtractOptions {
-            find: Some("HYBRID-3TR-POISON".to_string()),
+            find: Some("HYBRID-3TR-POISON".into()),
             ..Default::default()
         },
         Some(exe),
@@ -2564,7 +2564,7 @@ async fn pdf_skips_hidden_and_noview_annots_and_widgets_while_keeping_visible_an
     let find_res = extract_pdf_supervised_with_timeout(
         &pdf,
         &ExtractOptions {
-            find: Some("HIDDEN-F2-ANNOT".to_string()),
+            find: Some("HIDDEN-F2-ANNOT".into()),
             ..Default::default()
         },
         Some(exe),

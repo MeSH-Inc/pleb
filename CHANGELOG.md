@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Added
+
+- **Several phrases in one `--find`**: Repeat `--find`, or pass a list to MCP `find`, for up to eight literal phrases in one read. Phrases without a match are named first and matches follow in document order. Under a byte cap each matched phrase gets one excerpt before any phrase gets a second. `find_result.terms` reports `total_matches` and `certified_absent` per phrase, and the top-level `certified_absent` is true only when every phrase is absent. MCP now advertises `find` as a list and still accepts a string. Output for one plain phrase is unchanged ([docs/63](docs/63-first-read-answers.md)).
+- **A phrase found only outside the checked text says so**: when an absent phrase does occur elsewhere in the HTML, such as hidden text or product metadata, the reply says so and `terms[].caution` is `outside_scope`. The certificate still covers the checked scope.
+
+### Fixed
+
+- **`--find 'price|stock'` no longer certifies absence on a page that has a price**: `--find` is literal, so a `grep`-style pattern matched nothing and was reported as certified absent. A phrase that reads as a pattern and may match is no longer certified (`caution: pattern_syntax`), and the reply names the phrases to search instead. Phrases that merely contain punctuation keep their certificate.
+
 ## [1.0.0-rc.11] - 2026-12-20
 
 The eleventh release candidate adds the full agent research loop (`pleb doctor`, universal harness setup + paired `WebSearch` hook, zero-echo `pleb auth import-env`, multi-domain `--site`/`--exclude-site`/`--after`, CLI/MCP search-and-read parity, `--save-evidence`, and `--reveal auto` dominant disclosure recovery), executes the [docs/60 structural hardening and concurrency roadmap](docs/60-structural-hardening-roadmap.md) (Linux seccomp allowlist + macOS Seatbelt PDF sandboxing, concurrent MCP sessions with shared per-origin politeness, daemon-wide CEF slot pooling + OS-native parent-death teardown, pure-Rust bounded Brotli on `http1`, `page_cache` async/shared-lock offloading, `acquire_page_inner` decomposition, and `syn` AST error/DAG gates), and closes stylesheet, color-cloak, and PDF concealed-channel extraction gaps.
