@@ -290,7 +290,17 @@ fn pages_and_selections_that_are_not_cut_short_stay_as_they_were() {
         let quiet: Vec<&str> = args.iter().copied().chain(["-q"]).collect();
         let (shown, plain) = (extract(&state, args), extract(&state, &quiet));
         assert!(shown.status.success(), "{args:?}");
-        assert_eq!(text(&shown.stdout), text(&plain.stdout), "{args:?}");
+        if args.contains(&"--json") {
+            // Two reads rarely take the same number of milliseconds.
+            let [shown, plain] = [shown, plain].map(|output| {
+                let mut reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert!(reply["timing_ms"].take().is_u64(), "{args:?}");
+                reply
+            });
+            assert_eq!(shown, plain, "{args:?}");
+        } else {
+            assert_eq!(text(&shown.stdout), text(&plain.stdout), "{args:?}");
+        }
     };
     let whole = extract(&state, &["-q"]).stdout.len();
     same(&[]);

@@ -306,14 +306,19 @@ async fn broken_stdout_terminates_mcp_even_with_stdin_open() {
     let mut child = mcp_command(&state).spawn().unwrap();
     drop(child.stdout.take());
     let mut input = child.stdin.take().unwrap();
-    input
-        .write_all(format!("{}\n", ping(1)).as_bytes())
-        .await
-        .unwrap();
-    let status = timeout(LIMIT, child.wait())
-        .await
-        .expect("stdout failure must not wait for stdin EOF")
-        .unwrap();
+    // A child another test is starting can hold the read end for a moment, so
+    // the first reply may still find a reader. Later replies cannot.
+    let status = timeout(LIMIT, async {
+        for id in 1.. {
+            let _ = input.write_all(format!("{}\n", ping(id)).as_bytes()).await;
+            if let Ok(status) = timeout(Duration::from_millis(200), child.wait()).await {
+                return status.unwrap();
+            }
+        }
+        unreachable!()
+    })
+    .await
+    .expect("stdout failure must not wait for stdin EOF");
     assert!(!status.success());
     drop(input);
 }

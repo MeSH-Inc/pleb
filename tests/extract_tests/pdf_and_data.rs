@@ -1611,10 +1611,11 @@ fn pdf_sandbox_self_test_child_runner() {
                 Err(libc::EAGAIN),
                 "Layer 1 fork must fail with EAGAIN"
             );
-            assert_eq!(
-                try_posix_spawn_true(&true_path),
-                Err(libc::EAGAIN),
-                "Layer 1 posix_spawn must fail with EAGAIN"
+            // glibc before 2.36 reports every failed clone here as 1, not EAGAIN.
+            let spawned = try_posix_spawn_true(&true_path);
+            assert!(
+                spawned == Err(libc::EAGAIN) || cfg!(target_env = "gnu") && spawned == Err(1),
+                "Layer 1 posix_spawn must fail with EAGAIN: {spawned:?}"
             );
 
             write_fd1_and_exit("PLEB_SANDBOX_PROBE_OK:layer1_posix");
@@ -1850,9 +1851,8 @@ fn pdf_sandbox_self_test_child_runner() {
             );
 
             let true_path = resolve_true_binary_cstr();
-            let mut arg0 = true_path.to_bytes_with_nul().to_vec();
-            let argv: [*mut libc::c_char; 2] = [arg0.as_mut_ptr().cast(), std::ptr::null_mut()];
-            let envp: [*mut libc::c_char; 1] = [std::ptr::null_mut()];
+            let argv = [true_path.as_ptr(), std::ptr::null()];
+            let envp = [std::ptr::null()];
             assert_eq!(
                 unsafe { libc::execve(true_path.as_ptr(), argv.as_ptr(), envp.as_ptr()) },
                 -1
