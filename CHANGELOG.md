@@ -11,9 +11,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Several phrases in one `--find`**: Repeat `--find`, or pass a list to MCP `find`, for up to eight literal phrases in one read. Phrases without a match are named first and matches follow in document order. Under a byte cap each matched phrase gets one excerpt before any phrase gets a second. `find_result.terms` reports `total_matches` and `certified_absent` per phrase, and the top-level `certified_absent` is true only when every phrase is absent. MCP now advertises `find` as a list and still accepts a string. Output for one plain phrase is unchanged ([docs/63](docs/63-first-read-answers.md)).
 - **A phrase found only outside the checked text says so**: when an absent phrase does occur elsewhere in the HTML, such as hidden text or product metadata, the reply says so and `terms[].caution` is `outside_scope`. The certificate still covers the checked scope.
 
+### Changed
+
+- **A pipe no longer hides a failed or cut read**: when `pleb fetch` or `pleb extract` prints Markdown or text into a pipe that does not also carry stderr, a cut page now starts with `[pleb: truncated, showing bytes A-B of N; continue with --offset B]`, inside the same byte cap. A failed read or batch row prints `[pleb: failed with exit code N: ...]` on stdout as well as the error on stderr. Scripts that need the page text alone can pass `-q`. Terminals, redirected files, `2>&1 |`, JSON, `--raw`, `--stage`, `-o` and HTML output are unchanged.
+
 ### Fixed
 
 - **`--find` no longer certifies a search pattern as absent when it may match**: `--find` is literal, so `grep` spellings such as `price|stock`, `^Cost`, `colou?r` or `[Uu]pdated` matched nothing and were reported as certified absent on pages with those words. So was a phrase copied with its Markdown marks, such as `**Note:**`. A phrase without a literal match is now also looked up the way `grep` would read it. If it may match, the reply withholds the certificate (`caution: pattern_syntax`) and names the plain text to search where it can. Punctuation that belongs to the text, as in `C++`, `US$`, `8.5` or `^1.2.3`, keeps its certificate.
+- **A reader that closes the pipe early no longer crashes pleb**: `pleb fetch URL | head -1` could panic with exit code `101` once the reader had gone. The read now ends normally.
 
 ## [1.0.0-rc.11] - 2026-12-20
 

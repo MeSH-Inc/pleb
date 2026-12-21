@@ -235,14 +235,14 @@ pub struct GlobalArguments {
     )]
     pub verbose: bool,
 
-    /// Suppress non-error status lines on stderr.
+    /// Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout.
     #[arg(
         short,
         long,
         global = true,
         help_heading = "Global Options",
         help = "Quiet stderr",
-        long_help = "Suppress non-error status lines on stderr"
+        long_help = "Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout"
     )]
     pub quiet: bool,
 

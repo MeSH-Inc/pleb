@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
-async fn spawn_cli_test_server() -> String {
+pub(super) async fn spawn_cli_test_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -3790,7 +3790,7 @@ async fn network_options_follow_network_subcommands_and_keep_environment_variabl
     );
 }
 
-fn cached_fetch_urls(state: &TempStateDir, body: &str, mime: &str) -> Vec<String> {
+pub(super) fn cached_fetch_urls(state: &TempStateDir, body: &str, mime: &str) -> Vec<String> {
     use pleb::policy::page_cache::{
         now_unix_secs, AcceptClass, PageCache, PageCacheKey, PageCacheStoreInput,
     };

@@ -6,9 +6,10 @@ use std::process::ExitCode;
 
 use pleb::arguments::{ArgumentError, Surface};
 use pleb::auth;
+use pleb::cli::{Cli, Command};
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::daemon::DaemonStatusJson;
-use pleb::extract::InDomRescue;
+use pleb::extract::{ExtractOptions, InDomRescue, OutputFormat, SliceOrigin};
 use pleb::fetch::{self, BatchItemResult, FetchError, FetchOptions};
 use pleb::policy::ResourcePolicy;
 use pleb::schema::{contract_catalog, SchemaOperation};
@@ -670,9 +671,116 @@ pub(crate) fn format_terminal_stdout(text: &str, is_tty: bool) -> Cow<'_, str> {
     }
 }
 
+/// Prints page text. A reader that stops early, such as `head`, is not an error.
 pub(crate) fn write_terminal_stdout(text: &str) {
-    let rendered = format_terminal_stdout(text, std::io::stdout().is_terminal());
-    print!("{rendered}");
+    let mut stdout = std::io::stdout().lock();
+    let rendered = format_terminal_stdout(text, stdout.is_terminal());
+    let written = stdout
+        .write_all(rendered.as_bytes())
+        .and_then(|()| stdout.flush());
+    if let Err(err) = written {
+        assert!(
+            err.kind() == std::io::ErrorKind::BrokenPipe,
+            "failed printing to stdout: {err}"
+        );
+    }
+}
+
+/// Whether this command prints a page as text into a pipe whose reader gets no stderr cue.
+///
+/// `2>&1 |` puts the cues into the same pipe, and a file keeps the page alone. `--quiet` and
+/// output that programs read as data never carry pleb's own lines.
+pub(crate) fn pipes_page_text(cli: &Cli) -> bool {
+    if cli.global.quiet || cli.global.json {
+        return false;
+    }
+    let (format, output) = match &cli.command {
+        Command::Fetch {
+            command_line,
+            arguments,
+            ..
+        } if !(command_line.jsonl || command_line.raw || command_line.stage) => {
+            (arguments.document.format, &command_line.output)
+        }
+        Command::Extract {
+            command_line,
+            arguments,
+        } => (arguments.document.format, &command_line.output),
+        _ => return false,
+    };
+    format != OutputFormat::Html && output.is_none() && stdout_is_separate_pipe()
+}
+
+#[cfg(unix)]
+fn stdout_is_separate_pipe() -> bool {
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let stat = |fd: BorrowedFd| {
+        std::fs::File::from(fd.try_clone_to_owned().ok()?)
+            .metadata()
+            .ok()
+    };
+    let Some(out) = stat(std::io::stdout().as_fd()) else {
+        return false;
+    };
+    let kind = out.file_type();
+    (kind.is_fifo() || kind.is_socket())
+        && stat(std::io::stderr().as_fd())
+            .is_none_or(|err| (err.dev(), err.ino()) != (out.dev(), out.ino()))
+}
+
+#[cfg(not(unix))]
+fn stdout_is_separate_pipe() -> bool {
+    false
+}
+
+/// One line that repeats a failure for a reader without stderr. `row` names a batch position.
+pub(crate) fn failure_line(row: &str, exit_code: u8, message: &str) -> String {
+    format!(
+        "[pleb: {row}failed with exit code {exit_code}: {}]\n",
+        pleb::extract::sanitize_terminal_line(message)
+    )
+}
+
+/// Room a cut page leaves for [`cut_line`].
+const CUT_LINE_BYTES: usize = 112;
+
+/// Leaves room for [`cut_line`] inside the cap. A small cap goes to the page alone.
+pub(crate) fn reserve_cut_line(options: &mut ExtractOptions) {
+    if options
+        .max_bytes
+        .is_some_and(|max| max >= 8 * CUT_LINE_BYTES)
+    {
+        options.cut_line_bytes = CUT_LINE_BYTES;
+    }
+}
+
+/// The line that starts a cut page: `head` drops the mark at the end.
+pub(crate) fn cut_line(
+    options: &ExtractOptions,
+    content_bytes: usize,
+    origin: SliceOrigin,
+    next_offset: Option<usize>,
+) -> Option<String> {
+    let next = next_offset?;
+    // Focus matches never page, so an offset means the query fell back to the page start.
+    let (reason, resume) = if options.focus.is_some() {
+        ("no --focus match", "continue without --focus at --offset")
+    } else {
+        ("truncated", "continue with --offset")
+    };
+    let shown = if origin.total_bytes > 0 {
+        let (start, total) = (origin.start_offset, origin.total_bytes);
+        format!(", showing bytes {start}-{next} of {total}")
+    } else {
+        String::new()
+    };
+    let line = format!("[pleb: {reason}{shown}; {resume} {next}]\n\n");
+    let fits = options
+        .max_bytes
+        .is_none_or(|max| max >= 8 * CUT_LINE_BYTES && content_bytes + line.len() <= max);
+    fits.then_some(line)
 }
 
 pub(crate) fn println_terminal(text: &str) {
@@ -751,15 +859,19 @@ pub(crate) fn cli_error_json(err: &CliError) -> serde_json::Value {
 }
 
 pub(crate) fn plain_cli_error(err: &CliError) -> String {
+    format!("error: {}", plain_cli_message(err))
+}
+
+pub(crate) fn plain_cli_message(err: &CliError) -> String {
     let message = plain_error_message(&err.message, err.exit_code, err.block_reason);
     if err.kind == "invalid_citation"
         || (err.block_reason == Some(pleb::policy::BlockReason::LoginWall) && err.hint.is_some())
     {
         if let Some(hint) = err.hint {
-            return format!("error: {message}; hint: {hint}");
+            return format!("{message}; hint: {hint}");
         }
     }
-    format!("error: {message}")
+    message
 }
 
 pub(crate) fn plain_error_message(
@@ -1182,8 +1294,8 @@ mod tests {
             feed_ends: None,
             slice_origin: pleb::extract::SliceOrigin {
                 start_offset: 120,
-                prefix_bytes: 0,
                 source_bytes: content.len(),
+                ..Default::default()
             },
             timing_ms: 42,
             content_bytes: content.len(),

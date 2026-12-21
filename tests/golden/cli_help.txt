@@ -40,7 +40,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -69,7 +69,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -106,7 +106,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -340,7 +340,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -460,7 +460,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -610,7 +610,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -645,7 +645,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -779,7 +779,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -886,7 +886,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -916,7 +916,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -944,7 +944,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -1019,7 +1019,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -1097,7 +1097,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -1154,7 +1154,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -1183,7 +1183,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -1273,7 +1273,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -1342,7 +1342,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr
@@ -1371,7 +1371,7 @@ Global Options:
           Enable verbose diagnostic logging to stderr
 
   -q, --quiet
-          Suppress non-error status lines on stderr
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
 
       --json
           Emit JSON output on stdout and JSON error envelopes on stderr

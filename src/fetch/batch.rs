@@ -748,9 +748,8 @@ mod tests {
             next_offset: None,
             feed_ends: None,
             slice_origin: SliceOrigin {
-                start_offset: 0,
-                prefix_bytes: 0,
                 source_bytes: long_excerpt.len(),
+                ..Default::default()
             },
             timing_ms: 1,
             content_bytes: long_excerpt.len(),

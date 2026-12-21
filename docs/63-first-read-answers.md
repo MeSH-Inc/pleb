@@ -1,6 +1,6 @@
 # 63 — First-read answers
 
-Date: 2026-12-21 · Baseline: `a566fec` (rc.11) · Status: step A built on 2026-12-21. Steps B, C and D are proposed.
+Date: 2026-12-21 · Baseline: `a566fec` (rc.11) · Status: steps A and B built on 2026-12-21. Steps C and D are proposed.
 
 **Goal.** An agent gets a verified answer, or an honest "not here", from its first call to a page. Today 28% of page reads repeat a page the agent already read in the same session.
 
@@ -89,6 +89,16 @@ JSON, `--raw` and `--output` do not change. This helps `head`. It cannot help `g
 
 This adds text to stdout that some scripts may treat as page content, so it needs the owner's decision before 1.0 (§6).
 
+**As built.** Approved on 21 December 2026.
+
+- The lines appear only when stdout is a pipe that does not also carry stderr. That is narrower than "not a terminal". With `2>&1 |` the cues are already in the pipe, and a redirected file keeps the page alone, as `-o` does.
+- In the 30-day scan, 906 of 1,191 piped reads merged stderr and so already carried the cue. The change helps the other 285 (24%).
+- The notice counts toward `--max-bytes`. The cutter leaves room for it, so the offset stays exact. Caps under 896 bytes omit it.
+- A `--focus` query that matches nothing falls back to the start of the page. The line then says so, because `--offset` is refused together with `--focus`.
+- `-q` turns the lines off. Command-line parsing errors do not get one: they were 4 of 110 errors seen in the scan.
+- On 60 saved pages cut at 8,000 bytes, `head -40` now shows the cut on all 60. It showed on 1 before.
+- A reader that closed the pipe early made pleb panic with exit code `101`. That is fixed too.
+
 ### C. Make the second call precise when one is needed
 
 - In the truncation notice, name the largest headings left out, with their sizes and selectors. The agent can then ask for a section instead of guessing a larger cap.
@@ -146,7 +156,7 @@ A changes the find contract on the CLI, MCP and schema together, so one worker s
 
 | Decision | Recommendation |
 | :--- | :--- |
-| Print failure and truncation lines on stdout when piped (B) | Yes, before 1.0. It is harder to add after the freeze |
+| Print failure and truncation lines on stdout when piped (B) | Yes, before 1.0. Approved and built |
 | Cache pages that send `Set-Cookie` or `private` (D) | No for now. It saves time but no calls |
 | Hold 1.0 for this | Only for the misleading certificate in A |
 

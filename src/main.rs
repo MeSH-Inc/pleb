@@ -9,12 +9,13 @@ use auth_command::{
     AuthBudgetRequest, AuthSetupOptions,
 };
 use cli_output::{
-    batch_jsonl_io_error, batch_jsonl_stdout, bounded_jsonl, build_cdp_status, emit_cli_error,
-    eprint_terminal_block, eprintln_terminal_line, feed_cue, fetch_stderr_cues, find_result_cue,
-    format_terminal_stderr_line, jsonl_omission_record, markdown_source_cue, plain_error_message,
-    plain_manifest, preflight_authenticated_context, print_cdp_status, print_daemon_status,
-    print_json, println_terminal, read_bounded_auth_batch_stdin, read_bounded_batch_stdin,
-    read_bounded_stdin, staged_asset_cue, write_batch_jsonl, write_cli_output_file,
+    batch_jsonl_io_error, batch_jsonl_stdout, bounded_jsonl, build_cdp_status, cut_line,
+    emit_cli_error, eprint_terminal_block, eprintln_terminal_line, failure_line, feed_cue,
+    fetch_stderr_cues, find_result_cue, format_terminal_stderr_line, jsonl_omission_record,
+    markdown_source_cue, pipes_page_text, plain_cli_message, plain_error_message, plain_manifest,
+    preflight_authenticated_context, print_cdp_status, print_daemon_status, print_json,
+    println_terminal, read_bounded_auth_batch_stdin, read_bounded_batch_stdin, read_bounded_stdin,
+    reserve_cut_line, staged_asset_cue, write_batch_jsonl, write_cli_output_file,
     write_contract_catalog, write_file_atomic, write_terminal_stdout, CliError, ExtractOutput,
     StatusJson, BATCH_BYTES,
 };
@@ -138,12 +139,18 @@ fn main() -> ExitCode {
             Command::Fetch { command_line, .. } if command_line.jsonl
         );
 
-    let (async_job, multi_thread) = match try_run_sync(cli) {
-        MainDispatch::Done(Ok(code)) => return code,
-        MainDispatch::Done(Err(err)) => {
-            emit_cli_error(&err, json_error_mode);
-            return ExitCode::from(err.exit_code);
+    let pipes_page = pipes_page_text(&cli);
+    let fail = |err: &CliError| {
+        emit_cli_error(err, json_error_mode);
+        if pipes_page {
+            write_terminal_stdout(&failure_line("", err.exit_code, &plain_cli_message(err)));
         }
+        ExitCode::from(err.exit_code)
+    };
+
+    let (async_job, multi_thread) = match try_run_sync(cli, pipes_page) {
+        MainDispatch::Done(Ok(code)) => return code,
+        MainDispatch::Done(Err(err)) => return fail(&err),
         MainDispatch::Async(async_cli) => {
             let multi_thread = needs_multi_thread_runtime(&async_cli.command);
             (AsyncJob::Command(async_cli), multi_thread)
@@ -159,22 +166,19 @@ fn main() -> ExitCode {
     let runtime = match runtime_builder.enable_all().build() {
         Ok(rt) => rt,
         Err(err) => {
-            let cli_err = CliError::runtime("runtime_error", err);
-            emit_cli_error(&cli_err, json_error_mode);
-            return ExitCode::from(cli_err.exit_code);
+            return fail(&CliError::runtime("runtime_error", err));
         }
     };
 
     let result = match async_job {
-        AsyncJob::Command(cli) => runtime.block_on(run(*cli)),
+        AsyncJob::Command(cli) => runtime.block_on(run(*cli, pipes_page)),
         AsyncJob::PdfExtract(prepared) => runtime.block_on(run_pdf_extract(*prepared)),
     };
     match result {
         Ok(code) => code,
         Err(err) => {
             drop(runtime);
-            emit_cli_error(&err, json_error_mode);
-            ExitCode::from(err.exit_code)
+            fail(&err)
         }
     }
 }
@@ -201,6 +205,7 @@ struct PreparedExtract {
     start: std::time::Instant,
     quiet: bool,
     json: bool,
+    pipes_page: bool,
 }
 
 fn needs_multi_thread_runtime(command: &Command) -> bool {
@@ -243,7 +248,7 @@ fn build_runtime_config(command: &Command, global: &GlobalArguments) -> RuntimeC
 
 /// Dispatches purely synchronous CLI commands directly on the main thread without spawning
 /// a Tokio runtime.
-fn try_run_sync(cli: Cli) -> MainDispatch {
+fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
     use evidence_command::SyncDispatch;
 
     let config = build_runtime_config(&cli.command, &cli.global);
@@ -378,7 +383,7 @@ fn try_run_sync(cli: Cli) -> MainDispatch {
         Command::Extract {
             command_line,
             arguments,
-        } => match prepare_extract(config, command_line, arguments, quiet, json) {
+        } => match prepare_extract(config, command_line, arguments, quiet, json, pipes_page) {
             Ok(prepared) => {
                 if let Some(offline_res) = fetch::try_extract_offline_bytes_sync(
                     &prepared.raw_bytes,
@@ -444,7 +449,7 @@ fn try_run_sync(cli: Cli) -> MainDispatch {
     }
 }
 
-async fn run(cli: Cli) -> Result<ExitCode, CliError> {
+async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
     let config = build_runtime_config(&cli.command, &cli.global);
     let GlobalArguments { quiet, json, .. } = cli.global;
 
@@ -1008,6 +1013,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 if default_page {
                     opts.extract.max_bytes = Some(BATCH_BYTES);
                 }
+                let pipes_page = pipes_page && !metadata_only;
+                if pipes_page {
+                    reserve_cut_line(&mut opts.extract);
+                }
                 let (display_url, target) = if no_navigate {
                     (
                         expected_attach_origin
@@ -1155,6 +1164,16 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             ctx.is_authenticated(),
                         )?;
                     } else {
+                        if pipes_page {
+                            if let Some(line) = cut_line(
+                                &opts.extract,
+                                res.content_bytes,
+                                res.slice_origin,
+                                res.next_offset,
+                            ) {
+                                write_terminal_stdout(&line);
+                            }
+                        }
                         write_terminal_stdout(&res.content);
                     }
                 }
@@ -1312,8 +1331,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                 s.truncated = truncated;
                                 s.slice_origin = pleb::extract::SliceOrigin {
                                     start_offset: manifest_offset,
-                                    prefix_bytes: 0,
                                     source_bytes: s.content_bytes,
+                                    ..Default::default()
                                 };
                             }
                             let cue = pleb::extract::format_ui_gates_cue_with_details(
@@ -1411,24 +1430,41 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                 }
                             }
                             if printed_any {
-                                println!();
+                                write_terminal_stdout("\n");
                             }
                             write_terminal_stdout(&page);
                             printed_any = true;
                         }
                         BatchItemResult::Failure(f) => {
-                            let mut msg = format!(
-                                "error [{}]: {}",
-                                f.url,
-                                plain_error_message(&f.error, f.exit_code, f.block_reason)
-                            );
+                            let mut msg =
+                                plain_error_message(&f.error, f.exit_code, f.block_reason);
                             if batch_is_authenticated
                                 && f.block_reason == Some(pleb::policy::BlockReason::LoginWall)
                             {
                                 msg.push_str("; hint: ");
                                 msg.push_str(CliError::AUTH_LOGIN_WALL_HINT);
                             }
-                            eprintln_terminal_line(&msg);
+                            eprintln_terminal_line(&format!("error [{}]: {msg}", f.url));
+                            if pipes_page {
+                                let budget = if capped {
+                                    share.saturating_sub(usize::from(printed_any))
+                                } else {
+                                    usize::MAX
+                                };
+                                let row = format!("{}/{total} ", i + 1);
+                                let text = format!("{}: {msg}", f.url);
+                                let mut line = failure_line(&row, f.exit_code, &text);
+                                if line.len() > budget {
+                                    line = failure_line(&row, f.exit_code, "fetch separately");
+                                }
+                                if line.len() <= budget {
+                                    if printed_any {
+                                        write_terminal_stdout("\n");
+                                    }
+                                    write_terminal_stdout(&line);
+                                    printed_any = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -1440,7 +1476,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             command_line,
             arguments,
         } => {
-            let prepared = prepare_extract(config, command_line, arguments, quiet, json)?;
+            let prepared =
+                prepare_extract(config, command_line, arguments, quiet, json, pipes_page)?;
             run_pdf_extract(prepared).await
         }
         Command::Search { arguments, .. } => {
@@ -1713,6 +1750,7 @@ fn prepare_extract(
     arguments: pleb::arguments::extract::ExtractArguments,
     quiet: bool,
     json: bool,
+    pipes_page: bool,
 ) -> Result<PreparedExtract, CliError> {
     let ExtractCommandLine {
         input,
@@ -1730,6 +1768,10 @@ fn prepare_extract(
         ));
     }
     plan.options.max_entries = max_entries.map(|n| n.as_usize());
+    let pipes_page = pipes_page && !plan.metadata_only;
+    if pipes_page {
+        reserve_cut_line(&mut plan.options);
+    }
     let max_input_bytes = max_input_bytes.as_usize();
     let parsed_url = plan.base_url();
     // One byte past the limit detects oversized input.
@@ -1786,6 +1828,7 @@ fn prepare_extract(
         start,
         quiet,
         json,
+        pipes_page,
     })
 }
 
@@ -1816,6 +1859,7 @@ fn finish_extract(
         start,
         quiet,
         json,
+        pipes_page,
         ..
     } = prepared;
     let quiet = *quiet;
@@ -2000,6 +2044,16 @@ fn finish_extract(
             write_file_atomic(path, doc.content.as_bytes())
                 .map_err(|e| CliError::runtime("io_error", e))?;
         } else {
+            if *pipes_page {
+                if let Some(line) = cut_line(
+                    extract_opts,
+                    content_bytes,
+                    doc.slice_origin,
+                    doc.next_offset,
+                ) {
+                    write_terminal_stdout(&line);
+                }
+            }
             write_terminal_stdout(&doc.content);
         }
     }
@@ -2246,8 +2300,8 @@ mod tests {
             feed_ends: None,
             slice_origin: pleb::extract::SliceOrigin {
                 start_offset: 100,
-                prefix_bytes: 0,
                 source_bytes: content.len(),
+                ..Default::default()
             },
             timing_ms: 0,
             content_bytes: content.len(),
@@ -2614,7 +2668,7 @@ mod tests {
                 "https://example.com/private",
             ])
             .unwrap();
-            let err = run(cli).await.unwrap_err();
+            let err = run(cli, false).await.unwrap_err();
             assert_eq!(err.exit_code, 8);
             assert_eq!(err.kind, "cdp_unavailable");
             assert!(err.message.contains("cannot be used with --proxy"));
@@ -2673,9 +2727,8 @@ mod tests {
         s.next_offset = next;
         s.truncated = truncated;
         s.slice_origin = pleb::extract::SliceOrigin {
-            start_offset: 0,
-            prefix_bytes: 0,
             source_bytes: s.content_bytes,
+            ..Default::default()
         };
         s.limit_content(79, true);
         assert!(s.truncated);

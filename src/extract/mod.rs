@@ -186,6 +186,8 @@ pub struct ExtractOptions {
     pub resource_kinds: Vec<ResourceKind>,
     pub outline: bool,
     pub offset: usize,
+    /// Bytes of `max_bytes` that a cut page leaves free for a line the caller adds.
+    pub cut_line_bytes: usize,
 }
 
 impl Default for ExtractOptions {
@@ -206,6 +208,7 @@ impl Default for ExtractOptions {
             resource_kinds: Vec::new(),
             outline: false,
             offset: 0,
+            cut_line_bytes: 0,
         }
     }
 }
@@ -277,6 +280,8 @@ pub struct SliceOrigin {
     /// Exact number of original source bytes contained in `content` immediately
     /// following `prefix_bytes` (excluding any synthetic truncation suffix).
     pub source_bytes: usize,
+    /// Length of the whole text that offsets count into. `0` when it is not known.
+    pub total_bytes: usize,
 }
 
 pub const MAX_SECTION_SELECTORS: usize = 16;
@@ -1896,6 +1901,7 @@ fn finalize_document(
     } else {
         if !is_outline {
             doc.slice_origin.source_bytes = doc.content.len();
+            doc.slice_origin.total_bytes = doc.content.len();
         }
         None
     };
@@ -2220,6 +2226,7 @@ fn project_document(
                 start_offset: working_str.len(),
                 prefix_bytes: 0,
                 source_bytes: 0,
+                total_bytes: working_str.len(),
             },
             warning,
         };
@@ -2321,11 +2328,18 @@ fn project_document(
                     start_offset: start,
                     prefix_bytes,
                     source_bytes: working_str.len() - start,
+                    total_bytes: working_str.len(),
                 },
                 warning,
             }
         }
-        Some(max) => {
+        Some(cap) => {
+            let whole = fence_prefix.as_deref().map_or(0, str::len) + rem.len();
+            let max = if whole > cap {
+                cap.saturating_sub(options.cut_line_bytes)
+            } else {
+                cap
+            };
             let (out, trunc, resume, delivered, prefix_bytes) = if !is_markdown {
                 let (out, trunc, resume, delivered) = truncate_utf8_with_source(rem, max);
                 (out, trunc, resume, delivered, 0)
@@ -2368,7 +2382,7 @@ fn project_document(
                 && options.focus.is_none()
             {
                 warning = Some(format!(
-                    "No source bytes fit. Raise --max-bytes above {max} or use --scope full."
+                    "No source bytes fit. Raise --max-bytes above {cap} or use --scope full."
                 ));
             }
             ProjectionResult {
@@ -2379,6 +2393,7 @@ fn project_document(
                     start_offset: start,
                     prefix_bytes,
                     source_bytes: delivered,
+                    total_bytes: working_str.len(),
                 },
                 warning,
             }

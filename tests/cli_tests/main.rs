@@ -5,6 +5,7 @@ mod cli;
 mod documentation;
 mod extract_cli;
 mod mcp_and_setup;
+mod piped_output;
 mod schema;
 mod stats;
 
