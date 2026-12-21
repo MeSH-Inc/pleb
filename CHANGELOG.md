@@ -17,7 +17,7 @@ The twelfth release candidate makes the first read of a page more reliable ([doc
 
 ### Changed
 
-- **A pipe no longer hides a failed or cut read *(pre-1.0 breaking)***: when `pleb fetch` or `pleb extract` prints Markdown or text into a pipe that does not also carry stderr, a cut page now starts with `[pleb: truncated, showing bytes A-B of N; continue with --offset B]`, inside the same byte cap. A failed read or batch row prints `[pleb: failed with exit code N: ...]` on stdout as well as the error on stderr. Scripts that need the page text alone can pass `-q`. Terminals, redirected files, `2>&1 |`, JSON, `--raw`, `--stage`, `-o` and HTML output are unchanged.
+- **A pipe no longer hides a failed or cut read *(pre-1.0 breaking)***: when `pleb fetch` or `pleb extract` prints Markdown or text into a pipe that does not also carry stderr, a cut page now starts with `[pleb: truncated, showing bytes A-B of N; continue with --offset B]`, inside the same byte cap. Caps under 896 bytes omit that line. A failed read or batch row prints `[pleb: failed with exit code N: ...]` on stdout as well as the error on stderr. Scripts that need the page text alone can pass `-q`. Terminals, redirected files, `2>&1 |`, JSON, `--raw`, `--stage`, `-o` and HTML output are unchanged.
 
 ### Fixed
 
