@@ -1,6 +1,6 @@
 //! Whole-document `--find`: the terms asked for, what each matched, and when absence is certified.
 
-use super::focus::{contains_folded, has_find_match};
+use super::focus::{contains_folded, has_find_match, markdown_visible_text_cow};
 use super::html_tree::Html;
 
 /// Most terms one search accepts.
@@ -57,7 +57,8 @@ pub struct FindMatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindCaution {
-    /// The term reads as a search pattern that may match, so its absence is not certified.
+    /// The term reads as a search pattern, or as Markdown, that may match. Its absence is not
+    /// certified.
     PatternSyntax,
     /// The page source holds the term outside the checked text.
     OutsideScope,
@@ -167,17 +168,32 @@ impl FindResult {
             ));
         }
         for term in absent().filter(is_pattern) {
-            let parts = pattern_parts(&term.query).filter(|_| !has_pattern_syntax(&term.query));
-            let advice = match parts.as_deref() {
-                Some([plain]) => format!("Search \"{plain}\" instead."),
-                Some(parts) => format!(
+            let reading = read_as_pattern(&term.query);
+            let reason = if reading == PatternReading::Text {
+                "Find skips Markdown marks such as ** and `."
+            } else {
+                "Find does not read patterns."
+            };
+            let plain: Option<Vec<String>> = match reading {
+                PatternReading::Forms(forms) => {
+                    let single = |mut form: Vec<String>| (form.len() == 1).then(|| form.remove(0));
+                    forms.into_iter().map(single).collect()
+                }
+                _ => None,
+            };
+            let advice = match plain.as_deref() {
+                Some([form]) => format!("Search \"{form}\" instead."),
+                Some(forms) if forms.len() > MAX_FIND_TERMS => format!(
+                    "Search its parts as separate phrases, up to {MAX_FIND_TERMS} in one read."
+                ),
+                Some(forms) => format!(
                     "Search {} as separate phrases.",
-                    join(parts.iter().map(|part| format!("\"{part}\"")).collect())
+                    join(forms.iter().map(|form| format!("\"{form}\"")).collect())
                 ),
                 None => "Search for plain text instead.".to_string(),
             };
             lines.push(format!(
-                "No matches for the literal text {} (absence not certified). Find does not read patterns. {advice}",
+                "No matches for the literal text {} (absence not certified). {reason} {advice}",
                 quoted(term)
             ));
         }
@@ -220,7 +236,7 @@ pub fn format_find_cue(find: &FindResult) -> String {
         }
     }
     if caution(FindCaution::PatternSyntax) {
-        notes.push("phrases are literal, not patterns".into());
+        notes.push("phrases are matched as plain text".into());
     }
     if caution(FindCaution::OutsideScope) {
         notes.push("present elsewhere in page source".into());
@@ -232,37 +248,162 @@ pub fn format_find_cue(find: &FindResult) -> String {
     cue
 }
 
-/// What `grep` would look for given a term with `|` or escaped punctuation: `a|b` and `a\|b` as
-/// their parts, `a\.b` as `a.b`. `None` when the term has neither.
-fn pattern_parts(query: &str) -> Option<Vec<String>> {
-    let splits = query.contains('|') && !query.contains("||");
-    let mut parts = vec![String::new()];
-    let mut chars = query.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' if chars.peek().is_some_and(char::is_ascii_punctuation) => {
-                let escaped = chars.next().unwrap_or(ch);
-                if escaped == '|' && splits {
-                    parts.push(String::new());
-                } else {
-                    parts.last_mut()?.push(escaped);
-                }
-            }
-            '|' if splits => parts.push(String::new()),
-            _ => parts.last_mut()?.push(ch),
-        }
-    }
-    let parts: Vec<String> = parts
-        .iter()
-        .map(|part| part.trim().to_string())
-        .filter(|part| !part.is_empty())
-        .collect();
-    (!parts.is_empty() && parts != [query]).then_some(parts)
+/// How a term without literal matches reads to `grep`.
+#[derive(Debug, PartialEq, Eq)]
+enum PatternReading {
+    /// As the same text.
+    Text,
+    /// As any of these forms. Between the pieces of one form stands any single character.
+    Forms(Vec<Vec<String>>),
+    /// As syntax that has no short list of forms, such as `.*` or `[0-9]`.
+    Open,
 }
 
-/// Syntax that seldom occurs in prose or code but is common in `grep` patterns.
-fn has_pattern_syntax(text: &str) -> bool {
-    const MARKS: [&str; 7] = [".*", ".+", "[0-9", "[a-z", "[A-Z", "(?:", "(?i"];
+const MAX_PATTERN_FORMS: usize = 32;
+
+fn read_as_pattern(query: &str) -> PatternReading {
+    if has_open_syntax(query) {
+        return PatternReading::Open;
+    }
+    let mut forms: Vec<Vec<String>> = Vec::new();
+    for part in alternatives(query) {
+        let Some(more) = forms_of(part) else {
+            return PatternReading::Open;
+        };
+        for form in more {
+            if form != [""] && !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    if forms.len() > MAX_PATTERN_FORMS {
+        PatternReading::Open
+    } else if forms.is_empty() || forms == [[query]] {
+        PatternReading::Text
+    } else {
+        PatternReading::Forms(forms)
+    }
+}
+
+/// The sides of `a|b`, or of `a\|b` as basic `grep` spells it. `a || b` is code.
+fn alternatives(query: &str) -> impl Iterator<Item = &str> {
+    let whole = !query.contains('|') || query.contains("||");
+    query
+        .split(move |ch| ch == '|' && !whole)
+        .map(move |part| match part.strip_suffix('\\') {
+            Some(basic) if !whole => basic,
+            _ => part,
+        })
+}
+
+/// The text one alternative stands for. `None` when that is not a short list.
+///
+/// Punctuation is often just text, so each sign counts as syntax only where a pattern would use
+/// it: `colou?r` but not `the fee?`, `^Cost` but not `^1.2.3`, `total$` but not `US$`, and
+/// `free.shipping` but not `8.5` or `U.S.`. `nozzle*` reads as words that start with `nozzle`.
+fn forms_of(part: &str) -> Option<Vec<Vec<String>>> {
+    let chars: Vec<char> = part.trim().chars().collect();
+    let letters_before = |at: usize| {
+        let run = chars[..at].iter().rev();
+        run.take_while(|ch| ch.is_alphabetic()).count()
+    };
+    let letters_after = |at: usize| {
+        let run = chars[at + 1..].iter();
+        run.take_while(|ch| ch.is_alphabetic()).count()
+    };
+    let is_version = |rest: &[char]| {
+        let digits = rest.iter().take_while(|ch| ch.is_ascii_digit()).count();
+        digits > 0 && rest.get(digits) == Some(&'.')
+    };
+
+    let line_start = chars.first() == Some(&'^') && !is_version(&chars[1..]);
+    let mut end = chars.len();
+    if end > 1 && chars[end - 1] == '$' {
+        let before = chars[end - 2];
+        let closes_text = matches!(before, ')' | '.' | ':' | ',' | '!' | '?');
+        if before != '\\' && (line_start || closes_text || letters_before(end - 1) > 2) {
+            end -= 1;
+        }
+    }
+
+    let mut forms = vec![vec![String::new()]];
+    let push = |forms: &mut Vec<Vec<String>>, ch: char| {
+        for piece in forms.iter_mut().filter_map(|form| form.last_mut()) {
+            piece.push(ch);
+        }
+    };
+    let pop = |forms: &mut Vec<Vec<String>>| {
+        for piece in forms.iter_mut().filter_map(|form| form.last_mut()) {
+            piece.pop();
+        }
+    };
+    let mut at = usize::from(line_start);
+    while at < end {
+        let ch = chars[at];
+        let previous = at.checked_sub(1).map(|before| chars[before]);
+        let next = chars[at + 1..end].first().copied();
+        let ends_word = !next.is_some_and(char::is_alphanumeric);
+        match ch {
+            '\\' if next.is_some_and(|ch| ch.is_ascii_punctuation()) => {
+                push(&mut forms, chars[at + 1]);
+                at += 1;
+            }
+            '.' if letters_before(at) > 0
+                && letters_after(at) > 0
+                && letters_before(at) + letters_after(at) > 3 =>
+            {
+                forms.iter_mut().for_each(|form| form.push(String::new()));
+            }
+            '?' if at > 0
+                && (next.is_some_and(|ch| !ch.is_whitespace())
+                    || (at > 1 && chars[at - 2] == '\\')) =>
+            {
+                let with = forms.clone();
+                pop(&mut forms);
+                forms.extend(with);
+            }
+            // A plural such as `reviews?`. Any other word before a final `?` is a question.
+            '?' if previous == Some('s') => pop(&mut forms),
+            '?' if previous.is_some_and(char::is_alphanumeric) => {}
+            '*' if ends_word && next != Some('*') && letters_before(at) > 1 => {}
+            '*' | '+' if ends_word && previous == Some(')') => return None,
+            '[' if is_letter_in_both_cases(&chars[at..]) => {
+                push(&mut forms, chars[at + 1]);
+                at += 3;
+            }
+            _ => push(&mut forms, ch),
+        }
+        if forms.len() > MAX_PATTERN_FORMS {
+            return None;
+        }
+        at += 1;
+    }
+    for form in &mut forms {
+        if let [plain] = form.as_mut_slice() {
+            *plain = plain.trim().to_string();
+        }
+    }
+    Some(forms)
+}
+
+/// Whether `text` starts with a class like `[Uu]`, which matches one letter without case.
+fn is_letter_in_both_cases(text: &[char]) -> bool {
+    matches!(text, ['[', a, b, ']', ..]
+        if a.is_alphabetic() && a != b && a.to_lowercase().eq(b.to_lowercase()))
+}
+
+/// Syntax that seldom occurs in prose or code, common in `grep` patterns, and without a short
+/// list of plain forms.
+fn has_open_syntax(text: &str) -> bool {
+    const MARKS: [&str; 9] = [
+        ".*", ".+", "[0-9", "[a-z", "[A-Z", "(?:", "(?i", "^#+", "^#*",
+    ];
+    let after = |mark: &str, is_syntax: fn(char) -> bool| {
+        text.match_indices(mark).any(|(at, _)| {
+            let rest = text[at + mark.len()..].chars().next();
+            rest.is_some_and(is_syntax)
+        })
+    };
     let class_escape = || {
         text.match_indices('\\').any(|(at, _)| {
             let mut rest = text[at + 1..].chars();
@@ -271,21 +412,79 @@ fn has_pattern_syntax(text: &str) -> bool {
         })
     };
     MARKS.iter().any(|mark| text.contains(mark))
+        || after(".{", |ch| ch.is_ascii_digit())
+        || after(r".\{", |ch| ch.is_ascii_digit())
+        || after(".?", char::is_alphanumeric)
         || (text.contains('(') && text.contains('|') && !text.contains("||"))
         || class_escape()
+        || has_character_class(text)
 }
 
-/// Whether a term without literal matches could match when read as a pattern.
+/// Whether a bracket pair is used as a class: `[^)]*` or `gr[ae]y`, but not `rows[0]+1`, a
+/// `[^1]` footnote or `[Docs](url)`.
+fn has_character_class(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    (0..chars.len()).any(|open| {
+        if chars[open] != '[' || is_letter_in_both_cases(&chars[open..]) {
+            return false;
+        }
+        let negated = chars.get(open + 1) == Some(&'^');
+        // A `]` in first place is a member of the class.
+        let first = open + 1 + usize::from(negated);
+        let Some(close) = (first + 1..chars.len()).find(|&at| chars[at] == ']') else {
+            return false;
+        };
+        let after = &chars[close + 1..];
+        let after = after.strip_prefix(&['\\']).unwrap_or(after);
+        match after.first() {
+            Some('*' | '+' | '{') => negated || !(open > 0 && chars[open - 1].is_alphanumeric()),
+            Some(ch) => ch.is_alphanumeric(),
+            None => false,
+        }
+    })
+}
+
+/// Whether a term without literal matches could match when read as a pattern or as Markdown.
 ///
-/// Alternatives and escapes are settled by looking for the plain text they stand for: when none
-/// of it is present, both readings agree that the term is absent.
+/// The plain forms it stands for are looked up in the text. When none is there, both readings
+/// agree that the term is absent.
 pub(super) fn may_match_as_pattern(query: &str, content: &str, is_markdown: bool) -> bool {
-    has_pattern_syntax(query)
-        || pattern_parts(query).is_some_and(|parts| {
-            parts
-                .iter()
-                .any(|part| has_find_match(content, part, is_markdown))
+    // A search skips Markdown marks, so a phrase copied with them (`**Note:**`) finds nothing.
+    let is_printed =
+        |text: &str| is_markdown && text.contains(['*', '`']) && contains_folded(content, text);
+    match read_as_pattern(query) {
+        PatternReading::Text => is_printed(query),
+        PatternReading::Open => true,
+        PatternReading::Forms(forms) => forms.iter().any(|form| match form.as_slice() {
+            [plain] => has_find_match(content, plain, is_markdown) || is_printed(plain),
+            pieces => {
+                let visible = if is_markdown {
+                    markdown_visible_text_cow(content)
+                } else {
+                    content.into()
+                };
+                contains_spaced(&visible.to_lowercase(), pieces)
+            }
+        }),
+    }
+}
+
+/// Whether `text` holds all `pieces` on one line with a single character between neighbours.
+fn contains_spaced(text: &str, pieces: &[String]) -> bool {
+    let pieces: Vec<String> = pieces.iter().map(|piece| piece.to_lowercase()).collect();
+    let Some((first, others)) = pieces.split_first() else {
+        return false;
+    };
+    text.char_indices().any(|(at, _)| {
+        text[at..].strip_prefix(first.as_str()).is_some_and(|rest| {
+            let end = others.iter().try_fold(rest, |rest, piece| {
+                let mut rest = rest.chars();
+                rest.next().filter(|&between| between != '\n')?;
+                rest.as_str().strip_prefix(piece.as_str())
+            });
+            end.is_some()
         })
+    })
 }
 
 /// Terms missing from the extracted `content` that readable parts of the HTML `source` hold:
@@ -438,6 +637,13 @@ mod tests {
             r"\d+",
             r"\bprice\b",
             r"fittings for garden pumps\.",
+            "^Cost",
+            "kit$",
+            "colou?r|prices?",
+            "pric*",
+            "gar.en",
+            "[Pp]rice",
+            "pumps?",
         ] {
             let doc = find(SHOP, &[query], None);
             assert_eq!(
@@ -454,6 +660,132 @@ mod tests {
             .ends_with("Search \"price\", \"stock\" as separate phrases."));
         let doc = find(SHOP, &[r"pumps\."], None);
         assert!(doc.content.ends_with("Search \"pumps.\" instead."));
+    }
+
+    #[test]
+    fn a_phrase_reads_as_grep_would_only_where_a_pattern_uses_the_sign() {
+        let forms = |query: &str| match read_as_pattern(query) {
+            PatternReading::Forms(forms) => {
+                let shown: Vec<String> = forms.iter().map(|form| form.join("_")).collect();
+                shown.join(", ")
+            }
+            other => format!("{other:?}"),
+        };
+        for (query, expected) in [
+            ("^Cost", "Cost"),
+            (r"^\- item", "- item"),
+            ("total$", "total"),
+            (r"^\$20\.04$", "$20.04"),
+            ("colou?r", "color, colour"),
+            ("https?://a", "http://a, https://a"),
+            ("20 ?L", "20L, 20 L"),
+            (r"ex\.? vat", "ex vat, ex. vat"),
+            ("reviews?", "review"),
+            ("Is it free?", "Is it free"),
+            ("nozzle*", "nozzle"),
+            ("[Uu]pdated", "updated"),
+            ("Don.t save", "Don_t save"),
+            (r"^Status|price\|a\.b", "Status, price, a.b"),
+            ("price|", "price"),
+        ] {
+            assert_eq!(
+                forms(query).to_lowercase(),
+                expected.to_lowercase(),
+                "{query}"
+            );
+        }
+        for query in [
+            "price",
+            "^1.2.3",
+            "^",
+            "$",
+            "US$",
+            "40$",
+            "$40",
+            "8.5",
+            "U.S.",
+            "a.m.",
+            "C++",
+            "a*b",
+            "**note**",
+            "5 * 3",
+            "a || b",
+            "foo()",
+            "[^1]",
+            "rows[0]",
+            "[Docs](url)",
+            r"C:\data",
+            r"C:\dir\",
+            "?",
+            "*.rs",
+        ] {
+            assert_eq!(forms(query), "Text", "{query}");
+        }
+        for query in [
+            ".*",
+            "a.+b",
+            ".{0,9}x",
+            r".\{9\}x",
+            "4.?x",
+            "[0-9]",
+            "[^)]*",
+            "gr[ae]y",
+            r"\d",
+            r"\bIVA\b",
+            "(a|b)",
+            "(kit)+",
+            "^#+",
+            "a?b?c?d?e?f?g",
+        ] {
+            assert_eq!(forms(query), "Open", "{query}");
+        }
+        assert_eq!(forms("rows[0]+1"), "Text", "code, not a class");
+    }
+
+    #[test]
+    fn any_mix_of_signs_can_be_read() {
+        let signs: Vec<char> = r"^$?*+.|\[]{}()ab9S é".chars().collect();
+        let mut seed = 1u64;
+        for _ in 0..20_000 {
+            let mut query = String::new();
+            for _ in 0..seed % 13 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                query.push(signs[(seed >> 33) as usize % signs.len()]);
+            }
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1) >> 1;
+            may_match_as_pattern(&query, "ab 9é **a.b** [S](b)\nba", true);
+        }
+    }
+
+    #[test]
+    fn a_phrase_copied_with_its_markdown_marks_is_not_certified_absent() {
+        let body = "<main><h1>Kit</h1><p><strong>Note:</strong> call <code>open_valve()</code> \
+                    first.</p></main>";
+        for query in ["**Note:**", "`open_valve()`", "^\\*\\*Note"] {
+            let doc = find(body, &[query], None);
+            assert_eq!(
+                outcomes(&doc),
+                [(0, false, Some(FindCaution::PatternSyntax))],
+                "{query}"
+            );
+        }
+        let doc = find(body, &["**Note:**"], None);
+        assert!(doc.content.contains("Find skips Markdown marks"));
+        for query in ["**Warning:**", "`close_valve()`", "2**8"] {
+            let doc = find(body, &[query], None);
+            assert_eq!(outcomes(&doc), [(0, true, None)], "{query}");
+        }
+    }
+
+    #[test]
+    fn many_alternatives_point_at_the_phrase_limit() {
+        let query = "price|a1|b2|c3|d4|e5|f6|g7|h8";
+        let doc = find(SHOP, &[query], None);
+        assert!(
+            doc.content.ends_with("up to 8 in one read."),
+            "{}",
+            doc.content
+        );
     }
 
     #[test]

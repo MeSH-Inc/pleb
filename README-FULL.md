@@ -471,7 +471,8 @@ pleb fetch URL --find price --find 'in stock' --find warranty
 
 - Phrases without a match are named first. The matches follow in document order. Under a tight `--max-bytes`, each matched phrase gets one excerpt before any phrase gets a second, as far as the cap allows.
 - `find_result.terms` lists every phrase with its own `total_matches` and `certified_absent`. The top-level `certified_absent` is true only when every phrase is absent, and `total_matches` is the sum. `terms` is omitted for one phrase without a `caution`.
-- `caution: "pattern_syntax"` means the phrase has no literal match but reads as a search pattern that may match, such as `price|stock` on a page with a price. Its absence is not certified. Search the parts as separate phrases.
+- `caution: "pattern_syntax"` means the phrase has no literal match but may match when read another way, so its absence is not certified. That covers `grep` spellings such as `price|stock`, `^Cost`, `colou?r` or `[Uu]pdated` on a page with those words, and phrases copied with their Markdown marks, such as `**Note:**`. The reply names the plain text to search instead where it can. Patterns with no short plain form, such as `.*`, `[0-9]` or `[^)]*`, are never certified.
+- Punctuation that belongs to the text keeps its certificate, as in `C++`, `US$`, `8.5`, `^1.2.3` or `rows[0]`.
 - `caution: "outside_scope"` means the phrase is absent from the checked text, but the HTML holds it elsewhere, such as hidden text or product metadata. `certified_absent` still describes the checked scope. Try `--scope full` or `--raw`.
 
 | Control | Behavior |

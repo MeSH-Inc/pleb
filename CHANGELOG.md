@@ -13,7 +13,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Fixed
 
-- **`--find 'price|stock'` no longer certifies absence on a page that has a price**: `--find` is literal, so a `grep`-style pattern matched nothing and was reported as certified absent. A phrase that reads as a pattern and may match is no longer certified (`caution: pattern_syntax`), and the reply names the phrases to search instead. Phrases that merely contain punctuation keep their certificate.
+- **`--find` no longer certifies a search pattern as absent when it may match**: `--find` is literal, so `grep` spellings such as `price|stock`, `^Cost`, `colou?r` or `[Uu]pdated` matched nothing and were reported as certified absent on pages with those words. So was a phrase copied with its Markdown marks, such as `**Note:**`. A phrase without a literal match is now also looked up the way `grep` would read it. If it may match, the reply withholds the certificate (`caution: pattern_syntax`) and names the plain text to search where it can. Punctuation that belongs to the text, as in `C++`, `US$`, `8.5` or `^1.2.3`, keeps its certificate.
 
 ## [1.0.0-rc.11] - 2026-12-20
 
