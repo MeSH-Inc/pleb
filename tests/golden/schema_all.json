@@ -13407,6 +13407,9 @@
                 "agent_identity": {
                   "$ref": "#/$defs/AgentIdentityStatus"
                 },
+                "build_id": {
+                  "type": "string"
+                },
                 "cdp_renderer": {
                   "$ref": "#/$defs/CliCdpStatus"
                 },
@@ -13454,6 +13457,7 @@
               },
               "required": [
                 "agent_identity",
+                "build_id",
                 "cdp_renderer",
                 "cef_renderer",
                 "cronet_enabled",
@@ -13656,6 +13660,9 @@
                 "agent_identity": {
                   "$ref": "#/$defs/AgentIdentityStatus"
                 },
+                "build_id": {
+                  "type": "string"
+                },
                 "cdp_renderer": {
                   "$ref": "#/$defs/CdpStatus"
                 },
@@ -13696,6 +13703,7 @@
               },
               "required": [
                 "agent_identity",
+                "build_id",
                 "cdp_renderer",
                 "cef_renderer",
                 "cronet_enabled",
@@ -14147,6 +14155,9 @@
                 "agent_identity": {
                   "$ref": "#/$defs/AgentIdentityStatus"
                 },
+                "build_id": {
+                  "type": "string"
+                },
                 "cdp_renderer": {
                   "$ref": "#/$defs/CdpStatus"
                 },
@@ -14187,6 +14198,7 @@
               },
               "required": [
                 "agent_identity",
+                "build_id",
                 "cdp_renderer",
                 "cef_renderer",
                 "cronet_enabled",

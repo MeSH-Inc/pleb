@@ -438,6 +438,7 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
     let evidence_collections = crate::evidence::list_exposed_collections_readonly(state_dir);
     let mut payload = json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "build_id": crate::daemon::BUILD_ID,
         "cronet_enabled": cfg!(feature = "cronet"),
         "cef_renderer": cef_renderer,
         "cdp_renderer": {

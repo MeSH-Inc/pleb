@@ -17,13 +17,17 @@ use std::time::{Duration, Instant};
 
 use super::SUPPORTED_PROTOCOLS;
 use crate::context::RuntimeContext;
-use crate::daemon::{replacement_executable, ReplacementExecutable};
+use crate::daemon::{replacement_executable, ReplacementExecutable, BUILD_ID};
 
-/// `<pid>:<protocol>`. `execve` keeps the PID, so child processes that inherit the variable
+/// `<pid>:<protocol>:<old build id>`. `execve` keeps the PID, so child processes that inherit the variable
 /// never mistake it for their own.
 const RESUME_ENV: &str = "PLEB_MCP_RESUME";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-/// A host may send its next request just before the previous reply is counted as flushed.
+/// How long new messages stay unread in the pipe while calls that began before the replacement
+/// finish. A `ping` or a cancellation waits too, so this stays well below usual host timeouts.
+const HOLD: Duration = Duration::from_secs(20);
+/// Wait per message once `HOLD` is spent. A host may send its next request just before the
+/// previous reply is counted as flushed.
 const IDLE_GRACE: Duration = Duration::from_millis(250);
 
 /// Progress of one session, shared by its reader, dispatcher and writer.
@@ -57,8 +61,7 @@ impl Progress {
                 == self.replies_written.load(Ordering::Acquire)
     }
 
-    fn wait_idle(&self, received: usize) -> bool {
-        let deadline = Instant::now() + IDLE_GRACE;
+    fn wait_idle(&self, received: usize, deadline: Instant) -> bool {
         while !self.is_idle(received) {
             if Instant::now() >= deadline {
                 return false;
@@ -75,6 +78,8 @@ pub(super) struct Upgrader {
     progress: Arc<Progress>,
     /// A replacement that did not start. It is not tried again until the file changes.
     rejected: Option<ReplacementExecutable>,
+    /// The replacement that new messages are held for, and when the hold ends.
+    hold: Option<(ReplacementExecutable, Instant)>,
 }
 
 impl Upgrader {
@@ -84,6 +89,7 @@ impl Upgrader {
             runtime: tokio::runtime::Handle::current(),
             progress,
             rejected: None,
+            hold: None,
         }
     }
 
@@ -97,15 +103,27 @@ impl Upgrader {
         let Some(replacement) = replacement_executable() else {
             return;
         };
-        if self.rejected.as_ref() == Some(&replacement) || !self.progress.wait_idle(received) {
+        if self.rejected.as_ref() == Some(&replacement) {
             return;
         }
-        if let Err(reason) = probe(&replacement) {
-            crate::log::warn!(
-                "pleb binary was replaced on disk, but {} did not start ({reason}); continuing with the running version",
-                replacement.path.display()
-            );
-            self.rejected = Some(replacement);
+        // Check the replacement once, before any hold, so a broken one never delays messages.
+        let checked = matches!(&self.hold, Some((held, _)) if *held == replacement);
+        if !checked {
+            if let Err(reason) = probe(&replacement) {
+                crate::log::warn!(
+                    "pleb binary was replaced on disk, but {} did not start ({reason}); continuing with the running version",
+                    replacement.path.display()
+                );
+                self.rejected = Some(replacement);
+                return;
+            }
+        }
+        let deadline = self.hold_deadline(&replacement);
+        if !self.progress.wait_idle(received, deadline) {
+            return;
+        }
+        if replacement_executable().as_ref() != Some(&replacement) {
+            // Replaced again or removed during the hold. The next message looks again.
             return;
         }
         if let Some(renderer) = self.ctx.cdp_renderer() {
@@ -119,7 +137,11 @@ impl Upgrader {
         let mut command = same_invocation(&replacement);
         command.env(
             RESUME_ENV,
-            format!("{}:{}", std::process::id(), protocol.unwrap_or_default()),
+            format!(
+                "{}:{}:{BUILD_ID}",
+                std::process::id(),
+                protocol.unwrap_or_default()
+            ),
         );
         let err = command.exec();
         crate::log::warn!(
@@ -128,22 +150,40 @@ impl Upgrader {
         );
         self.rejected = Some(replacement);
     }
+
+    fn hold_deadline(&mut self, replacement: &ReplacementExecutable) -> Instant {
+        let now = Instant::now();
+        match &self.hold {
+            Some((held, until)) if held == replacement => (*until).max(now + IDLE_GRACE),
+            _ => {
+                self.hold = Some((replacement.clone(), now + HOLD));
+                now + HOLD
+            }
+        }
+    }
 }
 
 /// The protocol negotiated before this process switched binaries, if it did.
 pub(super) fn resumed_protocol() -> Option<&'static str> {
-    parse_resume(&std::env::var(RESUME_ENV).ok()?, std::process::id())
+    let raw = std::env::var(RESUME_ENV).ok()?;
+    let (protocol, old_build) = parse_resume(&raw, std::process::id())?;
+    crate::log::info!(
+        "switched to the replaced pleb binary without a restart (build {old_build} -> {BUILD_ID})"
+    );
+    protocol
 }
 
-fn parse_resume(raw: &str, pid: u32) -> Option<&'static str> {
-    let (owner, protocol) = raw.split_once(':')?;
-    if owner.parse() != Ok(pid) {
+fn parse_resume(raw: &str, pid: u32) -> Option<(Option<&'static str>, &str)> {
+    let mut fields = raw.splitn(3, ':');
+    if fields.next()?.parse() != Ok(pid) {
         return None;
     }
-    SUPPORTED_PROTOCOLS
+    let protocol = fields.next()?;
+    let negotiated = SUPPORTED_PROTOCOLS
         .iter()
         .copied()
-        .find(|known| *known == protocol)
+        .find(|known| *known == protocol);
+    Some((negotiated, fields.next().unwrap_or("unknown")))
 }
 
 /// Returns true once unread bytes are available, false on EOF or when that is unknown.
@@ -227,10 +267,13 @@ mod tests {
 
     #[test]
     fn resume_state_belongs_to_one_process_and_a_known_protocol() {
-        assert_eq!(parse_resume("42:2025-06-18", 42), Some("2025-06-18"));
-        assert_eq!(parse_resume("42:2025-06-18", 43), None);
-        assert_eq!(parse_resume("42:", 42), None);
-        assert_eq!(parse_resume("42:2099-01-01", 42), None);
+        assert_eq!(
+            parse_resume("42:2025-06-18:abc", 42),
+            Some((Some("2025-06-18"), "abc"))
+        );
+        assert_eq!(parse_resume("42::abc", 42), Some((None, "abc")));
+        assert_eq!(parse_resume("42:2099-01-01", 42), Some((None, "unknown")));
+        assert_eq!(parse_resume("42:2025-06-18:abc", 43), None);
         assert_eq!(parse_resume("garbage", 42), None);
     }
 }

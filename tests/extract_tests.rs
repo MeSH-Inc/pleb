@@ -5666,6 +5666,27 @@ fn data_table_links_and_punctuation_survive_footer_cleanup() {
     );
 }
 
+/// CPU time used by this thread, so scaling checks ignore time spent descheduled behind other
+/// tests or builds.
+fn thread_cpu_time() -> std::time::Duration {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: ts is writable for the duration of clock_gettime.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+}
+
 #[test]
 fn cell_alternatives_scale_through_pruning_and_rendering() {
     let url = Url::parse("https://example.org/plans").unwrap();
@@ -5676,10 +5697,10 @@ fn cell_alternatives_scale_through_pruning_and_rendering() {
         );
         (0..3)
             .map(|_| {
-                let start = std::time::Instant::now();
+                let start = thread_cpu_time();
                 let doc =
                     extract_document(&html, &url, Some("text/html"), &Default::default()).unwrap();
-                let elapsed = start.elapsed();
+                let elapsed = thread_cpu_time() - start;
                 assert_eq!(doc.content.matches("Included").count(), 1);
                 elapsed
             })
@@ -6887,22 +6908,6 @@ fn stream_completion_requires_executable_calls_and_owned_panels() {
 #[test]
 fn nested_utilities_and_shared_preview_scale_linearly() {
     fn check(label: &str, build: impl Fn(usize) -> String, preparse: bool) {
-        // All the measured work runs on this thread. Exclude time spent
-        // descheduled behind other tests and record wall time separately.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        fn now() -> std::time::Duration {
-            let mut ts = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            // SAFETY: ts is writable for the duration of clock_gettime.
-            let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
-            std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let now = std::time::Instant::now;
-
         let url = Url::parse("https://example.org/").unwrap();
         let options = ExtractOptions {
             scope: ExtractionScope::Clean,
@@ -6914,7 +6919,7 @@ fn nested_utilities_and_shared_preview_scale_linearly() {
                 .map(|_| {
                     let begin = std::time::Instant::now();
                     let parsed = preparse.then(|| ParsedHtml::parse(&html));
-                    let start = now();
+                    let start = thread_cpu_time();
                     let doc = pleb::extract::extract_document_parsed(
                         &html,
                         parsed,
@@ -6924,7 +6929,7 @@ fn nested_utilities_and_shared_preview_scale_linearly() {
                     )
                     .unwrap();
                     assert!(doc.content.contains("Value"));
-                    (now() - start, begin.elapsed())
+                    (thread_cpu_time() - start, begin.elapsed())
                 })
                 .min()
                 .unwrap()

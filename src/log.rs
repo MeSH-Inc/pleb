@@ -141,7 +141,7 @@ pub fn build_log_filter(
     let default_spec = if verbose {
         "warn,pleb=debug,rustls=warn"
     } else {
-        "warn,rustls=warn"
+        "warn,pleb::mcp::upgrade=info,rustls=warn"
     };
     rust_log
         .filter(|val| !val.trim().is_empty())

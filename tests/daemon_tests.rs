@@ -4758,7 +4758,8 @@ fn start_upgradable_mcp(
         .env_remove("ALL_PROXY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .env_remove("RUST_LOG")
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -4837,8 +4838,32 @@ fn assert_mcp_switches_binary(
     assert_eq!(ids, [2, 3, 4, 5, 6]);
     assert!(child.try_wait().unwrap().is_none(), "the PID must survive");
 
+    finish_upgraded_mcp(child, stdin, state_dir);
+}
+
+/// Closes the session and checks that the switch was logged exactly once.
+#[cfg(unix)]
+fn finish_upgraded_mcp(
+    child: &mut std::process::Child,
+    stdin: std::process::ChildStdin,
+    state_dir: &std::path::Path,
+) {
+    use std::io::Read as _;
+
     drop(stdin);
     assert!(child.wait().unwrap().success());
+    let mut log = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut log)
+        .unwrap();
+    assert_eq!(
+        log.matches("switched to the replaced pleb binary").count(),
+        1,
+        "{log}"
+    );
     let _ = std::process::Command::new(env!("CARGO_BIN_EXE_pleb"))
         .arg("--state-dir")
         .arg(state_dir)
@@ -4891,4 +4916,77 @@ fn mcp_server_follows_a_retargeted_symlink() {
     std::fs::rename(&next, &link).unwrap();
 
     assert_mcp_switches_binary(&mut child, stdin, &mut lines, dir.path());
+}
+
+/// A call that arrives while an older one still runs waits for it and is then answered by the
+/// new binary, instead of failing in the old one.
+#[cfg(unix)]
+#[test]
+fn mcp_server_holds_new_calls_until_running_ones_finish() {
+    use std::io::{Read as _, Write as _};
+    use std::time::Duration;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/slow", listener.local_addr().unwrap());
+    let (accepted, slow_call_started) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut first = true;
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            if std::mem::take(&mut first) {
+                accepted.send(()).unwrap();
+                let _ = released.recv_timeout(Duration::from_secs(10));
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nslow page",
+            );
+        }
+    });
+
+    let dir = TempStateDir::new();
+    let bin_dir = TempStateDir::new();
+    let live = bin_dir.path().join("pleb");
+    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &live).unwrap();
+    let (mut child, mut stdin, mut lines) = start_upgradable_mcp(&live, dir.path());
+    let call = |id: u32, name: &str, arguments: serde_json::Value| {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        })
+    };
+    let fetch = serde_json::json!({"url": url, "no_cache": true, "source": "literal"});
+    writeln!(stdin, "{}", call(2, "pleb_fetch", fetch)).unwrap();
+    slow_call_started
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap();
+
+    let next = bin_dir.path().join("pleb.next");
+    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &next).unwrap();
+    std::fs::rename(&next, &live).unwrap();
+    writeln!(stdin, "{}", call(3, "pleb_status", serde_json::json!({}))).unwrap();
+    // Longer than the short per-message grace, so only the hold can keep call 3 waiting.
+    std::thread::sleep(Duration::from_secs(1));
+    release.send(()).unwrap();
+
+    let mut next_message =
+        || -> serde_json::Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    let slow = next_message();
+    assert_eq!(slow["id"], 2, "{slow}");
+    assert!(slow.to_string().contains("slow page"), "{slow}");
+    let switched = next_message();
+    assert_eq!(
+        switched["method"], "notifications/tools/list_changed",
+        "{switched}"
+    );
+    let held = next_message();
+    assert_eq!(held["id"], 3, "{held}");
+    assert_eq!(
+        held["result"]["structuredContent"]["build_id"],
+        pleb::daemon::BUILD_ID
+    );
+    finish_upgraded_mcp(&mut child, stdin, dir.path());
 }

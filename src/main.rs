@@ -569,6 +569,7 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
             if json {
                 let payload = StatusJson {
                     version: env!("CARGO_PKG_VERSION"),
+                    build_id: pleb::daemon::BUILD_ID,
                     cronet_enabled: cfg!(feature = "cronet"),
                     cef_renderer: renderer_json,
                     cdp_renderer,
@@ -583,7 +584,11 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
                 };
                 print_json(&payload)?;
             } else {
-                println!("pleb {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "pleb {} (build {})",
+                    env!("CARGO_PKG_VERSION"),
+                    pleb::daemon::BUILD_ID
+                );
                 println!(
                     "Cronet: {}",
                     if cfg!(feature = "cronet") {

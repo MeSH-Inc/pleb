@@ -2961,6 +2961,40 @@ async fn cli_skill_install_and_status_resolve_codex_home() {
     }
 }
 
+#[tokio::test]
+async fn skill_status_covers_an_existing_cursor_copy_without_creating_one() {
+    let state_dir = TempStateDir::new();
+    let home = TempStateDir::new();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
+        command
+            .env("HOME", home.path())
+            .env("PLEB_HOME", state_dir.path())
+            .env("CODEX_HOME", "")
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .args(args);
+        command
+    };
+    let copy = home.path().join(".cursor/skills/pleb/SKILL.md");
+
+    let install = run(&["skill", "install"]).output().await.unwrap();
+    assert!(install.status.success());
+    assert!(!copy.exists(), "Cursor already reads ~/.agents/skills");
+
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, "an older pleb skill").unwrap();
+    let status = run(&["status", "--json"]).output().await.unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert!(
+        status["skills"].as_array().unwrap().iter().any(|skill| {
+            skill["path"].as_str() == copy.to_str() && skill["status"] == "modified"
+        }),
+        "{status}"
+    );
+    assert_eq!(status["build_id"], pleb::daemon::BUILD_ID);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn install_skill_script_preserves_legacy_claude_directory_and_links_five_targets() {

@@ -9,10 +9,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 ### Added
 
 - **`pleb doctor` lists servers on a replaced binary**: a `processes` check counts running `pleb` processes and names each one whose binary has since been replaced, with its PID and parent app. macOS and Linux only.
+- **Build ID in status**: `pleb status`, `pleb status --json` and `pleb_status` report the build ID, which tells apart two builds with the same version.
 
 ### Fixed
 
-- **MCP servers survive an upgrade**: a running `pleb mcp` used to fail every fetch and search with "running pleb binary was replaced on disk" until its host was restarted. It now switches to the new binary before the next call it receives while idle. The host keeps its connection, no call is lost, and the server sends `notifications/tools/list_changed` so the host reloads the tool schemas. If the new binary does not start, the old one keeps running. Servers started by `1.0.0-rc.13` or older still need one restart.
+- **Stale Cursor skill copies are reported**: `pleb status`, `pleb doctor` and `pleb skill install` now cover an existing `~/.cursor/skills/pleb`. Install does not create one, because Cursor reads `~/.agents/skills`.
+- **MCP servers survive an upgrade**: a running `pleb mcp` used to fail every fetch and search with "running pleb binary was replaced on disk" until its host was restarted. It now switches to the new binary before the next call. Calls that arrive while others are running wait up to 20 seconds for them to finish. The host keeps its connection, no call is lost, and the server sends `notifications/tools/list_changed` so the host reloads the tool schemas. If the new binary does not start, the old one keeps running. Each switch is logged on stderr. Servers started by `1.0.0-rc.13` or older still need one restart.
 
 ## [1.0.0-rc.13] - 2026-12-22
 

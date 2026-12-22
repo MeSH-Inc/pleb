@@ -136,6 +136,7 @@ pub(crate) struct CdpStatusJson {
 #[derive(Serialize)]
 pub(crate) struct StatusJson {
     pub(crate) version: &'static str,
+    pub(crate) build_id: &'static str,
     pub(crate) cronet_enabled: bool,
     pub(crate) cef_renderer: cef::RendererStatus,
     pub(crate) cdp_renderer: CdpStatusJson,

@@ -781,7 +781,7 @@ fn output_definitions() -> Value {
     map_optional["seed_final_origin"] = string.clone();
 
     let mut status_required = json!({
-        "version": string, "cronet_enabled": boolean, "state_dir": string,
+        "version": string, "build_id": string, "cronet_enabled": boolean, "state_dir": string,
         "cef_renderer": reference("RendererStatus"), "page_cache": reference("PageCacheStats"),
         "cdp_renderer": reference("CdpStatus"),
     });

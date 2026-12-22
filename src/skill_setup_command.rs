@@ -145,13 +145,20 @@ pub(crate) fn resolve_skill_install_targets(
         return Ok(vec![explicit]);
     }
     let home = resolve_home_dir()?;
-    Ok(vec![
+    let mut targets = vec![
         home.join(".agents/skills/pleb"),
         home.join(".gemini/config/skills/pleb"),
         home.join(".claude/skills/pleb"),
         resolve_codex_skill_target()?,
         home.join(".config/opencode/skills/pleb"),
-    ])
+    ];
+    // Cursor reads `~/.agents/skills`, so it needs no copy of its own. Keep one that another
+    // tool installed current, because it would otherwise go stale unnoticed.
+    let cursor = home.join(".cursor/skills/pleb");
+    if cursor.join("SKILL.md").exists() {
+        targets.push(cursor);
+    }
+    Ok(targets)
 }
 
 fn write_skill_file_atomic(skill_path: &std::path::Path, content: &str) -> std::io::Result<()> {
