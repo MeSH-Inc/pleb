@@ -1,6 +1,6 @@
 # 63 — First-read answers
 
-Date: 2026-12-21 · Baseline: `a566fec` (rc.11) · Status: steps A and B built on 2026-12-21. The [pilot](65-first-read-pilot.md) found no drop in repeat reads and recommends replacing step C. Step D is proposed.
+Date: 2026-12-21 · Baseline: `a566fec` (rc.11) · Status: steps A and B built on 2026-12-21. The [pilot](65-first-read-pilot.md) found no drop in repeat reads, so [step E](65-first-read-pilot.md#step-e-result) replaced step C and was built the same day. Step D is proposed.
 
 **Goal.** An agent gets a verified answer, or an honest "not here", from its first call to a page. Today 28% of page reads repeat a page the agent already read in the same session.
 
