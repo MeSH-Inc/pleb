@@ -3,6 +3,8 @@ pub mod protocol;
 #[cfg(unix)]
 pub mod client;
 #[cfg(unix)]
+pub mod processes;
+#[cfg(unix)]
 pub mod server;
 
 #[cfg(unix)]
@@ -13,7 +15,8 @@ pub use client::{
 };
 #[cfg(unix)]
 pub(crate) use client::{
-    daemon_search_http, prepare_override_executable, resolve_invocation_binary_path,
+    daemon_search_http, prepare_override_executable, replacement_executable,
+    resolve_invocation_binary_path, ReplacementExecutable,
 };
 pub use protocol::{
     lock_path, log_path, socket_path, storage_key, DaemonRequest, DaemonResponseHeader,

@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use pleb::arguments::SearchLimit;
 use pleb::auth;
 use pleb::context::{RuntimeConfig, RuntimeContext};
-use pleb::daemon::{daemon_status_json, DaemonStatusJson};
+use pleb::daemon::{daemon_status_json, processes::running_pleb_processes, DaemonStatusJson};
 use pleb::evidence::{list_exposed_collections_readonly, ExposedEvidenceCollection};
 use pleb::extract::pdf::{probe_pdf_worker_sandbox_status, PdfSandboxPosture, PdfSandboxStatus};
 use pleb::search::{
@@ -278,6 +278,37 @@ pub(crate) async fn run_doctor(
             "unsupported on this platform".to_string()
         },
         remediation: None,
+    });
+
+    let processes = running_pleb_processes(daemon.pid.as_slice());
+    let outdated: Vec<String> = processes
+        .outdated
+        .iter()
+        .map(|process| match &process.parent {
+            Some(parent) => format!("pid {} ({parent})", process.pid),
+            None => format!("pid {}", process.pid),
+        })
+        .collect();
+    checks.push(DoctorCheck {
+        name: "processes",
+        status: if outdated.is_empty() {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        summary: if outdated.is_empty() {
+            format!("{} running (all on the installed binary)", processes.running)
+        } else {
+            format!(
+                "{} of {} running on a replaced binary: {}",
+                outdated.len(),
+                processes.running,
+                outdated.join(", ")
+            )
+        },
+        remediation: (!outdated.is_empty()).then(|| {
+            "MCP servers newer than 1.0.0-rc.13 switch on their next call; restart the listed app or session for older ones.".into()
+        }),
     });
 
     let pdf_sandbox = probe_pdf_worker_sandbox_status();

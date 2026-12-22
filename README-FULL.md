@@ -1014,6 +1014,8 @@ Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown
 
 The complete `tools/list` JSON-RPC response line stays under 12,288 bytes, including the terminating newline and a request ID of up to 1,024 serialized bytes. The full catalog includes `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`; pass `pleb mcp --profile core` (or `PLEB_MCP_PROFILE=core`) for a compact three-tool surface (`pleb_fetch`, `pleb_search`, `pleb_status`) under 4,096 bytes. All tools carry MCP annotations. `pleb_evidence` can modify or delete snapshots when granted write access.
 
+After `pleb` is upgraded on disk, a running `pleb mcp` switches to the new binary before the next message it receives while idle. The process ID and connection stay the same, no message is lost, and the server sends `notifications/tools/list_changed` so the host can reload the tool schemas. If the new binary does not start with the same arguments, the old one keeps running. Servers from `1.0.0-rc.13` and earlier need one restart. `pleb doctor` lists running processes that still use a replaced binary (macOS and Linux).
+
 Use a distinct ID for each outstanding request and match replies by ID. A `ping` can overtake a waiting tool. To cancel tool request 2, send this notification on the same connection and keep reading stdout.
 
 ```json

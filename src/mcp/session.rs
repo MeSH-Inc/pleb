@@ -22,6 +22,7 @@
 //! - Mutating `capture` and `delete` calls carry an atomic [`CommitBoundary`]
 //!   (`Cancellable -> Committed`). Once entered, `notifications/cancelled` can
 //!   no longer drop the future or suppress its actual outcome.
+//! - A stdio session switches to a replaced `pleb` binary between requests (see `upgrade`).
 //! - Closing stdin (EOF) drains all accepted active and queued requests.
 
 use std::collections::VecDeque;
@@ -37,10 +38,11 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
 use tokio::sync::mpsc;
 
+use super::upgrade::{self, Progress, Upgrader};
 use super::{
     call_tool, emits_structured_content, plan_request, protocol_request, write_json_error,
-    write_json_result, EvidenceActionKind, FetchToolPlan, RpcError, ToolCall, WireBudget,
-    MAX_MCP_LINE_BYTES,
+    write_json_line, write_json_result, EvidenceActionKind, FetchToolPlan, RpcError, ToolCall,
+    WireBudget, MAX_MCP_LINE_BYTES,
 };
 use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
 use crate::context::RuntimeContext;
@@ -101,6 +103,10 @@ struct Frame {
 }
 
 impl Frame {
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty() && !self.oversized
+    }
+
     // Consume at most one frame. An empty chunk finishes an unterminated
     // final line. Discard oversized bytes through LF, then resume normally.
     fn feed(&mut self, chunk: &[u8]) -> (usize, Option<Incoming>) {
@@ -267,15 +273,30 @@ async fn read_frames(mut reader: impl AsyncBufRead + Unpin, tx: mpsc::Sender<Inp
     }
 }
 
+/// Sends replies to the writer and counts them, so the reader can tell when all are flushed.
+struct ReplySink {
+    tx: mpsc::Sender<Reply>,
+    progress: Arc<Progress>,
+}
+
+impl ReplySink {
+    async fn send(&self, reply: Reply) -> std::result::Result<(), mpsc::error::SendError<Reply>> {
+        self.progress.reply_queued();
+        self.tx.send(reply).await
+    }
+}
+
 async fn write_replies(
     mut writer: impl AsyncWrite + Unpin,
     mut rx: mpsc::Receiver<Reply>,
+    progress: Arc<Progress>,
 ) -> Result<()> {
     while let Some((id, result)) = rx.recv().await {
         match result {
             Ok(result) => write_json_result(&mut writer, id, result).await?,
             Err(err) => write_json_error(&mut writer, id, err.code, err.message).await?,
         }
+        progress.reply_written();
     }
     Ok(())
 }
@@ -477,7 +498,7 @@ async fn admit_runnable(
     protocol: &mut Option<&'static str>,
     pending: &mut VecDeque<Request>,
     active: &mut Vec<ActiveCall>,
-    replies: &mpsc::Sender<Reply>,
+    replies: &ReplySink,
 ) -> Result<()> {
     let mut idx = 0;
     while idx < pending.len() {
@@ -537,9 +558,10 @@ fn is_duplicate_id(
 async fn dispatch(
     ctx: Arc<RuntimeContext>,
     mut rx: mpsc::Receiver<Input>,
-    replies: mpsc::Sender<Reply>,
+    replies: ReplySink,
+    mut protocol: Option<&'static str>,
 ) -> Result<()> {
-    let mut protocol = None;
+    let mut received = 0;
     let mut pending = VecDeque::<Request>::new();
     let mut active = Vec::<ActiveCall>::new();
     let mut input_closed = false;
@@ -547,8 +569,11 @@ async fn dispatch(
     loop {
         admit_runnable(&ctx, &mut protocol, &mut pending, &mut active, &replies).await?;
 
-        if input_closed && active.is_empty() && pending.is_empty() {
-            return Ok(());
+        if active.is_empty() && pending.is_empty() {
+            replies.progress.mark_handled(received, protocol);
+            if input_closed {
+                return Ok(());
+            }
         }
 
         let next = if !active.is_empty() && !input_closed {
@@ -569,6 +594,7 @@ async fn dispatch(
             rx.recv().await.transpose()?
         };
 
+        received += usize::from(next.is_some());
         match next {
             None => input_closed = true,
             Some(Incoming::Immediate(reply)) => replies.send(reply).await?,
@@ -604,14 +630,20 @@ async fn serve_session(
     ctx: Arc<RuntimeContext>,
     requests: mpsc::Receiver<Input>,
     writer: impl AsyncWrite + Unpin,
+    progress: Arc<Progress>,
+    protocol: Option<&'static str>,
 ) -> Result<()> {
     mcp_input_property_keys(SchemaOperation::Fetch);
     public_batch_exclusions();
     BatchItemArguments::override_names();
-    let (replies, output) = mpsc::channel(8);
+    let (tx, output) = mpsc::channel(8);
+    let replies = ReplySink {
+        tx,
+        progress: Arc::clone(&progress),
+    };
     let result = tokio::try_join!(
-        dispatch(Arc::clone(&ctx), requests, replies),
-        write_replies(writer, output)
+        dispatch(Arc::clone(&ctx), requests, replies, protocol),
+        write_replies(writer, output, progress)
     );
     if let Some(renderer) = ctx.cdp_renderer() {
         renderer.drain().await;
@@ -624,14 +656,35 @@ pub async fn serve_stdio(ctx: Arc<RuntimeContext>) -> Result<()> {
     // keep that read outside the runtime so a broken stdout can end the CLI
     // even when the peer keeps stdin open.
     let (tx, rx) = mpsc::channel(1);
+    let progress = Arc::new(Progress::default());
+    let mut upgrader = Upgrader::new(Arc::clone(&ctx), Arc::clone(&progress));
+    let protocol = upgrade::resumed_protocol();
+    let mut stdout = tokio::io::stdout();
+    if protocol.is_some() {
+        // This process just switched binaries. The host still has the old tool schemas.
+        write_json_line(
+            &mut stdout,
+            &json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+        )
+        .await?;
+    }
     std::thread::Builder::new()
         .name("mcp-stdin".into())
         .spawn(move || {
             let mut stdin = io::stdin().lock();
             let mut frame = Frame::default();
+            let mut sent = 0;
+            let mut buffered = false;
             while !tx.is_closed() {
+                if !buffered && frame.is_empty() {
+                    upgrader.before_read(sent);
+                }
                 let (len, message) = match stdin.fill_buf() {
-                    Ok(chunk) => frame.feed(chunk),
+                    Ok(chunk) => {
+                        let (len, message) = frame.feed(chunk);
+                        buffered = len < chunk.len();
+                        (len, message)
+                    }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) => {
                         let _ = tx.blocking_send(Err(err));
@@ -643,13 +696,14 @@ pub async fn serve_stdio(ctx: Arc<RuntimeContext>) -> Result<()> {
                     if tx.blocking_send(Ok(message)).is_err() {
                         break;
                     }
+                    sent += 1;
                 }
                 if len == 0 {
                     break;
                 }
             }
         })?;
-    serve_session(ctx, rx, tokio::io::stdout()).await
+    serve_session(ctx, rx, stdout, progress, protocol).await
 }
 
 pub async fn serve_io<R, W>(ctx: Arc<RuntimeContext>, reader: R, writer: W) -> Result<()>
@@ -658,7 +712,10 @@ where
     W: AsyncWrite + Unpin,
 {
     let (tx, rx) = mpsc::channel(1);
-    tokio::try_join!(read_frames(reader, tx), serve_session(ctx, rx, writer))?;
+    tokio::try_join!(
+        read_frames(reader, tx),
+        serve_session(ctx, rx, writer, Arc::default(), None)
+    )?;
     Ok(())
 }
 

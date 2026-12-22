@@ -3506,6 +3506,7 @@ async fn doctor_reports_healthy_warnings_and_hard_errors() {
     assert_eq!(report["ok"], true);
     assert!(!state_dir.join("evidence").exists());
     let checks = report["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|c| c["name"] == "processes"));
     let hook_check = checks
         .iter()
         .find(|c| c["name"] == "claude_hooks")

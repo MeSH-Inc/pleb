@@ -3,6 +3,7 @@ mod explore;
 mod fetch;
 mod plan;
 mod session;
+mod upgrade;
 #[cfg(test)]
 mod wire_tests;
 
@@ -219,7 +220,7 @@ fn protocol_request(
                 "protocolVersion": negotiated,
                 "capabilities": {
                     "tools": {
-                        "listChanged": false
+                        "listChanged": true
                     }
                 },
                 "serverInfo": {

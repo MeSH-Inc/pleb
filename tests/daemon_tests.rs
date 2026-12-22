@@ -3055,9 +3055,10 @@ async fn stale_mcp_client_never_stops_upgraded_daemon_and_reuses_compatible_prot
         "init failed: {init_resp}"
     );
 
-    // Atomically replace `live_bin` with a fresh copy (new inode) to simulate `cargo install`.
+    // Atomically replace `live_bin` with a binary that does not start, so the server cannot
+    // switch to it and has to keep serving as a stale client.
     let replacement = bin_dir.path().join("pleb-live.next");
-    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &replacement).unwrap();
+    std::fs::write(&replacement, "#!/bin/sh\nexit 1\n").unwrap();
     std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::rename(&replacement, &live_bin).unwrap();
 
@@ -3620,7 +3621,8 @@ async fn homebrew_symlink_retarget_refuses_auto_spawn_even_when_old_cellar_binar
     let v1_bin = cellar_v1.join("pleb");
     let v2_bin = cellar_v2.join("pleb");
     std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &v1_bin).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &v2_bin).unwrap();
+    // v2 does not start, so the server keeps running v1 and must refuse to spawn from it.
+    std::fs::write(&v2_bin, "#!/bin/sh\nexit 1\n").unwrap();
     std::fs::set_permissions(&v1_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::set_permissions(&v2_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -4727,4 +4729,166 @@ for raw in sys.stdin:
 
     assert!(daemon_stop(dir.path()).await.unwrap());
     let _ = handle.await;
+}
+
+/// Starts `pleb mcp` from `bin`, completes `initialize`, then hands back its pipes.
+#[cfg(unix)]
+fn start_upgradable_mcp(
+    bin: &std::path::Path,
+    state_dir: &std::path::Path,
+) -> (
+    std::process::Child,
+    std::process::ChildStdin,
+    std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+) {
+    use std::io::{BufRead as _, Write as _};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(bin)
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("mcp")
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env_remove("PLEB_DAEMON_EXECUTABLE")
+        .env_remove("PLEB_NO_DAEMON")
+        .env_remove("PLEB_PROXY")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "upgrade-test", "version": "1.0"}
+            }
+        })
+    )
+    .unwrap();
+    let init: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
+    (child, stdin, lines)
+}
+
+/// Sends every request in one write after an upgrade and checks that the same process answers
+/// all of them from the new binary.
+#[cfg(unix)]
+fn assert_mcp_switches_binary(
+    child: &mut std::process::Child,
+    mut stdin: std::process::ChildStdin,
+    lines: &mut std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    state_dir: &std::path::Path,
+) {
+    use std::io::Write as _;
+
+    let mut batch = String::new();
+    for id in 2..=6 {
+        let (name, arguments) = if id == 2 {
+            (
+                "pleb_fetch",
+                serde_json::json!({"url": "http://127.0.0.1:9/refused", "no_cache": true}),
+            )
+        } else {
+            ("pleb_status", serde_json::json!({}))
+        };
+        batch.push_str(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            })
+            .to_string(),
+        );
+        batch.push('\n');
+    }
+    stdin.write_all(batch.as_bytes()).unwrap();
+
+    let first: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        first["method"], "notifications/tools/list_changed",
+        "{first}"
+    );
+    let mut ids = Vec::new();
+    for _ in 2..=6 {
+        let reply: serde_json::Value =
+            serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert!(
+            reply["result"]["structuredContent"].is_object(),
+            "the negotiated protocol must survive the switch: {reply}"
+        );
+        assert!(!reply.to_string().contains("replaced on disk"), "{reply}");
+        ids.push(reply["id"].as_u64().unwrap());
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3, 4, 5, 6]);
+    assert!(child.try_wait().unwrap().is_none(), "the PID must survive");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let _ = std::process::Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .arg("--state-dir")
+        .arg(state_dir)
+        .args(["daemon", "stop"])
+        .output();
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_server_switches_to_a_binary_replaced_in_place() {
+    use pleb::daemon::processes::running_pleb_processes;
+
+    let dir = TempStateDir::new();
+    let bin_dir = TempStateDir::new();
+    let live = bin_dir.path().join("pleb");
+    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &live).unwrap();
+    let (mut child, stdin, mut lines) = start_upgradable_mcp(&live, dir.path());
+    let is_outdated = |pid: u32| {
+        running_pleb_processes(&[])
+            .outdated
+            .iter()
+            .any(|process| process.pid == pid)
+    };
+    assert!(!is_outdated(child.id()));
+
+    let next = bin_dir.path().join("pleb.next");
+    std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &next).unwrap();
+    std::fs::rename(&next, &live).unwrap();
+    assert!(is_outdated(child.id()), "doctor must see the old image");
+
+    assert_mcp_switches_binary(&mut child, stdin, &mut lines, dir.path());
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_server_follows_a_retargeted_symlink() {
+    let dir = TempStateDir::new();
+    let bin_dir = TempStateDir::new();
+    let (v1, v2) = (bin_dir.path().join("v1"), bin_dir.path().join("v2"));
+    for version in [&v1, &v2] {
+        std::fs::create_dir(version).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_pleb"), version.join("pleb")).unwrap();
+    }
+    let link = bin_dir.path().join("pleb");
+    std::os::unix::fs::symlink(v1.join("pleb"), &link).unwrap();
+    let (mut child, stdin, mut lines) = start_upgradable_mcp(&link, dir.path());
+
+    let next = bin_dir.path().join("next");
+    std::os::unix::fs::symlink(v2.join("pleb"), &next).unwrap();
+    std::fs::rename(&next, &link).unwrap();
+
+    assert_mcp_switches_binary(&mut child, stdin, &mut lines, dir.path());
 }

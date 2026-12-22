@@ -35,7 +35,7 @@ const MAX_DAEMON_LOG_BYTES: u64 = 4 * 1024 * 1024;
 const LIVE_DAEMON_HANDOFF_GRACE_SECS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileIdentity {
+pub(super) struct FileIdentity {
     dev: u64,
     ino: u64,
 }
@@ -244,7 +244,13 @@ pub(crate) fn prepare_override_executable(path: PathBuf) -> PathBuf {
     }
 }
 
-fn stat_identity(path: &Path) -> Option<FileIdentity> {
+impl FileIdentity {
+    pub(super) fn new(dev: u64, ino: u64) -> Self {
+        Self { dev, ino }
+    }
+}
+
+pub(super) fn stat_identity(path: &Path) -> Option<FileIdentity> {
     let meta = std::fs::metadata(path).ok()?;
     Some(FileIdentity {
         dev: meta.dev(),
@@ -305,6 +311,35 @@ pub(crate) fn resolve_invocation_binary_path() -> anyhow::Result<PathBuf> {
         }
     }
     std::env::current_exe().context("failed to resolve current pleb executable")
+}
+
+/// An executable that has taken the place of the running one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReplacementExecutable {
+    pub(crate) path: PathBuf,
+    identity: FileIdentity,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// Finds the binary a fresh launch of this process would now run, if it differs from the
+/// running one. Follows the `argv[0]` symlink first, so a retargeted Homebrew link counts even
+/// while the old Cellar binary is still installed.
+pub(crate) fn replacement_executable() -> Option<ReplacementExecutable> {
+    let snap = STARTUP_EXE.get_or_init(capture_startup_exe).as_ref()?;
+    let path = snap
+        .argv0_path
+        .iter()
+        .chain(std::iter::once(&snap.exe_path))
+        .find(|path| is_executable_regular_file(path))?;
+    let meta = std::fs::metadata(path).ok()?;
+    let identity = FileIdentity::new(meta.dev(), meta.ino());
+    (identity != snap.exe_id).then(|| ReplacementExecutable {
+        path: path.clone(),
+        identity,
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
 }
 
 fn snapshot_identity_status(
@@ -1085,7 +1120,7 @@ async fn send_daemon_rpc_with_payload(
                     || compat_hdr.build_id != target_build_id
                 {
                     return Err(daemon_protocol_mismatch_error(format!(
-                        "running pleb binary was replaced on disk and active daemon changed during request (got v{}/{}, expected v{}/{}); restart this MCP or client session to use the updated pleb binary",
+                        "running pleb binary was replaced on disk and active daemon changed during request (got v{}/{}, expected v{}/{}); retry the call, and if it still fails restart this MCP or client session to use the updated pleb binary",
                         compat_hdr.protocol_version,
                         compat_hdr.build_id,
                         PROTOCOL_VERSION,
@@ -1238,7 +1273,7 @@ pub fn resolve_daemon_executable(override_exe: Option<&Path>) -> Result<PathBuf>
         ExeIdentityStatus::Current => {}
         ExeIdentityStatus::Stale => {
             return Err(daemon_protocol_mismatch_error(
-                "running pleb binary was replaced on disk; restart this MCP or client session to use the updated pleb binary",
+                "running pleb binary was replaced on disk; retry the call, and if it still fails restart this MCP or client session to use the updated pleb binary",
             ));
         }
         ExeIdentityStatus::Unknown => {
@@ -1253,7 +1288,7 @@ pub fn resolve_daemon_executable(override_exe: Option<&Path>) -> Result<PathBuf>
     let exe = std::env::current_exe().context("failed to resolve current executable")?;
     if !exe.exists() || exe.to_str().is_some_and(|s| s.ends_with(" (deleted)")) {
         return Err(daemon_protocol_mismatch_error(format!(
-            "running pleb binary ({}) was removed or replaced on disk; restart this MCP or client session to use the updated pleb binary",
+            "running pleb binary ({}) was removed or replaced on disk; retry the call, and if it still fails restart this MCP or client session to use the updated pleb binary",
             exe.display()
         )));
     }

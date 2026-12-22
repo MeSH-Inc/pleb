@@ -6,6 +6,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Added
+
+- **`pleb doctor` lists servers on a replaced binary**: a `processes` check counts running `pleb` processes and names each one whose binary has since been replaced, with its PID and parent app. macOS and Linux only.
+
+### Fixed
+
+- **MCP servers survive an upgrade**: a running `pleb mcp` used to fail every fetch and search with "running pleb binary was replaced on disk" until its host was restarted. It now switches to the new binary before the next call it receives while idle. The host keeps its connection, no call is lost, and the server sends `notifications/tools/list_changed` so the host reloads the tool schemas. If the new binary does not start, the old one keeps running. Servers started by `1.0.0-rc.13` or older still need one restart.
+
 ## [1.0.0-rc.13] - 2026-12-22
 
 The thirteenth release candidate stops searches from missing text on long pages. A page saved with `>` or piped to another command now arrives whole. In a replay of 52 real searches under the old 32 KiB default, 3 found nothing although the text was on the page ([docs/65](docs/65-first-read-pilot.md#field-check)).
