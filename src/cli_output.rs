@@ -194,6 +194,16 @@ pub(crate) fn write_contract_catalog(
         .map_err(|err| CliError::runtime("io_error", err))
 }
 
+/// Reports a failed stdout write, unless the reader just stopped early.
+pub(crate) fn stdout_result(written: std::io::Result<()>) -> Result<(), CliError> {
+    match written {
+        Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(CliError::runtime("io_error", err))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
     let encoded =
         serde_json::to_string(value).map_err(|e| CliError::runtime("serialization_error", e))?;
@@ -677,9 +687,21 @@ pub(crate) fn format_terminal_stdout(text: &str, is_tty: bool) -> Cow<'_, str> {
 pub(crate) fn write_terminal_stdout(text: &str) {
     let mut stdout = std::io::stdout().lock();
     let rendered = format_terminal_stdout(text, stdout.is_terminal());
-    let written = stdout
-        .write_all(rendered.as_bytes())
-        .and_then(|()| stdout.flush());
+    accept_closed_pipe(
+        stdout
+            .write_all(rendered.as_bytes())
+            .and_then(|()| stdout.flush()),
+    );
+}
+
+/// Backs this binary's `print!` and `println!`.
+pub(crate) fn print_stdout(text: std::fmt::Arguments<'_>) {
+    accept_closed_pipe(std::io::stdout().lock().write_fmt(text));
+}
+
+/// Drops output nobody reads any more. The command still finishes its work and keeps its own
+/// exit code.
+fn accept_closed_pipe(written: std::io::Result<()>) {
     if let Err(err) = written {
         assert!(
             err.kind() == std::io::ErrorKind::BrokenPipe,

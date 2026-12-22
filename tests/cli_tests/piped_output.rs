@@ -462,3 +462,66 @@ fn a_reader_that_stops_early_is_not_a_crash() {
     assert!(!text(&output.stderr).contains("panicked"), "{output:?}");
     assert_eq!(output.status.code(), Some(0));
 }
+
+/// Commands that print accept a closed pipe, finish, and exit as they otherwise would. `schema`
+/// is a machine contract and reports the lost output instead.
+#[test]
+fn every_printing_command_accepts_a_closed_pipe() {
+    use std::io::Read as _;
+
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let page = format!("http://{}/a.txt", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nplain\n",
+            );
+        }
+    });
+    let state = TempStateDir::new();
+    let home = TempStateDir::new();
+    let raw = [&FETCH[..], &["--raw", &page]].concat();
+    let commands: [&[&str]; 9] = [
+        &["status"],
+        &["status", "--json"],
+        &["doctor", "--no-daemon"],
+        &["daemon", "status"],
+        &["stats"],
+        &["auth", "status"],
+        &["skill", "print"],
+        &["skill", "install"],
+        &raw,
+    ];
+    for args in commands {
+        let run = |stdout: Stdio| {
+            crate::pleb(state.path())
+                .args(args)
+                .env("HOME", home.path())
+                .env("CODEX_HOME", "")
+                .stdout(stdout)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+                .wait_with_output()
+                .unwrap()
+        };
+        // Drop the reader first, so the very first write already fails.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let closed = run(writer.into());
+        let open = run(Stdio::piped());
+        assert!(!open.stdout.is_empty(), "{args:?} must print: {open:?}");
+        assert_eq!(closed.status.code(), open.status.code(), "{args:?}");
+        let errors = text(&closed.stderr);
+        assert!(
+            !errors.contains("panicked") && !errors.contains("Broken pipe"),
+            "{args:?}: {errors}"
+        );
+        if args == ["skill", "install"] {
+            assert!(home.path().join(".agents/skills/pleb/SKILL.md").is_file());
+            assert!(text(&open.stdout).contains("Up to date"), "{open:?}");
+        }
+    }
+}

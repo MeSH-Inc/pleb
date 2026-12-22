@@ -1,3 +1,19 @@
+// Shadow the standard macros in this binary. Those panic when a reader such as `head` closes the
+// pipe early.
+macro_rules! print {
+    ($($arg:tt)*) => {
+        $crate::cli_output::print_stdout(format_args!($($arg)*))
+    };
+}
+macro_rules! println {
+    () => {
+        print!("\n")
+    };
+    ($($arg:tt)*) => {
+        print!("{}\n", format_args!($($arg)*))
+    };
+}
+
 mod auth_command;
 mod cli_output;
 mod doctor_command;
@@ -16,7 +32,7 @@ use cli_output::{
     markdown_source_cue, pipes_page_text, plain_cli_message, plain_error_message, plain_manifest,
     preflight_authenticated_context, print_cdp_status, print_daemon_status, print_json,
     println_terminal, read_bounded_auth_batch_stdin, read_bounded_batch_stdin, read_bounded_stdin,
-    reserve_cut_line, staged_asset_cue, write_batch_jsonl, write_cli_output_file,
+    reserve_cut_line, staged_asset_cue, stdout_result, write_batch_jsonl, write_cli_output_file,
     write_contract_catalog, write_file_atomic, write_terminal_stdout, CliError, ExtractOutput,
     StatusJson, BATCH_BYTES,
 };
@@ -993,9 +1009,7 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
                         }))?;
                     }
                 } else {
-                    std::io::stdout()
-                        .write_all(&res.bytes)
-                        .map_err(|e| CliError::runtime("io_error", e))?;
+                    stdout_result(std::io::stdout().write_all(&res.bytes))?;
                 }
                 return Ok(ExitCode::SUCCESS);
             }
