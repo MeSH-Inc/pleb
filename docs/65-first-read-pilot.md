@@ -2,7 +2,7 @@
 
 Date: 2026-12-21 · Tests steps A and B of [docs/63](63-first-read-answers.md), then [step E](#step-e-result) · Development tasks only. The 40 held-back tasks were not written or used.
 
-**Result.** rc.12 did not reduce repeat reads. Agents use repeated `--find` when they have read the bundled skill, and never otherwise. In real sessions they have almost never read it. The repeats come from pleb's default 32 KB cut, which steps A and B do not change.
+**Result.** rc.12 did not reduce repeat reads. Agents use repeated `--find` when they have read the bundled skill, and never otherwise. In real sessions they have almost never read it. In the pilot the repeats come from pleb's default 32 KB cut, which steps A and B do not change. The [field check](#field-check) found that this does not hold for real sessions, where the cut hid matches instead.
 
 ## Setup
 
@@ -41,7 +41,7 @@ In 7 of those 10 runs the agent had saved the page to a file to search it, and p
 
 Over the last 30 days, 370 session transcripts outside this repository ran pleb reads. None invoked the skill, 2 read its file, and 26 opened `--help`. The no-skill condition is the realistic one. Step C as written puts its examples in the skill and `--help`, where these agents would not see them.
 
-In the same sessions, 267 of 729 reads piped to `grep` set no size limit or selection. On a page over 32 KB, `grep` then searches only the start, and drops the cut notice that step B prints.
+In the same sessions, 264 reads with no size limit or selection went straight into `grep`. 195 of them searched the page and 69 only stripped lines with `grep -v`. On a page over 32 KB, `grep` then searches only the start, and drops the cut notice that step B prints. (Corrected on 2026-12-22. The first version counted both uses as searches, and most of these reads predate the default cut.)
 
 ## Recommendation
 
@@ -80,6 +80,37 @@ By command form, 517 of those 530 reads would now arrive whole.
 - A command such as `| cat` now shows a long page in full. The harness's own output limit is then the only one.
 - Most agents here saved the page to a file, while field sessions mostly pipe it. Tests cover both, but the drop in repeat reads was measured mainly on saved pages.
 - The same six pages suggested the change and tested it. The rescan of real sessions planned for January 2027 is the independent check.
+
+## Field check
+
+Added 2026-12-22. This replays searches from the last 30 days of real sessions against whole copies of the same public pages.
+
+**An agent's own `--max-bytes` rarely hides anything. The default cut did.**
+
+| Real searches replayed | Own `--max-bytes` | Default cut, since 2026-12-12 |
+| :--- | ---: | ---: |
+| Searches compared | 168 | 52 |
+| Page longer than the limit | 9 | 10 |
+| Found nothing, though the text was on the page | 0 | 3 |
+| Found some matching lines and missed others | 7 | 4 |
+
+- Agents choose large limits (median 30,000 bytes) and most pages are short (median 4.9 KB).
+- As a control, forcing every limit down to 2,000 bytes hid a whole search term in 41 of the 168.
+- None of the three agents whose search came back empty read that page again. Step E would have given all seven of these searches the whole page.
+
+**The default cut did not cause the repeat reads in real sessions.** It landed on 2026-12-12. Agents read again after 16% of default reads before that date and 12% after it. Since then, pages over 32 KB were read again in 3 of 26 cases, and shorter pages in 12 of 136. Of 36 replayed searches that were followed by another read, 31 had already found something. Those agents were mostly asking the page a second question.
+
+### What follows
+
+1. Leave `--max-bytes` as it is.
+2. Keep step E because it stops silent misses. Do not expect it to lower the repeat share.
+3. Judge the January 2027 rescan by searches that return nothing although the text is on the page. The target is 0. The repeat share is not a sign of failure, so it should no longer be the goal.
+
+### Limits of the check
+
+- It covers 168 of 341 searches with an own limit. Most of the rest kept the URL in a shell variable, and those used larger limits (median 40,000 bytes).
+- Pages were downloaded on 2026-12-21, so some differ from what the agent saw. Limits were applied as a plain byte prefix.
+- 15 sessions supply the own-limit reads, and three of them supply most. The default-cut column rests on 10 long pages.
 
 ## Limits
 
