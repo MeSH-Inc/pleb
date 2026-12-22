@@ -80,7 +80,7 @@ pub struct SelectionArguments {
     /// batch items default to 12000 bytes and share at most 120000 bytes.
     #[arg(
         long,
-        long_help = "Limit output bytes per URL. Plain single-URL fetch defaults to 32 KiB on stdout without a projection. Continue with --offset or disable this default with --scope full. Multi-URL plain and JSONL batches default to 32 KiB total on stdout."
+        long_help = "Limit output bytes per URL. Plain single-URL fetch defaults to 32 KiB on stdout without a projection. Continue with --offset or disable this default with --scope full. Multi-URL plain and JSONL batches default to 32 KiB total on stdout. Plain pages saved with > or piped to another command are not cut by default."
     )]
     pub max_bytes: Option<ByteCount>,
     /// Resource kinds to keep.

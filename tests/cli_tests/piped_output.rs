@@ -283,6 +283,73 @@ fn a_fetched_page_reports_its_default_cut() {
     assert!(text(&output.stderr).contains(&format!("Next-Offset: {to}\n")));
 }
 
+/// Two long cached pages, and `fetch` with the flags that read them offline.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn with_long_pages() -> (TempStateDir, String, String) {
+    let state = TempStateDir::new();
+    let body = format!("# Manual\n\n{}The end.\n", "Example café.\n\n".repeat(8000));
+    let mut urls = super::cli::cached_fetch_urls(&state, &body, "text/markdown");
+    let second = urls.remove(1);
+    let fetch = "pleb fetch --render cronet --no-daemon --source literal --no-web-bot-auth";
+    (state, format!("{fetch} {}", urls[0]), second)
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn a_saved_or_piped_page_is_not_cut_by_default() {
+    let (state, fetch, second) = with_long_pages();
+    let whole = text(&shell(&state, &format!("{fetch} --scope full")).stdout);
+    assert!(whole.len() > 96 * 1024 && whole.ends_with("The end."));
+    for line in [
+        "PAGE > page.md; cat page.md",
+        "PAGE > page.md 2>/dev/null; cat page.md",
+        "PAGE 2>/dev/null | cat",
+        "PAGE | cat",
+        "PAGE | (sleep 0.2; cat)",
+        "for n in 1; do PAGE; done | cat",
+    ] {
+        let page = text(&shell(&state, &line.replace("PAGE", &fetch)).stdout);
+        assert_eq!(page.trim_end(), whole, "{line}");
+    }
+    // stderr shares the destination here, so its lines surround the page.
+    for line in ["PAGE 2>&1 | cat", "PAGE > page.md 2>&1; cat page.md"] {
+        let page = text(&shell(&state, &line.replace("PAGE", &fetch)).stdout);
+        assert!(page.contains(&whole), "{line}: {}", page.len());
+        assert!(!page.contains("Next-Offset"), "{line}");
+    }
+    let batch = text(&shell(&state, &format!("{fetch} {second} | cat")).stdout);
+    assert_eq!(batch.matches("The end.").count(), 2, "{}", batch.len());
+
+    // An explicit cap still applies, and says so.
+    let capped = text(&shell(&state, &format!("{fetch} --max-bytes 4000 | cat")).stdout);
+    assert!(capped.len() <= 4000 && split_cut_line(&capped).is_some());
+    // The JSONL budget is a documented contract.
+    let rows = text(&shell(&state, &format!("{fetch} {second} --jsonl | cat")).stdout);
+    assert!(rows.lines().count() == 2 && rows.len() <= 32768 + 1024);
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn a_page_the_caller_sees_is_still_cut_by_default() {
+    let (state, fetch, _) = with_long_pages();
+    // The caller holds the pipe itself, as `Command::output` and most agent harnesses do.
+    for line in ["PAGE", "PAGE 2>/dev/null", "PAGE 2>&1", "PAGE; true"] {
+        let page = text(&shell(&state, &line.replace("PAGE", &fetch)).stdout);
+        assert!(page.contains("[... truncated]"), "{line}");
+        assert!(page.len() < 34_000 && !page.contains("The end."), "{line}");
+    }
+    // Claude Code appends stdout and stderr to one file.
+    let log = state.path().join("tool.log");
+    for line in ["PAGE", "PAGE 2>/dev/null", "PAGE 2> errors.txt"] {
+        let _ = std::fs::remove_file(&log);
+        let run = format!("({}) >> tool.log 2>&1", line.replace("PAGE", &fetch));
+        assert!(shell(&state, &run).status.success(), "{line}");
+        let page = std::fs::read_to_string(&log).unwrap();
+        assert!(page.contains("[... truncated]"), "{line}");
+        assert!(page.len() < 34_000 && !page.contains("The end."), "{line}");
+    }
+}
+
 #[test]
 fn pages_and_selections_that_are_not_cut_short_stay_as_they_were() {
     let state = with_manual();

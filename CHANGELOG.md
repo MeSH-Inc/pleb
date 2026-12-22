@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Changed
+
+- **A saved or piped page is no longer cut by default *(pre-1.0 breaking)***: `pleb fetch URL > page.md` and `pleb fetch URL | grep price` now get the whole page. The 32 KiB default used to apply there too, so `grep` could miss text that was on the page. Plain multi-URL batches follow the same rule. The default still applies to output shown in a terminal, captured by a program or agent, or appended with `>>`, and an explicit `--max-bytes` always applies. `--jsonl` keeps its 32 KiB budget. macOS and Linux only ([docs/65](docs/65-first-read-pilot.md)).
+
 ## [1.0.0-rc.12] - 2026-12-21
 
 The twelfth release candidate makes the first read of a page more reliable ([docs/63](docs/63-first-read-answers.md)). `--find` takes several phrases in one read and no longer certifies a search pattern as absent when it may match. A piped read now shows on stdout when a page was cut or a fetch failed.

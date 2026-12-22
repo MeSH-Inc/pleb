@@ -3,6 +3,7 @@ mod cli_output;
 mod doctor_command;
 mod evidence_command;
 mod skill_setup_command;
+mod stdout_target;
 
 use auth_command::{
     format_agent_identity_summary, run_auth_budget, run_auth_setup, run_sync_auth,
@@ -23,6 +24,7 @@ use skill_setup_command::{
     install_bundled_skill, install_bundled_skill_targets, print_setup_report,
     probe_installed_skills, resolve_setup_skill_targets, BUNDLED_SKILL_MD,
 };
+use stdout_target::stdout_is_saved_or_piped;
 
 use clap::{CommandFactory, Parser};
 use pleb::arguments::fetch::FetchPlan;
@@ -1009,7 +1011,8 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
                     && opts.extract.focus.is_none()
                     && opts.extract.find.is_none()
                     && opts.extract.sections.is_empty()
-                    && !opts.extract.outline;
+                    && !opts.extract.outline
+                    && !stdout_is_saved_or_piped();
                 if default_page {
                     opts.extract.max_bytes = Some(BATCH_BYTES);
                 }
@@ -1182,8 +1185,8 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
 
             let concurrency = concurrency.as_usize();
             let default_budget = opts.extract.max_bytes.is_none()
-                && (jsonl || !json)
-                && opts.extract.scope != pleb::extract::ExtractionScope::Full;
+                && opts.extract.scope != pleb::extract::ExtractionScope::Full
+                && (jsonl || !(json || stdout_is_saved_or_piped()));
             let mut count = Some(target_urls.len());
             let mut stdin_requests = None;
             if stream_stdin {

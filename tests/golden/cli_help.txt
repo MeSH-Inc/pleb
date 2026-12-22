@@ -225,7 +225,7 @@ Options:
           Lists each heading with the size of its subtree instead of the body.
 
       --max-bytes <MAX_BYTES>
-          Limit output bytes per URL. Plain single-URL fetch defaults to 32 KiB on stdout without a projection. Continue with --offset or disable this default with --scope full. Multi-URL plain and JSONL batches default to 32 KiB total on stdout.
+          Limit output bytes per URL. Plain single-URL fetch defaults to 32 KiB on stdout without a projection. Continue with --offset or disable this default with --scope full. Multi-URL plain and JSONL batches default to 32 KiB total on stdout. Plain pages saved with > or piped to another command are not cut by default.
 
       --resource-kind <KIND>
           Resource kinds to keep
@@ -437,7 +437,7 @@ Options:
           Lists each heading with the size of its subtree instead of the body.
 
       --max-bytes <MAX_BYTES>
-          Limit output bytes per URL. Plain single-URL fetch defaults to 32 KiB on stdout without a projection. Continue with --offset or disable this default with --scope full. Multi-URL plain and JSONL batches default to 32 KiB total on stdout.
+          Limit output bytes per URL. Plain single-URL fetch defaults to 32 KiB on stdout without a projection. Continue with --offset or disable this default with --scope full. Multi-URL plain and JSONL batches default to 32 KiB total on stdout. Plain pages saved with > or piped to another command are not cut by default.
 
       --resource-kind <KIND>
           Resource kinds to keep

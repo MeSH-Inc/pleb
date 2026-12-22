@@ -18,6 +18,7 @@ use pleb::transport::{cdp, cef};
 use serde::Serialize;
 
 use crate::skill_setup_command::SkillStatusEntry;
+use crate::stdout_target::stdout_is_separate_pipe;
 
 #[derive(Debug)]
 pub(crate) struct CliError {
@@ -709,30 +710,6 @@ pub(crate) fn pipes_page_text(cli: &Cli) -> bool {
         _ => return false,
     };
     format != OutputFormat::Html && output.is_none() && stdout_is_separate_pipe()
-}
-
-#[cfg(unix)]
-fn stdout_is_separate_pipe() -> bool {
-    use std::os::fd::{AsFd, BorrowedFd};
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-    let stat = |fd: BorrowedFd| {
-        std::fs::File::from(fd.try_clone_to_owned().ok()?)
-            .metadata()
-            .ok()
-    };
-    let Some(out) = stat(std::io::stdout().as_fd()) else {
-        return false;
-    };
-    let kind = out.file_type();
-    (kind.is_fifo() || kind.is_socket())
-        && stat(std::io::stderr().as_fd())
-            .is_none_or(|err| (err.dev(), err.ino()) != (out.dev(), out.ino()))
-}
-
-#[cfg(not(unix))]
-fn stdout_is_separate_pipe() -> bool {
-    false
 }
 
 /// One line that repeats a failure for a reader without stderr. `row` names a batch position.
