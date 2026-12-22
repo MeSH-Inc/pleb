@@ -1,6 +1,6 @@
 # 63 — First-read answers
 
-Date: 2026-12-21 · Baseline: `a566fec` (rc.11) · Status: steps A and B built on 2026-12-21. Steps C and D are proposed.
+Date: 2026-12-21 · Baseline: `a566fec` (rc.11) · Status: steps A and B built on 2026-12-21. The [pilot](65-first-read-pilot.md) found no drop in repeat reads and recommends replacing step C. Step D is proposed.
 
 **Goal.** An agent gets a verified answer, or an honest "not here", from its first call to a page. Today 28% of page reads repeat a page the agent already read in the same session.
 
@@ -76,7 +76,7 @@ Several terms raise coverage from 39 to 179 of the 499 searches (36%). Digits an
 - The first version (`2b406d4`) handled only `|`, escapes and a few unmistakable signs. Checked against 611 patterns that agents had really typed, on the 102 saved pages, it still gave 218 wrong certificates in 24,154 checks. The current rule gives 0. The price is caution: 30% of the checks are now left uncertified although the pattern does not match, up from 22%, nearly all because the pattern has syntax pleb does not evaluate. The rule was written with those patterns in view, so new spellings may still slip through.
 - The check outside the scope covers HTML text, JSON blocks and descriptive attributes. It ignores scripts, styles, class names and URLs. It does not change the certificate, which still covers only the checked scope.
 - On the 102 saved real pages, 816 one-term reads gave the same reply as rc.11. The focus budget gate stayed at 180 of 180.
-- The goal in §4 has not been measured yet. That needs new agent sessions.
+- The [20-task pilot](65-first-read-pilot.md) found that agents use several phrases only after reading the skill, which real sessions almost never do.
 
 ### B. Keep the outcome visible through a pipe
 
