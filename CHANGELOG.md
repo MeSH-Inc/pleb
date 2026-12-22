@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.0.0-rc.13] - 2026-12-22
+
+The thirteenth release candidate stops searches from missing text on long pages. A page saved with `>` or piped to another command now arrives whole. In a replay of 52 real searches under the old 32 KiB default, 3 found nothing although the text was on the page ([docs/65](docs/65-first-read-pilot.md#field-check)).
+
 ### Changed
 
 - **A saved or piped page is no longer cut by default *(pre-1.0 breaking)***: `pleb fetch URL > page.md` and `pleb fetch URL | grep price` now get the whole page. The 32 KiB default used to apply there too, so `grep` could miss text that was on the page. Plain multi-URL batches follow the same rule. The default still applies to output shown in a terminal, captured by a program or agent, or appended with `>>`, and an explicit `--max-bytes` always applies. `--jsonl` keeps its 32 KiB budget. macOS and Linux only ([docs/65](docs/65-first-read-pilot.md)).
