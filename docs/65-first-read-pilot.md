@@ -112,6 +112,27 @@ Added 2026-12-22. This replays searches from the last 30 days of real sessions a
 - Pages were downloaded on 2026-12-21, so some differ from what the agent saw. Limits were applied as a plain byte prefix.
 - 15 sessions supply the own-limit reads, and three of them supply most. The default-cut column rests on 10 long pages.
 
+### Corrected count and January rule
+
+Added later on 2026-12-22. **The default cut hid more than the table above says: 7 of 56 searches came back empty, not 3 of 52.** The first check skipped pages saved to a file, patterns containing `\$`, and pages rendered in a browser. It also applied the cut to today's page. The new check reads what each agent actually received.
+
+| Searches of default reads | Before step E, from 2026-12-12 | First 8 hours after |
+| :--- | ---: | ---: |
+| Searches compared | 56 | 15 |
+| Page longer than 32 KB | 17 | 3 |
+| Only match lies past 32 KB | 7 | 1 |
+| Of those, came back empty | 7 | 0 |
+
+- The 7 come from 6 sessions, and each was read by hand. The one case after step E received the text.
+- Searches with an own `--max-bytes`: 49 compared, none hidden by the limit. Three came back empty for another reason. All three were rendered shop pages piped with `2>&1 | grep`, which would also filter out a fetch error.
+- One read of 483 captured the page in a shell variable, which step E still cuts.
+
+The rescan is due on 2027-01-04. The rule is set now, before the data exists. It counts searches whose only match lies past 32 KB:
+
+- **Pass:** at least 5 such searches and none came back empty.
+- **Fail:** any came back empty and reading it by hand confirms the cut.
+- **Undecided:** fewer than 5. Repeat two weeks later.
+
 ## Limits
 
 - One run per cell, one model, and short single-page tasks. Real sessions are longer and may read the skill's advice from elsewhere.
