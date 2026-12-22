@@ -6,31 +6,31 @@
 class Pleb < Formula
   desc "Local, zero-telemetry web acquisition and search CLI for AI agents"
   homepage "https://github.com/MeSH-Inc/pleb"
-  version "1.0.0-rc.12"
+  version "1.0.0-rc.13"
   license "MIT"
   head "https://github.com/MeSH-Inc/pleb.git", branch: "main"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.12/pleb-v1.0.0-rc.12-aarch64-apple-darwin.tar.gz"
-      sha256 "037c8dfb67645033e601629ff6df10daa853da66a0713a87081d3990d5ac40e2"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.13/pleb-v1.0.0-rc.13-aarch64-apple-darwin.tar.gz"
+      sha256 "d2299bd758f1984d30d7e3af2a3e4c3ebf343ffe96c3fa9d2900df00d1048d9b"
     else
-      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.12.tar.gz"
-      sha256 "c79c7509d320fe66a14e7c1e808a0595daa608dad420b18f15b2b6e7f0b5cd07"
+      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.13.tar.gz"
+      sha256 "f3c4a32fa233d580035dc58b21cf0e027449970df737fdd3bbfe586d6ccd39ef"
       depends_on "rust" => :build
     end
   end
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.12/pleb-v1.0.0-rc.12-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "e1bfdb6e8c5f7defcd360f04c1c8cd6b35e0d3e4c2f6d650bc516f0ab321d073"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.13/pleb-v1.0.0-rc.13-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "bf2d686442c6f262845d2860092518ec599d59a2d82cd4f1dd1f7df7da644969"
     elsif Hardware::CPU.arm?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.12/pleb-v1.0.0-rc.12-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "cbdde31f435d1981f3750d12cbcf547da3ced323192a49f9c9c54dfc5dbe3e7b"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v1.0.0-rc.13/pleb-v1.0.0-rc.13-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "7d57f8991aec953a079bff2f1a6bfdecde15706a2c7c3c8d6d5db7327ea780ad"
     else
-      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.12.tar.gz"
-      sha256 "c79c7509d320fe66a14e7c1e808a0595daa608dad420b18f15b2b6e7f0b5cd07"
+      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v1.0.0-rc.13.tar.gz"
+      sha256 "f3c4a32fa233d580035dc58b21cf0e027449970df737fdd3bbfe586d6ccd39ef"
       depends_on "rust" => :build
     end
   end
