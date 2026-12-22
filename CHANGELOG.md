@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.0.0-rc.14] - 2026-12-22
+
+The fourteenth release candidate keeps coding agents connected to pleb through an upgrade. A running `pleb mcp` now switches to the new binary by itself.
+
+**Upgrading from `1.0.0-rc.13` or older:** restart each app that uses pleb once after installing, because its running server does not have this fix yet. `pleb doctor` lists the servers that still need it. Upgrades after this one need no restart.
+
 ### Added
 
 - **`pleb doctor` lists servers on a replaced binary**: a `processes` check counts running `pleb` processes and names each one whose binary has since been replaced, with its PID and parent app. macOS and Linux only.
