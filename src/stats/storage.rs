@@ -1248,11 +1248,10 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_bulk_walk_matches_portable_walk_with_sparse_symlinks_and_depth_limit() {
         use std::os::unix::fs::symlink;
