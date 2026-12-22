@@ -26,6 +26,18 @@ fn status_summary_reports_the_structured_daemon_pid() {
         .ends_with("| Daemon: running (pid 123)"));
 }
 
+/// Splits a page result into its metadata and its page blocks.
+pub(super) fn split_pages(result: &Value) -> (Value, Vec<&str>) {
+    assert!(result.get("structuredContent").is_none(), "{result}");
+    let mut blocks = result["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["text"].as_str().unwrap());
+    let metadata = serde_json::from_str(blocks.next().unwrap()).unwrap();
+    (metadata, blocks.collect())
+}
+
 fn batch_item(url: &str, body: &str, metadata_only: bool) -> BatchItemResult {
     BatchItemResult::from_result(
         url,
@@ -107,7 +119,7 @@ async fn batch_redirect_overflow_preserves_sibling_success() {
         format_mcp_batch_output(budget, vec![(first, None), (second, None)], true),
     )
     .await;
-    let metadata = &result["structuredContent"];
+    let (metadata, blocks) = split_pages(&result);
     assert_eq!(
         metadata["items"][0],
         json!({
@@ -122,8 +134,7 @@ async fn batch_redirect_overflow_preserves_sibling_success() {
         metadata["items"][1]["final_url"],
         format!("{second_url}/redirected")
     );
-    assert_eq!(result["content"][0]["text"], "");
-    assert_eq!(result["content"][1]["text"], "Sibling body");
+    assert_eq!(blocks, [format!("[2/2] {second_url}\n\nSibling body")]);
 }
 
 #[tokio::test]
@@ -140,10 +151,11 @@ async fn batch_body_ceiling_includes_notice_and_markdown_closure() {
     ] {
         let items = vec![(batch_item(url, raw, false), Some(ceiling))];
         let result = emitted_result(&id, format_mcp_batch_output(budget, items, true)).await;
-        let body = result["content"][0]["text"].as_str().unwrap();
+        let (metadata, blocks) = split_pages(&result);
+        let body = blocks[0].strip_prefix(&format!("[1/1] {url}\n\n")).unwrap();
         assert_eq!(body, expected);
         assert!(body.len() <= ceiling);
-        let item = &result["structuredContent"]["items"][0];
+        let item = &metadata["items"][0];
         assert!(item.get("content_bytes").is_none());
         assert_eq!(item["strategy"], "cronet");
         assert_eq!(item["truncated"], true);
@@ -191,11 +203,12 @@ async fn metadata_only_batch_preserves_projected_sections() {
         format_mcp_batch_output(budget, vec![(item, None)], true),
     )
     .await;
-    let item = &result["structuredContent"]["items"][0];
+    let (metadata, blocks) = split_pages(&result);
+    let item = &metadata["items"][0];
     assert!(item.get("content_bytes").is_none());
     assert_eq!(item["sections"], sections);
     assert!(item.get("next_offset").is_none());
-    assert_eq!(result["content"][0]["text"], "");
+    assert!(blocks.is_empty());
 
     // Legacy protocol preserves prose headers without body.
     let legacy = emitted_result(
@@ -251,13 +264,15 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
         .map(|url| (batch_item(url, &body, false), None))
         .collect();
     let batch = emitted_result(&id, format_mcp_batch_output(budget, items, true)).await;
-    let content = batch["content"].as_array().unwrap();
-    let items = batch["structuredContent"]["items"].as_array().unwrap();
+    let (metadata, blocks) = split_pages(&batch);
+    let items = metadata["items"].as_array().unwrap();
     assert_eq!(items.len(), 10);
-    assert_eq!(content.len(), 10);
-    assert_eq!(batch["structuredContent"]["truncated"], true);
-    for (block, item) in content.iter().zip(items) {
-        let rendered = block["text"].as_str().unwrap();
+    assert_eq!(blocks.len(), 10);
+    assert_eq!(metadata["truncated"], true);
+    for (index, (block, item)) in blocks.iter().zip(items).enumerate() {
+        let (label, rendered) = block.split_once("\n\n").unwrap();
+        assert!(label.starts_with(&format!("[{}/10] https://example.com/{index}/", index + 1)));
+        assert!(label.chars().count() < 210);
         let offset = item["next_offset"].as_u64().unwrap() as usize;
         assert!(rendered.starts_with(&body[..offset]));
         assert!(item.get("content_bytes").is_none());
@@ -306,17 +321,16 @@ async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
         timing_ms: 1,
     };
     let crawl = emitted_result(&id, format_mcp_crawl_output(budget, &crawl, seed)).await;
+    let (metadata, blocks) = split_pages(&crawl);
     assert_eq!(
-        crawl["structuredContent"]["seed_final_origin"],
+        metadata["seed_final_origin"],
         "https://canonical.example.com"
     );
-    let crawl_content = crawl["content"].as_array().unwrap();
-    let pages = crawl["structuredContent"]["pages"].as_array().unwrap();
+    let pages = metadata["pages"].as_array().unwrap();
     assert_eq!(pages.len(), 35);
-    assert_eq!(crawl_content.len(), 35);
-    for (block, page) in crawl_content.iter().zip(pages) {
-        let rendered = block["text"].as_str().unwrap();
-        assert!(!rendered.is_empty());
+    assert_eq!(blocks.len(), 35);
+    for (index, (block, page)) in blocks.iter().zip(pages).enumerate() {
+        assert!(block.starts_with(&format!("[{}/35] ", index + 1)));
         assert_eq!(page["strategy"], "cronet");
         assert!(page.get("content").is_none());
         assert!(page.get("content_bytes").is_none());
@@ -417,26 +431,27 @@ async fn evidence_read_fits_exact_utf8_and_continues_from_the_reported_offset() 
         let result = fit_evidence_read(budget, read).unwrap();
         assert!(budget.response_len(&result) < 262_144);
         let result = emitted_result(&id, Ok(result)).await;
-        let (header, passage) = result["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .split_once("\n\n")
-            .unwrap();
+        assert!(result.get("structuredContent").is_none());
+        let first = result["content"][0]["text"].as_str().unwrap();
+        let (header, passage) = if structured {
+            (first, result["content"][1]["text"].as_str().unwrap())
+        } else {
+            first.split_once("\n\n").unwrap()
+        };
         assert!(!passage.is_empty() && passage.len() < body.len());
         assert!(body.is_char_boundary(passage.len()));
         assert_eq!(passage, &body[..passage.len()]);
-        assert!(header.contains(&format!("Returned bytes: {}", passage.len())));
-        assert!(header.contains(&format!("Next offset: {}", offset + passage.len())));
         if structured {
-            let metadata = &result["structuredContent"];
-            assert!(serde_json::to_vec(metadata).unwrap().len() <= 65_536);
+            let metadata: Value = serde_json::from_str(header).unwrap();
+            assert!(header.len() <= 65_536);
             assert!(metadata.get("content").is_none());
             assert_eq!(metadata["offset"], offset);
             assert_eq!(metadata["returned_bytes"], passage.len());
             assert_eq!(metadata["next_offset"], offset + passage.len());
             assert_eq!(metadata["truncated"], true);
         } else {
-            assert!(result.get("structuredContent").is_none());
+            assert!(header.contains(&format!("Returned bytes: {}", passage.len())));
+            assert!(header.contains(&format!("Next offset: {}", offset + passage.len())));
         }
     }
 }

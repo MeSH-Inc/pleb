@@ -1,6 +1,6 @@
 use crate::common::{
-    initialize_params, initialize_request, schema_accepts, schema_accepts_strict, send_rpc,
-    TempStateDir,
+    initialize_params, initialize_request, page_meta, page_text, schema_accepts,
+    schema_accepts_strict, send_rpc, TempStateDir,
 };
 use crate::pleb;
 
@@ -78,7 +78,7 @@ fn mcp_structured_fetch_and_extract_schemas_accept_provenance_metadata() {
             ),
         ],
     );
-    let extracted = &responses[1]["result"]["structuredContent"];
+    let extracted = &page_meta(&responses[1]["result"]);
     assert_eq!(extracted["author"], "Ada Lovelace");
     assert_eq!(extracted["published_date"], "2026-06-12");
 
@@ -86,7 +86,7 @@ fn mcp_structured_fetch_and_extract_schemas_accept_provenance_metadata() {
     let extract_schema = &catalog["operations"]["extract"]["outputs"]["mcp_structured"];
     assert!(
         schema_accepts(extract_schema, extract_schema, extracted),
-        "McpExtract schema rejected provenance structuredContent: {extracted}"
+        "McpExtract schema rejected provenance metadata: {extracted}"
     );
 
     let fetch_schema = &catalog["operations"]["fetch"]["outputs"]["mcp_structured"];
@@ -98,7 +98,7 @@ fn mcp_structured_fetch_and_extract_schemas_accept_provenance_metadata() {
     single_fetch["strategy"] = json!("cronet");
     assert!(
         schema_accepts(fetch_schema, fetch_schema, &single_fetch),
-        "McpFetch schema rejected provenance structuredContent: {single_fetch}"
+        "McpFetch schema rejected provenance metadata: {single_fetch}"
     );
     let mut batch_item = single_fetch.clone();
     batch_item["ok"] = json!(true);
@@ -699,16 +699,11 @@ fn negotiated_extract_uses_bounded_title_in_text_and_metadata() {
     );
     let result = &responses[1]["result"];
     assert_eq!(result["isError"], false);
-    assert!(result["structuredContent"]["title"].is_null());
-    assert!(
-        result["structuredContent"]["omitted_headers"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
-    let text = result["content"][0]["text"].as_str().unwrap();
-    assert!(!text.contains("Title:"));
-    assert!(!text.contains(&title));
+    let metadata = page_meta(result);
+    assert!(metadata["title"].is_null());
+    assert!(metadata["omitted_headers"].as_u64().unwrap() > 0);
+    assert_eq!(page_text(result), "");
+    assert!(!result.to_string().contains(&title));
 }
 
 #[test]
@@ -1086,7 +1081,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             without(status_metadata, "daemon"),
         ],
     );
-    let extracted = &responses[3]["result"]["structuredContent"];
+    let extracted = &page_meta(&responses[3]["result"]);
     let mut duplicate_body = extracted.clone();
     duplicate_body["content"] = json!("# Manual");
     check_entry(
@@ -1530,7 +1525,11 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
             "params": {"name": format!("pleb_{name}"), "arguments": args}});
         let response = send_rpc(&mut writer, &mut reader, &request).await;
         assert_eq!(response["result"]["isError"], false, "{response}");
-        let structured = &response["result"]["structuredContent"];
+        let structured = &if name == "map" {
+            response["result"]["structuredContent"].clone()
+        } else {
+            page_meta(&response["result"])
+        };
         let invalid = without(structured, missing);
         let schema = &operations[name]["outputs"]["mcp_structured"];
         if name == "fetch" {
@@ -2131,7 +2130,11 @@ fn offline_evidence_outputs_validate_against_their_schema() {
         let response = by_id[&(index as u64 + 1)];
         let result = &response["result"];
         assert_eq!(result["isError"], false, "{response}");
-        let metadata = &result["structuredContent"];
+        let metadata = &if arguments["action"] == "read" {
+            page_meta(result)
+        } else {
+            result["structuredContent"].clone()
+        };
         assert_eq!(metadata["action"], arguments["action"]);
         check_evidence_output(&catalog, "mcp_structured", metadata);
         if metadata["action"] == "search" {

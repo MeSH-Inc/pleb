@@ -651,8 +651,8 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             let result = &reply["result"];
             let bytes = serde_json::to_vec(&reply).unwrap().len() + 1;
             if bytes > limit
-                || result["content"][0]["text"].as_str() != Some(doc.content.as_str())
-                || result["structuredContent"]["acquired_sha256"]
+                || common::page_text(result) != doc.content
+                || common::page_meta(result)["acquired_sha256"]
                     .as_str()
                     .map(str::len)
                     != Some(64)

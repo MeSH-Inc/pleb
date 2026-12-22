@@ -10,7 +10,8 @@ import comparison
 import dated_editions
 import discovery
 import editions
-from evaluate import FixtureHTTPServer, TASKS_PATH, TokenCounter, compact_json, score_batch_result
+from evaluate import (FixtureHTTPServer, TASKS_PATH, TokenCounter, compact_json, mcp_pages,
+                      score_batch_result)
 from focus_budgets import missing_evidence
 from journey_cost import summarize
 import mcp_density
@@ -104,7 +105,8 @@ def known(server, new, manifest):
         j = new()
         raw = j.invoke("pleb_fetch", url=url, focus=question, max_bytes=4000)
         result = json.loads(raw)["result"]
-        page = dict(result["structuredContent"], content=result["content"][0]["text"])
+        meta, texts = mcp_pages(result)
+        page = dict(meta, content=texts[0])
         missing = missing_evidence(url, task, 4000, digest, result["isError"], page, raw)
         yield j.row("url", key, not missing and server.requests[j.start:] == [task["path"]])
     for task in manifest["batch_tasks"]:

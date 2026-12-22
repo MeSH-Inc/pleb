@@ -133,14 +133,14 @@ class Client:
         if message.get("id") != number or "error" in message:
             raise Failure("MCP reply")
         result = message["result"]
-        data = result["structuredContent"]
-        if result["isError"]:
-            self.calls[-1]["error"] = data["kind"]
-        else:
-            # Negotiated MCP keeps the body in text and the metadata in structuredContent.
-            text = result["content"][0]["text"] if result["content"] else ""
-            data["content"] = text.partition("\n\n")[2] if name == "pleb_evidence" else text
-        return data
+        if "structuredContent" in result:
+            data = result["structuredContent"]
+            if result["isError"]:
+                self.calls[-1]["error"] = data["kind"]
+            return data
+        # A page result holds metadata JSON in its first block and the page text after it.
+        head, *pages = [block["text"] for block in result["content"]]
+        return dict(json.loads(head), content="".join(pages))
 
     def fetch(self, operation, url, expected=None):
         if self.surface == "mcp":

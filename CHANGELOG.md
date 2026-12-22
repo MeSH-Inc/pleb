@@ -12,7 +12,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [1.0.0-rc.14] - 2026-12-22
 
-The fourteenth release candidate keeps coding agents connected to pleb through an upgrade. A running `pleb mcp` now switches to the new binary by itself.
+The fourteenth release candidate makes page text visible to agents that read over MCP, and keeps them connected to pleb through an upgrade. A running `pleb mcp` now switches to the new binary by itself.
 
 **Upgrading from `1.0.0-rc.13` or older:** restart each app that uses pleb once after installing, because its running server does not have this fix yet. `pleb doctor` lists the servers that still need it. Upgrades after this one need no restart.
 
@@ -21,8 +21,13 @@ The fourteenth release candidate keeps coding agents connected to pleb through a
 - **`pleb doctor` lists servers on a replaced binary**: a `processes` check counts running `pleb` processes and names each one whose binary has since been replaced, with its PID and parent app. macOS and Linux only.
 - **Build ID in status**: `pleb status`, `pleb status --json` and `pleb_status` report the build ID, which tells apart two builds with the same version.
 
+### Changed
+
+- **MCP page results carry no `structuredContent` *(pre-1.0 breaking)***: in sessions on MCP `2025-06-18` or newer, `pleb_fetch`, `pleb_extract`, `pleb_crawl`, `pleb_search` with `read_bytes` or `outline`, and `pleb_evidence` reads return their metadata as JSON in `content[0].text`, followed by the page text. In a multi-page result each page block starts with `[n/total] url` and belongs to entry `n` of `items` or `pages`, and an entry without text has no block. The metadata fields and the `mcp_structured` schemas are unchanged. Link-only search, map, status, other evidence actions and tool errors keep `structuredContent`.
+
 ### Fixed
 
+- **Page text reaches the agent over MCP**: Claude Code and Codex show the model only `structuredContent` when a result has it. pleb kept page text outside that field, so an agent got a successful read with a title, a digest and no text.
 - **Stale Cursor skill copies are reported**: `pleb status`, `pleb doctor` and `pleb skill install` now cover an existing `~/.cursor/skills/pleb`. Install does not create one, because Cursor reads `~/.agents/skills`.
 - **Commands no longer crash when a reader stops early**: `pleb status | head -1` and other printing commands panicked with "Broken pipe". They now finish their work and keep their usual exit code.
 - **MCP servers survive an upgrade**: a running `pleb mcp` used to fail every fetch and search with "running pleb binary was replaced on disk" until its host was restarted. It now switches to the new binary before the next call. Calls that arrive while others are running wait up to 20 seconds for them to finish. The host keeps its connection, no call is lost, and the server sends `notifications/tools/list_changed` so the host reloads the tool schemas. If the new binary does not start, the old one keeps running. Each switch is logged on stderr. Servers started by `1.0.0-rc.13` or older still need one restart.

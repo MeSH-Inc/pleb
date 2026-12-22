@@ -190,10 +190,9 @@ async fn cancel_held_fetch_keeps_session_usable_and_drains_the_transport() {
                 answer(accept(&origin, "/next").await).await;
                 let response = s.receive(json!(2)).await;
                 assert_eq!(response["result"]["isError"], false, "{response}");
-                assert_eq!(
-                    response["result"].get("structuredContent").is_some(),
-                    protocol >= "2025-06-18"
-                );
+                // Newer protocols put the metadata and the page in separate text blocks.
+                let blocks = response["result"]["content"].as_array().unwrap().len();
+                assert_eq!(blocks, if protocol >= "2025-06-18" { 2 } else { 1 });
                 s.send(cancel(json!(2))).await;
                 s.finish().await;
             }

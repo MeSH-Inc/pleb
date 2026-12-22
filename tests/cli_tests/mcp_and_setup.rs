@@ -1,4 +1,4 @@
-use crate::common::{initialize_request, send_rpc, TempStateDir};
+use crate::common::{initialize_request, page_meta, page_text, page_texts, send_rpc, TempStateDir};
 
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::mcp::serve_io;
@@ -428,10 +428,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     )
     .await;
     assert_eq!(sub_fetch["result"]["isError"], false);
-    assert!(sub_fetch["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("Clean markdown via local fetch."));
+    assert!(page_text(&sub_fetch["result"]).contains("Clean markdown via local fetch."));
 
     drop(sub_in);
     let out = child.wait_with_output().await.unwrap();
@@ -2117,13 +2114,17 @@ async fn mcp_structured_negotiation_is_session_scoped() {
             .await;
             let result = &response["result"];
             assert_eq!(result["isError"], error, "{response}");
-            let metadata = result.get("structuredContent");
-            assert_eq!(
-                metadata.is_some(),
-                matches!(expected, Some("2025-11-25" | "2025-06-18"))
-            );
-            if let Some(metadata) = metadata {
-                let text = result["content"][0]["text"].as_str().unwrap();
+            let current = matches!(expected, Some("2025-11-25" | "2025-06-18"));
+            let has_page = name == "pleb_extract" && !error;
+            let structured = result.get("structuredContent");
+            assert_eq!(structured.is_some(), current && !has_page, "{response}");
+            if current {
+                let (metadata, text) = if has_page {
+                    (page_meta(result), page_text(result))
+                } else {
+                    let text = result["content"][0]["text"].as_str().unwrap();
+                    (structured.unwrap().clone(), text)
+                };
                 if error {
                     assert!(metadata["hint"].is_string() && metadata.get("exit_code").is_none());
                 } else if name == "pleb_status" {
@@ -2383,10 +2384,10 @@ async fn evidence_mcp_enforces_collection_access_and_passage_pagination_offline(
         }))
         .await;
     assert_eq!(
-        defaulted_read["structuredContent"]["integrity"].get("blob_verified"),
+        page_meta(&defaulted_read)["integrity"].get("blob_verified"),
         Some(&Value::Null)
     );
-    assert_eq!(defaulted_read["structuredContent"]["offset"], 0);
+    assert_eq!(page_meta(&defaulted_read)["offset"], 0);
     assert_eq!(
         defaulted_read,
         session
@@ -2432,12 +2433,10 @@ async fn evidence_mcp_enforces_collection_access_and_passage_pagination_offline(
     let offset = read.content.find("Café").unwrap();
     let arguments = json!({"action": "read", "citation": reader.citation, "verify_blob": true, "offset": offset, "max_bytes": 5});
     let result = session.output(arguments.clone()).await;
-    let metadata = &result["structuredContent"];
-    let text = result["content"][0]["text"].as_str().unwrap();
-    let (header, passage) = text.split_once("\n\n").unwrap();
+    let metadata = page_meta(&result);
+    let passage = page_text(&result);
     assert_eq!(passage, "Café");
-    assert_eq!(text.matches("Café").count(), 1);
-    assert!(header.contains(&format!("Next offset: {}", offset + passage.len())));
+    assert_eq!(result.to_string().matches("Café").count(), 1);
     assert!(metadata.get("content").is_none());
     assert_eq!(metadata["truncated"], true);
     assert_eq!(metadata["next_offset"], offset + passage.len());
@@ -2447,7 +2446,10 @@ async fn evidence_mcp_enforces_collection_access_and_passage_pagination_offline(
     let mut legacy = EvidenceSession::start(context, "2024-11-05").await;
     let legacy_read = legacy.output(arguments).await;
     assert!(legacy_read.get("structuredContent").is_none());
-    assert_eq!(legacy_read["content"], result["content"]);
+    let legacy_text = legacy_read["content"][0]["text"].as_str().unwrap();
+    let (header, legacy_passage) = legacy_text.split_once("\n\n").unwrap();
+    assert_eq!(legacy_passage, passage);
+    assert!(header.contains(&format!("Next offset: {}", offset + passage.len())));
     let legacy_list = legacy
         .output(json!({"action": "list", "collection": "reader"}))
         .await;
@@ -2511,11 +2513,8 @@ async fn localhost_evidence_mcp_captures_diffs_and_deletes_read_write_snapshots(
         .await;
     assert_eq!(result["structuredContent"]["match_outcome"], "matched");
     let result = session.output(json!({"action": "read", "citation": first["citation"], "verify_blob": true, "offset": 2, "max_bytes": 7})).await;
-    assert_eq!(
-        result["structuredContent"]["integrity"]["blob_verified"],
-        true
-    );
-    assert_eq!(result["structuredContent"]["returned_bytes"], 7);
+    assert_eq!(page_meta(&result)["integrity"]["blob_verified"], true);
+    assert_eq!(page_meta(&result)["returned_bytes"], 7);
 
     let slice = |output: &Value| format!("{}@0..8", output["citation"].as_str().unwrap());
     let reference = |output: &Value| format!("writer/{}", output["snapshot_id"].as_str().unwrap());
@@ -2673,7 +2672,7 @@ async fn focus_recovery_hints_lead_to_executable_pinned_reads() {
         &fetch(json!({"url":url,"focus":"missing_symbol","max_bytes":512})),
     )
     .await;
-    let metadata = &miss["result"]["structuredContent"];
+    let metadata = page_meta(&miss["result"]);
     assert_eq!(metadata["focus_outcome"], "no_match", "{miss}");
     let warning = metadata["warning"].as_str().unwrap();
     assert!(warning.contains("remove --focus") && warning.contains("outline=true"));
@@ -2691,15 +2690,9 @@ async fn focus_recovery_hints_lead_to_executable_pinned_reads() {
         let reply = send_rpc(&mut session.writer, &mut session.reader, &fetch(args)).await;
         let result = &reply["result"];
         assert_eq!(result["isError"], false, "{reply}");
-        assert_eq!(result["structuredContent"]["acquired_sha256"], digest);
-        assert!(
-            result["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains(expected),
-            "{result}"
-        );
-        assert!(result["structuredContent"].get("focus_outcome").is_none());
+        assert_eq!(page_meta(result)["acquired_sha256"], digest);
+        assert!(page_text(result).contains(expected), "{result}");
+        assert!(page_meta(result).get("focus_outcome").is_none());
     }
     session.close().await;
 }
@@ -2877,19 +2870,19 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
     )
     .await;
     assert_eq!(found["result"]["isError"], false, "{found}");
-    let found_text = found["result"]["content"][0]["text"].as_str().unwrap();
+    let found_text = page_text(&found["result"]);
     assert!(found_text.contains("Clean markdown"), "{found_text}");
     assert!(!found_text.contains("Find:"), "{found_text}");
     assert_eq!(
-        found["result"]["structuredContent"]["find_result"]["certified_absent"],
+        page_meta(&found["result"])["find_result"]["certified_absent"],
         false
     );
     assert_eq!(
-        found["result"]["structuredContent"]["find_result"]["total_matches"],
+        page_meta(&found["result"])["find_result"]["total_matches"],
         1
     );
     assert_eq!(
-        found["result"]["structuredContent"]["find_result"]["matches"]
+        page_meta(&found["result"])["find_result"]["matches"]
             .as_array()
             .unwrap()
             .len(),
@@ -2911,13 +2904,13 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
     )
     .await;
     assert_eq!(absent["result"]["isError"], false, "{absent}");
-    let absent_text = absent["result"]["content"][0]["text"].as_str().unwrap();
+    let absent_text = page_text(&absent["result"]);
     assert!(
         absent_text.contains("No matches for \"never_appears_here\" (certified absent across complete clean document)."),
         "{absent_text}"
     );
     assert_eq!(
-        absent["result"]["structuredContent"]["find_result"]["certified_absent"],
+        page_meta(&absent["result"])["find_result"]["certified_absent"],
         true
     );
 
@@ -3024,24 +3017,22 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
     )
     .await;
     assert_eq!(extract_hit["result"]["isError"], false, "{extract_hit}");
-    let hit_text = extract_hit["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap();
+    let hit_text = page_text(&extract_hit["result"]);
     assert!(hit_text.contains("Alpha token"), "{extract_hit}");
     assert!(!hit_text.contains("Find:"), "{extract_hit}");
     assert_eq!(
-        extract_hit["result"]["structuredContent"]["find_result"]["total_matches"],
+        page_meta(&extract_hit["result"])["find_result"]["total_matches"],
         1
     );
     assert_eq!(
-        extract_hit["result"]["structuredContent"]["find_result"]["matches"]
+        page_meta(&extract_hit["result"])["find_result"]["matches"]
             .as_array()
             .unwrap()
             .len(),
         1
     );
     assert_eq!(
-        extract_hit["result"]["structuredContent"]["find_result"]["certified_absent"],
+        page_meta(&extract_hit["result"])["find_result"]["certified_absent"],
         false
     );
 
@@ -3061,16 +3052,13 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
     .await;
     assert_eq!(extract_miss["result"]["isError"], false, "{extract_miss}");
     assert!(
-        extract_miss["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains(
-                "No matches for \"Omega token\" (certified absent across complete clean document)."
-            ),
+        page_text(&extract_miss["result"]).contains(
+            "No matches for \"Omega token\" (certified absent across complete clean document)."
+        ),
         "{extract_miss}"
     );
     assert_eq!(
-        extract_miss["result"]["structuredContent"]["find_result"]["certified_absent"],
+        page_meta(&extract_miss["result"])["find_result"]["certified_absent"],
         true
     );
 
@@ -3096,7 +3084,7 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
             {"query": second, "total_matches": 0, "certified_absent": true}
         ])
     };
-    let several = &extract_several["result"]["structuredContent"]["find_result"];
+    let several = &page_meta(&extract_several["result"])["find_result"];
     assert_eq!(
         several["terms"],
         several_terms("Alpha token", "Omega token")
@@ -3120,7 +3108,7 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
         }),
     )
     .await;
-    let items = &batch["result"]["structuredContent"]["items"];
+    let items = &page_meta(&batch["result"])["items"];
     assert_eq!(items[0]["find_result"]["certified_absent"], true, "{batch}");
     assert!(items[0]["find_result"].get("terms").is_none(), "{batch}");
     assert_eq!(
@@ -3207,6 +3195,50 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
     session.close().await;
 }
 
+/// Claude Code and Codex show the model only `structuredContent` when a result has it. Every
+/// tool that returns page text must therefore reach a client like that with the text intact.
+#[tokio::test]
+async fn page_text_reaches_clients_that_prefer_structured_content() {
+    use crate::common::{client_view, mcp_fixture_protocol};
+    let origin = spawn_mcp_test_origin().await;
+    let url = format!("{origin}/doc");
+    let page = "Clean markdown via local fetch.";
+    for protocol in ["2025-11-25", "2025-06-18", "2025-03-26"] {
+        for (tool, args, copies) in [
+            ("pleb_fetch", json!({"url": url}), 1),
+            (
+                "pleb_fetch",
+                json!({"requests": [{"url": url}, {"url": format!("{url}?second")}, {"url": url}]}),
+                2,
+            ),
+            (
+                "pleb_crawl",
+                json!({"url": url, "max_pages": 1, "max_attempts": 1}),
+                1,
+            ),
+            (
+                "pleb_extract",
+                json!({"content": format!("<main><h1>Guide</h1><p>{page}</p></main>"), "content_type": "text/html"}),
+                1,
+            ),
+        ] {
+            let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}});
+            let reply = mcp_fixture_protocol(call, true, protocol).await;
+            let result = &reply["result"];
+            assert_eq!(result["isError"], false, "{reply}");
+            assert_eq!(
+                client_view(result).matches(page).count(),
+                copies,
+                "{protocol} {tool}: {reply}"
+            );
+            // Model APIs can reject an empty text block.
+            for block in result["content"].as_array().unwrap() {
+                assert_ne!(block["text"], "", "{protocol} {tool}: {reply}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn structured_mcp_keeps_failed_batch_positions_and_discovery() {
     use crate::common::{mcp_fixture_call, schema_accepts_strict};
@@ -3240,7 +3272,11 @@ async fn structured_mcp_keeps_failed_batch_positions_and_discovery() {
         let reply = mcp_fixture_call(call, true).await;
         let result = &reply["result"];
         assert_eq!(result["isError"], false, "{reply}");
-        let meta = &result["structuredContent"];
+        let meta = &if tool == "pleb_map" {
+            result["structuredContent"].clone()
+        } else {
+            page_meta(result)
+        };
         let catalog = contract_catalog(operation);
         let schema = &catalog["outputs"]["mcp_structured"];
         assert!(schema_accepts_strict(schema, schema, meta), "{meta}");
@@ -3252,11 +3288,9 @@ async fn structured_mcp_keeps_failed_batch_positions_and_discovery() {
                 assert_eq!(items[0]["url"], missing);
                 assert_eq!(items[1]["url"], url);
                 assert!(items[1]["strategy"].is_string());
-                assert_eq!(result["content"][0]["text"], "");
-                assert!(result["content"][1]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Clean markdown"));
+                let texts = page_texts(result);
+                assert_eq!(texts[0], "");
+                assert!(texts[1].contains("Clean markdown"));
             }
             "pleb_fetch" => assert!(!meta["resources"].as_array().unwrap().is_empty(), "{reply}"),
             "pleb_crawl" => {

@@ -503,8 +503,10 @@ properties = evidence_tool["inputSchema"]["properties"]
 assert len(properties) == 15 and all(isinstance(prop["type"], str) for prop in properties.values())
 assert isinstance(properties["action"]["enum"], list)
 extract = by_id[3]["result"]
-assert extract["structuredContent"]["content_outcome"] == "complete", extract
-assert extract["content"][0]["text"].strip(), extract
+assert "structuredContent" not in extract, extract
+metadata, page = (block["text"] for block in extract["content"])
+assert json.loads(metadata)["content_outcome"] == "complete", extract
+assert "Release smoke." in page, extract
 evidence = by_id[4]["result"]
 assert evidence["isError"] is False, evidence
 assert evidence["structuredContent"] == {"action": "list", "collections": []}, evidence

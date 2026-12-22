@@ -227,7 +227,7 @@ fn protocol_request(
                     "name": "pleb",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": format!("{instructions} With structuredContent, content[i] pairs with items[i] or pages[i] and search/map omit prose.")
+                "instructions": format!("{instructions} Page reads return metadata JSON first, then page text. In a batch, block [n/total] is entry n of items or pages.")
             }))
         }
         "tools/list" => {
@@ -482,16 +482,32 @@ pub(super) fn tool_structured_only(structured: Value) -> Value {
     })
 }
 
-pub(super) fn tool_paired(bodies: Vec<String>, structured: Value) -> Value {
-    let content: Vec<Value> = bodies
-        .into_iter()
+/// Result that carries page text: metadata JSON in the first block, then one block per page.
+///
+/// It never sets `structuredContent`. The MCP specification treats `content` as a copy of
+/// `structuredContent`, so Claude Code and Codex show the model only the latter when both are
+/// present, and page text kept in `content` would be lost.
+pub(super) fn tool_pages(metadata: &Value, pages: Vec<String>) -> Value {
+    let content: Vec<Value> = std::iter::once(metadata.to_string())
+        .chain(pages.into_iter().filter(|page| !page.is_empty()))
         .map(|text| json!({ "type": "text", "text": text }))
         .collect();
     json!({
         "content": content,
         "isError": false,
-        "structuredContent": structured,
     })
+}
+
+/// Page block of a multi-page result. The label ties it to entry `ordinal` of the metadata
+/// list, because clients may join blocks without a separator. An empty page has no block.
+pub(super) fn labeled_page(ordinal: usize, total: usize, url: &str, text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    format!(
+        "[{ordinal}/{total}] {}\n\n{text}",
+        clamp_meta_field(url, 200)
+    )
 }
 
 pub(super) fn lean_document_metadata(mut metadata: Value) -> Value {

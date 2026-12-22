@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use super::fetch::{cut_body, format_mcp_batch_with_envelope, set_omission, set_optional};
 use super::{
-    clamp_meta_field, serialized_tool_ok_envelope_len, tool_error, tool_error_from_fetch, tool_ok,
-    tool_paired, tool_structured_only, wire_url, RpcError, WireBudget,
-    MAX_MCP_BATCH_RESPONSE_BYTES,
+    clamp_meta_field, labeled_page, serialized_tool_ok_envelope_len, tool_error,
+    tool_error_from_fetch, tool_ok, tool_pages, tool_structured_only, wire_url, RpcError,
+    WireBudget, MAX_MCP_BATCH_RESPONSE_BYTES,
 };
 use crate::arguments::search::SearchPlan;
 use crate::arguments::traversal::{CrawlPlan, MapPlan};
@@ -256,7 +256,7 @@ pub(super) fn format_mcp_crawl_output(
             || failures < total_failures
             || result.omitted_document_leaves > 0;
         if budget.structured {
-            let mut paired_bodies = Vec::with_capacity(pages);
+            let mut bodies = Vec::with_capacity(pages);
             let mut retained = Vec::with_capacity(pages);
             for (page, cut) in result.pages[..pages].iter().zip(cuts) {
                 let page_truncated = cut.shortened || page.truncated;
@@ -297,7 +297,7 @@ pub(super) fn format_mcp_crawl_output(
                     set_omission(&mut entry, "omitted_urls", omitted);
                 }
                 retained.push(entry);
-                paired_bodies.push(cut.text);
+                bodies.push(labeled_page(bodies.len() + 1, pages, &page.url, &cut.text));
             }
             let mut metadata = json!({
                 "seed_url": seed,
@@ -332,7 +332,7 @@ pub(super) fn format_mcp_crawl_output(
                 "wire_omitted_failures",
                 total_failures - failures,
             );
-            return tool_paired(paired_bodies, metadata);
+            return tool_pages(&metadata, bodies);
         }
         let output_bytes: usize = cuts.iter().map(|cut| cut.text.len()).sum();
         let mut text = format!(

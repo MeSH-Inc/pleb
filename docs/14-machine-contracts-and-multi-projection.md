@@ -174,6 +174,7 @@ Successful `--metadata-only` discovery arrays (`resources`, `tools`, and `ui_gat
 - Track `negotiated_protocol: Option<&'static str>` per `serve_io` session:
   - `None` before `initialize` (preserving legacy text-only responses for uninitialized direct test/script callers).
   - A valid `initialize` updates the session to the requested version if supported and to `DEFAULT_PROTOCOL` otherwise. Invalid parameters leave the session unchanged.
+- **Superseded in `1.0.0-rc.14`:** results that carry page text no longer emit `structuredContent`. Clients show the model only that field when it is present, so page text beside it was lost. See [Structured MCP replies](../README-FULL.md#structured-mcp-replies).
 - Emit `"structuredContent"` **only** when `negotiated_protocol == Some("2025-06-18")` and `isError == false`. Legacy sessions (`2025-03-26`, `2024-11-05`, or uninitialized) and all `isError: true` responses keep the exact `v0.6.0` `{ content, isError }` shape.
 - Omit `outputSchema` from `tools/list` (optional under MCP `2025-06-18`); full standalone input/output schemas live in `pleb schema [operation]`.
 

@@ -6,7 +6,7 @@ use super::fetch::{set_omission, set_optional};
 use super::plan::{EvidenceActionKind, EvidenceToolArguments, ToolCallError};
 use super::session::CommitBoundary;
 use super::{
-    clamp_meta_field, json_line_len, tool_error, tool_ok, tool_success, WireBudget,
+    clamp_meta_field, json_line_len, tool_error, tool_ok, tool_pages, tool_success, WireBudget,
     MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_SINGLE_STRUCTURED_BYTES,
 };
 use crate::arguments::evidence::CollectionByteLimit;
@@ -461,7 +461,7 @@ pub(super) fn evidence_summary(
 pub(super) fn fits_evidence(budget: WireBudget<'_>, result: &Value) -> bool {
     budget.response_len(result) < MAX_MCP_BATCH_RESPONSE_BYTES
         && result.get("structuredContent").is_none_or(|metadata| {
-            !matches!(metadata["action"].as_str(), Some("capture" | "read"))
+            metadata["action"] != "capture"
                 || json_line_len(metadata) - 1 <= MAX_MCP_SINGLE_STRUCTURED_BYTES
         })
 }
@@ -604,6 +604,9 @@ pub(super) fn fit_evidence_read(
             metadata["heading_path"] = json!([]);
             metadata["alignment_key"] = json!("");
         }
+        if json_line_len(&metadata) - 1 > MAX_MCP_SINGLE_STRUCTURED_BYTES - 128 {
+            return Err(evidence_wire_error());
+        }
     }
     let integrity = serde_json::to_string(&read.integrity).expect("serializable integrity report");
     fit_evidence(budget, body.len(), |count| {
@@ -613,16 +616,18 @@ pub(super) fn fit_evidence_read(
         metadata["returned_bytes"] = json!(end);
         metadata["truncated"] = json!(truncated);
         set_optional(&mut metadata, "next_offset", next_offset);
+        if budget.structured {
+            return tool_pages(&metadata, vec![body[..end].to_owned()]);
+        }
         let continuation = match next_offset {
             Some(next) => format!("\nNext offset: {next}"),
             None if truncated => "\nIncrease max_bytes to read the next character.".into(),
             None => String::new(),
         };
-        let text = format!(
+        tool_ok(format!(
             "Citation: {}\nIntegrity: {integrity}\nReturned bytes: {end}\nTruncated: {truncated}{continuation}\n\n{}",
             read.citation, &body[..end],
-        );
-        budget.success(text, || metadata.clone())
+        ))
     })
 }
 

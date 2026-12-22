@@ -677,6 +677,14 @@ async fn offline_search_snippet_citations_replay_through_cli_and_mcp() {
             .await;
             let result = &read["result"];
             assert_eq!(result["isError"], false, "{read}");
+            if protocol == "2025-06-18" {
+                assert_eq!(
+                    common::page_meta(result)["citation"],
+                    hit["snippet_citation"]
+                );
+                assert_eq!(common::page_text(result), string(hit, "snippet"));
+                continue;
+            }
             let (header, body) = string(&result["content"][0], "text")
                 .split_once("\n\n")
                 .unwrap();

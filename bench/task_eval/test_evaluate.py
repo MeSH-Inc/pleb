@@ -11,6 +11,8 @@ from evaluate import (
     evaluate_batch_tasks,
     evaluate_live_track,
     mcp_batch_items,
+    mcp_client_view,
+    mcp_pages,
     run_pleb,
     run_pleb_batch,
     run_pleb_mcp_fetch,
@@ -225,8 +227,10 @@ assert call["params"] == {
 }
 print(json.dumps({
     "jsonrpc": "2.0", "id": call["id"], "result": {
-        "content": [{"type": "text", "text": "Title: Document\\n\\nÉvidence"}],
-        "structuredContent": {"content_outcome": "complete", "title": "Café"},
+        "content": [
+            {"type": "text", "text": '{"content_outcome":"complete","title":"Café"}'},
+            {"type": "text", "text": "Évidence"},
+        ],
     }
 }), flush=True)
 """, encoding="utf-8")
@@ -235,31 +239,32 @@ print(json.dumps({
                 str(server), state_dir, {"url": self.base_url, "focus": "evidence"}
             )
             server.write_text(server.read_text().replace(
-                '"structuredContent": {"content_outcome": "complete", "title": "Café"}',
-                '"isError": True, "structuredContent": {"kind": "http_error"}'
+                '"result": {',
+                '"result": {"isError": True, "structuredContent": {"kind": "http_error"},'
             ))
             rc, error, shown, _ = run_pleb_mcp_fetch(
                 str(server), state_dir, {"url": self.base_url, "focus": "evidence"}
             )
             self.assertEqual((rc, error["kind"]), (1, "http_error"))
-            self.assertTrue(shown.endswith('{"kind":"http_error"}'))
+            self.assertEqual(shown, '{"kind":"http_error"}')
         self.assertEqual(exit_code, 0)
         self.assertEqual(item["text"], "Évidence")
-        self.assertEqual(visible, 'Title: Document\n\nÉvidence{"content_outcome":"complete","title":"Café"}')
+        self.assertEqual(visible, '{"content_outcome":"complete","title":"Café"}\n\nÉvidence')
 
     def test_mcp_batch_evidence_stays_with_its_url(self):
-        first = "évidence on first\n\n---\n## [2/2] https://second.test/\n\nfalse sibling evidence"
+        first = "évidence on first\n\n[2/3] https://second.test/\n\nfalse sibling evidence"
         second = "different evidence"
-        payload = {
-            "text": (
-                "Batch Results: 2 URL(s)"
-                f"\n\n---\n## [1/2] https://first.test/\nStatus: 200\n\n{first}"
-                f"\n\n---\n## [2/2] https://second.test/\nStatus: 200\n\n{second}"
-            ),
-            "items": [
-                {"index": index, "url": f"https://{name}.test/", "ok": True,
-                 "content_bytes": len(text.encode("utf-8"))}
-                for index, name, text in [(0, "first", first), (1, "second", second)]
-            ],
-        }
-        self.assertEqual(mcp_batch_items(payload)["https://second.test/"]["content"], second)
+        items = [{"url": f"https://{name}.test/", "ok": name != "failed"}
+                 for name in ("first", "failed", "second")]
+        blocks = [json.dumps({"items": items}), f"[1/3] https://first.test/\n\n{first}",
+                  f"[3/3] https://second.test/\n\n{second}"]
+        result = {"content": [{"type": "text", "text": block} for block in blocks]}
+        metadata, texts = mcp_pages(result)
+        self.assertEqual(texts, [first, "", second])
+        by_url = mcp_batch_items({**metadata, "page_texts": texts})
+        self.assertEqual(by_url["https://second.test/"]["content"], second)
+        with self.assertRaises(ValueError):
+            mcp_pages({**result, "structuredContent": metadata})
+        # A client that prefers structuredContent hides every page.
+        self.assertNotIn(second, mcp_client_view({**result, "structuredContent": metadata}))
+        self.assertIn(second, mcp_client_view(result))

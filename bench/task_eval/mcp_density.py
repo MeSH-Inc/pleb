@@ -8,7 +8,7 @@ import re
 import subprocess
 
 import dated_editions as dates
-from evaluate import FixtureHTTPServer, TokenCounter, compact_json, pleb_environment
+from evaluate import FixtureHTTPServer, TokenCounter, compact_json, mcp_pages, pleb_environment
 
 
 @contextmanager
@@ -40,15 +40,12 @@ def decode(raw, mode):
     if reply.get("id") != 2 or "result" not in reply or reply["result"].get("isError") is not False:
         raise ValueError(f"no successful MCP response: {reply!r}")
     result = reply["result"]
-    meta = result["structuredContent"]
-    texts = [x["text"] for x in result["content"]]
     if mode == "map":
-        if texts:
+        if result["content"]:
             raise ValueError("unexpected duplicate map text")
-        return meta, []
+        return result["structuredContent"], []
+    meta, texts = mcp_pages(result)
     rows = meta["items" if mode == "batch" else "pages"]
-    if len(texts) != len(rows):
-        raise ValueError("each row needs its own original body")
     return meta, [dict(row, content=text) for row, text in zip(rows, texts)]
 
 

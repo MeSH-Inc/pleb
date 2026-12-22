@@ -15,7 +15,7 @@ async fn replay() {
             let catalog = contract_catalog(SchemaOperation::Search);
             let schema = &catalog["outputs"]["mcp_structured"];
             assert!(
-                schema_accepts_strict(schema, schema, &reply["result"]["structuredContent"]),
+                schema_accepts_strict(schema, schema, &common::page_meta(&reply["result"])),
                 "{reply}"
             );
         }
@@ -24,7 +24,7 @@ async fn replay() {
     }
 }
 
-use common::{mcp_fixture_call, mcp_fixture_protocol, schema_accepts_strict};
+use common::{mcp_fixture_call, mcp_fixture_protocol, page_meta, page_text, schema_accepts_strict};
 use pleb::schema::{contract_catalog, SchemaOperation};
 use serde_json::{json, Value};
 
@@ -40,11 +40,11 @@ async fn structured_extract_preserves_body_and_satisfies_strict_schema() {
     let full = mcp_fixture_call(request, false).await;
     let result = &full["result"];
     assert_eq!(result["isError"], false, "{full}");
-    assert_eq!(result["content"][0]["text"].as_str().unwrap(), input);
+    assert_eq!(page_text(result), input);
     let catalog = contract_catalog(SchemaOperation::Extract);
     let schema = &catalog["outputs"]["mcp_structured"];
     assert!(
-        schema_accepts_strict(schema, schema, &result["structuredContent"]),
+        schema_accepts_strict(schema, schema, &page_meta(result)),
         "{full}"
     );
 }
@@ -84,7 +84,7 @@ async fn structured_extract_preserves_find_absence_and_valid_continuations() {
         args["content_type"] = json!("text/plain");
         let reply = mcp_fixture_call(extract(args.clone()), false).await;
         assert_eq!(reply["result"]["isError"], false, "{reply}");
-        let meta = &reply["result"]["structuredContent"];
+        let meta = &page_meta(&reply["result"]);
         let catalog = contract_catalog(SchemaOperation::Extract);
         let schema = &catalog["outputs"]["mcp_structured"];
         assert!(schema_accepts_strict(schema, schema, meta), "{reply}");
@@ -96,7 +96,7 @@ async fn structured_extract_preserves_find_absence_and_valid_continuations() {
         } else if args.get("max_bytes").is_some() {
             assert!(meta["next_offset"].as_u64().unwrap() > 0);
         } else if args["metadata_only"] == true {
-            assert_eq!(reply["result"]["content"][0]["text"], "");
+            assert_eq!(reply["result"]["content"].as_array().unwrap().len(), 1);
         }
     }
 }
@@ -109,9 +109,9 @@ async fn structured_extract_bounds_single_doc_and_emits_one_line_tool_errors() {
     let reply = mcp_fixture_call(large, false).await;
     let result = &reply["result"];
     assert_eq!(result["isError"], false, "{reply}");
-    assert!(result["content"][0]["text"].as_str().unwrap().len() <= 262_144);
-    assert_eq!(result["structuredContent"]["truncated"], true);
-    assert!(result["structuredContent"]["next_offset"].as_u64().unwrap() > 0);
+    assert!(page_text(result).len() <= 262_144);
+    assert_eq!(page_meta(result)["truncated"], true);
+    assert!(page_meta(result)["next_offset"].as_u64().unwrap() > 0);
 
     let unsupported = extract(json!({"content":"some input","content_type":"image/png"}));
     let reply = mcp_fixture_call(unsupported, false).await;

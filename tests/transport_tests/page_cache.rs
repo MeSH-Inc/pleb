@@ -1782,7 +1782,7 @@ async fn unverified_cli_entry_replays_only_in_ordinary_mcp_single() {
     cross_policy_replay(false).await;
 }
 async fn cross_policy_replay(verified: bool) {
-    use crate::common::{initialize_request, send_rpc};
+    use crate::common::{initialize_request, page_meta, page_text, page_texts, send_rpc};
     use pleb::policy::page_cache::{now_unix_secs, PageCacheKey, PageCacheStoreInput};
     use serde_json::json;
     use tokio::io::BufReader;
@@ -1904,12 +1904,11 @@ async fn cross_policy_replay(verified: bool) {
             "jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"pleb_fetch","arguments":args}
         })).await;
         let is_batch = args.get("urls").is_some();
-        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
-        let structured = &reply["result"]["structuredContent"];
-        let entry = if is_batch {
-            &structured["items"][0]
+        let structured = page_meta(&reply["result"]);
+        let (entry, text) = if is_batch {
+            (&structured["items"][0], page_texts(&reply["result"])[0])
         } else {
-            structured
+            (&structured, page_text(&reply["result"]))
         };
         if !verified && is_batch {
             assert!(
@@ -1937,7 +1936,7 @@ async fn cross_policy_replay(verified: bool) {
                 .unwrap()
                 .extend(projection.as_object().unwrap().clone());
             let reply=send_rpc(&mut input,&mut output,&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pleb_fetch","arguments":args}})).await;
-            let entry = &reply["result"]["structuredContent"]["items"][0];
+            let entry = &page_meta(&reply["result"])["items"][0];
             assert!(
                 entry["truncated"] == true && entry.get("next_offset").is_none(),
                 "{reply}"

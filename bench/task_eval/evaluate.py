@@ -363,16 +363,46 @@ def run_pleb_mcp_fetch(
             diagnostics.seek(0)
             visible = output or diagnostics.read().decode("utf-8", errors="replace")
             return proc.returncode or 1, response.get("error", {}), visible, elapsed_ms
-        text = result["content"][0]["text"]
+        visible = mcp_client_view(result)
         if result.get("isError") is True:
             # MCP errors are typed by `kind` in structuredContent and carry no exit code.
-            error = result.get("structuredContent") or json_object(text)
-            visible = text + (compact_json(error) if result.get("structuredContent") else "")
+            error = result.get("structuredContent") or json_object(result["content"][0]["text"])
             return error.get("exit_code", 1), error, visible, elapsed_ms
-        metadata = result["structuredContent"]
-        visible = text + compact_json(metadata)
-        evidence_text = text if "requests" in arguments else text.partition("\n\n")[2]
-        return 0, {**metadata, "text": evidence_text}, visible, elapsed_ms
+        metadata, pages = mcp_pages(result)
+        return 0, {**metadata, "text": "\n\n".join(pages), "page_texts": pages}, visible, elapsed_ms
+
+
+def mcp_client_view(result: dict[str, Any]) -> str:
+    """Return what Claude Code and Codex give the model for one tool result.
+
+    Both drop every text block when `structuredContent` is present.
+    """
+    if result.get("structuredContent") is not None:
+        return compact_json(result["structuredContent"])
+    return "\n\n".join(block["text"] for block in result["content"])
+
+
+def mcp_pages(result: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Split a page result into its metadata and its page texts.
+
+    A batch or crawl returns one text per metadata entry, without the `[n/total] url`
+    label. An entry without a text block gets an empty string.
+    """
+    if "structuredContent" in result:
+        raise ValueError("a page result must not carry structuredContent")
+    head, *blocks = [block["text"] for block in result["content"]]
+    metadata = json.loads(head)
+    rows = metadata.get("items", metadata.get("pages"))
+    if rows is None:
+        return metadata, blocks or [""]
+    texts = [""] * len(rows)
+    for block in blocks:
+        label, _, text = block.partition("\n\n")
+        match = re.match(r"\[(\d+)/(\d+)\] ", label)
+        if not match or int(match[2]) != len(rows) or texts[int(match[1]) - 1]:
+            raise ValueError(f"unexpected page label: {label!r}")
+        texts[int(match[1]) - 1] = text
+    return metadata, texts
 
 
 def acquisition_fields(item: dict[str, Any], challenge_classified: bool = False) -> dict[str, Any]:
@@ -714,20 +744,8 @@ def fetch_http_text(
 
 def mcp_batch_items(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
     items = payload.get("items", [])
-    remaining = payload.get("text", "").encode("utf-8")
-    by_url = {}
-    for item in items:
-        url = item["url"]
-        if item.get("ok") is True and item.get("content_bytes", 0) > 0:
-            header = f"\n\n---\n## [{item['index'] + 1}/{len(items)}] {url}\n".encode("utf-8")
-            _, separator, section = remaining.partition(header)
-            _, body_separator, body = section.partition(b"\n\n")
-            if separator and body_separator:
-                length = item["content_bytes"]
-                item = {**item, "content": body[:length].decode("utf-8")}
-                remaining = body[length:]
-        by_url[url] = item
-    return by_url
+    texts = payload.get("page_texts", [])
+    return {item["url"]: {**item, "content": text} for item, text in zip(items, texts, strict=True)}
 
 
 def live_pleb_row(

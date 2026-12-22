@@ -149,7 +149,8 @@ assert set(by_id.keys()) == {1, 2, 3, 4}
 assert by_id[1][1]["result"]["protocolVersion"] == "2025-11-25"
 assert len(by_id[2][0]) < 12288 and len(by_id[2][1]["result"]["tools"]) == 7
 assert by_id[3][1]["result"]["isError"] is False
-assert f"Soak Test /mcp-{seq}" in by_id[3][1]["result"]["content"][0]["text"]
+assert "structuredContent" not in by_id[3][1]["result"]
+assert f"Soak Test /mcp-{seq}" in by_id[3][1]["result"]["content"][1]["text"]
 assert by_id[4][1]["result"]["isError"] is False
 assert by_id[4][1]["result"]["structuredContent"]["daemon"]["pid"] == int(sys.argv[5])
 PY

@@ -7,9 +7,10 @@ use std::time::Instant;
 use super::explore::fitting_item_count;
 use super::plan::{ExtractInputArguments, FetchToolPlan};
 use super::{
-    clamp_meta_field, json_line_len, lean_document_metadata, tool_error, tool_error_from_fetch,
-    tool_paired, tool_success, wire_url, RpcError, WireBudget, MAX_MCP_BATCH_RESPONSE_BYTES,
-    MAX_MCP_DOCUMENT_OUTPUT_BYTES, MAX_MCP_INLINE_EXTRACT_BYTES, MAX_MCP_SINGLE_STRUCTURED_BYTES,
+    clamp_meta_field, json_line_len, labeled_page, lean_document_metadata, tool_error,
+    tool_error_from_fetch, tool_pages, tool_success, wire_url, RpcError, WireBudget,
+    MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_DOCUMENT_OUTPUT_BYTES, MAX_MCP_INLINE_EXTRACT_BYTES,
+    MAX_MCP_SINGLE_STRUCTURED_BYTES,
 };
 use crate::arguments::extract::ExtractPlan;
 use crate::arguments::fetch::FetchPlan;
@@ -140,7 +141,7 @@ pub(super) async fn call_fetch(
                 } else {
                     res.content
                 };
-                return Ok(tool_success(body, Some(bounded)));
+                return Ok(tool_pages(&bounded, vec![body]));
             }
             let mut lines = Vec::new();
             if let Some(title) = res.title.as_deref() {
@@ -238,11 +239,21 @@ pub(super) fn set_omission(object: &mut Value, key: &str, count: usize) {
     set_optional(object, key, (count > 0).then_some(count));
 }
 
-struct ByteCounter(usize);
+/// Counts serialized bytes. `embedded` counts them as they travel inside a JSON string, where
+/// compact JSON needs one more byte for each quote and backslash.
+struct ByteCounter {
+    bytes: usize,
+    embedded: bool,
+}
 
 impl std::io::Write for ByteCounter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
+        let escapes = if self.embedded {
+            buf.iter().filter(|b| matches!(b, b'"' | b'\\')).count()
+        } else {
+            0
+        };
+        self.bytes = self.bytes.saturating_add(buf.len() + escapes);
         Ok(buf.len())
     }
 
@@ -252,8 +263,12 @@ impl std::io::Write for ByteCounter {
 }
 
 fn serialized_json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
-    let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.0)
+    counted_json_len(value, false)
+}
+
+fn counted_json_len<T: serde::Serialize + ?Sized>(value: &T, embedded: bool) -> usize {
+    let mut counter = ByteCounter { bytes: 0, embedded };
+    serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.bytes)
 }
 
 pub(super) fn serialized_envelope_len(id: &Value, result: &Value) -> usize {
@@ -283,21 +298,23 @@ fn decimal_digits(mut value: usize) -> usize {
 /// Discovery arrays (`resources`, `ui_gates`) separated from fixed metadata
 /// fields along with precomputed compact-JSON byte prefix lengths so binary-search
 /// fitting never clones multi-thousand-entry arrays on probe iterations.
+/// `embedded` measures them inside the metadata text block of a page result.
 struct ItemDiscoveries {
+    embedded: bool,
     entries: [Vec<Value>; DISCOVERY_FIELDS.len()],
     prefix_bytes: [Vec<usize>; DISCOVERY_FIELDS.len()],
     total: usize,
 }
 
 impl ItemDiscoveries {
-    fn from_arrays(entries: [Vec<Value>; DISCOVERY_FIELDS.len()]) -> Self {
+    fn from_arrays(entries: [Vec<Value>; DISCOVERY_FIELDS.len()], embedded: bool) -> Self {
         let total = entries.iter().map(Vec::len).sum();
         let prefix_bytes = std::array::from_fn(|idx| {
             let mut prefix = Vec::with_capacity(entries[idx].len() + 1);
             prefix.push(0);
             let mut running = 0usize;
             for (i, entry) in entries[idx].iter().enumerate() {
-                let len = serialized_json_len(entry);
+                let len = counted_json_len(entry, embedded);
                 running = running
                     .saturating_add(len)
                     .saturating_add(usize::from(i > 0));
@@ -306,6 +323,7 @@ impl ItemDiscoveries {
             prefix
         });
         Self {
+            embedded,
             entries,
             prefix_bytes,
             total,
@@ -322,12 +340,13 @@ impl ItemDiscoveries {
                 _ => Vec::new(),
             }
         });
-        Self::from_arrays(entries)
+        Self::from_arrays(entries, false)
     }
 
     fn delta_bytes(&self, remaining: &mut usize) -> (usize, bool) {
         let mut delta = 0usize;
         let mut any_omitted = false;
+        let key_escapes = if self.embedded { 2 } else { 0 };
         for (idx, &(field, omission)) in DISCOVERY_FIELDS.iter().enumerate() {
             let len = self.entries[idx].len();
             let retained = len.min(*remaining);
@@ -335,12 +354,15 @@ impl ItemDiscoveries {
             *remaining -= retained;
             if retained > 0 {
                 // Compact JSON key-value added to a non-empty object: `,"<field>":[<items>]`
-                delta = delta.saturating_add(6 + field.len() + self.prefix_bytes[idx][retained]);
+                delta = delta.saturating_add(
+                    6 + key_escapes + field.len() + self.prefix_bytes[idx][retained],
+                );
             }
             if omitted > 0 {
                 any_omitted = true;
                 // Compact JSON key-value added to a non-empty object: `,"<omission>":<digits>`
-                delta = delta.saturating_add(4 + omission.len() + decimal_digits(omitted));
+                delta = delta
+                    .saturating_add(4 + key_escapes + omission.len() + decimal_digits(omitted));
             }
         }
         (delta, any_omitted)
@@ -639,6 +661,28 @@ pub(super) fn preflight_mcp_batch<'a>(
     fit_mcp_batch_output(budget, &items, false, true, None).map(|_| ())
 }
 
+/// Batch reply before serialization, so fitting can still add discovery arrays to the metadata.
+enum BatchReply {
+    Pages(Value, Vec<String>),
+    Text(String),
+}
+
+impl BatchReply {
+    fn into_result(self) -> Value {
+        match self {
+            Self::Pages(metadata, pages) => tool_pages(&metadata, pages),
+            Self::Text(text) => tool_success(text, None),
+        }
+    }
+
+    fn wire_len(&self, budget: WireBudget<'_>) -> usize {
+        budget.response_len(&match self {
+            Self::Pages(metadata, pages) => tool_pages(metadata, pages.clone()),
+            Self::Text(text) => tool_success(text.clone(), None),
+        })
+    }
+}
+
 pub(super) fn format_mcp_batch_output(
     budget: WireBudget<'_>,
     items: Vec<(BatchItemResult, Option<usize>)>,
@@ -738,10 +782,13 @@ pub(super) fn fit_mcp_batch_output(
                     set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
                     set_optional(&mut metadata, "focus_section", item.focus_section.as_ref());
                     set_optional(&mut metadata, "find_result", item.find_result.as_ref());
-                    let discoveries = ItemDiscoveries::from_arrays([
-                        value_array(json!(item.resources)),
-                        value_array(json!(item.ui_gates)),
-                    ]);
+                    let discoveries = ItemDiscoveries::from_arrays(
+                        [
+                            value_array(json!(item.resources)),
+                            value_array(json!(item.ui_gates)),
+                        ],
+                        true,
+                    );
                     (metadata, Some(discoveries))
                 }
                 BatchItemResult::Failure(item) => (json!(item), None),
@@ -790,11 +837,7 @@ pub(super) fn fit_mcp_batch_output(
         } else {
             format!("Batch Results: {total} URL(s)")
         };
-        let mut paired_bodies = if budget.structured {
-            Vec::with_capacity(total)
-        } else {
-            Vec::new()
-        };
+        let mut pages = Vec::new();
         let mut retained = Vec::with_capacity(metadata.len());
         let mut truncated = force_truncated;
         for (index, ((item, item_max_bytes), body)) in items.iter().zip(&bodies).enumerate() {
@@ -858,7 +901,9 @@ pub(super) fn fit_mcp_batch_output(
                             let trimmed_find = trim_find_result_value(machine, find_trim);
                             truncated |= machine.get("omitted_headers").is_some() || trimmed_find;
                         }
-                        paired_bodies.push(cut.map(|c| c.text).unwrap_or_default());
+                        if let Some(cut) = cut {
+                            pages.push(labeled_page(ordinal, total, &item.url, &cut.text));
+                        }
                     } else {
                         let _ = write!(
                             text,
@@ -912,7 +957,6 @@ pub(super) fn fit_mcp_batch_output(
                                 }
                             }
                         }
-                        paired_bodies.push(String::new());
                     } else {
                         let _ = write!(
                             text,
@@ -950,18 +994,18 @@ pub(super) fn fit_mcp_batch_output(
                     map.insert(k.clone(), v.clone());
                 }
             }
-            tool_paired(paired_bodies, envelope)
+            BatchReply::Pages(envelope, pages)
         } else {
-            tool_success(text, None)
+            BatchReply::Text(text)
         }
     };
-    let apply_discoveries = |mut response: Value,
+    let apply_discoveries = |mut reply: BatchReply,
                              mut remaining: usize,
                              item_discoveries: Vec<Option<ItemDiscoveries>>|
      -> Value {
-        if budget.structured {
+        if let BatchReply::Pages(envelope, _) = &mut reply {
             let mut any_omitted = false;
-            if let Some(items_arr) = response["structuredContent"]["items"].as_array_mut() {
+            if let Some(items_arr) = envelope["items"].as_array_mut() {
                 for (machine, disc) in items_arr.iter_mut().zip(item_discoveries) {
                     if let Some(disc) = disc {
                         any_omitted |= disc.apply_owned(machine, &mut remaining);
@@ -969,12 +1013,12 @@ pub(super) fn fit_mcp_batch_output(
                 }
             }
             if any_omitted {
-                response["structuredContent"]["truncated"] = json!(true);
+                envelope["truncated"] = json!(true);
             }
         }
-        response
+        reply.into_result()
     };
-    let finalize = |base: Value,
+    let finalize = |base: BatchReply,
                     expected_base_len: Option<usize>,
                     disc_count: usize,
                     item_discoveries: Vec<Option<ItemDiscoveries>>| {
@@ -1001,7 +1045,7 @@ pub(super) fn fit_mcp_batch_output(
         .unwrap_or(0);
     let (full_disc_delta, _) = batch_discovery_delta(&item_discoveries, discoveries);
     let full_base = assemble_base(maximum, false, true, FindTrim::Full);
-    let full_base_len = serialized_envelope_len(budget.id, &full_base);
+    let full_base_len = full_base.wire_len(budget);
     if full_base_len.saturating_add(full_disc_delta) <= MAX_MCP_BATCH_RESPONSE_BYTES {
         return finalize(
             full_base,
@@ -1011,23 +1055,22 @@ pub(super) fn fit_mcp_batch_output(
         );
     }
     let zero_body_base = assemble_base(0, false, true, FindTrim::Full);
-    let zero_body_len = serialized_envelope_len(budget.id, &zero_body_base);
+    let zero_body_len = zero_body_base.wire_len(budget);
     if zero_body_len.saturating_add(full_disc_delta) <= MAX_MCP_BATCH_RESPONSE_BYTES {
         let best_cap = fitting_item_count(maximum, |cap| {
             let candidate = assemble_base(cap, false, true, FindTrim::Full);
-            serialized_envelope_len(budget.id, &candidate).saturating_add(full_disc_delta)
+            candidate.wire_len(budget).saturating_add(full_disc_delta)
                 <= MAX_MCP_BATCH_RESPONSE_BYTES
         });
         let base = assemble_base(best_cap, false, true, FindTrim::Full);
-        let base_len = serialized_envelope_len(budget.id, &base);
+        let base_len = base.wire_len(budget);
         return finalize(base, Some(base_len), discoveries, item_discoveries);
     }
-    let zero_body_trunc_len = if budget.structured
-        && zero_body_base["structuredContent"]["truncated"] != Value::Bool(true)
-    {
-        serialized_envelope_len(budget.id, &assemble_base(0, true, true, FindTrim::Full))
-    } else {
-        zero_body_len
+    let zero_body_trunc_len = match &zero_body_base {
+        BatchReply::Pages(envelope, _) if envelope["truncated"] != true => {
+            assemble_base(0, true, true, FindTrim::Full).wire_len(budget)
+        }
+        _ => zero_body_len,
     };
     let (zero_disc_delta, zero_any_omitted) = batch_discovery_delta(&item_discoveries, 0);
     let zero_body_base_for = |any_omitted: bool| {
@@ -1059,16 +1102,16 @@ pub(super) fn fit_mcp_batch_output(
         FindTrim::DropMatches,
     ] {
         let base = assemble_base(0, zero_any_omitted, false, find_trim);
-        let base_len = serialized_envelope_len(budget.id, &base);
+        let base_len = base.wire_len(budget);
         if base_len.saturating_add(zero_disc_delta) <= MAX_MCP_BATCH_RESPONSE_BYTES {
             if maximum > 0 {
                 let best_cap = fitting_item_count(maximum, |cap| {
                     let candidate = assemble_base(cap, zero_any_omitted, false, find_trim);
-                    serialized_envelope_len(budget.id, &candidate).saturating_add(zero_disc_delta)
+                    candidate.wire_len(budget).saturating_add(zero_disc_delta)
                         <= MAX_MCP_BATCH_RESPONSE_BYTES
                 });
                 let chosen = assemble_base(best_cap, zero_any_omitted, false, find_trim);
-                let chosen_len = serialized_envelope_len(budget.id, &chosen);
+                let chosen_len = chosen.wire_len(budget);
                 return finalize(chosen, Some(chosen_len), 0, item_discoveries);
             }
             return finalize(base, Some(base_len), 0, item_discoveries);
@@ -1310,7 +1353,7 @@ pub(super) async fn call_extract(
         } else {
             doc.content
         };
-        return Ok(tool_success(body, Some(bounded)));
+        return Ok(tool_pages(&bounded, vec![body]));
     }
     let mut lines = Vec::new();
     if let Some(title) = doc.title.as_deref() {
@@ -1638,6 +1681,7 @@ fn read_confined_artifact_bytes_and_type(
 
 #[cfg(test)]
 mod tests {
+    use super::super::wire_tests::split_pages;
     use super::*;
     use crate::extract::{FindMatch, FindResult};
 
@@ -1703,11 +1747,12 @@ mod tests {
             true,
         )
         .unwrap();
+        let (metadata, blocks) = split_pages(&uncut);
         assert_eq!(
-            uncut["content"][0]["text"],
-            "Full expanded body with exact needle hit."
+            blocks,
+            ["[1/1] https://example.org/docs\n\nFull expanded body with exact needle hit."]
         );
-        let item_find = &uncut["structuredContent"]["items"][0]["find_result"];
+        let item_find = &metadata["items"][0]["find_result"];
         assert_eq!(item_find["total_matches"], 1);
         assert_eq!(item_find["expanded"], true);
         assert_eq!(item_find["complete"], true);
@@ -1718,11 +1763,9 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(
-            cut["structuredContent"]["items"][0]["find_result"]["expanded"],
-            false
-        );
-        assert_eq!(cut["structuredContent"]["items"][0]["truncated"], true);
+        let (metadata, _) = split_pages(&cut);
+        assert_eq!(metadata["items"][0]["find_result"]["expanded"], false);
+        assert_eq!(metadata["items"][0]["truncated"], true);
 
         // Legacy protocol keeps prose headers including the Find cue.
         let legacy_budget = WireBudget {
@@ -1835,9 +1878,10 @@ mod tests {
             structured: true,
         };
         let out = format_mcp_batch_output(budget, vec![(make_item(false), None)], true).unwrap();
-        let item = &out["structuredContent"]["items"][0];
+        let (metadata, blocks) = split_pages(&out);
+        let item = &metadata["items"][0];
         assert_eq!(item["truncated"], true);
-        let text = out["content"][0]["text"].as_str().unwrap();
+        let (_, text) = blocks[0].split_once("\n\n").unwrap();
         let kept_bytes = text.len();
         assert!(kept_bytes > 0 && kept_bytes < doc.content.len());
         let matched_boundary = ends
@@ -1854,9 +1898,9 @@ mod tests {
         // Projected feed item suppresses next_offset even when aligned on feed_ends.
         let projected_out =
             format_mcp_batch_output(budget, vec![(make_item(true), None)], true).unwrap();
-        let proj_item = &projected_out["structuredContent"]["items"][0];
-        assert!(proj_item.get("next_offset").is_none());
-        let proj_kept = projected_out["content"][0]["text"].as_str().unwrap().len();
+        let (metadata, blocks) = split_pages(&projected_out);
+        assert!(metadata["items"][0].get("next_offset").is_none());
+        let proj_kept = blocks[0].split_once("\n\n").unwrap().1.len();
         assert!(ends.iter().any(|b| b.end == proj_kept));
     }
 
@@ -1986,7 +2030,8 @@ mod tests {
         };
         let batch_out = format_mcp_batch_output(budget, batch_items, true)
             .expect("batch MCP with >256 KiB of find_result.matches[].section must trim cleanly");
-        let batch_find = &batch_out["structuredContent"]["items"][0]["find_result"];
+        let (metadata, blocks) = split_pages(&batch_out);
+        let batch_find = &metadata["items"][0]["find_result"];
         assert_eq!(batch_find["digest"], digest);
         assert_eq!(batch_find["total_matches"], 1);
         assert!(batch_find["matches"][0].get("section").is_none());
@@ -1995,10 +2040,8 @@ mod tests {
             "needle hit in huge section"
         );
         // After dropping oversized sections frees wire budget, batch body content is delivered.
-        assert_eq!(
-            batch_out["content"][0]["text"],
-            "needle hit in huge section"
-        );
+        assert_eq!(blocks.len(), 4);
+        assert!(blocks[0].ends_with("\n\nneedle hit in huge section"));
     }
 
     #[tokio::test]
@@ -2041,12 +2084,13 @@ mod tests {
             unreachable!()
         };
         let result = call_extract(&ctx, true, input, plan).await.unwrap();
-        let text = result["content"][0]["text"].as_str().unwrap();
+        let (metadata, blocks) = split_pages(&result);
+        let text = blocks[0];
         assert!(
             text.contains("Café") && !text.contains("CafÃ©"),
             "inline UTF-8 MCP content must not be double-decoded: {text}"
         );
-        let find = &result["structuredContent"]["find_result"];
+        let find = &metadata["find_result"];
         assert_eq!(find["total_matches"], 1);
         assert_eq!(find["certified_absent"], false);
 
@@ -2136,8 +2180,9 @@ mod tests {
         let batch_out = format_mcp_batch_output(budget, batch_items, true)
             .expect("batch with 2,400 resources must fit cleanly");
         assert!(budget.fits(&batch_out));
-        assert_eq!(batch_out["structuredContent"]["truncated"], true);
-        let items_arr = batch_out["structuredContent"]["items"].as_array().unwrap();
+        let (metadata, _) = split_pages(&batch_out);
+        assert_eq!(metadata["truncated"], true);
+        let items_arr = metadata["items"].as_array().unwrap();
         let mut total_retained = 0usize;
         let mut total_omitted = 0usize;
         for entry in items_arr {
@@ -2158,5 +2203,9 @@ mod tests {
         }
         assert!(total_retained > 0 && total_retained < 2_400);
         assert_eq!(total_retained + total_omitted, 2_400);
+        // The fit counts metadata as escaped text, so it fills the wire budget to within one
+        // descriptor instead of overshooting it or stopping early.
+        let slack = super::super::MAX_MCP_BATCH_RESPONSE_BYTES - budget.response_len(&batch_out);
+        assert!(slack < 400, "{slack} bytes unused");
     }
 }

@@ -18,8 +18,12 @@ def compact(value):
 def record(tool, args, response, size, elapsed):
     error = response.get("error", {})
     result = response.get("result", {})
-    meta = result.get("structuredContent", {})
-    text = "\n".join(part.get("text", "") for part in result.get("content", []))
+    blocks = [part.get("text", "") for part in result.get("content", [])]
+    text = "\n".join(blocks)
+    # Page results carry their metadata as JSON in the first text block.
+    meta = result.get("structuredContent")
+    if meta is None:
+        meta = json.loads(blocks[0]) if blocks and blocks[0].startswith("{") else {}
     urls = args.get("urls") or [it.get("url") for it in args.get("requests", [])]
     urls = [sanitize_url(u) for u in [args.get("url"), *urls] if isinstance(u, str)]
     flags = []

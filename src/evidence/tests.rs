@@ -1000,9 +1000,10 @@ fn long_markdown_headings_produce_bounded_readable_citation_metadata() {
         };
         let read = ops::read_evidence_citation(state.path(), &citation, 0, Some(32), true).unwrap();
         let result = crate::mcp::fit_structured_evidence_read_for_test(read).unwrap();
-        let metadata = &result["structuredContent"];
+        let header = result["content"][0]["text"].as_str().unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(header).unwrap();
         assert_eq!(metadata["citation"], citation.to_string());
-        assert!(serde_json::to_vec(metadata).unwrap().len() <= 65_536);
+        assert!(header.len() <= 65_536);
     }
 }
 

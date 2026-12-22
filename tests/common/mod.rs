@@ -474,3 +474,65 @@ pub async fn mcp_fixture_protocol(call: Value, loopback: bool, protocol: &str) -
     handle.await.unwrap().unwrap();
     reply
 }
+
+/// Metadata of a page result, read from the first text block.
+///
+/// Panics when `structuredContent` is present: clients then hide every text block, page text
+/// included, so a page result must never carry it.
+pub fn page_meta(result: &Value) -> Value {
+    assert!(
+        result.get("structuredContent").is_none(),
+        "clients would show only structuredContent and drop the page text: {result}"
+    );
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap())
+        .unwrap_or_else(|error| panic!("first block is not metadata JSON ({error}): {result}"))
+}
+
+/// Text of a single-page result, or an empty string when the page has no text block.
+pub fn page_text(result: &Value) -> &str {
+    page_meta(result);
+    result["content"][1]["text"].as_str().unwrap_or_default()
+}
+
+/// Page texts of a multi-page result in metadata order, without their `[n/total] url` labels.
+/// An entry without a block yields an empty string.
+pub fn page_texts(result: &Value) -> Vec<&str> {
+    let meta = page_meta(result);
+    let entries = ["items", "pages"]
+        .iter()
+        .find_map(|key| meta[key].as_array())
+        .unwrap_or_else(|| panic!("not a multi-page result: {result}"));
+    let mut texts = vec![""; entries.len()];
+    for block in &result["content"].as_array().unwrap()[1..] {
+        let (label, text) = block["text"].as_str().unwrap().split_once("\n\n").unwrap();
+        let (position, url) = label
+            .strip_prefix('[')
+            .and_then(|label| label.split_once("] "))
+            .unwrap_or_else(|| panic!("page block has no label: {label}"));
+        let (ordinal, total) = position.split_once('/').unwrap();
+        assert_eq!(total, entries.len().to_string(), "{label}");
+        let index = ordinal.parse::<usize>().unwrap() - 1;
+        let expected = entries[index]["url"].as_str().unwrap();
+        assert!(
+            expected.starts_with(url.trim_end_matches('…')),
+            "{label} is not {expected}"
+        );
+        assert!(!text.is_empty() && texts[index].is_empty(), "{label}");
+        texts[index] = text;
+    }
+    texts
+}
+
+/// What Claude Code and Codex put in front of the model: `structuredContent` alone when the
+/// result has it, otherwise every text block.
+pub fn client_view(result: &Value) -> String {
+    match result.get("structuredContent") {
+        Some(structured) => structured.to_string(),
+        None => result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["text"].as_str().unwrap())
+            .collect(),
+    }
+}
