@@ -4892,7 +4892,14 @@ fn mcp_server_switches_to_a_binary_replaced_in_place() {
     let next = bin_dir.path().join("pleb.next");
     std::fs::copy(env!("CARGO_BIN_EXE_pleb"), &next).unwrap();
     std::fs::rename(&next, &live).unwrap();
-    assert!(is_outdated(child.id()), "doctor must see the old image");
+    // An emulator such as Rosetta or qemu hides which binary the process runs.
+    let emulated = std::fs::read_link(format!("/proc/{}/exe", child.id()))
+        .is_ok_and(|exe| !exe.to_string_lossy().contains("/pleb"));
+    assert_eq!(
+        is_outdated(child.id()),
+        !emulated,
+        "doctor must see the old image"
+    );
 
     assert_mcp_switches_binary(&mut child, stdin, &mut lines, dir.path());
 }

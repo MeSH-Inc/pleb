@@ -188,6 +188,10 @@ mod platform {
             Some(original) => PathBuf::from(original),
             None => target,
         };
+        // Under emulation the link names the emulator, which says nothing about pleb's binary.
+        if !path.file_name()?.to_str()?.starts_with("pleb") {
+            return None;
+        }
         Some((path, stat_identity(Path::new(&link))?))
     }
 }
