@@ -6,10 +6,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
-### Fixed
-
-- **License notices for bundled Cronet code**: `THIRD_PARTY_NOTICES.md` now lists every component inside the Cronet library with its full license text and source link, including BoringSSL, Abseil, Perfetto and NSPR. The SBOM no longer labels the whole library BSD-3-Clause.
-
 ## [1.0.0-rc.14] - 2026-12-22
 
 The fourteenth release candidate makes page text visible to agents that read over MCP, and keeps them connected to pleb through an upgrade. A running `pleb mcp` now switches to the new binary by itself.
@@ -31,6 +27,8 @@ The fourteenth release candidate makes page text visible to agents that read ove
 - **Stale Cursor skill copies are reported**: `pleb status`, `pleb doctor` and `pleb skill install` now cover an existing `~/.cursor/skills/pleb`. Install does not create one, because Cursor reads `~/.agents/skills`.
 - **Commands no longer crash when a reader stops early**: `pleb status | head -1` and other printing commands panicked with "Broken pipe". They now finish their work and keep their usual exit code.
 - **MCP servers survive an upgrade**: a running `pleb mcp` used to fail every fetch and search with "running pleb binary was replaced on disk" until its host was restarted. It now switches to the new binary before the next call. Calls that arrive while others are running wait up to 20 seconds for them to finish. The host keeps its connection, no call is lost, and the server sends `notifications/tools/list_changed` so the host reloads the tool schemas. If the new binary does not start, the old one keeps running. Each switch is logged on stderr. Servers started by `1.0.0-rc.13` or older still need one restart.
+- **License notices for bundled Cronet code**: `THIRD_PARTY_NOTICES.md` now lists every component inside the Cronet library with its full license text and source link, including BoringSSL, Abseil, Perfetto and NSPR. The SBOM no longer labels the whole library BSD-3-Clause.
+- **License notices for Rust code and embedded data**: the notices now include the license text of every crate in `Cargo.lock`, the Rust standard library, the English hyphenation patterns and the Adobe CMaps.
 
 ## [1.0.0-rc.13] - 2026-12-22
 

@@ -422,32 +422,33 @@ fn binary_only_library_boundary_is_preserved() {
         );
     }
     let notices = std::fs::read_to_string(root.join("THIRD_PARTY_NOTICES.md")).unwrap();
-    for direct_crate in [
-        "anyhow",
-        "base64",
-        "clap",
-        "flate2",
-        "hayro-cmap",
-        "hayro-syntax",
-        "html5ever",
-        "hypher",
-        "idna",
-        "ring",
-        "rustls",
-        "schemars",
-        "serde",
-        "serde_json",
-        "thiserror",
-        "tokio",
-        "tokio-rustls",
-        "unicase",
-        "url",
-    ] {
+    // `scripts/generate-crate-notices.py` writes both the crate table and the license texts.
+    let (_, crate_texts) = notices.split_once("\n## Appendix B.").unwrap();
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    let mut crates = 0;
+    for package in lock.split("[[package]]").skip(1) {
+        let field = |key: &str| {
+            package.lines().find_map(|line| {
+                line.strip_prefix(key)?
+                    .strip_prefix(" = \"")?
+                    .strip_suffix('"')
+            })
+        };
+        if field("source").is_none() {
+            continue;
+        }
+        let (name, version) = (field("name").unwrap(), field("version").unwrap());
+        crates += 1;
         assert!(
-            notices.contains(&format!("| `{direct_crate}` |")),
-            "THIRD_PARTY_NOTICES.md must list pinned Rust dependency `{direct_crate}`"
+            notices.contains(&format!("\n| `{name}` | `{version}` |"))
+                && crate_texts.contains(&format!("`{name} {version}`")),
+            "`{name} {version}` has no license notice; run scripts/generate-crate-notices.py"
         );
     }
+    assert!(
+        crates > 100,
+        "Cargo.lock parsing found only {crates} crates"
+    );
     // Each component inside the Cronet library needs a table row and its license text.
     let (tables, texts) = notices.split_once("\n## Appendix A.").unwrap();
     for (component, heading) in [

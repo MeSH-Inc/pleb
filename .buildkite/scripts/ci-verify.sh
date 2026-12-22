@@ -125,6 +125,7 @@ if ! command -v cargo-deny >/dev/null 2>&1; then
     exit 1
 fi
 cargo deny check
+python3 scripts/generate-crate-notices.py --check
 python3 scripts/generate-sbom.py --output "${WORK_TMP}/pleb.sbom.json"
 
 echo "--- :test_tube: Default pure-Rust HTTP/1.1 test suite"
