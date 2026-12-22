@@ -8,7 +8,7 @@
     "upstream_commit": "2767273ce7ab",
     "mirror_base_url": "https://github.com/MeSH-Inc/pleb/releases/download/native-cronet-154.0.8037.49",
     "upstream_base_url": "https://raw.githubusercontent.com/SagerNet/cronet-go/2767273ce7ab/lib",
-    "license": "BSD-3-Clause (Chromium) + GPLv3/MIT wrapper build provenance; see THIRD_PARTY_NOTICES.md",
+    "license": "BSD-3-Clause AND BSD-2-Clause AND Apache-2.0 AND (Apache-2.0 WITH LLVM-exception) AND NCSA AND MIT AND Zlib AND Unicode-DFS-2016 AND MPL-1.1 AND MPL-2.0 AND APSL-2.0",
     "artifacts": {
       "darwin_arm64": {
         "filename": "libcronet.a",

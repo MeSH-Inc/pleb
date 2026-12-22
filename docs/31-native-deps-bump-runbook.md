@@ -28,7 +28,7 @@ To eliminate third-party release availability risk on `SagerNet/cronet-go`:
    - `src/transport/mod.rs` (`CHROME_MAJOR`, `CHROME_FULL`)
    - `scripts/download-cronet-macos.sh` and `scripts/download-cronet-linux.sh`
    - `scripts/install-cef-mac.sh` and `scripts/install-cef-linux.sh`
-   - `THIRD_PARTY_NOTICES.md` (if Chromium/CEF notice text changed)
+   - `THIRD_PARTY_NOTICES.md`: compare every `README.chromium` in the new `SagerNet/naiveproxy` commit with the Cronet table, match new components against `ar t libcronet.a`, and refresh Appendix A. Keep the `license` expression in `data/native-deps.json` in step; the SBOM copies it.
 4. **Qualify across all Tier-1 targets**:
    - Run `cargo test --features cronet --test cef_protocol_tests` (parity test + mocked protocol tests).
    - Rebuild CEF via `pleb daemon stop || true && bash scripts/install-cef-mac.sh --force` (and Linux `install-cef-linux.sh --force` on Buildkite queues) and execute live sandbox tests (`cargo test --features cronet --test cef_protocol_tests -- --ignored`).

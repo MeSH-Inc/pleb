@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Fixed
+
+- **License notices for bundled Cronet code**: `THIRD_PARTY_NOTICES.md` now lists every component inside the Cronet library with its full license text and source link, including BoringSSL, Abseil, Perfetto and NSPR. The SBOM no longer labels the whole library BSD-3-Clause.
+
 ## [1.0.0-rc.14] - 2026-12-22
 
 The fourteenth release candidate keeps coding agents connected to pleb through an upgrade. A running `pleb mcp` now switches to the new binary by itself.

@@ -448,4 +448,43 @@ fn binary_only_library_boundary_is_preserved() {
             "THIRD_PARTY_NOTICES.md must list pinned Rust dependency `{direct_crate}`"
         );
     }
+    // Each component inside the Cronet library needs a table row and its license text.
+    let (tables, texts) = notices.split_once("\n## Appendix A.").unwrap();
+    for (component, heading) in [
+        (
+            "Chromium network stack and Cronet",
+            "Chromium network stack and Cronet",
+        ),
+        ("BoringSSL, with fiat-crypto", "fiat-crypto"),
+        ("Abseil", "Apache License 2.0"),
+        ("Perfetto", "Perfetto"),
+        ("URI Template", "Apache License 2.0"),
+        ("LLVM runtime libraries", "LLVM runtime libraries"),
+        ("QUICHE", "QUICHE"),
+        ("Protocol Buffers", "Protocol Buffers"),
+        ("Zstandard", "Zstandard"),
+        ("double-conversion", "double-conversion"),
+        ("modp_b64", "modp_b64"),
+        ("SuperFastHash", "SuperFastHash"),
+        ("Symbolize", "Symbolize"),
+        ("Linux Syscall Support", "Linux Syscall Support"),
+        ("Brotli", "Brotli"),
+        ("simdutf", "simdutf"),
+        ("CityHash", "CityHash"),
+        ("utf8_range", "utf8_range"),
+        ("zlib", "zlib"),
+        ("ICU macros", "ICU macros"),
+        ("Mozilla URL parser", "Mozilla URL parser"),
+        ("NSPR time functions", "NSPR time functions"),
+        ("Apple system headers", "Apple system headers"),
+    ] {
+        assert!(
+            tables.contains(&format!("\n| {component} |")),
+            "THIRD_PARTY_NOTICES.md must list Cronet component {component}"
+        );
+        assert!(
+            texts.contains(&format!("\n### {heading}")),
+            "THIRD_PARTY_NOTICES.md must include the license text for {component}"
+        );
+    }
 }

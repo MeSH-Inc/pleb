@@ -106,8 +106,8 @@ def main() -> int:
                 "versionInfo": cronet["chromium_version"],
                 "downloadLocation": f"{cronet['mirror_base_url']}/{art['mirror_asset']}",
                 "filesAnalyzed": False,
-                "licenseConcluded": "BSD-3-Clause",
-                "licenseDeclared": "BSD-3-Clause",
+                "licenseConcluded": cronet["license"],
+                "licenseDeclared": cronet["license"],
                 "checksums": [{"algorithm": "SHA256", "checksumValue": art["sha256"]}],
             }
         )
