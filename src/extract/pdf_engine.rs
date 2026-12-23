@@ -1,6 +1,6 @@
 use super::markdown::{FenceLine, FenceTracker};
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use hayro_cmap::{BfString, CMap, CMapName, CidFamily};
@@ -2124,7 +2124,7 @@ struct Span {
 
 type MarginKey = (i32, String);
 fn margin_lines(spans: &[Span], height: f32, page: usize) -> HashMap<MarginKey, Vec<usize>> {
-    let mut bands: HashMap<i32, Vec<usize>> = HashMap::new();
+    let mut bands: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
     for (i, s) in spans.iter().enumerate() {
         if (s.y < height * 0.09 || s.y > height * 0.91) && !s.text.trim().is_empty() {
             bands.entry((s.y / 3.).round() as i32).or_default().push(i);
@@ -2189,7 +2189,8 @@ fn margin_lines(spans: &[Span], height: f32, page: usize) -> HashMap<MarginKey, 
             band
         };
         if text.len() <= 256 {
-            lines.insert((band, text), ids);
+            // Two folios share a key: the one nearest the page edge is the running footer.
+            lines.entry((band, text)).or_insert(ids);
         }
     }
     lines
@@ -5026,6 +5027,25 @@ mod tests {
             assert_eq!(text.matches("Running header").count(), 1);
             assert!(!text.contains("Journal"));
             assert_eq!(text.contains("Unique note"), i == 3);
+        }
+    }
+
+    #[test]
+    fn of_two_page_numbers_only_the_lowest_is_a_running_footer() {
+        // Repeated because the choice once followed a hash seed.
+        for _ in 0..8 {
+            let pdf = margin_paper(3, |i| {
+                format!("BT /F1 10 Tf 60 500 Td (Body text) Tj ET\nBT /F1 10 Tf 60 45 Td ({i}) Tj ET\nBT /F1 10 Tf 480 20 Td ({i}) Tj ET\n")
+            });
+            for i in 0..3 {
+                let page = pdf.pdf.pages().get(i).unwrap();
+                let mut cache = HashMap::new();
+                let mut ex = PageTextExtractor::new(page, &mut cache);
+                ex.run_stream(page.page_stream().unwrap(), page.resources(), 0);
+                strip_margins(&mut ex.spans, 792., i, pdf.learn_margins(3));
+                let left: Vec<_> = ex.spans.iter().map(|s| (s.y, s.text.is_empty())).collect();
+                assert_eq!(left, [(500., false), (45., false), (20., true)]);
+            }
         }
     }
 

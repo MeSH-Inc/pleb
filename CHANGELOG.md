@@ -28,6 +28,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **A page that stops its own load is returned** (renderer): it used to fail as "CEF renderer unavailable".
 - **A page stuck in its own script no longer breaks later renders** (renderer): such a page kept the browser busy until the daemon stopped. Now at most one render fails before pleb starts a new browser.
 - **Render time limits follow the clock** (renderer): long limits ran a few percent over, so pleb could kill the browser before it answered.
+- **The same PDF always gives the same text**: on a page with two page numbers at the bottom, pleb removed one of them at random as the running footer. It now removes the lowest.
 
 The renderer changes need a rebuilt renderer: run `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`.
 
