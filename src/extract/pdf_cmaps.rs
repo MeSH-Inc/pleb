@@ -1,22 +1,24 @@
 use flate2::read::GzDecoder;
-use hayro_cmap::CMapName;
+use hayro_cmap::{CMap, CMapName};
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const EMBEDDED_CMAPS_GZ: &[u8] = include_bytes!("../../data/pdf_cmaps.bin.gz");
 const CMAP_COUNT: usize = 65;
 
-struct CompressedBundle {
+struct Bundle {
     data: Vec<u8>,
     entries: Vec<Range<usize>>,
 }
 
-static BUNDLE: OnceLock<CompressedBundle> = OnceLock::new();
+static BUNDLE: OnceLock<Bundle> = OnceLock::new();
 static RENDERED: [OnceLock<Vec<u8>>; CMAP_COUNT] = [const { OnceLock::new() }; CMAP_COUNT];
 
-fn bundle() -> &'static CompressedBundle {
+static PARSED: [OnceLock<Option<Arc<CMap>>>; CMAP_COUNT] = [const { OnceLock::new() }; CMAP_COUNT];
+
+fn bundle() -> &'static Bundle {
     BUNDLE.get_or_init(|| {
         let mut decoder = GzDecoder::new(EMBEDDED_CMAPS_GZ);
         let mut raw = Vec::new();
@@ -38,16 +40,11 @@ fn bundle() -> &'static CompressedBundle {
             offsets.push(off);
         }
 
-        let payload = raw[table_end..].to_vec();
-        let mut entries = Vec::with_capacity(count);
-        for pair in offsets.windows(2) {
-            entries.push(pair[0]..pair[1]);
-        }
-
-        CompressedBundle {
-            data: payload,
-            entries,
-        }
+        let entries = offsets
+            .windows(2)
+            .map(|pair| table_end + pair[0]..table_end + pair[1])
+            .collect();
+        Bundle { data: raw, entries }
     })
 }
 
@@ -132,6 +129,13 @@ pub(super) fn load_embedded(name: CMapName<'_>) -> Option<&'static [u8]> {
         decode_to_postscript(slice).expect("embedded PDF CMap entry must decode cleanly")
     });
     Some(bytes.as_slice())
+}
+
+/// An embedded CMap, parsed once for all the fonts that name it. One can take a megabyte.
+pub(super) fn parsed(name: CMapName<'_>) -> Option<Arc<CMap>> {
+    PARSED[cmap_index(name)?]
+        .get_or_init(|| CMap::parse(load_embedded(name)?, load_embedded).map(Arc::new))
+        .clone()
 }
 
 struct Cursor<'a> {
@@ -385,7 +389,7 @@ fn decode_to_postscript(data: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hayro_cmap::{BfString, CMap};
+    use hayro_cmap::BfString;
 
     const ALL_NAMES: &[CMapName<'static>] = &[
         CMapName::N83pvRksjH,

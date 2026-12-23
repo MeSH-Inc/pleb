@@ -9,6 +9,7 @@ use hayro_syntax::content::TypedIter;
 use hayro_syntax::object::dict::keys;
 use hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
 use hayro_syntax::page::{Page, Resources, Rotation};
+use hayro_syntax::xref::XRef;
 use hayro_syntax::{LoadPdfError, Pdf};
 
 const MAX_FORM_XOBJECT_DEPTH: usize = 8;
@@ -20,6 +21,19 @@ const MAX_ACROFORM_WALK_NODES: usize = 2048;
 const MAX_FIELD_TREE_DEPTH: usize = 16;
 const MAX_ANNOT_STRING_BYTES: usize = 16 * 1024;
 const MAX_MULTI_SELECT_VALUES: usize = 64;
+/// Estimated heap that interpreted pages may hold until they are formatted. Pages beyond it are
+/// interpreted again when needed.
+const MAX_RETAINED_PAGE_BYTES: usize = 64 * 1024 * 1024;
+/// hayro holds every decoded content stream until the document is dropped. A document with more
+/// than this already nears the RSS watchdog, so none of its interpreted pages are kept.
+const MAX_CONTENT_BYTES_WITH_RETAINED_PAGES: usize = 128 * 1024 * 1024;
+
+/// Appended to every document to reveal whether hayro has rebuilt its xref table, which it does
+/// on the first unreadable object and reports only to its log. The document's own table does not
+/// list this object, but a rebuilt table lists every object in the file. The brace keeps an
+/// object that was cut off at the end of the file from continuing into the marker.
+pub(super) const REPAIR_MARKER: &[u8] = b"\n}\n2147483629 0 obj 1\n";
+const REPAIR_MARKER_OBJECT: i32 = 2_147_483_629;
 
 /// Sentinel password guaranteed not to match empty-password encrypted PDFs so
 /// `Pdf::new_with_password` fails closed on every `/Encrypt` dictionary per Spec §5.2.
@@ -67,11 +81,99 @@ pub(super) struct DocumentExtras {
 pub(super) struct ReadOnlyPdf {
     pdf: Pdf,
     analysis: OnceCell<DocumentAnalysis>,
-    font_cache: RefCell<HashMap<ObjectIdentifier, Arc<FontInfo>>>,
+    font_cache: RefCell<FontCache>,
+    retained_page_bytes: usize,
+}
+
+#[derive(Default)]
+struct FontCache {
+    fonts: HashMap<FontKey, Arc<FontInfo>>,
+    cmaps: SharedParts<CMap>,
+    cid_widths: SharedParts<HashMap<u32, f32>>,
+}
+
+/// Parsed objects that many fonts may refer to, or `None` where parsing failed. The key also
+/// says whether the xref table had been rebuilt, because the same number may then name another
+/// object.
+type SharedParts<T> = HashMap<(ObjectIdentifier, bool), Option<Arc<T>>>;
+
+/// Parses the value under `key` unless a font that refers to the same object already did.
+fn shared_part<T>(
+    parts: &mut SharedParts<T>,
+    xref: &XRef,
+    dict: &Dict<'_>,
+    key: &[u8],
+    parse: impl FnOnce() -> Option<T>,
+) -> Option<Arc<T>> {
+    let Some(reference) = dict.get_ref(key) else {
+        return parse().map(Arc::new);
+    };
+    let repaired = is_repaired(xref);
+    let key = (reference.into(), repaired);
+    if let Some(part) = parts.get(&key) {
+        return part.clone();
+    }
+    let part = parse().map(Arc::new);
+    if is_repaired(xref) == repaired {
+        parts.insert(key, part.clone());
+    }
+    part
+}
+
+/// Whether hayro has rebuilt the xref table, which it does at most once.
+fn is_repaired(xref: &XRef) -> bool {
+    let marker = ObjectIdentifier::new(REPAIR_MARKER_OBJECT, 0);
+    xref.get::<Object<'_>>(marker).is_some()
+}
+
+/// Identifies a font without parsing its dictionary.
+#[derive(PartialEq, Eq, Hash)]
+enum FontKey {
+    Object(ObjectIdentifier),
+    /// A font written inside its `/Font` dictionary has no object number of its own: hayro
+    /// reports the enclosing object, which its siblings share. The address of the `/Font`
+    /// dictionary, whose bytes live as long as the document, and the name are unique.
+    Inline(*const u8, Vec<u8>),
+}
+
+/// What one run of a page's content stream produced.
+struct PageSpans {
+    spans: Vec<Span>,
+    figure_spans: Vec<Span>,
+    vertical_spans: Vec<Span>,
+    suppressed_concealed: bool,
+    inline_image: bool,
+}
+
+impl PageSpans {
+    /// Upper estimate of the heap held by these spans, and by the lines made from them.
+    fn retained_bytes(&self) -> usize {
+        use std::mem::size_of;
+        // Each span may become its own line with a one-column vector and a copy of the text.
+        // Small heap blocks take 16 bytes.
+        const PER_SPAN: usize = size_of::<TextLine>() + 16;
+        [&self.spans, &self.figure_spans, &self.vertical_spans]
+            .into_iter()
+            .map(|spans| {
+                let text: usize = spans.iter().map(|s| s.text.capacity().max(16) * 2).sum();
+                spans.capacity() * size_of::<Span>() + spans.len() * PER_SPAN + text
+            })
+            .sum()
+    }
+}
+
+/// A page that is ready to format.
+struct PreparedPage {
+    layout: PageLayout,
+    figure_spans: Vec<Span>,
+    vertical_spans: Vec<Span>,
+    suppressed_concealed: bool,
 }
 
 impl ReadOnlyPdf {
-    pub(super) fn from_bytes(bytes: Vec<u8>) -> Result<Self, PdfOpenError> {
+    pub(super) fn from_bytes(mut bytes: Vec<u8>) -> Result<Self, PdfOpenError> {
+        bytes.reserve_exact(REPAIR_MARKER.len());
+        bytes.extend_from_slice(REPAIR_MARKER);
         // Pre-check encryption via impossible non-empty password: unencrypted PDFs bypass
         // decryption immediately (`Ok(Decryptor::None)`), whereas any `/Encrypt` dictionary
         // (including empty-password PDFs) returns `LoadPdfError::Decryption`.
@@ -79,7 +181,8 @@ impl ReadOnlyPdf {
             Ok(pdf) => Ok(Self {
                 pdf,
                 analysis: OnceCell::new(),
-                font_cache: RefCell::new(HashMap::new()),
+                font_cache: RefCell::new(FontCache::default()),
+                retained_page_bytes: MAX_RETAINED_PAGE_BYTES,
             }),
             Err(LoadPdfError::Decryption(_)) => Err(PdfOpenError::Encrypted),
             Err(LoadPdfError::Invalid) => Err(PdfOpenError::ParseError),
@@ -152,6 +255,40 @@ impl ReadOnlyPdf {
         &self.analysis.get_or_init(|| self.analyze(limit)).running
     }
 
+    fn interpret(&self, page: &Page<'_>) -> PageSpans {
+        let mut fonts = self.font_cache.borrow_mut();
+        let mut ex = PageTextExtractor::new(page, self.pdf.xref(), &mut fonts);
+        if let Some(stream) = page.page_stream() {
+            ex.run_stream(stream, page.resources(), 0);
+        }
+        ex.resolve_invisible_spans();
+        PageSpans {
+            spans: ex.spans,
+            figure_spans: ex.figure_spans,
+            vertical_spans: ex.vertical_spans,
+            suppressed_concealed: ex.suppressed_concealed,
+            inline_image: ex.inline_image,
+        }
+    }
+
+    fn prepare(
+        &self,
+        page: &Page<'_>,
+        index: usize,
+        interpreted: Option<PageSpans>,
+        running: &HashSet<MarginKey>,
+    ) -> PreparedPage {
+        let mut page_spans = interpreted.unwrap_or_else(|| self.interpret(page));
+        let (width, height) = page.render_dimensions();
+        strip_margins(&mut page_spans.spans, height, index, running);
+        PreparedPage {
+            layout: layout_lines(page_spans.spans, width),
+            figure_spans: page_spans.figure_spans,
+            vertical_spans: page_spans.vertical_spans,
+            suppressed_concealed: page_spans.suppressed_concealed,
+        }
+    }
+
     fn analyze(&self, limit: usize) -> DocumentAnalysis {
         let mut counts = HashMap::new();
         let mut words = HashSet::new();
@@ -160,31 +297,43 @@ impl ReadOnlyPdf {
         let mut reset_margin = None;
         let mut openings = Vec::new();
         let mut opening = None;
-        let mut cache = self.font_cache.borrow_mut();
         let mut fence = FenceTracker::default();
+        let mut interpreted = Vec::new();
+        let mut inline_images = Vec::new();
+        let mut budget = self.retained_page_bytes;
+        let mut content_bytes = 0;
+        let repaired = is_repaired(self.pdf.xref());
         for (i, page) in self.pdf.pages().iter().take(limit).enumerate() {
-            let mut ex = PageTextExtractor::new(page, &mut cache);
-            if let Some(stream) = page.page_stream() {
-                ex.run_stream(stream, page.resources(), 0);
-            }
-            ex.resolve_invisible_spans();
-            for key in margin_lines(&ex.spans, page.render_dimensions().1, i).into_keys() {
+            let page_spans = self.interpret(page);
+            for key in margin_lines(&page_spans.spans, page.render_dimensions().1, i).into_keys() {
                 *counts.entry(key).or_insert(0usize) += 1;
             }
+            inline_images.push(page_spans.inline_image);
+            content_bytes += page.page_stream().map_or(0, <[u8]>::len);
+            if content_bytes > MAX_CONTENT_BYTES_WITH_RETAINED_PAGES {
+                budget = 0;
+                interpreted.iter_mut().for_each(|page| *page = None);
+            }
+            let left = budget.checked_sub(page_spans.retained_bytes());
+            interpreted.push(left.map(|left| {
+                budget = left;
+                page_spans
+            }));
+        }
+        if is_repaired(self.pdf.xref()) != repaired {
+            // Earlier pages may have missed objects that the rebuilt table lists.
+            interpreted.iter_mut().for_each(|page| *page = None);
         }
         let running: HashSet<_> = counts
             .into_iter()
             .filter_map(|(k, n)| (n >= 3).then_some(k))
             .collect();
-        for (i, page) in self.pdf.pages().iter().take(limit).enumerate() {
-            let mut ex = PageTextExtractor::new(page, &mut cache);
-            if let Some(stream) = page.page_stream() {
-                ex.run_stream(stream, page.resources(), 0);
-            }
-            ex.resolve_invisible_spans();
-            let (width, height) = page.render_dimensions();
-            strip_margins(&mut ex.spans, height, i, &running);
-            let layout = layout_lines(ex.spans, width);
+        let mut prepared = Vec::with_capacity(interpreted.len());
+        for (i, (page, page_spans)) in self.pdf.pages().iter().zip(interpreted).enumerate() {
+            let retain = page_spans.is_some();
+            let ready = self.prepare(page, i, page_spans, &running);
+            let layout = &ready.layout;
+            let height = page.render_dimensions().1;
             let lines = &layout.lines;
             let in_code = opening.is_some();
             openings.push(opening.clone());
@@ -195,14 +344,14 @@ impl ReadOnlyPdf {
                 !tail.is_empty(),
                 &mut opening,
             );
-            let unbroken = ex.figure_spans.is_empty() && ex.vertical_spans.is_empty();
+            let unbroken = ready.figure_spans.is_empty() && ready.vertical_spans.is_empty();
             if !tail.is_empty()
                 && !in_code
                 && unbroken
                 && !lines.is_empty()
                 && lines[0].y > height * 0.72
             {
-                if let Some(head) = prose_edge(&layout, true) {
+                if let Some(head) = prose_edge(layout, true) {
                     tail.extend_from_slice(head);
                     candidates.push((i, std::mem::take(&mut tail), reset_margin));
                 }
@@ -214,7 +363,7 @@ impl ReadOnlyPdf {
                     .last()
                     .is_some_and(|l| l.text.ends_with('-') && l.y < height * 0.28)
             {
-                if let Some(end) = prose_edge(&layout, false) {
+                if let Some(end) = prose_edge(layout, false) {
                     // A page reset must return to a measured parallel column,
                     // not simply move left by an arbitrary distance.
                     let last = &end[1];
@@ -234,6 +383,7 @@ impl ReadOnlyPdf {
                     tail.extend_from_slice(end);
                 }
             }
+            prepared.push(retain.then_some(ready));
         }
         let mut joins = HashMap::new();
         for (i, lines, reset_margin) in candidates {
@@ -283,6 +433,9 @@ impl ReadOnlyPdf {
             running,
             words,
             joins,
+            inline_images,
+            repaired: is_repaired(self.pdf.xref()),
+            prepared: RefCell::new(prepared),
         }
     }
 
@@ -303,17 +456,20 @@ impl ReadOnlyPdf {
     ) -> Result<(String, Option<String>, bool), ()> {
         let page = self.pdf.pages().get(page_idx).ok_or(())?;
         let running = self.learn_margins(self.page_count());
-        let mut font_cache = self.font_cache.borrow_mut();
-        let mut extractor = PageTextExtractor::new(page, &mut font_cache);
-        if let Some(stream) = page.page_stream() {
-            extractor.run_stream(stream, page.resources(), 0);
-        }
-        extractor.resolve_invisible_spans();
-        let suppressed_invisible = extractor.suppressed_concealed;
-        let (page_w, height) = page.render_dimensions();
-        strip_margins(&mut extractor.spans, height, page_idx, running);
         let analysis = self.analysis.get().expect("learned document margins");
-        let mut layout = layout_lines(extractor.spans, page_w);
+        let retained = analysis
+            .prepared
+            .borrow_mut()
+            .get_mut(page_idx)
+            .and_then(Option::take)
+            // Looking for images may have made hayro rebuild the xref table since.
+            .filter(|_| is_repaired(self.pdf.xref()) == analysis.repaired);
+        let PreparedPage {
+            mut layout,
+            figure_spans,
+            vertical_spans,
+            suppressed_concealed,
+        } = retained.unwrap_or_else(|| self.prepare(page, page_idx, None, running));
         if let Some(fragment) = analysis.joins.get(&page_idx) {
             if let Some(line) = layout.lines.first_mut() {
                 if let Some(rest) = line.text.strip_prefix(fragment) {
@@ -329,21 +485,20 @@ impl ReadOnlyPdf {
         }
         let (mut text, title) = format_lines(
             layout,
-            page_w,
+            page.render_dimensions().0,
             markdown,
             page_idx == 0,
             &analysis.words,
             analysis.openings.get(page_idx).and_then(Option::as_deref),
         );
         let mut fence = FenceTracker::default();
-        if markdown && (!extractor.figure_spans.is_empty() || !extractor.vertical_spans.is_empty())
-        {
+        if markdown && (!figure_spans.is_empty() || !vertical_spans.is_empty()) {
             for line in text.lines() {
                 fence.step(line);
             }
         }
         // Keep rotated labels outside the prose layout and heading hierarchy.
-        for spans in [extractor.figure_spans, extractor.vertical_spans] {
+        for spans in [figure_spans, vertical_spans] {
             let mut labels = group_region_into_lines(spans);
             retain_aligned_columns(&mut labels);
             for label in labels {
@@ -361,7 +516,7 @@ impl ReadOnlyPdf {
                 }
             }
         }
-        Ok((text, title, suppressed_invisible))
+        Ok((text, title, suppressed_concealed))
     }
 
     pub(super) fn extract_document_extras(&self, pages_to_inspect: usize) -> DocumentExtras {
@@ -532,19 +687,14 @@ impl ReadOnlyPdf {
         let Some(page) = self.pdf.pages().get(page_idx) else {
             return false;
         };
-        let mut visited_forms = HashSet::new();
-        if resources_contain_image_xobject(page.resources(), &mut visited_forms, 0) {
+        if resources_contain_image_xobject(page.resources(), &mut HashSet::new(), 0) {
             return true;
         }
-        if let Some(stream) = page.page_stream() {
-            let mut iter = TypedIter::new(stream);
-            while let Some(op) = iter.next() {
-                if matches!(op, TypedInstruction::InlineImage(_)) {
-                    return true;
-                }
-            }
+        let analyzed = self.analysis.get().map(|a| &a.inline_images);
+        match analyzed.and_then(|pages| pages.get(page_idx)) {
+            Some(&inline_image) => inline_image,
+            None => self.interpret(page).inline_image,
         }
-        false
     }
 }
 
@@ -572,7 +722,7 @@ fn decode_bounded_pdf_text(bytes: &[u8]) -> Option<String> {
 }
 
 fn resolve_field_name(
-    xref: &hayro_syntax::xref::XRef,
+    xref: &XRef,
     dict: &Dict<'_>,
     start_id: Option<ObjectIdentifier>,
 ) -> (String, bool) {
@@ -612,7 +762,7 @@ fn resolve_field_name(
 }
 
 fn resolve_field_type(
-    xref: &hayro_syntax::xref::XRef,
+    xref: &XRef,
     dict: &Dict<'_>,
     start_id: Option<ObjectIdentifier>,
 ) -> (Option<String>, bool) {
@@ -679,7 +829,7 @@ fn decode_value_object(obj: Object<'_>) -> (Option<String>, bool) {
 }
 
 fn extract_form_field(
-    xref: &hayro_syntax::xref::XRef,
+    xref: &XRef,
     dict: &Dict<'_>,
     obj_id: Option<ObjectIdentifier>,
     allow_as_fallback: bool,
@@ -742,7 +892,7 @@ fn extract_form_field(
 
 #[allow(clippy::too_many_arguments)]
 fn walk_acroform_fields(
-    xref: &hayro_syntax::xref::XRef,
+    xref: &XRef,
     fields: &Array<'_>,
     depth: usize,
     page_index_by_id: &HashMap<ObjectIdentifier, usize>,
@@ -887,7 +1037,7 @@ fn resources_contain_image_xobject(
 
 #[allow(clippy::too_many_arguments)]
 fn walk_outline_chain(
-    xref: &hayro_syntax::xref::XRef,
+    xref: &XRef,
     mut current_id: ObjectIdentifier,
     depth: usize,
     max_depth: usize,
@@ -1163,21 +1313,27 @@ enum BaseEncoding {
 
 #[derive(Clone)]
 struct FontInfo {
-    to_unicode: Option<CMap>,
-    encoding_cmap: Option<CMap>,
-    ucs2_cmap: Option<CMap>,
+    to_unicode: Option<Arc<CMap>>,
+    encoding_cmap: Option<Arc<CMap>>,
+    ucs2_cmap: Option<Arc<CMap>>,
     is_type0: bool,
     is_two_byte: bool,
     is_bold: bool,
     base_encoding: BaseEncoding,
     encoding_diffs: HashMap<u8, String>,
     simple_widths: Option<(u32, Vec<f32>)>,
-    cid_widths: HashMap<u32, f32>,
+    cid_widths: Option<Arc<HashMap<u32, f32>>>,
     default_width: f32,
 }
 
 impl FontInfo {
-    fn from_dict(dict: &Dict<'_>) -> Self {
+    fn from_dict(dict: &Dict<'_>, xref: &XRef, cache: &mut FontCache) -> Self {
+        let mut cmap = |key: &[u8]| {
+            shared_part(&mut cache.cmaps, xref, dict, key, || {
+                let bytes = dict.get::<Stream<'_>>(key)?.decoded().ok()?;
+                CMap::parse(&bytes, super::pdf_cmaps::load_embedded)
+            })
+        };
         let subtype = dict.get::<Name<'_>>(keys::SUBTYPE);
         let is_type0 = subtype.as_ref().is_some_and(|n| n.as_str() == "Type0");
 
@@ -1191,13 +1347,10 @@ impl FontInfo {
             || base_font.contains("heavy")
             || base_font.contains("semibold");
 
-        let to_unicode = dict
-            .get::<Stream<'_>>(keys::TO_UNICODE)
-            .and_then(|s| s.decoded().ok())
-            .and_then(|bytes| CMap::parse(&bytes, super::pdf_cmaps::load_embedded));
+        let to_unicode = cmap(keys::TO_UNICODE);
 
-        let mut encoding_cmap: Option<CMap> = None;
-        let mut ucs2_cmap: Option<CMap> = None;
+        let mut encoding_cmap = None;
+        let mut ucs2_cmap = None;
         let mut base_encoding = BaseEncoding::WinAnsi;
         let mut encoding_diffs = HashMap::new();
         let mut is_two_byte = is_type0;
@@ -1259,18 +1412,15 @@ impl FontInfo {
             if let Some(enc_name) = dict.get::<Name<'_>>(keys::ENCODING) {
                 let s = enc_name.as_str();
                 if s == "Identity-H" {
-                    encoding_cmap = Some(CMap::identity_h());
+                    encoding_cmap = Some(Arc::new(CMap::identity_h()));
                 } else if s == "Identity-V" {
-                    encoding_cmap = Some(CMap::identity_v());
-                } else if let Some(embedded) =
-                    super::pdf_cmaps::load_embedded(CMapName::from_bytes(enc_name.as_ref()))
-                {
-                    encoding_cmap = CMap::parse(embedded, super::pdf_cmaps::load_embedded);
+                    encoding_cmap = Some(Arc::new(CMap::identity_v()));
+                } else {
+                    let name = CMapName::from_bytes(enc_name.as_ref());
+                    encoding_cmap = super::pdf_cmaps::parsed(name);
                 }
-            } else if let Some(enc_stream) = dict.get::<Stream<'_>>(keys::ENCODING) {
-                if let Ok(bytes) = enc_stream.decoded() {
-                    encoding_cmap = CMap::parse(&bytes, super::pdf_cmaps::load_embedded);
-                }
+            } else {
+                encoding_cmap = cmap(keys::ENCODING);
             }
         } else if let Some(enc_name) = dict.get::<Name<'_>>(keys::ENCODING) {
             base_encoding = match enc_name.as_str() {
@@ -1315,7 +1465,7 @@ impl FontInfo {
         // Parse glyph advance widths (in 1/1000 text space units).
         let mut default_width = if is_type0 { 1000.0 } else { 520.0 };
         let mut simple_widths = None;
-        let mut cid_widths = HashMap::new();
+        let mut cid_widths = None;
 
         if is_type0 {
             if let Some(descendants) = dict.get::<Array<'_>>(keys::DESCENDANT_FONTS) {
@@ -1325,9 +1475,12 @@ impl FontInfo {
                             default_width = dw;
                         }
                     }
-                    if let Some(w_arr) = cid_font.get::<Array<'_>>(keys::W) {
-                        parse_cid_widths(&w_arr, &mut cid_widths);
-                    }
+                    cid_widths =
+                        shared_part(&mut cache.cid_widths, xref, &cid_font, keys::W, || {
+                            let mut widths = HashMap::new();
+                            parse_cid_widths(&cid_font.get::<Array<'_>>(keys::W)?, &mut widths);
+                            Some(widths)
+                        });
                     if to_unicode.is_none() {
                         if let Some(csi) = cid_font.get::<Dict<'_>>(keys::CIDSYSTEMINFO) {
                             if let (Some(reg), Some(ord)) = (
@@ -1335,12 +1488,7 @@ impl FontInfo {
                                 csi.get::<hayro_syntax::object::String<'_>>(b"Ordering"),
                             ) {
                                 let fam = CidFamily::from_registry_ordering(&reg, &ord);
-                                if let Some(ucs2_name) = fam.ucs2_cmap() {
-                                    if let Some(raw) = super::pdf_cmaps::load_embedded(ucs2_name) {
-                                        ucs2_cmap =
-                                            CMap::parse(raw, super::pdf_cmaps::load_embedded);
-                                    }
-                                }
+                                ucs2_cmap = fam.ucs2_cmap().and_then(super::pdf_cmaps::parsed);
                             }
                         }
                     }
@@ -1390,7 +1538,8 @@ impl FontInfo {
     fn width_for_code(&self, code: u32) -> f32 {
         if self.is_type0 {
             self.cid_widths
-                .get(&code)
+                .as_ref()
+                .and_then(|widths| widths.get(&code))
                 .copied()
                 .unwrap_or(self.default_width)
         } else if let Some((first, widths)) = &self.simple_widths {
@@ -2203,12 +2352,12 @@ struct InvisibleSpan {
 }
 
 struct PageTextExtractor<'a> {
+    xref: &'a XRef,
     state: GraphicsState,
     state_stack: Vec<GraphicsState>,
     tm: Matrix,
     tlm: Matrix,
-    font_cache: &'a mut HashMap<ObjectIdentifier, Arc<FontInfo>>,
-    inline_fonts: HashMap<String, Arc<FontInfo>>,
+    font_cache: &'a mut FontCache,
     rotation: Rotation,
     crop_x0: f32,
     crop_y0: f32,
@@ -2240,11 +2389,13 @@ struct PageTextExtractor<'a> {
     painted_rects: Vec<((f32, f32, f32, f32), bool)>,
     pending_rect: Option<(f32, f32, f32, f32)>,
     suppressed_concealed: bool,
+    /// The page's own content stream, not a form, contains an inline image.
+    inline_image: bool,
     visited_forms: HashSet<ObjectIdentifier>,
 }
 
 impl<'a> PageTextExtractor<'a> {
-    fn new(page: &Page<'_>, font_cache: &'a mut HashMap<ObjectIdentifier, Arc<FontInfo>>) -> Self {
+    fn new(page: &Page<'_>, xref: &'a XRef, font_cache: &'a mut FontCache) -> Self {
         let crop = page.intersected_crop_box();
         let (page_w, page_h) = page.base_dimensions();
         let (clip_x0, clip_y0, clip_x1, clip_y1) = if crop.width() > 0.0 && crop.height() > 0.0 {
@@ -2272,8 +2423,8 @@ impl<'a> PageTextExtractor<'a> {
             state_stack: Vec::new(),
             tm: Matrix::identity(),
             tlm: Matrix::identity(),
+            xref,
             font_cache,
-            inline_fonts: HashMap::new(),
             rotation: page.rotation(),
             crop_x0: clip_x0,
             crop_y0: clip_y0,
@@ -2292,6 +2443,7 @@ impl<'a> PageTextExtractor<'a> {
             painted_rects: Vec::new(),
             pending_rect: None,
             suppressed_concealed: false,
+            inline_image: false,
             visited_forms: HashSet::new(),
         }
     }
@@ -2555,6 +2707,32 @@ impl<'a> PageTextExtractor<'a> {
         self.tm = Matrix::translate(advance, 0.0).mul(self.tm);
     }
 
+    /// Resolves a font by name, innermost resources first, as `Resources::get_font` does.
+    /// A cached font costs no object lookup, which would reparse the header of the object
+    /// stream that holds the font.
+    fn font(&mut self, resources: &Resources<'_>, name: &Name<'_>) -> Option<Arc<FontInfo>> {
+        let mut scope = Some(resources);
+        while let Some(current) = scope {
+            let fonts = &current.fonts;
+            if fonts.contains_key(name) {
+                let key = match fonts.get_ref(name) {
+                    Some(reference) => FontKey::Object(reference.into()),
+                    None => FontKey::Inline(fonts.data().as_ptr(), name.to_vec()),
+                };
+                if let Some(cached) = self.font_cache.fonts.get(&key) {
+                    return Some(Arc::clone(cached));
+                }
+                if let Some(dict) = fonts.get::<Dict<'_>>(name) {
+                    let info = Arc::new(FontInfo::from_dict(&dict, self.xref, self.font_cache));
+                    self.font_cache.fonts.insert(key, Arc::clone(&info));
+                    return Some(info);
+                }
+            }
+            scope = current.parent();
+        }
+        None
+    }
+
     fn run_stream(&mut self, data: &[u8], resources: &Resources<'_>, depth: usize) {
         if depth > MAX_FORM_XOBJECT_DEPTH {
             return;
@@ -2711,6 +2889,7 @@ impl<'a> PageTextExtractor<'a> {
                     }
                 }
                 TypedInstruction::InlineImage(_) => {
+                    self.inline_image |= depth == 0;
                     self.record_raster_unit_square();
                 }
                 TypedInstruction::SaveState(_) => {
@@ -2763,22 +2942,7 @@ impl<'a> PageTextExtractor<'a> {
                 }
                 TypedInstruction::TextFont(tf) => {
                     self.state.font_size = tf.1.as_f32();
-                    self.state.current_font = resources.get_font(tf.0).map(|fdict| {
-                        if let Some(obj_id) = fdict.obj_id() {
-                            Arc::clone(
-                                self.font_cache
-                                    .entry(obj_id)
-                                    .or_insert_with(|| Arc::new(FontInfo::from_dict(&fdict))),
-                            )
-                        } else if let Some(cached) = self.inline_fonts.get(tf.0.as_str()) {
-                            Arc::clone(cached)
-                        } else {
-                            let info = Arc::new(FontInfo::from_dict(&fdict));
-                            self.inline_fonts
-                                .insert(tf.0.as_str().to_string(), Arc::clone(&info));
-                            info
-                        }
-                    });
+                    self.state.current_font = self.font(resources, tf.0);
                 }
                 TypedInstruction::TextLeading(tl) => {
                     self.state.leading = tl.0.as_f32();
@@ -2871,7 +3035,6 @@ impl<'a> PageTextExtractor<'a> {
                                         self.state.ctm = fm.mul(self.state.ctm);
                                     }
                                 }
-                                let saved_inline_fonts = std::mem::take(&mut self.inline_fonts);
                                 let start = self.spans.len();
                                 let vertical_start = self.vertical_spans.len();
                                 self.run_stream(&decoded, &child_res, depth + 1);
@@ -2881,7 +3044,6 @@ impl<'a> PageTextExtractor<'a> {
                                 if vertical >= 3 && vertical > self.spans.len() - start {
                                     self.figure_spans.extend(self.spans.drain(start..));
                                 }
-                                self.inline_fonts = saved_inline_fonts;
                                 if let Some(prev) = self.state_stack.pop() {
                                     self.state = prev;
                                 }
@@ -2946,6 +3108,11 @@ struct DocumentAnalysis {
     running: HashSet<MarginKey>,
     words: HashSet<String>,
     joins: HashMap<usize, String>,
+    inline_images: Vec<bool>,
+    /// Whether hayro had rebuilt the xref table when the pages were prepared.
+    repaired: bool,
+    /// Pages kept from the analysis, each taken once by `extract_page_checked`.
+    prepared: RefCell<Vec<Option<PreparedPage>>>,
 }
 
 #[derive(Clone)]
@@ -5039,8 +5206,8 @@ mod tests {
             });
             for i in 0..3 {
                 let page = pdf.pdf.pages().get(i).unwrap();
-                let mut cache = HashMap::new();
-                let mut ex = PageTextExtractor::new(page, &mut cache);
+                let mut cache = FontCache::default();
+                let mut ex = PageTextExtractor::new(page, pdf.pdf.xref(), &mut cache);
                 ex.run_stream(page.page_stream().unwrap(), page.resources(), 0);
                 strip_margins(&mut ex.spans, 792., i, pdf.learn_margins(3));
                 let left: Vec<_> = ex.spans.iter().map(|s| (s.y, s.text.is_empty())).collect();
@@ -5423,5 +5590,303 @@ mod tests {
 
         let (rot_plain, _) = rot_pdf.extract_page(0, false).expect("rotated plain page");
         assert!(rot_plain.contains("axis[i](fig_payload)"), "{rot_plain}");
+    }
+
+    /// A font whose code 0x41 reads as `letter`.
+    fn remapped_font(letter: &str) -> String {
+        format!("<< /Type /Font /Subtype /Type1 /BaseFont /Test /Encoding << /Differences [65 /{letter}] >> >>")
+    }
+
+    fn stream_object(content: &str) -> String {
+        format!(
+            "<< /Length {} >>\nstream\n{content}endstream",
+            content.len()
+        )
+    }
+
+    #[test]
+    fn inline_fonts_keep_their_own_encodings() {
+        let (alpha, beta) = (remapped_font("alpha"), remapped_font("beta"));
+        let fonts = format!("/Font << /F1 {alpha} /F2 {beta} >>");
+        let page = |resources: &str| {
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources {resources} /Contents 4 0 R >>")
+        };
+        let content = "BT /F1 12 Tf 72 720 Td (A) Tj /F2 12 Tf 0 -40 Td (A) Tj ET\n";
+        for (name, resources, extra) in [
+            (
+                "indirect fonts",
+                "<< /Font << /F1 5 0 R /F2 6 0 R >> >>",
+                vec![alpha.clone(), beta.clone()],
+            ),
+            (
+                "inline in indirect resources",
+                "5 0 R",
+                vec![format!("<< {fonts} >>")],
+            ),
+            ("inline in the page", &format!("<< {fonts} >>"), vec![]),
+        ] {
+            let mut objects = vec![
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                page(resources),
+                stream_object(content),
+            ];
+            objects.extend(extra);
+            let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).unwrap();
+            let text = pdf.extract_page(0, false).unwrap().0;
+            assert_eq!(
+                text.split_whitespace().collect::<Vec<_>>(),
+                ["α", "β"],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_form_reuses_a_font_name_without_borrowing_the_page_font() {
+        let form = |resources: &str| {
+            let content = "BT /F1 12 Tf 72 600 Td (A) Tj ET\n";
+            format!("<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] {resources} /Length {} >>\nstream\n{content}endstream", content.len())
+        };
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {} >> /XObject << /X1 5 0 R /X2 6 0 R >> >> /Contents 4 0 R >>",
+                remapped_font("alpha")
+            ),
+            stream_object("BT /F1 12 Tf 72 720 Td (A) Tj ET /X1 Do 1 0 0 1 0 -100 cm /X2 Do BT 72 400 Td (A) Tj ET\n"),
+            form(&format!("/Resources << /Font << /F1 {} >> >>", remapped_font("beta"))),
+            form(""),
+        ];
+        let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).unwrap();
+        let text = pdf.extract_page(0, false).unwrap().0;
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>(),
+            ["α", "β", "α", "α"]
+        );
+    }
+
+    #[test]
+    fn retained_pages_match_interpreting_every_page_again() {
+        // Running heads, a page break inside a word, rotated labels and an inline image.
+        let bodies = [
+            "BT /F1 10 Tf 72 760 Td (Running head) Tj 0 -628 Td (A paragraph near the foot of the first page is long) Tj 0 -12 Td (enough to wrap and ends with a hyphen in implemen-) Tj ET\n",
+            "BT /F1 10 Tf 72 760 Td (Running head) Tj 0 -40 Td (tation of a paragraph that goes on for a while here) Tj 0 -12 Td (and then goes on for one more full line of its text.) Tj ET\n",
+            "BT /F1 10 Tf 72 760 Td (Running head) Tj 0 -40 Td (Body \\(implementation\\)) Tj 0 1 -1 0 40 400 Tm (axis[i]) Tj ET\nBI /W 1 /H 1 /BPC 8 /CS /G ID x EI\n",
+        ];
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        for body in bodies {
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+                objects.len() + 2
+            ));
+            objects.push(stream_object(body));
+        }
+        let bytes = assemble_pdf(&objects, None);
+        let open = |budget| {
+            let mut pdf = ReadOnlyPdf::from_bytes(bytes.clone()).unwrap();
+            pdf.retained_page_bytes = budget;
+            pdf
+        };
+        let read = |pdf: &ReadOnlyPdf| -> Vec<_> {
+            (0..3)
+                .map(|i| {
+                    (
+                        pdf.extract_page_checked(i, true).unwrap(),
+                        pdf.page_has_images(i),
+                    )
+                })
+                .collect()
+        };
+        let kept = |pdf: &ReadOnlyPdf| {
+            pdf.learn_margins(3);
+            let prepared = pdf.analysis.get().unwrap().prepared.borrow();
+            prepared.iter().filter(|page| page.is_some()).count()
+        };
+        let (all, none) = (open(usize::MAX), open(0));
+        assert_eq!((kept(&all), kept(&none)), (3, 0));
+        let expected = read(&none);
+        assert!(
+            !expected
+                .iter()
+                .any(|((text, ..), _)| text.contains("Running head")),
+            "{expected:?}"
+        );
+        let ((first, ..), _) = &expected[0];
+        assert!(first.trim_end().ends_with("implementation"), "{first}");
+        assert_eq!(
+            expected.iter().map(|page| page.1).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        assert_eq!(read(&all), expected);
+        // Each page is handed over once, and later reads interpret it again.
+        assert_eq!(kept(&all), 0);
+        assert_eq!(read(&all), expected);
+    }
+
+    #[test]
+    fn text_read_before_an_xref_repair_is_read_again() {
+        let page = |resources: &str, content: u8| {
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << {resources} >> /Contents {content} 0 R >>")
+        };
+        let form = "BT /F1 12 Tf 72 600 Td (A) Tj ET\n";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_string(),
+            page("/Font << /F1 8 0 R >> /XObject << /Unused 13 0 R >>", 6),
+            page("/Font << /F1 8 0 R >> /ExtGState << /G << /ca 9 0 R >> >> /XObject << /Form 10 0 R >>", 7),
+            page("/Font << /F1 11 0 R >>", 6),
+            stream_object("BT /F1 12 Tf 72 720 Td (A) Tj ET\n"),
+            stream_object("BT /F1 12 Tf 72 720 Td (A) Tj ET /Form Do q /G gs BT 72 500 Td (AAAA) Tj ET Q\n"),
+            remapped_font("alpha"),
+            "0".to_string(),
+            format!("<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources 12 0 R /Length {} >>\nstream\n{form}endstream", form.len()),
+            remapped_font("beta"),
+            "<< /Font << /F1 14 0 R >> >>".to_string(),
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /Length 1 >>\nstream\nx\nendstream".to_string(),
+            remapped_font("gamma"),
+        ];
+        let intact = assemble_pdf(&objects, None);
+        let table = intact.windows(6).rposition(|w| w == b"xref\n0").unwrap();
+        let first_row = table + "xref\n0 15\n".len();
+        let row = |object: usize| first_row + 20 * object..first_row + 20 * object + 10;
+        let read = |bytes: Vec<u8>| {
+            let pdf = ReadOnlyPdf::from_bytes(bytes).unwrap();
+            [0, 1, 2].map(|i| {
+                (
+                    pdf.extract_page_checked(i, false).unwrap(),
+                    pdf.page_has_images(i),
+                )
+            })
+        };
+        let expected = read(intact.clone());
+        let words = |page: usize| -> Vec<&str> {
+            let ((text, ..), _) = &expected[page];
+            text.split_whitespace().collect()
+        };
+        assert_eq!(
+            [words(0), words(1), words(2)],
+            [vec!["α"], vec!["α", "γ"], vec!["β"]]
+        );
+        assert!(expected[1].0 .2, "transparent text is reported");
+
+        // Offset 3 holds no object, which makes hayro rebuild the table.
+        let broken =
+            |bytes: &mut Vec<u8>, object| bytes[row(object)].copy_from_slice(b"0000000003");
+        let missing = |bytes: &mut Vec<u8>, object| bytes[row(object).end + 7] = b'f';
+        type Damage<'a> = &'a dyn Fn(&mut Vec<u8>);
+        let cases: [(&str, Damage<'_>); 5] = [
+            ("transparency missing until the next page is read", &|b| {
+                missing(b, 9);
+                broken(b, 11);
+            }),
+            ("wrong types, same object count", &|b| {
+                b[row(9)].copy_from_slice(&intact[row(12)]);
+                b[row(12)].copy_from_slice(&intact[row(9)]);
+                broken(b, 11);
+            }),
+            ("form resources missing until the next page is read", &|b| {
+                missing(b, 12);
+                broken(b, 11);
+            }),
+            // The first page is finished before its images are looked up.
+            ("transparency missing until an image is looked up", &|b| {
+                missing(b, 9);
+                broken(b, 13);
+            }),
+            ("form resources missing until an image is looked up", &|b| {
+                missing(b, 12);
+                broken(b, 13);
+            }),
+        ];
+        for (name, damage) in cases {
+            let mut bytes = intact.clone();
+            damage(&mut bytes);
+            assert_eq!(read(bytes), expected, "{name}");
+        }
+
+        // The table must be rebuilt, and the last update was cut off after an object header.
+        let mut bytes = intact;
+        let startxref = bytes.windows(9).rposition(|w| w == b"startxref").unwrap();
+        bytes.truncate(startxref);
+        for cut in ["7 0 obj", "8 0 obj\n", "2 0 obj <<", "7 0 obj ("] {
+            let mut bytes = bytes.clone();
+            bytes.extend_from_slice(cut.as_bytes());
+            assert_eq!(read(bytes), expected, "{cut:?}");
+        }
+    }
+
+    #[test]
+    fn fonts_share_the_parts_they_refer_to() {
+        let cmap = "1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <03B1> endbfchar\n";
+        let font = "<< /Type /Font /Subtype /Type0 /BaseFont /T /Encoding /90ms-RKSJ-H /DescendantFonts [<< /Subtype /CIDFontType0 /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> /W 6 0 R >>]";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font} >> /F2 {font} >> /F3 {font} /ToUnicode 5 0 R >> /F4 {font} /ToUnicode 5 0 R >> >> >> /Contents 4 0 R >>"),
+            stream_object("BT /F1 12 Tf 72 720 Td (A) Tj /F2 12 Tf 0 -40 Td (A) Tj /F3 12 Tf 0 -40 Td (A) Tj /F4 12 Tf 0 -40 Td (A) Tj ET\n"),
+            stream_object(cmap),
+            "[0 [500 600 700]]".to_string(),
+        ];
+        let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).unwrap();
+        let text = pdf.extract_page(0, false).unwrap().0;
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>(),
+            ["A", "A", "α", "α"]
+        );
+        let cache = pdf.font_cache.borrow();
+        assert_eq!((cache.fonts.len(), cache.cmaps.len()), (4, 1));
+        let shared: HashSet<_> = cache
+            .fonts
+            .values()
+            .map(|font| {
+                (
+                    Arc::as_ptr(font.encoding_cmap.as_ref().unwrap()),
+                    Arc::as_ptr(font.cid_widths.as_ref().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(shared.len(), 1);
+    }
+
+    #[test]
+    fn a_shared_cmap_is_parsed_again_after_an_xref_repair() {
+        let page = |font: u8, content: u8, extra: &str| {
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font} 0 R >> {extra} >> /Contents {content} 0 R >>")
+        };
+        let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Test /ToUnicode 9 0 R >>".to_string();
+        let cmap =
+            "1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <03B1> endbfchar";
+        let hex: String = cmap.bytes().map(|b| format!("{b:02x}")).collect();
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            page(7, 5, ""),
+            page(8, 6, "/XObject << /Image 11 0 R >>"),
+            stream_object("BT /F1 12 Tf 72 720 Td (A) Tj ET\n"),
+            stream_object("/Image Do BT /F1 12 Tf 72 720 Td (A) Tj ET\n"),
+            font.clone(),
+            font,
+            // Without its filter, the stream reads as an empty CMap.
+            format!("<< /Filter 10 0 R /Length {} >>\nstream\n{hex}\nendstream", hex.len()),
+            "/ASCIIHexDecode".to_string(),
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /Length 1 >>\nstream\nx\nendstream".to_string(),
+        ];
+        let read = |bytes: Vec<u8>| {
+            let pdf = ReadOnlyPdf::from_bytes(bytes).unwrap();
+            [0, 1].map(|i| pdf.extract_page(i, false).unwrap().0.trim().to_string())
+        };
+        let mut bytes = assemble_pdf(&objects, None);
+        assert_eq!(read(bytes.clone()), ["α", "α"]);
+        let table = bytes.windows(6).rposition(|w| w == b"xref\n0").unwrap();
+        let row = |object: usize| table + "xref\n0 12\n".len() + 20 * object;
+        bytes[row(10) + 17] = b'f';
+        bytes[row(11)..row(11) + 10].copy_from_slice(b"0000000003");
+        assert_eq!(read(bytes)[1], "α");
     }
 }

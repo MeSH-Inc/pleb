@@ -882,10 +882,10 @@ pub fn classify_seccomp_install_errno(errno: i32) -> Result<PdfSandboxPosture> {
     }
 }
 
-/// Pre-warms lazy in-memory state (embedded CMap bundle, hyphenation tables, HashMap
-/// `RandomState` seed, and stdout lock) before sealing the worker against syscalls/FDs.
+/// Pre-warms lazy in-memory state (hyphenation tables, HashMap `RandomState` seed, and stdout
+/// lock) before sealing the worker against syscalls/FDs. The embedded CMap bundle stays packed:
+/// few PDFs need it, and unpacking it later only allocates memory.
 fn prewarm_pdf_worker_state() {
-    let _ = super::pdf_cmaps::load_embedded(hayro_cmap::CMapName::IdentityH);
     let _ = hypher::hyphenate("hyphenation", hypher::Lang::English).count();
     let _ = std::collections::hash_map::RandomState::new();
     drop(std::io::stdout().lock());
@@ -1405,7 +1405,9 @@ fn read_worker_request() -> std::result::Result<(PdfWorkerRequestHeader, Vec<u8>
     if pdf_len == 0 || pdf_len > DEFAULT_PDF_MAX_RESPONSE_BYTES {
         return Err(PdfWorkerError::ParseError);
     }
-    let mut pdf_bytes = vec![0u8; pdf_len];
+    // Leave room for the marker, so that opening the document does not copy it.
+    let mut pdf_bytes = Vec::with_capacity(pdf_len + super::pdf_engine::REPAIR_MARKER.len());
+    pdf_bytes.resize(pdf_len, 0);
     stdin
         .read_exact(&mut pdf_bytes)
         .map_err(|_| PdfWorkerError::ParseError)?;

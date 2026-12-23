@@ -9,7 +9,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 ### Changed
 
 - **Faster first secure connection on macOS**: search, public-only requests, crawl, map, evidence capture and requests through a proxy first load the certificate authorities that macOS trusts. That now takes about a tenth of the time, and simultaneous first connections share one load. pleb trusts the same authorities as before, including any that you or your administrator added or blocked.
+- **Faster PDF reading**: each page is now read once instead of three times, and a font is looked up once per document. Apart from the fixes below, the extracted text is the same.
 - **Less memory in a long-running MCP server**: reading a large cached PDF again and again no longer leaves a copy behind each time.
+
+### Fixed
+
+- **PDF fonts written inside the page's own settings**: when several such fonts were listed together, text in the second and later ones was decoded with the first one's letters.
+- **PDFs with many Chinese, Japanese or Korean fonts**: fonts that use the same built-in character table now share one copy. A long document could exceed the memory limit and fail.
 
 ## [1.0.0-rc.16] - 2026-12-23
 

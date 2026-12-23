@@ -2012,7 +2012,8 @@ async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_repor
     use pleb::extract::pdf::{extract_pdf_supervised, probe_pdf_worker_sandbox_status};
 
     // Build a multi-page PDF exercising hayro-syntax, hypher hyphenation rejoining,
-    // an Identity-H Type0 CID font (pdf_cmaps), and >64 KiB stdout pipe output under full lockdown.
+    // an Identity-H Type0 CID font, a predefined CJK CMap (unpacked only after lockdown), and
+    // >64 KiB stdout pipe output under full lockdown.
     let mut objects: Vec<String> = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         String::new(), // placeholder for /Pages
@@ -2032,6 +2033,8 @@ async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_repor
             "endstream"
         )
         .into(),
+        "<< /Type /Font /Subtype /Type0 /BaseFont /TestGB /Encoding /UniGB-UCS2-H /DescendantFonts [8 0 R] >>".into(),
+        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /TestGB /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 0 >> >>".into(),
     ];
     let filler_line = "Sandbox verification prose line confirming large pipe writes succeed cleanly under zero RLIMIT_NOFILE and RLIMIT_FSIZE.";
     let mut kids = Vec::new();
@@ -2042,7 +2045,7 @@ async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_repor
         let mut stream = String::from("BT /F1 10 Tf 60 740 Td ");
         if page_num == 1 {
             stream.push_str(
-                "(Many ter-) Tj 0 -12 Td (abytes of sandboxed implementa-) Tj 0 -12 Td (tion data.) Tj 0 -12 Td /F2 10 Tf <0041> Tj /F1 10 Tf ",
+                "(Many ter-) Tj 0 -12 Td (abytes of sandboxed implementa-) Tj 0 -12 Td (tion data.) Tj 0 -12 Td /F2 10 Tf <0041> Tj 0 -12 Td /F3 10 Tf <4E2D6587> Tj /F1 10 Tf ",
             );
         }
         for row in 0..45 {
@@ -2052,7 +2055,7 @@ async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_repor
         }
         stream.push_str("ET\n");
         objects.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_id} 0 R >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 7 0 R >> >> /Contents {content_id} 0 R >>"
         ));
         objects.push(format!(
             "<< /Length {} >>\nstream\n{stream}endstream",
@@ -2080,7 +2083,8 @@ async fn pdf_sandbox_live_worker_extracts_hayro_hypher_cmap_large_pipe_and_repor
     assert!(
         res.document.content.contains("Many terabytes")
             && res.document.content.contains("implementation data.")
-            && res.document.content.contains("\nZ\n"),
+            && res.document.content.contains("\nZ\n")
+            && res.document.content.contains("\n中文\n"),
         "hypher hyphenation rejoining and CMap decode must work under locked-down worker; page 1 excerpt:\n{}",
         &res.document.content[..res.document.content.len().min(600)]
     );
