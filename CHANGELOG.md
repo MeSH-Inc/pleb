@@ -6,7 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
-If you use the browser renderer, rebuild it once with `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`, because it needs the security fix too.
+## [1.0.0-rc.16] - 2026-12-22
+
+The sixteenth release candidate closes a security hole: a web page could send pleb to a service on your computer or your network through a host name. Upgrading is recommended for everyone.
+
+**Upgrading from `1.0.0-rc.15`:** running MCP servers switch to the new binary by themselves. If you use the browser renderer, rebuild it once with `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`, because it needs the security fix too. From `1.0.0-rc.13` or older, also restart each app that uses pleb once.
 
 ### Security
 
@@ -633,7 +637,16 @@ Initial `pleb` release, forked from `wickproject/wick`, relicensed MIT, and rebu
 
 - **Telemetry, hosted services, & anti-bot evasion**: Deleted upstream usage telemetry, hosted Cloudflare worker, Pro tier, CAPTCHA auto-clicker, and browser stealth patches; renamed package and binary to `pleb`.
 
-[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.7...HEAD
+[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.16...HEAD
+[1.0.0-rc.16]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.15...v1.0.0-rc.16
+[1.0.0-rc.15]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.14...v1.0.0-rc.15
+[1.0.0-rc.14]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.13...v1.0.0-rc.14
+[1.0.0-rc.13]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.12...v1.0.0-rc.13
+[1.0.0-rc.12]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.11...v1.0.0-rc.12
+[1.0.0-rc.11]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.10...v1.0.0-rc.11
+[1.0.0-rc.10]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.9...v1.0.0-rc.10
+[1.0.0-rc.9]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.8...v1.0.0-rc.9
+[1.0.0-rc.8]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.7...v1.0.0-rc.8
 [1.0.0-rc.7]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.6...v1.0.0-rc.7
 [1.0.0-rc.6]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.5...v1.0.0-rc.6
 [1.0.0-rc.5]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.4...v1.0.0-rc.5
