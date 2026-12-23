@@ -489,3 +489,161 @@ fn binary_only_library_boundary_is_preserved() {
         );
     }
 }
+
+/// Every non-hidden CLI subcommand, clap-declared/runtime `PLEB_*` env var, setup target,
+/// network-flag host command, and daemon protocol version stays in sync across `README-FULL.md`
+/// and `llms-full.txt`.
+#[test]
+fn subcommands_and_env_vars_are_documented() {
+    use clap::CommandFactory;
+    use std::collections::BTreeSet;
+
+    let mut root = pleb::cli::Cli::command();
+    root.build();
+
+    let mut required_commands = BTreeSet::new();
+    let mut clap_envs = BTreeSet::new();
+    let mut network_commands = BTreeSet::new();
+    let mut setup_targets = BTreeSet::new();
+
+    fn collect_envs(cmd: &clap::Command, out: &mut BTreeSet<String>) {
+        for arg in cmd.get_arguments() {
+            if let Some(env) = arg.get_env() {
+                out.insert(env.to_string_lossy().into_owned());
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            if !sub.is_hide_set() && sub.get_name() != "help" {
+                collect_envs(sub, out);
+            }
+        }
+    }
+    collect_envs(&root, &mut clap_envs);
+
+    for sub in root.get_subcommands() {
+        let name = sub.get_name();
+        if sub.is_hide_set() || name == "help" {
+            continue;
+        }
+        required_commands.insert(format!("pleb {name}"));
+        if sub
+            .get_arguments()
+            .any(|arg| arg.get_long() == Some("no-daemon"))
+        {
+            network_commands.insert(name.to_owned());
+        }
+        if name == "setup" {
+            if let Some(target_arg) = sub
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some("target"))
+            {
+                for val in target_arg.get_possible_values() {
+                    let s = val.get_name();
+                    if s != "all" {
+                        setup_targets.insert(s.to_owned());
+                    }
+                }
+            }
+        }
+        for child in sub.get_subcommands() {
+            let child_name = child.get_name();
+            if child.is_hide_set() || child_name == "help" {
+                continue;
+            }
+            required_commands.insert(format!("pleb {name} {child_name}"));
+            if child
+                .get_arguments()
+                .any(|arg| arg.get_long() == Some("no-daemon"))
+            {
+                network_commands.insert(format!("{name} {child_name}"));
+            }
+        }
+    }
+
+    let runtime_envs = [
+        "BRAVE_API_KEY",
+        "TAVILY_API_KEY",
+        "SERPER_API_KEY",
+        "EXA_API_KEY",
+        "FIRECRAWL_API_KEY",
+        "SEARXNG_URL",
+        "PLEB_CREDENTIALS",
+        "PLEB_WEB_BOT_AUTH_JWK",
+        "PLEB_WEB_BOT_AUTH_AGENT",
+        "PLEB_CDP_ACCESS_CLIENT_ID",
+        "PLEB_CDP_ACCESS_CLIENT_SECRET",
+        "PLEB_CDP_ACCESS_HOST",
+        "PLEB_NO_SEARCH_CACHE",
+        "PLEB_EXA_SEARCH_TYPE",
+        "PLEB_ASKPASS",
+        "PLEB_FAILURE_LOG",
+        "PLEB_NO_KEYCHAIN",
+        "PLEB_CEF_RENDERER",
+        "PLEB_CEF_MAX_SLOTS",
+        "PLEB_NO_HOME_CEF",
+        "PLEB_DAEMON_EXECUTABLE",
+        "PLEB_CLAUDE_SETTINGS",
+        "PLEB_OPENCODE_CONFIG",
+        "PLEB_GEMINI_SETTINGS",
+        "PLEB_CURSOR_MCP_CONFIG",
+        "PLEB_CLAUDE_DESKTOP_CONFIG",
+    ];
+    for env in runtime_envs {
+        clap_envs.insert(env.to_owned());
+    }
+
+    let proto = pleb::daemon::PROTOCOL_VERSION;
+    let stale_proto = proto.saturating_sub(1);
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut problems = Vec::new();
+
+    for document in REFERENCE_DOCUMENTS {
+        let text = std::fs::read_to_string(base.join(document)).unwrap();
+        for cmd in &required_commands {
+            if !text.contains(cmd.as_str()) {
+                problems.push(format!("{document}: missing subcommand `{cmd}`"));
+            }
+        }
+        for env in &clap_envs {
+            if !text.contains(env.as_str()) {
+                problems.push(format!("{document}: missing env var `{env}`"));
+            }
+        }
+        for target in &setup_targets {
+            if !text.contains(target.as_str()) {
+                problems.push(format!("{document}: missing setup target `{target}`"));
+            }
+        }
+        if let Some((_, after)) = text.split_once("### Network Flags") {
+            let intro = after
+                .split_once("<!-- pleb:reference network -->")
+                .map(|(head, _)| head)
+                .unwrap_or("");
+            for net_cmd in &network_commands {
+                if !intro.contains(&format!("`{net_cmd}`")) {
+                    problems.push(format!(
+                        "{document}: ### Network Flags intro missing `{net_cmd}`"
+                    ));
+                }
+            }
+        } else {
+            problems.push(format!("{document}: missing `### Network Flags` section"));
+        }
+        for stale in [
+            format!("protocol {stale_proto}"),
+            format!("protocol version `{stale_proto}`"),
+            format!("`protocol.rs` v{stale_proto}"),
+            "auth.json".to_owned(),
+        ] {
+            if text.contains(&stale) {
+                problems.push(format!("{document}: contains stale reference `{stale}`"));
+            }
+        }
+    }
+
+    assert!(
+        problems.is_empty(),
+        "documentation parity drift:\n{}",
+        problems.join("\n")
+    );
+}

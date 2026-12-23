@@ -1,5 +1,5 @@
 === pleb --help ===
-Local browser-grade web fetch (CLI + MCP) that resolves agent 403 blocks and empty shells
+Local, zero-telemetry web search, browser-grade fetch, and MCP server for AI agents
 
 Usage: pleb [OPTIONS] <COMMAND>
 
@@ -19,7 +19,7 @@ Commands:
   stats     Show local usage ledger stats (search credits, fetch efficiency, errors, and disk footprint)
   skill     Print or install the canonical version-locked pleb agent skill
   mcp       Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, pleb_evidence, and pleb_status
-  setup     Register `pleb mcp` and bundled skill with Claude Code and Codex
+  setup     Register `pleb mcp`, bundled skill, and Claude Code hooks across supported agent harnesses
   hook      Run harness hook adapters invoked by Claude Code
   help      Print this message or the help of the given subcommand(s)
 
@@ -1279,7 +1279,7 @@ Global Options:
           Emit JSON output on stdout and JSON error envelopes on stderr
 
 === pleb setup --help ===
-Register `pleb mcp` and bundled skill with Claude Code and Codex
+Register `pleb mcp`, bundled skill, and Claude Code hooks across supported agent harnesses
 
 Usage: pleb setup [OPTIONS]
 
@@ -1397,7 +1397,7 @@ Commands:
   stats     Show local usage ledger stats (search credits, fetch efficiency, errors, and disk footprint)
   skill     Print or install the canonical version-locked pleb agent skill
   mcp       Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, pleb_evidence, and pleb_status
-  setup     Register `pleb mcp` and bundled skill with Claude Code and Codex
+  setup     Register `pleb mcp`, bundled skill, and Claude Code hooks across supported agent harnesses
   hook      Run harness hook adapters invoked by Claude Code
   help      Print this message or the help of the given subcommand(s)
 

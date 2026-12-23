@@ -11,6 +11,7 @@
 - [Distribution and Packaging](#distribution-and-packaging)
 - [Architecture](#architecture)
 - [Transport and Rendering](#transport-and-rendering)
+- [Caching and Warm Reuse](#caching-and-warm-reuse)
 - [Extraction and Source Negotiation](#extraction-and-source-negotiation)
 - [Resource Indexing and Staging](#resource-indexing-and-staging)
 - [Search and Credentials](#search-and-credentials)
@@ -27,17 +28,17 @@
 
 ## Overview and Design Boundaries
 
-`pleb` acquires public web documents over browser-grade network and offscreen-rendering transports and emits compact, structurally faithful Markdown, plain text, HTML, or raw bytes with deterministic metadata and exit codes.
+`pleb` gives AI agents and CLI workflows transparent, local-first web search and browser-grade web fetch instead of opaque first-party provider black boxes. It manages your search API keys and credit budgets locally, caches pages and queries on disk and in daemon memory, acquires documents over browser-grade network and offscreen-rendering transports, and emits compact, structurally faithful Markdown, plain text, HTML, or raw bytes with deterministic metadata and exit codes.
 
 Key capabilities beyond upstream `wickproject/wick`:
 
 - **Zero telemetry and local-only configuration**: All upstream telemetry pings and remote `site-rules.json` sync calls are removed. Per-site routing rules are bundled statically and optionally overlaid from `<state_dir>/site-rules.json`.
-- **Unified warm transport daemon (`daemon.sock`, protocol `6`)**: Shares persistent Cronet engines and warm CEF renderer processes across invocations, partitioned by proxy configuration, with automatic restart on binary rebuild (`PLEB_BUILD_ID`).
+- **Unified warm transport daemon (`daemon.sock`, protocol `7`)**: Shares persistent Cronet engines, warm CEF renderer slots, an in-memory SHA-256 digest cache, and pooled search HTTP connections across invocations, partitioned by proxy configuration, with automatic restart on binary rebuild (`PLEB_BUILD_ID`).
 - **CEF `v6-meta` and external CDP/Kitesurf renderers**: Local CEF reports real HTTP status codes, final redirect URLs, bounded pre-capture `--reveal`/`--scroll` panels, passive XHR JSON datasets, and typed transport error kinds over a framed stdio protocol; `--cdp-url` / `PLEB_CDP_URL` connects over WebSocket (`ws://` loopback or `wss://` with optional Cloudflare Access service tokens) to Chrome DevTools Protocol / Kitesurf for DOM rendering, `--reveal`, `--scroll`, and XHR dataset indexing.
 - **HTTP Message Signatures (`web-bot-auth`)**: Optional RFC 9421 Ed25519 request signing on outbound HTTPS requests (`pleb auth set web-bot-auth-jwk`, disabled per invocation with `--no-web-bot-auth`).
-- **Structured source negotiation and first-class non-HTML parsing**: Rewrites GitHub, GitLab, and Gist pages to raw source, follows advertised Markdown mirrors, negotiates `text/markdown`, converts RSS/Atom/JSON feeds to Markdown digests, extracts YouTube metadata and captions, and cleans WebVTT/SRT transcripts.
+- **Structured source negotiation and first-class non-HTML parsing**: Rewrites GitHub, GitLab, Codeberg/Forgejo, and Gist pages to raw source, follows advertised Markdown mirrors, negotiates `text/markdown`, parses PDFs inside an OS-sandboxed child worker, projects OpenAPI and JSON/NDJSON/CSV/TSV, converts RSS/Atom/JSON feeds to Markdown digests, extracts YouTube metadata and captions, and cleans WebVTT/SRT transcripts.
 - **Single-parse `O(N)` DOM extraction and zero-fetch resource indexing**: Prunes chrome, rescues code tables, math, and SVG labels, indexes high-salience linked assets without extra requests, and stages binary artifacts on demand with magic-byte verification.
-- **Multi-provider search and local credential storage (`pleb auth`)**: Balances queries across `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `duckduckgo`, and `federated` modes with credit-aware budgets, cooldown tracking, burst pacing, intent routing, and tool-owned credentials.
+- **Multi-provider search, budgets, caching, and local credentials (`pleb auth`, `pleb stats`)**: Balances queries across `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `duckduckgo`, and `federated` modes with a 180-second local search cache, credit-aware budgets, cooldown tracking, burst pacing, intent routing, an offline usage ledger, and tool-owned credentials.
 
 ### Behavioral Boundaries
 
@@ -80,7 +81,7 @@ Methodology notes:
 | **Network & JS stack** | Cronet (`Chromium 154`) or owned `http1` (`rustls`) + optional warm CEF `v6-meta` daemon | Hosted unblocking/actions or Playwright/Fire-engine | Hosted headless browser fleet | Playwright Chromium browser pool | `libcurl` HTTP, no JS execution |
 | **Challenge policy** | Fail fast (exit `2`), no CAPTCHA bypass | Cloud tier provides managed unblocking | Tiered rate limits (paid keys do not bypass access controls) | Community stealth / proxy hooks | Raw `403` HTML response |
 | **Structured source bypass** | GitHub/GitLab/Gist raw, RFC 8288/`<link>` Markdown mirrors, RSS/Atom/JSON, VTT/SRT, YouTube captions | HTML/PDF scraping and LLM `/extract` schemas | HTML, PDF, MS Office, and VLM image captioning | `PruningContentFilterLXML`, BM25/LLM filters | Generic HTML stripping only |
-| **Search & credential store** | Built-in `pleb search` (6 providers + RRF) & `pleb auth` (`env` / Keychain / `0o600` file) | Separate `/search` endpoint in Cloud/v2 API | Separate `s.jina.ai` search (`10,000` fixed tokens per API search) | Search in Crawl4AI Cloud | None |
+| **Search & credential store** | Built-in `pleb search` (7 providers + RRF) & `pleb auth` (`env` / Keychain / `0o600` file) | Separate `/search` endpoint in Cloud/v2 API | Separate `s.jina.ai` search (`10,000` fixed tokens per API search) | Search in Crawl4AI Cloud | None |
 
 ### When to Choose Another Tool
 
@@ -182,7 +183,7 @@ cargo install --path . --features cronet --locked
 pleb skill install
 ```
 
-After binary replacement, any running `daemon.sock` process restarts automatically on the next `pleb` invocation via compile-time `PLEB_BUILD_ID` validation. `pleb skill install` and `pleb setup` track each managed `SKILL.md` checksum in `.pleb-skill.sha256`, so unmodified older bundled skills refresh automatically without `--force` while local customizations remain protected (`pleb status` reports `up_to_date`, `stale`, or `modified` skill copies). If a release updates the optional CEF renderer (`pleb status` reports a protocol mismatch or `legacy_unsandboxed`), stop the daemon and rebuild CEF (`pleb daemon stop || true && bash scripts/install-cef-mac.sh --force` or `install-cef-linux.sh --force`). Local CEF fails closed under Chromium's OS subprocess sandbox (`macos_seatbelt` on macOS, `linux_namespace_seccomp` on Linux, verified via native IPC before any URL is delivered; no `--no-sandbox` opt-out exists). Local state under `~/.pleb/` (`auth.json`, `page-cache/`, `artifacts/`, `site-rules.json`) is preserved across upgrades.
+After binary replacement, any running `daemon.sock` process restarts automatically on the next `pleb` invocation via compile-time `PLEB_BUILD_ID` validation, and running `pleb mcp` servers hot-swap in place via `execve` between calls without dropping the host connection. `pleb skill install` and `pleb setup` track each managed `SKILL.md` checksum in `.pleb-skill.sha256`, so unmodified older bundled skills refresh automatically without `--force` while local customizations remain protected (`pleb status` and `pleb doctor` report `up_to_date`, `stale`, or `modified` skill copies). If a release updates the optional CEF renderer (`pleb status` reports a protocol mismatch or `legacy_unsandboxed`), stop the daemon and rebuild CEF (`pleb daemon stop || true && bash scripts/install-cef-mac.sh --force` or `install-cef-linux.sh --force`). Local CEF fails closed under Chromium's OS subprocess sandbox (`macos_seatbelt` on macOS, `linux_namespace_seccomp` on Linux, verified via native IPC before any URL is delivered; no `--no-sandbox` opt-out exists). Local state under `~/.pleb/` (`credentials.enc`, `credentials.json`, `search-budgets.json`, `onboarding.json`, `evidence/`, `stats/`, `page-cache/`, `artifacts/`, `site-rules.json`) is preserved across upgrades.
 
 ### Verifying the Installation
 
@@ -220,7 +221,7 @@ CLI / Library Call
   │     • Select initial transport (Cronet vs. CEF via rules + site-cache.json)
   │
   ├─► Transport Layer (src/transport/ & src/daemon/)
-  │     • Unix-socket daemon (daemon.sock, protocol 6) or --no-daemon in-process
+  │     • Unix-socket daemon (daemon.sock, protocol 7) or --no-daemon in-process
   │     • Primary HTTP: Cronet (Chromium 154) or http1 fallback
   │     • Classify response -> auto-escalate blocks / JS shells to CEF v6-meta
   │     • Follow advertised Markdown mirrors / optional <path>.md negotiation
@@ -241,21 +242,23 @@ CLI / Library Call
 
 | Path | Responsibility |
 | :--- | :--- |
-| `src/main.rs` | `clap` CLI definition, subcommand dispatch, TTY/stdin secret reading, JSON/text output and error envelopes |
+| `src/main.rs` | Subcommand dispatch, TTY/stdin secret reading, JSON/text output and error envelopes |
+| `src/cli.rs`, `src/arguments/` | `clap` CLI definitions, typed CLI/MCP option schemas, and generated Markdown reference tables (`reference.rs`) |
 | `src/lib.rs` | Private Rust library target shared by the CLI and tests |
-| `src/mcp.rs` | Stdio JSON-RPC 2.0 MCP server (`pleb mcp`) exposing `pleb_fetch` (single, passive `no_navigate`, and public batches `urls` or `requests`), `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract` (offline inline or confined artifact FD), `pleb_evidence` (local snapshots and citations), and `pleb_status` |
-| `src/setup.rs` | Claude Code and Codex MCP + skill registration helper (`pleb setup`) |
+| `src/mcp/` | Stdio JSON-RPC 2.0 MCP server (`pleb mcp`) with session concurrency (`session.rs`), hot binary rollover (`upgrade.rs`), and handlers for `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status` |
+| `src/setup.rs`, `src/doctor_command.rs` | Multi-harness MCP, skill, and Claude Code `WebFetch`/`WebSearch` hook setup (`pleb setup`, `pleb hook`) and unified diagnostics (`pleb doctor`) |
 | `src/context.rs` | `RuntimeConfig`, `RuntimeContext`, private directory/lock helpers (`0o700`/`0o600`), atomic writes, and `session clear` |
-| `src/fetch/` | Single-URL acquisition (`acquire.rs`), raw/direct-stage/extraction dispatch (`mod.rs`), concurrent batch orchestration (`batch.rs`), and resource enrichment (`resources.rs`) |
+| `src/fetch/` | Single-URL acquisition (`acquire/`), raw/direct-stage/extraction dispatch (`mod.rs`), concurrent batch orchestration (`batch.rs`), and resource enrichment (`resources.rs`) |
 | `src/crawl.rs` | Bounded concurrent wave crawler (`pleb crawl`) and sitemap/`robots.txt` URL mapper (`pleb map`) |
+| `src/evidence/` | Local evidence collections, immutable source blobs, `cite:` replay, offline BM25 search, and unified diff (`pleb evidence`) |
 | `src/transport/` | `TransportClient`, Chrome 154 headers, RFC 9421 Web Bot Auth (`web_bot_auth.rs`), Cronet FFI (`cronet.rs`, `cronet_ffi.rs`), CEF manager (`cef.rs`), async WebSocket CDP / Kitesurf renderer (`cdp/`), typed `TransportError` |
-| `src/daemon/` | Persistent Unix-socket transport daemon (`protocol.rs` v6, `server.rs`, `client.rs`) handling `Ping`, `Shutdown`, `HttpGet`, and `CefRender` |
-| `src/policy/` | Response classifier (`classify.rs`), strategy planner (`mod.rs`), host/mirror/raw-source resolver (`source.rs`), `site-rules.json` loader (`rules.rs`), per-site strategy cache (`cache.rs`), strictly anonymous RFC 9111 HTTP pagination cache (`page_cache.rs`), and `robots.txt` cache (`robots.rs`) |
-| `src/extract/` | Single-parse HTML pruning (`dom/`), Markdown conversion and compaction (`markdown.rs`), supervised native PDF worker (`pdf.rs`), structured JSON/NDJSON/CSV/TSV projector (`data.rs`), native Markdown (`native_markdown.rs`), URL hygiene (`url.rs`), charset decoding (`charset.rs`), feeds (`feed.rs`), transcripts (`transcript.rs`), YouTube watch extraction (`youtube.rs`), and resource salience indexing (`resources.rs`) |
+| `src/daemon/` | Persistent Unix-socket transport daemon (`protocol.rs` v7, `server.rs`, `client.rs`, `processes.rs`) handling `Ping`, `Shutdown`, `HttpGet`, `CefRender`, `DigestLookup`, `DigestStore`, and `SearchHttp` |
+| `src/policy/` | Response classifier (`classify.rs`), strategy planner (`mod.rs`), host/mirror/raw-source resolver (`source.rs`), `site-rules.json` loader (`rules.rs`), per-site browser-hint cache (`cache.rs`), strictly anonymous RFC 9111 HTTP pagination cache (`page_cache.rs`), and `robots.txt` cache (`robots.rs`) |
+| `src/extract/` | Single-parse HTML pruning (`dom/`), Markdown conversion and compaction (`markdown.rs`), OS-sandboxed native PDF worker (`pdf.rs`, `pdf_engine.rs`), OpenAPI reader (`openapi.rs`), structured JSON/NDJSON/CSV/TSV projector (`data.rs`), native Markdown (`native_markdown.rs`), focus/find (`focus.rs`, `find.rs`), URL hygiene (`url.rs`), charset decoding (`charset.rs`), feeds (`feed.rs`), transcripts (`transcript.rs`), YouTube watch extraction (`youtube.rs`), UI gates (`ui_gates.rs`), and resource salience indexing (`resources.rs`) |
 | `src/artifacts.rs` | Content-addressed `<state_dir>/artifacts/` store, magic-byte validation, disguised-HTML rejection, and `256 MiB` LRU eviction |
-| `src/search/` | Multi-provider search dispatch, intent routing, Reciprocal Rank Fusion (`mod.rs`), provider HTTP adapters (`providers.rs`), and locked health/cooldown/pacing state (`state.rs`) |
+| `src/search/` | Multi-provider search dispatch, intent routing, Reciprocal Rank Fusion (`mod.rs`), provider adapters (`providers.rs`), credit budgets (`budget.rs`), 180s local result cache (`cache.rs`), onboarding state (`onboarding.rs`), and locked health/cooldown/pacing state (`state.rs`) |
 | `src/stats/` | Local append-journal and monthly daily-rollup usage ledger (`storage.rs`, `model.rs`, `report.rs`) powering `pleb stats` |
-| `src/auth.rs` | 3-tier credential resolution (`env` -> AES-256-GCM `credentials.enc` vault wrapped by macOS Keychain `vault-key` -> `credentials.json`), secret zeroization, and status reporting |
+| `src/auth.rs`, `src/auth/` | 3-tier credential resolution (`env` -> `PLEB_CREDENTIALS` bundle -> AES-256-GCM `credentials.enc` vault wrapped by macOS Keychain `vault-key` -> `credentials.json`), domain-pinned `storageState.json` handoff, secret zeroization, and status reporting |
 | `cef/` | C/Objective-C/JS sources for the `v6-meta` offscreen CEF renderer and helper (`protocol.h`, `browser_environment.h`, `reveal_script.js` (compiled into a generated header by Python 3), `renderer_core.h`, `helper_core.h`, macOS `.m` and Linux `.c` entrypoints) |
 | `data/site-rules.json` | Bundled structural host rewrite and mandatory CEF overrides |
 | `examples/corpus_benchmark.rs` | Offline corpus byte/token reduction and warm release extraction benchmark |
@@ -263,7 +266,7 @@ CLI / Library Call
 | `packaging/homebrew/pleb.rb` | Homebrew tap formula template (prebuilt Cronet + `http1` source fallback + setup caveats) |
 | `scripts/` | Cronet downloaders, CEF build/install scripts, release packager/smoke harness (`package-release.sh`, `test-release.sh`), and agent skill symlink installer |
 | `skills/pleb/SKILL.md` | Canonical version-locked skill embedded in `pleb skill print` |
-| `docs/` | Milestone architecture specifications (`01` through `17`) |
+| `docs/` | Milestone architecture specifications and release records (`01` through `69`) |
 | `tests/` | Integration suites, CLI/parity checks, and corpus fixtures (`tests/corpus/`, `tests/corpus_evaluation.rs`) |
 
 ---
@@ -320,15 +323,29 @@ Run `pleb auth init-web-bot-auth --agent https://<your-domain>` to generate an E
 
 ### Unified Transport Daemon (`daemon.sock`)
 
-On Unix systems, `pleb` automatically starts a background transport daemon bound to `<state_dir>/daemon.sock` (`0o600`, protocol version `6`, mutual `peer_cred` UID checks, `O_NOFOLLOW` symlink refusal on `daemon.lock` and `daemon.log`, 64-connection concurrency cap, and `4 MiB` log rotation). The daemon:
+On Unix systems, `pleb` automatically starts a background transport daemon bound to `<state_dir>/daemon.sock` (`0o600`, protocol version `7`, mutual `peer_cred` UID checks, `O_NOFOLLOW` symlink refusal on `daemon.lock` and `daemon.log`, 64-connection concurrency cap, and `4 MiB` log rotation). The daemon:
 
-- Reuses Cronet engines and warm CEF renderer processes across invocations.
+- Reuses Cronet engines, warm CEF renderer slots (`1..=4`, default `2`, with secondary slot idle reaping after `60s`), and a pooled `SearchHttp` HTTP/1.1 keep-alive client (`30s` connection reuse across search invocations).
 - Partitions persistent storage (`data/` and `cef-cache/`) by proxy configuration (`direct` or `proxy-<hash>`).
-- Serves `Ping`, `Shutdown`, `HttpGet`, `CefRender`, `DigestLookup`, and `DigestStore` framed operations with up to `256 MiB` response framing, pre-dispatch protocol/build-ID checks, and immediate cancellation of in-flight CEF renders if the client disconnects.
+- Serves `Ping`, `Shutdown`, `HttpGet`, `CefRender`, `DigestLookup`, `DigestStore`, and `SearchHttp` framed operations with up to `256 MiB` response framing, pre-dispatch protocol/build-ID checks, and immediate cancellation of in-flight CEF renders if the client disconnects.
 - Restarts automatically if the client binary's compile-time `PLEB_BUILD_ID` differs from the running daemon.
 - Exits automatically after `--daemon-idle-timeout` seconds of inactivity (default `300`).
 
 Pass `--no-daemon` (or set `PLEB_NO_DAEMON=1`) to run transport in-process. Standalone Cronet engines disable their disk cache so concurrent CLI and MCP processes can share the state directory. The separate page cache still honors `--no-cache`. If a daemon already owns `<state_dir>`, `--no-daemon` refuses to share the same state directory until you stop the daemon (`pleb daemon stop`) or select an isolated `--state-dir`.
+
+---
+
+## Caching and Warm Reuse
+
+`pleb` layers five local caches and pools so multi-step agent loops (`search` → `outline` → `section` / `find`) stay fast without repeating API charges or network round-trips, while never mixing authenticated or private data into shared caches:
+
+| Layer | Location / Scope | Bounds & TTL | Privacy & Bypass |
+| :--- | :--- | :--- | :--- |
+| **Anonymous page cache** | `<state_dir>/page-cache/` (disk, shared across CLI, public MCP, `crawl`, `map`) | `64 MiB` / `256` entries LRU; `300s` default TTL (`3600s` cap), RFC 9111 `304` revalidation, decoded bodies with SHA-256 trailers | Strictly anonymous public responses only (rejects `Set-Cookie`, `private`/`no-store`, `--storage-state`, CEF/CDP); bypassed by `--no-cache`; wiped by `pleb session clear` |
+| **Daemon digest buffer** | In-memory inside `daemon.sock` (`DigestLookup` / `DigestStore`) | `32` entries / `64 MiB` / `300s` TTL (`<= 16 MiB` per entry) | Serves `--expect-sha256` / `expected_sha256` follow-ups (such as `--outline` → `--section` or `--find`) directly from RAM even for pages ineligible for disk cache; cleared when daemon stops |
+| **Search result cache** | `<state_dir>/search-cache/` (disk, `0o600`) | `180s` TTL; `8 MiB` / `256` entries (`<= 512 KiB` per entry) | Keyed by normalized query, flags, endpoints, Exa mode, and active credential fingerprints; bypassed by `--no-cache` or `PLEB_NO_SEARCH_CACHE=1`; wiped by `pleb session clear` |
+| **Browser-only site hints** | `<state_dir>/site-cache.json` (disk, `0o600`) | `7`-day TTL keyed by origin + first path segment | Written only when a page actually needed CEF/CDP escalation (normal static fetches never rewrite it); wiped by `pleb session clear` |
+| **Warm pools & binary rollover** | `daemon.sock` + running `pleb mcp` | Cronet engines, `1..=4` CEF slots (`60s` secondary reap), `30s` `SearchHttp` keep-alive pool | `daemon.sock` restarts on `PLEB_BUILD_ID` change; running `pleb mcp` servers `execve`-swap to upgraded binaries between requests without dropping the host stdio connection |
 
 ---
 
@@ -439,7 +456,7 @@ Resources: 1 diagram (r_a1b2c3d4) — pass --resources manifest or --stage-resou
 ### Non-HTML First-Class Formats
 
 - **Native Markdown (`text/markdown`)**: Strips leading YAML frontmatter in `clean`/`article` modes (promoting `title` to `# Heading`), resolves relative links and reference definitions outside fenced code blocks, strips inline HTML/MDX tags when emitting `--format text`, compacts whitespace, and applies fence-safe `--max-bytes` truncation.
-- **Native PDF (`application/pdf` or `%PDF-` magic)**: Parsed in an isolated, env-scrubbed supervised child worker (`Semaphore(2)`, `SIGKILL` + reap on timeout) with a `20 MiB` online PDF cap. Emits `## Page <n>` sections (compatible with `--section`, `--focus`, and `--offset`) with inner headings demoted beneath each page heading, and extracts static `/Annots` text and `/AcroForm` field values into `### Annotations` / `### Form Fields` subsections; scanned/image-only PDFs classify honestly as `content_outcome: "image_only_document"` with an advisory warning, pages with images, XFA, or opaque/appearance-only annotations withhold absence certification (`certified_absent: false`), and encrypted or corrupt PDFs fail fast with exit code `5` (`unsupported_content_type`).
+- **Native PDF (`application/pdf` or `%PDF-` magic)**: Parsed in an isolated, env-scrubbed supervised child worker (`Semaphore(2)`, `512 MiB` RSS watchdog, `SIGKILL` + reap on timeout) under OS kernel sandboxing (`seatbelt` on macOS, `seccomp-allowlist` on Linux, degrading cleanly to `rlimit-only` where unsupported; surfaced by `pleb doctor` and `pleb status`, see [SECURITY.md](SECURITY.md)) with a `20 MiB` online PDF cap. Emits `## Page <n>` sections (compatible with `--section`, `--focus`, and `--offset`) with inner headings demoted beneath each page heading, and extracts static `/Annots` text and `/AcroForm` field values into `### Annotations` / `### Form Fields` subsections; scanned/image-only PDFs classify honestly as `content_outcome: "image_only_document"` with an advisory warning, pages with images, XFA, or opaque/appearance-only annotations withhold absence certification (`certified_absent: false`), and encrypted or corrupt PDFs fail fast with exit code `5` (`unsupported_content_type`).
 - **Structured data (`application/json`, `application/x-ndjson`, `text/csv`, `text/tab-separated-values`)**: Projects JSON, NDJSON, CSV, and TSV payloads into bounded Markdown summaries/tables (escaping pipes and rendering wide schemas vertically) in `clean`/`article` modes, indented fenced blocks in `full` mode, and verbatim raw bytes via `--raw`. For JSON API payloads, clean/article distillation unwraps unambiguous single-array envelopes (leaving JSON:API `{data, included}` intact), hoists shared constant columns on wide non-focused arrays, flattens one level of nested scalar keys with variance/width ranking and omitted-column footers, annotates date-key Unix timestamps additively (`<raw> (YYYY-MM-DD HH:MM:SS UTC)`), and renders short embedded HTML fragments in per-record layout. With `--focus`, CSV, TSV, and NDJSON inputs over 200 rows use a summary and up to 200 matching rows even in `--scope full`. NDJSON searches decoded values first and falls back to keys when no value matches.
 - **OpenAPI 3.x and Swagger 2.0 JSON** project into a compact operation index, individual method and path sections, and schema summaries in Markdown and text. Use `--focus` to find operations by name or `--section "GET /pets"` to read one operation.
 - **Syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1)**: Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries. Each entry includes up to 360 bytes per body in `clean`/`article` modes (pass `--scope full` or `--raw` for verbatim XML/JSON).
@@ -528,7 +545,7 @@ Staged files are written atomically to `<state_dir>/artifacts/<hash>-<name>.<ext
 - **Credit errors**: an HTTP `400` whose body says the account is out of credits or quota is treated like a `402`: the provider is benched for 24 hours instead of being tried first again on the next query.
 - **Fusion identity**: the scheme, a leading `www.`, and a mobile `m.` label do not make two URLs different pages; hash routes (`#/guide`) do.
 
-Provider health, monthly UTC request counts, error cooldowns, and Brave burst pacing (`1100ms` window, spilling to the next healthy provider in `auto` mode unless that provider's budget standing is `conserve`, in which case Brave waits its slot) are tracked in `<state_dir>/search-state.json` under an exclusive `search-state.lock`.
+Provider health, monthly UTC request counts, error cooldowns, and Brave burst pacing (`1100ms` window, spilling to the next healthy provider in `auto` mode unless that provider's budget standing is `conserve`, in which case Brave waits its slot) are tracked in `<state_dir>/search-state.json` under an exclusive `search-state.lock`. Successful search responses are cached locally for `180s` in `<state_dir>/search-cache/` (`8 MiB` / `256` entries, keyed by normalized query, flags, endpoints, Exa mode, and active credential fingerprints; bypass with `--no-cache` or `PLEB_NO_SEARCH_CACHE=1`), and search HTTP connections reuse a `30s` keep-alive pool inside `daemon.sock` (`SearchHttp`).
 
 `firecrawl` searches with `POST /v2/search` and never requests scraping (`pleb` fetches pages itself), so one search costs 2 Firecrawl credits per 10 results.
 
@@ -578,6 +595,7 @@ Store search provider keys, Web Bot Auth credentials, or Cloudflare Access CDP s
 
 ```bash
 pleb auth setup
+pleb auth import-env
 pleb auth set brave
 op read "op://Vault/Tavily/credential" | pleb auth set tavily --stdin
 pleb auth set searxng --stdin --storage file <<< "http://127.0.0.1:8888"
@@ -590,7 +608,7 @@ pleb auth remove tavily
 ```
 
 - **Supported providers**: `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `web-bot-auth-jwk`, `web-bot-auth-agent`, `cdp-access-client-id`, `cdp-access-client-secret`, `cdp-access-host`.
-- **Guided setup**: `pleb auth setup` walks through each search provider in an interactive terminal: where to get a key, what `auto` routing uses it for, a hidden prompt (Enter skips), storage under `--storage auto`, and one single-result verification query. It skips providers that are already configured and exits `1` if any new key fails verification (the key stays stored). `--providers brave,tavily` limits the walk to the named providers.
+- **Guided setup & env sweep**: `pleb auth setup` walks through each search provider in an interactive terminal: where to get a key, what `auto` routing uses it for, a hidden prompt (Enter skips), storage under `--storage auto`, and one single-result verification query. It skips providers that are already configured and exits `1` if any new key fails verification (the key stays stored). `--providers brave,tavily` limits the walk to the named providers. If search keys are already exported in your environment, `pleb auth import-env` (`--storage auto|keychain|file`, `--force`, `--dry-run`) sweeps them into local storage without echoing secret values.
 - **Agent-launched setup**: `pleb auth setup --dialog` (and `pleb auth set <provider> --dialog`) works without a terminal by asking for each key in a secure-input dialog: `osascript` on macOS, `/usr/bin/zenity` or `/usr/bin/kdialog` under a graphical Linux session, or the program named by `PLEB_ASKPASS`. Each dialog closes after 3 minutes, which counts as Skip. The key goes from the dialog to `pleb` to storage; stdout carries only `stored`, `skipped`, `verified`, and `verification_failed`. Skip leaves a provider out. Without `--dialog` the command exits `6` (`invalid_input`); over SSH, with no graphical session, or when the dialog program fails it exits `6` with kind `dialog_unavailable`, whose hint names the terminal alternative; a terminal, when present, always wins over the dialog.
 - **First-run onboarding state**: `pleb setup --json`, `pleb status --json`, and `pleb_status` report `search_onboarding.state`: `unknown` (the credential store could not be read; `error` says why, `setup --json` only), `pending` (no search key and never asked; includes the `missing` providers with `role` and `obtain_url`, and a `next` instruction), `declined`, or `configured`. `pleb setup --json` also reports `hook.effect` and `hook.undo` (what the WebFetch hook changes and how to reverse it) and `restart_hint`: the `pleb_*` MCP tools appear only in a new harness session, while the CLI works at once. `pleb auth setup --decline` writes `<state_dir>/onboarding.json` so later agent sessions do not ask again; storing any search key moves the state to `configured`.
 - **Resolution precedence**: Provider environment variable (`BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `FIRECRAWL_API_KEY`, `SEARXNG_URL`, `PLEB_WEB_BOT_AUTH_JWK`, `PLEB_WEB_BOT_AUTH_AGENT`, `PLEB_CDP_ACCESS_CLIENT_ID`, `PLEB_CDP_ACCESS_CLIENT_SECRET`, `PLEB_CDP_ACCESS_HOST`) -> `PLEB_CREDENTIALS` bundle -> `<state_dir>/credentials.enc` (`0o600` AES-256-GCM vault wrapped by one `vault-key` item in macOS Keychain under service `pleb`; skipped with zero Keychain calls when absent or when `PLEB_NO_KEYCHAIN=1`) -> `<state_dir>/credentials.json` (`0o600`).
@@ -742,7 +760,7 @@ Use the citation from the capture receipt in the read call. Run `pleb schema evi
 
 ### Network Flags
 
-`fetch`, `search`, `crawl`, `map`, `mcp`, `daemon run` and `status` accept these flags after the subcommand name, as in `pleb fetch --no-daemon <url>`; other subcommands reject them. Environment variables apply wherever the flag does.
+`fetch`, `search`, `crawl`, `map`, `mcp`, `daemon run`, `status`, and `doctor` accept these flags after the subcommand name, as in `pleb fetch --no-daemon <url>`; other subcommands reject them. Environment variables apply wherever the flag does.
 
 <!-- pleb:reference network -->
 | Flag | Environment variable | Type | Default | Description |
@@ -949,8 +967,11 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 
 | Subcommand | Description |
 | :--- | :--- |
-| `pleb auth set <provider> [--stdin] [--storage <auto\|keychain\|file>]` | Stores a credential (`brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `web-bot-auth-jwk`, `web-bot-auth-agent`, `cdp-access-client-id`, `cdp-access-client-secret`, `cdp-access-host`) via hidden TTY prompt or `--stdin` and clears stale search cooldowns. |
+| `pleb auth setup [--providers <a,b>] [--dialog] [--decline]` | Guides through unconfigured search providers (terminal hidden prompt or native `--dialog` / `PLEB_ASKPASS`), stores and verifies keys, or records `--decline` so agents stop prompting. |
+| `pleb auth import-env [--storage <auto\|keychain\|file>] [--force] [--dry-run]` | Sweeps currently exported search provider environment variables (`*_API_KEY`, `SEARXNG_URL`) into local storage without echoing secrets. |
+| `pleb auth set <provider> [--stdin] [--dialog] [--storage <auto\|keychain\|file>]` | Stores a credential (`brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `web-bot-auth-jwk`, `web-bot-auth-agent`, `cdp-access-client-id`, `cdp-access-client-secret`, `cdp-access-host`) via hidden TTY prompt, `--stdin`, or `--dialog` and clears stale search cooldowns. |
 | `pleb auth remove <provider> [--storage <auto\|keychain\|file>]` | Deletes stored credentials, clears cooldowns, and warns if an env var still overrides the provider. |
+| `pleb auth export [--include <search\|web-bot-auth\|cdp-access>]` | Prints selected stored credentials as one `PLEB_CREDENTIALS` (`pleb-credentials-v1:...`) bundle for containers, VMs, or cloud sandboxes. |
 | `pleb auth init-web-bot-auth --agent <URL> [--storage <auto\|keychain\|file>] [--force]` | Generates an Ed25519 keypair + validates `agent`, stores `web-bot-auth-jwk` & `web-bot-auth-agent`, and prints public directory JSON (no private `"d"` key material emitted). |
 | `pleb auth budget [--policy <balanced\|free-only\|ignore>] [<provider> [--monthly <credits> \| --once <credits>] [--paid \| --free] [--clear]]` | Without a provider, saves the default search budget policy (`--policy`), refreshes Tavily and Firecrawl usage, and lists every search budget; with one, declares a monthly or one-time allowance, marks credits paid or free, or clears the declaration. |
 | `pleb auth status` | Reports search provider statuses, `agent_identity` (`keyid`), and `cdp_access` (`access_host`) configuration (supports `--json`). |
@@ -996,17 +1017,22 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 ### Daemon, Session, Status, MCP, Setup, and Skill Commands
 
 ```bash
-pleb setup                  # Register `pleb mcp`, Claude Code WebFetch hook (--hooks redirect|fallback|none, default redirect), and skill (--target, --scope, --skip-skill, --remove, --dry-run)
-pleb hook claude-webfetch  # Claude Code WebFetch hook adapter (--mode redirect|fallback)
-pleb mcp                    # Run stdio JSON-RPC 2.0 MCP server (pleb_fetch [single/no_navigate/batch urls or requests + per-item max_bytes + no_cache], pleb_search, pleb_crawl, pleb_map, pleb_extract [inline content or confined artifact_path], pleb_evidence, pleb_status; recoverable >4 MiB frames)
-pleb status                 # Binary, Cronet, CEF, daemon, page cache, state dir, search providers (--json supported)
+pleb setup                  # Register `pleb mcp`, bundled skill, and Claude Code WebFetch/WebSearch hooks (--target all|claude|codex|opencode|gemini|cursor|claude-desktop, --scope, --hooks redirect|fallback|none, --profile full|core, --public-only, --print-mcp-json, --skip-skill, --force, --remove, --dry-run)
+pleb hook claude-webfetch   # Claude Code WebFetch hook adapter (--mode redirect|fallback)
+pleb hook claude-websearch  # Claude Code WebSearch hook adapter (--mode redirect|fallback)
+pleb doctor                 # Unified diagnostics: binary/replaced processes, harnesses/hooks, skill drift, Cronet/CEF/CDP/daemon, PDF sandbox posture, search budgets (--live runs a 1-result search probe; --json supported)
+pleb mcp                    # Run stdio JSON-RPC 2.0 MCP server (--profile full|core, --public-only; recoverable >4 MiB frames; in-place binary upgrade via execve)
+pleb status                 # Binary, build ID, Cronet, CEF, CDP, daemon, page cache, PDF sandbox, state dir, search providers (--json supported)
+pleb stats                  # Local zero-PII usage ledger (see Usage Ledger above; also `pleb stats config` and `pleb stats reset`)
 pleb daemon status          # Transport daemon status (--json supported)
 pleb daemon stop            # Stop the running transport daemon (--json supported)
 pleb daemon run             # Run daemon in foreground (auto-started on demand; accepts --daemon-idle-timeout)
-pleb session clear          # Stop daemon and clear caches/artifacts while preserving credentials, rules, and evidence
+pleb session clear          # Stop daemon and clear caches/artifacts/failure log while preserving credentials, budgets, usage rollups, rules, and evidence
 pleb skill print            # Emit bundled skills/pleb/SKILL.md (--json supported)
-pleb skill install          # Write bundled SKILL.md into local agent skill directories (or --dir <PATH>)
+pleb skill install          # Write bundled SKILL.md into local agent skill directories (or --dir <PATH>, --force)
 ```
+
+`pleb setup` detects and configures MCP across six harnesses: Claude Code (`claude`), Codex (`codex`), OpenCode (`opencode`), Gemini CLI (`gemini`), Cursor (`cursor`), and Claude Desktop (`claude-desktop`), or prints a portable `mcpServers` snippet via `--print-mcp-json`. For Claude Code it installs paired `WebFetch` (`pleb hook claude-webfetch`) and `WebSearch` (`pleb hook claude-websearch`) hooks (`redirect` by default, `fallback` to intervene only on failure, or `none`). `pleb doctor` checks every layer offline—including running `pleb` processes still on a replaced binary, partial hook configurations, stale or modified `SKILL.md` copies, and the active PDF worker sandbox posture—and accepts `--live` for an end-to-end 1-result search probe.
 
 For single-document MCP `pleb_fetch` and `pleb_extract`, `max_bytes` has a ceiling and default of `262144` content bytes. When `focus` is set and `max_bytes` is omitted, the default is `8000` bytes. Use `offset` with the returned `Next-Offset` to continue.
 
@@ -1096,7 +1122,9 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_NO_HOME_CEF=1` | Disables fallback discovery of `~/.pleb/cef` (used in hermetic tests). |
 | `PLEB_DAEMON_EXECUTABLE` | Explicit path to the `pleb` executable spawned when auto-starting the background daemon. |
 | `PLEB_CLAUDE_SETTINGS` | Optional override for Claude Code's `settings.json` path edited by `pleb setup --hooks`. |
+| `PLEB_OPENCODE_CONFIG`, `PLEB_GEMINI_SETTINGS`, `PLEB_CURSOR_MCP_CONFIG`, `PLEB_CLAUDE_DESKTOP_CONFIG` | Optional config-file overrides for OpenCode, Gemini CLI, Cursor, and Claude Desktop during `pleb setup` and `pleb doctor`. |
 | `PLEB_MCP_PUBLIC_ONLY` | Enables `pleb mcp --public-only` (restricts single-URL `pleb_fetch` to public hosts and disables passive `no_navigate` CDP attach). |
+| `PLEB_MCP_PROFILE` | Default for `pleb mcp --profile` (`full` = 7 tools under `12,288 B`; `core` = 3-tool `pleb_fetch`/`pleb_search`/`pleb_status` surface under `4,096 B`). |
 | `RUST_LOG` | Overrides default diagnostic log filter on `stderr`. |
 
 ### State Directory Layout (`<state_dir>`, mode `0o700`)
@@ -1109,9 +1137,11 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `page-cache/`, `page-cache.lock`, `page-cache.gen` | `0o700` / `0o600` | Yes | Strictly anonymous RFC 9111 HTTP pagination cache (`64 MiB` LRU cap, single-record `.plebcache` with SHA-256 integrity) |
 | `search-cache/` | `0o700` / `0o600` | Yes | Short-TTL (180s) local search result cache (`8 MiB` / 256 entry cap; keyed by query, options, and credential fingerprints; bypassed by `--no-cache` / `PLEB_NO_SEARCH_CACHE=1`) |
 | `evidence/` | `0o700` / `0o600` | **Preserved** | Local evidence collections, source blobs, and citation projections |
-| `daemon.sock`, `daemon.lock`, `daemon.log` | private | Daemon stopped | Unified Unix-socket transport daemon IPC, lock, and logs |
+| `daemon.sock`, `daemon.lock`, `daemon.log` | private | Daemon stopped | Unified Unix-socket transport daemon IPC (protocol `7`), lock, and logs |
 | `site-cache.json` | `0o600` | Yes | Pages that needed a browser, by origin and first path segment |
 | `search-state.json` | `0o600` | Yes | Search provider cooldowns, burst timestamps, and monthly request counts |
+| `search-budgets.json` | `0o600` | **Preserved** | User-declared search credit allowances and default `--budget` policy (`pleb auth budget`) |
+| `onboarding.json` | `0o600` | **Preserved** | Search-key onboarding decline state written by `pleb auth setup --decline` |
 | `stats/YYYY-MM.json`, `stats/journal.jsonl`, `stats/config.json` | `0o700` / `0o600` | **Preserved** | Zero-PII daily usage ledger rollups and persistent stats configuration (`pleb stats reset` clears rollups) |
 | `stats/failures.jsonl` | `0o600` | Yes | Bounded (200-entry) redacted recent-failure diagnostic log (`pleb stats --failures`; opt-out via `pleb stats config --failure-log off` or `PLEB_FAILURE_LOG=off`) |
 | `credentials.enc`, `credentials.json` | `0o600` | **Preserved** | Encrypted Keychain-backed vault (`credentials.enc`) and file-backed credentials (`credentials.json`); `vault-key` Keychain item is also preserved |

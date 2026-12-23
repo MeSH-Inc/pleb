@@ -29,7 +29,7 @@ use crate::setup;
 #[command(
     name = "pleb",
     version,
-    about = "Local browser-grade web fetch (CLI + MCP) that resolves agent 403 blocks and empty shells"
+    about = "Local, zero-telemetry web search, browser-grade fetch, and MCP server for AI agents"
 )]
 pub struct Cli {
     #[command(flatten)]
@@ -557,7 +557,7 @@ pub enum Command {
         )]
         profile: McpProfile,
     },
-    /// Register `pleb mcp` and bundled skill with Claude Code and Codex
+    /// Register `pleb mcp`, bundled skill, and Claude Code hooks across supported agent harnesses
     Setup {
         /// Target agent harness to configure
         #[arg(long, value_enum, default_value_t = setup::SetupTarget::All)]

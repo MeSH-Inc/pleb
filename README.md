@@ -2,16 +2,17 @@
 
 Local, zero-telemetry web search and fetch for AI agents — as a single CLI and stdio MCP server.
 
-First-party agent `WebSearch` and `WebFetch` tools are black boxes: you don't control which search API or proxy runs, you can't bring your own keys or credit budgets, and cloud fetchers routinely hit `403`s or summarize away exact text. `pleb` runs locally on your machine, manages your search APIs and budgets in the open, caches pages and queries on disk, and returns only the clean passages your agent needs.
+First-party agent `WebSearch` and `WebFetch` tools are black boxes: you don't control which search index or proxy runs, you can't bring your own API keys or credit budgets, and cloud fetchers routinely hit `403`s or summarize away exact text. `pleb` runs locally on your machine so you manage search APIs, caching, and page extraction in the open.
+
+| | Built-in `WebSearch` / `WebFetch` | `pleb` |
+| :--- | :--- | :--- |
+| **Search APIs** | Fixed, opaque provider | BYO keys (Brave, Tavily, Serper, Exa, Firecrawl, SearXNG) or keyless DuckDuckGo, with auto intent routing & `--provider federated` RRF |
+| **Budgets & visibility** | Hidden quotas, no local ledger | Credit-aware budgets (`pleb auth budget`) and offline zero-PII usage, cache hits & redacted failures (`pleb stats`) |
+| **Web fetch** | Cloud proxy; `403`s & lossy summaries | Local Chromium 154 Cronet / `http1` + optional sandboxed CEF/CDP, raw GitHub/GitLab/Gist & Markdown mirrors, PDF/OpenAPI/JSON/CSV, exact URL, SHA-256 & typed errors |
+| **Caching & speed** | Opaque server cache or repeat calls | Anonymous RFC 9111 page cache (`64 MiB`), in-daemon RAM digest cache, 180s search cache, pooled connections (`daemon.sock`), and zero-restart `pleb mcp` upgrades |
+| **Agent ergonomics** | Raw dumps or hidden summaries | ~70% smaller Markdown, one-call search-and-read (`--read-bytes`), `--focus`, `--outline` + `--section`, multi-phrase `--find`, predictable pipes, and optional `pleb evidence` |
 
 MIT licensed, zero telemetry, maintained by Memory Sync Hub LLC (forked from [wickproject/wick](https://github.com/wickproject/wick)).
-
-## Why pleb
-
-- **Manage search APIs in the open** — Bring your own keys for Brave, Tavily, Serper, Exa, Firecrawl, or self-hosted SearXNG (or start keyless on DuckDuckGo). `pleb` routes exact vs. semantic queries automatically, fuses engines on demand (`--provider federated`), tracks credit budgets (`pleb auth budget`) and offline usage (`pleb stats`), and keeps secrets in your Keychain / `0o600` vault (`pleb auth setup --dialog` or `pleb auth import-env`).
-- **Less opaque web fetch** — Fetches directly from your machine over Chromium 154 Cronet (Chrome TLS/HTTP2/QUIC) or pure-Rust `http1`, exposing the exact final URL, strategy, SHA-256 digest, and typed errors. Automatically reads raw GitHub/GitLab/Gist source, Markdown mirrors, PDFs, OpenAPI, JSON/CSV, feeds, and transcripts, escalates `403`/JS shells to optional sandboxed CEF/CDP, and stops fast on CAPTCHAs or login walls (exit `2`, no evasion).
-- **Caching and warm reuse** — Shares an anonymous RFC 9111 page cache (`64 MiB` LRU, `304` revalidation) across CLI and public MCP calls so follow-up slices never re-fetch, caches search queries for 180s to avoid duplicate API spend, and keeps Cronet and CEF warm in `daemon.sock`. Upgraded binaries roll over automatically in both the daemon and running `pleb mcp` servers.
-- **Built for agent ergonomics** — Trims HTML by ~70% into clean Markdown, searches and reads top public pages in one call (`--read-bytes`), and narrows long docs with `--focus`, `--outline` + `--section`, and exact multi-phrase `--find`. Pipes and redirects behave predictably, and `pleb evidence` captures verifiable offline citations on demand.
 
 ## Install
 
@@ -32,10 +33,10 @@ For verified release archives, source builds with Cronet, or the optional sandbo
 ```bash
 pleb setup          # register MCP server, bundled skill, and Claude Code WebFetch/WebSearch hooks
 pleb auth setup     # optional: add search API keys (or run pleb auth import-env)
-pleb doctor         # verify transport, MCP registration, and search readiness
+pleb doctor         # verify transport, MCP registration, skills, and search readiness (--live probes search)
 ```
 
-Pass `pleb setup --hooks fallback` to intercept Claude Code only when built-in fetch/search fails, `--hooks none` to skip hooks, `--profile core` for a compact 3-tool MCP surface (`pleb_fetch`, `pleb_search`, `pleb_status`), or `pleb setup --remove` to undo registration. Skip `pleb auth setup` to stay keyless on DuckDuckGo, or add `--dialog` to enter keys via a native password prompt so an agent never sees them.
+Keys stay in macOS Keychain / `0o600` local storage — skip `pleb auth setup` for keyless DuckDuckGo, pass `--dialog` to enter keys via a native password prompt so agents never see them, or use `pleb auth export` for containers and cloud sandboxes. Use `pleb setup --hooks fallback` to intercept Claude Code only on errors, `--hooks none` to skip hooks, `--profile core` for a compact 3-tool MCP surface (`pleb_fetch`, `pleb_search`, `pleb_status`), or `pleb setup --remove` to undo registration.
 
 ## Quick Start
 
@@ -55,13 +56,13 @@ pleb fetch https://example.com/spec.pdf --find "last train" --find "refund"
 pleb crawl https://docs.example.com --focus "submit_job" --depth 1 --max-pages 5
 pleb map https://docs.example.com --focus "webhooks" -n 10
 
-# Inspect usage, budgets, cache hit rate, and runtime status offline
+# Inspect usage, budgets, cache hit rate, and runtime health offline
 pleb stats
 pleb auth budget
 pleb status
 ```
 
-Also built in: offline extraction from files or stdin (`pleb extract`), verifiable local snapshots (`pleb evidence`), batch JSONL streaming (`pleb fetch - --jsonl`), and offline Draft 2020-12 JSON schemas (`pleb schema [operation]`). See [Command Reference](README-FULL.md#command-reference).
+Also built in: offline extraction from files or stdin (`pleb extract`), durable verifiable snapshots (`pleb evidence`), batch JSONL streaming (`pleb fetch - --jsonl`), and offline Draft 2020-12 JSON schemas (`pleb schema [operation]`). See [Command Reference](README-FULL.md#command-reference).
 
 ## Benchmarks and Boundaries
 
@@ -71,7 +72,7 @@ Login walls, cookie walls, and active CAPTCHA or bot challenges stop immediately
 
 ## Documentation
 
-- **Full manual**: [README-FULL.md](README-FULL.md) — [Search and Credentials](README-FULL.md#search-and-credentials), [Transport and Rendering](README-FULL.md#transport-and-rendering), [Extraction and Source Negotiation](README-FULL.md#extraction-and-source-negotiation), [Local Evidence Snapshots and Citations](README-FULL.md#local-evidence-snapshots-and-citations), [Command Reference](README-FULL.md#command-reference), and [Configuration and State Layout](README-FULL.md#configuration-and-state-layout)
+- **Full manual**: [README-FULL.md](README-FULL.md) — [Caching and Warm Reuse](README-FULL.md#caching-and-warm-reuse), [Search and Credentials](README-FULL.md#search-and-credentials), [Transport and Rendering](README-FULL.md#transport-and-rendering), [Extraction and Source Negotiation](README-FULL.md#extraction-and-source-negotiation), [Local Evidence Snapshots and Citations](README-FULL.md#local-evidence-snapshots-and-citations), [Command Reference](README-FULL.md#command-reference), and [Configuration and State Layout](README-FULL.md#configuration-and-state-layout)
 - **Agent references**: [skills/pleb/SKILL.md](skills/pleb/SKILL.md) (embedded in `pleb skill print`), [llms.txt](llms.txt), [llms-full.txt](llms-full.txt)
 - **Policies and releases**: [STABILITY.md](STABILITY.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), [0.x to 1.0 Migration Guide](docs/32-migration-0x-to-1.0.md)
 
