@@ -64,6 +64,7 @@ int main(int argc, char* argv[]) {
             }
         } else if (strncmp(argv[i], "--proxy-server=", 15) == 0 && argv[i][15] != '\0') {
             new_argv[a++] = argv[i];
+            g_uses_proxy = 1;
         } else if (strncmp(argv[i], "--log-net-log=", 14) == 0 && argv[i][14] != '\0') {
             new_argv[a++] = argv[i];
         }

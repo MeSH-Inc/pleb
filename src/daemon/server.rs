@@ -1009,6 +1009,7 @@ async fn handle_connection(
             if_none_match,
             if_modified_since,
             stateless_anonymous,
+            named_host,
             pdf_max_body_bytes,
             expected_protocol_version,
             expected_build_id,
@@ -1039,6 +1040,7 @@ async fn handle_connection(
                 if_none_match,
                 if_modified_since,
                 stateless_anonymous,
+                named_host,
                 public_only: false,
                 pdf_max_body_bytes,
                 ..Default::default()

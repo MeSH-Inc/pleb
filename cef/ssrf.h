@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -149,6 +150,75 @@ static inline int pleb_is_attached(int family, const void* ip) {
     }
     freeifaddrs(first);
     return attached;
+}
+
+// What the addresses of a host lead to, as a set.
+enum {
+    PLEB_KIND_PUBLIC = 1,
+    PLEB_KIND_LOOPBACK = 2,
+    PLEB_KIND_LINK_LOCAL = 4,
+    PLEB_KIND_PRIVATE = 8,
+};
+
+// Must match `local_kind` in Rust `src/policy/source.rs`, which explains why
+// 198.18.0.0/15 and 64:ff9b::/96 stand for public sites here.
+static inline unsigned int pleb_address_kind(int family, const void* ip) {
+    struct in_addr v4;
+    if (family == AF_INET6) {
+        static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        static const unsigned char nat64[12] = {0, 0x64, 0xff, 0x9b};
+        static const unsigned char zero[15] = {0};
+        const unsigned char* b = (const unsigned char*)ip;
+        if (memcmp(b, mapped, 12) != 0 && memcmp(b, nat64, 12) != 0) {
+            if (memcmp(b, zero, 15) == 0 && b[15] <= 1) return PLEB_KIND_LOOPBACK;
+            if (b[0] == 0xfe && (b[1] & 0xc0u) == 0x80u) return PLEB_KIND_LINK_LOCAL;
+            struct in6_addr v6;
+            memcpy(&v6, ip, sizeof(v6));
+            return pleb_is_private_ipv6(&v6) || pleb_is_attached(AF_INET6, &v6)
+                       ? PLEB_KIND_PRIVATE
+                       : PLEB_KIND_PUBLIC;
+        }
+        memcpy(&v4, b + 12, sizeof(v4));
+    } else {
+        memcpy(&v4, ip, sizeof(v4));
+    }
+    unsigned char o[4];
+    memcpy(o, &v4, sizeof(o));
+    if (o[0] == 198 && (o[1] == 18 || o[1] == 19)) return PLEB_KIND_PUBLIC;
+    if (o[0] == 0 || o[0] == 127) return PLEB_KIND_LOOPBACK;
+    if (o[0] == 169 && o[1] == 254) return PLEB_KIND_LINK_LOCAL;
+    return pleb_is_private_ipv4(&v4) || pleb_is_attached(AF_INET, &v4) ? PLEB_KIND_PRIVATE
+                                                                       : PLEB_KIND_PUBLIC;
+}
+
+// Looks `host` up and may block. 0 means that it has no known address.
+static inline unsigned int pleb_host_kinds(const char* host) {
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* found = NULL;
+    if (getaddrinfo(host, NULL, &hints, &found) != 0) return 0;
+    unsigned int kinds = 0;
+    for (const struct addrinfo* i = found; i; i = i->ai_next) {
+        if (i->ai_family == AF_INET) {
+            const struct sockaddr_in* a = (const struct sockaddr_in*)(const void*)i->ai_addr;
+            kinds |= pleb_address_kind(AF_INET, &a->sin_addr);
+        } else if (i->ai_family == AF_INET6) {
+            const struct sockaddr_in6* a = (const struct sockaddr_in6*)(const void*)i->ai_addr;
+            kinds |= pleb_address_kind(AF_INET6, &a->sin6_addr);
+        }
+    }
+    freeaddrinfo(found);
+    return kinds;
+}
+
+// Whether a page on a host with kinds `from` may use a host with kinds `to`.
+// Must match `leads_to_local` and `reaches_same_kind` in Rust.
+static inline int pleb_kinds_allow(unsigned int from, unsigned int to) {
+    unsigned int local = to & ~(unsigned int)PLEB_KIND_PUBLIC;
+    if (!local) return 1;
+    return from != 0 && !(from & PLEB_KIND_PUBLIC) && !(local & ~from);
 }
 
 // Strict RFC 3986 / Rust-identical canonical dotted-quad IPv4 parser.

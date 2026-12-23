@@ -108,6 +108,8 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stateless_anonymous: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        named_host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pdf_max_body_bytes: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_protocol_version: Option<u32>,
@@ -212,6 +214,7 @@ impl std::fmt::Debug for DaemonRequest {
                 if_none_match,
                 if_modified_since,
                 stateless_anonymous,
+                named_host,
                 pdf_max_body_bytes,
                 expected_protocol_version,
                 expected_build_id,
@@ -232,6 +235,7 @@ impl std::fmt::Debug for DaemonRequest {
                     .field("if_none_match", if_none_match)
                     .field("if_modified_since", if_modified_since)
                     .field("stateless_anonymous", stateless_anonymous)
+                    .field("named_host", named_host)
                     .field("pdf_max_body_bytes", pdf_max_body_bytes)
                     .field("expected_protocol_version", expected_protocol_version)
                     .field("expected_build_id", expected_build_id)
@@ -341,6 +345,9 @@ pub struct DaemonResponseHeader {
     pub cef_policy_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cronet_enabled: Option<bool>,
+    /// The daemon looks up host names chosen by a page. Older daemons do not send this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks_named_host: bool,
     #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default)]
@@ -411,6 +418,7 @@ impl DaemonResponseHeader {
             build_id: BUILD_ID.to_string(),
             cef_policy_revision: Some(crate::transport::cef::EXPECTED_POLICY_REVISION.to_string()),
             cronet_enabled: Some(cfg!(feature = "cronet")),
+            checks_named_host: true,
             pid: None,
             active_requests: None,
             uptime_secs: None,

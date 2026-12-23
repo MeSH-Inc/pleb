@@ -152,8 +152,11 @@ pub(super) async fn execute_acquisition_get(
         .await;
     };
 
-    let headers = capture_request_headers(options);
+    let mut headers = capture_request_headers(options);
     let origin = super::parse_http_url(url)?;
+    headers.named_host = headers
+        .named_host
+        .or_else(|| origin.host_str().map(str::to_string));
     let mut current = origin.clone();
     let deadline = Instant::now() + timeout;
     let mut previous = None;
@@ -404,6 +407,7 @@ pub(super) fn capture_request_headers(options: &RequestHeaderOptions) -> Request
         require_public_capture_headers: true,
         force_http1: options.force_http1,
         public_only: options.public_only,
+        named_host: options.named_host.clone(),
         disable_redirects: true,
         ..Default::default()
     }
@@ -1080,6 +1084,10 @@ async fn resolve_conditional_or_site_redirect(
     }
     if !req.mode.is_public_capture() && req.respect_robots {
         let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+        robots_client
+            .check_destination(&target, req.parsed.host_str().unwrap_or_default())
+            .await
+            .map_err(FetchError::Transport)?;
         if !ctx
             .robots
             .is_allowed_with_policy(&robots_client, target.as_str(), req.public_only)
@@ -1247,6 +1255,10 @@ async fn check_meta_refresh_target(
     }
     if !req.mode.is_public_capture() && req.respect_robots {
         let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+        robots_client
+            .check_destination(&next_url, req.parsed.host_str().unwrap_or_default())
+            .await
+            .map_err(FetchError::Transport)?;
         if !ctx
             .robots
             .is_allowed_with_policy(&robots_client, &next_str, req.public_only)
@@ -1373,6 +1385,7 @@ async fn run_http_acquisition_loop<'a>(
             accept_markdown: state.effective_accept_markdown,
             stateless_anonymous: lookup_ctx.cache_eligible,
             public_only: req.public_only,
+            named_host: req.parsed.host_str().map(str::to_string),
             force_http1: state.used_http1_fallback,
             disable_redirects: send_validators || site.is_some(),
             pdf_max_body_bytes: lookup_ctx.pdf_max_body_bytes,

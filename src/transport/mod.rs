@@ -4,6 +4,7 @@ pub mod cef;
 mod cronet;
 #[cfg(feature = "cronet")]
 mod cronet_ffi;
+mod destination;
 pub(crate) mod encoding;
 pub(crate) mod http1;
 #[doc(hidden)]
@@ -243,6 +244,10 @@ pub struct RequestHeaderOptions {
     pub stateless_anonymous: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public_only: bool,
+    /// The host the caller named, when a page chose this request's URL. Any other host may lead
+    /// to a local address only if the named one does. `None` means the URL's own host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_host: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_public_capture_headers: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -699,6 +704,19 @@ impl TransportClient {
         }
     }
 
+    /// Refuses `url`, chosen by a page on `named_host`, if it leads to a local address.
+    ///
+    /// The request itself checks this too. This is for callers that contact the host first in
+    /// another way, such as for its robots.txt.
+    pub(crate) async fn check_destination(&self, url: &url::Url, named_host: &str) -> Result<()> {
+        if self.is_proxied_for_url(url) {
+            return Ok(());
+        }
+        destination::check(url, named_host, self.default_timeout)
+            .await
+            .map(drop)
+    }
+
     pub(crate) fn has_session_cookies_for(&self, url: &url::Url) -> bool {
         match &self.backend {
             TransportBackend::Http1 {
@@ -810,6 +828,7 @@ impl TransportClient {
                         opts.pdf_max_body_bytes,
                         disable_redirects,
                         opts.require_public_capture_headers,
+                        opts.named_host.as_deref(),
                     )
                     .await?;
                 Ok(HttpResponse {
@@ -906,6 +925,7 @@ impl TransportClient {
                         opts.pdf_max_body_bytes,
                         true,
                         opts.require_public_capture_headers,
+                        opts.named_host.as_deref(),
                     )
                     .await?;
                 if auth_header.is_some() {
@@ -1609,6 +1629,12 @@ async fn execute_http1_hops(
             "invalid request URL: {e}"
         )))
     })?;
+    let named_host = opts
+        .named_host
+        .as_deref()
+        .or(origin_url.host_str())
+        .unwrap_or_default()
+        .to_string();
     let mut current_url = origin_url.clone();
     let mut chain_evidence = HttpCacheEvidence::hop_accumulator(false);
 
@@ -1620,6 +1646,13 @@ async fn execute_http1_hops(
                 format!("request timed out after {:?}", timeout),
             )));
         }
+        // A proxy looks names up itself, on its own network.
+        let pinned_addrs = if no_redirect_client.is_proxied_for_url(&current_url) {
+            None
+        } else {
+            destination::check(&current_url, &named_host, remaining).await?
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut hop_headers = headers.clone();
         if let Some(jar) = cookie_jar {
             if !hop_headers.contains_key(http1::header::COOKIE) {
@@ -1649,7 +1682,7 @@ async fn execute_http1_hops(
                 single_hop: true,
                 require_public_capture_headers: opts.require_public_capture_headers,
             },
-            None,
+            pinned_addrs,
         )
         .await?;
         if let Some(jar) = cookie_jar {

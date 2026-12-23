@@ -355,6 +355,10 @@ pub async fn execute_signed_get(
                 None
             },
             stateless_anonymous: opts.stateless_anonymous,
+            named_host: opts
+                .named_host
+                .clone()
+                .or_else(|| origin_url.host_str().map(str::to_string)),
             public_only: opts.public_only,
             force_http1: opts.force_http1,
             pdf_max_body_bytes: opts.pdf_max_body_bytes,

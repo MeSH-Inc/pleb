@@ -2340,6 +2340,7 @@ async fn get_sitemap(
     let public_only = map_options.public_only;
     let options = crate::transport::RequestHeaderOptions {
         public_only,
+        named_host: base_url.host_str().map(str::to_string),
         disable_redirects: true,
         ..Default::default()
     };

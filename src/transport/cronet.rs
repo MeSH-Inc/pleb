@@ -165,16 +165,20 @@ unsafe impl Sync for Engine {}
 
 impl Engine {
     pub fn new(storage_path: &Path, user_agent: &str) -> Result<Self> {
-        Self::build(Some(storage_path), user_agent)
+        Self::build(Some(storage_path), user_agent, None)
     }
 
     /// Constructs an ephemeral, disk-free Cronet engine (`HTTP_CACHE_MODE_DISABLED`,
     /// no `storage_path`, no file NetLog) for isolated authenticated sessions.
     pub fn new_ephemeral(user_agent: &str) -> Result<Self> {
-        Self::build(None, user_agent)
+        Self::build(None, user_agent, None)
     }
 
-    fn build(storage_path: Option<&Path>, user_agent: &str) -> Result<Self> {
+    fn build(
+        storage_path: Option<&Path>,
+        user_agent: &str,
+        experimental_options: Option<&CStr>,
+    ) -> Result<Self> {
         let sp = if let Some(path) = storage_path {
             crate::context::ensure_private_dir(path)?;
             Some(CString::new(path.to_string_lossy().as_ref())?)
@@ -198,6 +202,9 @@ impl Engine {
                 ffi::Cronet_EngineParams_http_cache_mode_set(params, ffi::HTTP_CACHE_MODE_DISABLED);
             }
             ffi::Cronet_EngineParams_enable_check_result_set(params, false);
+            if let Some(options) = experimental_options {
+                ffi::Cronet_EngineParams_experimental_options_set(params, options.as_ptr());
+            }
 
             let engine = ffi::Cronet_Engine_Create();
             let result = ffi::Cronet_Engine_StartWithParams(engine, params);
@@ -270,6 +277,7 @@ impl Engine {
             None,
             disable_redirects,
             false,
+            None,
         )
         .await
     }
@@ -284,8 +292,15 @@ impl Engine {
         pdf_max_body_bytes: Option<usize>,
         disable_redirects: bool,
         require_public_capture_headers: bool,
+        named_host: Option<&str>,
     ) -> Result<CronetResponse> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let parsed = url::Url::parse(url)?;
+        let named_host = named_host
+            .or(parsed.host_str())
+            .unwrap_or_default()
+            .to_string();
+        super::destination::check(&parsed, &named_host, timeout).await?;
         let timeout_err = || {
             anyhow::Error::new(TransportError::new(
                 TransportErrorKind::Timeout,
@@ -299,8 +314,8 @@ impl Engine {
             Some(PublicCaptureRefusal::TransportUsedCookies)
         } else if headers.iter().any(|(name, _)| {
             name.eq_ignore_ascii_case("signature") || name.eq_ignore_ascii_case("authorization")
-        }) || url::Url::parse(url)
-            .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+        }) || !parsed.username().is_empty()
+            || parsed.password().is_some()
         {
             Some(PublicCaptureRefusal::AuthenticatedRequest)
         } else {
@@ -334,6 +349,8 @@ impl Engine {
                 Arc::clone(&first_refusal),
                 tx,
                 active_request,
+                &named_host,
+                deadline,
             )?;
 
             let outcome = tokio::time::timeout(remaining, rx).await;
@@ -386,6 +403,8 @@ impl Engine {
         first_refusal: Arc<Mutex<Option<PublicCaptureDisallowedError>>>,
         tx: oneshot::Sender<Result<CronetResponse>>,
         active_request: Arc<(Mutex<ActiveRequestInner>, Condvar)>,
+        named_host: &str,
+        deadline: tokio::time::Instant,
     ) -> Result<()> {
         let c_url = CString::new(url)?;
         let c_method = CString::new("GET").expect("static GET has no NUL");
@@ -418,7 +437,10 @@ impl Engine {
             overflowed: AtomicBool::new(false),
             read_failed: AtomicBool::new(false),
             chain_evidence: Mutex::new(chain_evidence),
-            blocked_redirect: Mutex::new(None),
+            redirect_error: Arc::new(Mutex::new(None)),
+            named_host: named_host.to_string(),
+            deadline,
+            runtime: tokio::runtime::Handle::current(),
             intercepted_redirect: Mutex::new(None),
             initial_url: url::Url::parse(url).ok(),
             status_code: AtomicI32::new(0),
@@ -627,7 +649,10 @@ struct RequestState {
     overflowed: AtomicBool,
     read_failed: AtomicBool,
     chain_evidence: Mutex<super::HttpCacheEvidence>,
-    blocked_redirect: Mutex<Option<String>>,
+    redirect_error: Arc<Mutex<Option<anyhow::Error>>>,
+    named_host: String,
+    deadline: tokio::time::Instant,
+    runtime: tokio::runtime::Handle,
     intercepted_redirect: Mutex<Option<InterceptedRedirect>>,
     initial_url: Option<url::Url>,
     status_code: AtomicI32,
@@ -783,6 +808,37 @@ fn record_hop_refusal(
     state.require_public_capture_headers && first_refusal.is_some()
 }
 
+/// Looks up the redirect's host off the executor thread, which every request shares, and then
+/// follows the redirect or cancels the request.
+fn follow_after_check(state: &RequestState, target: url::Url) {
+    let active_request = Arc::clone(&state.active_request);
+    let redirect_error = Arc::clone(&state.redirect_error);
+    let named_host = state.named_host.clone();
+    let deadline = state.deadline;
+    // The request may end during the lookup, so the task must not hold on to `state`.
+    state.runtime.spawn(async move {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let error = match super::destination::check(&target, &named_host, remaining).await {
+            Err(error) => error,
+            Ok(_) => {
+                // A request with a handle is alive, and it cannot be destroyed while the lock is
+                // held. Following only posts work to the network thread.
+                let inner = lock_unpoisoned(&active_request.0);
+                let Some(handle) = &inner.handle else {
+                    return;
+                };
+                let result = unsafe { ffi::Cronet_UrlRequest_FollowRedirect(handle.0) };
+                if result == ffi::RESULT_SUCCESS {
+                    return;
+                }
+                anyhow::anyhow!("Cronet FollowRedirect failed: result={result}")
+            }
+        };
+        *lock_unpoisoned(&redirect_error) = Some(error);
+        cancel_active_request(&active_request);
+    });
+}
+
 unsafe extern "C" fn on_redirect_received(
     callback: ffi::Cronet_UrlRequestCallbackPtr,
     request: ffi::Cronet_UrlRequestPtr,
@@ -841,7 +897,11 @@ unsafe extern "C" fn on_redirect_received(
                 .as_ref()
                 .map(|u| u.as_str().to_string())
                 .unwrap_or(raw_loc);
-            *lock_unpoisoned(&state.blocked_redirect) = Some(target_desc);
+            *lock_unpoisoned(&state.redirect_error) =
+                Some(anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::RedirectBlocked,
+                    format!("blocked unsafe redirect to {target_desc}"),
+                )));
             cancel_state_request(state);
             return;
         }
@@ -849,7 +909,11 @@ unsafe extern "C" fn on_redirect_received(
             lock_unpoisoned(&state.chain_evidence)
                 .redirect_urls
                 .push(target.to_string());
-            *lock_unpoisoned(&state.final_url) = target.into();
+            *lock_unpoisoned(&state.final_url) = target.to_string();
+            if !super::destination::is_named(&target, &state.named_host) {
+                follow_after_check(state, target);
+                return;
+            }
         }
         let follow_res = ffi::Cronet_UrlRequest_FollowRedirect(request);
         if follow_res != ffi::RESULT_SUCCESS {
@@ -1172,11 +1236,8 @@ unsafe extern "C" fn on_canceled(
         Ok(redir
             .headers
             .into_response(redir.status_code, redir.final_url, Vec::new()))
-    } else if let Some(target) = lock_unpoisoned(&boxed.blocked_redirect).take() {
-        Err(anyhow::Error::new(TransportError::new(
-            TransportErrorKind::RedirectBlocked,
-            format!("blocked unsafe redirect to {target}"),
-        )))
+    } else if let Some(error) = lock_unpoisoned(&boxed.redirect_error).take() {
+        Err(error)
     } else if boxed.overflowed.load(Ordering::SeqCst) {
         Err(anyhow::Error::new(super::ResponseTooLargeError {
             limit_bytes: boxed.effective_max_body_bytes.load(Ordering::SeqCst),
@@ -1555,6 +1616,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cronet_redirect_to_a_name_is_followed_only_where_it_may_lead() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request.split_whitespace().nth(1).unwrap_or("/");
+                log.lock().unwrap().push(path.to_string());
+                match path.strip_prefix("/to/") {
+                    Some(host) => {
+                        write_redirect(&mut socket, &format!("http://{host}:{port}/end")).await
+                    }
+                    None => write_plain_ok(&mut socket, b"end").await,
+                }
+            }
+        });
+        // Every name reaches the listener, so only the check can stop a request.
+        let options =
+            c"{\"HostResolverRules\":{\"host_resolver_rules\":\"MAP *.lookup.test 127.0.0.1\"}}";
+        let engine = Engine::build(None, "pleb-test", Some(options)).unwrap();
+        for (from, to, follows) in [
+            ("public-a", "public-b", true),
+            ("public-a", "loopback-b", false),
+            ("public-a", "private-b", false),
+            ("loopback-a", "loopback-b", true),
+            ("private-a", "loopback-b", false),
+        ] {
+            seen.lock().unwrap().clear();
+            let url = format!("http://{from}.lookup.test:{port}/to/{to}.lookup.test");
+            let result = engine.get(&url, &[], Duration::from_secs(10), 1024).await;
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                1 + usize::from(follows),
+                "{url}"
+            );
+            match result {
+                Ok(response) => {
+                    assert!(follows, "{url}");
+                    assert_eq!(response.body, b"end");
+                    assert_eq!(
+                        response.final_url,
+                        format!("http://{to}.lookup.test:{port}/end")
+                    );
+                }
+                Err(err) => {
+                    assert!(!follows, "{url}: {err}");
+                    assert_eq!(
+                        super::super::transport_error_kind(&err),
+                        Some(TransportErrorKind::RedirectBlocked)
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn cronet_public_capture_defers_429_no_store_and_propagates_incomplete_redirect() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1614,6 +1735,7 @@ mod tests {
                 None,
                 true,
                 true,
+                None,
             )
             .await
             .expect("429 + no-store must defer public capture refusal for body inspection");
@@ -1634,6 +1756,7 @@ mod tests {
                 None,
                 true,
                 true,
+                None,
             )
             .await
             .err()

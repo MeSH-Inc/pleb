@@ -537,7 +537,9 @@ fn daemon_capabilities_compatible(req: &DaemonRequest, hdr: &DaemonResponseHeade
         return false;
     }
     match req {
-        DaemonRequest::HttpGet { .. } => hdr.cronet_enabled == Some(cfg!(feature = "cronet")),
+        DaemonRequest::HttpGet { .. } => {
+            hdr.checks_named_host && hdr.cronet_enabled == Some(cfg!(feature = "cronet"))
+        }
         DaemonRequest::CefRender { .. } => {
             hdr.cef_policy_revision.as_deref()
                 == Some(crate::transport::cef::EXPECTED_POLICY_REVISION)
@@ -731,6 +733,7 @@ pub async fn daemon_http_get_with_request_options(
         if_none_match: opts.if_none_match.clone(),
         if_modified_since: opts.if_modified_since.clone(),
         stateless_anonymous: opts.stateless_anonymous,
+        named_host: opts.named_host.clone(),
         pdf_max_body_bytes: opts.pdf_max_body_bytes,
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
@@ -1572,6 +1575,7 @@ mod challenge_tests {
             if_none_match: None,
             if_modified_since: None,
             stateless_anonymous: false,
+            named_host: None,
             pdf_max_body_bytes: None,
             expected_protocol_version: Some(PROTOCOL_VERSION),
             expected_build_id: Some("old".into()),
@@ -1603,6 +1607,11 @@ mod challenge_tests {
         diff_cronet.cronet_enabled = Some(!cfg!(feature = "cronet"));
         assert!(!daemon_capabilities_compatible(&http_req, &diff_cronet));
 
+        // A daemon that follows redirects by host name alone -> HTTP incompatible.
+        let mut unchecked_names = DaemonResponseHeader::ok_empty();
+        unchecked_names.checks_named_host = false;
+        assert!(!daemon_capabilities_compatible(&http_req, &unchecked_names));
+
         // Different CEF policy revision -> CEF incompatible.
         let mut diff_policy = DaemonResponseHeader::ok_empty();
         diff_policy.cef_policy_revision = Some("egress-v0".into());
@@ -1624,6 +1633,7 @@ mod challenge_tests {
             if_none_match: None,
             if_modified_since: None,
             stateless_anonymous: false,
+            named_host: None,
             pdf_max_body_bytes: None,
             expected_protocol_version: Some(PROTOCOL_VERSION),
             expected_build_id: Some("client-build".into()),

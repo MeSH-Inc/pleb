@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+If you use the browser renderer, rebuild it once with `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`, because it needs the security fix too.
+
+### Security
+
+- **A page can no longer reach local services through a host name**: a page on a public site could not redirect pleb to an address such as `127.0.0.1`, but it could redirect to a host name with that address, and pleb then read a service on this computer or its network. pleb now looks up each host that a page chooses before it connects. This covers redirects, meta refreshes, alternate versions, page resources and the browser renderer. You can still fetch local addresses and names yourself, and a page on your own network can still lead to other hosts there. Public-only requests were not affected. [SECURITY.md](SECURITY.md) lists the remaining limits.
+
 ### Changed
 
 - **Less waiting on the disk**: an ordinary fetch no longer rewrites `site-cache.json`, which now lists only pages that needed a browser. Those hints last their full 7 days even if you fetch many other sites, and running MCP servers pick up new ones without a restart. Cached pages no longer force a disk flush, and on macOS counted search spend no longer forces a full one. A power loss can cost cached pages, browser hints or the last counted searches. Budgets you declare are now flushed completely.

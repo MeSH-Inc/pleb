@@ -203,6 +203,14 @@ async fn fetch_single_subresource(
         let Ok(robots_client) = ctx.robots_client() else {
             return SubresourceFetchOutcome::Skipped;
         };
+        let page_host = final_url.host_str().unwrap_or_default();
+        if let Err(err) = robots_client.check_destination(&item.url, page_host).await {
+            return if explicit {
+                SubresourceFetchOutcome::ExplicitError(FetchError::Transport(err))
+            } else {
+                SubresourceFetchOutcome::Skipped
+            };
+        }
         if !ctx
             .robots
             .is_allowed_with_policy(&robots_client, item.url.as_str(), public_only)
@@ -229,6 +237,7 @@ async fn fetch_single_subresource(
             _ => SubresourceDest::Asset,
         }),
         public_only,
+        named_host: final_url.host_str().map(str::to_string),
         ..Default::default()
     };
     match execute_ctx_http_get(

@@ -584,6 +584,63 @@ pub fn resolved_addresses_are_public(addresses: &[std::net::SocketAddr]) -> bool
             .all(|addr| !is_local_or_private_ip(addr.ip()))
 }
 
+/// What a non-public address leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalKind {
+    /// This computer.
+    Loopback,
+    /// The link, where cloud hosts serve their metadata.
+    LinkLocal,
+    /// Another address of this computer, or a private network.
+    Private,
+}
+
+/// `None` for an address a page may name.
+///
+/// Two kinds of answer look reserved but stand for a public site: a VPN or proxy tool may answer
+/// every name from 198.18.0.0/15 and route it itself, and an IPv6-only network answers with the
+/// IPv4 address inside 64:ff9b::/96.
+fn local_kind(ip: IpAddr) -> Option<LocalKind> {
+    let ip = match ip {
+        IpAddr::V6(v6) => match v6.segments() {
+            [0, 0, 0, 0, 0, 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
+                IpAddr::V4(((u32::from(high) << 16) | u32::from(low)).into())
+            }
+            _ => ip,
+        },
+        IpAddr::V4(_) => ip,
+    };
+    match ip {
+        IpAddr::V4(v4) => match v4.octets() {
+            [198, 18 | 19, ..] => return None,
+            [0 | 127, ..] => return Some(LocalKind::Loopback),
+            [169, 254, ..] => return Some(LocalKind::LinkLocal),
+            _ => {}
+        },
+        IpAddr::V6(v6) if v6.is_loopback() || v6.is_unspecified() => {
+            return Some(LocalKind::Loopback)
+        }
+        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => return Some(LocalKind::LinkLocal),
+        IpAddr::V6(_) => {}
+    }
+    is_local_or_private_ip(ip).then_some(LocalKind::Private)
+}
+
+/// Whether any of `addresses` is one that a page on a public site must not send pleb to.
+pub fn leads_to_local(addresses: &[std::net::SocketAddr]) -> bool {
+    addresses.iter().any(|addr| local_kind(addr.ip()).is_some())
+}
+
+/// Whether the host with addresses `from` is itself on the kind of network that `to` leads to.
+pub fn reaches_same_kind(from: &[std::net::SocketAddr], to: &[std::net::SocketAddr]) -> bool {
+    let from: Vec<_> = from.iter().map(|addr| local_kind(addr.ip())).collect();
+    !from.is_empty()
+        && !from.contains(&None)
+        && to
+            .iter()
+            .all(|addr| local_kind(addr.ip()).is_none_or(|kind| from.contains(&Some(kind))))
+}
+
 fn is_ambiguous_numeric_ipv4(norm: &str) -> bool {
     if norm.is_empty() {
         return false;
@@ -710,6 +767,48 @@ fn is_shared_public_suffix(domain: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_are_sorted_by_what_they_lead_to() {
+        use LocalKind::{LinkLocal, Loopback, Private};
+        for (ip, kind) in [
+            ("93.184.216.34", None),
+            ("2606:4700:4700::1111", None),
+            ("127.0.0.1", Some(Loopback)),
+            ("0.0.0.0", Some(Loopback)),
+            ("::1", Some(Loopback)),
+            ("::", Some(Loopback)),
+            ("::ffff:127.0.0.1", Some(Loopback)),
+            ("169.254.169.254", Some(LinkLocal)),
+            ("fe80::1", Some(LinkLocal)),
+            ("10.0.0.1", Some(Private)),
+            ("192.168.1.1", Some(Private)),
+            ("100.64.0.1", Some(Private)),
+            ("fd00:ec2::254", Some(Private)),
+            // Stand-ins for a public site: a VPN tool's answer, and IPv4 over an IPv6-only network.
+            ("198.18.0.7", None),
+            ("64:ff9b::5db8:d822", None),
+            ("64:ff9b::7f00:1", Some(Loopback)),
+            ("64:ff9b::a00:1", Some(Private)),
+        ] {
+            assert_eq!(local_kind(ip.parse().unwrap()), kind, "{ip}");
+        }
+        let at = |ip: &str| std::net::SocketAddr::new(ip.parse().unwrap(), 80);
+        // One local answer among public ones is enough to refuse the name.
+        assert!(leads_to_local(&[at("93.184.216.34"), at("127.0.0.1")]));
+        // A host that is only partly private is not a private host.
+        let private = [at("10.0.0.1")];
+        assert!(reaches_same_kind(&private, &[at("10.9.9.9")]));
+        assert!(!reaches_same_kind(
+            &private,
+            &[at("10.9.9.9"), at("127.0.0.1")]
+        ));
+        assert!(!reaches_same_kind(
+            &[at("10.0.0.1"), at("93.184.216.34")],
+            &private
+        ));
+        assert!(!reaches_same_kind(&[], &private));
+    }
 
     #[test]
     fn resolves_github_gitlab_and_gist_raw_sources() {

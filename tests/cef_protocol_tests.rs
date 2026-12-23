@@ -2348,6 +2348,103 @@ fn own_ipv6() -> Option<std::net::Ipv6Addr> {
 }
 
 #[cfg(unix)]
+fn compile_ssrf_harness(dir: &Path, source: &str) -> PathBuf {
+    let src = dir.join("harness.c");
+    let bin = dir.join("harness");
+    fs::write(&src, source).unwrap();
+    let compile = std::process::Command::new("cc")
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cef"))
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("cc compiler must be available");
+    assert!(
+        compile.status.success(),
+        "C harness failed to compile:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    bin
+}
+
+#[test]
+fn renderer_and_transport_agree_on_where_a_page_may_lead() {
+    use pleb::policy::source::{leads_to_local, reaches_same_kind};
+    use std::net::{IpAddr, SocketAddr};
+
+    let dir = TempStateDir::new();
+    // Prints what the C rule says for each pair of addresses, and then for a name.
+    let bin = compile_ssrf_harness(
+        dir.path(),
+        r#"
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include "ssrf.h"
+
+int main(int argc, char** argv) {
+    for (int from = 1; from < argc; from++) {
+        for (int to = 1; to < argc; to++) {
+            putchar('0' + pleb_kinds_allow(pleb_host_kinds(argv[from]), pleb_host_kinds(argv[to])));
+        }
+    }
+    putchar('0' + (pleb_host_kinds("localhost") == PLEB_KIND_LOOPBACK));
+    return 0;
+}
+"#,
+    );
+    let mut addresses: Vec<IpAddr> = [
+        "93.184.216.34",
+        "2606:4700:4700::1111",
+        "127.0.0.1",
+        "0.0.0.0",
+        "::1",
+        "::",
+        "::2",
+        "::ffff:127.0.0.1",
+        "::ffff:93.184.216.34",
+        "169.254.169.254",
+        "fe80::1",
+        "fec0::1",
+        "10.0.0.1",
+        "192.168.1.1",
+        "100.64.0.1",
+        "203.0.113.9",
+        "224.0.0.1",
+        "fd00:ec2::254",
+        "198.18.0.7",
+        "198.20.0.7",
+        "64:ff9b::5db8:d822",
+        "64:ff9b::7f00:1",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b:1::1",
+    ]
+    .iter()
+    .map(|ip| ip.parse().unwrap())
+    .collect();
+    // This computer's own address, if it has a network. Connecting a UDP socket sends nothing.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    if socket.connect("192.0.2.1:9").is_ok() {
+        addresses.push(socket.local_addr().unwrap().ip());
+    }
+
+    let out = std::process::Command::new(&bin)
+        .args(addresses.iter().map(IpAddr::to_string))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let at = |ip: &IpAddr| [SocketAddr::new(*ip, 0)];
+    let mut expected = String::new();
+    for from in &addresses {
+        for to in &addresses {
+            let ok = !leads_to_local(&at(to)) || reaches_same_kind(&at(from), &at(to));
+            expected.push(if ok { '1' } else { '0' });
+        }
+    }
+    expected.push('1');
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+}
+
 #[test]
 fn differential_c_ssrf_header_matches_rust_policy_and_passes_sanitizers() {
     use pleb::policy::is_local_or_private_host;

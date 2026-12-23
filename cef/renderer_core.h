@@ -94,6 +94,9 @@ static char g_req_host[256];
 static int g_blocked_redirect = 0;
 static char g_blocked_redirect_reason[256];
 static int g_allow_blank_reset = 0;
+static unsigned long g_req_generation = 0;
+static void pleb_stop_lookups(void);
+static int g_uses_proxy = 0;
 
 #define PLEB_MAX_HTML_BYTES (64u * 1024u * 1024u)
 #define PLEB_MAX_FINAL_URL_BYTES (16u * 1024u)
@@ -432,6 +435,7 @@ static void pleb_close_browser_and_shutdown(void) {
         g_browser->base.release(&g_browser->base);
         g_browser = NULL;
     }
+    pleb_stop_lookups();
     cef_shutdown();
 }
 
@@ -476,6 +480,7 @@ static int pleb_set_active_request_origin(const char* url, char* err_out, size_t
     pthread_mutex_lock(&g_nav_policy_mutex);
     g_req_has_active = 1;
     g_req_is_local = is_local;
+    g_req_generation++;
     snprintf(g_req_host, sizeof(g_req_host), "%s", host);
     g_blocked_redirect = 0;
     g_blocked_redirect_reason[0] = '\0';
@@ -594,13 +599,204 @@ static int pleb_url_allowed_for_active_render(
     return 1;
 }
 
+// ── Where a host name chosen by a page leads ──────────────────────────────
+// The checks above judge a host by its spelling. A name can still have an
+// address of this computer or its network, so a host other than the requested
+// one is looked up first. Lookups block, so workers do them and then continue
+// or cancel the request. An answer is kept as long as a page needs to load.
+
+#define PLEB_LOOKUP_WORKERS 8
+#define PLEB_LOOKUP_KEEP_MS 10000
+#define PLEB_LOOKUP_MAX_WAITING 4096
+
+typedef struct PlebLookupWaiter {
+    cef_callback_t* callback;
+    int is_main_frame;
+    struct PlebLookupWaiter* next;
+} PlebLookupWaiter;
+
+typedef struct PlebLookup {
+    char host[256];
+    char named_host[256];
+    unsigned long generation;
+    enum { PLEB_LOOKUP_QUEUED, PLEB_LOOKUP_RUNNING, PLEB_LOOKUP_DONE } state;
+    int allowed;
+    int64_t done_at;
+    PlebLookupWaiter* waiters;
+    struct PlebLookup* next;
+} PlebLookup;
+
+static pthread_mutex_t g_lookup_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_lookup_ready = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_lookup_idle = PTHREAD_COND_INITIALIZER;
+static PlebLookup* g_lookups = NULL;
+static int g_lookup_workers = 0;
+static int g_lookup_waiting = 0;
+static int g_lookup_answering = 0;
+static int g_lookup_stopped = 0;
+
+static int64_t pleb_monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void pleb_lookup_refused(const char* host, unsigned long generation) {
+    pthread_mutex_lock(&g_nav_policy_mutex);
+    int current = generation == g_req_generation;
+    pthread_mutex_unlock(&g_nav_policy_mutex);
+    if (!current) return;
+    char reason[256];
+    snprintf(reason, sizeof(reason),
+             "blocked SSRF redirect/request to host %.150s, which leads to a local or private address",
+             host);
+    pleb_record_blocked_redirect(reason);
+}
+
+static void* pleb_lookup_main(void* unused) {
+    (void)unused;
+    pthread_mutex_lock(&g_lookup_mutex);
+    for (;;) {
+        PlebLookup* work = g_lookups;
+        while (work && work->state != PLEB_LOOKUP_QUEUED) work = work->next;
+        if (!work) {
+            pthread_cond_wait(&g_lookup_ready, &g_lookup_mutex);
+            continue;
+        }
+        work->state = PLEB_LOOKUP_RUNNING;
+        pthread_mutex_unlock(&g_lookup_mutex);
+
+        // Only a finished lookup is ever freed, so `work` stays valid here.
+        unsigned int to = pleb_host_kinds(work->host);
+        int allowed = pleb_kinds_allow(0, to);
+        // On a private network, one of its hosts may use another.
+        if (!allowed) allowed = pleb_kinds_allow(pleb_host_kinds(work->named_host), to);
+
+        pthread_mutex_lock(&g_lookup_mutex);
+        work->allowed = allowed;
+        work->done_at = pleb_monotonic_ms();
+        work->state = PLEB_LOOKUP_DONE;
+        PlebLookupWaiter* waiters = work->waiters;
+        work->waiters = NULL;
+        char host[256];
+        snprintf(host, sizeof(host), "%s", work->host);
+        unsigned long generation = work->generation;
+        for (PlebLookupWaiter* w = waiters; w; w = w->next) g_lookup_waiting--;
+        if (g_lookup_stopped) break;
+        g_lookup_answering++;
+        pthread_mutex_unlock(&g_lookup_mutex);
+
+        while (waiters) {
+            PlebLookupWaiter* w = waiters;
+            waiters = w->next;
+            if (allowed) {
+                w->callback->cont(w->callback);
+            } else {
+                if (w->is_main_frame) pleb_lookup_refused(host, generation);
+                w->callback->cancel(w->callback);
+            }
+            w->callback->base.release(&w->callback->base);
+            free(w);
+        }
+        pthread_mutex_lock(&g_lookup_mutex);
+        g_lookup_answering--;
+        pthread_cond_broadcast(&g_lookup_idle);
+    }
+    pthread_mutex_unlock(&g_lookup_mutex);
+    return NULL;
+}
+
+// CEF must not be called once it shuts down, and a lookup can outlast it.
+static void pleb_stop_lookups(void) {
+    pthread_mutex_lock(&g_lookup_mutex);
+    g_lookup_stopped = 1;
+    while (g_lookup_answering > 0) pthread_cond_wait(&g_lookup_idle, &g_lookup_mutex);
+    pthread_mutex_unlock(&g_lookup_mutex);
+}
+
+// Answers at once if the host is known, and otherwise keeps `callback` until it is.
+static cef_return_value_t pleb_check_destination(
+    const char* url,
+    int is_main_frame,
+    cef_callback_t* callback) {
+    int has_userinfo = 0;
+    char host[256];
+    // Only inline schemes get here without a host.
+    if (g_uses_proxy || !url || !pleb_parse_http_host(url, &has_userinfo, host, sizeof(host))) {
+        return RV_CONTINUE;
+    }
+    char named_host[256];
+    pthread_mutex_lock(&g_nav_policy_mutex);
+    snprintf(named_host, sizeof(named_host), "%s", g_req_host);
+    unsigned long generation = g_req_generation;
+    pthread_mutex_unlock(&g_nav_policy_mutex);
+    if (pleb_streq_ascii_ci(host, named_host)) return RV_CONTINUE;
+
+    cef_return_value_t result = RV_CANCEL;
+    int refused = 0;
+    int64_t now = pleb_monotonic_ms();
+    pthread_mutex_lock(&g_lookup_mutex);
+    PlebLookup* found = NULL;
+    PlebLookup** link = &g_lookups;
+    while (*link) {
+        PlebLookup* entry = *link;
+        if (entry->state == PLEB_LOOKUP_DONE &&
+            (entry->generation != generation ||
+             now - entry->done_at > PLEB_LOOKUP_KEEP_MS)) {
+            *link = entry->next;
+            free(entry);
+            continue;
+        }
+        if (entry->generation == generation && pleb_streq_ascii_ci(entry->host, host)) {
+            found = entry;
+        }
+        link = &entry->next;
+    }
+    if (found && found->state == PLEB_LOOKUP_DONE) {
+        result = found->allowed ? RV_CONTINUE : RV_CANCEL;
+        refused = !found->allowed;
+        goto unlock;
+    }
+    while (g_lookup_workers < PLEB_LOOKUP_WORKERS) {
+        pthread_t worker;
+        if (pthread_create(&worker, NULL, pleb_lookup_main, NULL) != 0) break;
+        pthread_detach(worker);
+        g_lookup_workers++;
+    }
+    if (g_lookup_stopped || !callback || !g_lookup_workers || g_lookup_waiting >= PLEB_LOOKUP_MAX_WAITING) goto unlock;
+    PlebLookupWaiter* waiter = (PlebLookupWaiter*)calloc(1, sizeof(*waiter));
+    if (!waiter) goto unlock;
+    if (!found) {
+        found = (PlebLookup*)calloc(1, sizeof(*found));
+        if (!found) {
+            free(waiter);
+            goto unlock;
+        }
+        snprintf(found->host, sizeof(found->host), "%s", host);
+        snprintf(found->named_host, sizeof(found->named_host), "%s", named_host);
+        found->generation = generation;
+        *link = found;
+        pthread_cond_signal(&g_lookup_ready);
+    }
+    waiter->callback = callback;
+    waiter->is_main_frame = is_main_frame;
+    waiter->next = found->waiters;
+    found->waiters = waiter;
+    g_lookup_waiting++;
+    result = RV_CONTINUE_ASYNC;
+unlock:
+    pthread_mutex_unlock(&g_lookup_mutex);
+    if (refused && is_main_frame) pleb_lookup_refused(host, generation);
+    return result;
+}
+
 static cef_return_value_t CEF_CALLBACK on_before_resource_load(
     cef_resource_request_handler_t* self,
     cef_browser_t* browser,
     cef_frame_t* frame,
     cef_request_t* request,
     cef_callback_t* callback) {
-    (void)self; (void)browser; (void)frame; (void)callback;
+    (void)self; (void)browser; (void)frame;
     if (!request) return RV_CONTINUE;
     cef_resource_type_t rt = request->get_resource_type(request);
     int is_main_frame = (rt == RT_MAIN_FRAME);
@@ -608,17 +804,24 @@ static cef_return_value_t CEF_CALLBACK on_before_resource_load(
     char reason[256];
     reason[0] = '\0';
     int allowed = pleb_url_allowed_for_active_render(url, is_main_frame, reason, sizeof(reason));
-    free(url);
     if (!allowed) {
+        free(url);
         if (is_main_frame) {
             pleb_record_blocked_redirect(reason);
         }
         return RV_CANCEL;
     }
-    if (pleb_is_tracked_subresource(rt)) {
+    // A waiting request counts as in flight. Its completion is reported even if it is refused.
+    int tracked = pleb_is_tracked_subresource(rt);
+    if (tracked) {
         __atomic_fetch_add(&g_inflight_subresources, 1, __ATOMIC_ACQ_REL);
     }
-    return RV_CONTINUE;
+    cef_return_value_t result = pleb_check_destination(url, is_main_frame, callback);
+    free(url);
+    if (tracked && result == RV_CANCEL) {
+        pleb_inflight_dec_clamped();
+    }
+    return result;
 }
 
 static void CEF_CALLBACK on_resource_redirect(
@@ -1649,12 +1852,6 @@ static char* pleb_build_combined_meta_json(size_t* out_len) {
 static int pleb_may_stay_in_document(const char* current_url, const char* next_url) {
     if (!current_url || !current_url[0] || strcmp(current_url, "about:blank") == 0) return 0;
     return strchr(current_url, '#') || strchr(next_url, '#');
-}
-
-static int64_t pleb_monotonic_ms(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
 // Ends a load that the previous request gave up on, so that its late events are not taken for

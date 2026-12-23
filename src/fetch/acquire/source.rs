@@ -197,6 +197,7 @@ pub(in crate::fetch) async fn acquire_raw_source(
     let req_opts = RequestHeaderOptions {
         stateless_anonymous: cache_eligible,
         public_only: options.public_only,
+        named_host: candidate.raw_url.host_str().map(str::to_string),
         disable_redirects: sent_validators,
         if_none_match: stale_entry.as_ref().and_then(|e| e.etag.clone()),
         if_modified_since: stale_entry.as_ref().and_then(|e| e.last_modified.clone()),
@@ -618,6 +619,8 @@ pub(super) struct MirrorFetchRequest<'a> {
     pub(super) stateless_anonymous: bool,
     pub(super) public_only: bool,
     pub(super) mode: AcquisitionMode<'a>,
+    /// The host of the page that chose `mirror_url`.
+    pub(super) page_host: &'a str,
 }
 
 pub(super) struct MirrorDiscoveryRequest<'a> {
@@ -649,6 +652,7 @@ pub(super) async fn fetch_validated_mirror(
         stateless_anonymous,
         public_only,
         mode,
+        page_host,
     } = req;
     let evidence_capture = mode.is_public_capture();
     if evidence_capture {
@@ -723,6 +727,13 @@ pub(super) async fn fetch_validated_mirror(
         }
         if !evidence_capture && respect_robots {
             let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+            if robots_client
+                .check_destination(&current_mirror, page_host)
+                .await
+                .is_err()
+            {
+                return Ok(None);
+            }
             if !ctx
                 .robots
                 .is_allowed_with_policy(&robots_client, current_mirror.as_str(), public_only)
@@ -735,6 +746,7 @@ pub(super) async fn fetch_validated_mirror(
             accept_markdown: true,
             stateless_anonymous,
             public_only,
+            named_host: Some(page_host.to_string()),
             disable_redirects: true,
             ..Default::default()
         };
@@ -917,6 +929,7 @@ pub(super) async fn try_fetch_markdown_mirror(
                 stateless_anonymous,
                 public_only,
                 mode,
+                page_host: final_url_parsed.host_str().unwrap_or_default(),
             },
         )
         .await;
@@ -947,6 +960,7 @@ pub(super) async fn try_fetch_markdown_mirror(
                     stateless_anonymous,
                     public_only,
                     mode,
+                    page_host: final_url_parsed.host_str().unwrap_or_default(),
                 },
             )
             .await;

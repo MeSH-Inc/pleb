@@ -1356,6 +1356,7 @@ async fn proxy_sentinel_secrets_redacted_across_debug_and_cef_refuses_credential
         if_none_match: None,
         if_modified_since: None,
         stateless_anonymous: false,
+        named_host: None,
         pdf_max_body_bytes: None,
         expected_protocol_version: None,
         expected_build_id: None,

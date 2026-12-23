@@ -978,7 +978,24 @@ impl CdpSession {
                     && (self.state.main_frame_id.is_none()
                         || params.frame_id.as_deref() == self.state.main_frame_id.as_deref());
 
-                match self.validate_event_url(&params.request.url, "Fetch.requestPaused") {
+                let mut verdict =
+                    self.validate_event_url(&params.request.url, "Fetch.requestPaused");
+                // Chrome guards the other requests of a page itself. A remote browser looks
+                // names up on its own network.
+                if params.resource_type.as_deref() == Some("Document")
+                    && self.cdp_url.scheme() == "ws"
+                {
+                    if let Ok(url) = &verdict {
+                        let named_host = self.initial_target_url.host_str().unwrap_or_default();
+                        let remaining = reply_deadline.saturating_duration_since(Instant::now());
+                        if let Err(err) =
+                            crate::transport::destination::check(url, named_host, remaining).await
+                        {
+                            verdict = Err(err);
+                        }
+                    }
+                }
+                match verdict {
                     Ok(_) => {
                         self.send_tracked_cmd(
                             "Fetch.continueRequest",
@@ -2247,6 +2264,120 @@ mod tests {
     use tokio::net::TcpListener;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// A browser that asks to open `target` during a navigation, and what pleb answers.
+    async fn answer_to_navigation(target: &'static str) -> (String, Result<(), FetchError>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answer = Arc::new(Mutex::new(String::new()));
+        let seen = Arc::clone(&answer);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
+                    continue;
+                };
+                while let Ok(Some(WsMessage::Text(text))) = ws.recv().await {
+                    let call: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let method = call["method"].as_str().unwrap_or("");
+                    let mut events = Vec::new();
+                    let result = match method {
+                        "Target.createTarget" => json!({ "targetId": "t" }),
+                        "Target.attachToTarget" => json!({ "sessionId": "s" }),
+                        "Target.closeTarget" => json!({ "success": true }),
+                        "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "mf" } } }),
+                        "Page.navigate" => {
+                            events.push(json!({
+                                "method": "Fetch.requestPaused",
+                                "params": {
+                                    "requestId": "p",
+                                    "frameId": "mf",
+                                    "resourceType": "Document",
+                                    "request": { "url": target, "method": "GET" }
+                                }
+                            }));
+                            json!({ "frameId": "mf", "loaderId": "l" })
+                        }
+                        "Fetch.continueRequest" | "Fetch.failRequest" => {
+                            *seen.lock().unwrap() = method.to_string();
+                            events.push(json!({
+                                "method": "Network.responseReceived",
+                                "params": {
+                                    "requestId": "l",
+                                    "frameId": "mf",
+                                    "type": "Document",
+                                    "response": {
+                                        "url": "http://public-b.lookup.test/",
+                                        "status": 200,
+                                        "mimeType": "text/html",
+                                        "headers": {}
+                                    }
+                                }
+                            }));
+                            events.push(json!({ "method": "Page.loadEventFired", "params": {} }));
+                            json!({})
+                        }
+                        "DOM.getDocument" => json!({ "root": { "nodeId": 7 } }),
+                        "DOM.getOuterHTML" => json!({
+                            "outerHTML": "<html><body><main><h1>Page</h1><p>Some text.</p></main></body></html>"
+                        }),
+                        _ => json!({}),
+                    };
+                    events.push(json!({ "id": call["id"], "result": result }));
+                    for mut message in events {
+                        if !call["sessionId"].is_null() {
+                            message["sessionId"] = call["sessionId"].clone();
+                        }
+                        if ws.send(WsMessage::Text(message.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let state_dir =
+            std::path::PathBuf::from(format!("/tmp/pleb-t-{}-cdp-name-{seq}", std::process::id()));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            cdp_url: Some(format!("ws://{addr}/devtools/browser")),
+            timeout: Duration::from_secs(5),
+            cdp_timeout: Duration::from_secs(5),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let result = fetch_document(
+            &ctx,
+            "http://public-a.lookup.test/",
+            &FetchOptions {
+                render: RenderMode::Cdp,
+                ..Default::default()
+            },
+        )
+        .await
+        .map(drop);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let answer = answer.lock().unwrap().clone();
+        (answer, result)
+    }
+
+    #[tokio::test]
+    async fn cdp_navigation_to_a_name_is_allowed_only_where_it_may_lead() {
+        let (answer, result) = answer_to_navigation("http://public-b.lookup.test/").await;
+        assert_eq!(answer, "Fetch.continueRequest");
+        result.unwrap();
+
+        let (answer, result) = answer_to_navigation("http://loopback-b.lookup.test/").await;
+        assert_eq!(answer, "Fetch.failRequest");
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("local or private address"),
+            "{err}"
+        );
+    }
 
     #[tokio::test]
     async fn navigating_cdp_wait_for_selector_fails_fast_on_200_verification_interstitial() {
