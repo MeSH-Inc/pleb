@@ -577,31 +577,45 @@ pub(super) fn cell_has_visible_text(node: NodeRef<'_>) -> bool {
 }
 
 pub(in crate::extract) fn subtree_has_table_content(
-    node: NodeRef<'_>,
+    root: NodeRef<'_>,
     hints: &RenderHints,
 ) -> bool {
-    match node.value() {
-        Node::Text(text) => text
-            .chars()
-            .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}')),
-        Node::Element(el) => {
-            let tag = el.name();
-            if is_inert_tag(tag) {
-                return false;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            Node::Text(text) => {
+                if text
+                    .chars()
+                    .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}'))
+                {
+                    return true;
+                }
+                continue;
             }
-            if matches!(tag, "img" | "picture" | "math")
-                || hints.cell_icon_labels.contains_key(&node.id())
-            {
-                return true;
+            Node::Element(el) => {
+                let tag = el.name();
+                if is_inert_tag(tag) {
+                    continue;
+                }
+                if matches!(tag, "img" | "picture" | "math")
+                    || hints.cell_icon_labels.contains_key(&node.id())
+                {
+                    return true;
+                }
+                if tag == "svg" {
+                    if extract_svg_diagram_summary(node, el).is_some()
+                        || extract_cell_svg_label(node, el, hints).is_some()
+                    {
+                        return true;
+                    }
+                    continue;
+                }
             }
-            if tag == "svg" {
-                return extract_svg_diagram_summary(node, el).is_some()
-                    || extract_cell_svg_label(node, el, hints).is_some();
-            }
-            node.children().any(|c| subtree_has_table_content(c, hints))
+            _ => {}
         }
-        _ => node.children().any(|c| subtree_has_table_content(c, hints)),
+        stack.extend(node.children().rev());
     }
+    false
 }
 
 pub(in crate::extract) fn try_extract_code_gutter_table(
@@ -874,32 +888,39 @@ pub(in crate::extract) fn parse_table_span_attr(el: &Element, attr: &str) -> usi
         .unwrap_or(1)
 }
 
-fn collect_td_math_cell(node: NodeRef<'_>, out: &mut Vec<String>) -> bool {
-    match node.value() {
-        Node::Text(text) => text
-            .chars()
-            .all(|c| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':')),
-        Node::Element(el) => {
-            if is_inert_tag(el.name()) {
-                return true;
-            }
-            if el.name() == "math" {
-                let Some(tex) = find_tex_annotation(node) else {
+fn collect_td_math_cell(root: NodeRef<'_>, out: &mut Vec<String>) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            Node::Text(text) => {
+                if !text
+                    .chars()
+                    .all(|c| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':'))
+                {
                     return false;
-                };
-                out.push(tex);
-                return true;
+                }
+                continue;
             }
-            if matches!(el.name(), "img" | "svg" | "input") {
-                return false;
+            Node::Element(el) => {
+                if is_inert_tag(el.name()) {
+                    continue;
+                }
+                if el.name() == "math" {
+                    let Some(tex) = find_tex_annotation(node) else {
+                        return false;
+                    };
+                    out.push(tex);
+                    continue;
+                }
+                if matches!(el.name(), "img" | "svg" | "input") {
+                    return false;
+                }
             }
-            node.children()
-                .all(|child| collect_td_math_cell(child, out))
+            _ => {}
         }
-        _ => node
-            .children()
-            .all(|child| collect_td_math_cell(child, out)),
+        stack.extend(node.children().rev());
     }
+    true
 }
 
 fn has_eqno_marker(td: NodeRef<'_>) -> bool {
@@ -1119,8 +1140,13 @@ pub(super) fn collect_plain_text(
             cell: NodeId,
         },
         AfterBlock,
+        /// The note's body is in `out`; the text around it waits in `outer`.
+        AfterNote {
+            mark: Option<String>,
+        },
     }
 
+    let mut outer: Vec<String> = Vec::new();
     let mut stack = vec![Step::Enter {
         node: root,
         in_interactive,
@@ -1148,6 +1174,22 @@ pub(super) fn collect_plain_text(
                 if !out.is_empty() && !out.ends_with('\n') {
                     trim_trailing_spaces(out);
                     out.push('\n');
+                }
+                continue;
+            }
+            Step::AfterNote { mark } => {
+                let body = std::mem::replace(out, outer.pop().expect("text around the note"));
+                if let Some(body) = collapse_non_empty(&body) {
+                    if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                        out.push(' ');
+                    }
+                    out.push('[');
+                    if let Some(mark) = mark {
+                        out.push_str(&mark);
+                        out.push_str(": ");
+                    }
+                    out.push_str(&body);
+                    out.push(']');
                 }
                 continue;
             }
@@ -1249,10 +1291,19 @@ pub(super) fn collect_plain_text(
                         CfEmailDecoded::InlineAddress(_) => {}
                     }
                 }
-                if has_class_token(el, "ltx_note")
-                    && emit_ltx_note_plain(node, in_interactive, rescued, hints, out)
-                {
-                    continue;
+                if has_class_token(el, "ltx_note") {
+                    if let Some((mark, content)) = find_ltx_note_parts(node) {
+                        outer.push(std::mem::take(out));
+                        stack.push(Step::AfterNote { mark });
+                        for child in ltx_note_body(content).rev() {
+                            stack.push(Step::Enter {
+                                node: child,
+                                in_interactive,
+                                in_math_only: false,
+                            });
+                        }
+                        continue;
+                    }
                 }
                 if tag == "math" {
                     if let Some(tex) = find_tex_annotation(node) {
@@ -1478,39 +1529,17 @@ pub(in crate::extract) fn find_ltx_note_parts(
     Some((mark, content))
 }
 
-fn emit_ltx_note_plain(
-    node: NodeRef<'_>,
-    in_interactive: bool,
-    rescued: &HashMap<NodeId, RescuedPanelMeta>,
-    hints: &RenderHints,
-    out: &mut String,
-) -> bool {
-    let Some((mark, content)) = find_ltx_note_parts(node) else {
-        return false;
-    };
-    let mut body = String::new();
-    for child in content.children() {
-        if let Node::Element(el) = child.value() {
-            if has_class_token(el, "ltx_note_mark") || has_class_token(el, "ltx_note_type") {
-                continue;
-            }
-        }
-        collect_plain_text(child, in_interactive, false, rescued, hints, &mut body);
-    }
-    let Some(trimmed) = collapse_non_empty(&body) else {
-        return true;
-    };
-    if !out.is_empty() && !out.ends_with([' ', '\n']) {
-        out.push(' ');
-    }
-    out.push('[');
-    if let Some(m) = mark {
-        out.push_str(&m);
-        out.push_str(": ");
-    }
-    out.push_str(&trimmed);
-    out.push(']');
-    true
+/// A LaTeXML note's content without its mark and type labels.
+pub(in crate::extract) fn ltx_note_body(
+    content: NodeRef<'_>,
+) -> impl DoubleEndedIterator<Item = NodeRef<'_>> {
+    content.children().filter(|child| {
+        !matches!(
+            child.value(),
+            Node::Element(el)
+                if has_class_token(el, "ltx_note_mark") || has_class_token(el, "ltx_note_type")
+        )
+    })
 }
 
 pub(in crate::extract) fn article_reply_depth(el: &Element) -> Option<u8> {

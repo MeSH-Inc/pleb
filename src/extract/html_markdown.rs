@@ -10,8 +10,8 @@ use super::dom::{
     find_ltx_note_parts, find_tex_annotation, for_each_ordered_child, for_each_ordered_child_rev,
     has_class_token, has_role_token, hn_comment_depth, is_cf_email_placeholder,
     is_css_breadcrumb_container, is_display_math, is_inert_tag, is_nested_layout_table,
-    is_svg_chrome_ancestor, is_valid_eqno_inner, parse_table_span_attr, resolve_img_src,
-    resolve_picture_image, should_emit_rescued_heading, subtree_has_table_content,
+    is_svg_chrome_ancestor, is_valid_eqno_inner, ltx_note_body, parse_table_span_attr,
+    resolve_img_src, resolve_picture_image, should_emit_rescued_heading, subtree_has_table_content,
     try_extract_code_gutter_table, try_extract_equation_layout_table, CfEmailDecoded,
     RescuedPanelKind, RescuedPanelMeta,
 };
@@ -46,6 +46,8 @@ fn heading_backlink(node: NodeRef<'_>, el: &Element) -> bool {
             == Some(fragment)
 }
 
+/// Formatting frames open at once, across a table cell and everything around it. Each frame
+/// rewrites all the text inside it, so without a limit nested wrappers grow quadratically.
 const MAX_FRAME_DEPTH: usize = 96;
 
 #[derive(Clone, Copy)]
@@ -168,6 +170,148 @@ enum Step<'a> {
         prev_trim: bool,
     },
     Literal(&'static str),
+    Block(String),
+    LayoutRows {
+        node: NodeRef<'a>,
+        in_interactive: bool,
+    },
+    Compose(Box<Composite<'a>>),
+}
+
+/// Nodes whose rendered text a composite needs on its own, outside the active frames.
+enum Part<'a> {
+    Node(NodeRef<'a>),
+    Children(NodeRef<'a>),
+    NoteBody(NodeRef<'a>),
+}
+
+/// A construct that formats other nodes' rendered text. Its parts render one at a time
+/// on `render_steps`' heap stack, so page nesting never grows the native stack.
+struct Composite<'a> {
+    parts: std::vec::IntoIter<Part<'a>>,
+    rendered: Vec<String>,
+    in_interactive: bool,
+    kind: CompositeKind<'a>,
+}
+
+enum CompositeKind<'a> {
+    LtxNote {
+        mark: Option<String>,
+        follows_sibling: bool,
+    },
+    GridLabel,
+    GridRow(Vec<NodeRef<'a>>),
+    Table(TableRows<'a>),
+    LayoutCell,
+    LayoutOther,
+}
+
+impl<'a> Part<'a> {
+    fn into_work(self, in_interactive: bool) -> Vec<Step<'a>> {
+        let enter = |node| Step::Enter {
+            node,
+            in_interactive,
+            in_math_only: false,
+            ordered_li_prefix: None,
+        };
+        match self {
+            Part::Node(node) => vec![enter(node)],
+            Part::Children(node) => node.children().rev().map(enter).collect(),
+            Part::NoteBody(node) => ltx_note_body(node).rev().map(enter).collect(),
+        }
+    }
+}
+
+fn push_composite<'a>(
+    work: &mut Vec<Step<'a>>,
+    parts: Vec<Part<'a>>,
+    in_interactive: bool,
+    kind: CompositeKind<'a>,
+) {
+    work.push(Step::Compose(Box::new(Composite {
+        rendered: Vec::with_capacity(parts.len()),
+        parts: parts.into_iter(),
+        in_interactive,
+        kind,
+    })));
+}
+
+fn finish_composite(
+    composite: Composite<'_>,
+    hooks: PrunedHooks<'_>,
+    opts: MarkdownRenderOptions<'_>,
+    frames: &mut [Frame],
+) {
+    let mut rendered = composite.rendered.into_iter();
+    match composite.kind {
+        CompositeKind::LtxNote {
+            mark,
+            follows_sibling,
+        } => {
+            let body = rendered.next().unwrap_or_default();
+            let trimmed = body.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let top = frames.last_mut().expect("active frame");
+            top.flush_pending_block_break();
+            if follows_sibling && !top.buf.is_empty() && !top.buf.ends_with(char::is_whitespace) {
+                top.buf.push(' ');
+            }
+            let note = match mark {
+                Some(m) => format!("[{m}: {trimmed}]"),
+                None => format!("[{trimmed}]"),
+            };
+            append_normalized(&mut top.buf, &note, top.is_pre);
+            top.write_epoch += 1;
+            top.trim_leading_spaces = false;
+        }
+        CompositeKind::GridLabel => {
+            let feature = normalize_table_cell(&rendered.next().unwrap_or_default());
+            push_block_output(frames, &format!("\n\n{feature}\n\n"));
+        }
+        CompositeKind::GridRow(row) => {
+            let mut cells = row.iter().zip(rendered).map(|(cell, value)| {
+                let value = normalize_table_cell(&value);
+                let el = cell.value().as_element();
+                match el.and_then(super::dom::grid_column) {
+                    Some(label)
+                        if value.is_empty()
+                            && el.is_some_and(|e| e.attr("data-plan").is_some()) =>
+                    {
+                        format!("{label}=[unknown]")
+                    }
+                    Some(label) => format!("{label}={value}"),
+                    None => value,
+                }
+            });
+            let feature = cells.next().expect("validated grid row");
+            let values = cells.collect::<Vec<_>>().join(", ");
+            push_block_output(frames, &format!("\n\n{feature}: {values}\n\n"));
+        }
+        CompositeKind::Table(table) => {
+            push_block_output(
+                frames,
+                &format_markdown_table(&table, rendered, hooks, opts),
+            );
+        }
+        CompositeKind::LayoutCell => {
+            let inner = rendered.next().unwrap_or_default();
+            let trimmed = inner.trim();
+            if !trimmed.is_empty() {
+                push_block_output(frames, &format!("\n\n{trimmed}\n\n"));
+            }
+        }
+        CompositeKind::LayoutOther => {
+            let piece = rendered.next().unwrap_or_default();
+            if !piece.is_empty() {
+                let top = frames.last_mut().expect("active frame");
+                top.flush_pending_block_break();
+                append_normalized(&mut top.buf, &piece, top.is_pre);
+                top.write_epoch += 1;
+            }
+        }
+    }
 }
 
 fn render_subtree(
@@ -187,28 +331,6 @@ fn render_subtree(
     render_steps(work, hooks, opts, seen_hrefs)
 }
 
-fn render_children<'a>(
-    children: impl DoubleEndedIterator<Item = NodeRef<'a>>,
-    in_interactive: bool,
-    hooks: PrunedHooks<'_>,
-    opts: MarkdownRenderOptions<'_>,
-    seen_hrefs: &mut HashSet<String>,
-) -> String {
-    let work: Vec<Step<'a>> = children
-        .rev()
-        .map(|node| Step::Enter {
-            node,
-            in_interactive,
-            in_math_only: false,
-            ordered_li_prefix: None,
-        })
-        .collect();
-    if work.is_empty() {
-        return String::new();
-    }
-    render_steps(work, hooks, opts, seen_hrefs)
-}
-
 fn render_steps<'a>(
     mut work: Vec<Step<'a>>,
     hooks: PrunedHooks<'_>,
@@ -216,9 +338,53 @@ fn render_steps<'a>(
     seen_hrefs: &mut HashSet<String>,
 ) -> String {
     let mut frames = vec![Frame::new(FrameKind::Root, true, false)];
+    // Renders waiting for a part. Each one's composite is on top of its own work stack.
+    let mut suspended: Vec<(Vec<Step<'a>>, Vec<Frame>)> = Vec::new();
+    // Frames open in the suspended renders, without their roots.
+    let mut outer_depth = 0usize;
 
-    while let Some(step) = work.pop() {
+    loop {
+        let Some(step) = work.pop() else {
+            let mut text = frames.pop().expect("root frame").buf;
+            text.truncate(trim_end_doc_ws(&text).len());
+            let Some((outer_work, outer_frames)) = suspended.pop() else {
+                return text;
+            };
+            work = outer_work;
+            frames = outer_frames;
+            outer_depth -= frames.len() - 1;
+            let Some(Step::Compose(composite)) = work.last_mut() else {
+                unreachable!("a suspended render waits on its composite");
+            };
+            composite.rendered.push(text);
+            continue;
+        };
         match step {
+            Step::Compose(mut composite) => match composite.parts.next() {
+                Some(part) => {
+                    let part_work = part.into_work(composite.in_interactive);
+                    if part_work.is_empty() {
+                        composite.rendered.push(String::new());
+                        work.push(Step::Compose(composite));
+                        continue;
+                    }
+                    work.push(Step::Compose(composite));
+                    outer_depth += frames.len() - 1;
+                    suspended.push((
+                        std::mem::replace(&mut work, part_work),
+                        std::mem::replace(
+                            &mut frames,
+                            vec![Frame::new(FrameKind::Root, true, false)],
+                        ),
+                    ));
+                }
+                None => finish_composite(*composite, hooks, opts, &mut frames),
+            },
+            Step::Block(text) => push_block_output(&mut frames, &text),
+            Step::LayoutRows {
+                node,
+                in_interactive,
+            } => push_layout_rows(node, in_interactive, &mut work),
             Step::Literal(lit) => {
                 if !lit.is_empty() {
                     let top = frames.last_mut().expect("root frame");
@@ -296,7 +462,7 @@ fn render_steps<'a>(
                             ordered_li_prefix,
                             hooks,
                             opts,
-                            seen_hrefs,
+                            outer_depth,
                             &mut frames,
                             &mut work,
                         );
@@ -315,11 +481,6 @@ fn render_steps<'a>(
             }
         }
     }
-
-    let mut root_buf = frames.pop().expect("root frame").buf;
-    let trimmed_len = trim_end_doc_ws(&root_buf).len();
-    root_buf.truncate(trimmed_len);
-    root_buf
 }
 
 fn handle_math_only_node<'a>(
@@ -377,7 +538,7 @@ fn handle_element<'a>(
     ordered_li_prefix: Option<String>,
     hooks: PrunedHooks<'_>,
     opts: MarkdownRenderOptions<'_>,
-    seen_hrefs: &mut HashSet<String>,
+    outer_depth: usize,
     frames: &mut Vec<Frame>,
     work: &mut Vec<Step<'a>>,
 ) {
@@ -454,38 +615,15 @@ fn handle_element<'a>(
     // Pruned-DOM LaTeXML footnotes (`ltx_note`).
     if has_class_token(el, "ltx_note") {
         if let Some((mark, content)) = find_ltx_note_parts(node) {
-            let body = render_children(
-                content.children().filter(|child| {
-                    !matches!(
-                        child.value(),
-                        Node::Element(cel)
-                            if has_class_token(cel, "ltx_note_mark")
-                                || has_class_token(cel, "ltx_note_type")
-                    )
-                }),
+            push_composite(
+                work,
+                vec![Part::NoteBody(content)],
                 in_interactive,
-                hooks,
-                opts,
-                seen_hrefs,
+                CompositeKind::LtxNote {
+                    mark,
+                    follows_sibling: node.prev_sibling().is_some(),
+                },
             );
-            let trimmed = body.trim();
-            if !trimmed.is_empty() {
-                let top = frames.last_mut().expect("active frame");
-                top.flush_pending_block_break();
-                if node.prev_sibling().is_some()
-                    && !top.buf.is_empty()
-                    && !top.buf.ends_with(char::is_whitespace)
-                {
-                    top.buf.push(' ');
-                }
-                let rendered = match mark {
-                    Some(m) => format!("[{m}: {trimmed}]"),
-                    None => format!("[{trimmed}]"),
-                };
-                append_normalized(&mut top.buf, &rendered, top.is_pre);
-                top.write_epoch += 1;
-                top.trim_leading_spaces = false;
-            }
             return;
         }
     }
@@ -570,60 +708,34 @@ fn handle_element<'a>(
 
     if el.attr("data-grid").is_some() && el.attr("role").is_none() {
         if let Some(rows) = labelled_grid_rows(node) {
-            for row in rows {
+            // Rows push in reverse, so the first row renders and prints first.
+            for row in rows.into_iter().rev() {
                 // Empty plan slots on a group label aren't boolean values.
-                if row[1..].iter().copied().all(empty_grid_cell) {
-                    let feature =
-                        render_children(row[0].children(), in_interactive, hooks, opts, seen_hrefs);
-                    push_block_output(
-                        frames,
-                        &format!("\n\n{}\n\n", normalize_table_cell(&feature)),
-                    );
-                    continue;
-                }
-                let mut cells = row
-                    .into_iter()
-                    .filter(|cell| {
-                        !matches!(cell.value(),Node::Element(e) if e.attr("data-plan").is_some())
-                            || !empty_grid_cell(*cell)
-                    })
-                    .map(|cell| {
-                        let value = render_children(
-                            cell.children(),
-                            in_interactive,
-                            hooks,
-                            opts,
-                            seen_hrefs,
-                        );
-                        let value = normalize_table_cell(&value);
-                        match cell.value().as_element().and_then(super::dom::grid_column) {
-                            Some(label)
-                                if value.is_empty()
-                                    && cell
-                                        .value()
-                                        .as_element()
-                                        .is_some_and(|e| e.attr("data-plan").is_some()) =>
-                            {
-                                format!("{label}=[unknown]")
-                            }
-                            Some(label) => format!("{label}={value}"),
-                            None => value,
-                        }
-                    });
-                let feature = cells.next().expect("validated grid row");
-                let values = cells.collect::<Vec<_>>().join(", ");
-                push_block_output(frames, &format!("\n\n{feature}: {values}\n\n"));
+                let (cells, kind) = if row[1..].iter().copied().all(empty_grid_cell) {
+                    (vec![row[0]], CompositeKind::GridLabel)
+                } else {
+                    let cells: Vec<_> = row
+                        .into_iter()
+                        .filter(|cell| {
+                            !matches!(cell.value(), Node::Element(e) if e.attr("data-plan").is_some())
+                                || !empty_grid_cell(*cell)
+                        })
+                        .collect();
+                    (cells.clone(), CompositeKind::GridRow(cells))
+                };
+                let parts = cells.into_iter().map(Part::Children).collect();
+                push_composite(work, parts, in_interactive, kind);
             }
             return;
         }
     }
 
     // Tables (code gutters, equation layout, nested layout, and normalized GFM pipe tables).
-    if tag != "table" && super::dom::is_table_root(el) {
-        if let Some(md) = render_markdown_table(node, in_interactive, hooks, opts, seen_hrefs) {
-            push_block_output(frames, &md);
-            return;
-        }
+    if tag != "table"
+        && super::dom::is_table_root(el)
+        && push_markdown_table(node, in_interactive, work)
+    {
+        return;
     }
     if tag == "table" {
         if !subtree_has_table_content(node, hooks.hints) {
@@ -654,12 +766,13 @@ fn handle_element<'a>(
             return;
         }
         if is_nested_layout_table(node) {
-            render_unwrapped_layout_table(node, in_interactive, hooks, opts, seen_hrefs, frames);
+            work.push(Step::LayoutRows {
+                node,
+                in_interactive,
+            });
             return;
         }
-        if let Some(table_md) = render_markdown_table(node, in_interactive, hooks, opts, seen_hrefs)
-        {
-            push_block_output(frames, &table_md);
+        if push_markdown_table(node, in_interactive, work) {
             return;
         }
         // Fallback: table without cells/columns — render children as a block.
@@ -752,7 +865,7 @@ fn handle_element<'a>(
             .parent()
             .and_then(|p| p.value().as_element())
             .is_some_and(|pe| pe.name() == "li");
-        if frames.len() < MAX_FRAME_DEPTH {
+        if outer_depth + frames.len() < MAX_FRAME_DEPTH {
             trim_end_spaces(&mut frames.last_mut().expect("active frame").buf);
             let mut frame = Frame::new(FrameKind::List { parent_is_li }, true, false);
             for pb in prefix_blocks {
@@ -859,7 +972,7 @@ fn handle_element<'a>(
 
     // Generic block containers (`div`, `section`, `article`, ...) stream directly into the active
     // frame via `Step::EndBlock` so deeply nested wrappers stay O(N) time and O(1) buffer copies.
-    let use_frame = frame_kind.is_some() && frames.len() < MAX_FRAME_DEPTH;
+    let use_frame = frame_kind.is_some() && outer_depth + frames.len() < MAX_FRAME_DEPTH;
 
     if use_frame {
         let (kind, is_blk, is_pre) = frame_kind.unwrap();
@@ -1194,58 +1307,39 @@ fn format_anchor_frame(
     }
 }
 
-fn render_unwrapped_layout_table(
-    node: NodeRef<'_>,
-    in_interactive: bool,
-    hooks: PrunedHooks<'_>,
-    opts: MarkdownRenderOptions<'_>,
-    seen_hrefs: &mut HashSet<String>,
-    frames: &mut [Frame],
-) {
-    for child in node.children() {
+/// Queue a layout table's cells as blocks, first cell on top.
+fn push_layout_rows<'a>(node: NodeRef<'a>, in_interactive: bool, work: &mut Vec<Step<'a>>) {
+    for child in node.children().rev() {
         let Some(tag) = child.value().as_element().map(|e| e.name()) else {
             continue;
         };
         match tag {
-            "tbody" => render_unwrapped_layout_table(
-                child,
+            "tbody" => work.push(Step::LayoutRows {
+                node: child,
                 in_interactive,
-                hooks,
-                opts,
-                seen_hrefs,
-                frames,
-            ),
+            }),
             "tr" => {
-                if let Some(depth) = hn_comment_depth(child) {
-                    push_block_output(frames, &format!("\n\n[Reply depth {depth}]\n\n"));
-                }
-                render_unwrapped_layout_table(
-                    child,
+                work.push(Step::LayoutRows {
+                    node: child,
                     in_interactive,
-                    hooks,
-                    opts,
-                    seen_hrefs,
-                    frames,
-                )
-            }
-            "td" => {
-                let inner =
-                    render_children(child.children(), in_interactive, hooks, opts, seen_hrefs);
-                let trimmed = inner.trim();
-                if !trimmed.is_empty() {
-                    push_block_output(frames, &format!("\n\n{trimmed}\n\n"));
+                });
+                if let Some(depth) = hn_comment_depth(child) {
+                    work.push(Step::Block(format!("\n\n[Reply depth {depth}]\n\n")));
                 }
             }
+            "td" => push_composite(
+                work,
+                vec![Part::Children(child)],
+                in_interactive,
+                CompositeKind::LayoutCell,
+            ),
             "colgroup" | "col" => {}
-            _ => {
-                let piece = render_subtree(child, in_interactive, false, hooks, opts, seen_hrefs);
-                if !piece.is_empty() {
-                    let top = frames.last_mut().expect("active frame");
-                    top.flush_pending_block_break();
-                    append_normalized(&mut top.buf, &piece, top.is_pre);
-                    top.write_epoch += 1;
-                }
-            }
+            _ => push_composite(
+                work,
+                vec![Part::Node(child)],
+                in_interactive,
+                CompositeKind::LayoutOther,
+            ),
         }
     }
 }
@@ -2573,20 +2667,41 @@ pub(super) fn register_cells(node: NodeRef<'_>, el: &Element, cells: &mut HashSe
     }
 }
 
-fn render_markdown_table<'a>(
-    table: NodeRef<'a>,
+/// Queue a table's cells, then its caption. Returns false when it has no usable rows.
+fn push_markdown_table<'a>(
+    node: NodeRef<'a>,
     in_interactive: bool,
+    work: &mut Vec<Step<'a>>,
+) -> bool {
+    let Some(table) = table_rows(node) else {
+        return false;
+    };
+    let parts = table
+        .rows
+        .iter()
+        .flat_map(|row| row.cells.iter().map(|cell| cell.node))
+        .chain(table.caption_node)
+        .map(Part::Children)
+        .collect();
+    push_composite(work, parts, in_interactive, CompositeKind::Table(table));
+    true
+}
+
+/// Lay out a table from its cells' rendered text, in row order, then its caption's.
+fn format_markdown_table(
+    table: &TableRows<'_>,
+    mut rendered: impl Iterator<Item = String>,
     hooks: PrunedHooks<'_>,
     opts: MarkdownRenderOptions<'_>,
-    seen_hrefs: &mut HashSet<String>,
-) -> Option<String> {
+) -> String {
     let TableRows {
         rows,
         caption_node,
         has_any_th,
         has_any_thead,
         has_spans,
-    } = table_rows(table)?;
+    } = table;
+    let (has_any_th, has_any_thead, has_spans) = (*has_any_th, *has_any_thead, *has_spans);
     let row0 = &rows[0];
     let row0_col_header = row0.column_header();
     let ragged = rows.iter().any(|r| r.cells.len() != row0.cells.len());
@@ -2613,13 +2728,7 @@ fn render_markdown_table<'a>(
         flush_active(&mut col, &active_rowspans, &mut out_row);
         for cell in &raw_row.cells {
             flush_active(&mut col, &active_rowspans, &mut out_row);
-            let cell_md = render_children(
-                cell.node.children(),
-                in_interactive,
-                hooks,
-                opts,
-                seen_hrefs,
-            );
+            let cell_md = rendered.next().unwrap_or_default();
             let mut normalized_cell = normalize_table_cell(&cell_md);
             if normalized_cell.is_empty() {
                 // A cell that shows only an icon reads as the icon's label.
@@ -2652,13 +2761,9 @@ fn render_markdown_table<'a>(
         grid.push(out_row);
     }
 
-    if max_cols == 0 {
-        return None;
-    }
-
     let mut out = String::from("\n\n");
-    if let Some(cap) = caption_node {
-        let cap_md = render_children(cap.children(), in_interactive, hooks, opts, seen_hrefs);
+    if caption_node.is_some() {
+        let cap_md = rendered.next().unwrap_or_default();
         let cap_trimmed = trim_doc_ws(&cap_md);
         if !cap_trimmed.is_empty() {
             if normalized_header_table {
@@ -2728,7 +2833,7 @@ fn render_markdown_table<'a>(
     }
 
     out.push('\n');
-    Some(out)
+    out
 }
 
 fn normalize_table_cell(raw: &str) -> String {
@@ -3176,8 +3281,84 @@ fn is_block_element(tag: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{extract_document, ExtractOptions};
+    use super::super::{extract_document, ExtractOptions, OutputFormat};
     use url::Url;
+
+    /// Every shape that once rendered by native recursion, on a stack too small for that.
+    #[test]
+    fn deeply_nested_markup_renders_on_a_small_stack() {
+        const DEPTH: usize = 600;
+        let note = "<span class=ltx_note><span class=ltx_note_mark>1</span>\
+                    <span class=ltx_note_content>word ";
+        let shapes = [
+            ("layout table", "<table><tr><td>word ".repeat(DEPTH)),
+            ("header table", "<table><tr><th>word ".repeat(DEPTH)),
+            ("two columns", "<table><tr><td>a<td>word ".repeat(DEPTH)),
+            (
+                "table footer",
+                "<table><tr><td>word</td></tr><tfoot><tr><td>".repeat(DEPTH),
+            ),
+            (
+                "comment rows",
+                "<table class=comment-tree><tr class=comtr><td class=ind indent=1><td>word "
+                    .repeat(DEPTH),
+            ),
+            ("note", format!("<p>{}", note.repeat(DEPTH))),
+            (
+                "elements in a cell",
+                format!("<table><tr><td>{}word", "<div>".repeat(4 * DEPTH)),
+            ),
+            (
+                "formula in a cell",
+                format!(
+                    "<table><tr><td>{}<math><annotation encoding='application/x-tex'>word\
+                     </annotation></math>",
+                    "<span>".repeat(4 * DEPTH)
+                ),
+            ),
+        ];
+        for (name, html) in shapes {
+            for format in [OutputFormat::Markdown, OutputFormat::Text] {
+                let html = html.clone();
+                let content = std::thread::Builder::new()
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        let base = Url::parse("https://example.org/nested").unwrap();
+                        let options = ExtractOptions {
+                            format,
+                            ..Default::default()
+                        };
+                        extract_document(&html, &base, Some("text/html"), &options)
+                            .expect("extract nested markup")
+                            .content
+                    })
+                    .unwrap()
+                    .join()
+                    .unwrap();
+                assert!(content.contains("word"), "{name} lost its text");
+            }
+        }
+    }
+
+    #[test]
+    fn wrappers_nested_through_cells_do_not_multiply_output() {
+        let base = Url::parse("https://example.org/nested").unwrap();
+        for unit in [
+            "<blockquote>x<table><tr><td>y<td>z ",
+            "<table><tr><td>1<td><code>x ",
+            "<ul><li>x<table><tr><td>y<td>z ",
+        ] {
+            let size = |depth: usize| {
+                let html = unit.repeat(depth);
+                extract_document(&html, &base, Some("text/html"), &ExtractOptions::default())
+                    .expect("extract nested wrappers")
+                    .content
+                    .len()
+            };
+            let (small, large) = (size(200), size(800));
+            assert!(large < 5 * small, "{unit}: {small} bytes grew to {large}");
+        }
+    }
 
     #[test]
     fn rendered_links_preserve_signed_outer_redirect_and_signed_unwrapped_destination() {

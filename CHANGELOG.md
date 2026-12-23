@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Fixed
+
+- **Deeply nested pages no longer crash pleb**: a page or feed item with a few thousand nested tables or footnotes overflowed the stack and ended the process, including a running `pleb mcp`. These now extract normally.
+
 ## [1.0.0-rc.14] - 2026-12-22
 
 The fourteenth release candidate makes page text visible to agents that read over MCP, and keeps them connected to pleb through an upgrade. A running `pleb mcp` now switches to the new binary by itself.
