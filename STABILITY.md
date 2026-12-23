@@ -66,10 +66,10 @@ The following contract adjustments landed ahead of the `1.0.0` release candidate
 
 | Target Triple | Support Tier | Default `http1` | Prebuilt Cronet | Optional CEF Renderer | Verified Channels | OS / Runtime Floor |
 | :--- | :--- | :---: | :---: | :---: | :--- | :--- |
-| `aarch64-apple-darwin` | **Tier 1** | Yes | Yes (static `libcronet.a`) | Yes (`install-cef-mac.sh`) | Homebrew, GitHub Releases (notarized), `crates.io` | macOS 13.0+ (Apple Silicon) |
+| `aarch64-apple-darwin` | **Tier 1** | Yes | Yes (static `libcronet.a`) | Yes (`install-cef-mac.sh`) | Homebrew, GitHub Releases (notarized), `crates.io` | macOS 14.0+ (Apple Silicon) |
 | `x86_64-unknown-linux-gnu` | **Tier 1** | Yes | Yes (`$ORIGIN` `libcronet.so`) | Yes (`install-cef-linux.sh`) | Homebrew, GitHub Releases, `crates.io` | Linux `glibc >= 2.34` (AlmaLinux 9 builder: covers Ubuntu 22.04+, Debian 12+, AL2023, RHEL/Alma 9+) |
 | `aarch64-unknown-linux-gnu` | **Tier 1** *(promoted in S03)* | Yes | Yes (`$ORIGIN` `libcronet.so`) | Yes (`install-cef-linux.sh`) | Homebrew, GitHub Releases, `crates.io` | Linux `glibc >= 2.34` (AlmaLinux 9 builder) |
-| `x86_64-apple-darwin` | **Tier 2 (Source-only)** | Yes | No (no upstream static lib) | No (use `--cdp-url`) | Homebrew source fallback, `crates.io` | macOS 13.0+ (Intel) |
+| `x86_64-apple-darwin` | **Tier 2 (Source-only)** | Yes | No (no upstream static lib) | No (use `--cdp-url`) | Homebrew source fallback, `crates.io` | macOS 14.0+ (Intel) |
 | Windows (`*-pc-windows-*`) | **Explicit Non-Goal** | No | No | No | Unsupported — use **WSL2** (Linux Tier 1) | N/A (`evidence/` & `daemon.sock` require Unix primitives) |
 | Linux `musl` / BSDs | **Unsupported / Best-Effort** | Untested | No | No | Source build (`crates.io`) without warranty | N/A |
 

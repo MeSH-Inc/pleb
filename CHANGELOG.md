@@ -18,8 +18,9 @@ The fifteenth release candidate closes a security hole in public-only requests o
 
 ### Changed
 
+- **macOS 14 is now the oldest supported version**: it was macOS 13. The prebuilt binary and the renderer are built for macOS 14.0 and newer.
 - **Faster extraction**: pages with many class names extract faster. Over 30 saved real pages the work falls by about 30%, and by half on the heaviest one. Output is unchanged.
-- **Faster start and local reads on macOS**: pleb no longer loads AppKit, and it no longer flushes the parent directory to disk each time it opens its state directory. The prebuilt binary now targets macOS 13.0, the documented minimum, and is not expected to start on macOS 11 or 12.
+- **Faster start and local reads on macOS**: pleb no longer loads AppKit, and it no longer flushes the parent directory to disk each time it opens its state directory.
 - **Saved keys are flushed explicitly**: saving or removing a credential now flushes the state directory itself instead of relying on a later write.
 
 ### Fixed

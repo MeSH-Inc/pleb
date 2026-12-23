@@ -90,7 +90,7 @@ if [[ -z "$RENDERER_LIFECYCLE" ]]; then
     echo "Error: failed to parse PLEB_RENDERER_LIFECYCLE_CAPABILITY from $PROTOCOL_HEADER" >&2
     exit 1
 fi
-MACOS_MIN_VERSION="13.0"
+MACOS_MIN_VERSION="14.0"
 
 STATE_HOME="${PLEB_HOME:-$HOME/.pleb}"
 if [[ "$PREFIX_EXPLICIT" -eq 0 ]]; then

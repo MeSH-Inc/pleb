@@ -1,7 +1,7 @@
 # Buildkite CI & Multi-Arch Release Pipeline for pleb (Tier-1: macOS arm64, Linux x86_64, Linux aarch64).
 #
 # Required Buildkite agent queues (self-hosted or hosted):
-#   - macos-arm64     : Apple Silicon macOS 13+ with Xcode CLT + Rust (1.92 + stable)
+#   - macos-arm64     : Apple Silicon macOS 14+ with Xcode CLT + Rust (1.92 + stable)
 #   - linux-x86_64    : Linux x86_64 with Podman or Docker (runs inside pinned AlmaLinux 9 container)
 #   - linux-aarch64   : Linux aarch64 with Podman or Docker (runs inside pinned AlmaLinux 9 container)
 #   - release-signing : Isolated tag-only macOS arm64 queue with Developer ID cert & notarytool keychain

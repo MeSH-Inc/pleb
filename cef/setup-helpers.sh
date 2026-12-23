@@ -9,7 +9,7 @@ DEST="${1:-$SCRIPT_DIR/Frameworks}"
 CEF_DIR="${2:-$(ls -d "$SCRIPT_DIR"/cef_binary_* 2>/dev/null | head -1 || true)}"
 CEF_API_VERSION="${3:-15400}"
 GEN_DIR="${4:?expected generated CEF header directory}"
-MACOS_MIN_VERSION="${5:-13.0}"
+MACOS_MIN_VERSION="${5:-14.0}"
 
 if [ -z "$CEF_DIR" ] || [ ! -d "$CEF_DIR" ]; then
     echo "Error: CEF distribution not found (checked '$CEF_DIR')" >&2
