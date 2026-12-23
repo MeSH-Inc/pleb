@@ -72,6 +72,15 @@ pub(super) async fn spawn_mcp_test_origin() -> String {
                         )
                         .into_bytes()
                     }
+                    path if path.starts_with("/search?") => {
+                        let body = r#"{"results": [{"title": "Rust", "url": "https://example.com/rust-manual", "content": "Manual"}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .into_bytes()
+                    }
                     "/waf" => concat!(
                         "HTTP/1.1 403 Forbidden\r\n",
                         "Content-Type: text/html\r\n",
@@ -3161,8 +3170,7 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
         assert_eq!(resp["error"]["code"], -32602, "{bad_args}: {resp}");
     }
 
-    // 3. pleb_search accepts budget="free-only" (passes validation; fails only on unconfigured providers)
-    // and rejects invalid budget values with -32602.
+    // 3. pleb_search rejects invalid budget values with -32602.
     let bad_budget = send_rpc(
         &mut session.writer,
         &mut session.reader,
@@ -3176,23 +3184,56 @@ async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_confl
     .await;
     assert_eq!(bad_budget["error"]["code"], -32602, "{bad_budget}");
 
-    let valid_budget = send_rpc(
-        &mut session.writer,
-        &mut session.reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 24,
-            "method": "tools/call",
-            "params": {"name": "pleb_search", "arguments": {"query": "rust", "budget": "free-only"}}
-        }),
-    )
-    .await;
-    assert!(
-        valid_budget.get("error").is_none(),
-        "valid budget should not fail parameter validation: {valid_budget}"
-    );
-
     session.close().await;
+}
+
+/// Runs in a child process because the search address comes from the environment. Without one,
+/// the search would go to the public DuckDuckGo site.
+#[tokio::test]
+async fn mcp_search_accepts_the_free_only_budget() {
+    let origin = spawn_mcp_test_origin().await;
+    let state = TempStateDir::new();
+    let mut command = crate::pleb(state.path());
+    for key in [
+        "BRAVE_API_KEY",
+        "TAVILY_API_KEY",
+        "SERPER_API_KEY",
+        "EXA_API_KEY",
+        "FIRECRAWL_API_KEY",
+        "PLEB_CREDENTIALS",
+    ] {
+        command.env_remove(key);
+    }
+    command
+        .args(["mcp", "--no-daemon"])
+        .env("SEARXNG_URL", &origin)
+        // If that search ever fails, the DuckDuckGo fallback must not leave this machine.
+        .env("PLEB_PROXY", "env")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = Command::from(command).kill_on_drop(true).spawn().unwrap();
+    let search = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "pleb_search", "arguments": {"query": "rust", "budget": "free-only"}}
+    });
+    let mut stdin = child.stdin.take().unwrap();
+    for request in [initialize_request(1, "2025-11-25"), search] {
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().await.unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let response: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let found = response["result"].to_string();
+    assert!(found.contains("https://example.com/rust-manual"), "{found}");
 }
 
 /// Claude Code and Codex show the model only `structuredContent` when a result has it. Every
