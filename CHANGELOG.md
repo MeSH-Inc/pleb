@@ -6,7 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
-## [1.0.0-rc.16] - 2026-12-22
+## [1.0.0-rc.16] - 2026-12-23
 
 The sixteenth release candidate closes a security hole: a web page could send pleb to a service on your computer or your network through a host name. Upgrading is recommended for everyone.
 
