@@ -18,7 +18,7 @@ use crate::context::{
     acquire_private_lock, cleanup_abandoned_atomic_temps, ensure_private_dir,
     write_private_file_atomic,
 };
-use crate::fs_private::sync_private_dir;
+use crate::fs_private::{acquire_private_lock_shared, sync_private_dir};
 
 pub const MAX_SECRET_BYTES: usize = 4096;
 const MAX_WEB_BOT_AUTH_AGENT_BYTES: usize = 512;
@@ -1113,7 +1113,8 @@ fn resolve_provider_results_with_store(
     }
 
     if !unresolved_indices.is_empty() && ensure_existing_private_dir(state_dir)? {
-        let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
+        // Shared: the Keychain lookup below is slow, and parallel readers must not queue for it.
+        let _lock = acquire_private_lock_shared(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
         if let Some(store) = vault_store {
             if let Some(mut vault_map) =
                 read_vault_map_locked(&state_dir.join(VAULT_FILE_NAME), store)?
@@ -2179,6 +2180,23 @@ mod vault_tests {
         let cred = res[0].1.as_ref().unwrap().as_ref().unwrap();
         assert_eq!(cred.source, CredentialSource::Keychain);
         assert_eq!(cred.value.as_str(), "vault-secret");
+
+        // A reader does not wait for another reader, whose Keychain lookup can be slow.
+        let other_reader = acquire_private_lock_shared(&dir.0.join(CREDENTIALS_LOCK_NAME)).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let read = resolve_provider_results_with_store(
+                    &dir.0,
+                    &[CredentialProvider::Brave],
+                    Some(&store),
+                );
+                done.send(read.is_ok()).unwrap();
+            });
+            let read = finished.recv_timeout(std::time::Duration::from_secs(5));
+            drop(other_reader);
+            assert_eq!(read, Ok(true));
+        });
 
         // Concurrent vault writes preserve all providers cleanly.
         std::thread::scope(|scope| {

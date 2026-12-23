@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Changed
+
+- **Parallel pleb processes read saved keys at the same time**: they used to queue behind each other's macOS Keychain lookup.
+
 ## [1.0.0-rc.15] - 2026-12-22
 
 The fifteenth release candidate closes a security hole in public-only requests on networks with IPv6 and fixes pages that the browser renderer lost or got stuck on. Upgrading is recommended, above all if an agent uses public-only requests.
