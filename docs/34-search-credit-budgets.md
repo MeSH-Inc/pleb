@@ -61,10 +61,16 @@ Out of scope: Firecrawl scraping (pleb fetches and extracts itself; search reque
   replaces the estimate instead.
 - Usage endpoints are refreshed concurrently with the search request; the refresh never delays
   routing of the current request beyond the search itself and is bounded by `min(timeout, 5 s)`.
-  A failed refresh records its attempt time so a broken endpoint is retried only after the TTL.
+  A search waits at most 750 ms for a refresh once it has its own answer.
+- Each key has its own schedule. An endpoint that answered, even with an error, is asked again
+  after the TTL. One that could not be reached or gave no answer in time is asked again after
+  5 minutes. A new key is asked about at once. Each result is stored as it arrives, and only a
+  report changes the stored key, budget or cooldown.
 - An HTTP 402/432/433 marks the snapshot exhausted (remaining 0) in addition to the existing
-  cooldown, and forces a refresh on the next search.
-- Snapshots carry a key fingerprint; a rotated key invalidates the snapshot.
+  cooldown, and forces a refresh on the next search. A refresh that was already running does not
+  count. Repeats of the same error force nothing.
+- Snapshots carry a key fingerprint; a rotated key invalidates the snapshot. The entry holds one
+  snapshot, so two processes whose keys both get reports ask again each time the key changes.
 - When a snapshot's cycle end has passed, the snapshot is treated as unknown until refreshed
   (reported providers) or reset to the declared allowance (user monthly budgets, UTC month).
 

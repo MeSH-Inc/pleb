@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
@@ -39,7 +40,7 @@ use providers::{
 };
 use state::{
     is_cooldown_active, key_fingerprint, record_outcome, reserve_dispatch, reserve_explicit,
-    reserve_federated, DispatchDecision, DispatchOutcome, SkippedProvider,
+    reserve_federated, DispatchDecision, DispatchOutcome, RefreshOutcome, SkippedProvider,
 };
 
 const BRAVE_SEARCH_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
@@ -1505,25 +1506,30 @@ pub async fn search_with_endpoints(
             }
         }
     };
-    // Usage refreshes run beside the search and inform the next routing decision only.
-    let refresh = async {
-        if let (Some(usage), Some((creds, fingerprints))) = (&endpoints.usage, shared.as_deref()) {
-            refresh_stale_budgets_with(ctx, usage, false, creds, fingerprints).await;
+    // Usage refreshes run beside the search and inform the next routing decision only: they may
+    // not hold the answer back for more than a short grace once the search itself is done.
+    let refresh = match (&endpoints.usage, shared.as_deref()) {
+        (Some(usage), Some((creds, fingerprints))) => {
+            BudgetRefresh::stale(ctx, usage, false, creds, fingerprints)
         }
+        _ => BudgetRefresh::default(),
     };
-    // The refresh only informs the next routing decision: it may not hold the answer back for
-    // more than a short grace once the search itself is done.
+    let refreshing = refresh.run(ctx);
     tokio::pin!(dispatch);
-    tokio::pin!(refresh);
+    tokio::pin!(refreshing);
     let mut refreshed = false;
     let response = loop {
         tokio::select! {
             response = &mut dispatch => break response,
-            () = &mut refresh, if !refreshed => refreshed = true,
+            () = &mut refreshing, if !refreshed => refreshed = true,
         }
     };
-    if !refreshed {
-        let _ = tokio::time::timeout(REFRESH_GRACE, &mut refresh).await;
+    if !refreshed
+        && tokio::time::timeout(REFRESH_GRACE, &mut refreshing)
+            .await
+            .is_err()
+    {
+        refresh.record_unfinished(ctx).await;
     }
     let dispatch_res = response;
     let mut response = match dispatch_res {
@@ -2939,54 +2945,91 @@ pub async fn refresh_stale_budgets(ctx: &RuntimeContext, usage: &UsageEndpoints,
     let Ok((creds, fingerprints)) = resolve_all_credentials(&ctx.config.state_dir) else {
         return;
     };
-    refresh_stale_budgets_with(ctx, usage, force, &creds, &fingerprints).await;
+    BudgetRefresh::stale(ctx, usage, force, &creds, &fingerprints)
+        .run(ctx)
+        .await;
 }
 
-async fn refresh_stale_budgets_with(
-    ctx: &RuntimeContext,
-    usage: &UsageEndpoints,
-    force: bool,
-    creds: &BTreeMap<ConcreteProvider, ResolvedCredential>,
-    fingerprints: &BTreeMap<ConcreteProvider, String>,
-) {
-    let entries = state::read_health_entries(&ctx.config.state_dir);
-    let now_secs = state::now_epoch_secs();
-    let mut jobs = Vec::new();
-    for (provider, cred) in creds {
-        let provider = *provider;
-        if !budget::reports_usage(provider) {
-            continue;
-        }
-        let fp = fingerprints.get(&provider).cloned();
-        let entry = entries.get(provider.as_str());
-        let rotated = matches!(
-            (entry.and_then(|e| e.key_fingerprint.as_deref()), fp.as_deref()),
-            (Some(stored), Some(current)) if stored != current
-        );
-        if force || rotated || budget::needs_refresh(entry, now_secs) {
-            jobs.push((provider, fp, cred.value.as_str()));
+struct BudgetRefreshJob<'a> {
+    provider: ConcreteProvider,
+    key: &'a str,
+    secret: &'a str,
+    usage: &'a UsageEndpoints,
+    recorded: AtomicBool,
+}
+
+/// Usage-endpoint refreshes for one search. Each result is stored as it arrives, so one slow
+/// endpoint cannot discard another's snapshot.
+#[derive(Default)]
+struct BudgetRefresh<'a> {
+    jobs: Vec<BudgetRefreshJob<'a>>,
+    started_ms: u64,
+}
+
+impl<'a> BudgetRefresh<'a> {
+    fn stale(
+        ctx: &RuntimeContext,
+        usage: &'a UsageEndpoints,
+        force: bool,
+        creds: &'a BTreeMap<ConcreteProvider, ResolvedCredential>,
+        fingerprints: &'a BTreeMap<ConcreteProvider, String>,
+    ) -> Self {
+        let started_ms = state::now_epoch_ms();
+        let entries = state::read_health_entries(&ctx.config.state_dir);
+        let jobs = creds
+            .iter()
+            .filter(|(&provider, _)| budget::reports_usage(provider))
+            .filter_map(|(&provider, cred)| {
+                let key = fingerprints.get(&provider)?;
+                let entry = entries.get(provider.as_str());
+                (force || budget::needs_refresh(entry, key, started_ms / 1_000)).then(|| {
+                    BudgetRefreshJob {
+                        provider,
+                        key,
+                        secret: cred.value.as_str(),
+                        usage,
+                        recorded: AtomicBool::new(false),
+                    }
+                })
+            })
+            .collect();
+        Self { jobs, started_ms }
+    }
+
+    async fn run(&self, ctx: &RuntimeContext) {
+        let refreshes = self
+            .jobs
+            .iter()
+            .map(|job| async move {
+                let outcome = budget::fetch_usage(ctx, job.provider, job.secret, job.usage).await;
+                self.record(ctx, job, outcome).await;
+            })
+            .collect();
+        crate::fetch::resources::join_all_futures(refreshes).await;
+    }
+
+    /// Records every endpoint that has not answered, so that a slow one delays a search once in a
+    /// while instead of every time.
+    async fn record_unfinished(&self, ctx: &RuntimeContext) {
+        for job in &self.jobs {
+            self.record(ctx, job, RefreshOutcome::Unanswered).await;
         }
     }
-    let fetches = jobs
-        .iter()
-        .map(|(provider, _, secret)| budget::fetch_usage(ctx, *provider, secret, usage))
-        .collect();
-    let fetched = crate::fetch::resources::join_all_futures(fetches).await;
-    for ((provider, fp, _), fetched) in jobs.into_iter().zip(fetched) {
-        let snapshot = match fetched {
-            Ok(snapshot) => Some(snapshot),
-            Err(err) => {
-                crate::log::warn!(
-                    "search budget refresh for {} failed: {err:#}",
-                    provider.as_str()
-                );
-                None
-            }
-        };
+
+    async fn record(
+        &self,
+        ctx: &RuntimeContext,
+        job: &BudgetRefreshJob<'_>,
+        outcome: RefreshOutcome,
+    ) {
+        if job.recorded.swap(true, Ordering::Relaxed) {
+            return;
+        }
         let dir = ctx.config.state_dir.clone();
+        let (provider, key, started_ms) = (job.provider, job.key.to_string(), self.started_ms);
         let now = state::now_epoch_secs();
         let _ = tokio::task::spawn_blocking(move || {
-            state::record_budget_refresh_sync(&dir, provider, fp.as_deref(), snapshot, now)
+            state::record_budget_refresh_sync(&dir, provider, &key, started_ms, outcome, now)
         })
         .await;
     }

@@ -17,6 +17,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Deeply nested pages no longer crash pleb**: a page or feed item with a few thousand nested tables or footnotes overflowed the stack and ended the process, including a running `pleb mcp`. These now extract normally.
 - **A search no longer fails on a connection the provider closed**: pleb keeps search connections open for up to 30 seconds. If the provider closed one sooner, the next Tavily, Serper, Exa or Firecrawl search on it failed and benched that provider for 60 seconds. pleb now checks a kept connection before it sends anything, and opens a new one if needed.
 - **One dead address no longer blocks a host**: search, public-only MCP fetches and the HTTP/1 fallback gave the first address of a host the whole timeout. They now start the next address after 250 ms and use the first that connects.
+- **A slow usage endpoint delays one search, not every search**: when Tavily's or Firecrawl's usage endpoint did not answer in time, pleb recorded nothing and asked again on each search, adding up to 750 ms. It now asks again after 5 minutes. Each key has its own schedule, and each provider's answer is stored as it arrives.
+- **A new key drops the old key's cooldown everywhere**: when the usage endpoint was the first to accept a new Tavily or Firecrawl key, the old key's 24-hour quota cooldown stayed in place.
 
 ## [1.0.0-rc.14] - 2026-12-22
 

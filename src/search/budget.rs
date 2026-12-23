@@ -19,7 +19,8 @@ use crate::context::{
 use crate::transport::http1::header::CONTENT_TYPE;
 
 use super::state::{
-    days_from_civil, now_epoch_secs, utc_month_key, ProviderHealthEntry, LOCK_FILE_NAME,
+    days_from_civil, now_epoch_secs, utc_month_key, ProviderHealthEntry, RefreshOutcome,
+    LOCK_FILE_NAME,
 };
 use super::{ConcreteProvider, SearchOptions};
 
@@ -675,30 +676,61 @@ impl Default for UsageEndpoints {
     }
 }
 
-pub(crate) fn needs_refresh(entry: Option<&ProviderHealthEntry>, now_secs: u64) -> bool {
-    let Some(entry) = entry else {
-        return true;
-    };
-    if entry.budget_refresh_due {
-        return true;
-    }
-    let last = entry
-        .budget
-        .as_ref()
-        .map_or(0, |b| b.observed_at_epoch_secs)
-        .max(entry.budget_refresh_attempt_epoch_secs);
-    now_secs.saturating_sub(last) >= REFRESH_TTL_SECS
+/// How soon an endpoint that gave no answer in time is asked again.
+pub(crate) const UNANSWERED_RETRY_SECS: u64 = 300;
+
+pub(crate) fn needs_refresh(entry: Option<&ProviderHealthEntry>, key: &str, now_secs: u64) -> bool {
+    entry
+        .and_then(|entry| entry.budget_refresh_after.get(key))
+        // A time further ahead than any wait was written before the clock was set back.
+        .is_none_or(|&after| now_secs >= after || after > now_secs + REFRESH_TTL_SECS)
 }
 
-/// Fetches one provider's usage endpoint.
+/// Asks one provider's usage endpoint.
 pub(crate) async fn fetch_usage(
     ctx: &RuntimeContext,
     provider: ConcreteProvider,
     secret: &str,
     endpoints: &UsageEndpoints,
+) -> RefreshOutcome {
+    let limit = ctx.config.timeout.min(REFRESH_TIMEOUT);
+    let request = request_usage(ctx, provider, secret, endpoints, limit * 2);
+    match tokio::time::timeout(limit, request).await {
+        Ok(Ok(snapshot)) => RefreshOutcome::Reported(snapshot),
+        Ok(Err(err)) => {
+            crate::log::warn!(
+                "search budget refresh for {} failed: {err:#}",
+                provider.as_str()
+            );
+            if err.is::<NoResponse>() {
+                RefreshOutcome::Unanswered
+            } else {
+                RefreshOutcome::Failed
+            }
+        }
+        Err(_) => {
+            crate::log::warn!(
+                "search budget refresh for {} got no answer in {limit:?}",
+                provider.as_str()
+            );
+            RefreshOutcome::Unanswered
+        }
+    }
+}
+
+/// The endpoint could not be reached, or closed the connection without a response.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct NoResponse(String);
+
+async fn request_usage(
+    ctx: &RuntimeContext,
+    provider: ConcreteProvider,
+    secret: &str,
+    endpoints: &UsageEndpoints,
+    timeout: Duration,
 ) -> Result<Option<BudgetSnapshot>> {
     let client = ctx.http_client()?;
-    let timeout = ctx.config.timeout.min(REFRESH_TIMEOUT);
     let url = match provider {
         ConcreteProvider::Tavily => &endpoints.tavily_url,
         ConcreteProvider::Firecrawl => &endpoints.firecrawl_url,
@@ -712,11 +744,11 @@ pub(crate) async fn fetch_usage(
         .send()
         .await
         .map_err(|err| {
-            anyhow::anyhow!(
+            NoResponse(format!(
                 "{} usage request failed: {}",
                 provider.as_str(),
                 err.without_url()
-            )
+            ))
         })?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {

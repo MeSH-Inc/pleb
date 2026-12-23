@@ -1977,6 +1977,135 @@ fn offline_search_deduplicates_markdown_index_only() {
     assert_eq!(kept[0].url, "https://example.org/foo/");
 }
 
+/// A usage endpoint that never answers is not asked again at once, delays only the search that
+/// asked it, and does not discard the snapshot another endpoint returned.
+#[tokio::test]
+async fn slow_usage_endpoint_is_recorded_and_not_asked_on_every_search() {
+    use pleb::search::UsageEndpoints;
+    let _lock = ENV_LOCK.lock().await;
+    let state_guard = TempStateDir::new();
+    let state_dir = state_guard.path().to_path_buf();
+    let (searxng_base, _, searxng_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"results":[{"title":"Hit","url":"https://hit.example","content":"c"}]}"#,
+        )
+    })
+    .await;
+    let (firecrawl_base, firecrawl_reqs, firecrawl_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"success":true,"data":{"remainingCredits":990,"planCredits":1000}}"#,
+        )
+    })
+    .await;
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked_srv = Arc::clone(&asked);
+    let silent_srv = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = silent.accept().await {
+            asked_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            held.push(sock);
+        }
+    });
+
+    let endpoints = ProviderEndpoints {
+        usage: Some(UsageEndpoints {
+            tavily_url: format!("http://{silent_addr}/usage"),
+            firecrawl_url: format!("{firecrawl_base}/usage"),
+        }),
+        ..ProviderEndpoints::default()
+    };
+    let ctx = test_ctx(state_dir.clone());
+    let _env = EnvGuard::new(&[
+        ("TAVILY_API_KEY", "t-key"),
+        ("FIRECRAWL_API_KEY", "f-key"),
+        ("SEARXNG_URL", searxng_base.as_str()),
+    ]);
+
+    for (round, query) in ["first", "second", "third"].into_iter().enumerate() {
+        let start = std::time::Instant::now();
+        search_with_endpoints(
+            &ctx,
+            query,
+            &SearchOptions {
+                provider: SearchProvider::Searxng,
+                ..SearchOptions::default()
+            },
+            &endpoints,
+        )
+        .await
+        .unwrap();
+        if round > 0 {
+            assert!(
+                start.elapsed() < Duration::from_millis(700),
+                "search {round} waited for the usage endpoint: {:?}",
+                start.elapsed()
+            );
+        }
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(firecrawl_reqs.lock().unwrap().len(), 1);
+    let statuses = search_provider_statuses(&state_dir).unwrap();
+    let firecrawl = statuses["firecrawl"].budget.as_ref().unwrap();
+    assert_eq!(firecrawl.remaining, Some(990));
+
+    // The same holds after a key change that no search has used yet.
+    std::fs::write(
+        state_dir.join("search-state.json"),
+        r#"{"tavily":{"month_key":"","month_requests":0,"cooldown_until_epoch_secs":0,"last_used_epoch_ms":0,"key_fingerprint":"previous"}}"#,
+    )
+    .unwrap();
+    for query in ["fourth", "fifth", "sixth"] {
+        search_with_endpoints(
+            &ctx,
+            query,
+            &SearchOptions {
+                provider: SearchProvider::Searxng,
+                ..SearchOptions::default()
+            },
+            &endpoints,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // An endpoint that cannot be reached counts as one that gave no answer.
+    silent_srv.abort();
+    let _ = silent_srv.await;
+    std::fs::remove_file(state_dir.join("search-state.json")).unwrap();
+    search_with_endpoints(
+        &ctx,
+        "seventh",
+        &SearchOptions {
+            provider: SearchProvider::Searxng,
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state_dir.join("search-state.json")).unwrap())
+            .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let wait = |provider: &str| {
+        let schedule = state[provider]["budget_refresh_after"].as_object().unwrap();
+        schedule.values().next().unwrap().as_u64().unwrap() - now
+    };
+    assert!(wait("tavily") <= 300, "{state}");
+    assert!(wait("firecrawl") > 3_000, "{state}");
+
+    searxng_srv.abort();
+    firecrawl_srv.abort();
+}
+
 /// docs/34: Firecrawl request mapping, Brave header budgets, usage-endpoint refresh, and
 /// credit-aware routing under `balanced` and `free-only`.
 #[tokio::test]

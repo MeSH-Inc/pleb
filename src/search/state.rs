@@ -31,11 +31,32 @@ pub struct ProviderHealthEntry {
     /// Last reported remaining credits, decremented locally per dispatch (docs/34).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetSnapshot>,
+    /// When the usage endpoint may be asked again, by key fingerprint.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub budget_refresh_after: BTreeMap<String, u64>,
+    /// When a quota error last asked for a new report. Older refreshes do not answer it.
     #[serde(default, skip_serializing_if = "is_zero")]
-    pub budget_refresh_attempt_epoch_secs: u64,
-    /// Set by a quota failure so the next search refreshes the usage endpoint.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub budget_refresh_due: bool,
+    pub budget_refresh_requested_epoch_ms: u64,
+}
+
+impl ProviderHealthEntry {
+    /// Remembers the key in use. A different key drops the previous account's budget and errors.
+    fn adopt_key(&mut self, fingerprint: Option<&str>) {
+        let Some(current) = fingerprint else { return };
+        if let Some(previous) = self
+            .key_fingerprint
+            .as_deref()
+            .filter(|key| *key != current)
+        {
+            self.cooldown_until_epoch_secs = 0;
+            self.last_error_status = None;
+            if self.budget.take().is_some() {
+                // Its report is gone, so that key has to ask again when it returns.
+                self.budget_refresh_after.remove(previous);
+            }
+        }
+        self.key_fingerprint = Some(current.to_string());
+    }
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -191,18 +212,7 @@ fn record_reservation(
     }
     entry.month_requests = entry.month_requests.saturating_add(1);
     entry.last_used_epoch_ms = slot_ms;
-    if let (Some(stored), Some(current)) = (entry.key_fingerprint.as_deref(), fingerprint) {
-        if stored != current {
-            entry.cooldown_until_epoch_secs = 0;
-            entry.last_error_status = None;
-            // The budget belonged to the previous key's account.
-            entry.budget = None;
-            entry.budget_refresh_due = true;
-        }
-    }
-    if let Some(fp) = fingerprint {
-        entry.key_fingerprint = Some(fp.to_string());
-    }
+    entry.adopt_key(fingerprint);
 }
 
 pub(crate) async fn reserve_dispatch(
@@ -478,6 +488,10 @@ pub(crate) async fn record_outcome(
     .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))?
 }
 
+fn is_quota_error(status: Option<u16>) -> bool {
+    matches!(status, Some(402 | 432 | 433))
+}
+
 pub(crate) fn record_outcome_sync(
     state_dir: &Path,
     provider: ConcreteProvider,
@@ -491,6 +505,7 @@ pub(crate) fn record_outcome_sync(
     let mut map = read_state_map(&path);
 
     let entry = map.entry(provider.as_str().to_string()).or_default();
+    entry.adopt_key(fingerprint);
     let mut spent = 0;
     match outcome {
         DispatchOutcome::Success { cost, observed } => {
@@ -518,20 +533,24 @@ pub(crate) fn record_outcome_sync(
             status,
             cooldown_secs,
         } => {
+            let known = is_quota_error(entry.last_error_status);
             entry.last_error_status = status;
             if cooldown_secs > 0 {
                 entry.cooldown_until_epoch_secs = now_secs.saturating_add(cooldown_secs);
             }
-            if matches!(status, Some(402 | 432 | 433)) {
+            if is_quota_error(status) {
                 if let Some(budget) = entry.budget.as_mut() {
                     budget.remaining = 0;
                 }
-                entry.budget_refresh_due = true;
+                // Repeats of the same error bring no news and must not ask every time.
+                if !known {
+                    entry.budget_refresh_requested_epoch_ms = now_epoch_ms();
+                    if let Some(key) = fingerprint {
+                        entry.budget_refresh_after.remove(key);
+                    }
+                }
             }
         }
-    }
-    if let Some(fp) = fingerprint {
-        entry.key_fingerprint = Some(fp.to_string());
     }
     save_state_atomic(&path, &map)?;
 
@@ -550,12 +569,23 @@ pub(crate) fn record_outcome_sync(
     Ok(())
 }
 
-/// Stores the result of one usage-endpoint refresh; a failed refresh only records its attempt.
+/// How one usage-endpoint refresh ended.
+#[derive(Debug, Clone)]
+pub(crate) enum RefreshOutcome {
+    Reported(Option<BudgetSnapshot>),
+    Failed,
+    /// No answer by the time limit, or by the time the search was done waiting.
+    Unanswered,
+}
+
+/// Stores the result of one usage-endpoint refresh that began at `started_ms`. Only a report
+/// replaces what is known about the provider: the key of a refresh that brought none can be stale.
 pub(crate) fn record_budget_refresh_sync(
     state_dir: &Path,
     provider: ConcreteProvider,
-    fingerprint: Option<&str>,
-    snapshot: Option<Option<BudgetSnapshot>>,
+    key: &str,
+    started_ms: u64,
+    outcome: RefreshOutcome,
     now_secs: u64,
 ) -> Result<()> {
     ensure_private_dir(state_dir)?;
@@ -563,14 +593,26 @@ pub(crate) fn record_budget_refresh_sync(
     let path = state_dir.join(STATE_FILE_NAME);
     let mut map = read_state_map(&path);
     let entry = map.entry(provider.as_str().to_string()).or_default();
-    entry.budget_refresh_attempt_epoch_secs = now_secs;
-    if let Some(snapshot) = snapshot {
-        entry.budget = snapshot;
-        entry.budget_refresh_due = false;
-        if let Some(fp) = fingerprint {
-            entry.key_fingerprint = Some(fp.to_string());
-        }
+    if entry.key_fingerprint.as_deref() == Some(key)
+        && (started_ms..=now_epoch_ms()).contains(&entry.budget_refresh_requested_epoch_ms)
+    {
+        return Ok(());
     }
+    let wait_secs = match outcome {
+        RefreshOutcome::Reported(snapshot) => {
+            entry.adopt_key(Some(key));
+            entry.budget = snapshot;
+            super::budget::REFRESH_TTL_SECS
+        }
+        RefreshOutcome::Failed => super::budget::REFRESH_TTL_SECS,
+        RefreshOutcome::Unanswered => super::budget::UNANSWERED_RETRY_SECS,
+    };
+    entry
+        .budget_refresh_after
+        .retain(|_, after| *after > now_secs);
+    entry
+        .budget_refresh_after
+        .insert(key.to_string(), now_secs.saturating_add(wait_secs));
     save_state_atomic(&path, &map)
 }
 
@@ -631,7 +673,7 @@ pub fn clear_provider_cooldown(state_dir: &Path, provider: CredentialProvider) -
         entry.last_error_status = None;
         // A stored or removed key may belong to another account: re-learn its budget.
         entry.budget = None;
-        entry.budget_refresh_due = true;
+        entry.budget_refresh_after.clear();
         save_state_atomic(&path, &map)?;
     }
     Ok(())
@@ -703,5 +745,164 @@ fn rotated_key_drops_the_previous_budget_at_reservation() {
         "2026-12",
     );
     assert!(map["tavily"].budget.is_none());
-    assert!(map["tavily"].budget_refresh_due);
+    assert!(super::budget::needs_refresh(map.get("tavily"), "old", 6));
+    assert!(super::budget::needs_refresh(map.get("tavily"), "new", 6));
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::super::budget::{needs_refresh, BudgetSource};
+    use super::*;
+
+    const TAVILY: ConcreteProvider = ConcreteProvider::Tavily;
+
+    struct State(std::path::PathBuf);
+
+    impl State {
+        fn new(name: &str) -> Self {
+            let dir = format!("/tmp/pleb-t-{}-{name}", std::process::id());
+            Self(std::path::PathBuf::from(dir))
+        }
+
+        fn entry(&self) -> ProviderHealthEntry {
+            read_health_entries(&self.0).remove("tavily").unwrap()
+        }
+
+        /// Seconds from `now` until `key` may ask again.
+        fn wait(&self, key: &str, now: u64) -> u64 {
+            let entries = read_health_entries(&self.0);
+            (0..=3_600)
+                .find(|wait| needs_refresh(entries.get("tavily"), key, now + wait))
+                .unwrap()
+        }
+
+        fn refresh(&self, key: &str, outcome: RefreshOutcome, now: u64) {
+            self.refresh_begun(key, now_epoch_ms() + 1, outcome, now);
+        }
+
+        fn refresh_begun(&self, key: &str, started_ms: u64, outcome: RefreshOutcome, now: u64) {
+            record_budget_refresh_sync(&self.0, TAVILY, key, started_ms, outcome, now).unwrap();
+        }
+
+        fn dispatch(&self, key: &str, status: u16, now: u64) {
+            let outcome = match status {
+                200 => DispatchOutcome::Success {
+                    cost: 1,
+                    observed: None,
+                },
+                _ => DispatchOutcome::Failure {
+                    status: Some(status),
+                    cooldown_secs: 86_400,
+                },
+            };
+            record_outcome_sync(&self.0, TAVILY, Some(key), outcome, now).unwrap();
+        }
+    }
+
+    impl Drop for State {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn reported(remaining: u64, now: u64) -> RefreshOutcome {
+        RefreshOutcome::Reported(Some(BudgetSnapshot {
+            remaining,
+            limit: Some(1_000),
+            cycle_start_epoch_secs: None,
+            cycle_end_epoch_secs: None,
+            source: BudgetSource::UsageEndpoint,
+            observed_at_epoch_secs: now,
+        }))
+    }
+
+    #[test]
+    fn a_failed_refresh_waits_an_hour_and_an_unanswered_one_five_minutes() {
+        let state = State::new("rf-wait");
+        let now = now_epoch_secs();
+        assert_eq!(state.wait("k", now), 0);
+        for (outcome, wait) in [
+            (RefreshOutcome::Unanswered, 300),
+            (RefreshOutcome::Failed, 3_600),
+            (RefreshOutcome::Unanswered, 300),
+            (reported(5, now), 3_600),
+        ] {
+            state.refresh("k", outcome, now);
+            assert_eq!(state.wait("k", now), wait);
+        }
+        // A clock that was set back does not postpone the refresh.
+        assert!(needs_refresh(Some(&state.entry()), "k", now - 10));
+    }
+
+    #[test]
+    fn a_new_quota_error_forces_one_refresh_that_older_ones_do_not_answer() {
+        let state = State::new("rf-quota");
+        let now = now_epoch_secs();
+        let before = now_epoch_ms();
+        state.refresh("k", reported(400, now), now);
+        state.dispatch("k", 200, now);
+        state.dispatch("k", 432, now);
+        for outcome in [
+            reported(400, now),
+            RefreshOutcome::Failed,
+            RefreshOutcome::Unanswered,
+        ] {
+            state.refresh_begun("k", before, outcome, now);
+            assert_eq!(state.wait("k", now), 0);
+            assert_eq!(state.entry().budget.unwrap().remaining, 0);
+        }
+        state.refresh("k", RefreshOutcome::Unanswered, now);
+        assert_eq!(state.wait("k", now), 300);
+        // The same error again is no news.
+        state.dispatch("k", 432, now);
+        assert_eq!(state.wait("k", now), 300);
+        state.dispatch("k", 200, now);
+        state.dispatch("k", 432, now);
+        assert_eq!(state.wait("k", now), 0);
+    }
+
+    #[test]
+    fn a_saved_key_is_asked_about_at_once() {
+        let state = State::new("rf-saved");
+        let now = now_epoch_secs();
+        state.refresh("k", reported(5, now), now);
+        clear_provider_cooldown(&state.0, CredentialProvider::Tavily).unwrap();
+        assert_eq!(state.wait("k", now), 0);
+    }
+
+    #[test]
+    fn each_key_keeps_its_own_schedule_and_only_a_report_changes_the_stored_key() {
+        let state = State::new("rf-keys");
+        let now = now_epoch_secs();
+        state.refresh("one", reported(5, now), now);
+        state.dispatch("one", 432, now);
+        state.refresh("one", reported(0, now), now);
+        for (outcome, wait) in [
+            (RefreshOutcome::Unanswered, 300),
+            (RefreshOutcome::Failed, 3_600),
+        ] {
+            state.refresh("two", outcome, now);
+            assert_eq!(
+                (state.wait("one", now), state.wait("two", now)),
+                (3_600, wait)
+            );
+            let entry = state.entry();
+            assert!(entry.cooldown_until_epoch_secs > now && entry.budget.is_some());
+            assert_eq!(entry.last_error_status, Some(432));
+            assert_eq!(entry.key_fingerprint.as_deref(), Some("one"));
+        }
+        // Both keys fail or stay silent: neither resets the other.
+        state.refresh("one", RefreshOutcome::Failed, now);
+        assert_eq!(
+            (state.wait("one", now), state.wait("two", now)),
+            (3_600, 3_600)
+        );
+
+        state.refresh("two", reported(900, now), now);
+        let entry = state.entry();
+        assert_eq!(entry.cooldown_until_epoch_secs, 0);
+        assert_eq!(entry.key_fingerprint.as_deref(), Some("two"));
+        // The first key's report was replaced, so it asks again.
+        assert_eq!((state.wait("one", now), state.wait("two", now)), (0, 3_600));
+    }
 }
