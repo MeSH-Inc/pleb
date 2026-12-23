@@ -7,8 +7,10 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -33,6 +35,10 @@ const READ_CHUNK_SIZE: usize = 16 * 1024;
 const MAX_IDLE_PER_HOST: usize = 4;
 const MAX_IDLE_TOTAL: usize = 32;
 const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(30);
+/// How long a pooled TLS connection may take to digest bytes that arrived while it was idle.
+const IDLE_TLS_DRAIN: Duration = Duration::from_millis(20);
+/// Head start each address gets before the next one is dialed beside it (RFC 8305).
+const CONNECT_STAGGER: Duration = Duration::from_millis(250);
 
 pub mod header {
     use std::fmt;
@@ -462,6 +468,54 @@ enum HttpStream {
     Tls(Box<TlsStream<TcpStream>>),
 }
 
+impl HttpStream {
+    /// Whether an idle pooled connection can carry another request. A server may close it at any
+    /// time, and a POST that fails on it cannot be replayed, so this runs before any byte is sent.
+    async fn is_reusable(&mut self) -> bool {
+        let tcp = match self {
+            Self::Plain(s) => &*s,
+            Self::Tls(s) => s.get_ref().0,
+        };
+        match peek_now(tcp) {
+            // A TLS close can be decrypted together with the previous response, which leaves
+            // nothing on the socket.
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                std::future::poll_fn(|cx| {
+                    let mut byte = [0u8; 1];
+                    let read = Pin::new(&mut *self).poll_read(cx, &mut ReadBuf::new(&mut byte));
+                    Poll::Ready(read.is_pending())
+                })
+                .await
+            }
+            Err(_) => false,
+            Ok(0) => false,
+            // Nothing was requested, so plaintext bytes are stray. TLS may have delivered a
+            // session ticket, which the read consumes without returning data.
+            Ok(_) => match self {
+                Self::Plain(_) => false,
+                Self::Tls(s) => tokio::time::timeout(IDLE_TLS_DRAIN, s.read(&mut [0u8; 1]))
+                    .await
+                    .is_err(),
+            },
+        }
+    }
+}
+
+/// Peeks one byte straight from the socket: tokio's cached readiness can lag behind a close.
+fn peek_now(tcp: &TcpStream) -> io::Result<usize> {
+    let mut byte = 0u8;
+    // SAFETY: the descriptor is open for the borrow and the buffer is one writable byte.
+    let n = unsafe {
+        libc::recv(
+            tcp.as_raw_fd(),
+            std::ptr::addr_of_mut!(byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+}
+
 impl AsyncRead for HttpStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -522,7 +576,16 @@ struct ConnectionPool {
 }
 
 impl ConnectionPool {
-    fn checkout(&self, key: &PoolKey) -> Option<HttpStream> {
+    async fn checkout(&self, key: &PoolKey) -> Option<HttpStream> {
+        loop {
+            let mut stream = self.take(key)?;
+            if stream.is_reusable().await {
+                return Some(stream);
+            }
+        }
+    }
+
+    fn take(&self, key: &PoolKey) -> Option<HttpStream> {
         let now = Instant::now();
         let mut guard = self.conns.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|c| now.saturating_duration_since(c.idle_since) < IDLE_CONNECTION_TTL);
@@ -930,7 +993,7 @@ async fn send_single_hop(
 
     // Try a pooled keep-alive connection first (retrying once on stale-connection EOF for GET).
     if allow_keep_alive {
-        if let Some(mut stream) = client.pool.checkout(&pool_key) {
+        if let Some(mut stream) = client.pool.checkout(&pool_key).await {
             match exchange_on_stream(&mut stream, &wire_request, method, deadline).await {
                 Ok(parsed) => {
                     return Ok(build_response(
@@ -1112,18 +1175,54 @@ async fn dial_tcp_addrs(
     addrs: &[SocketAddr],
     deadline: tokio::time::Instant,
 ) -> Result<TcpStream, Http1Error> {
+    let stream = race_connects(addrs, deadline, TcpStream::connect).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// Dials `addrs` in order and returns the first connection, dropping the others. The next address
+/// starts after [`CONNECT_STAGGER`], or at once when an attempt fails, so an address that swallows
+/// packets cannot use up the deadline.
+async fn race_connects<T, F, Fut>(
+    addrs: &[SocketAddr],
+    deadline: tokio::time::Instant,
+    connect: F,
+) -> Result<T, Http1Error>
+where
+    T: Send + 'static,
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<T>> + Send + 'static,
+{
+    remaining_timeout(deadline)?;
+    let mut waiting = addrs.iter().copied().peekable();
+    let mut attempts = tokio::task::JoinSet::new();
+    let mut next_start = tokio::time::Instant::now();
     let mut last_err: Option<io::Error> = None;
-    for &addr in addrs {
-        let rem = remaining_timeout(deadline)?;
-        match tokio::time::timeout(rem, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
+    loop {
+        if attempts.is_empty() || tokio::time::Instant::now() >= next_start {
+            if let Some(addr) = waiting.next() {
+                attempts.spawn(connect(addr));
+                next_start = tokio::time::Instant::now() + CONNECT_STAGGER;
             }
-            Ok(Err(err)) => last_err = Some(err),
-            Err(_) => {
+        }
+        tokio::select! {
+            biased;
+            finished = attempts.join_next() => match finished {
+                Some(Ok(Ok(stream))) => return Ok(stream),
+                Some(Ok(Err(err))) => {
+                    last_err = Some(err);
+                    next_start = tokio::time::Instant::now();
+                }
+                Some(Err(err)) => {
+                    last_err = Some(io::Error::other(err));
+                    next_start = tokio::time::Instant::now();
+                }
+                None => break,
+            },
+            () = tokio::time::sleep_until(deadline) => {
                 return Err(Http1Error::Timeout("TCP connect timed out".to_string()));
             }
+            () = tokio::time::sleep_until(next_start), if waiting.peek().is_some() => {}
         }
     }
     Err(Http1Error::Connect(format!(
@@ -2245,6 +2344,7 @@ pub fn fuzz_parse_http1_bytes(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
     use tokio::net::TcpListener;
 
     fn test_tls_config() -> Arc<rustls::ClientConfig> {
@@ -2637,5 +2737,179 @@ mod tests {
             "HTTPS proxy must not be dialed before rejecting unsupported TLS-in-TLS CONNECT"
         );
         proxy_srv.abort();
+    }
+
+    const HELLO: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+    /// Serves one response per connection, then runs `idle` on it. Returns every request seen.
+    async fn serve_then<S, F, Fut>(
+        accept: impl Fn(TcpStream) -> S + Send + 'static,
+        idle: F,
+    ) -> (SocketAddr, Arc<Mutex<Vec<String>>>)
+    where
+        S: Future + Send,
+        S::Output: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: Fn(S::Output) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let mut sock = accept(tcp).await;
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = sock.write_all(HELLO.as_bytes()).await;
+                let _ = sock.flush().await;
+                idle(sock).await;
+            }
+        });
+        (addr, seen)
+    }
+
+    async fn post_twice(client: &Http1Client, url: &str) {
+        for body in ["one", "two"] {
+            let mut resp = client.post(url).body(body.into()).send().await.unwrap();
+            assert_eq!(read_all(&mut resp).await, b"ok");
+            drop(resp);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn post_redials_when_the_server_closed_the_idle_connection() {
+        // Closed cleanly, and closed after stray bytes.
+        for stray in ["", "HTTP/1.1 408 Request Timeout\r\n\r\n"] {
+            let (addr, seen) = serve_then(
+                |tcp| async move { tcp },
+                move |mut sock| async move {
+                    let _ = sock.write_all(stray.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                },
+            )
+            .await;
+            let client = Http1Client::builder(test_tls_config()).build().unwrap();
+            post_twice(&client, &format!("http://{addr}/")).await;
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen.len(),
+                2,
+                "each POST must arrive exactly once: {seen:?}"
+            );
+            assert!(seen[0].ends_with("one") && seen[1].ends_with("two"));
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_pool_drops_closed_connections_and_keeps_ones_with_late_tickets() {
+        let (acceptor, client_cfg) = crate::transport::cdp::ws::tests::loopback_tls();
+        let client = Http1Client::builder(client_cfg).build().unwrap();
+
+        let tls = acceptor.clone();
+        let (addr, seen) = serve_then(
+            move |tcp| {
+                let tls = tls.clone();
+                async move { tls.accept(tcp).await.unwrap() }
+            },
+            |mut sock| async move {
+                let _ = sock.shutdown().await;
+            },
+        )
+        .await;
+        post_twice(&client, &format!("https://127.0.0.1:{}/", addr.port())).await;
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        // The close arrives with the response, and the TCP side stays open.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tls = acceptor.clone();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut sock = tls.accept(tcp).await.unwrap();
+                let mut buf = [0u8; 4096];
+                assert!(sock.read(&mut buf).await.unwrap() > 0);
+                let (tcp, session) = sock.get_mut();
+                session.writer().write_all(HELLO.as_bytes()).unwrap();
+                session.send_close_notify();
+                let mut flight = Vec::new();
+                while session.wants_write() {
+                    session.write_tls(&mut flight).unwrap();
+                }
+                tcp.write_all(&flight).await.unwrap();
+                held.push(sock);
+            }
+        });
+        post_twice(&client, &format!("https://127.0.0.1:{port}/")).await;
+        server.await.unwrap();
+
+        // A key update sent while idle leaves bytes on the socket, but no application data.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut sock = acceptor.accept(tcp).await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut served = 0;
+            while sock.read(&mut buf).await.unwrap_or(0) > 0 {
+                served += 1;
+                sock.write_all(HELLO.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+                sock.get_mut().1.refresh_traffic_keys().unwrap();
+                let _ = sock.flush().await;
+                if served == 2 {
+                    break;
+                }
+            }
+            served
+        });
+        post_twice(&client, &format!("https://127.0.0.1:{port}/")).await;
+        assert_eq!(server.await.unwrap(), 2, "both POSTs share one connection");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unresponsive_address_does_not_use_up_the_deadline() {
+        let addr = |last| SocketAddr::from(([192, 0, 2, last], 80));
+        // 1 never answers, 2 connects after 100 ms, 3 refuses.
+        let connect = |a: SocketAddr| async move {
+            match a.ip().to_string().as_str() {
+                "192.0.2.1" => std::future::pending().await,
+                "192.0.2.2" => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(a)
+                }
+                _ => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+            }
+        };
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(5);
+
+        let won = race_connects(&[addr(1), addr(2)], deadline, connect).await;
+        assert_eq!(won.unwrap(), addr(2));
+        assert_eq!(
+            start.elapsed(),
+            CONNECT_STAGGER + Duration::from_millis(100)
+        );
+
+        // A refusal starts the next address at once.
+        let start = tokio::time::Instant::now();
+        let won = race_connects(&[addr(3), addr(2)], deadline, connect).await;
+        assert_eq!(won.unwrap(), addr(2));
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+
+        let err = race_connects(&[addr(3), addr(3)], deadline, connect).await;
+        assert!(err.unwrap_err().to_string().contains("TCP connect failed"));
+        let err = race_connects(&[addr(1), addr(3)], deadline, connect).await;
+        assert!(err
+            .unwrap_err()
+            .to_string()
+            .contains("TCP connect timed out"));
+        assert_eq!(tokio::time::Instant::now(), deadline);
     }
 }

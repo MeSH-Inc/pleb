@@ -1025,7 +1025,7 @@ pub fn fuzz_roundtrip_ws_frame(opcode_selector: u8, payload: &[u8], is_client: b
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
@@ -1357,14 +1357,12 @@ mod tests {
         (ca_cert, leaf_cert, leaf_pkcs8.as_ref().to_vec())
     }
 
-    #[tokio::test]
-    async fn wss_tls_handshake_sni_ip_san_roundtrip_and_untrusted_rejection() {
+    /// A TLS acceptor for `127.0.0.1` and a client config that trusts its certificate.
+    pub(crate) fn loopback_tls() -> (tokio_rustls::TlsAcceptor, Arc<rustls::ClientConfig>) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-        use tokio_rustls::TlsAcceptor;
 
         let (ca_cert_der, leaf_cert_der, leaf_key_pkcs8) = generate_test_loopback_cert();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-
         let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -1374,19 +1372,22 @@ mod tests {
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_pkcs8)),
             )
             .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
-
         let mut trusted_roots = rustls::RootCertStore::empty();
         trusted_roots
             .add(CertificateDer::from(ca_cert_der))
             .expect("valid Ed25519 test CA cert");
-        let trusted_client_cfg = Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(trusted_roots)
-                .with_no_client_auth(),
-        );
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(trusted_roots)
+            .with_no_client_auth();
+        (Arc::new(server_cfg).into(), Arc::new(client_cfg))
+    }
+
+    #[tokio::test]
+    async fn wss_tls_handshake_sni_ip_san_roundtrip_and_untrusted_rejection() {
+        let (acceptor, trusted_client_cfg) = loopback_tls();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let untrusted_client_cfg = Arc::new(
             rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
