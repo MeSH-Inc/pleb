@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster first secure connection on macOS**: search, public-only requests, crawl, map, evidence capture and requests through a proxy first load the certificate authorities that macOS trusts. That now takes about a tenth of the time, and simultaneous first connections share one load. pleb trusts the same authorities as before, including any that you or your administrator added or blocked.
+
 ## [1.0.0-rc.16] - 2026-12-23
 
 The sixteenth release candidate closes a security hole: a web page could send pleb to a service on your computer or your network through a host name. Upgrading is recommended for everyone.

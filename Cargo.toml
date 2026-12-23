@@ -67,6 +67,11 @@ url = "2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Both also come with rustls-native-certs.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+security-framework = "3"
+
 [dev-dependencies]
 syn = { version = "2", features = ["full", "visit"] }
 tokio = { version = "1", features = ["test-util"] }

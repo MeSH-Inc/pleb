@@ -13,6 +13,7 @@ pub use encoding::fuzz_decode_encoding;
 pub use http1::fuzz_parse_http1_bytes;
 pub mod proxy;
 pub mod reveal;
+mod roots;
 pub mod web_bot_auth;
 
 pub use proxy::{NoProxyRule, ProxyPolicy};
@@ -430,43 +431,6 @@ pub struct TransportClient {
     has_explicit_proxy: bool,
 }
 
-/// Process-wide cached native root CA store loaded once from the OS trust store.
-pub(crate) fn shared_native_root_store() -> Result<Arc<rustls::RootCertStore>> {
-    static ROOT_STORE: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
-    if let Some(store) = ROOT_STORE.get() {
-        return Ok(Arc::clone(store));
-    }
-
-    let mut root_store = rustls::RootCertStore::empty();
-    let cert_res = rustls_native_certs::load_native_certs();
-    if !cert_res.errors.is_empty() {
-        crate::log::warn!(
-            "native root CA certificate loading errors: {:?}",
-            cert_res.errors
-        );
-    }
-    let (added, invalid) = root_store.add_parsable_certificates(cert_res.certs);
-    if added == 0 {
-        let detail = if !cert_res.errors.is_empty() {
-            cert_res
-                .errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ")
-        } else if invalid > 0 {
-            "zero valid certificates found in native root store".to_string()
-        } else {
-            "no native root CA certificates available".to_string()
-        };
-        return Err(anyhow::anyhow!("{detail}"));
-    }
-
-    let arc_store = Arc::new(root_store);
-    let _ = ROOT_STORE.set(Arc::clone(&arc_store));
-    Ok(ROOT_STORE.get().map(Arc::clone).unwrap_or(arc_store))
-}
-
 static HTTP1_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
 /// Returns the cached HTTP/1.1 TLS config if already initialized, without loading native roots.
@@ -480,7 +444,7 @@ pub(crate) fn shared_http1_tls_config() -> Result<Arc<rustls::ClientConfig>> {
         return Ok(Arc::clone(cfg));
     }
 
-    let root_store = shared_native_root_store()?;
+    let root_store = roots::shared_native_root_store()?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -500,7 +464,7 @@ pub(crate) fn shared_cdp_tls_config() -> Result<Arc<rustls::ClientConfig>> {
         return Ok(Arc::clone(cfg));
     }
 
-    let root_store = shared_native_root_store()?;
+    let root_store = roots::shared_native_root_store()?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
