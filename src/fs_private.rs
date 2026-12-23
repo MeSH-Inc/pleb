@@ -104,20 +104,55 @@ pub fn try_acquire_private_lock(lock_path: &Path) -> std::io::Result<Option<std:
 }
 
 pub fn write_private_file_atomic(path: &Path, payload: &[u8]) -> std::io::Result<()> {
-    write_private_file_atomic_with(path, payload, true)
+    write_private_file_atomic_with(path, payload, Flush::Full)
 }
 
 /// Like [`write_private_file_atomic`] without flushing to stable storage. The rename stays
 /// atomic, so readers see the old or the new file; a power loss may revert it. For advisory
 /// state that is cheap to lose, such as provider cooldowns and counters.
 pub fn write_private_file_atomic_advisory(path: &Path, payload: &[u8]) -> std::io::Result<()> {
-    write_private_file_atomic_with(path, payload, false)
+    write_private_file_atomic_with(path, payload, Flush::None)
+}
+
+/// Like [`write_private_file_atomic`], but only orders the content before the rename. A power
+/// loss may revert the file and cannot leave it empty or cut off. For files whose last change is
+/// cheap to lose and whose older content is not.
+pub(crate) fn write_private_file_atomic_ordered(
+    path: &Path,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    write_private_file_atomic_with(path, payload, Flush::Ordered)
+}
+
+#[derive(Clone, Copy)]
+enum Flush {
+    Full,
+    Ordered,
+    None,
+}
+
+fn flush_file(file: &std::fs::File, flush: Flush) -> std::io::Result<()> {
+    match flush {
+        Flush::Full => file.sync_all(),
+        #[cfg(target_os = "macos")]
+        Flush::Ordered => {
+            use std::os::fd::AsRawFd;
+            // Some file systems lack the barrier.
+            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == -1 {
+                return file.sync_all();
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        Flush::Ordered => file.sync_data(),
+        Flush::None => Ok(()),
+    }
 }
 
 fn write_private_file_atomic_with(
     path: &Path,
     payload: &[u8],
-    durable: bool,
+    flush: Flush,
 ) -> std::io::Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -166,10 +201,7 @@ fn write_private_file_atomic_with(
             temp_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         temp_file.write_all(payload)?;
-        if durable {
-            temp_file.sync_all()?;
-        }
-        Ok(())
+        flush_file(&temp_file, flush)
     })();
     drop(temp_file);
 
@@ -355,6 +387,28 @@ pub(crate) fn remove_private_state_entry(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[cfg(unix)]
+    #[test]
+    fn every_atomic_writer_replaces_the_file_and_keeps_it_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-flush", std::process::id()));
+        ensure_private_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        for write in [
+            write_private_file_atomic,
+            write_private_file_atomic_ordered,
+            write_private_file_atomic_advisory,
+        ] {
+            std::fs::write(&path, b"longer old content").unwrap();
+            write(&path, b"new").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn cleanup_abandoned_atomic_temps_removes_only_matching_regular_files() {

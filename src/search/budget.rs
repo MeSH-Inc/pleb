@@ -16,6 +16,7 @@ use crate::context::{
     acquire_private_lock, cleanup_abandoned_atomic_temps, ensure_private_dir,
     write_private_file_atomic, RuntimeContext,
 };
+use crate::fs_private::write_private_file_atomic_ordered;
 use crate::transport::http1::header::CONTENT_TYPE;
 
 use super::state::{
@@ -809,19 +810,34 @@ pub fn saved_policy(state_dir: &Path) -> BudgetPolicy {
     read_budget_config(state_dir).policy.unwrap_or_default()
 }
 
-pub(crate) fn save_user_budgets(
-    state_dir: &Path,
-    budgets: &BTreeMap<String, UserBudget>,
-) -> Result<()> {
+fn save_user_budgets(state_dir: &Path, budgets: &BTreeMap<String, UserBudget>) -> Result<()> {
     let mut config = read_budget_config(state_dir);
     config.providers = budgets.clone();
     save_budget_config(state_dir, &config)
 }
 
+/// Saves counted spend. A power loss may forget the last searches but keeps what the user
+/// declared in the same file, so on macOS this avoids the full flush.
+pub(crate) fn save_spend(state_dir: &Path, budgets: &BTreeMap<String, UserBudget>) -> Result<()> {
+    let mut config = read_budget_config(state_dir);
+    config.providers = budgets.clone();
+    write_budget_config(state_dir, &config, write_private_file_atomic_ordered)
+}
+
 fn save_budget_config(state_dir: &Path, config: &BudgetConfig) -> Result<()> {
+    write_budget_config(state_dir, config, write_private_file_atomic)?;
+    crate::fs_private::sync_private_dir(state_dir)?;
+    Ok(())
+}
+
+fn write_budget_config(
+    state_dir: &Path,
+    config: &BudgetConfig,
+    write: fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<()> {
     let json = serde_json::to_vec_pretty(config)?;
     let path = budgets_path(state_dir);
-    write_private_file_atomic(&path, &json)?;
+    write(&path, &json)?;
     cleanup_abandoned_atomic_temps(&path);
     Ok(())
 }

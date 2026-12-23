@@ -10,7 +10,7 @@ use crate::fs_private::{
     remove_private_state_entry, write_private_file_atomic_advisory,
 };
 
-use super::budget::{read_user_budgets, save_user_budgets, BudgetSnapshot};
+use super::budget::{read_user_budgets, save_spend, BudgetSnapshot};
 use super::{ConcreteProvider, Freshness};
 
 const STATE_FILE_NAME: &str = "search-state.json";
@@ -562,7 +562,7 @@ pub(crate) fn record_outcome_sync(
         if let Some(user) = budgets.get_mut(provider.as_str()) {
             if user.allowance.is_some() {
                 user.record_spend(spent, now_secs);
-                save_user_budgets(state_dir, &budgets)?;
+                save_spend(state_dir, &budgets)?;
             }
         }
     }
@@ -814,6 +814,27 @@ mod refresh_tests {
             source: BudgetSource::UsageEndpoint,
             observed_at_epoch_secs: now,
         }))
+    }
+
+    #[test]
+    fn counted_spend_keeps_the_declared_budget_and_policy() {
+        use super::super::budget::{
+            declare_user_budget, saved_policy, set_saved_policy, AllowancePeriod,
+            BudgetDeclaration, BudgetPolicy,
+        };
+        let state = State::new("spend");
+        let declared = BudgetDeclaration::Allowance {
+            credits: 50,
+            period: AllowancePeriod::Monthly,
+        };
+        declare_user_budget(&state.0, "tavily", declared).unwrap();
+        set_saved_policy(&state.0, BudgetPolicy::FreeOnly).unwrap();
+        for _ in 0..3 {
+            state.dispatch("k", 200, now_epoch_secs());
+        }
+        let budget = &read_user_budgets(&state.0)["tavily"];
+        assert_eq!((budget.allowance, budget.spent), (Some(50), 3));
+        assert_eq!(saved_policy(&state.0), BudgetPolicy::FreeOnly);
     }
 
     #[test]
