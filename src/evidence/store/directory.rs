@@ -24,7 +24,7 @@ impl Directory {
 
     pub(super) fn open_or_create_state(path: &Path) -> Result<Self, EvidenceError> {
         let name = path.display().to_string();
-        let file = anchored_file::ensure_private_directory_fd(path)
+        let file = anchored_file::ensure_private_directory_fd_synced(path)
             .map_err(|error| opening_error(&name, error))?;
         Self::verify(file, &name)
     }

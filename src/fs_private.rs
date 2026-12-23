@@ -22,6 +22,11 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Flush a private directory's entries, so a rename or removal inside it survives power loss.
+pub(crate) fn sync_private_dir(path: &Path) -> std::io::Result<()> {
+    crate::anchored_file::open_state_directory(path)?.sync_all()
+}
+
 /// Explains a permission refusal on pleb state, which inside an agent sandbox means the CLI
 /// cannot reach `~/.pleb` or the Keychain at all.
 fn unwritable_state_hint(error: &std::io::Error) -> &'static str {

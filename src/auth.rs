@@ -18,6 +18,7 @@ use crate::context::{
     acquire_private_lock, cleanup_abandoned_atomic_temps, ensure_private_dir,
     write_private_file_atomic,
 };
+use crate::fs_private::sync_private_dir;
 
 pub const MAX_SECRET_BYTES: usize = 4096;
 const MAX_WEB_BOT_AUTH_AGENT_BYTES: usize = 512;
@@ -844,11 +845,25 @@ fn read_credentials_map_locked(creds_path: &Path) -> Result<(ZeroizingCredential
     Ok((ZeroizingCredentialMap(parsed), true))
 }
 
+/// Replace a credential file and flush the rename, so a saved or removed key survives power loss.
+fn write_credential_file(path: &Path, payload: &[u8]) -> Result<()> {
+    write_private_file_atomic(path, payload)?;
+    path.parent().map_or(Ok(()), flush_credential_change)
+}
+
+fn flush_credential_change(state_dir: &Path) -> Result<()> {
+    sync_private_dir(state_dir).map_err(|error| {
+        anyhow::anyhow!(
+            "credentials were changed, but the change could not be flushed to disk: {error}"
+        )
+    })
+}
+
 fn write_credentials_map_locked(creds_path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
     let mut json_bytes = serde_json::to_vec_pretty(map)?;
     json_bytes.push(b'\n');
     let json_bytes = ZeroizingBytes(json_bytes);
-    write_private_file_atomic(creds_path, &json_bytes.0)?;
+    write_credential_file(creds_path, &json_bytes.0)?;
     cleanup_abandoned_atomic_temps(creds_path);
     Ok(())
 }
@@ -983,13 +998,13 @@ fn vault_delete_with_store(
     drop(SecretString::new(removed_val));
     if map.0.is_empty() {
         match std::fs::remove_file(&vault_path) {
-            Ok(()) => {}
+            Ok(()) => flush_credential_change(state_dir)?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
     } else {
         let sealed = seal_vault_map(&map.0, &key.0)?;
-        write_private_file_atomic(&vault_path, &sealed.0)?;
+        write_credential_file(&vault_path, &sealed.0)?;
     }
     cleanup_abandoned_atomic_temps(&vault_path);
     Ok(true)
@@ -1463,7 +1478,7 @@ fn set_credentials_with_store(
         };
         map.set_many(credentials);
         let sealed = seal_vault_map(&map.0, &key.0)?;
-        write_private_file_atomic(&vault_path, &sealed.0)?;
+        write_credential_file(&vault_path, &sealed.0)?;
         cleanup_abandoned_atomic_temps(&vault_path);
         return Ok(CredentialSource::Keychain);
     }

@@ -9,6 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 ### Changed
 
 - **Faster extraction**: pages with many class names extract faster. Over 30 saved real pages the work falls by about 30%, and by half on the heaviest one. Output is unchanged.
+- **Saved keys are flushed explicitly**: saving or removing a credential now flushes the state directory itself instead of relying on a later write.
 
 ### Fixed
 

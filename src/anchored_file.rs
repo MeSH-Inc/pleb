@@ -19,11 +19,22 @@ pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn open_state_directory(path: &Path) -> io::Result<File> {
-    open_state_directory_with_parent(path, false).map(|(_, directory)| directory)
+    open_state_directory_with_parent(path, false).map(|(_, directory, _)| directory)
 }
 
+/// Sync the parent only when this call created the leaf or repaired its mode.
 pub(crate) fn ensure_private_directory_fd(path: &Path) -> io::Result<File> {
-    let (parent, directory) = open_state_directory_with_parent(path, true)?;
+    ensure_private_directory(path, false)
+}
+
+/// Always sync the parent, for stores whose contract orders directory syncs.
+pub(crate) fn ensure_private_directory_fd_synced(path: &Path) -> io::Result<File> {
+    ensure_private_directory(path, true)
+}
+
+fn ensure_private_directory(path: &Path, always_sync: bool) -> io::Result<File> {
+    let (parent, directory, created) = open_state_directory_with_parent(path, true)?;
+    let mut sync_parent = always_sync || created;
     let metadata = directory.metadata()?;
     if !metadata.is_dir() {
         return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
@@ -37,12 +48,15 @@ pub(crate) fn ensure_private_directory_fd(path: &Path) -> io::Result<File> {
             return Err(io::Error::last_os_error());
         }
         directory.sync_all()?;
+        sync_parent = true;
     }
-    parent.sync_all()?;
+    if sync_parent {
+        parent.sync_all()?;
+    }
     Ok(directory)
 }
 
-fn open_state_directory_with_parent(path: &Path, create: bool) -> io::Result<(File, File)> {
+fn open_state_directory_with_parent(path: &Path, create: bool) -> io::Result<(File, File, bool)> {
     // Normalize trailing separators and dots before applying O_NOFOLLOW to the leaf.
     let normalized: std::path::PathBuf = path.components().collect();
     let mut components = normalized.components().peekable();
@@ -58,9 +72,9 @@ fn open_state_directory_with_parent(path: &Path, create: bool) -> io::Result<(Fi
     while let Some(component) = components.next() {
         let name = CString::new(component.as_os_str().as_bytes())?;
         if components.peek().is_none() {
-            let (directory, _) =
+            let (directory, created) =
                 open_state_component(&parent, &name, DIRECTORY_FLAGS, create, 0o700)?;
-            return Ok((parent, directory));
+            return Ok((parent, directory, created));
         }
         // Keep ancestor aliases such as macOS /tmp and /var traversable.
         let (directory, created) = open_state_component(
@@ -76,7 +90,7 @@ fn open_state_directory_with_parent(path: &Path, create: bool) -> io::Result<(Fi
         parent = directory;
     }
     let directory = open_at(&parent, c".", DIRECTORY_FLAGS, 0)?;
-    Ok((parent, directory))
+    Ok((parent, directory, false))
 }
 
 // A concurrent creator can win between openat and mkdirat. The caller
@@ -184,4 +198,20 @@ pub(crate) fn read_at_most(file: &File, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_leaf_counts_as_created() {
+        let root = std::env::temp_dir().join(format!("pleb-anchored-{}", std::process::id()));
+        let leaf = root.join("state");
+        let created = |path: &Path| open_state_directory_with_parent(path, true).unwrap().2;
+        assert!(created(&leaf));
+        assert!(!created(&leaf));
+        assert!(!created(&leaf.join(".")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
