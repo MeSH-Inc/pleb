@@ -1,0 +1,4 @@
+# STABILITY.md sets the macOS floor at 13.0. Naming it here stamps the binary with that floor
+# and lets the linker emit chained fixups, which load faster than rustc's 11.0 default.
+[env]
+MACOSX_DEPLOYMENT_TARGET = { value = "13.0", force = false }

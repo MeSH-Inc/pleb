@@ -127,7 +127,6 @@ fn main() {
                 "CoreFoundation",
                 "Foundation",
                 "Security",
-                "AppKit",
                 "IOKit",
                 "CFNetwork",
                 "SystemConfiguration",

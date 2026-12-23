@@ -1195,6 +1195,20 @@ unsafe extern "C" fn on_canceled(
     complete(&boxed, result);
 }
 
+/// `libcronet.a` names three AppKit symbols, all in the main-thread message pump. Chromium
+/// builds that pump only on the main thread and pleb runs Cronet on its own threads, so the
+/// code never executes. Defining the names here keeps AppKit, and the UI frameworks it
+/// loads, out of every pleb process. A new AppKit reference in a later Cronet fails to link.
+#[cfg(target_os = "macos")]
+mod appkit_stub {
+    #[unsafe(export_name = "NSApp")]
+    static NS_APP: usize = 0;
+    #[unsafe(export_name = "OBJC_CLASS_$_NSApplication")]
+    static NS_APPLICATION: [usize; 5] = [0; 5];
+    #[unsafe(export_name = "OBJC_CLASS_$_NSEvent")]
+    static NS_EVENT: [usize; 5] = [0; 5];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

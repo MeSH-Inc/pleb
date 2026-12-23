@@ -13,6 +13,7 @@ keywords = ["cli", "web-fetch", "markdown", "search", "ai-agents"]
 categories = ["command-line-utilities", "web-programming::http-client"]
 exclude = [
     ".buildkite/",
+    ".cargo/",
     ".clang-format",
     ".config/",
     "AGENTS.md",
