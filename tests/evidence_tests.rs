@@ -1352,11 +1352,14 @@ async fn localhost_golden_replay_survives_session_clear_and_origin_shutdown() {
     );
     let url = origin.url("/guide");
     let collection = "audit".parse().unwrap();
+    // An ordinary network answer would drop this hint. A capture must leave it alone.
+    let site = pleb::policy::SiteCache::key(&url::Url::parse(&url).unwrap());
+    context.site_cache.record(&site, "cef");
     let receipt = capture_public_snapshot(&context, &collection, &url, None, None, McpAccess::None)
         .await
         .unwrap();
     assert_eq!(page_cache_stats(state).entries, 0);
-    assert!(!state.join("site-cache.json").exists());
+    assert!(context.site_cache.get(&site).is_some());
     // The local cache opt-in is available only to library test contexts. Exercise
     // the real CLI fetch as well, then populate its cache through the same fetch operation.
     let cli_fetch = success(

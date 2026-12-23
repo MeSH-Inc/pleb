@@ -225,7 +225,7 @@ for raw in sys.stdin:
     ] {
         let docs = url::Url::parse("https://mock.example/docs/reference").unwrap();
         ctx.site_cache
-            .record(&pleb::policy::SiteCache::key(&docs), "cef", 10);
+            .record(&pleb::policy::SiteCache::key(&docs), "cef");
         assert!(ctx
             .page_cache
             .store(

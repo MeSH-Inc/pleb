@@ -71,7 +71,7 @@ async fn vary_accept_replays_only_the_requested_anonymous_variant() {
             assert!(!entry.replay_allowed(true, false));
         }
         let site = SiteCache::key(&url);
-        ctx.site_cache.record(&site, "cdp", 10);
+        ctx.site_cache.record(&site, "cdp");
         assert_eq!(ctx.site_cache.get(&site).unwrap().strategy, "cdp");
         assert!(ctx.cdp_renderer().is_some());
         for (source, expected) in [
@@ -295,7 +295,7 @@ fn learned_cef_yields_to_auto_discovery_on_literal_hits_and_cache_bypass() {
     .unwrap();
     let url = url::Url::parse("https://example.org/plans").unwrap();
     let site = SiteCache::key(&url);
-    ctx.site_cache.record(&site, "cef", 1);
+    ctx.site_cache.record(&site, "cef");
     let hint = ctx.site_cache.get(&site).unwrap();
     let key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
     let html = br#"<link rel="alternate" type="text/markdown" href="/plans.md"><main>Plans</main>"#;
@@ -334,7 +334,7 @@ fn learned_cef_yields_to_auto_discovery_on_literal_hits_and_cache_bypass() {
     for lookup in [None, Some(&crate::policy::PageCacheLookup::Miss)] {
         assert!(!hint.applies_to_source(SourceMode::Auto, false, false, lookup, &key));
     }
-    ctx.site_cache.record_cef(&site, 1, Some(&key));
+    ctx.site_cache.record_cef(&site, Some(&key));
     let required = ctx.site_cache.get(&site).unwrap();
     assert!(required.applies_to_source(SourceMode::Auto, false, false, None, &key));
     assert!(!required.applies_to_source(SourceMode::Auto, false, false, None, "other"));
@@ -368,7 +368,6 @@ fn cdp_learns_only_from_organic_escalation() {
             RenderedClassification {
                 site_key: Some(&key),
                 requested_url: url,
-                start: Instant::now(),
                 strategy: "cdp",
                 final_url: url.into(),
                 status_code: 200,
@@ -403,7 +402,6 @@ fn rendered_landmarks_distinguish_hydrated_pages_from_js_shells() {
             RenderedClassification {
                 site_key: Some(&key),
                 requested_url: url,
-                start: Instant::now(),
                 strategy: "cef",
                 final_url: url.into(),
                 status_code: 200,

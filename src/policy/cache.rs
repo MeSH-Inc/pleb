@@ -5,13 +5,13 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::fs_private::{
-    acquire_private_lock, cleanup_abandoned_atomic_temps, write_private_file_atomic,
+    acquire_private_lock, cleanup_abandoned_atomic_temps, write_private_file_atomic_advisory,
 };
 
 const MAX_SITE_CACHE_HOSTS: usize = 512;
-const SITE_CACHE_SCHEMA_VERSION: u32 = 1;
+/// Version 2 dropped fields that older releases require, so they must leave the file alone.
+const SITE_CACHE_SCHEMA_VERSION: u32 = 2;
 const STRATEGY_TTL_SECS: u64 = 7 * 24 * 3600;
-const TIMEOUT_TTL_SECS: u64 = 24 * 3600;
 const DISK_REFRESH_INTERVAL_SECS: u64 = 3600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,21 +20,49 @@ struct VersionedSiteCache {
     entries: HashMap<String, SiteCacheEntry>,
 }
 
+/// A page family that needed a browser. Pages the network answers need no entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteCacheEntry {
+    /// `cef` or `cdp`.
     pub strategy: String,
     /// Digest of the exact HTML request that required CEF after a negative
     /// Markdown discovery check. Older hints carry no such evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cef_required_for: Option<String>,
-    pub avg_time_ms: u64,
-    pub successes: u32,
     pub updated_at_epoch_secs: u64,
 }
 
 pub struct SiteCache {
     path: Option<PathBuf>,
-    entries: Mutex<Option<HashMap<String, SiteCacheEntry>>>,
+    loaded: Mutex<Option<Loaded>>,
+}
+
+struct Loaded {
+    entries: HashMap<String, SiteCacheEntry>,
+    /// The file is not valid JSON; the next update replaces it.
+    damaged: bool,
+    stamp: Option<FileStamp>,
+}
+
+/// Tells one version of the file from the next. Writers replace the file, so its identity changes.
+#[derive(PartialEq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&meta),
+        })
+    }
 }
 
 impl SiteCache {
@@ -43,7 +71,7 @@ impl SiteCache {
     pub fn disabled() -> Self {
         Self {
             path: None,
-            entries: Mutex::new(Some(HashMap::new())),
+            loaded: Mutex::new(None),
         }
     }
 
@@ -52,42 +80,53 @@ impl SiteCache {
     pub fn load(path: PathBuf) -> Self {
         Self {
             path: Some(path),
-            entries: Mutex::new(None),
+            loaded: Mutex::new(None),
         }
     }
 
-    fn ensure_loaded<'a>(
-        path: &Path,
-        slot: &'a mut Option<HashMap<String, SiteCacheEntry>>,
-    ) -> &'a mut HashMap<String, SiteCacheEntry> {
-        slot.get_or_insert_with(|| {
-            let mut entries = match read_cache_map(path) {
-                Ok(map) => map,
-                Err(CacheReadError::UnsupportedVersion(found)) => {
-                    crate::log::warn!(
-                        "site cache {} uses unsupported schema_version {} (supported: {}), ignoring cached hints",
-                        path.display(),
-                        found,
-                        SITE_CACHE_SCHEMA_VERSION
-                    );
-                    HashMap::new()
-                }
-                Err(CacheReadError::Corrupt(err)) => {
+    /// Reads the file on first use and again whenever another process has replaced it.
+    fn current<'a>(path: &Path, slot: &'a mut Option<Loaded>) -> &'a Loaded {
+        // Taken before the read, so a file replaced in between is read again next time.
+        let stamp = FileStamp::of(path);
+        let loaded = match slot.take() {
+            Some(loaded) if loaded.stamp == stamp => loaded,
+            _ => Self::read(path, stamp),
+        };
+        slot.insert(loaded)
+    }
+
+    fn read(path: &Path, mut stamp: Option<FileStamp>) -> Loaded {
+        let mut damaged = false;
+        let mut entries = read_cache_map(path).unwrap_or_else(|err| {
+            match err {
+                CacheReadError::UnsupportedVersion(found) => crate::log::warn!(
+                    "site cache {} uses unsupported schema_version {} (supported: {}), ignoring cached hints",
+                    path.display(),
+                    found,
+                    SITE_CACHE_SCHEMA_VERSION
+                ),
+                CacheReadError::Corrupt(err) => {
+                    damaged = true;
                     crate::log::warn!(
                         "site cache {} contains corrupted JSON, starting empty: {}",
                         path.display(),
                         err
                     );
-                    HashMap::new()
                 }
-                Err(CacheReadError::Io(err)) => {
+                CacheReadError::Io(err) => {
+                    // The file may be readable next time.
+                    stamp = None;
                     crate::log::warn!("failed to read site cache {}: {}", path.display(), err);
-                    HashMap::new()
                 }
-            };
-            bound_hosts(&mut entries);
-            entries
-        })
+            }
+            HashMap::new()
+        });
+        bound_hosts(&mut entries);
+        Loaded {
+            entries,
+            damaged,
+            stamp,
+        }
     }
 
     /// Keep path hints local to an origin without persisting possible path secrets.
@@ -109,54 +148,53 @@ impl SiteCache {
 
     pub fn get_at(&self, host: &str, now_secs: u64) -> Option<SiteCacheEntry> {
         let path = self.path.as_ref()?;
-        let mut guard = self.entries.lock().ok()?;
-        let entries = Self::ensure_loaded(path, &mut guard);
-        let entry = entries.get(host)?;
-        if is_expired(entry, now_secs) {
-            None
-        } else {
-            Some(entry.clone())
-        }
+        let mut guard = self.loaded.lock().ok()?;
+        let entry = Self::current(path, &mut guard).entries.get(host)?;
+        (!is_expired(entry, now_secs)).then(|| entry.clone())
     }
 
-    pub fn record(&self, host: &str, strategy: &str, time_ms: u64) {
-        self.record_at(host, strategy, time_ms, now_epoch_secs());
+    /// Learns from how a page was fetched. A browser that worked becomes a hint; an answer
+    /// from the network removes the hint.
+    pub fn record(&self, host: &str, strategy: &str) {
+        self.record_at(host, strategy, now_epoch_secs());
     }
 
-    pub fn record_at(&self, host: &str, strategy: &str, time_ms: u64, now_secs: u64) {
-        self.record_strategy(host, strategy, time_ms, now_secs, None);
+    pub fn record_at(&self, host: &str, strategy: &str, now_secs: u64) {
+        self.update(
+            host,
+            is_browser(strategy).then_some((strategy, None)),
+            now_secs,
+        );
     }
 
-    pub(crate) fn record_cef(&self, host: &str, time_ms: u64, checked: Option<&str>) {
-        self.record_strategy(host, "cef", time_ms, now_epoch_secs(), checked);
+    /// Drops the hint after a browser timed out.
+    pub(crate) fn forget(&self, host: &str) {
+        self.update(host, None, now_epoch_secs());
     }
 
-    fn record_strategy(
-        &self,
-        host: &str,
-        strategy: &str,
-        time_ms: u64,
-        now_secs: u64,
-        checked: Option<&str>,
-    ) {
+    pub(crate) fn record_cef(&self, host: &str, checked: Option<&str>) {
+        self.update(host, Some(("cef", checked)), now_epoch_secs());
+    }
+
+    fn update(&self, host: &str, hint: Option<(&str, Option<&str>)>, now_secs: u64) {
         let Some(ref path) = self.path else {
             return;
         };
-        // Avoid lock/read/fsync churn on repeated fetches to the same host when
-        // the cached strategy is unchanged and freshly persisted on disk.
-        if let Ok(mut guard) = self.entries.lock() {
-            if let Some(entries) = guard.as_mut() {
-                if let Some(existing) = entries.get_mut(host) {
-                    if existing.strategy == strategy
-                        && existing.cef_required_for.as_deref() == checked
-                        && now_secs.saturating_sub(existing.updated_at_epoch_secs)
+        // Most fetches change nothing here and must not write.
+        if let Ok(mut guard) = self.loaded.lock() {
+            let loaded = Self::current(path, &mut guard);
+            let unchanged = match (loaded.entries.get(host), hint) {
+                (None, None) => !loaded.damaged,
+                (Some(known), Some((strategy, checked))) => {
+                    known.strategy == strategy
+                        && known.cef_required_for.as_deref() == checked
+                        && now_secs.saturating_sub(known.updated_at_epoch_secs)
                             < DISK_REFRESH_INTERVAL_SECS
-                    {
-                        existing.successes = existing.successes.saturating_add(1);
-                        existing.avg_time_ms = (existing.avg_time_ms * 3 + time_ms) / 4;
-                        return;
-                    }
                 }
+                _ => false,
+            };
+            if unchanged {
+                return;
             }
         }
 
@@ -198,29 +236,33 @@ impl SiteCache {
             }
         };
 
-        let entry = merged
-            .entry(host.to_string())
-            .or_insert_with(|| SiteCacheEntry {
-                strategy: strategy.to_string(),
-                cef_required_for: None,
-                avg_time_ms: time_ms,
-                successes: 0,
-                updated_at_epoch_secs: now_secs,
-            });
-
-        entry.successes = entry.successes.saturating_add(1);
-        entry.avg_time_ms = (entry.avg_time_ms * 3 + time_ms) / 4;
-        entry.updated_at_epoch_secs = now_secs;
-        entry.strategy = strategy.to_string();
-        entry.cef_required_for = checked.map(str::to_owned);
+        match hint {
+            Some((strategy, checked)) => {
+                merged.insert(
+                    host.to_string(),
+                    SiteCacheEntry {
+                        strategy: strategy.to_string(),
+                        cef_required_for: checked.map(str::to_owned),
+                        updated_at_epoch_secs: now_secs,
+                    },
+                );
+            }
+            None => {
+                merged.remove(host);
+            }
+        }
 
         bound_hosts(&mut merged);
         if let Err(err) = save_atomic(path, &merged) {
             crate::log::warn!("failed to save site cache {}: {}", path.display(), err);
         }
 
-        if let Ok(mut guard) = self.entries.lock() {
-            *guard = Some(merged);
+        if let Ok(mut guard) = self.loaded.lock() {
+            *guard = Some(Loaded {
+                entries: merged,
+                damaged: false,
+                stamp: FileStamp::of(path),
+            });
         }
         drop(lock_file);
     }
@@ -230,8 +272,8 @@ impl SiteCache {
             return Ok(());
         };
         let lock_file = acquire_cache_lock(path)?;
-        if let Ok(mut guard) = self.entries.lock() {
-            *guard = Some(HashMap::new());
+        if let Ok(mut guard) = self.loaded.lock() {
+            *guard = None;
         }
         match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -242,6 +284,10 @@ impl SiteCache {
         drop(lock_file);
         Ok(())
     }
+}
+
+fn is_browser(strategy: &str) -> bool {
+    matches!(strategy, "cef" | "cdp")
 }
 
 fn bound_hosts(entries: &mut HashMap<String, SiteCacheEntry>) {
@@ -274,9 +320,9 @@ fn read_cache_map(path: &Path) -> Result<HashMap<String, SiteCacheEntry>, CacheR
         {
             match crate::anchored_file::open_path_without_symlinks(path) {
                 Ok(mut file) => {
-                    let mut buf = String::new();
+                    let mut buf = Vec::new();
                     use std::io::Read as _;
-                    file.read_to_string(&mut buf).map_err(CacheReadError::Io)?;
+                    file.read_to_end(&mut buf).map_err(CacheReadError::Io)?;
                     buf
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -287,7 +333,7 @@ fn read_cache_map(path: &Path) -> Result<HashMap<String, SiteCacheEntry>, CacheR
         }
         #[cfg(not(unix))]
         {
-            match std::fs::read_to_string(path) {
+            match std::fs::read(path) {
                 Ok(data) => data,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(HashMap::new());
@@ -296,32 +342,28 @@ fn read_cache_map(path: &Path) -> Result<HashMap<String, SiteCacheEntry>, CacheR
             }
         }
     };
-    let value: serde_json::Value = serde_json::from_str(&data).map_err(CacheReadError::Corrupt)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&data).map_err(CacheReadError::Corrupt)?;
     if let Some(version) = value.get("schema_version") {
         let Some(num) = version.as_u64() else {
             return Err(CacheReadError::UnsupportedVersion(0));
         };
-        if num != u64::from(SITE_CACHE_SCHEMA_VERSION) {
+        if !(1..=u64::from(SITE_CACHE_SCHEMA_VERSION)).contains(&num) {
             return Err(CacheReadError::UnsupportedVersion(num));
         }
         let parsed: VersionedSiteCache =
             serde_json::from_value(value).map_err(CacheReadError::Corrupt)?;
-        return Ok(normalize_legacy_strategies(parsed.entries));
+        return Ok(browser_hints(parsed.entries));
     }
     // Legacy v0.10.0 unversioned host-strategy map.
     let entries: HashMap<String, SiteCacheEntry> =
         serde_json::from_value(value).map_err(CacheReadError::Corrupt)?;
-    Ok(normalize_legacy_strategies(entries))
+    Ok(browser_hints(entries))
 }
 
-fn normalize_legacy_strategies(
-    mut entries: HashMap<String, SiteCacheEntry>,
-) -> HashMap<String, SiteCacheEntry> {
-    for entry in entries.values_mut() {
-        if entry.strategy == "reqwest" {
-            entry.strategy = "http1".to_string();
-        }
-    }
+/// Earlier releases also listed pages that needed no browser.
+fn browser_hints(mut entries: HashMap<String, SiteCacheEntry>) -> HashMap<String, SiteCacheEntry> {
+    entries.retain(|_, entry| is_browser(&entry.strategy));
     entries
 }
 
@@ -333,11 +375,7 @@ fn acquire_cache_lock(cache_path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 fn is_expired(entry: &SiteCacheEntry, now_secs: u64) -> bool {
-    let ttl = match entry.strategy.as_str() {
-        "cef_timeout" | "cdp_timeout" => TIMEOUT_TTL_SECS,
-        _ => STRATEGY_TTL_SECS,
-    };
-    now_secs.saturating_sub(entry.updated_at_epoch_secs) > ttl
+    now_secs.saturating_sub(entry.updated_at_epoch_secs) > STRATEGY_TTL_SECS
 }
 
 fn save_atomic(path: &Path, entries: &HashMap<String, SiteCacheEntry>) -> std::io::Result<()> {
@@ -350,7 +388,7 @@ fn save_atomic(path: &Path, entries: &HashMap<String, SiteCacheEntry>) -> std::i
     };
     let data = serde_json::to_vec_pretty(&payload)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    write_private_file_atomic(path, &data)?;
+    write_private_file_atomic_advisory(path, &data)?;
     cleanup_abandoned_atomic_temps(path);
     Ok(())
 }
@@ -376,10 +414,8 @@ mod tests {
                 (
                     format!("site-{index:03}.example"),
                     SiteCacheEntry {
-                        strategy: "http1".into(),
+                        strategy: "cef".into(),
                         cef_required_for: None,
-                        avg_time_ms: 1,
-                        successes: 1,
                         updated_at_epoch_secs: if index == 1 { 2 } else { 3 },
                     },
                 )
@@ -388,10 +424,10 @@ mod tests {
         save_atomic(&path, &entries).unwrap();
 
         let cache = SiteCache::load(path.clone());
-        cache.record_at("new.example", "http1", 1, 4);
-        cache.record_at("newer.example", "http1", 1, 5);
-        let guard = cache.entries.lock().unwrap();
-        let mem = guard.as_ref().unwrap();
+        cache.record_at("new.example", "cef", 4);
+        cache.record_at("newer.example", "cdp", 5);
+        let guard = cache.loaded.lock().unwrap();
+        let mem = &guard.as_ref().unwrap().entries;
         let persisted = read_cache_map(&path).ok().unwrap();
         for entries in [mem, &persisted] {
             assert_eq!(entries.len(), MAX_SITE_CACHE_HOSTS);
@@ -416,7 +452,7 @@ mod tests {
         std::fs::write(&unrelated, b"keep").unwrap();
 
         let cache = SiteCache::load(path.clone());
-        cache.record_at("example.com", "http1", 12, 100);
+        cache.record_at("example.com", "cef", 100);
         assert!(!orphan_a.exists());
         assert!(unrelated.exists());
 

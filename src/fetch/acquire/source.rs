@@ -531,11 +531,8 @@ async fn raw_source_output(
             .unwrap_or(&representation.final_url),
     )?;
     if !representation.cached {
-        ctx.site_cache.record(
-            &SiteCache::key(effective_url),
-            ctx.primary_transport_name(),
-            start.elapsed().as_millis() as u64,
-        );
+        ctx.site_cache
+            .record(&SiteCache::key(effective_url), ctx.primary_transport_name());
     }
     let mut draft = if let ProjectionRecipe::RawForgeMarkdown {
         ref raw_url,
@@ -964,7 +961,6 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
     effective_url: &url::Url,
     candidate: &FeedRewriteCandidate,
     options: &FetchOptions,
-    start: Instant,
 ) -> Result<Option<AcquiredPage>, FetchError> {
     if options.public_only {
         ensure_public_only_url(&candidate.feed_url)?;
@@ -1073,11 +1069,8 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
 
     let digest =
         verify_acquired_digest(sha256_hex(&resp.body), options.expected_sha256.as_deref())?;
-    ctx.site_cache.record(
-        &SiteCache::key(effective_url),
-        ctx.primary_transport_name(),
-        start.elapsed().as_millis() as u64,
-    );
+    ctx.site_cache
+        .record(&SiteCache::key(effective_url), ctx.primary_transport_name());
 
     Ok(Some(AcquiredPage {
         cache_evidence: Some(resp.cache_evidence),
@@ -1212,7 +1205,7 @@ mod tests {
         let ok_cand = FeedRewriteCandidate {
             feed_url: url::Url::parse(&format!("http://{addr}/ok.rss")).unwrap(),
         };
-        let page = try_fetch_feed_rewrite(&ctx, &effective, &ok_cand, &auto_opts, Instant::now())
+        let page = try_fetch_feed_rewrite(&ctx, &effective, &ok_cand, &auto_opts)
             .await
             .unwrap()
             .expect("expected feed_rewrite page");
@@ -1231,7 +1224,6 @@ mod tests {
                 feed_url: url::Url::parse(&format!("http://{addr}/forbidden.rss")).unwrap(),
             },
             &auto_opts,
-            Instant::now(),
         )
         .await
         .err()
@@ -1246,7 +1238,6 @@ mod tests {
                 feed_url: url::Url::parse(&format!("http://{addr}/ratelimit.rss")).unwrap(),
             },
             &auto_opts,
-            Instant::now(),
         )
         .await
         .err()
@@ -1268,7 +1259,6 @@ mod tests {
                 feed_url: url::Url::parse(&format!("http://{addr}/challenge.rss")).unwrap(),
             },
             &auto_opts,
-            Instant::now(),
         )
         .await
         .err()
@@ -1287,7 +1277,6 @@ mod tests {
                 feed_url: url::Url::parse(&format!("http://{addr}/redir-challenge.rss")).unwrap(),
             },
             &robots_opts,
-            Instant::now(),
         )
         .await
         .err()
@@ -1308,7 +1297,6 @@ mod tests {
                     feed_url: url::Url::parse(&format!("http://{addr}{path}")).unwrap(),
                 },
                 &auto_opts,
-                Instant::now(),
             )
             .await
             .unwrap();

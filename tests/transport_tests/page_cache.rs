@@ -461,7 +461,7 @@ async fn non_cacheable_policies_and_redirect_set_cookie_are_never_cached() {
     };
     let url = format!("{base}/vary-accept");
     let site = pleb::policy::SiteCache::key(&url::Url::parse(&url).unwrap());
-    ctx.site_cache.record(&site, "cdp", 10);
+    ctx.site_cache.record(&site, "cdp");
     let browser = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let browser_addr = browser.local_addr().unwrap();
     let browser_ctx = RuntimeContext::new(RuntimeConfig {
@@ -2015,13 +2015,46 @@ fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
         PageCacheLookup::Miss
     ));
 
-    // 3. Truncated / corrupted record fails safely to Miss.
-    std::fs::write(&entry_path, b"PLEBPGC1\x00\x00\x00\x99corrupt").unwrap();
-    std::fs::set_permissions(&entry_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // 3. A corrupted record, or one a power loss left empty or cut off, is a Miss and is removed.
+    let evidence = pleb::transport::HttpCacheEvidence {
+        cache_control: vec!["max-age=600".to_string()],
+        cache_evidence_complete: true,
+        ..Default::default()
+    };
+    let stored = pleb::policy::PageCacheStoreInput {
+        request_url: url.to_string(),
+        final_url: url.to_string(),
+        extract_base_url: None,
+        navigational_links: None,
+        status_code: 200,
+        content_type: Some("text/html".to_string()),
+        strategy: "http1".to_string(),
+        content_outcome: pleb::fetch::ContentOutcome::Complete,
+        body,
+    };
+    let generation = cache.current_generation();
+    assert!(cache
+        .store(generation, None, &key_hex, &stored, &evidence, 1000)
+        .unwrap());
     assert!(matches!(
         cache.lookup(&key_hex, 1005),
-        PageCacheLookup::Miss
+        PageCacheLookup::Fresh(_)
     ));
+    let whole = std::fs::read(&entry_path).unwrap();
+    for damaged in [
+        b"PLEBPGC1\x00\x00\x00\x99corrupt".as_slice(),
+        b"",
+        &whole[..whole.len() / 2],
+        &whole[..whole.len() - 1],
+    ] {
+        std::fs::write(&entry_path, damaged).unwrap();
+        std::fs::set_permissions(&entry_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            cache.lookup(&key_hex, 1005),
+            PageCacheLookup::Miss
+        ));
+        assert!(!entry_path.exists(), "{} bytes", damaged.len());
+    }
 }
 
 #[tokio::test]

@@ -22,15 +22,6 @@ fn strategy_router_precedence() {
     let cef_cached = SiteCacheEntry {
         cef_required_for: None,
         strategy: "cef".to_string(),
-        avg_time_ms: 1500,
-        successes: 2,
-        updated_at_epoch_secs: 100,
-    };
-    let timeout_cached = SiteCacheEntry {
-        cef_required_for: None,
-        strategy: "cef_timeout".to_string(),
-        avg_time_ms: 30_000,
-        successes: 1,
         updated_at_epoch_secs: 100,
     };
 
@@ -78,7 +69,7 @@ fn strategy_router_precedence() {
     assert_eq!(p_rule_cronet.primary, PrimaryTransport::Cronet);
     assert_eq!(p_rule_cronet.escalation, EscalationBackend::Cef);
 
-    // Auto with no rule uses cache ("cef" -> Cef, "cef_timeout" -> Cronet).
+    // Auto with no rule uses a learned browser.
     let p_cached_cef = plan_strategy(
         RenderMode::Auto,
         None,
@@ -88,17 +79,6 @@ fn strategy_router_precedence() {
         false,
     );
     assert_eq!(p_cached_cef.primary, PrimaryTransport::Cef);
-
-    let p_cached_timeout = plan_strategy(
-        RenderMode::Auto,
-        None,
-        Some(&timeout_cached),
-        true,
-        false,
-        false,
-    );
-    assert_eq!(p_cached_timeout.primary, PrimaryTransport::Cronet);
-    assert_eq!(p_cached_timeout.escalation, EscalationBackend::Cef);
 
     // Explicit CDP render never falls back to Cronet.
     let p_cdp = plan_strategy(RenderMode::Cdp, None, None, true, true, false);
@@ -130,8 +110,6 @@ fn strategy_router_precedence() {
     let cdp_cached = SiteCacheEntry {
         cef_required_for: None,
         strategy: "cdp".to_string(),
-        avg_time_ms: 420,
-        successes: 1,
         updated_at_epoch_secs: 1_000,
     };
     let p_cached_cdp = plan_strategy(RenderMode::Auto, None, Some(&cdp_cached), true, true, false);
@@ -150,8 +128,7 @@ fn site_cache_atomic_save_and_ttl_expiry() {
     let cache_path = dir.join("site-cache.json");
 
     let cache = SiteCache::load(cache_path.clone());
-    cache.record_at("example.com", "cef", 1200, 1_000_000);
-    cache.record_at("slow.example.org", "cef_timeout", 60_000, 1_000_000);
+    cache.record_at("example.com", "cef", 1_000_000);
 
     let reloaded = SiteCache::load(cache_path.clone());
     assert!(reloaded
@@ -167,47 +144,61 @@ fn site_cache_atomic_save_and_ttl_expiry() {
         .get_at("example.com", 1_000_000 + 7 * 24 * 3600 + 1)
         .is_none());
 
-    assert!(reloaded
-        .get_at("slow.example.org", 1_000_000 + 12 * 3600)
-        .is_some());
-    assert!(reloaded
-        .get_at("slow.example.org", 1_000_000 + 24 * 3600 + 1)
-        .is_none());
-
-    cache.record_at("slow-cdp.example.org", "cdp_timeout", 60_000, 2_000_000);
-    cache.record_at("ok-cdp.example.org", "cdp", 350, 2_000_000);
-    let reloaded_cdp = SiteCache::load(cache_path);
-    assert!(reloaded_cdp
-        .get_at("slow-cdp.example.org", 2_000_000 + 12 * 3600)
-        .is_some());
-    assert!(reloaded_cdp
-        .get_at("slow-cdp.example.org", 2_000_000 + 24 * 3600 + 1)
-        .is_none());
-    assert_eq!(
-        reloaded_cdp
-            .get_at("ok-cdp.example.org", 2_000_000 + 48 * 3600)
-            .map(|e| e.strategy),
-        Some("cdp".to_string())
-    );
-
     // Repeated same-strategy record within the refresh interval skips disk rewrite,
     // while a strategy change or post-interval refresh persists immediately.
     let before_same = std::fs::read_to_string(dir.join("site-cache.json")).unwrap();
-    cache.record_at("example.com", "cef", 900, 1_000_000 + 60);
+    cache.record_at("example.com", "cef", 1_000_000 + 60);
     let after_same = std::fs::read_to_string(dir.join("site-cache.json")).unwrap();
     assert_eq!(
         before_same, after_same,
         "unchanged fresh strategy must not rewrite site-cache.json"
     );
 
-    cache.record_at("example.com", "cronet", 50, 1_000_000 + 61);
-    let after_change = SiteCache::load(dir.join("site-cache.json"));
+    // A network answer removes the hint, also for a process that had read it before.
+    assert!(reloaded.get_at("example.com", 1_000_120).is_some());
+    cache.record_at("example.com", "cronet", 1_000_000 + 61);
+    assert!(reloaded.get_at("example.com", 1_000_120).is_none());
+    // A file that could not be read is tried again, although nothing replaced it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |bits| {
+            let permissions = std::fs::Permissions::from_mode(bits);
+            std::fs::set_permissions(dir.join("site-cache.json"), permissions).unwrap();
+        };
+        cache.record_at("locked.example", "cef", 1_000_100);
+        mode(0o000);
+        let reader = SiteCache::load(dir.join("site-cache.json"));
+        let _ = reader.get_at("locked.example", 1_000_120);
+        mode(0o600);
+        assert!(reader.get_at("locked.example", 1_000_120).is_some());
+    }
+    // Hints written by another process are seen without a restart.
+    cache.record_at("app.example", "cdp", 1_000_200);
     assert_eq!(
-        after_change
-            .get_at("example.com", 1_000_000 + 120)
-            .map(|e| e.strategy),
-        Some("cronet".to_string())
+        reloaded.get_at("app.example", 1_000_260).unwrap().strategy,
+        "cdp"
     );
+}
+
+#[test]
+fn pages_answered_by_the_network_never_write_the_site_cache() {
+    let dir = TempStateDir::new();
+    let path = dir.path().join("site-cache.json");
+    let cache = SiteCache::load(path.clone());
+    for strategy in ["cronet", "http1"] {
+        cache.record("https://example.com/a", strategy);
+    }
+    assert!(!path.exists() && !dir.path().join("site-cache.lock").exists());
+
+    // A damaged file is the exception: one update replaces it, so the warning does not repeat.
+    for damaged in [b"".as_slice(), b"{\"schema_version\":1,\"entr", b"\xff\x00"] {
+        std::fs::write(&path, damaged).unwrap();
+        SiteCache::load(path.clone()).record("https://example.com/a", "cronet");
+        let repaired: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(repaired["entries"], serde_json::json!({}));
+    }
 }
 
 #[test]
@@ -395,7 +386,7 @@ fn site_cache_file_has_private_permissions() {
     let dir = dir_guard.path().to_path_buf();
     let cache_path = dir.join("site-cache.json");
     let cache = SiteCache::load(cache_path.clone());
-    cache.record_at("example.com", "cronet", 42, 1_000_000);
+    cache.record_at("example.com", "cef", 1_000_000);
 
     let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
@@ -412,12 +403,7 @@ fn site_cache_concurrent_multi_writer_merges_without_loss() {
             let path = cache_path.clone();
             std::thread::spawn(move || {
                 let cache = SiteCache::load(path);
-                cache.record_at(
-                    &format!("host-{i}.example"),
-                    "cronet",
-                    10 + i as u64,
-                    1_000_000,
-                );
+                cache.record_at(&format!("host-{i}.example"), "cef", 1_000_000);
             })
         })
         .collect();
@@ -432,7 +418,7 @@ fn site_cache_concurrent_multi_writer_merges_without_loss() {
             reloaded
                 .get_at(&format!("host-{i}.example"), 1_000_000 + 60)
                 .map(|e| e.strategy),
-            Some("cronet".to_string()),
+            Some("cef".to_string()),
             "missing concurrent writer entry for host-{i}.example"
         );
     }
@@ -449,13 +435,13 @@ fn site_cache_recovers_corrupt_json_and_preserves_lock_on_clear() {
     let cache = SiteCache::load(cache_path.clone());
     assert!(cache.get_at("example.com", 1_000_000).is_none());
 
-    cache.record_at("example.com", "cronet", 25, 1_000_000);
+    cache.record_at("example.com", "cef", 1_000_000);
     let reloaded = SiteCache::load(cache_path.clone());
     assert_eq!(
         reloaded
             .get_at("example.com", 1_000_060)
             .map(|e| e.strategy),
-        Some("cronet".to_string())
+        Some("cef".to_string())
     );
 
     reloaded.clear().unwrap();
@@ -475,7 +461,7 @@ fn site_cache_does_not_overwrite_unreadable_file() {
     std::fs::create_dir(&cache_path).unwrap();
 
     let cache = SiteCache::load(cache_path.clone());
-    cache.record_at("example.com", "cronet", 25, 1_000_000);
+    cache.record_at("example.com", "cef", 1_000_000);
 
     // Must still be a directory (not overwritten).
     assert!(cache_path.is_dir());
@@ -487,7 +473,7 @@ fn site_cache_subprocess_worker() {
     let cache_path = std::env::var("PLEB_TEST_CACHE_PATH").expect("PLEB_TEST_CACHE_PATH");
     let host = std::env::var("PLEB_TEST_CACHE_HOST").expect("PLEB_TEST_CACHE_HOST");
     let cache = SiteCache::load(std::path::PathBuf::from(cache_path));
-    cache.record_at(&host, "cronet", 40, 1_000_000);
+    cache.record_at(&host, "cef", 1_000_000);
 }
 
 #[test]
@@ -523,7 +509,7 @@ fn site_cache_eight_subprocess_contention_preserves_all_entries() {
         let host = format!("subproc-{i}.example");
         assert_eq!(
             reloaded.get_at(&host, 1_000_060).map(|e| e.strategy),
-            Some("cronet".to_string()),
+            Some("cef".to_string()),
             "missing subprocess entry for {host}"
         );
     }
@@ -1146,7 +1132,7 @@ fn learned_strategy_is_local_to_origin_and_first_path_segment() {
     let dir = TempStateDir::new();
     let cache = SiteCache::load(dir.path().join("site-cache.json"));
     let key = |raw: &str| SiteCache::key(&url::Url::parse(raw).unwrap());
-    cache.record(&key("https://example.com/app/view?q=1"), "cef", 10);
+    cache.record(&key("https://example.com/app/view?q=1"), "cef");
     assert_eq!(
         cache
             .get(&key("https://example.com/app/edit"))
@@ -1235,10 +1221,16 @@ fn site_cache_upgrades_v0_10_0_unversioned_map_and_handles_future_version_and_co
     let dir = TempStateDir::new();
     let cache_path = dir.path().join("site-cache.json");
 
-    // 1. Legacy v0.10.0 unversioned site-cache.json loads seamlessly, normalizes legacy
-    //    "reqwest" -> "http1", and upgrades to schema_version 1 on write.
+    // 1. An unversioned v0.10.0 site-cache.json still loads. Only its browser hints matter, and
+    //    the next write drops the rest and adds schema_version 2.
     let legacy_json = r#"{
         "https://legacy.example/abc": {
+            "strategy": "cef",
+            "avg_time_ms": 42,
+            "successes": 3,
+            "updated_at_epoch_secs": 1000000
+        },
+        "https://network.example/abc": {
             "strategy": "reqwest",
             "avg_time_ms": 42,
             "successes": 3,
@@ -1251,20 +1243,21 @@ fn site_cache_upgrades_v0_10_0_unversioned_map_and_handles_future_version_and_co
         cache
             .get_at("https://legacy.example/abc", 1_000_060)
             .map(|e| e.strategy),
-        Some("http1".to_string())
+        Some("cef".to_string())
     );
-    cache.record_at("https://fresh.example/def", "cronet", 25, 1_000_100);
+    cache.record_at("https://fresh.example/def", "cdp", 1_000_100);
     let upgraded: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
-    assert_eq!(upgraded["schema_version"], 1);
+    assert_eq!(upgraded["schema_version"], 2);
     assert_eq!(
         upgraded["entries"]["https://legacy.example/abc"]["strategy"],
-        "http1"
+        "cef"
     );
     assert_eq!(
         upgraded["entries"]["https://fresh.example/def"]["strategy"],
-        "cronet"
+        "cdp"
     );
+    assert_eq!(upgraded["entries"].as_object().unwrap().len(), 2);
 
     // 2. Unknown future schema_version fails safely to cache miss and is NOT clobbered on write.
     let future_payload = r#"{"schema_version":99,"entries":{"future":{}}}"#;
@@ -1273,7 +1266,7 @@ fn site_cache_upgrades_v0_10_0_unversioned_map_and_handles_future_version_and_co
     assert!(future_cache
         .get_at("https://legacy.example/abc", 1_000_200)
         .is_none());
-    future_cache.record_at("https://new.example/x", "cronet", 10, 1_000_200);
+    future_cache.record_at("https://new.example/x", "cef", 1_000_200);
     assert_eq!(
         std::fs::read_to_string(&cache_path).unwrap(),
         future_payload,
@@ -1286,10 +1279,10 @@ fn site_cache_upgrades_v0_10_0_unversioned_map_and_handles_future_version_and_co
     assert!(corrupt_cache
         .get_at("https://legacy.example/abc", 1_000_300)
         .is_none());
-    corrupt_cache.record_at("https://rebuilt.example/y", "cef", 100, 1_000_300);
+    corrupt_cache.record_at("https://rebuilt.example/y", "cef", 1_000_300);
     let rebuilt: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
-    assert_eq!(rebuilt["schema_version"], 1);
+    assert_eq!(rebuilt["schema_version"], 2);
     assert_eq!(
         rebuilt["entries"]["https://rebuilt.example/y"]["strategy"],
         "cef"
@@ -1304,7 +1297,7 @@ fn site_cache_upgrades_v0_10_0_unversioned_map_and_handles_future_version_and_co
     assert!(sym_cache
         .get_at("https://rebuilt.example/y", 1_000_400)
         .is_none());
-    sym_cache.record_at("https://sym.example/z", "cronet", 10, 1_000_400);
+    sym_cache.record_at("https://sym.example/z", "cef", 1_000_400);
     assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
 }
 

@@ -534,7 +534,7 @@ impl PageCache {
     }
 
     /// Async wrapper around [`Self::store`] offloading trailer hashing, lock
-    /// acquisition, LRU budget eviction, and durable disk writes to `spawn_blocking`.
+    /// acquisition, LRU budget eviction, and disk writes to `spawn_blocking`.
     pub async fn store_async(
         &self,
         expected_gen: u64,
@@ -595,7 +595,7 @@ impl PageCache {
     }
 
     /// Async wrapper around [`Self::commit_or_evict`] offloading lock acquisition,
-    /// trailer hashing, LRU eviction, and durable disk writes to `spawn_blocking`.
+    /// trailer hashing, LRU eviction, and disk writes to `spawn_blocking`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn commit_or_evict_async(
         &self,
@@ -1484,8 +1484,8 @@ fn write_record_atomic_anchored(dir: &Path, filename: &str, bytes: &[u8]) -> Res
             0o600,
         )?;
         let write_res = (|| -> Result<()> {
+            // Not flushed: a record torn by a power loss fails its checksum and is dropped.
             file.write_all(bytes)?;
-            file.sync_all()?;
             Ok(())
         })();
         drop(file);

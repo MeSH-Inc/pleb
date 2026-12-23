@@ -498,7 +498,6 @@ struct AttemptContext<'a> {
     lookup_ctx: &'a CacheLookupContext<'a>,
     host: &'a str,
     site_key: &'a str,
-    start: Instant,
 }
 
 struct ResolvedPlan {
@@ -633,7 +632,9 @@ fn resolve_acquisition_plan(
         lookup,
         Some((PageCacheLookup::Fresh(entry), _, _)) if page_cache_entry_compatible(entry, req)
     );
-    let learned = ctx.site_cache.get(site_key);
+    let learned = (!fresh || req.no_cache)
+        .then(|| ctx.site_cache.get(site_key))
+        .flatten();
     let preserve_browser = req.no_cache
         && learned
             .as_ref()
@@ -724,7 +725,6 @@ async fn try_primary_browser_acquisition(
         lookup_ctx,
         host,
         site_key,
-        start,
     } = *attempt;
     let url_str = req.parsed.as_str();
     match resolved.plan.primary {
@@ -746,7 +746,6 @@ async fn try_primary_browser_acquisition(
                     wait_for_selector: lookup_ctx.effective_selector,
                     reveal: req.reveal,
                     scroll_steps: req.scroll_steps,
-                    start,
                     escalated: false,
                 },
             )
@@ -754,11 +753,10 @@ async fn try_primary_browser_acquisition(
             {
                 Ok(page) => Some(Ok(page)),
                 Err(err) => {
-                    let timing_ms = start.elapsed().as_millis() as u64;
                     if req.render_mode == RenderMode::Auto
                         && matches!(err, FetchError::Timeout { .. })
                     {
-                        ctx.site_cache.record(site_key, "cdp_timeout", timing_ms);
+                        ctx.site_cache.forget(site_key);
                     }
                     if is_non_fallback_render_error(&err) || !resolved.plan.allow_cronet_fallback {
                         return Some(Err(err));
@@ -789,15 +787,13 @@ async fn try_primary_browser_acquisition(
                 Ok((cef_res, parsed_html)) => Some(classify_cef_result(
                     ctx,
                     url_str,
-                    start,
                     cef_res,
                     parsed_html,
                     false,
                 )),
                 Err(err) => {
-                    let timing_ms = start.elapsed().as_millis() as u64;
                     if matches!(err, FetchError::Timeout { .. }) {
-                        ctx.site_cache.record(site_key, "cef_timeout", timing_ms);
+                        ctx.site_cache.forget(site_key);
                     }
                     if is_non_fallback_render_error(&err)
                         || matches!(err, FetchError::CefUnavailable(_))
@@ -897,7 +893,6 @@ async fn execute_http_hop_with_fallback<'a>(
         req,
         lookup_ctx,
         site_key,
-        start,
         ..
     } = *attempt;
     let evidence_capture = req.mode.is_public_capture();
@@ -1030,7 +1025,6 @@ async fn execute_http_hop_with_fallback<'a>(
                         resolved.plan.escalation,
                         resolved.cdp_renderer.as_deref(),
                         site_key,
-                        start,
                         &state.current_url,
                         lookup_ctx.effective_selector,
                     )
@@ -1113,7 +1107,6 @@ async fn build_verified_pdf_page(
         req,
         lookup_ctx,
         site_key,
-        start,
         ..
     } = *attempt;
     let evidence_capture = req.mode.is_public_capture();
@@ -1153,11 +1146,7 @@ async fn build_verified_pdf_page(
         _ => None,
     };
     if !evidence_capture && !static_probe && !preserve_browser {
-        ctx.site_cache.record(
-            site_key,
-            state.network_strategy,
-            start.elapsed().as_millis() as u64,
-        );
+        ctx.site_cache.record(site_key, state.network_strategy);
     }
     Ok(AcquiredPage {
         cache_evidence: Some(cache_evidence),
@@ -1699,7 +1688,6 @@ async fn finalize_network_page(
         req,
         lookup_ctx,
         site_key,
-        start,
         ..
     } = *commit.attempt;
     let evidence_capture = req.mode.is_public_capture();
@@ -1771,11 +1759,7 @@ async fn finalize_network_page(
         }
     }
     if !evidence_capture && !static_probe && !commit.preserve_browser {
-        ctx.site_cache.record(
-            site_key,
-            commit.network_strategy,
-            start.elapsed().as_millis() as u64,
-        );
+        ctx.site_cache.record(site_key, commit.network_strategy);
     }
     Ok(AcquiredPage {
         cache_evidence: Some(page.admit_evidence.clone()),
@@ -1952,7 +1936,6 @@ async fn handle_js_shell_escalation(
         lookup_ctx,
         host,
         site_key,
-        start,
     } = *attempt;
     let static_probe = matches!(req.mode, AcquisitionMode::StaticReveal);
     let expected_sha256 = req.expected_sha256.filter(|_| !static_probe);
@@ -1966,7 +1949,6 @@ async fn handle_js_shell_escalation(
             match try_cef_escalation(
                 ctx,
                 site_key,
-                start,
                 &response.final_url,
                 lookup_ctx.effective_selector,
                 required_for,
@@ -1999,7 +1981,6 @@ async fn handle_js_shell_escalation(
                     ctx,
                     cdp,
                     site_key,
-                    start,
                     &response.final_url,
                     lookup_ctx.effective_selector,
                 )
@@ -2078,7 +2059,6 @@ async fn handle_blocked_escalation(
         req,
         lookup_ctx,
         site_key,
-        start,
         ..
     } = *attempt;
     if !reason.allows_browser_fallback() {
@@ -2112,7 +2092,6 @@ async fn handle_blocked_escalation(
             match try_cef_escalation(
                 ctx,
                 site_key,
-                start,
                 &response.final_url,
                 lookup_ctx.effective_selector,
                 required_for,
@@ -2136,7 +2115,6 @@ async fn handle_blocked_escalation(
                     ctx,
                     cdp,
                     site_key,
-                    start,
                     &response.final_url,
                     lookup_ctx.effective_selector,
                 )
@@ -2353,7 +2331,6 @@ async fn acquire_page_inner(
         lookup_ctx,
         host,
         site_key: &site_key,
-        start: Instant::now(),
     };
     let lookup = match lookup_ctx.cache_key.as_ref() {
         Some(key) => Some(

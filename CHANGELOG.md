@@ -8,6 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Changed
 
+- **Less waiting on the disk**: an ordinary fetch no longer rewrites `site-cache.json`, which now lists only pages that needed a browser. Those hints last their full 7 days even if you fetch many other sites, and running MCP servers pick up new ones without a restart. Cached pages no longer force a disk flush, and on macOS counted search spend no longer forces a full one. A power loss can cost cached pages, browser hints or the last counted searches. Budgets you declare are now flushed completely.
 - **Parallel pleb processes read saved keys at the same time**: they used to queue behind each other's macOS Keychain lookup.
 - **Faster first fetch**: pleb notices sooner that its background daemon is ready.
 

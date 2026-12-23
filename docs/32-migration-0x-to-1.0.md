@@ -28,7 +28,7 @@ Previously, invalid inputs, timeouts, digest mismatches, and unavailable rendere
 
 The default pure-Rust HTTP/1.1 fallback strategy is now consistently reported as `"http1"` instead of `"reqwest"` in `FetchOutput.strategy`, `pleb status`, and logs.
 
-- Existing `<state_dir>/site-cache.json` files containing `"strategy": "reqwest"` are automatically normalized to `"http1"` on read.
+- Existing `<state_dir>/site-cache.json` files still load. Entries for pages that needed no browser, including `"strategy": "reqwest"`, are ignored and dropped at the next write.
 - **Action:** Update any JSON filters matching `.strategy == "reqwest"` to match `.strategy == "http1"`.
 
 ---

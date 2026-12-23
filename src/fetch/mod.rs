@@ -1852,8 +1852,7 @@ async fn fetch_navigated_with_links(
 
     if effective_source_mode == SourceMode::Auto && !ctx.is_authenticated() {
         if let Some(candidate) = resolve_feed_rewrite(&effective) {
-            if let Some(page) =
-                try_fetch_feed_rewrite(ctx, &effective, &candidate, options, start).await?
+            if let Some(page) = try_fetch_feed_rewrite(ctx, &effective, &candidate, options).await?
             {
                 return extract_and_finalize_page_with_links(
                     ctx,
@@ -2418,7 +2417,6 @@ pub async fn fetch_raw_with_checks(
         ctx.site_cache.record(
             &crate::policy::SiteCache::key(&parsed),
             client.transport_name(),
-            timing_ms,
         );
 
         Ok(FetchRawResult {
@@ -2575,7 +2573,6 @@ pub async fn fetch_staged_asset(
         ctx.site_cache.record(
             &crate::policy::SiteCache::key(&parsed),
             client.transport_name(),
-            timing_ms,
         );
 
         Ok(StagedAssetOutput {
@@ -4642,7 +4639,6 @@ mod tests {
         let page = acquire::classify_cef_result(
             &ctx,
             url,
-            Instant::now(),
             CefRenderResult {
                 html: html.to_string(),
                 final_url: url.to_string(),

@@ -630,7 +630,6 @@ async fn cli_storage_state_preflight_stdin_pipe_private_output_and_crawl() {
     assert!(staged_path.starts_with(stage_out.to_str().unwrap()));
     assert!(!state_dir.join("data").exists());
     assert!(!state_dir.join("artifacts").exists());
-    assert!(!state_dir.join("site-cache.json").exists());
 
     // 8. Authenticated `pleb crawl` CLI end-to-end with cookie rotation.
     let res = base_cmd()
@@ -866,6 +865,13 @@ async fn authenticated_stage_referer_enforces_samesite_and_coexists_with_daemon(
         let before = before.expect("daemon failed to start and answer ping");
         assert_eq!(before.cronet_slots, 0);
 
+        // An ordinary network answer would drop this hint.
+        let site_cache = state_dir.join("site-cache.json");
+        let url = url::Url::parse(&format!("http://localhost:{port}/coexist")).unwrap();
+        pleb::policy::SiteCache::load(site_cache.clone())
+            .record(&pleb::policy::SiteCache::key(&url), "cef");
+        let hints_before = std::fs::read(&site_cache).unwrap();
+
         let bin = env!("CARGO_BIN_EXE_pleb");
         let auth_fetch = tokio::process::Command::new(bin)
             .env("PLEB_NO_HOME_CEF", "1")
@@ -904,8 +910,9 @@ async fn authenticated_stage_referer_enforces_samesite_and_coexists_with_daemon(
                 .contains("Verified authenticated response."),
             "expected authenticated body"
         );
-        assert!(
-            !state_dir.join("site-cache.json").exists(),
+        assert_eq!(
+            std::fs::read(&site_cache).unwrap(),
+            hints_before,
             "authenticated fetch must never write site-cache.json"
         );
     }

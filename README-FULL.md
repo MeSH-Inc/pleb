@@ -1110,7 +1110,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `search-cache/` | `0o700` / `0o600` | Yes | Short-TTL (180s) local search result cache (`8 MiB` / 256 entry cap; keyed by query, options, and credential fingerprints; bypassed by `--no-cache` / `PLEB_NO_SEARCH_CACHE=1`) |
 | `evidence/` | `0o700` / `0o600` | **Preserved** | Local evidence collections, source blobs, and citation projections |
 | `daemon.sock`, `daemon.lock`, `daemon.log` | private | Daemon stopped | Unified Unix-socket transport daemon IPC, lock, and logs |
-| `site-cache.json` | `0o600` | Yes | Learned transport strategies by origin and first path segment |
+| `site-cache.json` | `0o600` | Yes | Pages that needed a browser, by origin and first path segment |
 | `search-state.json` | `0o600` | Yes | Search provider cooldowns, burst timestamps, and monthly request counts |
 | `stats/YYYY-MM.json`, `stats/journal.jsonl`, `stats/config.json` | `0o700` / `0o600` | **Preserved** | Zero-PII daily usage ledger rollups and persistent stats configuration (`pleb stats reset` clears rollups) |
 | `stats/failures.jsonl` | `0o600` | Yes | Bounded (200-entry) redacted recent-failure diagnostic log (`pleb stats --failures`; opt-out via `pleb stats config --failure-log off` or `PLEB_FAILURE_LOG=off`) |

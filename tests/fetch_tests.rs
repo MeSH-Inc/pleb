@@ -1200,7 +1200,7 @@ for raw in sys.stdin:
     .unwrap();
 
     let key = pleb::policy::SiteCache::key(&url::Url::parse(&url).unwrap());
-    ctx.site_cache.record(&key, "cef", 1);
+    ctx.site_cache.record(&key, "cef");
     let cached = ctx.site_cache.get(&key).unwrap();
     let plan = pleb::policy::plan_strategy(
         render,
@@ -1313,7 +1313,7 @@ async fn auto_cef_escalation_preserves_rendered_challenge_classification() {
         for route in [path, "/unmounted"] {
             let url = format!("{origin}{route}");
             let key = pleb::policy::SiteCache::key(&url::Url::parse(&url).unwrap());
-            ctx.site_cache.record(&key, "cef", 1);
+            ctx.site_cache.record(&key, "cef");
             let options = FetchOptions {
                 extract: ExtractOptions {
                     reveal: pleb::extract::RevealPolicy::Tabs,
@@ -1392,7 +1392,7 @@ async fn offline_auto_reveal_all_keeps_static_and_switch_only_pages_static() {
     // Positive control: the same static acquisition must escalate a missing panel.
     let url = seed("unmounted", UNMOUNTED_HTML);
     let key = pleb::policy::SiteCache::key(&url.parse().unwrap());
-    ctx.site_cache.record(&key, "cef", 1);
+    ctx.site_cache.record(&key, "cef");
     let result = fetch_document(&ctx, &url, &opts).await;
     assert!(
         matches!(result, Err(FetchError::Challenge { .. })),
@@ -2943,7 +2943,8 @@ async fn adversarial_fetch_cdp_timeout_cache_and_unsigned_wba() {
         }
     }
 
-    // D. Escalation CDP timeout persists "cdp_timeout" into site_cache.
+    // D. A CDP timeout drops the learned browser. A `cef` hint yields to Markdown discovery, so
+    // the network answers first and CDP is the escalation; a `cdp` hint makes CDP the first try.
     let timeout_dir = TempStateDir::new();
     let timeout_ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: timeout_dir.path().to_path_buf(),
@@ -2955,21 +2956,19 @@ async fn adversarial_fetch_cdp_timeout_cache_and_unsigned_wba() {
     })
     .unwrap();
     nav_delay_ms.store(500, Ordering::Relaxed);
-    let esc_err = fetch_document(
-        &timeout_ctx,
-        &format!("{origin}/blocked"),
-        &FetchOptions::default(),
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(esc_err, FetchError::Blocked { .. }));
-    let cached = timeout_ctx
-        .site_cache
-        .get(&pleb::policy::SiteCache::key(
-            &url::Url::parse(&format!("{origin}/blocked")).unwrap(),
-        ))
-        .expect("cdp_timeout should be recorded in site_cache");
-    assert_eq!(cached.strategy, "cdp_timeout");
+    let key = pleb::policy::SiteCache::key(&url::Url::parse(&format!("{origin}/blocked")).unwrap());
+    for hint in ["cef", "cdp"] {
+        timeout_ctx.site_cache.record(&key, hint);
+        let error = fetch_document(
+            &timeout_ctx,
+            &format!("{origin}/blocked"),
+            &FetchOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, FetchError::Blocked { .. }));
+        assert!(timeout_ctx.site_cache.get(&key).is_none(), "{hint}");
+    }
 }
 
 #[tokio::test]
@@ -3201,7 +3200,7 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
         "post-render unhydrated shell must not poison site_cache"
     );
 
-    // B. Network-only unrendered shell must surface IncompleteShell and NOT poison site_cache.
+    // B. Network-only unrendered shell must surface IncompleteShell and keep the learned browser.
     let net_dir = TempStateDir::new();
     let net_ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: net_dir.path().to_path_buf(),
@@ -3210,6 +3209,7 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
         ..Default::default()
     })
     .unwrap();
+    net_ctx.site_cache.record(&shell_key, "cef");
     let net_shell = fetch_document(
         &net_ctx,
         &format!("{base}/shell"),
@@ -3223,8 +3223,8 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
     assert_eq!(net_shell.content_outcome, ContentOutcome::IncompleteShell);
     assert!(net_shell.warning.is_some());
     assert!(
-        net_ctx.site_cache.get(&shell_key).is_none(),
-        "network unrendered shell must not poison site_cache"
+        net_ctx.site_cache.get(&shell_key).is_some(),
+        "a shell the network could not complete must keep the learned browser"
     );
 
     // C. Markdown mirror records distinct representation_url and exact acquired_sha256 of mirror bytes.
@@ -4828,16 +4828,12 @@ async fn organic_cef_learning_respects_discovery_evidence_on_miss() {
         .unwrap();
         assert_eq!(page.strategy, "markdown_mirror");
         assert!(page.content.contains("accepted mirror"));
-        let after = ctx.site_cache.get(&key).unwrap();
-        assert_eq!(
-            after.strategy,
-            if required {
-                "cef"
-            } else {
-                ctx.primary_transport_name()
-            }
-        );
-        assert_eq!(after.cef_required_for, hint.cef_required_for);
+        // The network answered the second source mode, so its hint is gone.
+        let after = ctx.site_cache.get(&key);
+        assert_eq!(after.is_some(), required);
+        if let Some(after) = after {
+            assert_eq!(after.cef_required_for, hint.cef_required_for);
+        }
     }
 }
 
@@ -4869,7 +4865,7 @@ async fn auto_rediscovers_html_alternate_after_literal_and_learned_cef() {
         .await
         .unwrap();
         assert!(literal.content.contains("Literal pricing"));
-        ctx.site_cache.record(&key, "cef", 1);
+        ctx.site_cache.record(&key, "cef");
         let page = fetch_document(
             &ctx,
             &url,
@@ -4886,14 +4882,7 @@ async fn auto_rediscovers_html_alternate_after_literal_and_learned_cef() {
         .unwrap();
         assert_eq!(page.strategy, "markdown_mirror");
         assert!(page.content.contains("accepted mirror"));
-        assert_eq!(
-            ctx.site_cache.get(&key).unwrap().strategy,
-            if no_cache {
-                "cef"
-            } else {
-                ctx.primary_transport_name()
-            }
-        );
+        assert_eq!(ctx.site_cache.get(&key).is_some(), no_cache);
         assert!(!state.path().join("spawned").exists());
     }
 }
@@ -6155,7 +6144,7 @@ async fn w1b_precedence_matrix_cache_learned_hint_explicit_rule_literal_and_no_c
     assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
 
     let site_key = SiteCache::key(&url::Url::parse(&doc_url).unwrap());
-    ctx.site_cache.record(&site_key, "cdp", 50);
+    ctx.site_cache.record(&site_key, "cdp");
 
     // Fresh compatible entry beats learned CDP hint (0 CDP hits, 0 extra origin hits).
     let fresh_hit = fetch_document(

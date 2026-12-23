@@ -24,20 +24,19 @@ pub(super) async fn try_network_error_browser_escalation(
     escalation: EscalationBackend,
     cdp_renderer: Option<&CdpRenderer>,
     site_key: &str,
-    start: Instant,
     url: &str,
     wait_for_selector: Option<&str>,
 ) -> Option<std::result::Result<AcquiredPage, FetchError>> {
     let (backend, outcome) = match escalation {
         EscalationBackend::Cef => (
             "CEF",
-            try_cef_escalation(ctx, site_key, start, url, wait_for_selector, None).await,
+            try_cef_escalation(ctx, site_key, url, wait_for_selector, None).await,
         ),
         EscalationBackend::Cdp => {
             let cdp = cdp_renderer?;
             (
                 "CDP",
-                try_cdp_escalation(ctx, cdp, site_key, start, url, wait_for_selector).await,
+                try_cdp_escalation(ctx, cdp, site_key, url, wait_for_selector).await,
             )
         }
         EscalationBackend::None => return None,
@@ -54,7 +53,6 @@ pub(super) async fn try_network_error_browser_escalation(
 pub(super) async fn try_cef_escalation(
     ctx: &RuntimeContext,
     site_key: &str,
-    start: Instant,
     url: &str,
     wait_for_selector: Option<&str>,
     required_for: Option<&str>,
@@ -70,17 +68,13 @@ pub(super) async fn try_cef_escalation(
     .await
     {
         Ok((cef_res, parsed_html)) => {
-            let result = classify_cef_result(ctx, url, start, cef_res, parsed_html, true);
+            let result = classify_cef_result(ctx, url, cef_res, parsed_html, true);
             if wait_for_selector.is_none()
                 && result
                     .as_ref()
                     .is_ok_and(|page| page.content_outcome == ContentOutcome::Complete)
             {
-                ctx.site_cache.record_cef(
-                    site_key,
-                    start.elapsed().as_millis() as u64,
-                    required_for,
-                );
+                ctx.site_cache.record_cef(site_key, required_for);
             }
             RendererEscalation::Completed(Box::new(result))
         }
@@ -98,14 +92,12 @@ pub(super) struct CdpAcquireParams<'a> {
     pub(super) wait_for_selector: Option<&'a str>,
     pub(super) reveal: crate::extract::RevealPolicy,
     pub(super) scroll_steps: usize,
-    pub(super) start: Instant,
     pub(super) escalated: bool,
 }
 
 pub(super) struct RenderedClassification<'a> {
     pub(super) site_key: Option<&'a str>,
     pub(super) requested_url: &'a str,
-    pub(super) start: Instant,
     pub(super) strategy: &'static str,
     pub(super) final_url: String,
     pub(super) status_code: u16,
@@ -119,7 +111,6 @@ pub(super) async fn try_cdp_escalation(
     ctx: &RuntimeContext,
     cdp: &CdpRenderer,
     site_key: &str,
-    start: Instant,
     url: &str,
     wait_for_selector: Option<&str>,
 ) -> RendererEscalation {
@@ -132,7 +123,6 @@ pub(super) async fn try_cdp_escalation(
             wait_for_selector,
             reveal: crate::extract::RevealPolicy::None,
             scroll_steps: 0,
-            start,
             escalated: true,
         },
     )
@@ -147,8 +137,7 @@ pub(super) async fn try_cdp_escalation(
         ) => RendererEscalation::Completed(Box::new(Err(err))),
         Err(err) => {
             if matches!(err, FetchError::Timeout { .. }) {
-                ctx.site_cache
-                    .record(site_key, "cdp_timeout", start.elapsed().as_millis() as u64);
+                ctx.site_cache.forget(site_key);
             }
             RendererEscalation::RenderFailed(err)
         }
@@ -166,7 +155,6 @@ pub(super) async fn acquire_via_cdp(
         wait_for_selector,
         reveal,
         scroll_steps,
-        start,
         escalated,
     } = params;
     let max_bytes = ctx
@@ -230,7 +218,7 @@ pub(super) async fn acquire_via_cdp(
     {
         return Err(challenge_error_from_cdp(res, block_reason, reason));
     }
-    classify_cdp_result(ctx, site_key, url, start, res, parsed_html, escalated)
+    classify_cdp_result(ctx, site_key, url, res, parsed_html, escalated)
 }
 
 #[cfg(test)]
@@ -250,7 +238,6 @@ fn classify_rendered_result_with_parsed(
     let RenderedClassification {
         site_key,
         requested_url,
-        start,
         strategy,
         final_url,
         status_code,
@@ -275,9 +262,8 @@ fn classify_rendered_result_with_parsed(
         &mut parsed_html,
     ) {
         ResponseClassification::Ok => {
-            let timing_ms = start.elapsed().as_millis() as u64;
             if let Some(key) = site_key.filter(|_| escalated) {
-                ctx.site_cache.record(key, strategy, timing_ms);
+                ctx.site_cache.record(key, strategy);
             }
             Ok(AcquiredPage {
                 cache_evidence: None,
@@ -493,7 +479,6 @@ pub(super) fn classify_cdp_result(
     ctx: &RuntimeContext,
     site_key: &str,
     requested_url: &str,
-    start: Instant,
     res: CdpRenderResult,
     parsed_html: Option<ParsedHtml>,
     escalated: bool,
@@ -507,7 +492,6 @@ pub(super) fn classify_cdp_result(
         RenderedClassification {
             site_key: Some(site_key),
             requested_url,
-            start,
             strategy: "cdp",
             final_url: res.final_url,
             status_code: res.status_code,
@@ -559,7 +543,6 @@ pub(super) fn is_non_fallback_render_error(err: &FetchError) -> bool {
 pub(in crate::fetch) fn classify_cef_result(
     ctx: &RuntimeContext,
     requested_url: &str,
-    start: Instant,
     res: CefRenderResult,
     parsed_html: Option<ParsedHtml>,
     escalated: bool,
@@ -569,7 +552,6 @@ pub(in crate::fetch) fn classify_cef_result(
         RenderedClassification {
             site_key: None,
             requested_url,
-            start,
             strategy: "cef",
             final_url: res.final_url,
             status_code: res.status_code,
@@ -802,7 +784,6 @@ mod tests {
             &ctx,
             "protected.example.com",
             "https://protected.example.com/article",
-            Instant::now(),
             waf_res,
             None,
             false,
@@ -839,7 +820,6 @@ mod tests {
             &ctx,
             "api.example.com",
             "https://api.example.com/feed",
-            Instant::now(),
             rl_res,
             None,
             false,
@@ -1005,8 +985,7 @@ mod tests {
 
         // Direct check: `try_cdp_escalation` returns `Completed(Err(Blocked(429, RateLimited)))`, NOT `RenderFailed`.
         let cdp = CdpRenderer::new(cdp_url, state.path().to_path_buf(), None);
-        let outcome =
-            try_cdp_escalation(&ctx, &cdp, "127.0.0.1", Instant::now(), &target_url, None).await;
+        let outcome = try_cdp_escalation(&ctx, &cdp, "127.0.0.1", &target_url, None).await;
         match outcome {
             RendererEscalation::Completed(res) => match *res {
                 Err(FetchError::Blocked {
