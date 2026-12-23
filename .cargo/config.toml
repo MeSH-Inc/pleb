@@ -2,3 +2,9 @@
 # and lets the linker emit chained fixups, which load faster than rustc's 11.0 default.
 [env]
 MACOSX_DEPLOYMENT_TARGET = { value = "13.0", force = false }
+
+# Repeats Cargo.toml because a developer's own Cargo config overrides that file. On macOS any debug
+# info leaves new object files in target/debug/deps on every build, and rustc lists that folder
+# each time it starts.
+[profile.dev]
+debug = 0
