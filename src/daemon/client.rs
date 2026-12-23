@@ -1249,7 +1249,8 @@ async fn send_with_start_retry_with_payload(
     io_timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
-    let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
+    let started = tokio::time::Instant::now();
+    let deadline = started + DAEMON_START_TIMEOUT;
     loop {
         match try_send_once_with_payload(sock, req, payload, &[], io_timeout, max_body_bytes).await
         {
@@ -1260,7 +1261,13 @@ async fn send_with_start_retry_with_payload(
                         format!("timed out connecting to daemon socket {}", sock.display())
                     });
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                // A new daemon usually listens within 20 to 40 ms.
+                let pause = if started.elapsed() < Duration::from_millis(100) {
+                    2
+                } else {
+                    25
+                };
+                tokio::time::sleep(Duration::from_millis(pause)).await;
             }
             Err(err) => return Err(err),
         }

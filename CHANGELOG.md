@@ -9,6 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 ### Changed
 
 - **Parallel pleb processes read saved keys at the same time**: they used to queue behind each other's macOS Keychain lookup.
+- **Faster first fetch**: pleb notices sooner that its background daemon is ready.
 
 ## [1.0.0-rc.15] - 2026-12-22
 
