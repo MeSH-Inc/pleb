@@ -195,7 +195,10 @@ pub(crate) fn is_private_regular_file(metadata: &Metadata) -> bool {
 }
 
 pub(crate) fn read_at_most(file: &File, limit: u64) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+    // Sizing the buffer up front avoids growing it by doubling. A long-lived process would
+    // otherwise keep the discarded blocks in its allocator.
+    let expected = file.metadata()?.len().min(limit);
+    let mut bytes = Vec::with_capacity(usize::try_from(expected).unwrap_or(0));
     file.take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
@@ -203,6 +206,16 @@ pub(crate) fn read_at_most(file: &File, limit: u64) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_read_into_one_buffer_of_its_own_size() {
+        let path = std::env::temp_dir().join(format!("pleb-read-{}", std::process::id()));
+        std::fs::write(&path, vec![7; 300_000]).unwrap();
+        let file = File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let bytes = read_at_most(&file, u64::MAX).unwrap();
+        assert_eq!((bytes.len(), bytes.capacity()), (300_000, 300_000));
+    }
 
     #[test]
     fn only_a_missing_leaf_counts_as_created() {

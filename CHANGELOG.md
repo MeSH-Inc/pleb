@@ -9,6 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 ### Changed
 
 - **Faster first secure connection on macOS**: search, public-only requests, crawl, map, evidence capture and requests through a proxy first load the certificate authorities that macOS trusts. That now takes about a tenth of the time, and simultaneous first connections share one load. pleb trusts the same authorities as before, including any that you or your administrator added or blocked.
+- **Less memory in a long-running MCP server**: reading a large cached PDF again and again no longer leaves a copy behind each time.
 
 ## [1.0.0-rc.16] - 2026-12-23
 

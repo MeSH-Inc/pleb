@@ -1144,8 +1144,9 @@ fn encode_record(header: &PageCacheRecordHeader, body: &[u8]) -> Result<Vec<u8>>
     )?))
 }
 
+/// Verifies a record and returns its entry, whose body reuses the record's buffer.
 fn decode_record_bytes(
-    raw: &[u8],
+    mut raw: Vec<u8>,
     expected_key_hex: Option<&str>,
 ) -> Result<Option<CachedPageEntry>> {
     let max_file_len = (RECORD_MAGIC.len()
@@ -1158,7 +1159,8 @@ fn decode_record_bytes(
         anyhow::bail!("page cache record truncated or oversized");
     }
 
-    let (payload, trailer) = raw.split_at(raw.len() - TRAILER_SHA256_BYTES);
+    let payload_len = raw.len() - TRAILER_SHA256_BYTES;
+    let (payload, trailer) = raw.split_at(payload_len);
     let expected_digest = ring::digest::digest(&ring::digest::SHA256, payload);
     if trailer != expected_digest.as_ref() {
         anyhow::bail!("page cache record checksum mismatch");
@@ -1193,7 +1195,9 @@ fn decode_record_bytes(
     {
         anyhow::bail!("page cache record schema or key mismatch");
     }
-    let body = payload[body_start..].to_vec();
+    raw.truncate(payload_len);
+    raw.drain(..body_start);
+    let body = raw;
     if body.len() != header.body_len || body.len() > PAGE_CACHE_MAX_ENTRY_BYTES {
         anyhow::bail!("page cache record body length mismatch");
     }
@@ -1234,7 +1238,7 @@ fn decode_record_bytes(
 pub fn fuzz_page_cache_record(data: &[u8]) {
     // 1. Arbitrary input decoding must never panic; if a valid record is decoded,
     //    any single-bit tamper in the SHA-256 trailer or payload must fail verification.
-    if let Ok(Some(entry)) = decode_record_bytes(data, None) {
+    if let Ok(Some(entry)) = decode_record_bytes(data.to_vec(), None) {
         assert!(entry.body.len() <= PAGE_CACHE_MAX_ENTRY_BYTES);
         assert!(cache_urls_safe(
             &entry.request_url,
@@ -1246,13 +1250,13 @@ pub fn fuzz_page_cache_record(data: &[u8]) {
         let last = tampered_trailer.len() - 1;
         tampered_trailer[last] ^= 0x01;
         assert!(
-            decode_record_bytes(&tampered_trailer, None).is_err(),
+            decode_record_bytes(tampered_trailer, None).is_err(),
             "single-bit SHA-256 trailer tamper must be rejected"
         );
         let mut tampered_payload = data.to_vec();
         tampered_payload[0] ^= 0x01;
         assert!(
-            decode_record_bytes(&tampered_payload, None).is_err(),
+            decode_record_bytes(tampered_payload, None).is_err(),
             "single-bit payload tamper must be rejected"
         );
     }
@@ -1289,7 +1293,7 @@ pub fn fuzz_page_cache_record(data: &[u8]) {
         body_sha256: sha256_hex(body),
     };
     let encoded = encode_record(&header, body).expect("valid page cache record must encode");
-    let decoded = decode_record_bytes(&encoded, Some(&key_hex))
+    let decoded = decode_record_bytes(encoded.clone(), Some(&key_hex))
         .expect("encoded page cache record must decode")
         .expect("safe URLs must be accepted");
     assert_eq!(decoded.body, body);
@@ -1298,7 +1302,7 @@ pub fn fuzz_page_cache_record(data: &[u8]) {
 
     let wrong_key = sha256_hex(b"pleb-fuzz-other-key");
     assert!(
-        decode_record_bytes(&encoded, Some(&wrong_key)).is_err(),
+        decode_record_bytes(encoded.clone(), Some(&wrong_key)).is_err(),
         "key_hex mismatch must be rejected"
     );
 
@@ -1307,7 +1311,7 @@ pub fn fuzz_page_cache_record(data: &[u8]) {
     let trailer_idx = tampered_trailer.len() - TRAILER_SHA256_BYTES + (trailer_bit / 8);
     tampered_trailer[trailer_idx] ^= 1u8 << (trailer_bit % 8);
     assert!(
-        decode_record_bytes(&tampered_trailer, Some(&key_hex)).is_err(),
+        decode_record_bytes(tampered_trailer, Some(&key_hex)).is_err(),
         "single-bit SHA-256 trailer tamper must be rejected"
     );
 
@@ -1317,7 +1321,7 @@ pub fn fuzz_page_cache_record(data: &[u8]) {
     let mut tampered_payload = encoded;
     tampered_payload[payload_byte] ^= 1u8 << payload_bit;
     assert!(
-        decode_record_bytes(&tampered_payload, Some(&key_hex)).is_err(),
+        decode_record_bytes(tampered_payload, Some(&key_hex)).is_err(),
         "single-bit payload tamper must be rejected"
     );
 }
@@ -1404,11 +1408,11 @@ fn read_verified_record_anchored(
     let raw = crate::anchored_file::read_at_most(&file, max_file_len + 1)?;
     #[cfg(not(unix))]
     let raw = {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
         (&file).take(max_file_len + 1).read_to_end(&mut bytes)?;
         bytes
     };
-    let Some(entry) = decode_record_bytes(&raw, Some(expected_key_hex))? else {
+    let Some(entry) = decode_record_bytes(raw, Some(expected_key_hex))? else {
         return Ok(None);
     };
     Ok(Some((entry, file)))

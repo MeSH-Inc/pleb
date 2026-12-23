@@ -333,44 +333,33 @@ async fn extract_pdf_worker(
         strip_concealed_unicode: super::strips_concealed_unicode(options),
     };
     let header_bytes = serde_json::to_vec(&req_header).map_err(|_| PdfWorkerError::WorkerFailed)?;
-    let pdf_owned = pdf_bytes.to_vec();
+    let header_len = u32::try_from(header_bytes.len()).map_err(|_| PdfWorkerError::WorkerFailed)?;
+    let pdf_len = u32::try_from(pdf_bytes.len()).map_err(|_| PdfWorkerError::ParseError)?;
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    let mut cmd = Command::new(&exe);
+    cmd.env_clear();
+    for key in WORKER_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.arg("--internal-pdf-extract")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|_| PdfWorkerError::WorkerFailed)?;
+    let stdin = child.stdin.take();
 
     // A dedicated supervisor task owns BOTH the child handle and the concurrency permit
     // through kill + reap, so caller cancellation cannot release semaphore capacity
     // before the child OS process terminates and is reaped.
-    let (mut res_tx, res_rx) =
+    // Nothing awaits between the spawn above and this task.
+    let (mut res_tx, mut res_rx) =
         tokio::sync::oneshot::channel::<std::result::Result<PdfWorkerResponse, PdfWorkerError>>();
     tokio::spawn(async move {
         let _permit = permit;
-        let deadline = tokio::time::Instant::now() + timeout;
-
-        let mut cmd = Command::new(&exe);
-        cmd.env_clear();
-        for key in WORKER_ENV_ALLOWLIST {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
-        }
-        cmd.arg("--internal-pdf-extract")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(_) => {
-                let _ = res_tx.send(Err(PdfWorkerError::WorkerFailed));
-                return;
-            }
-        };
-
-        let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            let _ = res_tx.send(Err(PdfWorkerError::WorkerFailed));
-            return;
-        };
         let Some(mut stdout) = child.stdout.take() else {
             let _ = child.start_kill();
             let _ = child.wait().await;
@@ -379,19 +368,6 @@ async fn extract_pdf_worker(
         };
 
         let run_worker = async {
-            let header_len =
-                u32::try_from(header_bytes.len()).map_err(|_| PdfWorkerError::WorkerFailed)?;
-            let pdf_len = u32::try_from(pdf_owned.len()).map_err(|_| PdfWorkerError::ParseError)?;
-
-            let write_fut = async {
-                stdin.write_all(&header_len.to_be_bytes()).await?;
-                stdin.write_all(&header_bytes).await?;
-                stdin.write_all(&pdf_len.to_be_bytes()).await?;
-                stdin.write_all(&pdf_owned).await?;
-                stdin.flush().await?;
-                drop(stdin);
-                Ok::<(), std::io::Error>(())
-            };
             let read_fut = async {
                 let mut len_buf = [0u8; 4];
                 stdout.read_exact(&mut len_buf).await?;
@@ -420,9 +396,7 @@ async fn extract_pdf_worker(
                 Ok::<(Vec<u8>, Vec<u8>), std::io::Error>((meta_buf, body_buf))
             };
 
-            let (write_res, read_res) = tokio::join!(write_fut, read_fut);
-            let _ = write_res;
-            let (meta_buf, body_buf) = read_res.map_err(|_| PdfWorkerError::WorkerFailed)?;
+            let (meta_buf, body_buf) = read_fut.await.map_err(|_| PdfWorkerError::WorkerFailed)?;
             let meta: PdfWorkerResponseMeta =
                 serde_json::from_slice(&meta_buf).map_err(|_| PdfWorkerError::WorkerFailed)?;
             let content = String::from_utf8(body_buf).map_err(|_| PdfWorkerError::WorkerFailed)?;
@@ -488,7 +462,24 @@ async fn extract_pdf_worker(
         let _ = res_tx.send(outcome);
     });
 
-    let resp = res_rx.await.map_err(|_| PdfWorkerError::WorkerFailed)??;
+    // The caller's own buffer feeds the worker, so a large PDF is never copied. If the caller is
+    // cancelled, `stdin` closes and the supervisor kills the worker.
+    let feed = async move {
+        if let Some(mut stdin) = stdin {
+            stdin.write_all(&header_len.to_be_bytes()).await?;
+            stdin.write_all(&header_bytes).await?;
+            stdin.write_all(&pdf_len.to_be_bytes()).await?;
+            stdin.write_all(pdf_bytes).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    // A failed write needs no handling of its own: the worker then reports an error or exits.
+    let outcome = tokio::select! {
+        biased;
+        outcome = &mut res_rx => outcome,
+        _ = feed => res_rx.await,
+    };
+    let resp = outcome.map_err(|_| PdfWorkerError::WorkerFailed)??;
     Ok(finalize_pdf_worker_response(
         resp,
         options,
