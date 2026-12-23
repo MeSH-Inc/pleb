@@ -47,6 +47,8 @@ static uint64_t g_disk_cache_size_bytes = PLEB_DEFAULT_DISK_CACHE_SIZE_BYTES;
 static int g_load_done = 0;
 static int g_source_done = 0;
 static int g_status_code = 0;
+// HTTP status of the active request's main response; set on the browser IO thread.
+static volatile int g_main_response_status = 0;
 static int g_committed_main_frame = 0;
 static int g_load_error = 0;
 static int g_nav_count = 0;
@@ -92,7 +94,6 @@ static char g_req_host[256];
 static int g_blocked_redirect = 0;
 static char g_blocked_redirect_reason[256];
 static int g_allow_blank_reset = 0;
-static char g_last_loaded_url[4096];
 
 #define PLEB_MAX_HTML_BYTES (64u * 1024u * 1024u)
 #define PLEB_MAX_FINAL_URL_BYTES (16u * 1024u)
@@ -311,9 +312,11 @@ static void CEF_CALLBACK on_load_start(
     cef_frame_t* frame, cef_transition_type_t tt) {
     (void)self; (void)browser; (void)tt;
     if (frame && frame->is_main(frame)) {
-        g_status_code = 0;
+        // The document is committed here. Its load may still wait on an image or script, and the
+        // time limit must then return the page instead of failing.
+        g_status_code = __atomic_load_n(&g_main_response_status, __ATOMIC_ACQUIRE);
         g_load_error = 0;
-        g_committed_main_frame = 0;
+        g_committed_main_frame = g_status_code != 0;
         __atomic_store_n(&g_inflight_subresources, 0, __ATOMIC_RELEASE);
     }
 }
@@ -323,7 +326,8 @@ static void CEF_CALLBACK on_load_end(
     cef_frame_t* frame, int httpStatusCode) {
     (void)self; (void)browser;
     if (frame && frame->is_main(frame)) {
-        g_status_code = httpStatusCode;
+        // A load the page stopped itself ends with a negative code; keep the response's status.
+        if (httpStatusCode > 0) g_status_code = httpStatusCode;
         g_committed_main_frame = 1;
     }
 }
@@ -639,6 +643,19 @@ static void CEF_CALLBACK on_resource_redirect(
             pleb_record_blocked_redirect(reason);
         }
     }
+}
+
+static int CEF_CALLBACK on_resource_response(
+    cef_resource_request_handler_t* self,
+    cef_browser_t* browser,
+    cef_frame_t* frame,
+    cef_request_t* request,
+    cef_response_t* response) {
+    (void)self; (void)browser; (void)frame;
+    if (request && response && request->get_resource_type(request) == RT_MAIN_FRAME) {
+        __atomic_store_n(&g_main_response_status, response->get_status(response), __ATOMIC_RELEASE);
+    }
+    return 0;
 }
 
 static int CEF_CALLBACK on_before_browse(
@@ -1127,6 +1144,7 @@ static void pleb_init_cef_handlers(void) {
     init_base(&g_resource_request_handler.base, sizeof(cef_resource_request_handler_t));
     g_resource_request_handler.on_before_resource_load = on_before_resource_load;
     g_resource_request_handler.on_resource_redirect = on_resource_redirect;
+    g_resource_request_handler.on_resource_response = on_resource_response;
     g_resource_request_handler.on_resource_load_complete = on_resource_load_complete;
 
     init_base(&g_request_handler.base, sizeof(cef_request_handler_t));
@@ -1440,10 +1458,13 @@ static void pleb_init_cef_app(void) {
 
 // ── Render a URL with v6-meta response ────────────────────────
 
-static void force_dump_dom(void) {
+// With `parsed_only`, a document whose parser is still blocked dumps as empty.
+static void force_dump_dom(int parsed_only) {
     char* dump_js = pleb_asprintf(
-        "console.log('%s'+(document.documentElement?document.documentElement.outerHTML:''));",
-        g_marker
+        "console.log('%s'+(document.documentElement&&!(%d&&document.readyState==='loading')"
+        "?document.documentElement.outerHTML:''));",
+        g_marker,
+        parsed_only
     );
     if (!dump_js) return;
     execute_js_on_main_frame(dump_js);
@@ -1623,18 +1644,38 @@ static char* pleb_build_combined_meta_json(size_t* out_len) {
     return sb.data;
 }
 
-static int pleb_same_document_hash_transition(const char* prev_url, const char* next_url) {
-    if (!prev_url || !prev_url[0] || !next_url || !next_url[0]) return 0;
-    const char* prev_hash = strchr(prev_url, '#');
-    const char* next_hash = strchr(next_url, '#');
-    if (!prev_hash && !next_hash) return 0;
-    size_t prev_base_len = prev_hash ? (size_t)(prev_hash - prev_url) : strlen(prev_url);
-    size_t next_base_len = next_hash ? (size_t)(next_hash - next_url) : strlen(next_url);
-    return prev_base_len == next_base_len && memcmp(prev_url, next_url, prev_base_len) == 0;
+// Going from one #fragment of a page to another loads nothing. Whether two spellings name the same
+// page is Chromium's call, so any fragment counts.
+static int pleb_may_stay_in_document(const char* current_url, const char* next_url) {
+    if (!current_url || !current_url[0] || strcmp(current_url, "about:blank") == 0) return 0;
+    return strchr(current_url, '#') || strchr(next_url, '#');
+}
+
+static int64_t pleb_monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// Ends a load that the previous request gave up on, so that its late events are not taken for
+// the next page's.
+static void pleb_stop_previous_load(void) {
+    if (!g_browser || !g_browser->is_loading(g_browser)) return;
+    g_browser->stop_load(g_browser);
+    for (int i = 0; i < 50 && g_browser && g_browser->is_loading(g_browser) && !pleb_parent_is_dead(); i++) {
+        cef_do_message_loop_work();
+        usleep(10000);
+    }
 }
 
 static void render_url_v6(const PlebRenderRequest* req) {
+    const int64_t started_ms = pleb_monotonic_ms();
     pleb_init_markers();
+    pleb_stop_previous_load();
+    if (!g_browser) {
+        pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, "browser unavailable", "network");
+        return;
+    }
 
     g_load_done = 0;
     g_source_done = 0;
@@ -1642,6 +1683,7 @@ static void render_url_v6(const PlebRenderRequest* req) {
     g_committed_main_frame = 0;
     g_load_error = 0;
     g_reveal_started = 0;
+    __atomic_store_n(&g_main_response_status, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_inflight_subresources, 0, __ATOMIC_RELEASE);
     free(g_html);
     g_html = NULL;
@@ -1671,7 +1713,15 @@ static void render_url_v6(const PlebRenderRequest* req) {
         return;
     }
 
-    if (pleb_same_document_hash_transition(g_last_loaded_url, req->url)) {
+    int has_selector = (req->wait_for_selector && req->wait_for_selector[0]) ? 1 : 0;
+    int has_reveal = ((req->reveal && strcmp(req->reveal, "none") != 0) || req->scroll > 0) ? 1 : 0;
+    int total_cap = 0, post_load_cap = 0, js_cap = 0;
+    pleb_clamp_timeouts(req->timeout_ms, has_selector, has_reveal, &total_cap, &post_load_cap, &js_cap);
+
+    char* current_url = copy_main_frame_url();
+    const int needs_blank_reset = pleb_may_stay_in_document(current_url, req->url);
+    free(current_url);
+    if (needs_blank_reset) {
         pthread_mutex_lock(&g_nav_policy_mutex);
         g_allow_blank_reset = 1;
         pthread_mutex_unlock(&g_nav_policy_mutex);
@@ -1679,15 +1729,35 @@ static void render_url_v6(const PlebRenderRequest* req) {
         cef_string_utf8_to_utf16("about:blank", 11, &blank_url);
         frame->load_url(frame, &blank_url);
         cef_string_clear(&blank_url);
-        for (int i = 0; i < 40 && !g_load_done && !pleb_parent_is_dead(); i++) {
+        // The old page may take its time to unload. Loading on top of an unfinished reset would
+        // take the blank page for the result.
+        int is_blank = 0;
+        while (!is_blank && pleb_monotonic_ms() - started_ms < total_cap / 2 && !pleb_parent_is_dead()) {
             cef_do_message_loop_work();
             usleep(10000);
+            if (g_load_done) {
+                char* url = copy_main_frame_url();
+                is_blank = url && strcmp(url, "about:blank") == 0;
+                free(url);
+            }
         }
         pthread_mutex_lock(&g_nav_policy_mutex);
         g_allow_blank_reset = 0;
         pthread_mutex_unlock(&g_nav_policy_mutex);
+        frame->base.release(&frame->base);
         if (pleb_parent_is_dead()) {
-            frame->base.release(&frame->base);
+            return;
+        }
+        if (!is_blank) {
+            pleb_write_response_ext(stdout, 0, req->url, NULL, 0, NULL, 0,
+                                    "timed out leaving the previous page", "timeout", 1);
+            g_render_process_terminated = 1;
+            return;
+        }
+        // The reset replaced the main frame: loading through the old handle does nothing.
+        frame = g_browser ? g_browser->get_main_frame(g_browser) : NULL;
+        if (!frame) {
+            pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, "main frame unavailable", "network");
             return;
         }
         g_load_done = 0;
@@ -1707,18 +1777,16 @@ static void render_url_v6(const PlebRenderRequest* req) {
     cef_string_clear(&cef_url);
     frame->base.release(&frame->base);
 
-    int has_selector = (req->wait_for_selector && req->wait_for_selector[0]) ? 1 : 0;
-    int has_reveal = ((req->reveal && strcmp(req->reveal, "none") != 0) || req->scroll > 0) ? 1 : 0;
-    int total_cap = 0, post_load_cap = 0, js_cap = 0;
-    pleb_clamp_timeouts(req->timeout_ms, has_selector, has_reveal, &total_cap, &post_load_cap, &js_cap);
-
-    int post_load_ms = 0;
+    // Limits follow the clock: counting sleeps drifts past the parent's deadline, and the parent
+    // then kills the browser.
+    int64_t last_tick_ms = pleb_monotonic_ms();
+    int64_t post_load_ms = 0;
     const int tick_ms = 25;
     int poll_injected = 0;
     int last_nav = g_nav_count;
     int last_pushed_inflight = -1;
-    int total_ms = 0;
     int timed_out_uncommitted = 0;
+    int timed_out_parsing = 0;
     char* saved_final_url = NULL;
 
     while (!g_source_done && !pleb_parent_is_dead()) {
@@ -1733,7 +1801,9 @@ static void render_url_v6(const PlebRenderRequest* req) {
         if (pleb_parent_is_dead()) {
             break;
         }
-        total_ms += tick_ms;
+        const int64_t now_ms = pleb_monotonic_ms();
+        const int64_t elapsed_ms = now_ms - last_tick_ms;
+        last_tick_ms = now_ms;
 
         if (g_nav_count != last_nav) {
             if (g_reveal_started) {
@@ -1760,9 +1830,23 @@ static void render_url_v6(const PlebRenderRequest* req) {
             last_pushed_inflight = -1;
         }
 
-        if (total_ms >= total_cap) {
+        if (now_ms - started_ms >= total_cap) {
             if (g_committed_main_frame && !g_source_done) {
-                force_dump_dom();
+                const int still_loading = !g_load_done;
+                force_dump_dom(still_loading);
+                if (still_loading && g_source_done && g_html_len == 0) {
+                    timed_out_parsing = 1;
+                } else if (still_loading && g_source_done && !g_reveal_meta) {
+                    const int wants_reveal = req->reveal && strcmp(req->reveal, "none") != 0;
+                    g_reveal_meta = pleb_asprintf(
+                        "{\"revealed_panels\":[],\"still_loading\":true,\"reveal_capped\":true,\"reveal_warning\":\"page was still "
+                        "loading at the time limit; some content may be missing%s%s%s\"}",
+                        has_selector ? "; --wait-for-selector was not checked" : "",
+                        wants_reveal ? "; --reveal did not run" : "",
+                        req->scroll > 0 ? "; --scroll did not run" : ""
+                    );
+                    g_reveal_meta_len = g_reveal_meta ? strlen(g_reveal_meta) : 0;
+                }
             } else if (!g_committed_main_frame) {
                 timed_out_uncommitted = 1;
             }
@@ -1770,7 +1854,7 @@ static void render_url_v6(const PlebRenderRequest* req) {
         }
 
         if (g_load_done && g_load_error == 0) {
-            post_load_ms += tick_ms;
+            post_load_ms += elapsed_ms;
 
             int cur_inflight = __atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE);
             if (cur_inflight != last_pushed_inflight && g_browser) {
@@ -1802,7 +1886,7 @@ static void render_url_v6(const PlebRenderRequest* req) {
 
             if (post_load_ms >= post_load_cap && !g_source_done) {
                 if (g_committed_main_frame) {
-                    force_dump_dom();
+                    force_dump_dom(0);
                 } else {
                     timed_out_uncommitted = 1;
                 }
@@ -1857,12 +1941,23 @@ static void render_url_v6(const PlebRenderRequest* req) {
         return;
     }
 
-    if (timed_out_uncommitted || !g_source_done) {
+    if (timed_out_uncommitted || timed_out_parsing || !g_source_done) {
         free(saved_final_url);
-        const char* msg = timed_out_uncommitted
-            ? "timed out before main frame commit"
+        const char* msg = timed_out_uncommitted ? "timed out before main frame commit"
+            : timed_out_parsing ? "timed out before the page was parsed (slow response or blocking script)"
             : "timed out capturing rendered DOM";
-        pleb_write_response(stdout, g_status_code, req->url, NULL, 0, NULL, 0, msg, "timeout");
+        // A page process stuck in a script runs no dump, and shows no later page whose response
+        // has arrived: report it, then exit so that the next render starts afresh. Chromium also
+        // holds back a response whose type it cannot tell yet, so ask the current page first.
+        if (timed_out_uncommitted && __atomic_load_n(&g_main_response_status, __ATOMIC_ACQUIRE) != 0) {
+            force_dump_dom(0);
+        } else if (timed_out_uncommitted) {
+            g_source_done = 1;
+        }
+        const int unresponsive = !g_source_done;
+        pleb_write_response_ext(
+            stdout, g_status_code, req->url, NULL, 0, NULL, 0, msg, "timeout", unresponsive);
+        if (unresponsive) g_render_process_terminated = 1;
         return;
     }
 
@@ -1871,7 +1966,6 @@ static void render_url_v6(const PlebRenderRequest* req) {
     if (strlen(out_url) > PLEB_MAX_FINAL_URL_BYTES) {
         out_url = req->url;
     }
-    snprintf(g_last_loaded_url, sizeof(g_last_loaded_url), "%s", out_url);
     if (g_html_len > PLEB_MAX_HTML_BYTES) {
         free(final_url);
         pleb_write_response(

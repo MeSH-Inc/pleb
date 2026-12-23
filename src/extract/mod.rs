@@ -356,6 +356,7 @@ bitflags::bitflags! {
         const INCOMPLETE_SHELL   = 1 << 7;
         const TRANSCRIPT_OMITTED = 1 << 8;
         const EXCERPT_CLIPPED    = 1 << 9;
+        const STILL_LOADING      = 1 << 10;
     }
 }
 

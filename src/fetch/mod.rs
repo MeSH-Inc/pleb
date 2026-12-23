@@ -2113,8 +2113,10 @@ async fn extract_and_finalize_page_with_links(
         options.resources,
         ResourcePolicy::None | ResourcePolicy::Manifest
     ) || !options.stage_resources.is_empty();
-    let has_revealed_panels =
-        !page.capture_meta.revealed_panels.is_empty() || page.capture_meta.reveal_capped;
+    // The renderer sets both flags so that releases without `still_loading` also see a partial page.
+    let still_loading = page.capture_meta.still_loading;
+    let reveal_capped = page.capture_meta.reveal_capped && !still_loading;
+    let has_revealed_panels = !page.capture_meta.revealed_panels.is_empty() || reveal_capped;
     let mut draft = if matches!(
         representation.strategy.as_str(),
         "markdown_mirror" | "markdown_negotiated"
@@ -2158,7 +2160,6 @@ async fn extract_and_finalize_page_with_links(
         extracted.published_date = extracted.published_date.take().or(meta.published_date);
     }
 
-    let reveal_capped = page.capture_meta.reveal_capped;
     if has_revealed_panels {
         extract::merge_revealed_panels(
             extracted,
@@ -2169,6 +2170,7 @@ async fn extract_and_finalize_page_with_links(
         );
     }
     extracted.mark_incomplete_if(reveal_capped, extract::CompletenessFlags::REVEAL_CAPPED);
+    extracted.mark_incomplete_if(still_loading, extract::CompletenessFlags::STILL_LOADING);
 
     // Spec §4.2: disable passive XHR dataset indexing by default when
     // authenticated so opaque token-bearing API URLs are never promoted.

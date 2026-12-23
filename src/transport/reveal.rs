@@ -108,6 +108,9 @@ pub struct BrowserCaptureMetadata {
     pub scroll_steps_performed: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reveal_warning: Option<String>,
+    /// The time limit was reached before the page finished loading.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub still_loading: bool,
 }
 
 impl BrowserCaptureMetadata {

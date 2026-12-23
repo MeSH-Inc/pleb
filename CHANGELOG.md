@@ -19,6 +19,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **One dead address no longer blocks a host**: search, public-only MCP fetches and the HTTP/1 fallback gave the first address of a host the whole timeout. They now start the next address after 250 ms and use the first that connects.
 - **A slow usage endpoint delays one search, not every search**: when Tavily's or Firecrawl's usage endpoint did not answer in time, pleb recorded nothing and asked again on each search, adding up to 750 ms. It now asks again after 5 minutes. Each key has its own schedule, and each provider's answer is stored as it arrives.
 - **A new key drops the old key's cooldown everywhere**: when the usage endpoint was the first to accept a new Tavily or Firecrawl key, the old key's 24-hour quota cooldown stayed in place.
+- **Rendering a page again with a `#fragment` works** (renderer): it used to wait for the full time limit and return nothing.
+- **A stuck image or async script no longer discards a rendered page** (renderer): at the time limit pleb now returns the page with its real HTTP status and a warning that some content may be missing. `--find` does not certify text as absent on such a page. A page whose own parsing is blocked still times out.
+- **A page that stops its own load is returned** (renderer): it used to fail as "CEF renderer unavailable".
+- **A page stuck in its own script no longer breaks later renders** (renderer): such a page kept the browser busy until the daemon stopped. Now at most one render fails before pleb starts a new browser.
+- **Render time limits follow the clock** (renderer): long limits ran a few percent over, so pleb could kill the browser before it answered.
+
+The renderer fixes need a rebuilt renderer: run `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`.
 
 ## [1.0.0-rc.14] - 2026-12-22
 

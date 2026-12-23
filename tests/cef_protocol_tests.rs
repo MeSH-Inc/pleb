@@ -1916,6 +1916,199 @@ async fn cef_renderer_blocks_non_http_userinfo_and_unsafe_final_url() {
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires staged v6-meta/lifecycle-v1 CEF renderer; run explicitly via --ignored"]
+async fn live_cef_renderer_survives_fragments_and_hanging_resources() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let renderer_path = require_live_cef_renderer_path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let page_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&page_hits);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (status, body) = match req.split_whitespace().nth(1).unwrap_or("/") {
+                    "/page" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        ("200 OK", "<main><p>Plain page text.</p></main>")
+                    }
+                    "/image" => (
+                        "200 OK",
+                        "<main><p>Text beside an image.</p><img src=/hang></main>",
+                    ),
+                    "/missing" => (
+                        "404 Not Found",
+                        "<main><p>No such page.</p><script async src=/hang></script></main>",
+                    ),
+                    "/script" => (
+                        "200 OK",
+                        "<head><script src=/hang></script></head><p>Text after a script.</p>",
+                    ),
+                    "/stops" => (
+                        "200 OK",
+                        "<p>Stops itself.</p><img src=/hang><script>setTimeout(()=>stop(),300)</script>",
+                    ),
+                    "/spins-later" => (
+                        "200 OK",
+                        "<p>Fine at first.</p><script>setTimeout(()=>{for(;;);},2500)</script>",
+                    ),
+                    "/leaves-slowly" => (
+                        "200 OK",
+                        "<p>Slow to leave.</p><script>onbeforeunload=()=>{};onunload=()=>{const end=Date.now()+900;while(Date.now()<end);}</script>",
+                    ),
+                    "/odd|path" | "/odd%7Cpath" => ("200 OK", "<p>Odd path.</p>"),
+                    "/late" => (
+                        "200 OK",
+                        "<main><p>Early text on the page.</p></main><script defer src=/hang></script>",
+                    ),
+                    "/spins" => (
+                        "200 OK",
+                        "<p>Spins.</p><script>setTimeout(()=>{for(;;);},100)</script>",
+                    ),
+                    _ => {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        return;
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let state_dir = TempStateDir::new();
+    let cache_dir = state_dir.path().join("cef-cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let renderer = CefRenderer::new_direct(state_dir.path().to_path_buf(), None, false)
+        .with_cache_dir(cache_dir)
+        .with_renderer_executable(Some(renderer_path.clone()));
+    let options = CefRenderOptions::default();
+    let render = |path: &'static str, secs| {
+        let url = format!("http://{addr}{path}");
+        let (renderer, options) = (&renderer, &options);
+        async move {
+            renderer
+                .render(&url, options, Duration::from_secs(secs))
+                .await
+        }
+    };
+
+    for (n, path) in ["/page#a", "/page#a", "/page#b", "/page", "/page#a"]
+        .into_iter()
+        .enumerate()
+    {
+        let page = render(path, 15)
+            .await
+            .unwrap_or_else(|err| panic!("render {n} of {path}: {err:#}"));
+        assert_eq!(page.status_code, 200);
+        assert!(page.html.contains("Plain page text."));
+        assert_eq!(page_hits.load(Ordering::SeqCst), n + 1);
+    }
+
+    for (path, status, text) in [
+        ("/image", 200, "Text beside an image."),
+        ("/missing", 404, "No such page."),
+    ] {
+        let page = render(path, 4)
+            .await
+            .unwrap_or_else(|err| panic!("render of {path}: {err:#}"));
+        assert_eq!(page.status_code, status);
+        assert!(page.html.contains(text));
+        let warning = page.capture_meta.reveal_warning.unwrap_or_default();
+        assert!(warning.contains("still loading"), "warning: {warning}");
+        assert!(page.capture_meta.still_loading);
+
+        // A page that never answers must not come back as the one abandoned before it.
+        let err = render("/never", 3).await.map(|page| page.html).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("before main frame commit"),
+            "{err:#}"
+        );
+    }
+
+    // The second request differs only by its fragment from a page that failed to render.
+    for path in ["/script", "/script#x"] {
+        let err = render(path, 3).await.map(|page| page.html).unwrap_err();
+        assert!(format!("{err:#}").contains("page was parsed"), "{err:#}");
+    }
+
+    let page = render("/stops", 6)
+        .await
+        .expect("a page may stop its own load");
+    assert_eq!(page.status_code, 200);
+    assert!(page.html.contains("Stops itself.") && !page.capture_meta.still_loading);
+
+    // A page stuck in its own script must not take the next one down with it.
+    let err = render("/spins", 4).await.map(|page| page.html).unwrap_err();
+    assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    let page = render("/page", 15)
+        .await
+        .expect("the browser is usable again");
+    assert!(page.capture_meta.reveal_warning.is_none());
+    render("/spins-later", 8).await.expect("not stuck yet");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // This render may still meet the stuck process, but the one after it must not.
+    let _ = render("/page", 4).await;
+    render("/page", 15)
+        .await
+        .expect("the stuck browser was replaced");
+
+    // The next page waits for the old one to leave, whether or not it is the same page.
+    for path in ["/leaves-slowly#a", "/leaves-slowly#b", "/page#c"] {
+        let page = render(path, 10)
+            .await
+            .unwrap_or_else(|err| panic!("{path}: {err:#}"));
+        assert_eq!(page.status_code, 200, "{path}");
+        assert_eq!(page.html.contains("Slow to leave."), path != "/page#c");
+    }
+
+    // Chromium spells this path differently from the request.
+    for path in ["/odd|path#a", "/odd|path#b"] {
+        let page = render(path, 8)
+            .await
+            .unwrap_or_else(|err| panic!("{path}: {err:#}"));
+        assert!(page.html.contains("Odd path."));
+    }
+    drop(renderer);
+
+    // Text missing from a page that was still loading is not certified as absent.
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state_dir.path().to_path_buf(),
+        cef_renderer_executable: Some(renderer_path),
+        cef_timeout: Duration::from_secs(5),
+        use_daemon: false,
+        ..Default::default()
+    })
+    .unwrap();
+    for (path, certified) in [("/page", true), ("/late", false)] {
+        let mut options = FetchOptions {
+            render: RenderMode::Cef,
+            ..Default::default()
+        };
+        options.extract.find = Some("needle".into());
+        let doc = fetch_document(&ctx, &format!("http://{addr}{path}"), &options)
+            .await
+            .unwrap();
+        let found = doc.find_result.expect("find was requested");
+        assert_eq!(found.certified_absent, certified, "{path}: {}", doc.content);
+    }
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires staged v6-meta/lifecycle-v1 CEF renderer; run explicitly via --ignored"]
 async fn live_cef_renderer_blocks_imds_ssrf_redirect() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let renderer_path = require_live_cef_renderer_path();
