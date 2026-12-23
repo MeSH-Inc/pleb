@@ -49,9 +49,55 @@ pub(crate) fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
     }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
+    let Some(last_start) = haystack.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    // Search for the byte least common in HTML, then confirm the whole needle.
+    let (offset, &rare) = needle
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, byte)| {
+            b" etaoinsrlcdph</=\"->um.gfbwyv"
+                .iter()
+                .position(|common| *common == byte.to_ascii_lowercase())
+                .map_or(0, |rank| 64 - rank)
+        })
+        .expect("needle is not empty");
+    let window = &haystack[offset..=offset + last_start];
+    memchr::memchr2_iter(rare.to_ascii_lowercase(), rare.to_ascii_uppercase(), window)
+        .any(|start| haystack[start..start + needle.len()].eq_ignore_ascii_case(needle))
+}
+
+#[cfg(test)]
+mod contains_equivalence {
+    #[test]
+    fn memchr_search_matches_window_search() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let alphabet = b"aAbBqQ-<@`[{\0\xff\xe1\xc1k ";
+        let mut hits = 0;
+        for _ in 0..400_000 {
+            let width = 2 + next(alphabet.len() - 1);
+            let hay: Vec<u8> = (0..next(24)).map(|_| alphabet[next(width)]).collect();
+            let needle: Vec<u8> = (0..next(5)).map(|_| alphabet[next(width)]).collect();
+            let old = needle.is_empty()
+                || hay
+                    .windows(needle.len())
+                    .any(|w| w.eq_ignore_ascii_case(&needle));
+            hits += usize::from(old);
+            assert_eq!(
+                super::contains_ascii_ci(&hay, &needle),
+                old,
+                "{hay:?} {needle:?}"
+            );
+        }
+        assert!(hits > 40_000 && hits < 390_000, "{hits}");
+    }
 }
 
 /// Compute lowercase SHA-256 hex digest over exact acquired source bytes.

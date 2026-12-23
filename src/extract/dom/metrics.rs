@@ -1698,9 +1698,80 @@ pub(crate) fn collapsed_node_text(node: NodeRef<'_>) -> Option<String> {
 }
 
 fn has_boilerplate_pattern(val: &str) -> bool {
-    BOILERPLATE_ATTR_PATTERNS
-        .iter()
-        .any(|pat| contains_word_prefix_ci(val, pat))
+    const FIRST: u32 = {
+        let mut mask = 0;
+        let mut i = 0;
+        while i < BOILERPLATE_ATTR_PATTERNS.len() {
+            let first = BOILERPLATE_ATTR_PATTERNS[i].as_bytes()[0];
+            assert!(first.is_ascii_lowercase());
+            mask |= 1 << (first - b'a');
+            i += 1;
+        }
+        mask
+    };
+    let bytes = val.as_bytes();
+    let mut in_word = false;
+    for (i, &byte) in bytes.iter().enumerate() {
+        let starts_word = !in_word && byte.is_ascii_alphabetic();
+        in_word = byte.is_ascii_alphanumeric();
+        let lower = byte | 0x20;
+        if starts_word
+            && FIRST & (1 << (lower - b'a')) != 0
+            && BOILERPLATE_ATTR_PATTERNS.iter().any(|pat| {
+                pat.as_bytes()[0] == lower
+                    && bytes[i..]
+                        .get(..pat.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(pat.as_bytes()))
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod boilerplate_equivalence {
+    use super::*;
+    #[test]
+    fn one_pass_matches_pattern_loop() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let glue = [
+            "", " ", "-", "_", "9", "x", "é", "K", "\n", "[", "`", "{", "@",
+        ];
+        let mut hits = 0;
+        for _ in 0..400_000 {
+            let mut text = String::new();
+            for _ in 0..1 + next(4) {
+                text.push_str(glue[next(glue.len())]);
+                let pat = BOILERPLATE_ATTR_PATTERNS[next(BOILERPLATE_ATTR_PATTERNS.len())];
+                let cut = if next(3) == 0 {
+                    pat.len()
+                } else {
+                    next(pat.len() + 1)
+                };
+                for c in pat[..cut].chars() {
+                    text.push(if next(4) == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    });
+                }
+            }
+            let old = BOILERPLATE_ATTR_PATTERNS
+                .iter()
+                .any(|p| contains_word_prefix_ci(&text, p));
+            hits += usize::from(old);
+            assert_eq!(has_boilerplate_pattern(&text), old, "{text:?}");
+        }
+        assert!(hits > 50_000 && hits < 390_000, "{hits}");
+    }
 }
 
 pub(crate) fn has_boilerplate_pattern_attr(id: Option<&str>, class: Option<&str>) -> bool {

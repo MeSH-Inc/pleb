@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster extraction**: pages with many class names extract faster. Over 30 saved real pages the work falls by about 30%, and by half on the heaviest one. Output is unchanged.
+
 ### Fixed
 
 - **Deeply nested pages no longer crash pleb**: a page or feed item with a few thousand nested tables or footnotes overflowed the stack and ended the process, including a running `pleb mcp`. These now extract normally.

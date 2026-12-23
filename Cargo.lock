@@ -563,6 +563,7 @@ dependencies = [
  "hypher",
  "idna",
  "libc",
+ "memchr",
  "pulldown-cmark",
  "quick-xml",
  "ring",
