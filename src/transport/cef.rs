@@ -452,7 +452,11 @@ impl CefRenderer {
     }
 
     pub fn is_available(&self) -> bool {
-        !self.disabled && !matches!(self.probe(), RendererProbe::NotInstalled)
+        self.renderer_path().is_some_and(|path| {
+            std::fs::File::open(path)
+                .and_then(|file| file.metadata())
+                .is_ok_and(|metadata| metadata.is_file())
+        })
     }
 
     pub fn renderer_path(&self) -> Option<PathBuf> {
