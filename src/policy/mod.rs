@@ -1,3 +1,4 @@
+mod attached;
 pub mod cache;
 pub mod classify;
 pub mod page_cache;

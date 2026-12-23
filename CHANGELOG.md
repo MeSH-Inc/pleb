@@ -12,6 +12,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Faster start and local reads on macOS**: pleb no longer loads AppKit, and it no longer flushes the parent directory to disk each time it opens its state directory. The prebuilt binary now targets macOS 13.0, the documented minimum, and is not expected to start on macOS 11 or 12.
 - **Saved keys are flushed explicitly**: saving or removing a credential now flushes the state directory itself instead of relying on a later write.
 
+### Security
+
+- **A computer's own public address counts as local**: with IPv6, this computer and its neighbours usually have globally routable addresses, and pleb treated those as ordinary sites. A hostile site could redirect pleb to a service on this computer, and public-only MCP requests, crawl, map and evidence capture could read one. These addresses now follow the same rules as private ones: you can still fetch them by naming them yourself, but a public site cannot send pleb there, and public-only requests refuse them. This covers every address of this computer and other hosts on a directly attached subnet. The renderer has the same rule once rebuilt.
+
 ### Fixed
 
 - **Deeply nested pages no longer crash pleb**: a page or feed item with a few thousand nested tables or footnotes overflowed the stack and ended the process, including a running `pleb mcp`. These now extract normally.
@@ -25,7 +29,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **A page stuck in its own script no longer breaks later renders** (renderer): such a page kept the browser busy until the daemon stopped. Now at most one render fails before pleb starts a new browser.
 - **Render time limits follow the clock** (renderer): long limits ran a few percent over, so pleb could kill the browser before it answered.
 
-The renderer fixes need a rebuilt renderer: run `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`.
+The renderer changes need a rebuilt renderer: run `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`.
 
 ## [1.0.0-rc.14] - 2026-12-22
 

@@ -2,12 +2,14 @@
 #define PLEB_SSRF_H
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/socket.h>
 
-// Pure URL/IP/SSRF helpers shared by the CEF renderer and standalone C/Rust
+// URL/IP/SSRF helpers shared by the CEF renderer and standalone C/Rust
 // differential tests. Intentionally carries zero CEF SDK includes.
 
 static inline int pleb_ascii_lower(unsigned char c) {
@@ -101,6 +103,52 @@ static inline int pleb_is_private_ipv6(const struct in6_addr* addr) {
     if (s[0] == 0x2002u) return 1;
     if (s[0] == 0x3fffu && s[1] <= 0x0fffu) return 1;
     return 0;
+}
+
+// An address that is public by its number can still lead back to this computer
+// or a network it is directly attached to. The interfaces are read on every
+// call, because temporary IPv6 addresses change. If they cannot be read, the
+// answer is yes. Must match Rust `src/policy/attached.rs`.
+static inline int pleb_is_attached(int family, const void* ip) {
+    const unsigned int point_to_point = 0x10;  // IFF_POINTOPOINT, hidden by _POSIX_C_SOURCE
+    const size_t start = family == AF_INET ? offsetof(struct sockaddr_in, sin_addr)
+                                           : offsetof(struct sockaddr_in6, sin6_addr);
+    const size_t width = family == AF_INET ? 4 : 16;
+    const unsigned int widest = family == AF_INET ? 16 : 48;
+    const unsigned char* want = (const unsigned char*)ip;
+    struct ifaddrs* first = NULL;
+    if (getifaddrs(&first) != 0) return 1;
+
+    int attached = 0;
+    for (const struct ifaddrs* i = first; i && !attached; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != family) continue;
+        const unsigned char* own = (const unsigned char*)i->ifa_addr + start;
+        if (memcmp(own, want, width) == 0) {
+            attached = 1;
+            break;
+        }
+        if ((i->ifa_flags & point_to_point) || !i->ifa_netmask) continue;
+
+        const unsigned char* mask = (const unsigned char*)i->ifa_netmask;
+        size_t end = start + width;
+#ifdef __APPLE__
+        // macOS leaves out the zero bytes at the end of an IPv4 netmask.
+        if (i->ifa_netmask->sa_len < end) end = i->ifa_netmask->sa_len;
+#endif
+        unsigned int prefix = 0;
+        int same = 1;
+        for (size_t at = start; at < end; at++) {
+            unsigned int ones = 0;
+            while (ones < 8 && (mask[at] & (0x80u >> ones))) ones++;
+            unsigned int keep = (0xff00u >> ones) & 0xffu;
+            if ((own[at - start] ^ want[at - start]) & keep) same = 0;
+            prefix += ones;
+            if (ones < 8) break;
+        }
+        attached = same && prefix >= widest;
+    }
+    freeifaddrs(first);
+    return attached;
 }
 
 // Strict RFC 3986 / Rust-identical canonical dotted-quad IPv4 parser.
@@ -201,7 +249,7 @@ static inline int pleb_is_local_or_private_host(const char* raw_host) {
     if (bracketed) {
         struct in6_addr v6;
         if (pleb_parse_strict_ipv6(norm, &v6)) {
-            return pleb_is_private_ipv6(&v6);
+            return pleb_is_private_ipv6(&v6) || pleb_is_attached(AF_INET6, &v6);
         }
         return 1;
     }
@@ -215,11 +263,11 @@ static inline int pleb_is_local_or_private_host(const char* raw_host) {
 
     struct in_addr v4;
     if (pleb_parse_strict_ipv4(norm, &v4)) {
-        return pleb_is_private_ipv4(&v4);
+        return pleb_is_private_ipv4(&v4) || pleb_is_attached(AF_INET, &v4);
     }
     struct in6_addr v6;
     if (pleb_parse_strict_ipv6(norm, &v6)) {
-        return pleb_is_private_ipv6(&v6);
+        return pleb_is_private_ipv6(&v6) || pleb_is_attached(AF_INET6, &v6);
     }
     if (has_colon) {
         // Unparsed colon (e.g. IPv6 zone ID or unstripped host:port) fails closed.

@@ -2336,6 +2336,17 @@ fn cc_supports_asan_ubsan(scratch_dir: &Path) -> bool {
     run.output().is_ok_and(|o| o.status.success())
 }
 
+/// The address this computer would use to reach a public IPv6 site, if it can. Nothing is sent.
+#[cfg(unix)]
+fn own_ipv6() -> Option<std::net::Ipv6Addr> {
+    let socket = std::net::UdpSocket::bind("[::]:0").ok()?;
+    socket.connect("[2606:4700:4700::1111]:443").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V6(ip) => Some(ip),
+        std::net::IpAddr::V4(_) => None,
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn differential_c_ssrf_header_matches_rust_policy_and_passes_sanitizers() {
@@ -2568,6 +2579,18 @@ int main(void) {
         ("xn--bcher-kva.example", Some(false)),
     ];
     cases.push((oversized.as_str(), Some(true)));
+
+    // This computer's own address, and others at growing distances from it. Which of those are
+    // neighbours depends on the network, so for them the two sides only have to agree.
+    let own = own_ipv6();
+    let near: Vec<String> = own
+        .iter()
+        .flat_map(|ip| [0, 8, 63, 64, 72, 80, 88].map(|bit| u128::from(*ip) ^ (1 << bit)))
+        .map(|ip| std::net::Ipv6Addr::from(ip).to_string())
+        .collect();
+    let own = own.map(|ip| ip.to_string());
+    cases.extend(own.iter().map(|host| (host.as_str(), Some(true))));
+    cases.extend(near.iter().map(|host| (host.as_str(), None)));
 
     let mut child = std::process::Command::new(&bin);
     if use_sanitizers && cfg!(target_os = "macos") {

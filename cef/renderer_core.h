@@ -438,7 +438,7 @@ static void pleb_close_browser_and_shutdown(void) {
 static cef_life_span_handler_t g_life_span_handler;
 
 // ── Request / Resource handler — SSRF & scheme parity + in-flight tracking ─
-// Pure URL/IP/SSRF predicates live in cef/ssrf.h (zero CEF SDK includes).
+// URL/IP/SSRF predicates live in cef/ssrf.h (zero CEF SDK includes).
 
 static char* pleb_cef_string_ref_to_cstr(const cef_string_t* s) {
     if (!s || !s->str || s->length == 0) return NULL;

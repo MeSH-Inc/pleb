@@ -550,7 +550,13 @@ pub fn is_loopback_host(host: &str) -> bool {
     false
 }
 
+/// Whether `ip` is not a public address, or is one that leads back to this computer or its
+/// network.
 pub fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    is_reserved_ip(ip) || super::attached::is_attached(ip)
+}
+
+fn is_reserved_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_private_v4(v4),
         IpAddr::V6(v6) => {
