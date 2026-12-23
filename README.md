@@ -1,158 +1,79 @@
 # pleb
 
-Read a web page from your machine and return the passage your agent needs. When a cloud fetch gets a `403` or an empty page, `pleb` can try locally and use an optional browser for JavaScript. It reports active challenges so you can stop. Save a local snapshot when you need a verifiable citation.
+Local, zero-telemetry web search and fetch for AI agents — as a single CLI and stdio MCP server.
 
-`pleb` is a zero-telemetry CLI and stdio MCP server by Memory Sync Hub LLC, forked from [wickproject/wick](https://github.com/wickproject/wick).
+First-party agent `WebSearch` and `WebFetch` tools are black boxes: you don't control which search API or proxy runs, you can't bring your own keys or credit budgets, and cloud fetchers routinely hit `403`s or summarize away exact text. `pleb` runs locally on your machine, manages your search APIs and budgets in the open, caches pages and queries on disk, and returns only the clean passages your agent needs.
 
-## Install and Harness Setup
+MIT licensed, zero telemetry, maintained by Memory Sync Hub LLC (forked from [wickproject/wick](https://github.com/wickproject/wick)).
 
-Choose one installation route. You can read a page without registering hooks, adding search keys or installing a renderer.
+## Why pleb
 
-| Route | What you get |
-| --- | --- |
-| `brew install MeSH-Inc/tap/pleb` or a [verified release archive](README-FULL.md#distribution-and-packaging) | Chromium 154 Cronet with Chrome TLS, HTTP/2 and QUIC on Apple Silicon and Linux x86_64 or aarch64 |
-| `cargo install pleb --version '=1.0.0-rc.16' --locked` | Rust HTTP/1.1 with rustls, Brotli/gzip/deflate, and session cookies. No Chrome TLS. Intel Macs use a source build |
-| [Build rc.16 from this checkout](README-FULL.md#installation-and-runtime-setup) | Download the pinned Cronet library for your platform, then run `cargo install --path . --features cronet --locked` |
+- **Manage search APIs in the open** — Bring your own keys for Brave, Tavily, Serper, Exa, Firecrawl, or self-hosted SearXNG (or start keyless on DuckDuckGo). `pleb` routes exact vs. semantic queries automatically, fuses engines on demand (`--provider federated`), tracks credit budgets (`pleb auth budget`) and offline usage (`pleb stats`), and keeps secrets in your Keychain / `0o600` vault (`pleb auth setup --dialog` or `pleb auth import-env`).
+- **Less opaque web fetch** — Fetches directly from your machine over Chromium 154 Cronet (Chrome TLS/HTTP2/QUIC) or pure-Rust `http1`, exposing the exact final URL, strategy, SHA-256 digest, and typed errors. Automatically reads raw GitHub/GitLab/Gist source, Markdown mirrors, PDFs, OpenAPI, JSON/CSV, feeds, and transcripts, escalates `403`/JS shells to optional sandboxed CEF/CDP, and stops fast on CAPTCHAs or login walls (exit `2`, no evasion).
+- **Caching and warm reuse** — Shares an anonymous RFC 9111 page cache (`64 MiB` LRU, `304` revalidation) across CLI and public MCP calls so follow-up slices never re-fetch, caches search queries for 180s to avoid duplicate API spend, and keeps Cronet and CEF warm in `daemon.sock`. Upgraded binaries roll over automatically in both the daemon and running `pleb mcp` servers.
+- **Built for agent ergonomics** — Trims HTML by ~70% into clean Markdown, searches and reads top public pages in one call (`--read-bytes`), and narrows long docs with `--focus`, `--outline` + `--section`, and exact multi-phrase `--find`. Pipes and redirects behave predictably, and `pleb evidence` captures verifiable offline citations on demand.
 
-Read a page, then try a literal check on a small offline example.
-
-```bash
-pleb fetch https://example.com --focus "Example Domain"
-printf '%s\n' '<main><h1>Train times</h1><p>The last train leaves at 22:40.</p></main>' | pleb extract --find 'last train' --json
-```
-
-The second command should report `find_result.total_matches` of 1. To check for absence, change the query to `first train`. Only a true `find_result.certified_absent` confirms absence in the checked extraction scope. A missed excerpt or an incomplete page leaves the question open.
-
-Run `pleb status --json` to inspect `cronet_enabled` and renderer availability. For a JavaScript shell, see [optional CEF and CDP setup](README-FULL.md#transport-and-rendering). For a bot challenge, stop.
-
-### Optional agent setup
-
-`pleb setup` registers MCP (Claude Code, Codex, OpenCode, Gemini CLI, Cursor, and Claude Desktop; add `--profile core`, `--public-only`, or `--print-mcp-json`), installs the bundled skill and redirects Claude Code `WebFetch` and `WebSearch` by default. Use `pleb setup --hooks fallback` to intervene on errors, `pleb setup --hooks none` to skip hooks, `pleb setup --remove` to undo registration, or `pleb doctor` to verify end-to-end readiness.
+## Install
 
 ```bash
-# DuckDuckGo works without a key. To enable another provider, run
-pleb auth setup
-pleb auth import-env                                # sweep exported *_API_KEY / SEARXNG_URL into Keychain/vault without echoing secrets
+# Recommended: Homebrew (prebuilt Chromium 154 Cronet on Apple Silicon & Linux arm64/x86_64)
+brew install MeSH-Inc/tap/pleb
 
-# An installing agent can check `search_onboarding` in `pleb setup --json` and offer either choice
-pleb auth setup --providers brave,tavily --dialog   # secure-input dialog; the agent never sees the key
-pleb auth setup --decline                           # no keys; agents stop offering
+# Pure-Rust HTTP/1.1 + rustls from crates.io (no Chrome TLS)
+cargo install pleb --version '=1.0.0-rc.16' --locked
 ```
 
-See [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup) for prerequisites and verification. `pleb` never phones home for version checks. Upgrade explicitly via Homebrew (`brew upgrade pleb`), Cargo (`cargo install pleb --locked` for stable releases, specify `--version` for a candidate), or `git pull && cargo install --path . --features cronet --locked` (see [Upgrading](README-FULL.md#upgrading)).
+For verified release archives, source builds with Cronet, or the optional sandboxed CEF browser renderer for JavaScript-heavy sites, see [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup), [Distribution and Packaging](README-FULL.md#distribution-and-packaging), and [Optional CEF Renderer](README-FULL.md#optional-cef-renderer-v6-meta). `pleb` never phones home for updates; see [Upgrading](README-FULL.md#upgrading).
 
-`pleb mcp` exposes seven tools (`pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`) in a `tools/list` catalog under 12,288 bytes, or a compact three-tool surface (`pleb_fetch`, `pleb_search`, `pleb_status`) under 4,096 bytes with `pleb mcp --profile core`. All tools carry MCP annotations. `pleb_evidence` can modify or delete snapshots when granted write access.
+## Agent Setup
 
-For a question that needs a source passage, both CLI `pleb search` and MCP `pleb_search` accept `read_bytes` (`--read-bytes`), `outline` (`--outline`, defaulting to 2,000 B per hit), `focus` (`--focus`), and `no_links` (`--no-links`), plus comma-separated `site`, `exclude_site`, and `after` (`YYYY-MM-DD`). Send `{"query":"refund window v3.2","site":"example.org/manual","limit":2,"read_bytes":1600}` (or `pleb search --site example.org/manual -n 2 --read-bytes 1600 "refund window v3.2"`) to search and read up to two public pages in one call; failed hits preserve paid `search_snippet` fallback metadata. Check each passage against its URL, digest and edition. Omit `read_bytes`/`outline` for links and snippets.
+`pleb` works directly from the CLI with zero setup. To connect it to Claude Code, Codex, OpenCode, Gemini CLI, Cursor, or Claude Desktop:
 
-MCP sessions that negotiate `2025-06-18` or `2025-11-25` get each fact once: metadata JSON in the first text block, then one block per page. Link-only search and map return their data in `structuredContent` with `content: []`. See [structured MCP replies](README-FULL.md#structured-mcp-replies) for evidence fields and wire limits.
+```bash
+pleb setup          # register MCP server, bundled skill, and Claude Code WebFetch/WebSearch hooks
+pleb auth setup     # optional: add search API keys (or run pleb auth import-env)
+pleb doctor         # verify transport, MCP registration, and search readiness
+```
 
-Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown on stderr. Use `--source literal` for live HTML and UI gates. CLI JSON errors include a recovery `hint`. An ordinary HTTP 429 can report `rate_limited`. Stop and respect the site's retry interval. Active verification pages report `bot_challenge` and receive no retry.
+Pass `pleb setup --hooks fallback` to intercept Claude Code only when built-in fetch/search fails, `--hooks none` to skip hooks, `--profile core` for a compact 3-tool MCP surface (`pleb_fetch`, `pleb_search`, `pleb_status`), or `pleb setup --remove` to undo registration. Skip `pleb auth setup` to stay keyless on DuckDuckGo, or add `--dialog` to enter keys via a native password prompt so an agent never sees them.
 
 ## Quick Start
 
 ```bash
-# Fall back only when built-in WebFetch/WebSearch error (--hooks fallback), or inspect readiness and usage
-pleb setup --hooks fallback
-pleb doctor
-pleb status
-pleb stats
+# Search across configured providers (or DuckDuckGo) and read top public pages in one call
+pleb search "tokio spawn" --site docs.rs,rust-lang.org -n 3 --read-bytes 1600
+pleb search --mode exact "E0382 borrow checker"
+pleb search --provider federated "cronet tls fingerprint"
 
-# Fetch as clean Markdown (auto-escalates 403/JS shells to CEF/CDP; extracts HTML, PDF, JSON/NDJSON/CSV, feeds, and transcripts)
-pleb fetch https://example.com
-pleb fetch --render cronet --reveal tabs --focus "rate limit retry" https://docs.example.com/api
-pleb fetch --section "Page 2" https://example.com/spec.pdf
-
-# Extract offline HTML/PDF/JSON/CSV from Playwright or stdin, passively snapshot an open loopback CDP tab, or hand off domain-pinned storageState.json
-node dump-page.mjs | pleb extract --url https://docs.example.com/api --reveal tabs --focus "rate limits"
-pleb fetch --render cdp --cdp-url ws://127.0.0.1:9222/devtools/page/<id> --no-navigate
-pleb fetch --storage-state ./auth.json --cookie-domain app.example.com https://app.example.com/dashboard
-
-# Search across providers (or DuckDuckGo) and read top public pages in one call (or pipe URLs to batch fetch)
-pleb search --site docs.rs,rust-lang.org --after 2025-01-01 -n 3 --read-bytes 2000 "tokio spawn"
-pleb search --urls-only -n 5 "rust async runtime" | pleb fetch - --jsonl --concurrency 4
-
-# Generate an Ed25519 Web Bot Auth keypair and print public directory JSON
-pleb auth init-web-bot-auth --agent https://bot.example.com
+# Fetch clean Markdown, narrow long docs, or check exact phrases
+pleb fetch https://docs.example.com/api --focus "rate limit retry"
+pleb fetch https://docs.example.com/api --outline --json
+pleb fetch https://docs.example.com/api --section "#3" --max-bytes 8000
+pleb fetch https://example.com/spec.pdf --find "last train" --find "refund"
 
 # Crawl or map a site (respects robots.txt by default)
-pleb crawl https://docs.example.com --depth 2 --max-pages 10
+pleb crawl https://docs.example.com --focus "submit_job" --depth 1 --max-pages 5
+pleb map https://docs.example.com --focus "webhooks" -n 10
+
+# Inspect usage, budgets, cache hit rate, and runtime status offline
+pleb stats
+pleb auth budget
+pleb status
 ```
 
-**Find a primary source.** Start with `pleb search -n 3 "question"`. Add `--site docs.example.org/api` when you know the publisher and path. SearXNG applies that filter before counting results from its returned page. Check the selected page’s final URL, edition and supporting passage before citing.
-
-For a known site, try `pleb map https://docs.example.org --focus "submit_job v5.1" -n 3 --max-attempts 1`, then inspect the leading candidates. To read the seed and one linked page directly, use `pleb crawl https://docs.example.org --focus "submit_job v5.1" --depth 1 --max-pages 2 --max-attempts 2`. MCP accepts `focus` on both `pleb_map` and `pleb_crawl`.
-
-**When editions compete**, start with `pleb map URL --focus 'Refund window v3.2' -n 2 --max-attempts 1 --json` and inspect the leading candidates, or use `pleb crawl URL --focus 'Refund window v3.2' --depth 1 --max-pages 3 --max-attempts 3 --json`. Check each page’s heading, rule and exceptions together. If equally authoritative sources disagree, preserve both sources and report the difference.
-
-OpenAPI 3.x and Swagger 2.0 JSON render as operation sections with parameters, request bodies, response schemas, and an index. Use `--section "GET /pets"` to read one operation.
-
-Use `pleb schema [operation]` to print the Draft 2020-12 contracts for MCP inputs, CLI JSON and JSONL outputs, and errors offline.
-
-`--focus` selects relevant sections even on short pages and reports misses. Exact identifiers and contiguous phrases take priority. For exact whole-document phrase presence or absence checks, use `--find <QUERY>`, repeated for up to eight phrases in one read. Phrases are literal: write `--find price --find stock`, not `--find 'price|stock'`. Each phrase reports its own matches and `certified_absent`, which needs a complete extraction. A single matching section is expanded. Use `--resources manifest --metadata-only` for a plain resource listing. Raw downloads reject `--max-bytes`. Use `--raw -o <path>` to save the response intact.
-
-For a known term, start with `--focus 'connect_pool v2.4' --max-bytes 4000`. For unfamiliar documents, use `--outline --max-bytes 2000 --json`, then copy the selector inside `[#3]` into `--section '#3' --max-bytes 8192 --expect-sha256 DIGEST`. Take the digest from `acquired_sha256`. MCP uses `outline=true`, then `sections=["#3"]` and `expected_sha256` in a separate call. Remove focus before an outline, section or offset read.
-
-If a section is truncated before the passage you need, try a distinctive literal from the question. For example, make a separate request with `--find 'connect_pool'` and the same `--expect-sha256 DIGEST` (MCP `find` and `expected_sha256`). On `digest_mismatch`, discard the old section selectors. Fetch a fresh outline, choose the section again and pin its new `acquired_sha256`.
-
-A raw download can contain a login page. Before importing it as evidence, check the parsed response and compare the file's SHA-256 with the acquisition digest. A local import records the bytes you supplied, without independently authenticating their remote origin.
-
-`content_outcome` describes acquisition. On focused reads `focus_outcome` describes retrieval. For unquoted questions, ranking favors related statements over sections that only repeat or rephrase the question. `ranked` means relevant content was selected, `no_match` can return a prefix, and `missing_literal` warns that a requested identifier, version or double-quoted phrase was absent from the excerpt. Verify the printed edition, label and passage before citing it.
-
-**Compare sources under one budget.** Run `pleb fetch URL1 URL2 --focus 'method version error' --max-bytes 1600 --jsonl`. The cap applies to each URL. Count the whole response, including metadata, and reserve room for one follow-up. Keep the claim and its exception tied to the same source and method.
-
-For a public Markdown excerpt with `missing_literal`, `focus_section` can identify a unique heading for an omitted literal. Copy the selector exactly, including leading zeros. Reopen that row with `pleb fetch URL --section '#5' --expect-sha256 DIGEST --max-bytes 1800 --json`, substituting its selector and `acquired_sha256`. Keep the same scope and verify the final URL, section match and passage before citing. MCP takes per-item `focus` and `max_bytes` in `requests`, then a separate single-URL call with `sections` and `expected_sha256`. The hint triggers no requests. A missing hint does not establish absence.
-
-Plain single-URL `pleb fetch` defaults to 32 KiB (32,768 bytes) on stdout, including one URL on stdin and `--no-navigate`. Continue from `Next-Offset` with `--offset <N>`, set `--max-bytes <N>`, or use `--scope full`. This default excludes `--json`, `--jsonl`, `--raw`, `-o`, `--focus`, `--find`, `--section`, `--outline`, and `--metadata-only`. It does not apply to `pleb extract` or MCP. A page saved with `>` or piped to another command, as in `| grep`, arrives whole unless you set `--max-bytes`. Output captured by a program or appended with `>>` keeps the default.
-
-In a pipe, a cut page starts with a `[pleb: truncated, ...]` line and a failed read prints `[pleb: failed with exit code N: ...]`, so `| head` still shows the outcome. Pass `-q` for the page text alone.
-
-Multi-URL plain batches default to 32 KiB total on stdout (including headers) unless saved or piped the same way, and `--jsonl` batches default to a 32 KiB content budget (including JSON escaping) while still emitting one compact omitted record per remaining input after the budget is exhausted. Explicit `--scope full` disables this default. Explicit `--max-bytes` limits each URL separately. Fetch a truncated URL on its own to read more. Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries.
-
-Capture and import preview up to 50 units. List stored handles offline with `pleb evidence outline audit/ev_0123456789abcdef --offset 50 --limit 50`. Add `--json` for structured output.
-
-See [Command Reference](README-FULL.md#command-reference) for global flags, `pleb mcp`, `pleb hook claude-webfetch`, `pleb auth`, and batch formats.
-
-## Local Evidence Snapshots and Citations
-
-For a file you are authorized to save, run `pleb fetch URL --raw -o data.csv --expect-content-type text/csv --json`. Check the receipt’s `final_url` and use its `acquired_sha256` as `DIGEST`. Read offline with `pleb extract data.csv --expect-sha256 DIGEST --find 'Pine'` or [import the same bytes for citation](README-FULL.md#cite-a-saved-file).
-
-The CLI accepts `--expect-sha256` (alias `--expected-sha256`) on `fetch`, `extract`, `evidence capture` and `evidence import`. Plain `pleb evidence read --verify-blob` reports successful verification on stderr.
-
-`pleb evidence` stores explicitly captured or imported snapshots in local collections under `<state_dir>/evidence/` (`0o700` directories, `0o600` files). Ordinary fetch, extract, crawl, and map calls leave evidence untouched. Collections survive `pleb session clear`.
-
-```bash
-pleb evidence init audit
-pleb fetch 'https://example.com/' --save-evidence audit --outline
-pleb evidence capture audit 'https://example.com/'
-pleb evidence import audit './notes.md'
-pleb evidence read 'cite:audit/ev_0123456789abcdef#doc' --verify-blob
-pleb evidence search audit 'example domain'
-pleb evidence diff 'cite:audit/ev_0123456789abcdef#doc' 'cite:audit/ev_fedcba9876543210#doc'
-pleb evidence outline audit/ev_0123456789abcdef --limit 10 --json
-pleb evidence list audit
-pleb evidence verify audit
-pleb evidence delete audit ev_0123456789abcdef
-```
-
-Replace the sample snapshot IDs with IDs from capture, import, or list. Run `pleb schema evidence` for CLI and MCP contracts. Opt in to `pleb_evidence` access when initializing a collection. `--mcp-access` accepts `none` (default), `read-only`, or `read-write`. MCP capture requires an existing `read-write` collection. [Local Evidence Snapshots and Citations](README-FULL.md#local-evidence-snapshots-and-citations)
+Also built in: offline extraction from files or stdin (`pleb extract`), verifiable local snapshots (`pleb evidence`), batch JSONL streaming (`pleb fetch - --jsonl`), and offline Draft 2020-12 JSON schemas (`pleb schema [operation]`). See [Command Reference](README-FULL.md#command-reference).
 
 ## Benchmarks and Boundaries
 
-The recorded corpus benchmark (`cargo run --release --example corpus_benchmark`) covered `49` contracts. Across its `43` extractable fixtures, pleb reduced payload size by `70.2%` (`48,578` → `14,480` bytes) at `53.6 us` mean release latency (`20.11 MiB/s`). The benchmark also correctly classified all `6` challenge, login, and JavaScript-shell fixtures. [Benchmark example](examples/corpus_benchmark.rs)
+On the offline corpus benchmark (`cargo run --release --example corpus_benchmark`), `pleb` cuts extractable payload size by `70.2%` (`48,578` → `14,480` bytes across `43` fixtures) at `53.6 us` mean release latency (`20.11 MiB/s`) and classifies `6/6` challenge, login, and JS-shell gates. The full suite checks `211` contracts (`204` on-disk fixtures and `7` inline cases).
 
-The full corpus evaluation covers `211` contracts (`204` on-disk fixtures and `7` inline scorecard cases). Detected login and cookie walls stop with exit code `2` and no browser retry. [Fallback recovery checks](bench/task_eval/README.md#fallback-recovery) cover partially loaded pages and static controls. Active CAPTCHA and bot challenges fail fast with exit code `2`, a typed `block_reason`, and zero evasion scripts. [Corpus evaluation](tests/corpus_evaluation.rs) · [Benchmark methodology](README-FULL.md#benchmarks) · [Comparison with alternatives](README-FULL.md#comparison-with-alternatives)
+Login walls, cookie walls, and active CAPTCHA or bot challenges stop immediately with exit code `2`, a typed `block_reason`, and zero evasion scripts. See [tests/corpus_evaluation.rs](tests/corpus_evaluation.rs), [Benchmarks](README-FULL.md#benchmarks), and [Comparison with Alternatives](README-FULL.md#comparison-with-alternatives).
 
 ## Documentation
 
-- **Agent reference**: [skills/pleb/SKILL.md](skills/pleb/SKILL.md) (embedded in `pleb skill print`), [llms.txt](llms.txt), and [llms-full.txt](llms-full.txt)
-- **Stability, security, and upgrades**: [STABILITY.md](STABILITY.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), and [0.x to 1.0 Migration Guide](docs/32-migration-0x-to-1.0.md)
-- **Full human & integrator manual**: [README-FULL.md](README-FULL.md)
-  - [Transport and Rendering](README-FULL.md#transport-and-rendering) — Cronet, CEF `v6-meta`, remote CDP/Kitesurf, Web Bot Auth, and `daemon.sock`
-  - [Extraction and Source Negotiation](README-FULL.md#extraction-and-source-negotiation) — 5-stage cleanup, Markdown mirrors, RSS/Atom, transcripts, and YouTube
-  - [Resource Indexing and Staging](README-FULL.md#resource-indexing-and-staging) — zero-fetch `resources` cues and selective artifact staging
-  - [Search and Credentials](README-FULL.md#search-and-credentials) — multi-provider RRF search and `pleb auth` vault
-  - [Exit Codes and Error Envelopes](README-FULL.md#exit-codes-and-error-envelopes) and [JSON Output Schemas](README-FULL.md#json-output-schemas)
+- **Full manual**: [README-FULL.md](README-FULL.md) — [Search and Credentials](README-FULL.md#search-and-credentials), [Transport and Rendering](README-FULL.md#transport-and-rendering), [Extraction and Source Negotiation](README-FULL.md#extraction-and-source-negotiation), [Local Evidence Snapshots and Citations](README-FULL.md#local-evidence-snapshots-and-citations), [Command Reference](README-FULL.md#command-reference), and [Configuration and State Layout](README-FULL.md#configuration-and-state-layout)
+- **Agent references**: [skills/pleb/SKILL.md](skills/pleb/SKILL.md) (embedded in `pleb skill print`), [llms.txt](llms.txt), [llms-full.txt](llms-full.txt)
+- **Policies and releases**: [STABILITY.md](STABILITY.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), [0.x to 1.0 Migration Guide](docs/32-migration-0x-to-1.0.md)
 
 ## License
 
