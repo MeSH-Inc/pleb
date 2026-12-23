@@ -6,15 +6,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [1.0.0-rc.15] - 2026-12-22
+
+The fifteenth release candidate closes a security hole in public-only requests on networks with IPv6 and fixes pages that the browser renderer lost or got stuck on. Upgrading is recommended, above all if an agent uses public-only requests.
+
+**Upgrading from `1.0.0-rc.14`:** running MCP servers switch to the new binary by themselves. If you use the browser renderer, rebuild it once with `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`, because it needs the security fix too. From `1.0.0-rc.13` or older, also restart each app that uses pleb once.
+
+### Security
+
+- **A computer's own public address counts as local**: with IPv6, this computer and its neighbours usually have globally routable addresses, and pleb treated those as ordinary sites. A redirect to such an address was followed, and public-only MCP requests, crawl, map and evidence capture could read a service on this computer. These addresses now follow the same rules as private ones: you can still fetch one by typing it yourself, but a redirect from a public site to one is refused, and public-only requests refuse them, also when a host name leads there. This covers every address of this computer and other hosts on a directly attached subnet. The renderer has the same rule once rebuilt.
+
 ### Changed
 
 - **Faster extraction**: pages with many class names extract faster. Over 30 saved real pages the work falls by about 30%, and by half on the heaviest one. Output is unchanged.
 - **Faster start and local reads on macOS**: pleb no longer loads AppKit, and it no longer flushes the parent directory to disk each time it opens its state directory. The prebuilt binary now targets macOS 13.0, the documented minimum, and is not expected to start on macOS 11 or 12.
 - **Saved keys are flushed explicitly**: saving or removing a credential now flushes the state directory itself instead of relying on a later write.
-
-### Security
-
-- **A computer's own public address counts as local**: with IPv6, this computer and its neighbours usually have globally routable addresses, and pleb treated those as ordinary sites. A hostile site could redirect pleb to a service on this computer, and public-only MCP requests, crawl, map and evidence capture could read one. These addresses now follow the same rules as private ones: you can still fetch them by naming them yourself, but a public site cannot send pleb there, and public-only requests refuse them. This covers every address of this computer and other hosts on a directly attached subnet. The renderer has the same rule once rebuilt.
 
 ### Fixed
 
@@ -29,8 +35,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **A page stuck in its own script no longer breaks later renders** (renderer): such a page kept the browser busy until the daemon stopped. Now at most one render fails before pleb starts a new browser.
 - **Render time limits follow the clock** (renderer): long limits ran a few percent over, so pleb could kill the browser before it answered.
 - **The same PDF always gives the same text**: on a page with two page numbers at the bottom, pleb removed one of them at random as the running footer. It now removes the lowest.
-
-The renderer changes need a rebuilt renderer: run `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force`.
 
 ## [1.0.0-rc.14] - 2026-12-22
 
