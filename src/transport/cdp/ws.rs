@@ -6,10 +6,8 @@ use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
@@ -53,50 +51,7 @@ pub enum WsError {
     Closed,
 }
 
-pub enum MaybeTlsStream {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
-}
-
-impl AsyncRead for MaybeTlsStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            MaybeTlsStream::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            MaybeTlsStream::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for MaybeTlsStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            MaybeTlsStream::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-            MaybeTlsStream::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            MaybeTlsStream::Plain(stream) => Pin::new(stream).poll_flush(cx),
-            MaybeTlsStream::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            MaybeTlsStream::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            MaybeTlsStream::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
-        }
-    }
-}
+pub use super::super::http1::MaybeTlsStream;
 
 pub struct WsStream<S> {
     stream: S,
@@ -131,27 +86,7 @@ pub fn validate_header_value(value: &str) -> bool {
 }
 
 fn validate_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
+    super::super::http1::header::is_valid_header_name(name.as_bytes())
 }
 
 fn compute_accept_key(ws_key: &str) -> String {
@@ -162,20 +97,16 @@ fn compute_accept_key(ws_key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(digest.as_ref())
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|pos| pos + 4)
-}
-
 async fn read_http_headers<S: AsyncRead + Unpin>(
     stream: &mut S,
 ) -> Result<(Vec<u8>, usize), WsError> {
     let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 4096];
+    let mut scanned = 0usize;
     loop {
-        if let Some(end) = find_header_end(&buf) {
-            return Ok((buf, end));
+        if let Some(pos) =
+            super::super::http1::find_delim_incremental(&buf, b"\r\n\r\n", &mut scanned)
+        {
+            return Ok((buf, pos + 4));
         }
         if buf.len() >= MAX_HANDSHAKE_HEADER_BYTES {
             return Err(WsError::Protocol(
@@ -183,14 +114,21 @@ async fn read_http_headers<S: AsyncRead + Unpin>(
             ));
         }
         let remaining = MAX_HANDSHAKE_HEADER_BYTES - buf.len();
-        let to_read = remaining.min(tmp.len());
-        let n = stream.read(&mut tmp[..to_read]).await?;
+        let to_read = remaining.min(4096);
+        buf.reserve(to_read);
+        let mut read_buf = ReadBuf::uninit(&mut buf.spare_capacity_mut()[..to_read]);
+        let n = std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_read(cx, &mut read_buf))
+            .await
+            .map(|()| read_buf.filled().len())?;
         if n == 0 {
             return Err(WsError::Protocol(
                 "unexpected EOF during WebSocket HTTP handshake".into(),
             ));
         }
-        buf.extend_from_slice(&tmp[..n]);
+        // SAFETY: `read_buf.filled()` initialized exactly `n` bytes in `buf`'s spare capacity.
+        unsafe {
+            buf.set_len(buf.len() + n);
+        }
     }
 }
 

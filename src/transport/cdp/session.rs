@@ -66,7 +66,7 @@ struct SessionEventState {
     document_generation: u64,
     load_fired: bool,
     terminal_error: Option<TransportError>,
-    blocked_interception_ids: HashSet<String>,
+    blocked_any_interception: bool,
     xhr_get_requests: HashSet<String>,
     captured_datasets: Vec<CapturedDataset>,
 }
@@ -100,6 +100,28 @@ pub(super) struct RpcHeader {
 pub(super) struct RpcEnvelope<R> {
     pub(super) result: Option<R>,
     pub(super) error: Option<RpcError>,
+}
+
+pub(super) fn decode_rpc_envelope<R: for<'de> Deserialize<'de>>(
+    method: &str,
+    text: &str,
+) -> Result<RpcCallOutcome<R>> {
+    let envelope: RpcEnvelope<R> = serde_json::from_str(text).map_err(|e| {
+        cdp_err(
+            TransportErrorKind::ProtocolMismatch,
+            format!("malformed CDP reply for {method}: {e}"),
+        )
+    })?;
+    if let Some(rpc_err) = envelope.error {
+        return Ok(RpcCallOutcome::RpcErr(rpc_err));
+    }
+    let result = envelope.result.ok_or_else(|| {
+        cdp_err(
+            TransportErrorKind::ProtocolMismatch,
+            format!("CDP reply for {method} missing result payload"),
+        )
+    })?;
+    Ok(RpcCallOutcome::Ok(result))
 }
 
 #[derive(Deserialize)]
@@ -475,7 +497,7 @@ impl CdpSession {
             Ok(Ok(())) => Ok(()),
             Ok(Err(ws_err)) => {
                 self.ws_broken = true;
-                Err(map_ws_error(ws_err, self.initial_target_url.as_str()))
+                Err(map_ws_error(ws_err))
             }
             Err(_) => Err(cdp_err(
                 TransportErrorKind::Timeout,
@@ -520,22 +542,7 @@ impl CdpSession {
             return Err(anyhow::Error::new(err));
         }
         let text = self.read_until_reply(id, self.deadline).await?;
-        let envelope: RpcEnvelope<R> = serde_json::from_str(&text).map_err(|e| {
-            cdp_err(
-                TransportErrorKind::ProtocolMismatch,
-                format!("malformed CDP reply for {method}: {e}"),
-            )
-        })?;
-        if let Some(rpc_err) = envelope.error {
-            return Ok(RpcCallOutcome::RpcErr(rpc_err));
-        }
-        let result = envelope.result.ok_or_else(|| {
-            cdp_err(
-                TransportErrorKind::ProtocolMismatch,
-                format!("CDP reply for {method} missing result payload"),
-            )
-        })?;
-        Ok(RpcCallOutcome::Ok(result))
+        decode_rpc_envelope(method, &text)
     }
 
     async fn call_required<P: Serialize, R: for<'de> Deserialize<'de>>(
@@ -582,7 +589,7 @@ impl CdpSession {
             }
             Ok(Err(ws_err)) => {
                 self.ws_broken = true;
-                Err(map_ws_error(ws_err, self.initial_target_url.as_str()))
+                Err(map_ws_error(ws_err))
             }
             Ok(Ok(None)) => {
                 self.ws_broken = true;
@@ -734,7 +741,7 @@ impl CdpSession {
                         return Ok(None);
                     }
                     if awaited_id == Some(msg_id) {
-                        return Ok(Some(raw.to_string()));
+                        return Ok(Some(text));
                     }
                     return Ok(None);
                 }
@@ -1007,9 +1014,7 @@ impl CdpSession {
                         .await?;
                     }
                     Err(err) => {
-                        self.state
-                            .blocked_interception_ids
-                            .insert(params.request_id.clone());
+                        self.state.blocked_any_interception = true;
                         self.send_tracked_cmd(
                             "Fetch.failRequest",
                             serde_json::json!({
@@ -1031,10 +1036,11 @@ impl CdpSession {
                 let Some(params) = parse_event_params::<RequestWillBeSentParams>(raw) else {
                     return Ok(());
                 };
-                if params
-                    .resource_type
-                    .as_deref()
-                    .is_some_and(|rt| rt == "XHR" || rt == "Fetch")
+                if self.auth_seed.is_none()
+                    && params
+                        .resource_type
+                        .as_deref()
+                        .is_some_and(|rt| rt == "XHR" || rt == "Fetch")
                     && params
                         .request
                         .method
@@ -1200,7 +1206,7 @@ impl CdpSession {
                     && self.state.terminal_error.is_none()
                 {
                     let kind = if params.error_text == "net::ERR_BLOCKED_BY_CLIENT"
-                        && !self.state.blocked_interception_ids.is_empty()
+                        && self.state.blocked_any_interception
                     {
                         TransportErrorKind::RedirectBlocked
                     } else {
@@ -1481,7 +1487,7 @@ impl CdpSession {
                 || err_text == "net::ERR_BLOCKED_BY_RESPONSE"
                 || err_text == "net::ERR_ACCESS_DENIED"
             {
-                if !self.state.blocked_interception_ids.is_empty() {
+                if self.state.blocked_any_interception {
                     TransportErrorKind::RedirectBlocked
                 } else {
                     TransportErrorKind::LoadError

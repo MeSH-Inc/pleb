@@ -126,55 +126,6 @@ static char* pleb_strdup(const char* s) {
     return copy;
 }
 
-// Reads one line up to `max_bytes`. Returns 1 if a line was read (or exceeded
-// `max_bytes`, setting *out_too_long = 1 and consuming through '\n'), 0 on EOF.
-__attribute__((unused)) static int pleb_read_line(FILE* in, char** out_buf, size_t max_bytes, int* out_too_long) {
-    *out_buf = NULL;
-    *out_too_long = 0;
-
-    size_t cap = 512;
-    size_t len = 0;
-    char* buf = (char*)malloc(cap);
-    if (!buf) return 0;
-
-    int ch;
-    while ((ch = fgetc(in)) != EOF) {
-        if (ch == '\n') {
-            break;
-        }
-        if (len >= max_bytes) {
-            *out_too_long = 1;
-            while ((ch = fgetc(in)) != EOF && ch != '\n') {}
-            free(buf);
-            return 1;
-        }
-        if (len + 2 > cap) {
-            size_t next_cap = cap * 2;
-            if (next_cap > max_bytes + 1) next_cap = max_bytes + 1;
-            char* grown = (char*)realloc(buf, next_cap);
-            if (!grown) {
-                free(buf);
-                return 0;
-            }
-            buf = grown;
-            cap = next_cap;
-        }
-        buf[len++] = (char)ch;
-    }
-
-    if (ch == EOF && len == 0) {
-        free(buf);
-        return 0;
-    }
-
-    while (len > 0 && buf[len - 1] == '\r') {
-        len--;
-    }
-    buf[len] = '\0';
-    *out_buf = buf;
-    return 1;
-}
-
 static const char* pleb_skip_ws(const char* p) {
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
         p++;
@@ -510,7 +461,7 @@ static void pleb_write_json_escaped(FILE* out, const char* s) {
     fputc('"', out);
 }
 
-static void pleb_write_ready_detailed(
+__attribute__((unused)) static void pleb_write_ready_detailed(
     FILE* out,
     int ok,
     const PlebSandboxStatus* sandbox,
@@ -548,16 +499,6 @@ static void pleb_write_ready_detailed(
     }
     fputs("}\n", out);
     fflush(out);
-}
-
-__attribute__((unused)) static void pleb_write_ready(FILE* out, int ok, const char* error) {
-    pleb_write_ready_detailed(
-        out,
-        ok,
-        NULL,
-        error,
-        ok ? NULL : "renderer_startup_failed"
-    );
 }
 
 static void pleb_write_response_ext(
@@ -977,6 +918,27 @@ static void pleb_wait_grace_or_escalate(int stop_read_fd, int grace_ms) {
     _exit(1);
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+static int pleb_poll_parent_fallback(int stop_fd, pid_t watched_ppid) {
+    struct pollfd spfd;
+    spfd.fd = stop_fd;
+    spfd.events = POLLIN;
+    for (;;) {
+        if (getppid() != watched_ppid || (kill(watched_ppid, 0) != 0 && errno == ESRCH)) {
+            return 1;
+        }
+        spfd.revents = 0;
+        int rc = poll(&spfd, 1, 100);
+        if (rc > 0) {
+            return 0;
+        }
+        if (rc < 0 && errno != EINTR) {
+            return 0;
+        }
+    }
+}
+#endif
+
 static void* pleb_parent_watcher_main(void* arg) {
     (void)arg;
     int stop_fd = g_pleb_watcher_stop_pipe[0];
@@ -1011,23 +973,7 @@ static void* pleb_parent_watcher_main(void* arg) {
     } else if (pleb_parent_is_dead()) {
         parent_died = 1;
     } else {
-        struct pollfd spfd;
-        spfd.fd = stop_fd;
-        spfd.events = POLLIN;
-        for (;;) {
-            if (getppid() != watched_ppid || (kill(watched_ppid, 0) != 0 && errno == ESRCH)) {
-                parent_died = 1;
-                break;
-            }
-            spfd.revents = 0;
-            int rc = poll(&spfd, 1, 100);
-            if (rc > 0) {
-                break;
-            }
-            if (rc < 0 && errno != EINTR) {
-                break;
-            }
-        }
+        parent_died = pleb_poll_parent_fallback(stop_fd, watched_ppid);
     }
 #elif defined(__linux__)
     if (watch_fd >= 0) {
@@ -1058,23 +1004,7 @@ static void* pleb_parent_watcher_main(void* arg) {
     } else if (pleb_parent_is_dead()) {
         parent_died = 1;
     } else {
-        struct pollfd spfd;
-        spfd.fd = stop_fd;
-        spfd.events = POLLIN;
-        for (;;) {
-            if (getppid() != watched_ppid || (kill(watched_ppid, 0) != 0 && errno == ESRCH)) {
-                parent_died = 1;
-                break;
-            }
-            spfd.revents = 0;
-            int rc = poll(&spfd, 1, 100);
-            if (rc > 0) {
-                break;
-            }
-            if (rc < 0 && errno != EINTR) {
-                break;
-            }
-        }
+        parent_died = pleb_poll_parent_fallback(stop_fd, watched_ppid);
     }
 #else
     (void)watch_fd;

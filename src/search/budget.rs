@@ -748,7 +748,7 @@ async fn request_usage(
             NoResponse(format!(
                 "{} usage request failed: {}",
                 provider.as_str(),
-                err.without_url()
+                err
             ))
         })?;
     let status = resp.status().as_u16();

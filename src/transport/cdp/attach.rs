@@ -5,9 +5,9 @@ use tokio::time::Instant;
 use url::Url;
 
 use super::session::{
-    EmptyReply, FrameNavigatedParams, FrameStartedLoadingParams, FrameTreeFrame, FrameTreeReply,
-    GetDocumentReply, NavigatedWithinDocumentParams, OuterHtmlReply, QuerySelectorReply,
-    RpcCallOutcome, RpcEnvelope, RpcHeader, RpcRequest,
+    decode_rpc_envelope, EmptyReply, FrameNavigatedParams, FrameStartedLoadingParams,
+    FrameTreeFrame, FrameTreeReply, GetDocumentReply, NavigatedWithinDocumentParams,
+    OuterHtmlReply, QuerySelectorReply, RpcCallOutcome, RpcHeader, RpcRequest,
 };
 use super::ws::{MaybeTlsStream, WsMessage, WsStream};
 use super::{
@@ -41,8 +41,7 @@ pub(super) struct PassiveAttachSession {
     unsolicited_event_bytes: usize,
     ws_broken: bool,
     binding: Option<AttachedDocumentBinding>,
-    document_invalidated: bool,
-    invalidation_reason: Option<String>,
+    invalidation_reason: Option<&'static str>,
 }
 
 impl PassiveAttachSession {
@@ -66,7 +65,6 @@ impl PassiveAttachSession {
             unsolicited_event_bytes: 0,
             ws_broken: false,
             binding: None,
-            document_invalidated: false,
             invalidation_reason: None,
         }
     }
@@ -120,7 +118,7 @@ impl PassiveAttachSession {
             Ok(Ok(())) => {}
             Ok(Err(ws_err)) => {
                 self.ws_broken = true;
-                return Err(map_ws_error(ws_err, "attached-cdp-page"));
+                return Err(map_ws_error(ws_err));
             }
             Err(_) => {
                 return Err(cdp_err(
@@ -131,22 +129,7 @@ impl PassiveAttachSession {
         }
 
         let text = self.read_until_reply(id, self.deadline).await?;
-        let envelope: RpcEnvelope<R> = serde_json::from_str(&text).map_err(|e| {
-            cdp_err(
-                TransportErrorKind::ProtocolMismatch,
-                format!("malformed CDP reply for {method}: {e}"),
-            )
-        })?;
-        if let Some(rpc_err) = envelope.error {
-            return Ok(RpcCallOutcome::RpcErr(rpc_err));
-        }
-        let result = envelope.result.ok_or_else(|| {
-            cdp_err(
-                TransportErrorKind::ProtocolMismatch,
-                format!("CDP reply for {method} missing result payload"),
-            )
-        })?;
-        Ok(RpcCallOutcome::Ok(result))
+        decode_rpc_envelope(method, &text)
     }
 
     async fn call_required<P: Serialize, R: for<'de> Deserialize<'de>>(
@@ -183,21 +166,15 @@ impl PassiveAttachSession {
         }
     }
 
-    fn invalidate(&mut self, reason: impl Into<String>) {
-        if !self.document_invalidated {
-            self.document_invalidated = true;
-            self.invalidation_reason = Some(reason.into());
+    fn invalidate(&mut self, reason: &'static str) {
+        if self.invalidation_reason.is_none() {
+            self.invalidation_reason = Some(reason);
         }
     }
 
     fn check_not_invalidated(&self) -> Result<()> {
-        if self.document_invalidated {
-            return Err(cdp_err(
-                TransportErrorKind::LoadError,
-                self.invalidation_reason
-                    .as_deref()
-                    .unwrap_or("attached CDP page navigated during capture"),
-            ));
+        if let Some(reason) = self.invalidation_reason {
+            return Err(cdp_err(TransportErrorKind::LoadError, reason));
         }
         Ok(())
     }
@@ -258,7 +235,7 @@ impl PassiveAttachSession {
             Ok(Ok(Some(msg))) => self.process_ws_message(msg, awaited_id),
             Ok(Err(ws_err)) => {
                 self.ws_broken = true;
-                Err(map_ws_error(ws_err, "attached-cdp-page"))
+                Err(map_ws_error(ws_err))
             }
             Ok(Ok(None)) => {
                 self.ws_broken = true;
@@ -287,8 +264,7 @@ impl PassiveAttachSession {
     ) -> Result<Option<String>> {
         match msg {
             WsMessage::Text(text) => {
-                let raw = text.as_str();
-                let header: RpcHeader = serde_json::from_str(raw).map_err(|e| {
+                let header: RpcHeader = serde_json::from_str(&text).map_err(|e| {
                     cdp_err(
                         TransportErrorKind::ProtocolMismatch,
                         format!("malformed JSON from CDP endpoint: {e}"),
@@ -297,11 +273,12 @@ impl PassiveAttachSession {
 
                 if let Some(msg_id) = header.id {
                     if awaited_id == Some(msg_id) {
-                        return Ok(Some(raw.to_string()));
+                        return Ok(Some(text));
                     }
                     return Ok(None);
                 }
 
+                let raw = text.as_str();
                 self.account_unsolicited(raw.len())?;
 
                 if let Some(method) = header.method.as_deref() {

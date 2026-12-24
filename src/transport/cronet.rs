@@ -132,18 +132,6 @@ fn cancel_active_request(active_request: &Arc<(Mutex<ActiveRequestInner>, Condva
     }
 }
 
-pub struct CronetResponse {
-    pub status_code: u16,
-    pub final_url: String,
-    pub content_type: Option<String>,
-    pub link_header: Option<String>,
-    pub location_header: Option<String>,
-    pub set_cookies: Vec<String>,
-    pub diagnostics: super::DiagnosticHeaders,
-    pub cache_evidence: super::HttpCacheEvidence,
-    pub body: Vec<u8>,
-}
-
 struct SendRunnable(ffi::Cronet_RunnablePtr);
 unsafe impl Send for SendRunnable {}
 
@@ -180,7 +168,7 @@ impl Engine {
         experimental_options: Option<&CStr>,
     ) -> Result<Self> {
         let sp = if let Some(path) = storage_path {
-            crate::context::ensure_private_dir(path)?;
+            crate::fs_private::ensure_private_dir(path)?;
             Some(CString::new(path.to_string_lossy().as_ref())?)
         } else {
             None
@@ -255,7 +243,7 @@ impl Engine {
         headers: &[(&str, String)],
         timeout: Duration,
         max_body_bytes: usize,
-    ) -> Result<CronetResponse> {
+    ) -> Result<super::HttpResponse> {
         self.get_with_redirects(url, headers, timeout, max_body_bytes, false)
             .await
     }
@@ -268,7 +256,7 @@ impl Engine {
         timeout: Duration,
         max_body_bytes: usize,
         disable_redirects: bool,
-    ) -> Result<CronetResponse> {
+    ) -> Result<super::HttpResponse> {
         self.get_with_redirects_and_pdf_limit(
             url,
             headers,
@@ -293,7 +281,7 @@ impl Engine {
         disable_redirects: bool,
         require_public_capture_headers: bool,
         named_host: Option<&str>,
-    ) -> Result<CronetResponse> {
+    ) -> Result<super::HttpResponse> {
         let deadline = tokio::time::Instant::now() + timeout;
         let parsed = url::Url::parse(url)?;
         let named_host = named_host
@@ -370,7 +358,7 @@ impl Engine {
                         .downcast_ref::<TransportError>()
                         .is_some_and(|te| te.retryable);
                     if attempt == 0 && retryable && remaining_after >= Duration::from_millis(250) {
-                        let safe_origin = crate::fetch::sanitize_diagnostic_origin(url);
+                        let safe_origin = crate::auth::sanitize_diagnostic_origin(url);
                         let kind = super::transport_error_kind(&err);
                         crate::log::debug!(
                             "retrying transient Cronet error once origin={safe_origin} kind={kind:?}"
@@ -401,7 +389,7 @@ impl Engine {
         disable_redirects: bool,
         require_public_capture_headers: bool,
         first_refusal: Arc<Mutex<Option<PublicCaptureDisallowedError>>>,
-        tx: oneshot::Sender<Result<CronetResponse>>,
+        tx: oneshot::Sender<Result<super::HttpResponse>>,
         active_request: Arc<(Mutex<ActiveRequestInner>, Condvar)>,
         named_host: &str,
         deadline: tokio::time::Instant,
@@ -658,7 +646,7 @@ struct RequestState {
     status_code: AtomicI32,
     final_url: Mutex<String>,
     headers: Mutex<ParsedCronetHeaders>,
-    sender: Mutex<Option<oneshot::Sender<Result<CronetResponse>>>>,
+    sender: Mutex<Option<oneshot::Sender<Result<super::HttpResponse>>>>,
     request: Mutex<ffi::Cronet_UrlRequestPtr>,
     callback: Mutex<ffi::Cronet_UrlRequestCallbackPtr>,
     active_request: Arc<(Mutex<ActiveRequestInner>, Condvar)>,
@@ -676,9 +664,9 @@ struct ParsedCronetHeaders {
 }
 
 impl ParsedCronetHeaders {
-    fn into_response(self, status_code: u16, final_url: String, body: Vec<u8>) -> CronetResponse {
-        CronetResponse {
-            status_code,
+    fn into_response(self, status: u16, final_url: String, body: Vec<u8>) -> super::HttpResponse {
+        super::HttpResponse {
+            status,
             final_url,
             content_type: self.content_type,
             link_header: self.link_header,
@@ -711,12 +699,16 @@ unsafe fn parse_cronet_response_headers(
         let name_ptr = ffi::Cronet_HttpHeader_name_get(header);
         let value_ptr = ffi::Cronet_HttpHeader_value_get(header);
         if !name_ptr.is_null() && !value_ptr.is_null() {
-            let name_raw = CStr::from_ptr(name_ptr).to_str();
-            let value_raw = CStr::from_ptr(value_ptr).to_str();
-            match (name_raw, value_raw) {
+            let name_c = CStr::from_ptr(name_ptr);
+            let value_c = CStr::from_ptr(value_ptr);
+            let (name_cow, value_cow) = match (name_c.to_str(), value_c.to_str()) {
                 (Ok(name), Ok(value)) => {
                     parsed.diagnostics.capture_header(name, value);
                     parsed.cache_evidence.capture_header(name, value);
+                    (
+                        std::borrow::Cow::Borrowed(name),
+                        std::borrow::Cow::Borrowed(value),
+                    )
                 }
                 (Ok(name), Err(_)) => {
                     if crate::transport::is_cache_policy_header_name(name)
@@ -724,34 +716,35 @@ unsafe fn parse_cronet_response_headers(
                     {
                         parsed.cache_evidence.cache_evidence_complete = false;
                     }
-                    let value = CStr::from_ptr(value_ptr).to_string_lossy();
+                    let value = value_c.to_string_lossy();
                     parsed.diagnostics.capture_header(name, &value);
                     if name.eq_ignore_ascii_case("set-cookie") {
                         parsed.cache_evidence.had_set_cookie_any_hop = true;
                     }
+                    (std::borrow::Cow::Borrowed(name), value)
                 }
                 (Err(_), _) => {
                     parsed.cache_evidence.cache_evidence_complete = false;
+                    (name_c.to_string_lossy(), value_c.to_string_lossy())
                 }
-            }
-            let name = CStr::from_ptr(name_ptr).to_string_lossy();
-            let value = CStr::from_ptr(value_ptr).to_string_lossy();
+            };
+            let name = name_cow.as_ref();
             if name.eq_ignore_ascii_case("content-type") && parsed.content_type.is_none() {
-                parsed.content_type = Some(value.into_owned());
+                parsed.content_type = Some(value_cow.into_owned());
             } else if name.eq_ignore_ascii_case("link") {
-                if !value.is_empty() {
-                    link_values.push(value.into_owned());
+                if !value_cow.is_empty() {
+                    link_values.push(value_cow.into_owned());
                 }
             } else if name.eq_ignore_ascii_case("set-cookie") {
-                if !value.is_empty() {
-                    parsed.set_cookies.push(value.into_owned());
+                if !value_cow.is_empty() {
+                    parsed.set_cookies.push(value_cow.into_owned());
                 }
             } else if capture_location
                 && name.eq_ignore_ascii_case("location")
                 && parsed.location_header.is_none()
-                && !value.is_empty()
+                && !value_cow.is_empty()
             {
-                parsed.location_header = Some(value.into_owned());
+                parsed.location_header = Some(value_cow.into_owned());
             }
         }
     }
@@ -769,7 +762,7 @@ unsafe fn with_state<R>(
     f(state)
 }
 
-fn complete(state: &RequestState, result: Result<CronetResponse>) {
+fn complete(state: &RequestState, result: Result<super::HttpResponse>) {
     if let Some(tx) = lock_unpoisoned(&state.sender).take() {
         let _ = tx.send(result);
     }
@@ -1375,8 +1368,7 @@ mod tests {
         let err_large = engine
             .get(&format!("{base}/large"), &[], Duration::from_secs(5), 1024)
             .await
-            .err()
-            .expect("64 KiB payload should exceed 1024 byte limit");
+            .expect_err("64 KiB payload should exceed 1024 byte limit");
         assert!(
             err_large.is::<crate::transport::ResponseTooLargeError>(),
             "expected ResponseTooLargeError, got: {err_large}"
@@ -1390,8 +1382,7 @@ mod tests {
                 65536,
             )
             .await
-            .err()
-            .expect("slow endpoint should time out");
+            .expect_err("slow endpoint should time out");
         let slow_te = err_slow
             .downcast_ref::<TransportError>()
             .expect("slow endpoint error must be a structured TransportError");
@@ -1406,7 +1397,7 @@ mod tests {
             )
             .await
             .expect("same-host local redirect should succeed");
-        assert_eq!(ok_redir.status_code, 200);
+        assert_eq!(ok_redir.status, 200);
         assert_eq!(ok_redir.body, b"redirect ok");
 
         for path in ["/redir-imds", "/redir-localhost"] {
@@ -1430,7 +1421,7 @@ mod tests {
             )
             .await
             .expect("transient connection drop should recover on 1x retry");
-        assert_eq!(recovered.status_code, 200);
+        assert_eq!(recovered.status, 200);
         assert_eq!(recovered.body, b"recovered after drop");
 
         let err_drop = engine
@@ -1441,8 +1432,7 @@ mod tests {
                 65536,
             )
             .await
-            .err()
-            .expect("persistent drop should fail with TransportError");
+            .expect_err("persistent drop should fail with TransportError");
         let drop_te = err_drop
             .downcast_ref::<TransportError>()
             .expect("persistent drop must return TransportError");
@@ -1605,8 +1595,7 @@ mod tests {
                     true,
                 )
                 .await
-                .err()
-                .expect("slow request must time out");
+                .expect_err("slow request must time out");
             assert_eq!(
                 err.downcast_ref::<TransportError>().unwrap().kind,
                 TransportErrorKind::Timeout
@@ -1739,7 +1728,7 @@ mod tests {
             )
             .await
             .expect("429 + no-store must defer public capture refusal for body inspection");
-        assert_eq!(resp_429.status_code, 429);
+        assert_eq!(resp_429.status, 429);
         assert!(String::from_utf8_lossy(&resp_429.body).contains("Verify you are human"));
         assert_eq!(
             resp_429.cache_evidence.first_refusal,
@@ -1759,8 +1748,7 @@ mod tests {
                 None,
             )
             .await
-            .err()
-            .expect("200 + no-store must cancel immediately");
+            .expect_err("200 + no-store must cancel immediately");
         assert!(err_200.is::<PublicCaptureDisallowedError>());
 
         // 3. Intermediate redirect hop with oversized Cache-Control preserves cache_evidence_complete=false.
@@ -1774,7 +1762,7 @@ mod tests {
             )
             .await
             .expect("redirect must succeed");
-        assert_eq!(resp_redir.status_code, 200);
+        assert_eq!(resp_redir.status, 200);
         assert!(!resp_redir.cache_evidence.cache_evidence_complete);
 
         drop(eng);

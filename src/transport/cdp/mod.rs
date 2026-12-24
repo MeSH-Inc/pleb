@@ -648,7 +648,7 @@ fn parse_event_params<T: for<'de> Deserialize<'de>>(raw: &str) -> Option<T> {
         .and_then(|ev| ev.params)
 }
 
-fn map_connect_io_or_transport(err: anyhow::Error, _url: &str) -> anyhow::Error {
+fn map_connect_io_or_transport(err: anyhow::Error) -> anyhow::Error {
     if err.is::<TransportError>() {
         return err;
     }
@@ -658,12 +658,12 @@ fn map_connect_io_or_transport(err: anyhow::Error, _url: &str) -> anyhow::Error 
     )
 }
 
-fn map_ws_or_transport_error(err: anyhow::Error, url: &str) -> anyhow::Error {
+fn map_ws_or_transport_error(err: anyhow::Error) -> anyhow::Error {
     if err.is::<TransportError>() {
         return err;
     }
     match err.downcast::<WsError>() {
-        Ok(ws_err) => map_ws_error(ws_err, url),
+        Ok(ws_err) => map_ws_error(ws_err),
         Err(other) => cdp_err(
             TransportErrorKind::Network,
             format!("CDP WebSocket error: {other}"),
@@ -671,7 +671,7 @@ fn map_ws_or_transport_error(err: anyhow::Error, url: &str) -> anyhow::Error {
     }
 }
 
-fn map_ws_error(err: WsError, _url: &str) -> anyhow::Error {
+fn map_ws_error(err: WsError) -> anyhow::Error {
     match err {
         WsError::HttpStatus(status) => cdp_err(
             TransportErrorKind::Network,
@@ -880,10 +880,7 @@ mod tests {
 
     #[test]
     fn non_101_http_upgrade_error_omits_headers_and_body() {
-        let mapped = map_ws_error(
-            WsError::HttpStatus(403),
-            "https://example.com?token=secret-query",
-        );
+        let mapped = map_ws_error(WsError::HttpStatus(403));
         assert_eq!(
             transport_error_kind(&mapped),
             Some(TransportErrorKind::Network)

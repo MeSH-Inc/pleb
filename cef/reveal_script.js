@@ -392,16 +392,16 @@ async function __plebRevealAndScroll(cfg) {
   }
 
   function snapshotVisibleTabpanels(scopeRoot) {
-    var map = [];
+    var set = new Set();
     var root = scopeRoot || document.body || document.documentElement;
-    if (!root || !root.querySelectorAll) return map;
+    if (!root || !root.querySelectorAll) return set;
     var panels = root.querySelectorAll('[role="tabpanel"]');
     for (var i = 0; i < panels.length; i++) {
       if (isVisibleControl(panels[i])) {
-        map.push(panels[i].outerHTML || "");
+        set.add(panels[i].outerHTML || "");
       }
     }
-    return map;
+    return set;
   }
 
   function findTablistScope(tl) {
@@ -463,12 +463,12 @@ async function __plebRevealAndScroll(cfg) {
   }
 
   function snapshotSiblingBranches(root, headerBranch) {
-    var outHtmls = [];
+    var outHtmls = new Set();
     if (!root || !root.children) return outHtmls;
     for (var i = 0; i < root.children.length; i++) {
       var ch = root.children[i];
       if (ch === headerBranch || isElementHidden(ch)) continue;
-      outHtmls.push(ch.outerHTML || "");
+      outHtmls.add(ch.outerHTML || "");
     }
     return outHtmls;
   }
@@ -505,7 +505,7 @@ async function __plebRevealAndScroll(cfg) {
         var sib = root.children[j];
         if (sib === headerBranch || isElementHidden(sib)) continue;
         var html = sib.outerHTML || "";
-        if (beforeSibs.indexOf(html) < 0 && extractVisibleText(sib, 32).length > 0) {
+        if (!beforeSibs.has(html) && extractVisibleText(sib, 32).length > 0) {
           return sib;
         }
       }
@@ -520,7 +520,7 @@ async function __plebRevealAndScroll(cfg) {
     for (var i = 0; i < panels.length; i++) {
       if (!isVisibleControl(panels[i])) continue;
       var html = panels[i].outerHTML || "";
-      if (prevHtmls.indexOf(html) < 0) return panels[i];
+      if (!prevHtmls.has(html)) return panels[i];
     }
     for (var j = 0; j < panels.length; j++) {
       if (isVisibleControl(panels[j])) return panels[j];
@@ -591,8 +591,9 @@ async function __plebRevealAndScroll(cfg) {
       if (activeTab) {
         var activePanel = resolveTabPanelEl(activeTab, scopeRoot);
         var activeLabel = extractVisibleText(activeTab, 64);
-        if (activePanel && activePanel.outerHTML && activeLabel) {
-          recordPanel("tab", activeLabel, tlMeta, activePanel.outerHTML);
+        var activeHtml = activePanel ? activePanel.outerHTML : "";
+        if (activeHtml && activeLabel) {
+          recordPanel("tab", activeLabel, tlMeta, activeHtml);
         }
       }
 
@@ -652,8 +653,11 @@ async function __plebRevealAndScroll(cfg) {
             ? findChangedVisibleTabpanel(scopeRoot, beforeHtmls)
             : findChangedWidgetPanel(scopeInfo, mutatedEls, beforeHtmls);
         }
-        if (revealedEl && revealedEl.outerHTML && !isElementHidden(revealedEl)) {
-          recordPanel("tab", label, tlMeta, revealedEl.outerHTML);
+        if (revealedEl && !isElementHidden(revealedEl)) {
+          var revealedHtml = revealedEl.outerHTML;
+          if (revealedHtml) {
+            recordPanel("tab", label, tlMeta, revealedHtml);
+          }
         }
       }
 
@@ -712,11 +716,11 @@ async function __plebRevealAndScroll(cfg) {
       }
 
       var parentScope = btn.parentElement || document.body;
-      var prevExpandedSibs = [];
+      var prevExpandedSibs = new Set();
       if (parentScope && parentScope.children) {
         for (var si = 0; si < parentScope.children.length; si++) {
           var sib = parentScope.children[si];
-          if (sib !== btn && isVisibleControl(sib)) prevExpandedSibs.push(sib.outerHTML || "");
+          if (sib !== btn && isVisibleControl(sib)) prevExpandedSibs.add(sib.outerHTML || "");
         }
       }
 
@@ -734,6 +738,7 @@ async function __plebRevealAndScroll(cfg) {
       }
 
       var discEl = (dCtrl && dCtrl.indexOf(" ") < 0) ? uniqueElementById(dCtrl) : null;
+      var discHtml = "";
       if (!discEl || isElementHidden(discEl)) {
         discEl = null;
         if (parentScope && parentScope.children) {
@@ -741,16 +746,19 @@ async function __plebRevealAndScroll(cfg) {
             var candSib = parentScope.children[sj];
             if (candSib !== btn && isVisibleControl(candSib)) {
               var sHtml = candSib.outerHTML || "";
-              if (prevExpandedSibs.indexOf(sHtml) < 0) {
+              if (!prevExpandedSibs.has(sHtml)) {
                 discEl = candSib;
+                discHtml = sHtml;
                 break;
               }
             }
           }
         }
+      } else {
+        discHtml = discEl.outerHTML || "";
       }
-      if (discEl && discEl.outerHTML && !isElementHidden(discEl)) {
-        recordPanel("disclosure", dLabel, nearestSectionHeading(btn), discEl.outerHTML);
+      if (discEl && discHtml && !isElementHidden(discEl)) {
+        recordPanel("disclosure", dLabel, nearestSectionHeading(btn), discHtml);
       }
     }
   }

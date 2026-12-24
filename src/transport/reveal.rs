@@ -13,7 +13,7 @@ use crate::policy::source::canonical_url_host;
 
 pub const MAX_REVEAL_ACTIONS: usize = 16;
 pub const MAX_REVEAL_PER_GROUP: usize = 8;
-pub const MAX_SCROLL_STEPS: usize = crate::arguments::ScrollSteps::MAX as usize;
+pub const MAX_SCROLL_STEPS: usize = 20;
 pub const MAX_REVEALED_PANEL_HTML_BYTES: usize = 256 * 1024;
 pub const MAX_TOTAL_REVEAL_META_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_XHR_DATASETS: usize = 12;

@@ -4,43 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::auth::storage_state::PinnedCookieJar;
+pub use crate::auth::AuthenticatedSession;
 use crate::policy::{robots::RobotsCache, SiteCache, SiteRules};
 use crate::transport::{
     cdp::CdpRenderer, cef::CefRenderer, web_bot_auth::WebBotAuthSigner, ProxyPolicy,
     TransportClient,
 };
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum SearchRedirectError {
-    #[error("search redirect refused because the origin changed")]
-    OriginChanged,
-    #[error("search redirect limit reached")]
-    LimitReached,
-}
-
-/// Isolated, invocation-owned state for domain-pinned `--storage-state`
-/// authenticated sessions.
-pub struct AuthenticatedSession {
-    pub jar: Mutex<PinnedCookieJar>,
-    pub output_dir: Option<PathBuf>,
-}
-
-impl std::fmt::Debug for AuthenticatedSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthenticatedSession")
-            .field("output_dir", &self.output_dir)
-            .finish_non_exhaustive()
-    }
-}
-
-impl AuthenticatedSession {
-    pub fn new(jar: PinnedCookieJar, output_dir: Option<PathBuf>) -> Self {
-        Self {
-            jar: Mutex::new(jar),
-            output_dir,
-        }
-    }
-}
 
 pub use crate::fs_private::{
     acquire_private_lock, ensure_private_dir, write_private_file_atomic,
@@ -546,7 +515,10 @@ impl RuntimeContext {
         if let Some(ref client) = *guard {
             return Ok(client.clone());
         }
-        let client = build_search_http_client(self.config.timeout, self.config.proxy.clone())?;
+        let client = crate::transport::http1::build_search_http_client(
+            self.config.timeout,
+            self.config.proxy.clone(),
+        )?;
         *guard = Some(client.clone());
         Ok(client)
     }
@@ -572,27 +544,6 @@ impl RuntimeContext {
         *guard = Some(Arc::clone(&client));
         Ok(client)
     }
-}
-
-/// Build an HTTP/1.1 client for search API providers with origin-bound redirects
-/// so API keys and authorization headers never leak cross-origin.
-pub(crate) fn build_search_http_client(
-    timeout: Duration,
-    proxy: ProxyPolicy,
-) -> Result<crate::transport::http1::Http1Client> {
-    use crate::transport::http1::{header, Http1Client, RedirectPolicy};
-    let mut default_headers = header::HeaderMap::new();
-    default_headers.insert(
-        header::ACCEPT_ENCODING,
-        header::HeaderValue::from_static("gzip, deflate, br"),
-    );
-    Ok(Http1Client::builder_lazy()
-        .user_agent(concat!("pleb/", env!("CARGO_PKG_VERSION")))
-        .default_headers(default_headers)
-        .redirect_policy(RedirectPolicy::SameOrigin { max_hops: 5 })
-        .timeout(timeout)
-        .proxy_policy(proxy)
-        .build()?)
 }
 
 pub fn clear_state_dir(state_dir: &Path) -> Result<()> {

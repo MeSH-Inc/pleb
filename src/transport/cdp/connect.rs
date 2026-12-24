@@ -55,7 +55,7 @@ impl CdpRenderer {
             display_target,
         )
         .await
-        .map_err(|e| map_connect_io_or_transport(e, display_target))?;
+        .map_err(map_connect_io_or_transport)?;
 
         let peer_ip = tcp_stream
             .peer_addr()
@@ -121,7 +121,7 @@ impl CdpRenderer {
             display_target,
         )
         .await
-        .map_err(|e| map_ws_or_transport_error(e, display_target))?;
+        .map_err(map_ws_or_transport_error)?;
 
         Ok((ws_stream, peer_ip, port))
     }

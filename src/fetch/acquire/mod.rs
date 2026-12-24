@@ -405,7 +405,6 @@ pub(super) fn capture_request_headers(options: &RequestHeaderOptions) -> Request
         pdf_max_body_bytes: options.pdf_max_body_bytes,
         stateless_anonymous: true,
         require_public_capture_headers: true,
-        force_http1: options.force_http1,
         public_only: options.public_only,
         named_host: options.named_host.clone(),
         disable_redirects: true,
@@ -889,7 +888,7 @@ async fn execute_http_hop_with_fallback<'a>(
     resolved: &ResolvedPlan,
     client: &'a TransportClient,
     remaining_now: Duration,
-    mut req_opts: RequestHeaderOptions,
+    req_opts: RequestHeaderOptions,
     state: &mut HttpLoopState<'a>,
     trace: &mut Option<&mut super::FetchAttemptTrace>,
 ) -> std::result::Result<std::result::Result<HttpResponse, AcquiredPage>, FetchError> {
@@ -950,7 +949,6 @@ async fn execute_http_hop_with_fallback<'a>(
                     state.current_url,
                 );
             }
-            req_opts.force_http1 = true;
             let h1_res = match ctx.http1_fallback_client() {
                 Ok(h1_client) => execute_acquisition_get(
                     ctx,
@@ -1392,7 +1390,6 @@ async fn run_http_acquisition_loop<'a>(
             stateless_anonymous: lookup_ctx.cache_eligible,
             public_only: req.public_only,
             named_host: req.parsed.host_str().map(str::to_string),
-            force_http1: state.used_http1_fallback,
             disable_redirects: send_validators || site.is_some(),
             pdf_max_body_bytes: lookup_ctx.pdf_max_body_bytes,
             if_none_match: send_validators

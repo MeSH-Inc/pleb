@@ -353,7 +353,6 @@ pub async fn execute_signed_get(
                 .clone()
                 .or_else(|| origin_url.host_str().map(str::to_string)),
             public_only: opts.public_only,
-            force_http1: opts.force_http1,
             pdf_max_body_bytes: opts.pdf_max_body_bytes,
             ..Default::default()
         };
@@ -418,7 +417,7 @@ pub async fn execute_guarded_get(
     timeout: std::time::Duration,
     max_body_bytes: usize,
     opts: &RequestHeaderOptions,
-    session: &crate::context::AuthenticatedSession,
+    session: &crate::auth::AuthenticatedSession,
     purpose: crate::auth::storage_state::RequestPurpose,
     authorized_origin: &crate::auth::storage_state::CanonicalOrigin,
     explicit_initiating_site: Option<&crate::auth::storage_state::SiteKey>,

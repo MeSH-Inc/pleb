@@ -444,11 +444,24 @@ impl CefRenderer {
             .is_some_and(|caps| caps.supports_lifecycle_and_cache_budget())
     }
 
-    pub fn probe(&self) -> RendererProbe {
+    fn inspect_renderer(&self) -> InspectedRenderer {
         if self.disabled {
-            return RendererProbe::NotInstalled;
+            return InspectedRenderer {
+                probe: RendererProbe::NotInstalled,
+                caps: None,
+            };
         }
-        probe_renderer_with_override(&self.state_dir, self.renderer_executable.as_deref())
+        match find_renderer_with_override(&self.state_dir, self.renderer_executable.as_deref()) {
+            Some(path) => inspect_renderer_binary(&path),
+            None => InspectedRenderer {
+                probe: RendererProbe::NotInstalled,
+                caps: None,
+            },
+        }
+    }
+
+    pub fn probe(&self) -> RendererProbe {
+        self.inspect_renderer().probe
     }
 
     pub fn is_available(&self) -> bool {
@@ -638,7 +651,8 @@ impl CefRenderer {
         timeout: Duration,
         sanitized_proxy: Option<&str>,
     ) -> Result<DaemonProcess> {
-        let renderer_path = match self.probe() {
+        let inspected = self.inspect_renderer();
+        let renderer_path = match inspected.probe {
             RendererProbe::Ready(path) => path,
             RendererProbe::ProtocolMismatch {
                 path,
@@ -661,7 +675,7 @@ impl CefRenderer {
             }
         };
 
-        let caps = probe_renderer_capabilities(&renderer_path);
+        let caps = inspected.caps;
         let supports_lifecycle = caps
             .as_ref()
             .is_some_and(RendererCapabilities::supports_lifecycle_and_cache_budget);
@@ -1155,7 +1169,8 @@ fn perform_render(
     }
 
     Ok(Ok(CefRenderResult {
-        html: String::from_utf8_lossy(&html_buf).into_owned(),
+        html: String::from_utf8(html_buf)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
         final_url,
         status_code: header.status_code,
         capture_meta,
@@ -1282,23 +1297,29 @@ pub fn probe_renderer_capabilities(path: &Path) -> Option<RendererCapabilities> 
     })
 }
 
-pub fn probe_renderer_binary(path: &Path) -> RendererProbe {
+struct InspectedRenderer {
+    probe: RendererProbe,
+    caps: Option<RendererCapabilities>,
+}
+
+fn inspect_renderer_binary(path: &Path) -> InspectedRenderer {
     let Some(caps) = probe_renderer_capabilities(path) else {
-        return RendererProbe::NotInstalled;
+        return InspectedRenderer {
+            probe: RendererProbe::NotInstalled,
+            caps: None,
+        };
     };
 
-    let found_protocol = caps.protocol;
-    let found_sandbox = caps.sandbox;
-    let found_policy = caps.policy;
-    let found_lifecycle = caps.lifecycle;
-    match found_protocol {
-        Some(ref ver)
+    let found_protocol = caps.protocol.as_deref();
+    let found_sandbox = caps.sandbox.as_deref();
+    let found_policy = caps.policy.as_deref();
+    let found_lifecycle = caps.lifecycle.as_deref();
+    let probe = match found_protocol {
+        Some(ver)
             if ver == EXPECTED_PROTOCOL
-                && found_sandbox.as_deref() == Some(EXPECTED_SANDBOX_CAPABILITY)
-                && found_policy.as_deref() == Some(EXPECTED_POLICY_REVISION)
-                && found_lifecycle
-                    .as_deref()
-                    .is_none_or(|lc| lc == EXPECTED_LIFECYCLE_CAPABILITY) =>
+                && found_sandbox == Some(EXPECTED_SANDBOX_CAPABILITY)
+                && found_policy == Some(EXPECTED_POLICY_REVISION)
+                && found_lifecycle.is_none_or(|lc| lc == EXPECTED_LIFECYCLE_CAPABILITY) =>
         {
             RendererProbe::Ready(path.to_path_buf())
         }
@@ -1323,10 +1344,18 @@ pub fn probe_renderer_binary(path: &Path) -> RendererProbe {
         },
         other => RendererProbe::ProtocolMismatch {
             path: path.to_path_buf(),
-            found: other,
+            found: other.map(str::to_string),
             expected: EXPECTED_PROTOCOL,
         },
+    };
+    InspectedRenderer {
+        probe,
+        caps: Some(caps),
     }
+}
+
+pub fn probe_renderer_binary(path: &Path) -> RendererProbe {
+    inspect_renderer_binary(path).probe
 }
 
 fn extract_marker_value(bytes: &[u8], prefix: &[u8]) -> Option<String> {
@@ -1372,7 +1401,7 @@ pub fn find_renderer_with_override(
         }
     }
 
-    let no_home_cef = crate::context::env_flag_enabled("PLEB_NO_HOME_CEF");
+    let no_home_cef = crate::surface::env_flag_enabled("PLEB_NO_HOME_CEF");
     let mut candidates = Vec::new();
 
     if !no_home_cef {
@@ -1462,8 +1491,8 @@ fn is_owned_cef_cache_dir(cache_root: &Path, candidate: &Path) -> bool {
 
 fn prepare_cef_cache_dirs(state_dir: &Path, cache_dir: Option<&Path>) -> Result<bool> {
     let cache_root = state_dir.join("cef-cache");
-    crate::context::ensure_private_dir(&cache_root)?;
-    crate::context::ensure_cache_dir_tag(&cache_root);
+    crate::fs_private::ensure_private_dir(&cache_root)?;
+    crate::fs_private::ensure_cache_dir_tag(&cache_root);
     if let Some(cache_dir) = cache_dir {
         if cache_dir
             .components()
@@ -1504,8 +1533,8 @@ fn prepare_cef_cache_dirs(state_dir: &Path, cache_dir: Option<&Path>) -> Result<
                     cache_dir.display()
                 );
             }
-            crate::context::ensure_private_dir(cache_dir)?;
-            crate::context::ensure_cache_dir_tag(cache_dir);
+            crate::fs_private::ensure_private_dir(cache_dir)?;
+            crate::fs_private::ensure_cache_dir_tag(cache_dir);
             return Ok(true);
         }
     }

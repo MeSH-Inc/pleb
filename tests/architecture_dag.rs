@@ -66,13 +66,9 @@ const ALLOWED_REVERSE_EDGES: &[(&str, &str)] = &[
     ("extract", "search"),
     ("extract", "transport"),
     // Transport (Layer 4)
-    ("transport", "arguments"),
-    ("transport", "context"),
     ("transport", "daemon"),
-    ("transport", "fetch"),
     // Daemon (Layer 5)
-    ("daemon", "context"),
-    ("daemon", "fetch"),
+    // (Currently has zero reverse edges!)
     // Fetch (Layer 6)
     ("fetch", "arguments"),
     ("fetch", "context"),

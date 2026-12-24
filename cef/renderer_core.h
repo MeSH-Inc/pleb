@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #define PLEB_WITH_LIFECYCLE 1
+#include "cef_util.h"
 #include "protocol.h"
 #include "ssrf.h"
 #include "include/capi/cef_app_capi.h"
@@ -67,7 +68,6 @@ static char g_sel_err_prefix[48];
 static char g_meta_marker[48];
 static char g_pre_reveal_marker[48];
 
-static int g_sandbox_verified = 0;
 static int g_sandbox_report_received = 0;
 static int g_render_process_terminated = 0;
 static int g_render_termination_status = 0;
@@ -115,23 +115,32 @@ static void pleb_clear_datasets(void) {
     pthread_mutex_unlock(&g_dataset_mutex);
 }
 
-static char* pleb_cef_string_to_cstr(cef_string_userfree_t s) {
-    if (!s) return NULL;
-    char* out = NULL;
-    if (s->str && s->length > 0) {
-        cef_string_utf8_t utf8 = {};
-        cef_string_utf16_to_utf8(s->str, s->length, &utf8);
-        if (utf8.str && utf8.length > 0) {
-            out = (char*)malloc(utf8.length + 1);
-            if (out) {
-                memcpy(out, utf8.str, utf8.length);
-                out[utf8.length] = '\0';
-            }
+static void pleb_release_render_buffers(void) {
+    free(g_html);
+    g_html = NULL;
+    g_html_len = 0;
+    free(g_selector_error);
+    g_selector_error = NULL;
+    free(g_reveal_meta);
+    g_reveal_meta = NULL;
+    g_reveal_meta_len = 0;
+    free(g_pre_reveal_html);
+    g_pre_reveal_html = NULL;
+    g_pre_reveal_html_len = 0;
+    free(g_pre_reveal_url);
+    g_pre_reveal_url = NULL;
+    pleb_clear_datasets();
+}
+
+static int pleb_utf16_has_ascii_prefix(
+    const cef_string_t* s, const char* prefix, size_t prefix_len) {
+    if (!s || !s->str || !prefix || s->length < prefix_len) return 0;
+    for (size_t i = 0; i < prefix_len; i++) {
+        if ((unsigned int)s->str[i] != (unsigned int)(unsigned char)prefix[i]) {
+            return 0;
         }
-        cef_string_utf8_clear(&utf8);
     }
-    cef_string_userfree_free(s);
-    return out;
+    return 1;
 }
 
 static int pleb_is_tracked_subresource(cef_resource_type_t rt) {
@@ -211,11 +220,25 @@ static int CEF_CALLBACK on_console_message(
     (void)self; (void)browser; (void)level; (void)source; (void)line;
     if (!message || !message->str || g_source_done) return 0;
 
+    size_t selen = strlen(g_sel_err_prefix);
+    size_t prlen = strlen(g_pre_reveal_marker);
+    size_t jlen = strlen(g_meta_marker);
+    size_t mlen = strlen(g_marker);
+    int is_sel_err = pleb_utf16_has_ascii_prefix(message, g_sel_err_prefix, selen);
+    int is_pre_reveal =
+        !is_sel_err && pleb_utf16_has_ascii_prefix(message, g_pre_reveal_marker, prlen);
+    int is_meta =
+        !is_sel_err && !is_pre_reveal && pleb_utf16_has_ascii_prefix(message, g_meta_marker, jlen);
+    int is_marker = !is_sel_err && !is_pre_reveal && !is_meta &&
+                    pleb_utf16_has_ascii_prefix(message, g_marker, mlen);
+    if (!is_sel_err && !is_pre_reveal && !is_meta && !is_marker) {
+        return 0;
+    }
+
     cef_string_utf8_t utf8 = {};
     cef_string_utf16_to_utf8(message->str, message->length, &utf8);
 
-    size_t selen = strlen(g_sel_err_prefix);
-    if (utf8.length >= selen && strncmp(utf8.str, g_sel_err_prefix, selen) == 0) {
+    if (is_sel_err && utf8.length >= selen) {
         const char* msg = utf8.str + selen;
         size_t msg_len = utf8.length - selen;
         free(g_selector_error);
@@ -229,8 +252,7 @@ static int CEF_CALLBACK on_console_message(
         return 1;
     }
 
-    size_t prlen = strlen(g_pre_reveal_marker);
-    if (utf8.length >= prlen && strncmp(utf8.str, g_pre_reveal_marker, prlen) == 0) {
+    if (is_pre_reveal && utf8.length >= prlen) {
         const char* html = utf8.str + prlen;
         size_t html_len = utf8.length - prlen;
         free(g_pre_reveal_html);
@@ -250,8 +272,7 @@ static int CEF_CALLBACK on_console_message(
         return 1;
     }
 
-    size_t jlen = strlen(g_meta_marker);
-    if (utf8.length >= jlen && strncmp(utf8.str, g_meta_marker, jlen) == 0) {
+    if (is_meta && utf8.length >= jlen) {
         const char* meta = utf8.str + jlen;
         size_t meta_len = utf8.length - jlen;
         if (meta_len <= PLEB_MAX_REVEAL_META_BYTES) {
@@ -269,8 +290,7 @@ static int CEF_CALLBACK on_console_message(
         return 1;
     }
 
-    size_t mlen = strlen(g_marker);
-    if (utf8.length >= mlen && strncmp(utf8.str, g_marker, mlen) == 0) {
+    if (is_marker && utf8.length >= mlen) {
         const char* html = utf8.str + mlen;
         size_t html_len = utf8.length - mlen;
         free(g_html);
@@ -443,22 +463,6 @@ static cef_life_span_handler_t g_life_span_handler;
 
 // ── Request / Resource handler — SSRF & scheme parity + in-flight tracking ─
 // URL/IP/SSRF predicates live in cef/ssrf.h (zero CEF SDK includes).
-
-static char* pleb_cef_string_ref_to_cstr(const cef_string_t* s) {
-    if (!s || !s->str || s->length == 0) return NULL;
-    char* out = NULL;
-    cef_string_utf8_t utf8 = {};
-    cef_string_utf16_to_utf8(s->str, s->length, &utf8);
-    if (utf8.str && utf8.length > 0) {
-        out = (char*)malloc(utf8.length + 1);
-        if (out) {
-            memcpy(out, utf8.str, utf8.length);
-            out[utf8.length] = '\0';
-        }
-    }
-    cef_string_utf8_clear(&utf8);
-    return out;
-}
 
 static int pleb_set_active_request_origin(const char* url, char* err_out, size_t err_cap) {
     int has_userinfo = 0;
@@ -978,7 +982,6 @@ static void CEF_CALLBACK on_render_process_terminated(
     g_render_process_terminated = 1;
     g_render_termination_status = (int)status;
     g_render_termination_error = error_code;
-    g_sandbox_verified = 0;
     g_load_done = 1;
     g_source_done = 1;
 }
@@ -1295,7 +1298,6 @@ static int CEF_CALLBACK on_process_message_received(
 #endif
 
     g_sandbox_status.verified = verified;
-    g_sandbox_verified = verified;
     g_sandbox_report_received = 1;
 
     free(nonce);
@@ -1543,64 +1545,53 @@ static void pleb_append_egress_and_cache_switches(cef_command_line_t* cmd) {
     pleb_merge_csv_switch(cmd, "disable-features", disabled_features);
 }
 
-static void pleb_set_bool_pref(cef_preference_manager_t* mgr, const char* name, int val) {
-    if (!mgr || !name || !name[0] || !mgr->can_set_preference || !mgr->set_preference) return;
+static void pleb_set_pref_value(
+    cef_preference_manager_t* mgr, const char* name, cef_value_t* value, const char* kind) {
+    if (!mgr || !name || !name[0] || !mgr->can_set_preference || !mgr->set_preference) {
+        if (value) value->base.release(&value->base);
+        return;
+    }
     cef_string_t pref_name = {};
     cef_string_utf8_to_utf16(name, strlen(name), &pref_name);
     if (!mgr->can_set_preference(mgr, &pref_name)) {
         fprintf(stderr, "pleb-renderer: warning: Chromium preference '%s' is unavailable or read-only\n", name);
+        if (value) value->base.release(&value->base);
         cef_string_clear(&pref_name);
         return;
     }
-    cef_value_t* value = cef_value_create();
-    if (value) {
-        if (!value->set_bool(value, val)) {
-            value->base.release(&value->base);
-            fprintf(stderr, "pleb-renderer: warning: failed to encode bool preference '%s'\n", name);
-            cef_string_clear(&pref_name);
-            return;
-        }
-        cef_string_t err = {};
-        // set_preference takes ownership of `value` per CEF C API refcounting rules.
-        if (!mgr->set_preference(mgr, &pref_name, value, &err)) {
-            char* err_cstr = pleb_cef_string_to_cstr(&err);
-            fprintf(stderr, "pleb-renderer: warning: failed to set preference '%s': %s\n",
-                    name, err_cstr ? err_cstr : "unknown error");
-            free(err_cstr);
-        }
-        cef_string_clear(&err);
+    if (!value) {
+        fprintf(stderr, "pleb-renderer: warning: failed to encode %s preference '%s'\n", kind, name);
+        cef_string_clear(&pref_name);
+        return;
     }
+    cef_string_t err = {};
+    // set_preference takes ownership of `value` per CEF C API refcounting rules.
+    if (!mgr->set_preference(mgr, &pref_name, value, &err)) {
+        char* err_cstr = pleb_cef_string_ref_to_cstr(&err);
+        fprintf(stderr, "pleb-renderer: warning: failed to set preference '%s': %s\n",
+                name, err_cstr ? err_cstr : "unknown error");
+        free(err_cstr);
+    }
+    cef_string_clear(&err);
     cef_string_clear(&pref_name);
 }
 
-static void pleb_set_int_pref(cef_preference_manager_t* mgr, const char* name, int val) {
-    if (!mgr || !name || !name[0] || !mgr->can_set_preference || !mgr->set_preference) return;
-    cef_string_t pref_name = {};
-    cef_string_utf8_to_utf16(name, strlen(name), &pref_name);
-    if (!mgr->can_set_preference(mgr, &pref_name)) {
-        fprintf(stderr, "pleb-renderer: warning: Chromium preference '%s' is unavailable or read-only\n", name);
-        cef_string_clear(&pref_name);
-        return;
-    }
+static void pleb_set_bool_pref(cef_preference_manager_t* mgr, const char* name, int val) {
     cef_value_t* value = cef_value_create();
-    if (value) {
-        if (!value->set_int(value, val)) {
-            value->base.release(&value->base);
-            fprintf(stderr, "pleb-renderer: warning: failed to encode int preference '%s'\n", name);
-            cef_string_clear(&pref_name);
-            return;
-        }
-        cef_string_t err = {};
-        // set_preference takes ownership of `value` per CEF C API refcounting rules.
-        if (!mgr->set_preference(mgr, &pref_name, value, &err)) {
-            char* err_cstr = pleb_cef_string_to_cstr(&err);
-            fprintf(stderr, "pleb-renderer: warning: failed to set preference '%s': %s\n",
-                    name, err_cstr ? err_cstr : "unknown error");
-            free(err_cstr);
-        }
-        cef_string_clear(&err);
+    if (value && !value->set_bool(value, val)) {
+        value->base.release(&value->base);
+        value = NULL;
     }
-    cef_string_clear(&pref_name);
+    pleb_set_pref_value(mgr, name, value, "bool");
+}
+
+static void pleb_set_int_pref(cef_preference_manager_t* mgr, const char* name, int val) {
+    cef_value_t* value = cef_value_create();
+    if (value && !value->set_int(value, val)) {
+        value->base.release(&value->base);
+        value = NULL;
+    }
+    pleb_set_pref_value(mgr, name, value, "int");
 }
 
 static void CEF_CALLBACK on_context_initialized(cef_browser_process_handler_t* self) {
@@ -1684,23 +1675,7 @@ static char* copy_main_frame_url(void) {
     cef_frame_t* frame = g_browser->get_main_frame(g_browser);
     if (!frame) return NULL;
 
-    char* result = NULL;
-    cef_string_userfree_t url_str = frame->get_url(frame);
-    if (url_str) {
-        if (url_str->str && url_str->length > 0) {
-            cef_string_utf8_t utf8 = {};
-            cef_string_utf16_to_utf8(url_str->str, url_str->length, &utf8);
-            if (utf8.str && utf8.length > 0) {
-                result = (char*)malloc(utf8.length + 1);
-                if (result) {
-                    memcpy(result, utf8.str, utf8.length);
-                    result[utf8.length] = '\0';
-                }
-            }
-            cef_string_utf8_clear(&utf8);
-        }
-        cef_string_userfree_free(url_str);
-    }
+    char* result = pleb_cef_string_to_cstr(frame->get_url(frame));
     frame->base.release(&frame->base);
     return result;
 }
@@ -1882,32 +1857,20 @@ static void render_url_v6(const PlebRenderRequest* req) {
     g_reveal_started = 0;
     __atomic_store_n(&g_main_response_status, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_inflight_subresources, 0, __ATOMIC_RELEASE);
-    free(g_html);
-    g_html = NULL;
-    g_html_len = 0;
-    free(g_selector_error);
-    g_selector_error = NULL;
-    free(g_reveal_meta);
-    g_reveal_meta = NULL;
-    g_reveal_meta_len = 0;
-    free(g_pre_reveal_html);
-    g_pre_reveal_html = NULL;
-    g_pre_reveal_html_len = 0;
-    free(g_pre_reveal_url);
-    g_pre_reveal_url = NULL;
-    pleb_clear_datasets();
+    char* saved_final_url = NULL;
+    pleb_release_render_buffers();
 
     char origin_err[256];
     origin_err[0] = '\0';
     if (!pleb_set_active_request_origin(req->url, origin_err, sizeof(origin_err))) {
         pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, origin_err, "redirect_blocked");
-        return;
+        goto cleanup;
     }
 
     cef_frame_t* frame = g_browser->get_main_frame(g_browser);
     if (!frame) {
         pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, "main frame unavailable", "network");
-        return;
+        goto cleanup;
     }
 
     int has_selector = (req->wait_for_selector && req->wait_for_selector[0]) ? 1 : 0;
@@ -1943,19 +1906,19 @@ static void render_url_v6(const PlebRenderRequest* req) {
         pthread_mutex_unlock(&g_nav_policy_mutex);
         frame->base.release(&frame->base);
         if (pleb_parent_is_dead()) {
-            return;
+            goto cleanup;
         }
         if (!is_blank) {
             pleb_write_response_ext(stdout, 0, req->url, NULL, 0, NULL, 0,
                                     "timed out leaving the previous page", "timeout", 1);
             g_render_process_terminated = 1;
-            return;
+            goto cleanup;
         }
         // The reset replaced the main frame: loading through the old handle does nothing.
         frame = g_browser ? g_browser->get_main_frame(g_browser) : NULL;
         if (!frame) {
             pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, "main frame unavailable", "network");
-            return;
+            goto cleanup;
         }
         g_load_done = 0;
         g_source_done = 0;
@@ -1965,7 +1928,7 @@ static void render_url_v6(const PlebRenderRequest* req) {
 
     if (pleb_parent_is_dead()) {
         frame->base.release(&frame->base);
-        return;
+        goto cleanup;
     }
 
     cef_string_t cef_url = {};
@@ -1984,7 +1947,6 @@ static void render_url_v6(const PlebRenderRequest* req) {
     int last_pushed_inflight = -1;
     int timed_out_uncommitted = 0;
     int timed_out_parsing = 0;
-    char* saved_final_url = NULL;
 
     while (!g_source_done && !pleb_parent_is_dead()) {
         if (pleb_check_blocked_redirect(NULL, 0)) {
@@ -2093,53 +2055,47 @@ static void render_url_v6(const PlebRenderRequest* req) {
     }
 
     if (pleb_parent_is_dead()) {
-        free(saved_final_url);
         if (g_browser && g_browser->stop_load) {
             g_browser->stop_load(g_browser);
         }
-        return;
+        goto cleanup;
     }
 
     if (g_render_process_terminated) {
-        free(saved_final_url);
         char err_msg[128];
         snprintf(err_msg, sizeof(err_msg),
                  "render process terminated (status=%d, error_code=%d)",
                  g_render_termination_status, g_render_termination_error);
         pleb_write_response_ext(stdout, 0, req->url, NULL, 0, NULL, 0, err_msg, "load_error", 1);
-        return;
+        goto cleanup;
     }
 
     char blocked_reason[256];
     blocked_reason[0] = '\0';
     if (pleb_check_blocked_redirect(blocked_reason, sizeof(blocked_reason))) {
-        free(saved_final_url);
         if (g_browser && g_browser->stop_load) {
             g_browser->stop_load(g_browser);
         }
         pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, blocked_reason, "redirect_blocked");
-        return;
+        goto cleanup;
     }
 
     if (g_load_error != 0) {
-        free(saved_final_url);
         char err_msg[96];
         snprintf(err_msg, sizeof(err_msg), "load error %d", g_load_error);
         pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, err_msg, "load_error");
-        return;
+        goto cleanup;
     }
 
     if (g_selector_error && g_selector_error[0]) {
-        free(saved_final_url);
         char* err_msg = pleb_asprintf("invalid selector: %s", g_selector_error);
         pleb_write_response(stdout, g_status_code, req->url, NULL, 0, NULL, 0,
                             err_msg ? err_msg : "invalid selector", "invalid_selector");
         free(err_msg);
-        return;
+        goto cleanup;
     }
 
     if (timed_out_uncommitted || timed_out_parsing || !g_source_done) {
-        free(saved_final_url);
         const char* msg = timed_out_uncommitted ? "timed out before main frame commit"
             : timed_out_parsing ? "timed out before the page was parsed (slow response or blocking script)"
             : "timed out capturing rendered DOM";
@@ -2155,34 +2111,41 @@ static void render_url_v6(const PlebRenderRequest* req) {
         pleb_write_response_ext(
             stdout, g_status_code, req->url, NULL, 0, NULL, 0, msg, "timeout", unresponsive);
         if (unresponsive) g_render_process_terminated = 1;
-        return;
+        goto cleanup;
     }
 
-    char* final_url = saved_final_url ? saved_final_url : copy_main_frame_url();
-    const char* out_url = (final_url && final_url[0]) ? final_url : req->url;
-    if (strlen(out_url) > PLEB_MAX_FINAL_URL_BYTES) {
-        out_url = req->url;
-    }
-    if (g_html_len > PLEB_MAX_HTML_BYTES) {
+    {
+        char* final_url = saved_final_url ? saved_final_url : copy_main_frame_url();
+        saved_final_url = NULL;
+        const char* out_url = (final_url && final_url[0]) ? final_url : req->url;
+        if (strlen(out_url) > PLEB_MAX_FINAL_URL_BYTES) {
+            out_url = req->url;
+        }
+        if (g_html_len > PLEB_MAX_HTML_BYTES) {
+            free(final_url);
+            pleb_write_response(
+                stdout,
+                g_status_code,
+                req->url,
+                NULL,
+                0,
+                NULL,
+                0,
+                "rendered HTML exceeded 64 MiB limit",
+                "response_too_large"
+            );
+            goto cleanup;
+        }
+        size_t meta_len = 0;
+        char* meta_json = pleb_build_combined_meta_json(&meta_len);
+        pleb_write_response(stdout, g_status_code, out_url, g_html, g_html_len, meta_json, meta_len, NULL, NULL);
+        free(meta_json);
         free(final_url);
-        pleb_write_response(
-            stdout,
-            g_status_code,
-            req->url,
-            NULL,
-            0,
-            NULL,
-            0,
-            "rendered HTML exceeded 64 MiB limit",
-            "response_too_large"
-        );
-        return;
     }
-    size_t meta_len = 0;
-    char* meta_json = pleb_build_combined_meta_json(&meta_len);
-    pleb_write_response(stdout, g_status_code, out_url, g_html, g_html_len, meta_json, meta_len, NULL, NULL);
-    free(meta_json);
-    free(final_url);
+
+cleanup:
+    free(saved_final_url);
+    pleb_release_render_buffers();
 }
 
 static void pleb_generate_probe_nonce(char* out, size_t out_cap) {
@@ -2238,7 +2201,6 @@ __attribute__((unused)) static int pleb_verify_initial_sandbox(
     snprintf(out->platform, sizeof(out->platform), "unknown");
 #endif
 
-    g_sandbox_verified = 0;
     g_sandbox_report_received = 0;
     g_render_process_terminated = 0;
     g_render_termination_status = 0;
@@ -2441,17 +2403,7 @@ static void pleb_run_request_loop(void) {
         }
     }
 
-    free(g_html);
-    g_html = NULL;
-    free(g_selector_error);
-    g_selector_error = NULL;
-    free(g_reveal_meta);
-    g_reveal_meta = NULL;
-    free(g_pre_reveal_html);
-    g_pre_reveal_html = NULL;
-    free(g_pre_reveal_url);
-    g_pre_reveal_url = NULL;
-    pleb_clear_datasets();
+    pleb_release_render_buffers();
 }
 
 #endif

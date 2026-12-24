@@ -16,7 +16,7 @@ use super::protocol::{
     MAX_FRAME_BODY_BYTES, PROTOCOL_VERSION,
 };
 use super::server::{stop_legacy_cef_daemon, DRAIN_TIMEOUT};
-use crate::context::ensure_private_dir;
+use crate::fs_private::ensure_private_dir;
 use crate::transport::cef::{
     CefProtocolError, CefRenderOptions, CefRenderResult, CefSandboxError, CefStartupError,
     CefStartupFailureKind, CefTimeoutError,
@@ -813,7 +813,7 @@ pub async fn daemon_cef_render_with_executable(
         expected_build_id: Some(BUILD_ID.to_string()),
     };
     let io_timeout = timeout.saturating_add(CLIENT_IO_GRACE);
-    let (hdr, body) = send_daemon_rpc(
+    let (hdr, mut body) = send_daemon_rpc(
         state_dir,
         req,
         io_timeout,
@@ -838,7 +838,6 @@ pub async fn daemon_cef_render_with_executable(
             )));
         }
         let split = body.len() - hdr.meta_bytes;
-        let html = String::from_utf8_lossy(&body[..split]).into_owned();
         let capture_meta = if hdr.meta_bytes == 0 {
             BrowserCaptureMetadata::default()
         } else {
@@ -849,6 +848,9 @@ pub async fn daemon_cef_render_with_executable(
                 )
             })?
         };
+        body.truncate(split);
+        let html = String::from_utf8(body)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         Ok(CefRenderResult {
             html,
             final_url: hdr.final_url.unwrap_or_else(|| url.to_string()),
@@ -957,7 +959,7 @@ pub(crate) async fn daemon_digest_lookup(
     let split = combined.len() - hdr.meta_bytes;
     let meta: DigestBufferMetadata = serde_json::from_slice(&combined[split..]).ok()?;
     combined.truncate(split);
-    if !crate::fetch::sha256_hex(&combined).eq_ignore_ascii_case(sha256) {
+    if !crate::sha256_hex(&combined).eq_ignore_ascii_case(sha256) {
         return None;
     }
     Some((combined, meta))
@@ -1461,9 +1463,14 @@ async fn try_send_once_with_payload(
         Ok::<(DaemonResponseHeader, Vec<u8>), anyhow::Error>(res)
     };
 
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| CefTimeoutError(format!("daemon request timed out after {:?}", timeout)))?
+    tokio::time::timeout(timeout, fut).await.map_err(|_| {
+        let msg = format!("daemon request timed out after {:?}", timeout);
+        if matches!(req, DaemonRequest::CefRender { .. }) {
+            anyhow::Error::new(CefTimeoutError(msg))
+        } else {
+            anyhow::Error::new(TransportError::new(TransportErrorKind::Timeout, msg))
+        }
+    })?
 }
 
 fn is_retryable_pre_response_error(err: &anyhow::Error) -> bool {

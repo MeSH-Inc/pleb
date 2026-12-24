@@ -45,7 +45,7 @@ pub type MapAttempts = Bounded<1, 200, 20>;
 /// Map URLs discovered.
 pub type MapUrlCount = Bounded<1, 5000, 100>;
 /// Browser viewport scroll steps before capture.
-pub type ScrollSteps = Bounded<0, 20, 0>;
+pub type ScrollSteps = Bounded<0, { crate::transport::reveal::MAX_SCROLL_STEPS as u64 }, 0>;
 /// Concurrent requests in a command-line batch.
 pub type BatchConcurrency = Bounded<1, 16, 4>;
 /// Positive byte budget.

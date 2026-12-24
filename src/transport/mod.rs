@@ -120,28 +120,25 @@ impl DiagnosticHeaders {
     }
 
     pub fn capture_header(&mut self, name: &str, value: &str) {
-        let Some(sanitized) = sanitize_header_value(value) else {
-            return;
-        };
         if name.eq_ignore_ascii_case("server") {
             if self.server.is_none() {
-                self.server = Some(sanitized);
+                self.server = sanitize_header_value(value);
             }
         } else if name.eq_ignore_ascii_case("cf-mitigated") {
             if self.cf_mitigated.is_none() {
-                self.cf_mitigated = Some(sanitized);
+                self.cf_mitigated = sanitize_header_value(value);
             }
         } else if name.eq_ignore_ascii_case("cf-ray") {
             if self.cf_ray.is_none() {
-                self.cf_ray = Some(sanitized);
+                self.cf_ray = sanitize_header_value(value);
             }
         } else if name.eq_ignore_ascii_case("retry-after") {
             if self.retry_after.is_none() {
-                self.retry_after = Some(sanitized);
+                self.retry_after = sanitize_header_value(value);
             }
         } else if name.eq_ignore_ascii_case("www-authenticate") {
             if self.www_authenticate.is_none() {
-                self.www_authenticate = Some(sanitized);
+                self.www_authenticate = sanitize_header_value(value);
             }
         } else if name.eq_ignore_ascii_case("x-amzn-waf-action") {
             if self
@@ -149,17 +146,22 @@ impl DiagnosticHeaders {
                 .as_deref()
                 .is_none_or(|v| !v.starts_with("aws-waf:"))
             {
-                self.waf_action = sanitize_header_value(&format!("aws-waf:{sanitized}"));
+                if let Some(sanitized) = sanitize_header_value(value) {
+                    self.waf_action = sanitize_header_value(&format!("aws-waf:{sanitized}"));
+                }
             }
         } else if name.eq_ignore_ascii_case("x-datadome") {
-            if self.waf_action.is_none() {
+            if self.waf_action.is_none() && sanitize_header_value(value).is_some() {
                 self.waf_action = Some("datadome".to_string());
             }
         } else if name.eq_ignore_ascii_case("x-sucuri-id") {
-            if self.waf_action.is_none() {
+            if self.waf_action.is_none() && sanitize_header_value(value).is_some() {
                 self.waf_action = Some("sucuri".to_string());
             }
-        } else if name.eq_ignore_ascii_case("x-iinfo") && self.waf_action.is_none() {
+        } else if name.eq_ignore_ascii_case("x-iinfo")
+            && self.waf_action.is_none()
+            && sanitize_header_value(value).is_some()
+        {
             self.waf_action = Some("imperva".to_string());
         }
     }
@@ -251,8 +253,6 @@ pub struct RequestHeaderOptions {
     pub named_host: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_public_capture_headers: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub force_http1: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf_max_body_bytes: Option<usize>,
 }
@@ -438,9 +438,12 @@ pub(crate) fn cached_http1_tls_config() -> Option<Arc<rustls::ClientConfig>> {
     HTTP1_TLS_CONFIG.get().map(Arc::clone)
 }
 
-/// Process-wide cached `rustls::ClientConfig` for HTTP/1.1 clients.
-pub(crate) fn shared_http1_tls_config() -> Result<Arc<rustls::ClientConfig>> {
-    if let Some(cfg) = HTTP1_TLS_CONFIG.get() {
+fn build_shared_tls_config(
+    slot: &'static OnceLock<Arc<rustls::ClientConfig>>,
+    alpn: &[&[u8]],
+    label: &str,
+) -> Result<Arc<rustls::ClientConfig>> {
+    if let Some(cfg) = slot.get() {
         return Ok(Arc::clone(cfg));
     }
 
@@ -448,32 +451,26 @@ pub(crate) fn shared_http1_tls_config() -> Result<Arc<rustls::ClientConfig>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| anyhow::anyhow!("failed to initialize HTTP TLS protocol versions: {e}"))?
+        .map_err(|e| anyhow::anyhow!("failed to initialize {label} TLS protocol versions: {e}"))?
         .with_root_certificates(root_store)
         .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    if !alpn.is_empty() {
+        cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    }
     let arc_cfg = Arc::new(cfg);
-    let _ = HTTP1_TLS_CONFIG.set(Arc::clone(&arc_cfg));
-    Ok(HTTP1_TLS_CONFIG.get().map(Arc::clone).unwrap_or(arc_cfg))
+    let _ = slot.set(Arc::clone(&arc_cfg));
+    Ok(slot.get().map(Arc::clone).unwrap_or(arc_cfg))
+}
+
+/// Process-wide cached `rustls::ClientConfig` for HTTP/1.1 clients.
+pub(crate) fn shared_http1_tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    build_shared_tls_config(&HTTP1_TLS_CONFIG, &[b"http/1.1"], "HTTP")
 }
 
 /// Process-wide cached `rustls::ClientConfig` for `wss://` CDP WebSocket connections.
 pub(crate) fn shared_cdp_tls_config() -> Result<Arc<rustls::ClientConfig>> {
     static CDP_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    if let Some(cfg) = CDP_TLS_CONFIG.get() {
-        return Ok(Arc::clone(cfg));
-    }
-
-    let root_store = roots::shared_native_root_store()?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| anyhow::anyhow!("failed to initialize CDP TLS protocol versions: {e}"))?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    let arc_cfg = Arc::new(cfg);
-    let _ = CDP_TLS_CONFIG.set(Arc::clone(&arc_cfg));
-    Ok(CDP_TLS_CONFIG.get().map(Arc::clone).unwrap_or(arc_cfg))
+    build_shared_tls_config(&CDP_TLS_CONFIG, &[], "CDP")
 }
 
 fn build_http1_client(proxy: ProxyPolicy) -> Result<http1::Http1Client> {
@@ -795,17 +792,7 @@ impl TransportClient {
                         opts.named_host.as_deref(),
                     )
                     .await?;
-                Ok(HttpResponse {
-                    status: resp.status_code,
-                    final_url: resp.final_url,
-                    content_type: resp.content_type,
-                    link_header: resp.link_header,
-                    location_header: resp.location_header,
-                    set_cookies: resp.set_cookies,
-                    diagnostics: resp.diagnostics,
-                    cache_evidence: resp.cache_evidence,
-                    body: resp.body,
-                })
+                Ok(resp)
             }
             TransportBackend::Http1 { client, cookie_jar } => {
                 let headers = request_headers_http1(url, opts)?;
@@ -895,17 +882,7 @@ impl TransportClient {
                 if auth_header.is_some() {
                     resp.cache_evidence.transport_used_cookies = true;
                 }
-                Ok(HttpResponse {
-                    status: resp.status_code,
-                    final_url: resp.final_url,
-                    content_type: resp.content_type,
-                    link_header: resp.link_header,
-                    location_header: resp.location_header,
-                    set_cookies: resp.set_cookies,
-                    diagnostics: resp.diagnostics,
-                    cache_evidence: resp.cache_evidence,
-                    body: resp.body,
-                })
+                Ok(resp)
             }
             TransportBackend::Http1 { client, cookie_jar } => {
                 let parsed_url = url::Url::parse(url).map_err(|e| {
@@ -936,7 +913,6 @@ impl TransportClient {
                     },
                     ResponseHeaderPolicy {
                         transport_used_cookies: cookie_jar.is_some() || auth_header.is_some(),
-                        single_hop: true,
                         require_public_capture_headers: opts.require_public_capture_headers,
                     },
                     None,
@@ -1153,7 +1129,6 @@ fn chrome_header_pairs(include_zstd: bool) -> Vec<(&'static str, String)> {
 
 struct ResponseHeaderPolicy {
     transport_used_cookies: bool,
-    single_hop: bool,
     require_public_capture_headers: bool,
 }
 
@@ -1213,7 +1188,7 @@ async fn execute_http1_get(
             && !policy.transport_used_cookies
             && !policy.require_public_capture_headers,
         transport_used_cookies: policy.transport_used_cookies,
-        cache_evidence_complete: policy.single_hop || final_url == url.as_str(),
+        cache_evidence_complete: true,
         ..Default::default()
     };
     if authenticated_request {
@@ -1523,10 +1498,18 @@ pub(crate) fn proxy_route_boundary_error() -> anyhow::Error {
     ))
 }
 
+enum Http1RedirectMode<'a> {
+    Standard {
+        client: &'a http1::Http1Client,
+        cookie_jar: Option<&'a std::sync::Mutex<SessionCookieJar>>,
+        named_host: String,
+    },
+    PublicOnly,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn execute_http1_hops(
-    no_redirect_client: &http1::Http1Client,
-    cookie_jar: Option<&std::sync::Mutex<SessionCookieJar>>,
+async fn execute_http1_redirect_loop(
+    mode: Http1RedirectMode<'_>,
     url: &str,
     mut headers: http1::header::HeaderMap,
     timeout: Duration,
@@ -1535,6 +1518,246 @@ async fn execute_http1_hops(
     disable_redirects: bool,
 ) -> Result<HttpResponse> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let is_public_only = matches!(mode, Http1RedirectMode::PublicOnly);
+    let origin_url = url::Url::parse(url).map_err(|e| {
+        if is_public_only {
+            anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked invalid public-only URL: {url}"),
+            ))
+        } else {
+            map_http1_send_error(http1::Http1Error::Builder(format!(
+                "invalid request URL: {e}"
+            )))
+        }
+    })?;
+    let mut current_url = origin_url.clone();
+    let mut chain_evidence = HttpCacheEvidence::hop_accumulator(is_public_only);
+
+    for hop in 0..=10 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::Timeout,
+                format!("request timed out after {:?}", timeout),
+            )));
+        }
+
+        let (hop_client, pinned_addrs, hop_headers, hop_had_cookie, used_cookies) = match &mode {
+            Http1RedirectMode::Standard {
+                client,
+                cookie_jar,
+                named_host,
+            } => {
+                // A proxy looks names up itself, on its own network.
+                let pinned = if client.is_proxied_for_url(&current_url) {
+                    None
+                } else {
+                    destination::check(&current_url, named_host, remaining).await?
+                };
+                let mut hop_headers = headers.clone();
+                if let Some(jar) = cookie_jar {
+                    if !hop_headers.contains_key(http1::header::COOKIE) {
+                        let cookie_val = {
+                            let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.cookie_header_for(&current_url, SessionCookieJar::now_unix_secs())
+                        };
+                        if let Some(val) = cookie_val {
+                            if let Ok(hv) = http1::header::HeaderValue::from_str(&val) {
+                                hop_headers.insert(http1::header::COOKIE, hv);
+                            }
+                        }
+                    }
+                }
+                let had_cookie = hop_headers.contains_key(http1::header::COOKIE);
+                (
+                    (*client).clone(),
+                    pinned,
+                    hop_headers,
+                    had_cookie,
+                    cookie_jar.is_some(),
+                )
+            }
+            Http1RedirectMode::PublicOnly => {
+                if !matches!(current_url.scheme(), "http" | "https")
+                    || !current_url.username().is_empty()
+                    || current_url.password().is_some()
+                {
+                    return Err(anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::RedirectBlocked,
+                        format!("blocked unsafe public-only URL: {current_url}"),
+                    )));
+                }
+                let Some(host) = current_url.host_str().map(unbracket_host) else {
+                    return Err(anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::RedirectBlocked,
+                        format!("blocked hostless public-only URL: {current_url}"),
+                    )));
+                };
+                if crate::policy::is_local_or_private_host(host) {
+                    return Err(anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::RedirectBlocked,
+                        format!("blocked non-public host {host} in public-only fetch"),
+                    )));
+                }
+                let Some(port) = current_url.port_or_known_default() else {
+                    return Err(anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::RedirectBlocked,
+                        format!("blocked URL without known port: {current_url}"),
+                    )));
+                };
+                let resolved: Vec<std::net::SocketAddr> =
+                    tokio::time::timeout(remaining, tokio::net::lookup_host((host, port)))
+                        .await
+                        .map_err(|_| {
+                            anyhow::Error::new(TransportError::new(
+                                TransportErrorKind::Timeout,
+                                format!("DNS resolution timed out after {:?}", timeout),
+                            ))
+                        })?
+                        .map_err(|e| {
+                            anyhow::Error::new(
+                                TransportError::new(
+                                    TransportErrorKind::Network,
+                                    format!("DNS lookup failed for {host}: {e}"),
+                                )
+                                .with_retryable(true),
+                            )
+                        })?
+                        .collect();
+                if !crate::policy::source::resolved_addresses_are_public(&resolved) {
+                    return Err(anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::RedirectBlocked,
+                        format!("blocked non-public resolved address for host {host}"),
+                    )));
+                }
+                let pinned_client = shared_pinned_http1_client()?;
+                (pinned_client, Some(resolved), headers.clone(), false, false)
+            }
+        };
+
+        let remaining_after_dns = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if is_public_only && remaining_after_dns.is_zero() {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::Timeout,
+                format!("request timed out after {:?}", timeout),
+            )));
+        }
+
+        let mut resp = execute_http1_get(
+            &hop_client,
+            &current_url,
+            hop_headers,
+            remaining_after_dns,
+            BodySizeLimits {
+                base: max_body_bytes,
+                pdf: opts.pdf_max_body_bytes,
+            },
+            ResponseHeaderPolicy {
+                transport_used_cookies: used_cookies,
+                require_public_capture_headers: opts.require_public_capture_headers,
+            },
+            pinned_addrs,
+        )
+        .await?;
+
+        match &mode {
+            Http1RedirectMode::Standard { cookie_jar, .. } => {
+                if let Some(jar) = cookie_jar {
+                    if !resp.set_cookies.is_empty() {
+                        let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.store_from_url(
+                            &current_url,
+                            &resp.set_cookies,
+                            SessionCookieJar::now_unix_secs(),
+                        );
+                    }
+                }
+            }
+            Http1RedirectMode::PublicOnly => {
+                resp.cache_evidence.verified_public_egress = true;
+            }
+        }
+        resp.cache_evidence.merge_hop(&chain_evidence);
+
+        let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
+        if disable_redirects || !is_redirect {
+            return Ok(resp);
+        }
+        let Some(loc) = resp.location_header.as_deref() else {
+            return Ok(resp);
+        };
+        if hop >= 10 {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::Network,
+                "too many redirects",
+            )));
+        }
+        let Some(target) = current_url.join(loc).ok() else {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked unsafe redirect to {loc}"),
+            )));
+        };
+        let safe = if is_public_only {
+            crate::policy::is_safe_redirect_url(&current_url, &target)
+        } else {
+            crate::policy::is_safe_redirect_url(&origin_url, &target)
+                && crate::policy::is_safe_redirect_url(&current_url, &target)
+        };
+        if !safe {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked unsafe redirect to {target}"),
+            )));
+        }
+        if let Http1RedirectMode::Standard {
+            client, cookie_jar, ..
+        } = &mode
+        {
+            if client.has_dynamic_proxy_routing() {
+                let prev_proxied = client.is_proxied_for_url(&current_url);
+                let next_proxied = client.is_proxied_for_url(&target);
+                if prev_proxied != next_proxied {
+                    let has_jar_cookie = cookie_jar.is_some_and(|jar| {
+                        let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
+                        let now = SessionCookieJar::now_unix_secs();
+                        guard.has_cookie_for(&current_url, now)
+                            || guard.has_cookie_for(&target, now)
+                    });
+                    if hop_had_cookie
+                        || headers.contains_key(http1::header::AUTHORIZATION)
+                        || has_jar_cookie
+                    {
+                        return Err(proxy_route_boundary_error());
+                    }
+                }
+            }
+            if current_url.origin() != target.origin() {
+                headers.remove(http1::header::AUTHORIZATION);
+            }
+        }
+        // Never carry old representation validators across a redirect hop.
+        headers.remove(http1::header::IF_NONE_MATCH);
+        headers.remove(http1::header::IF_MODIFIED_SINCE);
+        chain_evidence = resp.cache_evidence;
+        chain_evidence.redirect_urls.push(target.to_string());
+        current_url = target;
+    }
+    unreachable!("redirect loop exits within 10 hops")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_http1_hops(
+    no_redirect_client: &http1::Http1Client,
+    cookie_jar: Option<&std::sync::Mutex<SessionCookieJar>>,
+    url: &str,
+    headers: http1::header::HeaderMap,
+    timeout: Duration,
+    max_body_bytes: usize,
+    opts: &RequestHeaderOptions,
+    disable_redirects: bool,
+) -> Result<HttpResponse> {
     let origin_url = url::Url::parse(url).map_err(|e| {
         map_http1_send_error(http1::Http1Error::Builder(format!(
             "invalid request URL: {e}"
@@ -1546,127 +1769,20 @@ async fn execute_http1_hops(
         .or(origin_url.host_str())
         .unwrap_or_default()
         .to_string();
-    let mut current_url = origin_url.clone();
-    let mut chain_evidence = HttpCacheEvidence::hop_accumulator(false);
-
-    for hop in 0..=10 {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::Timeout,
-                format!("request timed out after {:?}", timeout),
-            )));
-        }
-        // A proxy looks names up itself, on its own network.
-        let pinned_addrs = if no_redirect_client.is_proxied_for_url(&current_url) {
-            None
-        } else {
-            destination::check(&current_url, &named_host, remaining).await?
-        };
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let mut hop_headers = headers.clone();
-        if let Some(jar) = cookie_jar {
-            if !hop_headers.contains_key(http1::header::COOKIE) {
-                let cookie_val = {
-                    let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.cookie_header_for(&current_url, SessionCookieJar::now_unix_secs())
-                };
-                if let Some(val) = cookie_val {
-                    if let Ok(hv) = http1::header::HeaderValue::from_str(&val) {
-                        hop_headers.insert(http1::header::COOKIE, hv);
-                    }
-                }
-            }
-        }
-        let hop_headers_had_cookie = hop_headers.contains_key(http1::header::COOKIE);
-        let mut resp = execute_http1_get(
-            no_redirect_client,
-            &current_url,
-            hop_headers,
-            remaining,
-            BodySizeLimits {
-                base: max_body_bytes,
-                pdf: opts.pdf_max_body_bytes,
-            },
-            ResponseHeaderPolicy {
-                transport_used_cookies: cookie_jar.is_some(),
-                single_hop: true,
-                require_public_capture_headers: opts.require_public_capture_headers,
-            },
-            pinned_addrs,
-        )
-        .await?;
-        if let Some(jar) = cookie_jar {
-            if !resp.set_cookies.is_empty() {
-                let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
-                guard.store_from_url(
-                    &current_url,
-                    &resp.set_cookies,
-                    SessionCookieJar::now_unix_secs(),
-                );
-            }
-        }
-        resp.cache_evidence.merge_hop(&chain_evidence);
-
-        let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
-        if disable_redirects || !is_redirect {
-            return Ok(resp);
-        }
-        let Some(loc) = resp.location_header.as_deref() else {
-            return Ok(resp);
-        };
-        if hop >= 10 {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::Network,
-                "too many redirects",
-            )));
-        }
-        let target = current_url
-            .join(loc)
-            .ok()
-            .or_else(|| url::Url::parse(loc).ok());
-        let Some(target) = target else {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!("blocked unsafe redirect to {loc}"),
-            )));
-        };
-        let safe = crate::policy::is_safe_redirect_url(&origin_url, &target)
-            && crate::policy::is_safe_redirect_url(&current_url, &target);
-        if !safe {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!("blocked unsafe redirect to {target}"),
-            )));
-        }
-        if no_redirect_client.has_dynamic_proxy_routing() {
-            let prev_proxied = no_redirect_client.is_proxied_for_url(&current_url);
-            let next_proxied = no_redirect_client.is_proxied_for_url(&target);
-            if prev_proxied != next_proxied {
-                let has_jar_cookie = cookie_jar.is_some_and(|jar| {
-                    let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
-                    let now = SessionCookieJar::now_unix_secs();
-                    guard.has_cookie_for(&current_url, now) || guard.has_cookie_for(&target, now)
-                });
-                if hop_headers_had_cookie
-                    || headers.contains_key(http1::header::AUTHORIZATION)
-                    || has_jar_cookie
-                {
-                    return Err(proxy_route_boundary_error());
-                }
-            }
-        }
-        // Never carry old representation validators across a redirect hop.
-        headers.remove(http1::header::IF_NONE_MATCH);
-        headers.remove(http1::header::IF_MODIFIED_SINCE);
-        if current_url.origin() != target.origin() {
-            headers.remove(http1::header::AUTHORIZATION);
-        }
-        chain_evidence = resp.cache_evidence;
-        chain_evidence.redirect_urls.push(target.to_string());
-        current_url = target;
-    }
-    unreachable!("redirect loop exits within 10 hops")
+    execute_http1_redirect_loop(
+        Http1RedirectMode::Standard {
+            client: no_redirect_client,
+            cookie_jar,
+            named_host,
+        },
+        url,
+        headers,
+        timeout,
+        max_body_bytes,
+        opts,
+        disable_redirects,
+    )
+    .await
 }
 
 /// Strictly public-only outbound GET (used for MCP public batch fetches).
@@ -1675,146 +1791,22 @@ async fn execute_http1_hops(
 /// verified public socket addresses via `resolve_to_addrs`.
 async fn execute_public_only_get(
     url: &str,
-    mut headers: http1::header::HeaderMap,
+    headers: http1::header::HeaderMap,
     timeout: Duration,
     max_body_bytes: usize,
     opts: &RequestHeaderOptions,
     disable_redirects: bool,
 ) -> Result<HttpResponse> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut current_url = url.to_string();
-    let mut chain_evidence = HttpCacheEvidence::hop_accumulator(true);
-
-    for hop in 0..=10 {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::Timeout,
-                format!("request timed out after {:?}", timeout),
-            )));
-        }
-        let parsed = url::Url::parse(&current_url).map_err(|_| {
-            anyhow::Error::new(TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!("blocked invalid public-only URL: {current_url}"),
-            ))
-        })?;
-        if !matches!(parsed.scheme(), "http" | "https")
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-        {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!("blocked unsafe public-only URL: {current_url}"),
-            )));
-        }
-        let Some(host) = parsed.host_str().map(unbracket_host) else {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!("blocked hostless public-only URL: {current_url}"),
-            )));
-        };
-        if crate::policy::is_local_or_private_host(host) {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!("blocked non-public host {host} in public-only fetch"),
-            )));
-        }
-        let Some(port) = parsed.port_or_known_default() else {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!("blocked URL without known port: {current_url}"),
-            )));
-        };
-
-        let resolved: Vec<std::net::SocketAddr> =
-            tokio::time::timeout(remaining, tokio::net::lookup_host((host, port)))
-                .await
-                .map_err(|_| {
-                    anyhow::Error::new(TransportError::new(
-                        TransportErrorKind::Timeout,
-                        format!("DNS resolution timed out after {:?}", timeout),
-                    ))
-                })?
-                .map_err(|e| {
-                    anyhow::Error::new(
-                        TransportError::new(
-                            TransportErrorKind::Network,
-                            format!("DNS lookup failed for {host}: {e}"),
-                        )
-                        .with_retryable(true),
-                    )
-                })?
-                .collect();
-        if !crate::policy::source::resolved_addresses_are_public(&resolved) {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!("blocked non-public resolved address for host {host}"),
-            )));
-        }
-
-        let remaining_after_dns = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining_after_dns.is_zero() {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::Timeout,
-                format!("request timed out after {:?}", timeout),
-            )));
-        }
-
-        let pinned_client = shared_pinned_http1_client()?;
-
-        let mut resp = execute_http1_get(
-            &pinned_client,
-            &parsed,
-            headers.clone(),
-            remaining_after_dns,
-            BodySizeLimits {
-                base: max_body_bytes,
-                pdf: opts.pdf_max_body_bytes,
-            },
-            ResponseHeaderPolicy {
-                transport_used_cookies: false,
-                single_hop: true,
-                require_public_capture_headers: opts.require_public_capture_headers,
-            },
-            Some(resolved),
-        )
-        .await?;
-        resp.cache_evidence.verified_public_egress = true;
-        resp.cache_evidence.merge_hop(&chain_evidence);
-
-        let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
-        if disable_redirects || !is_redirect {
-            return Ok(resp);
-        }
-        let Some(loc) = resp.location_header.as_deref() else {
-            return Ok(resp);
-        };
-        if hop >= 10 {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::Network,
-                "too many redirects",
-            )));
-        }
-        let Some(target) = parsed.join(loc).ok().or_else(|| url::Url::parse(loc).ok()) else {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!("blocked unsafe redirect to {loc}"),
-            )));
-        };
-        if !crate::policy::is_safe_redirect_url(&parsed, &target) {
-            return Err(anyhow::Error::new(TransportError::new(
-                TransportErrorKind::RedirectBlocked,
-                format!("blocked unsafe redirect to {target}"),
-            )));
-        }
-        headers.remove(http1::header::IF_NONE_MATCH);
-        headers.remove(http1::header::IF_MODIFIED_SINCE);
-        chain_evidence = resp.cache_evidence;
-        chain_evidence.redirect_urls.push(target.to_string());
-        current_url = target.into();
-    }
-    unreachable!("public-only redirect loop exits within 10 hops")
+    execute_http1_redirect_loop(
+        Http1RedirectMode::PublicOnly,
+        url,
+        headers,
+        timeout,
+        max_body_bytes,
+        opts,
+        disable_redirects,
+    )
+    .await
 }
 
 fn request_headers_http1(

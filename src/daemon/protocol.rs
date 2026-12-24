@@ -221,7 +221,7 @@ impl std::fmt::Debug for DaemonRequest {
             } => {
                 let redacted_proxy = proxy
                     .as_deref()
-                    .map(crate::context::sanitize_proxy_url_for_display);
+                    .map(crate::transport::proxy::ParsedProxyUrl::sanitize_for_display);
                 f.debug_struct("DaemonRequest::HttpGet")
                     .field("url", url)
                     .field("proxy", &redacted_proxy)
@@ -253,7 +253,7 @@ impl std::fmt::Debug for DaemonRequest {
             } => {
                 let redacted_proxy = proxy
                     .as_deref()
-                    .map(crate::context::sanitize_proxy_url_for_display);
+                    .map(crate::transport::proxy::ParsedProxyUrl::sanitize_for_display);
                 f.debug_struct("DaemonRequest::CefRender")
                     .field("url", url)
                     .field("wait_for_selector", wait_for_selector)
@@ -474,6 +474,44 @@ impl DaemonResponseHeader {
         self.cef_startup_failure = failure;
         self
     }
+
+    pub fn from_error(err: &anyhow::Error, cef: bool) -> Self {
+        if let Some(too_large) = err.downcast_ref::<crate::transport::ResponseTooLargeError>() {
+            let mut hdr = Self::err(
+                err.to_string(),
+                Some(TransportErrorKind::ResponseTooLarge),
+                Some(too_large.limit_bytes),
+            );
+            if cef {
+                hdr = hdr
+                    .with_cef_startup_failure(crate::transport::cef::cef_startup_failure_kind(err));
+            }
+            return hdr;
+        }
+        if !cef {
+            if let Some(challenge) = err.downcast_ref::<crate::transport::ChallengeTransportError>()
+            {
+                return Self::challenge(challenge);
+            }
+        }
+        let startup_failure = if cef {
+            crate::transport::cef::cef_startup_failure_kind(err)
+        } else {
+            None
+        };
+        let kind = if startup_failure.is_some() {
+            TransportErrorKind::LoadError
+        } else {
+            crate::transport::transport_error_kind(err).unwrap_or(TransportErrorKind::Network)
+        };
+        let mut hdr = Self::err(err.to_string(), Some(kind), None);
+        if cef {
+            hdr = hdr.with_cef_startup_failure(startup_failure);
+        } else {
+            hdr = hdr.with_retryable(crate::transport::is_retryable_network_error(err));
+        }
+        hdr
+    }
 }
 
 pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
@@ -523,19 +561,31 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     Ok(Some(line))
 }
 
+pub async fn write_frame_slices<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    header: &DaemonResponseHeader,
+    slices: &[&[u8]],
+) -> Result<()> {
+    let total_bytes: usize = slices.iter().map(|s| s.len()).sum();
+    debug_assert_eq!(total_bytes, header.body_bytes);
+    let mut encoded = serde_json::to_string(header)?;
+    encoded.push('\n');
+    writer.write_all(encoded.as_bytes()).await?;
+    for slice in slices {
+        if !slice.is_empty() {
+            writer.write_all(slice).await?;
+        }
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     header: &DaemonResponseHeader,
     body: &[u8],
 ) -> Result<()> {
-    let mut encoded = serde_json::to_string(header)?;
-    encoded.push('\n');
-    writer.write_all(encoded.as_bytes()).await?;
-    if !body.is_empty() {
-        writer.write_all(body).await?;
-    }
-    writer.flush().await?;
-    Ok(())
+    write_frame_slices(writer, header, &[body]).await
 }
 
 pub async fn read_frame<R: AsyncBufRead + Unpin>(

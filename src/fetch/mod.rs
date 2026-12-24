@@ -1298,13 +1298,7 @@ pub fn diagnostic_path(raw: &str) -> String {
 
 /// Returns only the normalized `scheme://host[:port]` origin for allowlisted
 /// authenticated diagnostics (stripping paths, queries, fragments, userinfo).
-pub fn sanitize_diagnostic_origin(raw: &str) -> String {
-    url::Url::parse(raw)
-        .ok()
-        .and_then(|u| CanonicalOrigin::from_url(&u).ok())
-        .map(|o| o.serialized())
-        .unwrap_or_else(|| "redacted-origin".to_string())
-}
+pub use crate::auth::sanitize_diagnostic_origin;
 
 /// Enforces the Milestone 9 §4.3 diagnostic allowlist on `FetchError` values
 /// produced inside `AuthenticatedRuntime` (operation, normalized origin, HTTP

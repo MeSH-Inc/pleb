@@ -12,6 +12,7 @@
 #endif
 
 #include "browser_environment.h"
+#include "cef_util.h"
 #include "include/capi/cef_app_capi.h"
 #include "include/capi/cef_command_line_capi.h"
 #include "include/capi/cef_process_message_capi.h"
@@ -64,25 +65,6 @@ static void CEF_CALLBACK helper_on_context_created(
     }
 }
 
-static char* helper_cef_string_to_cstr(cef_string_userfree_t s) {
-    if (!s) return NULL;
-    char* out = NULL;
-    if (s->str && s->length > 0) {
-        cef_string_utf8_t utf8 = {};
-        cef_string_utf16_to_utf8(s->str, s->length, &utf8);
-        if (utf8.str && utf8.length > 0) {
-            out = (char*)malloc(utf8.length + 1);
-            if (out) {
-                memcpy(out, utf8.str, utf8.length);
-                out[utf8.length] = '\0';
-            }
-        }
-        cef_string_utf8_clear(&utf8);
-    }
-    cef_string_userfree_free(s);
-    return out;
-}
-
 #ifdef __linux__
 // On Linux, Chromium's seccomp-BPF + namespace sandbox blocks /proc/self reads
 // from inside the renderer subprocess, so the browser process inspects
@@ -101,7 +83,7 @@ static int CEF_CALLBACK helper_on_process_message_received(
         return 0;
     }
 
-    char* msg_name = helper_cef_string_to_cstr(message->get_name(message));
+    char* msg_name = pleb_cef_string_to_cstr(message->get_name(message));
     if (!msg_name || strcmp(msg_name, "pleb.sandbox_probe") != 0) {
         free(msg_name);
         return 0;
@@ -114,8 +96,8 @@ static int CEF_CALLBACK helper_on_process_message_received(
         return 1;
     }
 
-    char* nonce = helper_cef_string_to_cstr(args->get_string(args, 0));
-    char* probe_path = helper_cef_string_to_cstr(args->get_string(args, 1));
+    char* nonce = pleb_cef_string_to_cstr(args->get_string(args, 0));
+    char* probe_path = pleb_cef_string_to_cstr(args->get_string(args, 1));
     args->base.release(&args->base);
 
     int file_probe_blocked = 0;

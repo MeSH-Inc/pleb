@@ -346,10 +346,11 @@ impl BrotliStreamDecoder {
         Ok(())
     }
 
-    fn finish(mut self, limit: usize) -> Result<Vec<u8>, BodyReadError> {
+    fn finish(mut self) -> Result<Vec<u8>, BodyReadError> {
         if self.finished {
             return Ok(self.writer.buf);
         }
+        let limit = self.writer.limit;
         loop {
             let mut avail_in = 0usize;
             let mut input_offset = 0usize;
@@ -469,26 +470,41 @@ impl StreamingDecoder {
         }
     }
 
-    fn finish(self, limit: usize) -> Result<Vec<u8>, BodyReadError> {
-        match self {
-            Self::Brotli(d) => d.finish(limit),
-            Self::Gzip(mut d) => {
-                if let Err(err) = d.try_finish() {
-                    if d.get_ref().exceeded {
-                        return Err(BodyReadError::TooLarge { limit_bytes: limit });
-                    }
-                    return Err(BodyReadError::Decode(format!(
-                        "failed to finalize gzip response body: {err}"
-                    )));
-                }
-                match d.finish() {
-                    Ok(w) => Ok(w.buf),
-                    Err(err) => Err(BodyReadError::Decode(format!(
-                        "failed to finalize gzip response body: {err}"
-                    ))),
-                }
+    fn finish_stream_decoder<D>(
+        decoder: &mut D,
+        try_finish: impl FnOnce(&mut D) -> io::Result<()>,
+        exceeded: impl Fn(&D) -> bool,
+        label: &str,
+        limit: usize,
+    ) -> Result<(), BodyReadError> {
+        if let Err(err) = try_finish(decoder) {
+            if exceeded(decoder) {
+                return Err(BodyReadError::TooLarge { limit_bytes: limit });
             }
-            Self::DeflatePending { pending, .. } => {
+            return Err(BodyReadError::Decode(format!(
+                "failed to finalize {label} response body: {err}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Vec<u8>, BodyReadError> {
+        match self {
+            Self::Brotli(d) => d.finish(),
+            Self::Gzip(mut d) => {
+                let limit = d.get_ref().limit;
+                Self::finish_stream_decoder(
+                    &mut d,
+                    |d| d.try_finish(),
+                    |d| d.get_ref().exceeded,
+                    "gzip",
+                    limit,
+                )?;
+                d.finish().map(|w| w.buf).map_err(|err| {
+                    BodyReadError::Decode(format!("failed to finalize gzip response body: {err}"))
+                })
+            }
+            Self::DeflatePending { pending, limit } => {
                 if pending.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -501,44 +517,41 @@ impl StreamingDecoder {
                         "failed to decompress deflate response body: {err}"
                     )));
                 }
-                match d.finish() {
-                    Ok(w) => Ok(w.buf),
-                    Err(err) => Err(BodyReadError::Decode(format!(
+                d.finish().map(|w| w.buf).map_err(|err| {
+                    BodyReadError::Decode(format!(
                         "failed to finalize deflate response body: {err}"
-                    ))),
-                }
+                    ))
+                })
             }
             Self::Zlib(mut d) => {
-                if let Err(err) = d.try_finish() {
-                    if d.get_ref().exceeded {
-                        return Err(BodyReadError::TooLarge { limit_bytes: limit });
-                    }
-                    return Err(BodyReadError::Decode(format!(
+                let limit = d.get_ref().limit;
+                Self::finish_stream_decoder(
+                    &mut d,
+                    |d| d.try_finish(),
+                    |d| d.get_ref().exceeded,
+                    "zlib deflate",
+                    limit,
+                )?;
+                d.finish().map(|w| w.buf).map_err(|err| {
+                    BodyReadError::Decode(format!(
                         "failed to finalize zlib deflate response body: {err}"
-                    )));
-                }
-                match d.finish() {
-                    Ok(w) => Ok(w.buf),
-                    Err(err) => Err(BodyReadError::Decode(format!(
-                        "failed to finalize zlib deflate response body: {err}"
-                    ))),
-                }
+                    ))
+                })
             }
             Self::RawDeflate(mut d) => {
-                if let Err(err) = d.try_finish() {
-                    if d.get_ref().exceeded {
-                        return Err(BodyReadError::TooLarge { limit_bytes: limit });
-                    }
-                    return Err(BodyReadError::Decode(format!(
+                let limit = d.get_ref().limit;
+                Self::finish_stream_decoder(
+                    &mut d,
+                    |d| d.try_finish(),
+                    |d| d.get_ref().exceeded,
+                    "raw deflate",
+                    limit,
+                )?;
+                d.finish().map(|w| w.buf).map_err(|err| {
+                    BodyReadError::Decode(format!(
                         "failed to finalize raw deflate response body: {err}"
-                    )));
-                }
-                match d.finish() {
-                    Ok(w) => Ok(w.buf),
-                    Err(err) => Err(BodyReadError::Decode(format!(
-                        "failed to finalize raw deflate response body: {err}"
-                    ))),
-                }
+                    ))
+                })
             }
         }
     }
@@ -554,7 +567,7 @@ fn decode_single_layer(
     }
     let mut decoder = StreamingDecoder::new(encoding, limit);
     decoder.write_chunk(input, limit)?;
-    decoder.finish(limit)
+    decoder.finish()
 }
 
 /// Reads an `Http1Response` body while streaming bounded `Content-Encoding` decompression
@@ -568,13 +581,18 @@ pub(crate) async fn read_http1_body_bounded(
     }
     let encodings = parse_content_encodings(resp.headers())?;
 
+    let mut scratch = Vec::with_capacity(16 * 1024);
     let Some(mut layers) = encodings else {
         let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(BodyReadError::Transport)? {
-            if chunk.len() > limit.saturating_sub(body.len()) {
+        while resp
+            .read_chunk_into(&mut scratch)
+            .await
+            .map_err(BodyReadError::Transport)?
+        {
+            if scratch.len() > limit.saturating_sub(body.len()) {
                 return Err(BodyReadError::TooLarge { limit_bytes: limit });
             }
-            body.extend_from_slice(&chunk);
+            body.extend_from_slice(&scratch);
         }
         return Ok(body);
     };
@@ -589,15 +607,19 @@ pub(crate) async fn read_http1_body_bounded(
     let mut wire_bytes = 0usize;
     let mut decoder = StreamingDecoder::new(outermost, limit);
 
-    while let Some(chunk) = resp.chunk().await.map_err(BodyReadError::Transport)? {
-        if chunk.is_empty() {
+    while resp
+        .read_chunk_into(&mut scratch)
+        .await
+        .map_err(BodyReadError::Transport)?
+    {
+        if scratch.is_empty() {
             continue;
         }
-        wire_bytes = wire_bytes.saturating_add(chunk.len());
+        wire_bytes = wire_bytes.saturating_add(scratch.len());
         if wire_bytes > wire_cap {
             return Err(BodyReadError::TooLarge { limit_bytes: limit });
         }
-        decoder.write_chunk(&chunk, limit)?;
+        decoder.write_chunk(&scratch, limit)?;
     }
 
     if wire_bytes == 0 {
@@ -605,7 +627,7 @@ pub(crate) async fn read_http1_body_bounded(
         return Ok(Vec::new());
     }
 
-    let mut current = decoder.finish(limit)?;
+    let mut current = decoder.finish()?;
     while let Some(next_layer) = layers.pop() {
         current = decode_single_layer(&current, next_layer, limit)?;
     }
@@ -630,7 +652,7 @@ fn decode_streaming_chunked(
         offset += chunk_len;
         step += 1;
     }
-    decoder.finish(limit)
+    decoder.finish()
 }
 
 /// Internal fuzz/regression helper decoding stacked `Content-Encoding` layers with strict
@@ -1013,7 +1035,7 @@ mod tests {
         let mut d = BrotliStreamDecoder::new(100_000);
         d.write_chunk(&bomb_br, 100_000).unwrap();
         let peak = d.budget.peak_bytes.load(Ordering::Acquire);
-        let decoded = d.finish(100_000).unwrap();
+        let decoded = d.finish().unwrap();
         assert_eq!(decoded.len(), 100_000);
         assert!(
             peak <= MAX_BROTLI_TOTAL_LIVE_BYTES,
@@ -1031,7 +1053,7 @@ mod tests {
         let mut capped = BrotliStreamDecoder::with_memory_limits(100_000, 1024, 1024);
         let cap_err = capped
             .write_chunk(&bomb_br, 100_000)
-            .and_then(|()| capped.finish(100_000))
+            .and_then(|()| capped.finish())
             .unwrap_err();
         assert!(
             matches!(cap_err, BodyReadError::Decode(msg) if msg.contains("memory limit")),

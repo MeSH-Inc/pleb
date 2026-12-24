@@ -326,6 +326,14 @@ impl StatusCode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SearchRedirectError {
+    #[error("search redirect refused because the origin changed")]
+    OriginChanged,
+    #[error("search redirect limit reached")]
+    LimitReached,
+}
+
 #[derive(Debug)]
 pub enum Http1Error {
     Builder(String),
@@ -333,7 +341,7 @@ pub enum Http1Error {
     Connect(String),
     Io(String),
     Protocol(String),
-    Redirect(Box<dyn std::error::Error + Send + Sync>),
+    Redirect(SearchRedirectError),
 }
 
 impl Http1Error {
@@ -347,11 +355,6 @@ impl Http1Error {
 
     pub fn is_builder(&self) -> bool {
         matches!(self, Self::Builder(_))
-    }
-
-    /// Already omits full URLs/query strings from error text to protect query API keys.
-    pub fn without_url(self) -> Self {
-        self
     }
 }
 
@@ -371,10 +374,30 @@ impl fmt::Display for Http1Error {
 impl std::error::Error for Http1Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Redirect(err) => Some(err.as_ref()),
+            Self::Redirect(err) => Some(err),
             _ => None,
         }
     }
+}
+
+/// Build an HTTP/1.1 client for search API providers with origin-bound redirects
+/// so API keys and authorization headers never leak cross-origin.
+pub(crate) fn build_search_http_client(
+    timeout: Duration,
+    proxy: super::ProxyPolicy,
+) -> Result<Http1Client, Http1Error> {
+    let mut default_headers = header::HeaderMap::new();
+    default_headers.insert(
+        header::ACCEPT_ENCODING,
+        header::HeaderValue::from_static("gzip, deflate, br"),
+    );
+    Http1Client::builder_lazy()
+        .user_agent(concat!("pleb/", env!("CARGO_PKG_VERSION")))
+        .default_headers(default_headers)
+        .redirect_policy(RedirectPolicy::SameOrigin { max_hops: 5 })
+        .timeout(timeout)
+        .proxy_policy(proxy)
+        .build()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,12 +486,12 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-enum HttpStream {
+pub enum MaybeTlsStream {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
 }
 
-impl HttpStream {
+impl MaybeTlsStream {
     /// Whether an idle pooled connection can carry another request. A server may close it at any
     /// time, and a POST that fails on it cannot be replayed, so this runs before any byte is sent.
     async fn is_reusable(&mut self) -> bool {
@@ -516,7 +539,7 @@ fn peek_now(tcp: &TcpStream) -> io::Result<usize> {
     usize::try_from(n).map_err(|_| io::Error::last_os_error())
 }
 
-impl AsyncRead for HttpStream {
+impl AsyncRead for MaybeTlsStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -529,7 +552,7 @@ impl AsyncRead for HttpStream {
     }
 }
 
-impl AsyncWrite for HttpStream {
+impl AsyncWrite for MaybeTlsStream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -566,7 +589,7 @@ struct PoolKey {
 
 struct PooledConn {
     key: PoolKey,
-    stream: HttpStream,
+    stream: MaybeTlsStream,
     idle_since: Instant,
 }
 
@@ -576,7 +599,7 @@ struct ConnectionPool {
 }
 
 impl ConnectionPool {
-    async fn checkout(&self, key: &PoolKey) -> Option<HttpStream> {
+    async fn checkout(&self, key: &PoolKey) -> Option<MaybeTlsStream> {
         loop {
             let mut stream = self.take(key)?;
             if stream.is_reusable().await {
@@ -585,7 +608,7 @@ impl ConnectionPool {
         }
     }
 
-    fn take(&self, key: &PoolKey) -> Option<HttpStream> {
+    fn take(&self, key: &PoolKey) -> Option<MaybeTlsStream> {
         let now = Instant::now();
         let mut guard = self.conns.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|c| now.saturating_duration_since(c.idle_since) < IDLE_CONNECTION_TTL);
@@ -593,7 +616,7 @@ impl ConnectionPool {
         guard.remove(pos).map(|c| c.stream)
     }
 
-    fn checkin(&self, key: PoolKey, stream: HttpStream) {
+    fn checkin(&self, key: PoolKey, stream: MaybeTlsStream) {
         let now = Instant::now();
         let mut guard = self.conns.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|c| now.saturating_duration_since(c.idle_since) < IDLE_CONNECTION_TTL);
@@ -887,18 +910,13 @@ impl Http1RequestBuilder {
 
             let target = current_url
                 .join(&location)
-                .or_else(|_| Url::parse(&location))
                 .map_err(|e| Http1Error::Protocol(format!("invalid redirect Location: {e}")))?;
 
             if http_origin_owned(&target) != origin_key {
-                return Err(Http1Error::Redirect(Box::new(
-                    crate::context::SearchRedirectError::OriginChanged,
-                )));
+                return Err(Http1Error::Redirect(SearchRedirectError::OriginChanged));
             }
             if hop >= max_hops {
-                return Err(Http1Error::Redirect(Box::new(
-                    crate::context::SearchRedirectError::LimitReached,
-                )));
+                return Err(Http1Error::Redirect(SearchRedirectError::LimitReached));
             }
 
             // Drain/close the redirect response body cleanly before following.
@@ -913,9 +931,7 @@ impl Http1RequestBuilder {
             current_url = target;
         }
 
-        Err(Http1Error::Redirect(Box::new(
-            crate::context::SearchRedirectError::LimitReached,
-        )))
+        Err(Http1Error::Redirect(SearchRedirectError::LimitReached))
     }
 }
 
@@ -925,6 +941,122 @@ fn http_origin_owned(url: &Url) -> (String, Option<String>, Option<u16>) {
         url.host_str().map(|h| h.to_ascii_lowercase()),
         url.port_or_known_default(),
     )
+}
+
+pub(crate) const SEARCH_ERROR_BODY_LIMIT: usize = 8 * 1024;
+
+pub(crate) struct SearchExchangeResponse {
+    pub(crate) status_code: u16,
+    pub(crate) content_type: Option<String>,
+    pub(crate) response_headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
+}
+
+pub(crate) enum SearchExchangeError {
+    Timeout(String),
+    Redirect(SearchRedirectError),
+    TooLarge {
+        status_code: u16,
+        limit_bytes: usize,
+    },
+    Transport(String),
+}
+
+pub(crate) async fn search_exchange(
+    client: &Http1Client,
+    method: &str,
+    url: &str,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    timeout: Duration,
+    max_body_bytes: usize,
+) -> Result<SearchExchangeResponse, SearchExchangeError> {
+    let mut req_builder = if method == "POST" {
+        client.post(url)
+    } else {
+        client.get(url)
+    };
+    req_builder = req_builder.timeout(timeout);
+    for (name, value) in headers {
+        req_builder = req_builder.header(name, value);
+    }
+    if !body.is_empty() {
+        req_builder = req_builder.body(body);
+    }
+
+    let mut resp = req_builder.send().await.map_err(|err| match err {
+        Http1Error::Redirect(redir) => SearchExchangeError::Redirect(redir),
+        Http1Error::Timeout(msg) => SearchExchangeError::Timeout(msg),
+        other => SearchExchangeError::Transport(other.to_string()),
+    })?;
+
+    let status_code = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut response_headers = Vec::new();
+    for name in [
+        header::RETRY_AFTER,
+        "x-ratelimit-limit",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+    ] {
+        if let Some(val) = resp.headers().get(name).and_then(|v| v.to_str().ok()) {
+            response_headers.push((name.to_string(), val.to_string()));
+        }
+    }
+
+    let resp_body = if resp.status().is_success() {
+        let is_encoded = super::encoding::parse_content_encodings(resp.headers())
+            .ok()
+            .flatten()
+            .is_some();
+        if !is_encoded
+            && resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                .is_some_and(|len| len > max_body_bytes as u64)
+        {
+            return Err(SearchExchangeError::TooLarge {
+                status_code,
+                limit_bytes: max_body_bytes,
+            });
+        }
+        super::encoding::read_http1_body_bounded(&mut resp, max_body_bytes)
+            .await
+            .map_err(|err| match err {
+                super::encoding::BodyReadError::TooLarge { .. } => SearchExchangeError::TooLarge {
+                    status_code,
+                    limit_bytes: max_body_bytes,
+                },
+                super::encoding::BodyReadError::Transport(Http1Error::Timeout(msg)) => {
+                    SearchExchangeError::Timeout(msg)
+                }
+                super::encoding::BodyReadError::Transport(err) => {
+                    SearchExchangeError::Transport(err.to_string())
+                }
+                super::encoding::BodyReadError::Decode(msg)
+                | super::encoding::BodyReadError::UnsupportedEncoding(msg) => {
+                    SearchExchangeError::Transport(msg)
+                }
+            })?
+    } else if status_code == 400 {
+        super::encoding::read_http1_body_bounded(&mut resp, SEARCH_ERROR_BODY_LIMIT)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    Ok(SearchExchangeResponse {
+        status_code,
+        content_type,
+        response_headers,
+        body: resp_body,
+    })
 }
 
 async fn send_single_hop(
@@ -1284,60 +1416,48 @@ async fn dial_target(
     target_port: u16,
     pinned_addrs: Option<&[SocketAddr]>,
     deadline: tokio::time::Instant,
-) -> Result<HttpStream, Http1Error> {
-    if let Some(addrs) = pinned_addrs {
-        let tcp = dial_tcp_addrs(addrs, deadline).await?;
-        return if target_https {
-            Ok(HttpStream::Tls(Box::new(
-                wrap_tls(tcp, target_host, client, deadline).await?,
-            )))
-        } else {
-            Ok(HttpStream::Plain(tcp))
-        };
-    }
-
-    let Some(proxy) = hop_proxy else {
-        let tcp = dial_tcp_host(target_host, target_port, deadline).await?;
-        return if target_https {
-            Ok(HttpStream::Tls(Box::new(
-                wrap_tls(tcp, target_host, client, deadline).await?,
-            )))
-        } else {
-            Ok(HttpStream::Plain(tcp))
-        };
+) -> Result<MaybeTlsStream, Http1Error> {
+    let (mut tcp, tls_host) = if let Some(addrs) = pinned_addrs {
+        (
+            dial_tcp_addrs(addrs, deadline).await?,
+            target_https.then_some(target_host),
+        )
+    } else if let Some(proxy) = hop_proxy {
+        match proxy.scheme {
+            ProxyScheme::Http => {
+                let mut tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
+                if target_https {
+                    http_proxy_connect(&mut tcp, proxy, target_host, target_port, deadline).await?;
+                }
+                (tcp, target_https.then_some(target_host))
+            }
+            ProxyScheme::Https => {
+                debug_assert!(
+                    !target_https,
+                    "send_single_hop rejects HTTPS targets through https:// proxies"
+                );
+                let tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
+                (tcp, Some(proxy.host.as_str()))
+            }
+            ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
+                let mut tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
+                socks5_handshake(&mut tcp, proxy, target_host, target_port, deadline).await?;
+                (tcp, target_https.then_some(target_host))
+            }
+        }
+    } else {
+        (
+            dial_tcp_host(target_host, target_port, deadline).await?,
+            target_https.then_some(target_host),
+        )
     };
 
-    match proxy.scheme {
-        ProxyScheme::Http => {
-            let mut tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
-            if !target_https {
-                return Ok(HttpStream::Plain(tcp));
-            }
-            http_proxy_connect(&mut tcp, proxy, target_host, target_port, deadline).await?;
-            Ok(HttpStream::Tls(Box::new(
-                wrap_tls(tcp, target_host, client, deadline).await?,
-            )))
-        }
-        ProxyScheme::Https => {
-            debug_assert!(
-                !target_https,
-                "send_single_hop rejects HTTPS targets through https:// proxies"
-            );
-            let tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
-            let proxy_tls = wrap_tls(tcp, &proxy.host, client, deadline).await?;
-            Ok(HttpStream::Tls(Box::new(proxy_tls)))
-        }
-        ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
-            let mut tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
-            socks5_handshake(&mut tcp, proxy, target_host, target_port, deadline).await?;
-            if target_https {
-                Ok(HttpStream::Tls(Box::new(
-                    wrap_tls(tcp, target_host, client, deadline).await?,
-                )))
-            } else {
-                Ok(HttpStream::Plain(tcp))
-            }
-        }
+    let _ = &mut tcp;
+    match tls_host {
+        Some(host) => Ok(MaybeTlsStream::Tls(Box::new(
+            wrap_tls(tcp, host, client, deadline).await?,
+        ))),
+        None => Ok(MaybeTlsStream::Plain(tcp)),
     }
 }
 
@@ -1368,9 +1488,9 @@ async fn http_proxy_connect<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|e| Http1Error::Connect(format!("proxy CONNECT write failed: {e}")))?;
 
     let mut buf = Vec::with_capacity(512);
-    let mut tmp = vec![0u8; 1024];
+    let mut scanned = 0usize;
     loop {
-        if let Some(header_end) = find_crlf_crlf(&buf) {
+        if let Some(header_end) = find_delim_incremental(&buf, b"\r\n\r\n", &mut scanned) {
             let status_line = std::str::from_utf8(&buf[..header_end])
                 .ok()
                 .and_then(|s| s.lines().next())
@@ -1397,8 +1517,9 @@ async fn http_proxy_connect<S: AsyncRead + AsyncWrite + Unpin>(
                 "HTTP proxy CONNECT response headers exceeded limit".to_string(),
             ));
         }
+        buf.reserve(1024);
         let rem = remaining_timeout(deadline)?;
-        let n = tokio::time::timeout(rem, stream.read(&mut tmp))
+        let n = tokio::time::timeout(rem, stream.read_buf(&mut buf))
             .await
             .map_err(|_| Http1Error::Timeout("proxy CONNECT response timed out".to_string()))?
             .map_err(|e| Http1Error::Connect(format!("proxy CONNECT read failed: {e}")))?;
@@ -1407,7 +1528,6 @@ async fn http_proxy_connect<S: AsyncRead + AsyncWrite + Unpin>(
                 "HTTP proxy closed connection during CONNECT handshake".to_string(),
             ));
         }
-        buf.extend_from_slice(&tmp[..n]);
     }
 }
 
@@ -1606,7 +1726,7 @@ enum BodyFraming {
 }
 
 async fn exchange_on_stream(
-    stream: &mut HttpStream,
+    stream: &mut MaybeTlsStream,
     wire_request: &[u8],
     method: Method,
     deadline: tokio::time::Instant,
@@ -1633,12 +1753,12 @@ async fn exchange_on_stream(
     }
 
     let mut raw = Vec::with_capacity(2048);
-    let mut tmp = vec![0u8; 4096];
     let mut interim_count = 0usize;
 
     loop {
+        let mut scanned = 0usize;
         let header_end = loop {
-            if let Some(pos) = find_crlf_crlf(&raw) {
+            if let Some(pos) = find_delim_incremental(&raw, b"\r\n\r\n", &mut scanned) {
                 break pos;
             }
             if raw.len() >= MAX_HEADER_BLOCK_BYTES {
@@ -1646,8 +1766,9 @@ async fn exchange_on_stream(
                     "HTTP response headers exceeded 64 KiB limit".to_string(),
                 )));
             }
+            raw.reserve(4096);
             let rem = remaining_timeout(deadline).map_err(ExchangeErr::Fatal)?;
-            match tokio::time::timeout(rem, stream.read(&mut tmp)).await {
+            match tokio::time::timeout(rem, stream.read_buf(&mut raw)).await {
                 Ok(Ok(0)) => {
                     if raw.is_empty() && interim_count == 0 {
                         return Err(ExchangeErr::StaleRetryable);
@@ -1656,7 +1777,7 @@ async fn exchange_on_stream(
                         "unexpected EOF while reading HTTP response headers".to_string(),
                     )));
                 }
-                Ok(Ok(n)) => raw.extend_from_slice(&tmp[..n]),
+                Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
                     if raw.is_empty() && interim_count == 0 {
                         return Err(ExchangeErr::StaleRetryable);
@@ -1704,8 +1825,24 @@ async fn exchange_on_stream(
     }
 }
 
-fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
+/// Scans `buf` for `delim`, resuming from `scanned_up_to` with `delim.len() - 1` overlap
+/// so repeated calls while streaming data stay linear-time.
+pub(crate) fn find_delim_incremental(
+    buf: &[u8],
+    delim: &[u8],
+    scanned_up_to: &mut usize,
+) -> Option<usize> {
+    if delim.is_empty() || buf.len() < delim.len() {
+        return None;
+    }
+    let start = (*scanned_up_to).min(buf.len());
+    if let Some(rel) = buf[start..].windows(delim.len()).position(|w| w == delim) {
+        let pos = start + rel;
+        *scanned_up_to = pos;
+        return Some(pos);
+    }
+    *scanned_up_to = buf.len().saturating_sub(delim.len() - 1);
+    None
 }
 
 fn find_crlf(buf: &[u8]) -> Option<usize> {
@@ -1895,7 +2032,7 @@ fn connection_allows_keepalive(http11: bool, headers: &HeaderMap) -> bool {
 fn build_response(
     url: Url,
     parsed: ParsedHead,
-    stream: HttpStream,
+    stream: MaybeTlsStream,
     deadline: tokio::time::Instant,
     allow_keep_alive: bool,
     pool_return: Option<(Arc<ConnectionPool>, PoolKey)>,
@@ -1929,7 +2066,7 @@ fn build_response(
             stream: Some(stream),
             buf: parsed.leftover,
             pos: 0,
-            stage: ChunkStage::Size,
+            stage: ChunkStage::Size { scanned: 0 },
             pool_return: can_reuse.then_some(pool_return).flatten(),
         },
         BodyFraming::UntilEof => BodyReaderState::UntilEof {
@@ -1949,30 +2086,30 @@ fn build_response(
 }
 
 enum ChunkStage {
-    Size,
+    Size { scanned: usize },
     Data(u64),
     DataCrlf,
-    Trailers { seen_bytes: usize },
+    Trailers { seen_bytes: usize, scanned: usize },
 }
 
 enum BodyReaderState {
     Done,
     ContentLength {
-        stream: Option<HttpStream>,
+        stream: Option<MaybeTlsStream>,
         buf: Vec<u8>,
         pos: usize,
         remaining: u64,
         pool_return: Option<(Arc<ConnectionPool>, PoolKey)>,
     },
     Chunked {
-        stream: Option<HttpStream>,
+        stream: Option<MaybeTlsStream>,
         buf: Vec<u8>,
         pos: usize,
         stage: ChunkStage,
         pool_return: Option<(Arc<ConnectionPool>, PoolKey)>,
     },
     UntilEof {
-        stream: Option<HttpStream>,
+        stream: Option<MaybeTlsStream>,
         buf: Vec<u8>,
         pos: usize,
     },
@@ -1999,10 +2136,23 @@ impl Http1Response {
         &self.headers
     }
 
+    #[cfg(test)]
     pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, Http1Error> {
+        let mut out = Vec::new();
+        if self.read_chunk_into(&mut out).await? {
+            Ok(Some(out))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Reads the next body chunk into `out` (clearing `out` first), returning
+    /// `Ok(true)` if bytes were written or `Ok(false)` at EOF.
+    pub(crate) async fn read_chunk_into(&mut self, out: &mut Vec<u8>) -> Result<bool, Http1Error> {
+        out.clear();
         let deadline = self.deadline;
         match &mut self.reader {
-            BodyReaderState::Done => Ok(None),
+            BodyReaderState::Done => Ok(false),
             BodyReaderState::ContentLength {
                 stream,
                 buf,
@@ -2010,19 +2160,11 @@ impl Http1Response {
                 remaining,
                 pool_return,
             } => {
-                if *remaining == 0 {
-                    if *pos == buf.len() {
-                        if let (Some(s), Some((pool, key))) = (stream.take(), pool_return.take()) {
-                            pool.checkin(key, s);
-                        }
-                    }
-                    self.reader = BodyReaderState::Done;
-                    return Ok(None);
-                }
+                debug_assert!(*remaining > 0);
                 if *pos < buf.len() {
                     let avail = buf.len() - *pos;
                     let take = (avail as u64).min(*remaining) as usize;
-                    let out = buf[*pos..*pos + take].to_vec();
+                    out.extend_from_slice(&buf[*pos..*pos + take]);
                     *pos += take;
                     *remaining -= take as u64;
                     if *remaining == 0 {
@@ -2035,25 +2177,33 @@ impl Http1Response {
                         }
                         self.reader = BodyReaderState::Done;
                     }
-                    return Ok(Some(out));
+                    return Ok(true);
                 }
 
                 let to_read = (*remaining).min(READ_CHUNK_SIZE as u64) as usize;
-                let mut out = vec![0u8; to_read];
                 let s = stream
                     .as_mut()
                     .ok_or_else(|| Http1Error::Io("HTTP body stream already closed".into()))?;
+                out.reserve(to_read);
                 let rem = remaining_timeout(deadline)?;
-                let n = tokio::time::timeout(rem, s.read(&mut out))
-                    .await
-                    .map_err(|_| Http1Error::Timeout("HTTP body read timed out".into()))?
-                    .map_err(|e| Http1Error::Io(format!("HTTP body read failed: {e}")))?;
+                let mut read_buf = ReadBuf::uninit(&mut out.spare_capacity_mut()[..to_read]);
+                let n = tokio::time::timeout(rem, async {
+                    std::future::poll_fn(|cx| Pin::new(&mut *s).poll_read(cx, &mut read_buf))
+                        .await?;
+                    Ok::<usize, io::Error>(read_buf.filled().len())
+                })
+                .await
+                .map_err(|_| Http1Error::Timeout("HTTP body read timed out".into()))?
+                .map_err(|e| Http1Error::Io(format!("HTTP body read failed: {e}")))?;
                 if n == 0 {
                     return Err(Http1Error::Io(
                         "unexpected EOF before Content-Length completed".into(),
                     ));
                 }
-                out.truncate(n);
+                // SAFETY: `read_buf.filled()` initialized exactly `n` bytes in `out`'s spare capacity.
+                unsafe {
+                    out.set_len(n);
+                }
                 *remaining -= n as u64;
                 if *remaining == 0 {
                     if let (Some(s), Some((pool, key))) = (stream.take(), pool_return.take()) {
@@ -2061,29 +2211,38 @@ impl Http1Response {
                     }
                     self.reader = BodyReaderState::Done;
                 }
-                Ok(Some(out))
+                Ok(true)
             }
             BodyReaderState::UntilEof { stream, buf, pos } => {
                 if *pos < buf.len() {
-                    let out = buf[*pos..].to_vec();
+                    out.extend_from_slice(&buf[*pos..]);
                     *pos = buf.len();
-                    return Ok(Some(out));
+                    return Ok(true);
                 }
-                let mut out = vec![0u8; READ_CHUNK_SIZE];
                 let s = stream
                     .as_mut()
                     .ok_or_else(|| Http1Error::Io("HTTP body stream already closed".into()))?;
+                out.reserve(READ_CHUNK_SIZE);
                 let rem = remaining_timeout(deadline)?;
-                let n = tokio::time::timeout(rem, s.read(&mut out))
-                    .await
-                    .map_err(|_| Http1Error::Timeout("HTTP body read timed out".into()))?
-                    .map_err(|e| Http1Error::Io(format!("HTTP body read failed: {e}")))?;
+                let mut read_buf =
+                    ReadBuf::uninit(&mut out.spare_capacity_mut()[..READ_CHUNK_SIZE]);
+                let n = tokio::time::timeout(rem, async {
+                    std::future::poll_fn(|cx| Pin::new(&mut *s).poll_read(cx, &mut read_buf))
+                        .await?;
+                    Ok::<usize, io::Error>(read_buf.filled().len())
+                })
+                .await
+                .map_err(|_| Http1Error::Timeout("HTTP body read timed out".into()))?
+                .map_err(|e| Http1Error::Io(format!("HTTP body read failed: {e}")))?;
                 if n == 0 {
                     self.reader = BodyReaderState::Done;
-                    return Ok(None);
+                    return Ok(false);
                 }
-                out.truncate(n);
-                Ok(Some(out))
+                // SAFETY: `read_buf.filled()` initialized exactly `n` bytes in `out`'s spare capacity.
+                unsafe {
+                    out.set_len(n);
+                }
+                Ok(true)
             }
             BodyReaderState::Chunked {
                 stream,
@@ -2092,15 +2251,26 @@ impl Http1Response {
                 stage,
                 pool_return,
             } => loop {
-                compact_if_needed(buf, pos);
+                let drained = compact_if_needed(buf, pos);
+                if drained > 0 {
+                    match stage {
+                        ChunkStage::Size { scanned } | ChunkStage::Trailers { scanned, .. } => {
+                            *scanned = scanned.saturating_sub(drained);
+                        }
+                        _ => {}
+                    }
+                }
                 match stage {
-                    ChunkStage::Size => {
-                        if let Some(rel) = find_crlf(&buf[*pos..]) {
+                    ChunkStage::Size { scanned } => {
+                        if let Some(rel) = find_delim_incremental(&buf[*pos..], b"\r\n", scanned) {
                             let line_bytes = &buf[*pos..*pos + rel];
                             *pos += rel + 2;
                             let size = parse_chunk_size(line_bytes)?;
                             if size == 0 {
-                                *stage = ChunkStage::Trailers { seen_bytes: 0 };
+                                *stage = ChunkStage::Trailers {
+                                    seen_bytes: 0,
+                                    scanned: 0,
+                                };
                             } else {
                                 *stage = ChunkStage::Data(size);
                             }
@@ -2114,20 +2284,17 @@ impl Http1Response {
                         fill_buf(stream, buf, deadline).await?;
                     }
                     ChunkStage::Data(rem_chunk) => {
-                        if *rem_chunk == 0 {
-                            *stage = ChunkStage::DataCrlf;
-                            continue;
-                        }
+                        debug_assert!(*rem_chunk > 0);
                         if *pos < buf.len() {
                             let avail = buf.len() - *pos;
                             let take = (avail as u64).min(*rem_chunk) as usize;
-                            let out = buf[*pos..*pos + take].to_vec();
+                            out.extend_from_slice(&buf[*pos..*pos + take]);
                             *pos += take;
                             *rem_chunk -= take as u64;
                             if *rem_chunk == 0 {
                                 *stage = ChunkStage::DataCrlf;
                             }
-                            return Ok(Some(out));
+                            return Ok(true);
                         }
                         fill_buf(stream, buf, deadline).await?;
                     }
@@ -2139,13 +2306,16 @@ impl Http1Response {
                                 ));
                             }
                             *pos += 2;
-                            *stage = ChunkStage::Size;
+                            *stage = ChunkStage::Size { scanned: 0 };
                             continue;
                         }
                         fill_buf(stream, buf, deadline).await?;
                     }
-                    ChunkStage::Trailers { seen_bytes } => {
-                        if let Some(rel) = find_crlf(&buf[*pos..]) {
+                    ChunkStage::Trailers {
+                        seen_bytes,
+                        scanned,
+                    } => {
+                        if let Some(rel) = find_delim_incremental(&buf[*pos..], b"\r\n", scanned) {
                             *seen_bytes = seen_bytes.saturating_add(rel + 2);
                             if *seen_bytes > MAX_TRAILER_BYTES {
                                 return Err(Http1Error::Protocol(
@@ -2153,6 +2323,7 @@ impl Http1Response {
                                 ));
                             }
                             *pos += rel + 2;
+                            *scanned = 0;
                             if rel == 0 {
                                 if *pos == buf.len() {
                                     if let (Some(s), Some((pool, key))) =
@@ -2162,7 +2333,7 @@ impl Http1Response {
                                     }
                                 }
                                 self.reader = BodyReaderState::Done;
-                                return Ok(None);
+                                return Ok(false);
                             }
                             continue;
                         }
@@ -2180,39 +2351,46 @@ impl Http1Response {
 
     async fn drain_small_body(&mut self) {
         let mut drained = 0usize;
+        let mut scratch = Vec::with_capacity(READ_CHUNK_SIZE);
         while drained < 16 * 1024 {
-            match self.chunk().await {
-                Ok(Some(chunk)) => drained = drained.saturating_add(chunk.len()),
+            match self.read_chunk_into(&mut scratch).await {
+                Ok(true) => drained = drained.saturating_add(scratch.len()),
                 _ => break,
             }
         }
     }
 }
 
-fn compact_if_needed(buf: &mut Vec<u8>, pos: &mut usize) {
+fn compact_if_needed(buf: &mut Vec<u8>, pos: &mut usize) -> usize {
     if *pos == 0 {
-        return;
+        return 0;
     }
     if *pos >= buf.len() {
+        let drained = buf.len();
         buf.clear();
         *pos = 0;
+        drained
     } else if *pos >= 4096 {
-        buf.drain(..*pos);
+        let drained = *pos;
+        buf.drain(..drained);
         *pos = 0;
+        drained
+    } else {
+        0
     }
 }
 
 async fn fill_buf(
-    stream: &mut Option<HttpStream>,
+    stream: &mut Option<MaybeTlsStream>,
     buf: &mut Vec<u8>,
     deadline: tokio::time::Instant,
 ) -> Result<(), Http1Error> {
     let s = stream
         .as_mut()
         .ok_or_else(|| Http1Error::Io("HTTP chunked stream closed".into()))?;
-    let mut tmp = vec![0u8; READ_CHUNK_SIZE];
+    buf.reserve(READ_CHUNK_SIZE);
     let rem = remaining_timeout(deadline)?;
-    let n = tokio::time::timeout(rem, s.read(&mut tmp))
+    let n = tokio::time::timeout(rem, s.read_buf(buf))
         .await
         .map_err(|_| Http1Error::Timeout("HTTP chunked body read timed out".into()))?
         .map_err(|e| Http1Error::Io(format!("HTTP chunked body read failed: {e}")))?;
@@ -2221,7 +2399,6 @@ async fn fill_buf(
             "unexpected EOF inside chunked HTTP response".into(),
         ));
     }
-    buf.extend_from_slice(&tmp[..n]);
     Ok(())
 }
 
@@ -2240,7 +2417,8 @@ fn parse_chunk_size(line: &[u8]) -> Result<u64, Http1Error> {
 /// invariants, bare CR/LF rejection, `Content-Encoding` parsing/decompression, and chunk sizing.
 #[doc(hidden)]
 pub fn fuzz_parse_http1_head_and_framing(data: &[u8]) {
-    let (head_bytes, body_bytes) = match find_crlf_crlf(data) {
+    let mut scanned = 0usize;
+    let (head_bytes, body_bytes) = match find_delim_incremental(data, b"\r\n\r\n", &mut scanned) {
         Some(end) => (&data[..end], &data[end + 4..]),
         None => (data, &[][..]),
     };

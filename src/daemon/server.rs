@@ -1,7 +1,6 @@
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,20 +11,16 @@ use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
 
 use super::protocol::{
-    lock_path, read_bounded_line, socket_path, storage_key, write_frame, DaemonRequest,
-    DaemonResponseHeader, DigestBufferMetadata, BUILD_ID, MAX_DIGEST_ENTRY_BYTES,
+    lock_path, read_bounded_line, socket_path, storage_key, write_frame, write_frame_slices,
+    DaemonRequest, DaemonResponseHeader, DigestBufferMetadata, BUILD_ID, MAX_DIGEST_ENTRY_BYTES,
     MAX_DIGEST_META_BYTES, MAX_FRAME_BODY_BYTES, MAX_HEADER_LINE_BYTES, MAX_SEARCH_HEADER_COUNT,
     MAX_SEARCH_REQUEST_BODY_BYTES, PROTOCOL_VERSION,
 };
-use crate::context::{ensure_cache_dir_tag, ensure_private_dir};
+use crate::fs_private::{ensure_cache_dir_tag, ensure_private_dir, open_private_lock_file};
 use crate::transport::cef::{
-    cef_startup_failure_kind, clamp_disk_cache_size_bytes, CefRenderOptions, CefRenderer,
-    DEFAULT_DISK_CACHE_SIZE_BYTES,
+    clamp_disk_cache_size_bytes, CefRenderOptions, CefRenderer, DEFAULT_DISK_CACHE_SIZE_BYTES,
 };
-use crate::transport::{
-    is_retryable_network_error, transport_error_kind, ChallengeTransportError,
-    RequestHeaderOptions, ResponseTooLargeError, TransportClient, TransportErrorKind,
-};
+use crate::transport::{RequestHeaderOptions, TransportClient, TransportErrorKind};
 
 const MAX_PROXY_SLOTS: usize = 4;
 const DEFAULT_CEF_MAX_SLOTS: usize = 2;
@@ -60,16 +55,26 @@ struct DigestBufferKey {
     sha256: String,
 }
 
-struct DigestBufferEntry {
+struct DigestPayload {
     body: Vec<u8>,
     meta_json: Vec<u8>,
+}
+
+impl DigestPayload {
+    fn byte_len(&self) -> usize {
+        self.body.len().saturating_add(self.meta_json.len())
+    }
+}
+
+struct DigestBufferEntry {
+    payload: Arc<DigestPayload>,
     stored_at: Instant,
     last_used: Instant,
 }
 
 impl DigestBufferEntry {
     fn byte_len(&self) -> usize {
-        self.body.len().saturating_add(self.meta_json.len())
+        self.payload.byte_len()
     }
 }
 
@@ -144,8 +149,7 @@ impl DigestBufferInner {
         self.entries.insert(
             key,
             DigestBufferEntry {
-                body,
-                meta_json,
+                payload: Arc::new(DigestPayload { body, meta_json }),
                 stored_at: now,
                 last_used: now,
             },
@@ -153,11 +157,11 @@ impl DigestBufferInner {
         true
     }
 
-    fn lookup(&mut self, key: &DigestBufferKey, now: Instant) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn lookup(&mut self, key: &DigestBufferKey, now: Instant) -> Option<Arc<DigestPayload>> {
         self.prune_expired(now);
         let entry = self.entries.get_mut(key)?;
         entry.last_used = now;
-        Some((entry.body.clone(), entry.meta_json.clone()))
+        Some(Arc::clone(&entry.payload))
     }
 }
 
@@ -185,7 +189,7 @@ impl DigestBuffer {
         guard.store(key, body, meta_json, now)
     }
 
-    fn lookup(&self, key: &DigestBufferKey, now: Instant) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn lookup(&self, key: &DigestBufferKey, now: Instant) -> Option<Arc<DigestPayload>> {
         let Ok(mut guard) = self.inner.lock() else {
             return None;
         };
@@ -286,13 +290,55 @@ impl Drop for CefWorkerLease {
 }
 
 struct ProxySlot {
-    client: Arc<TransportClient>,
+    state_dir: PathBuf,
+    data_dir: PathBuf,
+    proxy: Option<String>,
+    default_timeout: Duration,
+    client: Mutex<Option<Arc<TransportClient>>>,
+    client_init_lock: tokio::sync::Mutex<()>,
     cef_workers: Mutex<Vec<Arc<CefWorkerSlot>>>,
     in_flight: Arc<AtomicUsize>,
     last_used: Mutex<Instant>,
 }
 
 impl ProxySlot {
+    async fn get_or_init_client(&self) -> Result<Arc<TransportClient>> {
+        if let Ok(guard) = self.client.lock() {
+            if let Some(ref client) = *guard {
+                return Ok(Arc::clone(client));
+            }
+        }
+        let _init_guard = self.client_init_lock.lock().await;
+        if let Ok(guard) = self.client.lock() {
+            if let Some(ref client) = *guard {
+                return Ok(Arc::clone(client));
+            }
+        }
+        let state_dir = self.state_dir.clone();
+        let data_dir = self.data_dir.clone();
+        let proxy = self.proxy.clone();
+        let default_timeout = self.default_timeout;
+        let client = tokio::task::spawn_blocking(move || -> Result<Arc<TransportClient>> {
+            let data_root = state_dir.join("data");
+            ensure_private_dir(&data_root)?;
+            ensure_cache_dir_tag(&data_root);
+            ensure_private_dir(&data_dir)?;
+            Ok(Arc::new(TransportClient::new_direct(
+                &data_dir,
+                proxy.as_deref(),
+                default_timeout,
+            )?))
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to construct daemon HTTP client: {err}"))??;
+        let mut guard = self
+            .client
+            .lock()
+            .map_err(|_| anyhow::anyhow!("daemon HTTP client lock poisoned"))?;
+        *guard = Some(Arc::clone(&client));
+        Ok(client)
+    }
+
     fn live_cef_count(&self) -> usize {
         let Ok(workers) = self.cef_workers.lock() else {
             return 0;
@@ -318,7 +364,7 @@ impl SearchHttpPool {
         if let Some(ref client) = *guard {
             return Ok(client.clone());
         }
-        let client = crate::context::build_search_http_client(
+        let client = crate::transport::http1::build_search_http_client(
             Duration::from_secs(30),
             crate::transport::ProxyPolicy::Direct,
         )?;
@@ -420,31 +466,21 @@ impl SlotPool {
         }
 
         let data_dir = state_dir.join("data").join(&key);
-        let proxy_owned = normalized_proxy.map(str::to_string);
-        let state_dir_owned = state_dir.to_path_buf();
-        let new_slot = tokio::task::spawn_blocking(move || -> Result<Arc<ProxySlot>> {
-            let data_root = state_dir_owned.join("data");
-            ensure_private_dir(&data_root)?;
-            ensure_cache_dir_tag(&data_root);
-            ensure_private_dir(&data_dir)?;
-            let cef_cache_root = state_dir_owned.join("cef-cache");
-            if ensure_private_dir(&cef_cache_root).is_ok() {
-                ensure_cache_dir_tag(&cef_cache_root);
-            }
-            let client = Arc::new(TransportClient::new_direct(
-                &data_dir,
-                proxy_owned.as_deref(),
-                default_timeout,
-            )?);
-            Ok(Arc::new(ProxySlot {
-                client,
-                cef_workers: Mutex::new(Vec::new()),
-                in_flight: Arc::new(AtomicUsize::new(0)),
-                last_used: Mutex::new(Instant::now()),
-            }))
-        })
-        .await
-        .map_err(|err| anyhow::anyhow!("failed to construct daemon transport slot: {err}"))??;
+        let cef_cache_root = state_dir.join("cef-cache");
+        if ensure_private_dir(&cef_cache_root).is_ok() {
+            ensure_cache_dir_tag(&cef_cache_root);
+        }
+        let new_slot = Arc::new(ProxySlot {
+            state_dir: state_dir.to_path_buf(),
+            data_dir,
+            proxy: normalized_proxy.map(str::to_string),
+            default_timeout,
+            client: Mutex::new(None),
+            client_init_lock: tokio::sync::Mutex::new(()),
+            cef_workers: Mutex::new(Vec::new()),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            last_used: Mutex::new(Instant::now()),
+        });
 
         let lease = SlotLease::acquire(&new_slot.in_flight);
         {
@@ -654,26 +690,8 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
     stop_legacy_cef_daemon(&state_dir).await;
 
     let lp = lock_path(&state_dir);
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&lp)
+    let lock_file = open_private_lock_file(&lp)
         .with_context(|| format!("failed to open daemon lock file {}", lp.display()))?;
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = lock_file.metadata()?;
-        let current_uid = unsafe { libc::geteuid() };
-        if !meta.is_file() || meta.uid() != current_uid {
-            bail!("refusing to use daemon lock file {}", lp.display());
-        }
-        if meta.mode() & 0o077 != 0 {
-            lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-    }
 
     let lock_deadline = tokio::time::Instant::now() + LOCK_ACQUIRE_TIMEOUT;
     loop {
@@ -1045,9 +1063,15 @@ async fn handle_connection(
                 pdf_max_body_bytes,
                 ..Default::default()
             };
-            let get_fut =
-                slot.client
-                    .get_with_request_options(&url, timeout, max_body_bytes, &opts);
+            let client = match slot.get_or_init_client().await {
+                Ok(client) => client,
+                Err(err) => {
+                    let hdr = DaemonResponseHeader::from_error(&err, false);
+                    let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                    return Ok(());
+                }
+            };
+            let get_fut = client.get_with_request_options(&url, timeout, max_body_bytes, &opts);
             tokio::select! {
                 biased;
                 _ = wait_for_client_disconnect(&mut reader) => {
@@ -1068,20 +1092,7 @@ async fn handle_connection(
                             let _ = write_frame(&mut write_half, &hdr, &resp.body).await;
                         }
                         Err(err) => {
-                            let hdr = if let Some(too_large) = err.downcast_ref::<ResponseTooLargeError>() {
-                                DaemonResponseHeader::err(
-                                    err.to_string(),
-                                    Some(TransportErrorKind::ResponseTooLarge),
-                                    Some(too_large.limit_bytes),
-                                )
-                            } else if let Some(challenge) = err.downcast_ref::<ChallengeTransportError>() {
-                                DaemonResponseHeader::challenge(challenge)
-                            } else {
-                                let kind =
-                                    transport_error_kind(&err).unwrap_or(TransportErrorKind::Network);
-                                DaemonResponseHeader::err(err.to_string(), Some(kind), None)
-                                    .with_retryable(is_retryable_network_error(&err))
-                            };
+                            let hdr = DaemonResponseHeader::from_error(&err, false);
                             let _ = write_frame(&mut write_half, &hdr, &[]).await;
                         }
                     }
@@ -1204,33 +1215,18 @@ async fn handle_connection(
                                     return Ok(());
                                 }
                             };
-                            let mut combined =
-                                Vec::with_capacity(html_bytes.len() + meta_vec.len());
-                            combined.extend_from_slice(html_bytes);
-                            combined.extend_from_slice(&meta_vec);
                             let mut hdr = DaemonResponseHeader::ok_empty();
                             hdr.status_code = Some(result.status_code);
                             hdr.final_url = Some(result.final_url);
                             hdr.content_type = Some("text/html".to_string());
                             hdr.meta_bytes = meta_vec.len();
-                            hdr.body_bytes = combined.len();
-                            let _ = write_frame(&mut write_half, &hdr, &combined).await;
+                            hdr.body_bytes = html_bytes.len().saturating_add(meta_vec.len());
+                            let _ =
+                                write_frame_slices(&mut write_half, &hdr, &[html_bytes, &meta_vec])
+                                    .await;
                         }
                         Err(err) => {
-                            let startup_failure = cef_startup_failure_kind(&err);
-                            let limit_bytes = err
-                                .downcast_ref::<ResponseTooLargeError>()
-                                .map(|e| e.limit_bytes);
-                            let kind = if startup_failure.is_some() {
-                                TransportErrorKind::LoadError
-                            } else if limit_bytes.is_some() {
-                                TransportErrorKind::ResponseTooLarge
-                            } else {
-                                transport_error_kind(&err).unwrap_or(TransportErrorKind::Network)
-                            };
-                            let hdr =
-                                DaemonResponseHeader::err(err.to_string(), Some(kind), limit_bytes)
-                                    .with_cef_startup_failure(startup_failure);
+                            let hdr = DaemonResponseHeader::from_error(&err, true);
                             let _ = write_frame(&mut write_half, &hdr, &[]).await;
                         }
                     }
@@ -1262,14 +1258,13 @@ async fn handle_connection(
                 class_key,
                 sha256: sha256.to_ascii_lowercase(),
             };
-            if let Some((body, meta_json)) = digest_buffer.lookup(&key, Instant::now()) {
-                let mut combined = Vec::with_capacity(body.len() + meta_json.len());
-                combined.extend_from_slice(&body);
-                combined.extend_from_slice(&meta_json);
+            if let Some(payload) = digest_buffer.lookup(&key, Instant::now()) {
                 let mut hdr = DaemonResponseHeader::ok_empty();
-                hdr.body_bytes = combined.len();
-                hdr.meta_bytes = meta_json.len();
-                let _ = write_frame(&mut write_half, &hdr, &combined).await;
+                hdr.body_bytes = payload.byte_len();
+                hdr.meta_bytes = payload.meta_json.len();
+                let _ =
+                    write_frame_slices(&mut write_half, &hdr, &[&payload.body, &payload.meta_json])
+                        .await;
             } else {
                 let _ = write_frame(&mut write_half, &DaemonResponseHeader::ok_empty(), &[]).await;
             }
@@ -1315,7 +1310,7 @@ async fn handle_connection(
             .await;
             match read_res {
                 Ok(Ok(_)) => {
-                    let digest_ok = crate::fetch::sha256_hex(&body).eq_ignore_ascii_case(&sha256);
+                    let digest_ok = crate::sha256_hex(&body).eq_ignore_ascii_case(&sha256);
                     let meta_ok = serde_json::from_slice::<DigestBufferMetadata>(&meta_json)
                         .is_ok_and(|meta| {
                             crate::policy::page_cache::cache_urls_safe(
@@ -1446,97 +1441,15 @@ async fn handle_connection(
                 }
             };
 
-            let mut req_builder = if method == "POST" {
-                client.post(&url)
-            } else {
-                client.get(&url)
-            };
-            req_builder = req_builder.timeout(timeout);
-            for (name, value) in headers {
-                req_builder = req_builder.header(name, value);
-            }
-            if !req_body.is_empty() {
-                req_builder = req_builder.body(req_body);
-            }
-
-            let exec_fut = async {
-                use crate::transport::http1::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
-                let mut resp = req_builder.send().await.map_err(|err| {
-                    let err = anyhow::Error::new(err.without_url());
-                    if let Some(redir) = err
-                        .chain()
-                        .find_map(|c| c.downcast_ref::<crate::context::SearchRedirectError>())
-                    {
-                        return (TransportErrorKind::RedirectBlocked, redir.to_string(), None);
-                    }
-                    (TransportErrorKind::Network, err.to_string(), None)
-                })?;
-
-                let status_code = resp.status().as_u16();
-                let content_type = resp
-                    .headers()
-                    .get(CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                let mut response_headers = Vec::new();
-                for name in [
-                    RETRY_AFTER,
-                    "x-ratelimit-limit",
-                    "x-ratelimit-remaining",
-                    "x-ratelimit-reset",
-                ] {
-                    if let Some(val) = resp.headers().get(name).and_then(|v| v.to_str().ok()) {
-                        response_headers.push((name.to_string(), val.to_string()));
-                    }
-                }
-
-                let body = if resp.status().is_success() {
-                    let is_encoded =
-                        crate::transport::encoding::parse_content_encodings(resp.headers())
-                            .ok()
-                            .flatten()
-                            .is_some();
-                    if !is_encoded
-                        && resp
-                            .headers()
-                            .get(CONTENT_LENGTH)
-                            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                            .is_some_and(|len| len > max_body_bytes as u64)
-                    {
-                        return Err((
-                            TransportErrorKind::ResponseTooLarge,
-                            format!("search response exceeded {max_body_bytes} byte limit"),
-                            Some(max_body_bytes),
-                        ));
-                    }
-                    crate::transport::encoding::read_http1_body_bounded(&mut resp, max_body_bytes)
-                        .await
-                        .map_err(|err| match err {
-                            crate::transport::encoding::BodyReadError::TooLarge { .. } => (
-                                TransportErrorKind::ResponseTooLarge,
-                                format!("search response exceeded {max_body_bytes} byte limit"),
-                                Some(max_body_bytes),
-                            ),
-                            crate::transport::encoding::BodyReadError::Transport(err) => (
-                                TransportErrorKind::Network,
-                                err.without_url().to_string(),
-                                None,
-                            ),
-                            crate::transport::encoding::BodyReadError::Decode(msg)
-                            | crate::transport::encoding::BodyReadError::UnsupportedEncoding(
-                                msg,
-                            ) => (TransportErrorKind::Network, msg, None),
-                        })?
-                } else if status_code == 400 {
-                    crate::transport::encoding::read_http1_body_bounded(&mut resp, 8 * 1024)
-                        .await
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-
-                Ok((status_code, content_type, response_headers, body))
-            };
+            let exec_fut = crate::transport::http1::search_exchange(
+                &client,
+                &method,
+                &url,
+                headers,
+                req_body,
+                timeout,
+                max_body_bytes,
+            );
 
             tokio::select! {
                 biased;
@@ -1545,15 +1458,34 @@ async fn handle_connection(
                 }
                 res = exec_fut => {
                     match res {
-                        Ok((status_code, content_type, response_headers, body)) => {
+                        Ok(resp) => {
                             let mut hdr = DaemonResponseHeader::ok_empty();
-                            hdr.status_code = Some(status_code);
-                            hdr.content_type = content_type;
-                            hdr.response_headers = response_headers;
-                            hdr.body_bytes = body.len();
-                            let _ = write_frame(&mut write_half, &hdr, &body).await;
+                            hdr.status_code = Some(resp.status_code);
+                            hdr.content_type = resp.content_type;
+                            hdr.response_headers = resp.response_headers;
+                            hdr.body_bytes = resp.body.len();
+                            let _ = write_frame(&mut write_half, &hdr, &resp.body).await;
                         }
-                        Err((kind, msg, limit)) => {
+                        Err(err) => {
+                            let (kind, msg, limit) = match err {
+                                crate::transport::http1::SearchExchangeError::Redirect(redir) => {
+                                    (TransportErrorKind::RedirectBlocked, redir.to_string(), None)
+                                }
+                                crate::transport::http1::SearchExchangeError::Timeout(msg) => {
+                                    (TransportErrorKind::Timeout, msg, None)
+                                }
+                                crate::transport::http1::SearchExchangeError::TooLarge {
+                                    status_code: _,
+                                    limit_bytes,
+                                } => (
+                                    TransportErrorKind::ResponseTooLarge,
+                                    format!("search response exceeded {limit_bytes} byte limit"),
+                                    Some(limit_bytes),
+                                ),
+                                crate::transport::http1::SearchExchangeError::Transport(msg) => {
+                                    (TransportErrorKind::Network, msg, None)
+                                }
+                            };
                             let hdr = DaemonResponseHeader::err(msg, Some(kind), limit);
                             let _ = write_frame(&mut write_half, &hdr, &[]).await;
                         }
@@ -1643,8 +1575,9 @@ mod digest_buffer_tests {
         // Touch k1 so k2 becomes the LRU entry.
         assert_eq!(
             buf.lookup(&k1, base + Duration::from_secs(2))
-                .map(|(b, _)| b),
-            Some(vec![1u8; 40])
+                .as_deref()
+                .map(|p| p.body.as_slice()),
+            Some([1u8; 40].as_slice())
         );
         // Key isolation: different proxy_key or class_key must miss.
         assert!(buf
@@ -1677,7 +1610,7 @@ mod digest_buffer_tests {
         assert!(buf.lookup(&k3, base + Duration::from_secs(6)).is_none());
         assert_eq!(
             buf.lookup(&k4, base + Duration::from_secs(6))
-                .map(|(b, _)| b.len()),
+                .map(|p| p.body.len()),
             Some(160)
         );
     }
@@ -1740,7 +1673,12 @@ mod cef_pool_tests {
             })
         };
         let slot = Arc::new(ProxySlot {
-            client,
+            state_dir: dir.clone(),
+            data_dir,
+            proxy: None,
+            default_timeout: Duration::from_secs(5),
+            client: Mutex::new(Some(client)),
+            client_init_lock: tokio::sync::Mutex::new(()),
             cef_workers: Mutex::new(vec![
                 mk_worker(0, false),
                 mk_worker(1, false),

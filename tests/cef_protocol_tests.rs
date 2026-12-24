@@ -389,6 +389,7 @@ fn c_protocol_header_parses_escapes_surrogates_and_clamps_timeouts() {
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#define PLEB_WITH_LIFECYCLE 1
 #include "protocol.h"
 
 int main(void) {
@@ -443,11 +444,14 @@ int main(void) {
     pleb_write_ready_detailed(tmp, 1, &sb, NULL, NULL);
     pleb_write_response(tmp, 200, "https://example.com/a\"b", "<b>hi</b>", 9, NULL, 0, NULL, NULL);
     pleb_write_response(tmp, 0, "https://example.com/err", NULL, 0, NULL, 0, "load error -105", "load_error");
-    rewind(tmp);
+    fflush(tmp);
+    assert(lseek(fileno(tmp), 0, SEEK_SET) == 0);
 
+    PlebFdLineReader lr;
+    pleb_fd_line_reader_init(&lr, fileno(tmp));
     char* rline = NULL;
     int too_long = 0;
-    assert(pleb_read_line(tmp, &rline, PLEB_MAX_REQUEST_LINE_BYTES, &too_long) == 1);
+    assert(pleb_read_line_interruptible(&lr, -1, &rline, PLEB_MAX_REQUEST_LINE_BYTES, &too_long) == 1);
     assert(too_long == 0 && strstr(rline, "\"ready\":true") != NULL);
     assert(strstr(rline, "\"sandbox_capability\":\"sandbox-v1\"") != NULL);
     assert(strstr(rline, "\"policy_revision\":\"egress-v1\"") != NULL);
@@ -456,16 +460,16 @@ int main(void) {
     assert(strstr(rline, "\"platform\":\"macos_seatbelt\"") != NULL);
     free(rline);
 
-    assert(pleb_read_line(tmp, &rline, PLEB_MAX_REQUEST_LINE_BYTES, &too_long) == 1);
+    assert(pleb_read_line_interruptible(&lr, -1, &rline, PLEB_MAX_REQUEST_LINE_BYTES, &too_long) == 1);
     assert(too_long == 0 && strstr(rline, "\"html_bytes\":9") != NULL && strstr(rline, "a\\\"b") != NULL);
     free(rline);
 
-    // Consume the 9 raw HTML bytes before reading the error response line.
-    char raw_html[10] = {0};
-    assert(fread(raw_html, 1, 9, tmp) == 9);
-    assert(strcmp(raw_html, "<b>hi</b>") == 0);
+    // Consume the 9 raw HTML bytes from the buffered reader before reading the error response line.
+    assert(lr.len - lr.pos >= 9);
+    assert(memcmp(lr.buf + lr.pos, "<b>hi</b>", 9) == 0);
+    lr.pos += 9;
 
-    assert(pleb_read_line(tmp, &rline, PLEB_MAX_REQUEST_LINE_BYTES, &too_long) == 1);
+    assert(pleb_read_line_interruptible(&lr, -1, &rline, PLEB_MAX_REQUEST_LINE_BYTES, &too_long) == 1);
     assert(too_long == 0 && strstr(rline, "\"error_kind\":\"load_error\"") != NULL);
     free(rline);
     fclose(tmp);
@@ -486,6 +490,7 @@ int main(void) {
         .arg("-Wall")
         .arg("-Wextra")
         .arg("-Werror")
+        .arg("-pthread")
         .arg("-I")
         .arg(dir.path())
         .arg("-I")
@@ -1057,6 +1062,7 @@ fn v6_meta_c_protocol_parses_reveal_scroll_and_writes_meta_bytes() {
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#define PLEB_WITH_LIFECYCLE 1
 #include "protocol.h"
 
 int main(void) {

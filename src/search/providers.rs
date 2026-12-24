@@ -1,13 +1,13 @@
 use crate::extract::html_tree::{has_ancestor_class, Html};
-use crate::transport::http1::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
-use crate::transport::http1::Http1Client;
+use crate::transport::http1::header::{CONTENT_TYPE, RETRY_AFTER};
+use crate::transport::http1::{search_exchange, Http1Client, SearchExchangeError};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::context::{RuntimeContext, SearchRedirectError};
+use crate::context::RuntimeContext;
 
 use super::budget::{parse_brave_rate_headers, BudgetSnapshot};
 use super::state::{exa_start_published_date, now_epoch_secs, parse_retry_after};
@@ -149,120 +149,89 @@ pub(crate) async fn execute_provider_request(
         )
     };
 
-    #[cfg(unix)]
-    if let SearchHttpTransport::Daemon {
-        state_dir,
-        idle_timeout,
-        verbose,
-        daemon_executable,
-    } = transport
-    {
-        let resp = crate::daemon::daemon_search_http(
+    let (status_code, content_type, response_headers, body) = match transport {
+        #[cfg(unix)]
+        SearchHttpTransport::Daemon {
             state_dir,
-            spec.method,
-            &spec.url,
-            spec.headers,
-            &spec.body,
-            spec.timeout,
-            MAX_SEARCH_RESPONSE_BYTES,
-            *idle_timeout,
-            *verbose,
-            daemon_executable.as_deref(),
-        )
-        .await
-        .map_err(|err| {
-            let kind = crate::transport::transport_error_kind(&err);
-            if kind == Some(crate::transport::TransportErrorKind::ResponseTooLarge) {
-                oversized(None)
-            } else {
-                ProviderFailure::new(
+            idle_timeout,
+            verbose,
+            daemon_executable,
+        } => {
+            let resp = crate::daemon::daemon_search_http(
+                state_dir,
+                spec.method,
+                &spec.url,
+                spec.headers,
+                &spec.body,
+                spec.timeout,
+                MAX_SEARCH_RESPONSE_BYTES,
+                *idle_timeout,
+                *verbose,
+                daemon_executable.as_deref(),
+            )
+            .await
+            .map_err(|err| {
+                let kind = crate::transport::transport_error_kind(&err);
+                if kind == Some(crate::transport::TransportErrorKind::ResponseTooLarge) {
+                    oversized(None)
+                } else {
+                    ProviderFailure::new(
+                        None,
+                        60,
+                        format!("{} search request failed: {err}", provider.as_str()),
+                    )
+                    .with_timed_out(kind == Some(crate::transport::TransportErrorKind::Timeout))
+                }
+            })?;
+            (resp.status_code, resp.content_type, resp.headers, resp.body)
+        }
+        SearchHttpTransport::Local(client) => {
+            let resp = search_exchange(
+                client,
+                spec.method,
+                &spec.url,
+                spec.headers,
+                spec.body,
+                spec.timeout,
+                MAX_SEARCH_RESPONSE_BYTES,
+            )
+            .await
+            .map_err(|err| match err {
+                SearchExchangeError::TooLarge { status_code, .. } => oversized(Some(status_code)),
+                SearchExchangeError::Timeout(msg) => ProviderFailure::new(
                     None,
                     60,
-                    format!("{} search request failed: {err}", provider.as_str()),
+                    format!("{} search request failed: {msg}", provider.as_str()),
                 )
-                .with_timed_out(kind == Some(crate::transport::TransportErrorKind::Timeout))
-            }
-        })?;
-
-        let status_code = resp.status_code;
-        let header = |needle: &str| {
-            resp.headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(needle))
-                .map(|(_, v)| v.as_str())
-        };
-        if (200..300).contains(&status_code) {
-            let observed_budget = if provider == ConcreteProvider::Brave {
-                parse_brave_rate_headers(
-                    header("x-ratelimit-limit"),
-                    header("x-ratelimit-remaining"),
-                    header("x-ratelimit-reset"),
-                    now_secs,
-                )
-            } else {
-                None
-            };
-            let body = String::from_utf8(resp.body)
-                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
-            return Ok((body, observed_budget));
-        }
-
-        if status_code == 400 && reports_exhausted_credits(&String::from_utf8_lossy(&resp.body)) {
-            return Err(ProviderFailure::new(
-                Some(402),
-                86_400,
-                format!(
-                    "{} search credits exhausted (HTTP 400 naming credits or quota)",
-                    provider.as_str()
+                .with_timed_out(true),
+                SearchExchangeError::Redirect(redir) => ProviderFailure::new(
+                    None,
+                    60,
+                    format!("{} search request failed: {redir}", provider.as_str()),
                 ),
-            ));
+                SearchExchangeError::Transport(msg) => ProviderFailure::new(
+                    None,
+                    60,
+                    format!("{} search request failed: {msg}", provider.as_str()),
+                ),
+            })?;
+            (
+                resp.status_code,
+                resp.content_type,
+                resp.response_headers,
+                resp.body,
+            )
         }
-        let content_type = resp.content_type.map(|s| s.to_ascii_lowercase());
-        return Err(classify_http_failure(
-            provider,
-            status_code,
-            header(RETRY_AFTER),
-            content_type.as_deref(),
-            now_secs,
-        ));
-    }
-
-    let SearchHttpTransport::Local(client) = transport else {
-        unreachable!("handled daemon branch above")
     };
-    let mut request = if spec.method == "POST" {
-        client.post(&spec.url)
-    } else {
-        client.get(&spec.url)
+
+    let header = |needle: &str| {
+        response_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(needle))
+            .map(|(_, v)| v.as_str())
     };
-    request = request.timeout(spec.timeout);
-    for (name, value) in spec.headers {
-        request = request.header(name, value);
-    }
-    if !spec.body.is_empty() {
-        request = request.body(spec.body);
-    }
-
-    let mut resp = request.send().await.map_err(|err| {
-        let timed_out = err.is_timeout();
-        let err = anyhow::Error::new(err.without_url());
-        let detail = err
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<SearchRedirectError>())
-            .map_or_else(|| err.to_string(), ToString::to_string);
-        ProviderFailure::new(
-            None,
-            60,
-            format!("{} search request failed: {detail}", provider.as_str()),
-        )
-        .with_timed_out(timed_out)
-    })?;
-
-    let status = resp.status();
-    let status_code = status.as_u16();
-    if status.is_success() {
+    if (200..300).contains(&status_code) {
         let observed_budget = if provider == ConcreteProvider::Brave {
-            let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
             parse_brave_rate_headers(
                 header("x-ratelimit-limit"),
                 header("x-ratelimit-remaining"),
@@ -272,97 +241,30 @@ pub(crate) async fn execute_provider_request(
         } else {
             None
         };
-        let is_encoded = crate::transport::encoding::parse_content_encodings(resp.headers())
-            .ok()
-            .flatten()
-            .is_some();
-        if !is_encoded
-            && resp
-                .headers()
-                .get(CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
-                .is_some_and(|length| length > MAX_SEARCH_RESPONSE_BYTES as u64)
-        {
-            return Err(oversized(Some(status_code)));
-        }
-        let body = crate::transport::encoding::read_http1_body_bounded(
-            &mut resp,
-            MAX_SEARCH_RESPONSE_BYTES,
-        )
-        .await
-        .map_err(|err| match err {
-            crate::transport::encoding::BodyReadError::TooLarge { .. } => {
-                oversized(Some(status_code))
-            }
-            crate::transport::encoding::BodyReadError::Transport(err) => {
-                let timed_out = err.is_timeout();
-                ProviderFailure::new(
-                    Some(status_code),
-                    60,
-                    format!(
-                        "{} search body read failed: {}",
-                        provider.as_str(),
-                        err.without_url()
-                    ),
-                )
-                .with_timed_out(timed_out)
-            }
-            crate::transport::encoding::BodyReadError::Decode(msg)
-            | crate::transport::encoding::BodyReadError::UnsupportedEncoding(msg) => {
-                ProviderFailure::new(
-                    Some(status_code),
-                    60,
-                    format!("{} search body read failed: {msg}", provider.as_str()),
-                )
-            }
-        })?;
         let body = String::from_utf8(body)
             .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
         return Ok((body, observed_budget));
     }
 
-    let retry_after = resp
-        .headers()
-        .get(RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let content_type = resp
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_ascii_lowercase());
-
-    // Some providers report spent credits as a plain 400 with the reason in the body. Read a
-    // small bounded prefix so such a key is benched like any other exhausted one instead of
-    // being retried first on every query.
-    if status_code == 400 {
-        if let Ok(body) =
-            crate::transport::encoding::read_http1_body_bounded(&mut resp, ERROR_BODY_PEEK_BYTES)
-                .await
-        {
-            if reports_exhausted_credits(&String::from_utf8_lossy(&body)) {
-                return Err(ProviderFailure::new(
-                    Some(402),
-                    86_400,
-                    format!(
-                        "{} search credits exhausted (HTTP 400 naming credits or quota)",
-                        provider.as_str()
-                    ),
-                ));
-            }
-        }
+    if status_code == 400 && reports_exhausted_credits(&String::from_utf8_lossy(&body)) {
+        return Err(ProviderFailure::new(
+            Some(402),
+            86_400,
+            format!(
+                "{} search credits exhausted (HTTP 400 naming credits or quota)",
+                provider.as_str()
+            ),
+        ));
     }
-
+    let content_type = content_type.map(|s| s.to_ascii_lowercase());
     Err(classify_http_failure(
         provider,
         status_code,
-        retry_after.as_deref(),
+        header(RETRY_AFTER),
         content_type.as_deref(),
         now_secs,
     ))
 }
-
-const ERROR_BODY_PEEK_BYTES: usize = 8 * 1024;
 
 /// Whether an error body says the account is out of credits or quota, as opposed to the
 /// query being malformed.

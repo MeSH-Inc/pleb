@@ -14,6 +14,43 @@ use std::sync::atomic::{compiler_fence, Ordering};
 pub mod bundle;
 pub mod storage_state;
 
+/// Isolated, invocation-owned state for domain-pinned `--storage-state`
+/// authenticated sessions.
+pub struct AuthenticatedSession {
+    pub jar: std::sync::Mutex<storage_state::PinnedCookieJar>,
+    pub output_dir: Option<std::path::PathBuf>,
+}
+
+impl fmt::Debug for AuthenticatedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthenticatedSession")
+            .field("output_dir", &self.output_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuthenticatedSession {
+    pub fn new(
+        jar: storage_state::PinnedCookieJar,
+        output_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            jar: std::sync::Mutex::new(jar),
+            output_dir,
+        }
+    }
+}
+
+/// Returns only the normalized `scheme://host[:port]` origin for allowlisted
+/// authenticated diagnostics (stripping paths, queries, fragments, userinfo).
+pub fn sanitize_diagnostic_origin(raw: &str) -> String {
+    url::Url::parse(raw)
+        .ok()
+        .and_then(|u| storage_state::CanonicalOrigin::from_url(&u).ok())
+        .map(|o| o.serialized())
+        .unwrap_or_else(|| "redacted-origin".to_string())
+}
+
 use crate::fs_private::{
     acquire_private_lock, acquire_private_lock_shared, cleanup_abandoned_atomic_temps,
     ensure_private_dir, sync_private_dir, write_private_file_atomic,
