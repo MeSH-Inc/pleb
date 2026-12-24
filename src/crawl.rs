@@ -524,7 +524,7 @@ pub async fn crawl(
     options: CrawlOptions,
 ) -> Result<CrawlResult> {
     let start = Instant::now();
-    let hist_gen = ctx.capture_history_generation();
+    let hist_ticket = ctx.capture_history_ticket_async().await;
     let hist_focus = options.focus.clone();
     let hist_depth = options.max_depth as usize;
     let hist_max_pages = options.max_pages as usize;
@@ -542,7 +542,7 @@ pub async fn crawl(
                 timing_ms: res.timing_ms,
             })
             .await;
-            if ctx.history_recording_enabled() {
+            if hist_ticket.is_enabled() {
                 let alias_hosts: Vec<String> = res
                     .pages
                     .iter()
@@ -578,7 +578,7 @@ pub async fn crawl(
                     alias_hosts,
                     error_kind: None,
                 };
-                ctx.record_history_with_generation_async(hist_gen, move |rec| {
+                ctx.record_history_with_ticket_async(hist_ticket, move |rec| {
                     rec.record_crawl(&obs)
                 })
                 .await;
@@ -605,7 +605,7 @@ pub async fn crawl(
                 timing_ms,
             )
             .await;
-            if ctx.history_recording_enabled() {
+            if hist_ticket.is_enabled() {
                 let obs = crate::history::CrawlObservation {
                     seed_url: start_url.to_string(),
                     focus: hist_focus,
@@ -617,7 +617,7 @@ pub async fn crawl(
                     error_kind: Some("crawl_error".to_string()),
                     ..Default::default()
                 };
-                ctx.record_history_with_generation_async(hist_gen, move |rec| {
+                ctx.record_history_with_ticket_async(hist_ticket, move |rec| {
                     rec.record_crawl(&obs)
                 })
                 .await;
@@ -1425,7 +1425,7 @@ pub struct MapResult {
 
 pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> Result<MapResult> {
     let start = Instant::now();
-    let hist_gen = ctx.capture_history_generation();
+    let hist_ticket = ctx.capture_history_ticket_async().await;
     let hist_focus = options.focus.clone();
     let result = map_inner(ctx, start_url, options, start).await;
     match &result {
@@ -1439,7 +1439,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                 timing_ms: res.timing_ms,
             })
             .await;
-            if ctx.history_recording_enabled() {
+            if hist_ticket.is_enabled() {
                 let obs = crate::history::MapObservation {
                     seed_url: start_url.to_string(),
                     seed_final_origin: res.seed_final_origin.clone(),
@@ -1455,7 +1455,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                     alias_hosts: Vec::new(),
                     error_kind: None,
                 };
-                ctx.record_history_with_generation_async(hist_gen, move |rec| rec.record_map(&obs))
+                ctx.record_history_with_ticket_async(hist_ticket, move |rec| rec.record_map(&obs))
                     .await;
             }
         }
@@ -1478,7 +1478,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                 timing_ms,
             )
             .await;
-            if ctx.history_recording_enabled() {
+            if hist_ticket.is_enabled() {
                 let obs = crate::history::MapObservation {
                     seed_url: start_url.to_string(),
                     focus: hist_focus,
@@ -1488,7 +1488,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                     error_kind: Some("map_error".to_string()),
                     ..Default::default()
                 };
-                ctx.record_history_with_generation_async(hist_gen, move |rec| rec.record_map(&obs))
+                ctx.record_history_with_ticket_async(hist_ticket, move |rec| rec.record_map(&obs))
                     .await;
             }
         }

@@ -1071,6 +1071,11 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                 };
                 let mut res = if let Some(ref collection) = save_evidence {
                     let capture_start = std::time::Instant::now();
+                    let hist_ticket = if opts.suppress_history {
+                        pleb::history::HistoryTicket::DISABLED
+                    } else {
+                        ctx.capture_history_ticket_async().await
+                    };
                     let (receipt, acquired, canonical_projected) =
                         pleb::evidence::ops::capture_public_snapshot_with_acquired(
                             &ctx,
@@ -1115,6 +1120,7 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                                     error_kind: None,
                                     timing_ms: projected.timing_ms,
                                     options: &opts,
+                                    history_ticket: hist_ticket,
                                 },
                             )
                             .await;
@@ -1134,6 +1140,7 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                                     error_kind: Some(kind),
                                     timing_ms: capture_start.elapsed().as_millis() as u64,
                                     options: &opts,
+                                    history_ticket: hist_ticket,
                                 },
                             )
                             .await;

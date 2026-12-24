@@ -316,61 +316,42 @@ impl RuntimeContext {
         !self.is_authenticated() && !self.config.no_history
     }
 
-    /// Read-only check verifying history is effectively enabled (env override or
-    /// persisted config, fail-closed on invalid config, without creating dirs)
-    /// before constructing expensive search/crawl/map observations.
-    pub fn history_recording_enabled(&self) -> bool {
-        self.history_recording_allowed()
-            && crate::history::resolve_history_config(&self.config.state_dir)
-                .mode
-                .is_enabled()
-    }
-
-    /// Cheap read-only probe capturing the current history generation before acquisition
-    /// so a concurrent `history clear` during a slow render rejects the stale receipt.
-    pub fn capture_history_generation(&self) -> Option<u64> {
+    /// Read-only off-thread probe capturing history authorization, mode, active tag, and
+    /// generation counter once before acquisition so a concurrent `history clear` rejects
+    /// stale receipts and async workers never block on `config.json` / `meta.json`.
+    pub async fn capture_history_ticket_async(&self) -> crate::history::HistoryTicket {
         if !self.history_recording_allowed() {
-            return None;
+            return crate::history::HistoryTicket::DISABLED;
         }
-        crate::history::capture_history_generation(&self.config.state_dir)
+        let state_dir = self.config.state_dir.clone();
+        tokio::task::spawn_blocking(move || crate::history::capture_history_ticket(&state_dir))
+            .await
+            .unwrap_or(crate::history::HistoryTicket::DISABLED)
     }
 
-    /// Executes a history recording closure off the async worker / MCP cooperative
-    /// dispatcher so blocking filesystem locks can never stall concurrent requests.
-    pub async fn record_history_async<F, R>(&self, f: F) -> Option<R>
-    where
-        F: FnOnce(crate::history::HistoryRecorder) -> Option<R> + Send + 'static,
-        R: Send + 'static,
-    {
-        self.record_history_with_generation_async(None, f).await
-    }
-
-    /// Like `record_history_async`, but rejects the append if `expected_generation` was
-    /// invalidated by a concurrent `history clear` while acquisition was in flight.
-    pub async fn record_history_with_generation_async<F, R>(
+    /// Executes a history recording closure off the async worker / MCP cooperative dispatcher
+    /// using a pre-acquisition [`crate::history::HistoryTicket`].
+    ///
+    /// Performs zero I/O when history is disabled, authenticated, or `--no-history` is set,
+    /// and rejects the append if a concurrent `history clear` invalidated the ticket.
+    pub async fn record_history_with_ticket_async<F, R>(
         &self,
-        expected_generation: Option<u64>,
+        ticket: crate::history::HistoryTicket,
         f: F,
     ) -> Option<R>
     where
         F: FnOnce(crate::history::HistoryRecorder) -> Option<R> + Send + 'static,
         R: Send + 'static,
     {
-        if !self.history_recording_allowed() {
+        if !self.history_recording_allowed() || !ticket.is_enabled() {
             return None;
         }
         let state_dir = self.config.state_dir.clone();
         let surface = self.config.caller_surface;
         let client = self.mcp_client_name();
         tokio::task::spawn_blocking(move || {
-            let recorder = crate::history::HistoryRecorder::open_authorized_with_generation(
-                &state_dir,
-                false,
-                false,
-                surface,
-                client,
-                expected_generation,
-            );
+            let recorder =
+                crate::history::HistoryRecorder::from_ticket(&state_dir, surface, client, ticket);
             if !recorder.is_enabled() {
                 return None;
             }
@@ -379,14 +360,6 @@ impl RuntimeContext {
         .await
         .ok()
         .flatten()
-    }
-
-    /// Best-effort stats event append; strictly skipped for authenticated sessions.
-    pub fn record_stats(&self, event: crate::stats::StatsEvent) {
-        if self.is_authenticated() {
-            return;
-        }
-        crate::stats::record_event(&self.config.state_dir, event);
     }
 
     /// Awaited off-thread stats event append preserving the caller-side timestamp.

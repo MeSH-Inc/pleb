@@ -184,10 +184,6 @@ pub mod header {
             self.sensitive = sensitive;
         }
 
-        pub fn is_sensitive(&self) -> bool {
-            self.sensitive
-        }
-
         pub fn as_bytes(&self) -> &[u8] {
             &self.bytes
         }
@@ -1417,7 +1413,7 @@ async fn dial_target(
     pinned_addrs: Option<&[SocketAddr]>,
     deadline: tokio::time::Instant,
 ) -> Result<MaybeTlsStream, Http1Error> {
-    let (mut tcp, tls_host) = if let Some(addrs) = pinned_addrs {
+    let (tcp, tls_host) = if let Some(addrs) = pinned_addrs {
         (
             dial_tcp_addrs(addrs, deadline).await?,
             target_https.then_some(target_host),
@@ -1452,7 +1448,6 @@ async fn dial_target(
         )
     };
 
-    let _ = &mut tcp;
     match tls_host {
         Some(host) => Ok(MaybeTlsStream::Tls(Box::new(
             wrap_tls(tcp, host, client, deadline).await?,
@@ -2251,15 +2246,7 @@ impl Http1Response {
                 stage,
                 pool_return,
             } => loop {
-                let drained = compact_if_needed(buf, pos);
-                if drained > 0 {
-                    match stage {
-                        ChunkStage::Size { scanned } | ChunkStage::Trailers { scanned, .. } => {
-                            *scanned = scanned.saturating_sub(drained);
-                        }
-                        _ => {}
-                    }
-                }
+                compact_if_needed(buf, pos);
                 match stage {
                     ChunkStage::Size { scanned } => {
                         if let Some(rel) = find_delim_incremental(&buf[*pos..], b"\r\n", scanned) {
@@ -2361,22 +2348,17 @@ impl Http1Response {
     }
 }
 
-fn compact_if_needed(buf: &mut Vec<u8>, pos: &mut usize) -> usize {
+fn compact_if_needed(buf: &mut Vec<u8>, pos: &mut usize) {
     if *pos == 0 {
-        return 0;
+        return;
     }
     if *pos >= buf.len() {
-        let drained = buf.len();
         buf.clear();
         *pos = 0;
-        drained
     } else if *pos >= 4096 {
         let drained = *pos;
         buf.drain(..drained);
         *pos = 0;
-        drained
-    } else {
-        0
     }
 }
 

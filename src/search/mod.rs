@@ -1390,17 +1390,23 @@ pub async fn search_with_endpoints(
         &resolved
     };
 
-    // One credential read (a Keychain round trip when the vault is in use) serves the dispatch
-    // and the usage refresh; it blocks, so it runs off the async workers.
+    // One blocking batch serves credential resolution (a Keychain round trip when the vault is
+    // in use), usage refresh, and the pre-acquisition history ticket off the async workers.
     let explicit_provider = options.provider.concrete();
+    let capture_hist = ctx.history_recording_allowed();
     let state_dir = ctx.config.state_dir.clone();
-    let (resolved, explicit_cred) = tokio::task::spawn_blocking(move || {
+    let (resolved, explicit_cred, hist_ticket) = tokio::task::spawn_blocking(move || {
+        let hist_ticket = if capture_hist {
+            crate::history::capture_history_ticket(&state_dir)
+        } else {
+            crate::history::HistoryTicket::DISABLED
+        };
         let resolved = cached_credentials(&state_dir);
         let explicit_cred = explicit_provider.map(|concrete| {
             let shared = resolved.as_ref().ok().map(Arc::as_ref);
             resolve_explicit_credential_pair(&state_dir, concrete, shared)
         });
-        (resolved, explicit_cred)
+        (resolved, explicit_cred, hist_ticket)
     })
     .await
     .context("search credential resolution task failed")?;
@@ -1459,7 +1465,7 @@ pub async fn search_with_endpoints(
                     .collect(),
             })
             .await;
-            if ctx.history_recording_enabled() {
+            if hist_ticket.is_enabled() {
                 let obs = build_search_history_observation(
                     query,
                     options,
@@ -1470,7 +1476,9 @@ pub async fn search_with_endpoints(
                     None,
                 );
                 hit.history_id = ctx
-                    .record_history_async(move |rec| rec.record_search(&obs))
+                    .record_history_with_ticket_async(hist_ticket, move |rec| {
+                        rec.record_search(&obs)
+                    })
                     .await;
             }
             return Ok(hit);
@@ -1569,7 +1577,7 @@ pub async fn search_with_endpoints(
                 fallback_from: Vec::new(),
             })
             .await;
-            if ctx.history_recording_enabled() {
+            if hist_ticket.is_enabled() {
                 let obs = build_search_history_observation(
                     query,
                     options,
@@ -1579,8 +1587,10 @@ pub async fn search_with_endpoints(
                     timing_ms,
                     Some("search_error".to_string()),
                 );
-                ctx.record_history_async(move |rec| rec.record_search(&obs))
-                    .await;
+                ctx.record_history_with_ticket_async(hist_ticket, move |rec| {
+                    rec.record_search(&obs)
+                })
+                .await;
             }
             return Err(err);
         }
@@ -1658,7 +1668,7 @@ pub async fn search_with_endpoints(
             .collect(),
     })
     .await;
-    if ctx.history_recording_enabled() {
+    if hist_ticket.is_enabled() {
         let obs = build_search_history_observation(
             query,
             options,
@@ -1669,7 +1679,7 @@ pub async fn search_with_endpoints(
             None,
         );
         response.history_id = ctx
-            .record_history_async(move |rec| rec.record_search(&obs))
+            .record_history_with_ticket_async(hist_ticket, move |rec| rec.record_search(&obs))
             .await;
     }
     Ok(response)

@@ -43,11 +43,11 @@ pub use query::{
 };
 pub use redact::{normalize_domain_pattern, sanitize_url};
 pub use storage::{
-    capture_history_generation, clear_history, compute_storage_footprint as storage_footprint,
+    capture_history_ticket, clear_history, compute_storage_footprint as storage_footprint,
     delete_by_domain, delete_by_ids, has_stored_history, history_config_path, history_dir,
     now_epoch_ms, prune_history_before, resolve_history_config, resolve_history_config_with_env,
-    update_history_config, ClearOutcome, DeleteOutcome, HistoryConfigUpdate, PruneOutcome,
-    HISTORY_DIR_NAME,
+    update_history_config, ClearOutcome, DeleteOutcome, HistoryConfigUpdate, HistoryTicket,
+    PruneOutcome, HISTORY_DIR_NAME,
 };
 
 /// Authorization-gated, disabled-by-default recorder handle.
@@ -77,6 +77,29 @@ impl HistoryRecorder {
         Self { inner: None }
     }
 
+    /// Constructs a recorder handle directly from a pre-acquisition [`HistoryTicket`]
+    /// without re-reading `config.json` or `meta.json` before entering the single locked write.
+    pub fn from_ticket(
+        state_dir: &Path,
+        surface: CallerSurface,
+        client: Option<String>,
+        ticket: HistoryTicket,
+    ) -> Self {
+        if !ticket.is_enabled() {
+            return Self::disabled();
+        }
+        Self {
+            inner: Some(ActiveHistoryRecorder {
+                state_dir: state_dir.to_path_buf(),
+                surface,
+                client,
+                tag: ticket.active_tag,
+                mode: ticket.mode,
+                expected_generation: ticket.expected_generation,
+            }),
+        }
+    }
+
     /// Initializes an active recorder handle ONLY when authorized (`!is_authenticated && !no_history`)
     /// and effective mode is enabled (`metadata` or `rich`). Performs only a read-only config probe;
     /// actual directory/lock/meta/key work happens once inside the single locked append.
@@ -87,46 +110,11 @@ impl HistoryRecorder {
         surface: CallerSurface,
         client: Option<String>,
     ) -> Self {
-        Self::open_authorized_with_generation(
-            state_dir,
-            is_authenticated,
-            no_history,
-            surface,
-            client,
-            None,
-        )
-    }
-
-    pub fn open_authorized_with_generation(
-        state_dir: &Path,
-        is_authenticated: bool,
-        no_history: bool,
-        surface: CallerSurface,
-        client: Option<String>,
-        expected_generation: Option<u64>,
-    ) -> Self {
         if is_authenticated || no_history {
             return Self::disabled();
         }
-        let resolved = storage::resolve_history_config(state_dir);
-        if let Some(warning) = resolved.warning.as_deref() {
-            crate::log::warn!("{warning}");
-        }
-        if !resolved.mode.is_enabled() {
-            return Self::disabled();
-        }
-        let expected_generation = expected_generation
-            .or_else(|| (resolved.health.generation != 0).then_some(resolved.health.generation));
-        Self {
-            inner: Some(ActiveHistoryRecorder {
-                state_dir: state_dir.to_path_buf(),
-                surface,
-                client,
-                tag: resolved.active_tag,
-                mode: resolved.mode,
-                expected_generation,
-            }),
-        }
+        let ticket = storage::capture_history_ticket(state_dir);
+        Self::from_ticket(state_dir, surface, client, ticket)
     }
 
     pub fn is_enabled(&self) -> bool {

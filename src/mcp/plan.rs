@@ -2,8 +2,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use std::borrow::Cow;
-
 use super::catalog::{mcp_input_property_keys, mcp_input_property_keys_for_profile, ToolOperation};
 use super::{
     invalid_evidence_arguments, DEFAULT_MCP_BATCH_ITEM_BYTES, MAX_MCP_BATCH_CONTENT_BYTES,
@@ -137,37 +135,13 @@ pub fn plan_tool_call(
 }
 
 /// Parses and validates the arguments of tool `name` under the selected MCP `profile`.
-/// Uses copy-on-write so maps without absent entries are never cloned.
 pub fn plan_tool_call_for_profile(
     profile: McpProfile,
     name: &str,
     arguments: &serde_json::Map<String, Value>,
     context: &ValidationContext,
 ) -> std::result::Result<ToolCall, ToolCallError> {
-    if name == "pleb_evidence" && profile == McpProfile::Full {
-        reject_unknown_keys(arguments, mcp_input_property_keys(ToolOperation::Evidence))
-            .map_err(invalid_evidence_arguments)?;
-        EvidenceActionContract::validate_arguments(arguments)?;
-        let normalized = if arguments.values().any(is_absent) {
-            let mut owned = arguments.clone();
-            remove_absent(&mut owned);
-            Cow::Owned(owned)
-        } else {
-            Cow::Borrowed(arguments)
-        };
-        return validate_evidence_call(&normalized);
-    }
-    let Some((operation, surface)) = resolve_tool_operation(profile, name) else {
-        return Err(ToolCallError::UnknownTool(name.to_owned()));
-    };
-    let normalized = if arguments.values().any(is_absent) {
-        let mut owned = arguments.clone();
-        remove_absent(&mut owned);
-        Cow::Owned(owned)
-    } else {
-        Cow::Borrowed(arguments)
-    };
-    validate_planned_operation(profile, operation, surface, &normalized, context)
+    plan_tool_call_owned_for_profile(profile, name, arguments.clone(), context)
 }
 
 /// Parses and validates an owned `tools/call` argument map in place without

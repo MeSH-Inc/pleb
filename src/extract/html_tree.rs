@@ -186,11 +186,6 @@ impl Node {
     }
 
     #[inline]
-    pub fn is_text(&self) -> bool {
-        matches!(self, Self::Text(_))
-    }
-
-    #[inline]
     pub fn as_element(&self) -> Option<&Element> {
         match self {
             Self::Element(el) => Some(el),
@@ -359,11 +354,6 @@ impl<'a> NodeRef<'a> {
     #[inline]
     pub fn last_child(self) -> Option<NodeRef<'a>> {
         self.node.last_child.map(|id| self.tree.node_ref(id))
-    }
-
-    #[inline]
-    pub fn has_children(self) -> bool {
-        self.node.first_child.is_some()
     }
 
     #[inline]

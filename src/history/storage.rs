@@ -684,11 +684,12 @@ fn adopt_unlisted_segments(seg_dir: &AnchoredDir, meta: &mut HistoryMeta) -> boo
     true
 }
 
-/// Loads `meta.json` fallibly:
+/// Loads `meta.json` fallibly using one canonical rebuild formula shared by both read-only
+/// probes and locked writes:
 /// - Refuses unsupported future `meta.schema_version` or unreadable metadata errors.
 /// - Rebuilds inventory from `segments/` via anchored directory fd when missing or corrupt,
-///   advancing `generation` past any known/peeked value on corruption or existing segments.
-fn load_meta_for_write(dir: &AnchoredDir, adopt_all: bool) -> Result<(HistoryMeta, bool)> {
+///   advancing `generation` past any known/peeked value identically for readers and writers.
+fn load_meta_common(dir: &AnchoredDir, adopt_all: bool) -> Result<(HistoryMeta, bool)> {
     match read_meta_raw(dir)? {
         MetaLoad::Loaded(mut meta) => {
             let mut dirty = false;
@@ -723,37 +724,17 @@ fn load_meta_for_write(dir: &AnchoredDir, adopt_all: bool) -> Result<(HistoryMet
     }
 }
 
-fn load_meta_readonly(dir: &AnchoredDir) -> Result<HistoryMeta> {
-    match read_meta_raw(dir)? {
-        MetaLoad::Loaded(mut meta) => {
-            if let Some(seg_dir) = dir.open_child_dir_readonly(SEGMENTS_DIR_NAME)? {
-                adopt_unlisted_segments(&seg_dir, &mut meta);
-            }
-            Ok(meta)
-        }
-        MetaLoad::Missing => {
-            let mut meta = HistoryMeta::default();
-            if let Some(seg_dir) = dir.open_child_dir_readonly(SEGMENTS_DIR_NAME)? {
-                adopt_unlisted_segments(&seg_dir, &mut meta);
-            }
-            Ok(meta)
-        }
-        MetaLoad::Corrupt { peeked_generation } => {
-            let mut meta = HistoryMeta {
-                generation: peeked_generation.max(1),
-                ..HistoryMeta::default()
-            };
-            if let Some(seg_dir) = dir.open_child_dir_readonly(SEGMENTS_DIR_NAME)? {
-                adopt_unlisted_segments(&seg_dir, &mut meta);
-            }
-            Ok(meta)
-        }
-    }
+fn load_meta_for_write(dir: &AnchoredDir, adopt_all: bool) -> Result<(HistoryMeta, bool)> {
+    load_meta_common(dir, adopt_all)
 }
 
-fn write_meta_to_dir(dir: &AnchoredDir, meta: &HistoryMeta) -> Result<()> {
+fn load_meta_readonly(dir: &AnchoredDir) -> Result<HistoryMeta> {
+    load_meta_common(dir, true).map(|(meta, _)| meta)
+}
+
+fn write_meta_to_dir(dir: &AnchoredDir, meta: &HistoryMeta, sync: bool) -> Result<()> {
     let bytes = serde_json::to_vec(meta)?;
-    dir.write_file_atomic(META_FILE_NAME, &bytes, true)?;
+    dir.write_file_atomic(META_FILE_NAME, &bytes, sync)?;
     Ok(())
 }
 
@@ -780,21 +761,28 @@ pub fn resolve_history_config_with_env(
             Ok(Some(dir)) => {
                 let (health, meta_err) = match load_meta_readonly(&dir) {
                     Ok(meta) => (meta_to_health(&meta), None),
-                    Err(err) => (HistoryHealth::default(), Some(err.to_string())),
+                    Err(err) => (
+                        HistoryHealth::default(),
+                        Some(("meta.json", err.to_string())),
+                    ),
                 };
                 match read_config_from_dir(&dir) {
                     Ok(Some(cfg)) => (Some(cfg), meta_err, health),
                     Ok(None) => (None, meta_err, health),
-                    Err(err) => (None, Some(err.to_string()), health),
+                    Err(err) => (None, Some(("config.json", err.to_string())), health),
                 }
             }
             Ok(None) => (None, None, HistoryHealth::default()),
-            Err(err) => (None, Some(err.to_string()), HistoryHealth::default()),
+            Err(err) => (
+                None,
+                Some(("history directory", err.to_string())),
+                HistoryHealth::default(),
+            ),
         };
 
-    // Fail closed if persisted config.json is unreadable, corrupt, or unsupported — even if
+    // Fail closed if persisted config.json or meta.json is unreadable, corrupt, or unsupported — even if
     // `PLEB_HISTORY` is set, so corrupt `exclude_domains` cannot be silently dropped.
-    if let Some(err) = persisted_err {
+    if let Some((file_name, err)) = persisted_err {
         let fallback = HistoryConfig::default();
         return EffectiveHistoryConfig {
             mode: HistoryMode::Off,
@@ -809,7 +797,7 @@ pub fn resolve_history_config_with_env(
             config_path,
             active_tag,
             warning: Some(format!(
-                "history disabled (fail-closed): invalid config.json: {err}"
+                "history disabled (fail-closed): invalid {file_name}: {err}"
             )),
             health,
         };
@@ -950,22 +938,51 @@ fn load_or_create_hmac_key_locked(dir: &AnchoredDir) -> Result<[u8; MAX_KEY_BYTE
     Ok(key)
 }
 
-/// Cheap read-only probe capturing the current history generation BEFORE acquisition
-/// so a concurrent `history clear` during a slow render rejects the stale receipt.
-/// Never creates directories or files and returns `None` when history is off/unreadable.
-pub fn capture_history_generation(state_dir: &Path) -> Option<u64> {
-    let dir = AnchoredDir::open_readonly(&history_dir(state_dir)).ok()??;
-    let env_val = std::env::var(HISTORY_ENV).ok();
-    let cfg = read_config_from_dir(&dir).ok()?;
-    let mode = match env_val.as_deref() {
-        Some(raw) => HistoryMode::parse_strict(raw)?,
-        None => cfg?.mode,
+/// Pre-acquisition snapshot of effective history recording authorization, mode, tag, and
+/// generation counter.
+///
+/// Captured once before acquisition so:
+/// - Hot paths do not repeatedly re-read `config.json` / `meta.json`.
+/// - Env-enabled first use works even before `<state_dir>/history/` exists on disk.
+/// - Concurrent `history clear` during acquisition still rejects stale receipts.
+/// - Disabled or fail-closed configurations perform zero subsequent history I/O.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryTicket {
+    pub enabled: bool,
+    pub expected_generation: Option<u64>,
+    pub mode: HistoryMode,
+    pub active_tag: Option<String>,
+}
+
+impl HistoryTicket {
+    pub const DISABLED: Self = Self {
+        enabled: false,
+        expected_generation: None,
+        mode: HistoryMode::Off,
+        active_tag: None,
     };
-    if !mode.is_enabled() {
-        return None;
+
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
     }
-    let meta = load_meta_readonly(&dir).ok()?;
-    Some(meta.generation)
+}
+
+/// Read-only pre-acquisition probe returning a [`HistoryTicket`].
+/// Never creates directories or files and fails closed on invalid config/meta.
+pub fn capture_history_ticket(state_dir: &Path) -> HistoryTicket {
+    let resolved = resolve_history_config(state_dir);
+    if let Some(warning) = resolved.warning.as_deref() {
+        crate::log::warn!("{warning}");
+    }
+    if !resolved.mode.is_enabled() {
+        return HistoryTicket::DISABLED;
+    }
+    HistoryTicket {
+        enabled: true,
+        expected_generation: Some(resolved.health.generation.max(1)),
+        mode: resolved.mode,
+        active_tag: resolved.active_tag,
+    }
 }
 
 /// Outcome of one locked history recording attempt.
@@ -1002,7 +1019,7 @@ where
             return RecordAttempt::Skipped;
         }
     };
-    let (mut meta, _) = match load_meta_for_write(&dir, false) {
+    let (mut meta, dirty) = match load_meta_for_write(&dir, false) {
         Ok(m) => m,
         Err(err) => {
             crate::log::warn!("history write skipped (meta error): {err}");
@@ -1011,6 +1028,9 @@ where
     };
     if let Some(expected) = expected_generation {
         if expected != 0 && meta.generation != expected {
+            if dirty {
+                let _ = write_meta_to_dir(&dir, &meta, false);
+            }
             return RecordAttempt::StaleGeneration;
         }
     }
@@ -1019,12 +1039,15 @@ where
         Err(err) => {
             crate::log::debug!("history key error: {err}");
             meta.dropped_records = meta.dropped_records.saturating_add(1);
-            let _ = write_meta_to_dir(&dir, &meta);
+            let _ = write_meta_to_dir(&dir, &meta, false);
             return RecordAttempt::Dropped;
         }
     };
     let ts_ms = now_epoch_ms();
     let Some(record) = build(&cfg, &key, ts_ms) else {
+        if dirty {
+            let _ = write_meta_to_dir(&dir, &meta, false);
+        }
         return RecordAttempt::Skipped;
     };
     match append_record_with_meta(&dir, &mut meta, &record, &cfg) {
@@ -1032,7 +1055,7 @@ where
         Err(err) => {
             crate::log::debug!("history write skipped: {err}");
             meta.dropped_records = meta.dropped_records.saturating_add(1);
-            let _ = write_meta_to_dir(&dir, &meta);
+            let _ = write_meta_to_dir(&dir, &meta, false);
             RecordAttempt::Dropped
         }
     }
@@ -1046,7 +1069,7 @@ fn bump_dropped_records_unlocked(dir: &AnchoredDir) {
         return;
     };
     meta.dropped_records = meta.dropped_records.saturating_add(1);
-    let _ = write_meta_to_dir(dir, &meta);
+    let _ = write_meta_to_dir(dir, &meta, false);
 }
 
 /// Blocking append used by deterministic tests and synchronous paths.
@@ -1132,16 +1155,8 @@ fn append_record_with_meta(
         let _ = enforce_retention_and_cap_locked(&seg_dir, meta, cutoff_ms, config.max_total_bytes);
     }
 
-    write_meta_to_dir(dir, meta)?;
+    write_meta_to_dir(dir, meta, false)?;
     Ok(())
-}
-
-/// Best-effort increment of `dropped_records` when an append could not commit.
-pub fn bump_dropped_records(state_dir: &Path) {
-    let Ok(dir) = AnchoredDir::open_or_create(&history_dir(state_dir)) else {
-        return;
-    };
-    bump_dropped_records_unlocked(&dir);
 }
 
 enum LineAction {
@@ -1290,8 +1305,10 @@ fn enforce_retention_and_cap_locked(
     };
 
     // 1. Drop wholly expired or boundary records intersecting `cutoff_ms`, preserving future lines.
+    // Restore the failed segment and all unprocessed segments on error so `meta.segments` never empties.
     let mut kept = Vec::with_capacity(meta.segments.len());
-    for seg in std::mem::take(&mut meta.segments) {
+    let mut retained_iter = std::mem::take(&mut meta.segments).into_iter();
+    while let Some(seg) = retained_iter.next() {
         if seg.min_ts_ms < cutoff_ms || seg.max_ts_ms < cutoff_ms {
             match rewrite_segment(seg_dir, &seg, |rec| {
                 if rec.ts_ms >= cutoff_ms {
@@ -1299,8 +1316,8 @@ fn enforce_retention_and_cap_locked(
                 } else {
                     LineAction::Drop
                 }
-            })? {
-                Some(rw) => {
+            }) {
+                Ok(Some(rw)) => {
                     outcome.removed_records += rw.removed_records;
                     outcome.preserved_future_records += rw.preserved_future_records;
                     outcome.bytes_reclaimed += rw.bytes_reclaimed;
@@ -1310,9 +1327,15 @@ fn enforce_retention_and_cap_locked(
                         outcome.removed_segments += 1;
                     }
                 }
-                None => {
+                Ok(None) => {
                     outcome.removed_segments += 1;
                     outcome.bytes_reclaimed += seg.bytes;
+                }
+                Err(err) => {
+                    kept.push(seg);
+                    kept.extend(retained_iter);
+                    meta.segments = kept;
+                    return Err(err);
                 }
             }
             continue;
@@ -1332,7 +1355,12 @@ fn enforce_retention_and_cap_locked(
                 && iter.peek().is_some()
                 && !segment_has_future_lines(seg_dir, &seg.name).unwrap_or(true)
             {
-                seg_dir.unlink(&seg.name)?;
+                if let Err(err) = seg_dir.unlink(&seg.name) {
+                    remaining.push(seg);
+                    remaining.extend(iter);
+                    meta.segments = remaining;
+                    return Err(err.into());
+                }
                 total_bytes = total_bytes.saturating_sub(seg.bytes);
                 outcome.removed_segments += 1;
                 outcome.removed_records += seg.entries as usize;
@@ -1354,8 +1382,11 @@ fn enforce_retention_and_cap_locked(
                 outcome.bytes_reclaimed += active.bytes.saturating_sub(trimmed.bytes);
                 if trimmed.entries > 0 {
                     remaining.push(trimmed);
+                } else if let Err(err) = seg_dir.unlink(&active.name) {
+                    remaining.push(active);
+                    meta.segments = remaining;
+                    return Err(err.into());
                 } else {
-                    seg_dir.unlink(&active.name)?;
                     outcome.removed_segments += 1;
                 }
             } else {
@@ -1469,8 +1500,11 @@ pub fn prune_history_before(state_dir: &Path, cutoff_ms: u64) -> Result<PruneOut
         });
     };
     let _lock = acquire_history_lock_blocking(&dir)?;
-    let (mut meta, _) = load_meta_for_write(&dir, true)?;
+    let (mut meta, dirty) = load_meta_for_write(&dir, true)?;
     let Some(seg_dir) = dir.open_child_dir_readonly(SEGMENTS_DIR_NAME)? else {
+        if dirty {
+            write_meta_to_dir(&dir, &meta, true)?;
+        }
         return Ok(PruneOutcome {
             cutoff_ts: cutoff_ms / 1000,
             ..Default::default()
@@ -1478,7 +1512,7 @@ pub fn prune_history_before(state_dir: &Path, cutoff_ms: u64) -> Result<PruneOut
     };
     let outcome = enforce_retention_and_cap_locked(&seg_dir, &mut meta, cutoff_ms, u64::MAX)?;
     cleanup_temp_files_in(&seg_dir);
-    write_meta_to_dir(&dir, &meta)?;
+    write_meta_to_dir(&dir, &meta, true)?;
     let _ = seg_dir.sync();
     Ok(outcome)
 }
@@ -1499,8 +1533,11 @@ pub fn delete_by_ids(state_dir: &Path, ids: &[String]) -> Result<DeleteOutcome> 
         return Ok(DeleteOutcome::default());
     };
     let _lock = acquire_history_lock_blocking(&dir)?;
-    let (mut meta, _) = load_meta_for_write(&dir, true)?;
+    let (mut meta, dirty) = load_meta_for_write(&dir, true)?;
     let Some(seg_dir) = dir.open_child_dir_readonly(SEGMENTS_DIR_NAME)? else {
+        if dirty {
+            write_meta_to_dir(&dir, &meta, true)?;
+        }
         return Ok(DeleteOutcome::default());
     };
 
@@ -1569,7 +1606,7 @@ pub fn delete_by_ids(state_dir: &Path, ids: &[String]) -> Result<DeleteOutcome> 
     }
     meta.segments = kept_segments;
     cleanup_temp_files_in(&seg_dir);
-    write_meta_to_dir(&dir, &meta)?;
+    write_meta_to_dir(&dir, &meta, true)?;
     let _ = seg_dir.sync();
 
     if !outcome.segment_errors.is_empty() {
@@ -1590,8 +1627,11 @@ pub fn delete_by_domain(state_dir: &Path, raw_domain: &str) -> Result<DeleteOutc
         return Ok(DeleteOutcome::default());
     };
     let _lock = acquire_history_lock_blocking(&dir)?;
-    let (mut meta, _) = load_meta_for_write(&dir, true)?;
+    let (mut meta, dirty) = load_meta_for_write(&dir, true)?;
     let Some(seg_dir) = dir.open_child_dir_readonly(SEGMENTS_DIR_NAME)? else {
+        if dirty {
+            write_meta_to_dir(&dir, &meta, true)?;
+        }
         return Ok(DeleteOutcome::default());
     };
 
@@ -1634,7 +1674,7 @@ pub fn delete_by_domain(state_dir: &Path, raw_domain: &str) -> Result<DeleteOutc
 
     meta.segments = kept_segments;
     cleanup_temp_files_in(&seg_dir);
-    write_meta_to_dir(&dir, &meta)?;
+    write_meta_to_dir(&dir, &meta, true)?;
     let _ = seg_dir.sync();
 
     outcome.warnings.push(
@@ -1697,7 +1737,7 @@ pub fn clear_history(state_dir: &Path, reset_all: bool) -> Result<ClearOutcome> 
         key_reset = true;
     }
 
-    write_meta_to_dir(&dir, &meta)?;
+    write_meta_to_dir(&dir, &meta, true)?;
     let _ = dir.sync();
 
     Ok(ClearOutcome {
@@ -2194,6 +2234,116 @@ mod tests {
         let eff = resolve_history_config_with_env(&state, None, None);
         assert_eq!(eff.mode, HistoryMode::Off);
         assert_eq!(eff.source, HistoryConfigSource::FailClosed);
+
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn meta_loss_and_corruption_heal_on_write_and_clear_still_rejects_stale_tickets() {
+        let state = temp_state("meta-heal");
+        update_history_config(
+            &state,
+            HistoryConfigUpdate {
+                mode: Some(HistoryMode::Metadata),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (gen, key, cfg) = prepare_test_state(&state);
+        let build_rec = |url: &str| {
+            let ctx = RecordBuildContext {
+                ts_ms: now_epoch_ms(),
+                surface: CallerSurface::Cli,
+                client: None,
+                tag: None,
+                mode: HistoryMode::Metadata,
+                config: &cfg,
+                hmac_key: &key,
+            };
+            build_fetch_record(
+                &ctx,
+                &FetchObservation {
+                    request_url: url.into(),
+                    ok: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert!(
+            append_record_blocking(&state, &build_rec("https://one.example.org"), gen, &cfg)
+                .unwrap()
+        );
+
+        let meta_path = history_dir(&state).join(META_FILE_NAME);
+
+        // 1. Remove meta.json, capture pre-acquisition ticket, record via production path.
+        std::fs::remove_file(&meta_path).unwrap();
+        let ticket_after_loss = capture_history_ticket(&state);
+        assert!(ticket_after_loss.is_enabled());
+        let recorder = super::super::HistoryRecorder::from_ticket(
+            &state,
+            CallerSurface::Cli,
+            None,
+            ticket_after_loss.clone(),
+        );
+        assert!(recorder
+            .record_fetch(&FetchObservation {
+                request_url: "https://two.example.org".into(),
+                ok: true,
+                ..Default::default()
+            })
+            .is_some());
+        // meta.json must be healed on disk and parse cleanly.
+        let healed_bytes = std::fs::read(&meta_path).unwrap();
+        let healed: HistoryMeta = serde_json::from_slice(&healed_bytes).unwrap();
+        assert_eq!(
+            healed.generation,
+            ticket_after_loss.expected_generation.unwrap()
+        );
+        assert_eq!(healed.segments.iter().map(|s| s.entries).sum::<u64>(), 2);
+
+        // 2. Corrupt meta.json, capture ticket, record via production path.
+        std::fs::write(&meta_path, b"{\"schema_version\":1,\"generation\":5,BROKEN").unwrap();
+        let ticket_after_corrupt = capture_history_ticket(&state);
+        assert!(ticket_after_corrupt.is_enabled());
+        assert_eq!(ticket_after_corrupt.expected_generation, Some(6));
+        let recorder2 = super::super::HistoryRecorder::from_ticket(
+            &state,
+            CallerSurface::Cli,
+            None,
+            ticket_after_corrupt.clone(),
+        );
+        assert!(recorder2
+            .record_fetch(&FetchObservation {
+                request_url: "https://three.example.org".into(),
+                ok: true,
+                ..Default::default()
+            })
+            .is_some());
+        let healed2: HistoryMeta =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        assert_eq!(healed2.generation, 6);
+
+        // 3. Concurrent `history clear` must still reject a stale pre-clear ticket.
+        let pre_clear_ticket = capture_history_ticket(&state);
+        assert!(pre_clear_ticket.is_enabled());
+        let cleared = clear_history(&state, false).unwrap();
+        assert!(cleared.generation > pre_clear_ticket.expected_generation.unwrap());
+        let stale_recorder = super::super::HistoryRecorder::from_ticket(
+            &state,
+            CallerSurface::Cli,
+            None,
+            pre_clear_ticket,
+        );
+        assert!(stale_recorder
+            .record_fetch(&FetchObservation {
+                request_url: "https://stale.example.org".into(),
+                ok: true,
+                ..Default::default()
+            })
+            .is_none());
+        assert!(!has_stored_history(&state));
 
         let _ = std::fs::remove_dir_all(&state);
     }

@@ -237,6 +237,7 @@ pub async fn capture_public_snapshot(
     default_mcp_access: McpAccess,
 ) -> Result<CaptureOutput, EvidenceError> {
     let start = std::time::Instant::now();
+    let hist_ticket = ctx.capture_history_ticket_async().await;
     let res = capture_public_snapshot_checked(
         ctx,
         collection,
@@ -246,7 +247,14 @@ pub async fn capture_public_snapshot(
         CaptureAuthority::Local(default_mcp_access),
     )
     .await;
-    record_evidence_capture_history(ctx, url, start.elapsed().as_millis() as u64, &res).await;
+    record_evidence_capture_history(
+        ctx,
+        hist_ticket,
+        url,
+        start.elapsed().as_millis() as u64,
+        &res,
+    )
+    .await;
     res.map(|(receipt, _, _)| receipt)
 }
 
@@ -295,6 +303,7 @@ pub(crate) async fn capture_mcp_snapshot(
     preflight: CapturePreflight<'_>,
 ) -> Result<CaptureOutput, EvidenceError> {
     let start = std::time::Instant::now();
+    let hist_ticket = ctx.capture_history_ticket_async().await;
     let res = capture_public_snapshot_checked(
         ctx,
         collection,
@@ -304,12 +313,20 @@ pub(crate) async fn capture_mcp_snapshot(
         CaptureAuthority::Mcp(preflight),
     )
     .await;
-    record_evidence_capture_history(ctx, url, start.elapsed().as_millis() as u64, &res).await;
+    record_evidence_capture_history(
+        ctx,
+        hist_ticket,
+        url,
+        start.elapsed().as_millis() as u64,
+        &res,
+    )
+    .await;
     res.map(|(receipt, _, _)| receipt)
 }
 
 async fn record_evidence_capture_history(
     ctx: &RuntimeContext,
+    hist_ticket: crate::history::HistoryTicket,
     url: &str,
     timing_ms: u64,
     res: &Result<
@@ -321,7 +338,7 @@ async fn record_evidence_capture_history(
         EvidenceError,
     >,
 ) {
-    if !ctx.history_recording_allowed() {
+    if !hist_ticket.is_enabled() {
         return;
     }
     let obs = match res {
@@ -349,7 +366,7 @@ async fn record_evidence_capture_history(
             ..Default::default()
         },
     };
-    ctx.record_history_async(move |rec| rec.record_evidence_capture(&obs))
+    ctx.record_history_with_ticket_async(hist_ticket, move |rec| rec.record_evidence_capture(&obs))
         .await;
 }
 

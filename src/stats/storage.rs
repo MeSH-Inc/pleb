@@ -296,8 +296,10 @@ fn compact_under_exclusive_lock(dir: &Path) -> Result<bool> {
             .push((day_key, entry.e));
     }
 
-    let mut compacted_any = false;
-    let mut aborted = false;
+    // Phase 1: load and validate ALL affected monthly ledgers before writing any file.
+    // If any ledger fails to read/parse/validate, return Err immediately so no healthy
+    // month is modified (preventing double-counting on retry) and journal.jsonl stays intact.
+    let mut prepared: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(by_month.len());
     for (month_key, month_events) in by_month {
         let path = dir.join(format!("{month_key}.json"));
         let mut ledger = match read_monthly_ledger(&path) {
@@ -307,22 +309,24 @@ fn compact_under_exclusive_lock(dir: &Path) -> Result<bool> {
                 crate::log::warn!(
                     "aborting stats compaction for {month_key} to preserve existing ledger and journal: {err}"
                 );
-                aborted = true;
-                continue;
+                return Err(err.context(format!("aborted stats compaction for {month_key}")));
             }
         };
         for (day_key, event) in month_events {
             ledger.days.entry(day_key).or_default().apply(&event);
         }
         let encoded = serde_json::to_vec(&ledger)?;
+        prepared.push((path, encoded));
+    }
+
+    // Phase 2: commit all validated monthly ledgers, then remove the journal.
+    let mut compacted_any = false;
+    for (path, encoded) in prepared {
         write_private_file_atomic(&path, &encoded)?;
         cleanup_abandoned_atomic_temps(&path);
         compacted_any = true;
     }
 
-    if aborted {
-        return Ok(false);
-    }
     remove_private_state_entry(&journal_path)?;
     Ok(compacted_any)
 }
@@ -1276,29 +1280,63 @@ mod durability_tests {
         let state = temp_state("abort-compact");
         let dir = stats_dir(&state);
         ensure_private_dir(&dir).unwrap();
-        let ts = days_from_civil(2026, 12, 16) as u64 * 86_400 + 3600;
+        let nov_day = days_from_civil(2026, 11, 15);
+        let dec_day = days_from_civil(2026, 12, 16);
+        let nov_ts = nov_day as u64 * 86_400 + 3600;
+        let dec_ts = dec_day as u64 * 86_400 + 3600;
         let event = StatsEvent::Evidence {
             surface: crate::surface::CallerSurface::Cli,
             op: super::super::model::EvidenceOpKind::Capture,
             ok: true,
         };
-        append_event_at(&state, event, ts).unwrap();
+        // Seed a healthy prior month (2026-11) with 1 compacted event, then append 1 new event
+        // to BOTH the healthy month (2026-11) and the failing month (2026-12).
+        let mut nov_ledger = MonthlyLedger::new("2026-11".to_string());
+        nov_ledger
+            .days
+            .entry("2026-11-15".to_string())
+            .or_default()
+            .apply(&event);
+        let nov_initial_bytes = serde_json::to_vec(&nov_ledger).unwrap();
+        let nov_path = dir.join("2026-11.json");
+        let dec_path = dir.join("2026-12.json");
+        write_private_file_atomic(&nov_path, &nov_initial_bytes).unwrap();
+        append_event_at(&state, event.clone(), nov_ts).unwrap();
+        append_event_at(&state, event, dec_ts).unwrap();
         let journal_path = dir.join(JOURNAL_FILE_NAME);
-        let ledger_path = dir.join("2026-12.json");
+        let journal_initial_bytes = std::fs::read(&journal_path).unwrap();
 
-        // 1. Future schema version: compaction must abort and leave BOTH files intact!
+        // 1. Future schema version in 2026-12: compaction must abort without modifying 2026-11 or 2026-12!
         let future_bytes = br#"{"schema_version":99,"month":"2026-12","days":{}}"#;
-        write_private_file_atomic(&ledger_path, future_bytes).unwrap();
-        assert!(!compact_under_exclusive_lock(&dir).unwrap());
-        assert_eq!(std::fs::read(&ledger_path).unwrap(), future_bytes);
-        assert!(journal_path.exists());
+        write_private_file_atomic(&dec_path, future_bytes).unwrap();
+        assert!(compact_blocking(&state).is_err());
+        assert!(compact_blocking(&state).is_err());
+        assert_eq!(std::fs::read(&nov_path).unwrap(), nov_initial_bytes);
+        assert_eq!(std::fs::read(&dec_path).unwrap(), future_bytes);
+        assert_eq!(std::fs::read(&journal_path).unwrap(), journal_initial_bytes);
 
-        // 2. Corrupt JSON ledger: compaction must abort and leave BOTH files intact!
+        // load_days must still accurately report 2026-11's 1 compacted + 1 journal event = 2 (no double-count).
+        let loaded = load_days(&state, Some(nov_day), dec_day).unwrap();
+        assert_eq!(loaded.days["2026-11-15"].evidence.captures, 2);
+        assert_eq!(loaded.days["2026-12-16"].evidence.captures, 1);
+
+        // reset --before must propagate the aborted compaction error and NOT prune 2026-11.
+        assert!(reset_stats(&state, Some("2026-12"), false).is_err());
+        assert!(nov_path.exists());
+        assert_eq!(std::fs::read(&nov_path).unwrap(), nov_initial_bytes);
+
+        // 2. Corrupt JSON ledger in 2026-12: compaction must abort and leave ALL files intact!
         let corrupt_bytes = b"{not-valid-json";
-        write_private_file_atomic(&ledger_path, corrupt_bytes).unwrap();
-        assert!(!compact_under_exclusive_lock(&dir).unwrap());
-        assert_eq!(std::fs::read(&ledger_path).unwrap(), corrupt_bytes);
-        assert!(journal_path.exists());
+        write_private_file_atomic(&dec_path, corrupt_bytes).unwrap();
+        assert!(compact_blocking(&state).is_err());
+        assert!(compact_blocking(&state).is_err());
+        assert_eq!(std::fs::read(&nov_path).unwrap(), nov_initial_bytes);
+        assert_eq!(std::fs::read(&dec_path).unwrap(), corrupt_bytes);
+        assert_eq!(std::fs::read(&journal_path).unwrap(), journal_initial_bytes);
+
+        let loaded_after_corrupt = load_days(&state, Some(nov_day), dec_day).unwrap();
+        assert_eq!(loaded_after_corrupt.days["2026-11-15"].evidence.captures, 2);
+        assert_eq!(loaded_after_corrupt.days["2026-12-16"].evidence.captures, 1);
 
         let _ = std::fs::remove_dir_all(&state);
     }

@@ -444,11 +444,12 @@ pub async fn extract_offline_bytes(
     include_resource_manifest: bool,
     pdf_worker_executable: Option<&std::path::Path>,
 ) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
-    extract_offline_inner(
+    let prepared =
+        PreparedOfflineInput::prepare_unchecked(raw_bytes, parsed_url, initial_content_type);
+    extract_prepared_offline_bytes(
         raw_bytes,
-        None,
         parsed_url,
-        initial_content_type,
+        &prepared,
         extract_opts,
         include_resource_manifest,
         pdf_worker_executable,
@@ -467,11 +468,13 @@ pub async fn extract_offline_utf8(
     include_resource_manifest: bool,
     pdf_worker_executable: Option<&std::path::Path>,
 ) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
-    extract_offline_inner(
+    let prepared =
+        PreparedOfflineInput::prepare_unchecked(text.as_bytes(), parsed_url, initial_content_type);
+    extract_prepared_offline_inner(
         text.as_bytes(),
         Some(text),
         parsed_url,
-        initial_content_type,
+        &prepared,
         extract_opts,
         include_resource_manifest,
         pdf_worker_executable,
@@ -489,6 +492,20 @@ pub struct PreparedOfflineInput {
 }
 
 impl PreparedOfflineInput {
+    fn prepare_unchecked(
+        raw_bytes: &[u8],
+        parsed_url: &url::Url,
+        initial_content_type: String,
+    ) -> Self {
+        let (content_type, is_pdf) =
+            classify_offline_extract(raw_bytes, parsed_url, initial_content_type);
+        Self {
+            content_type,
+            is_pdf,
+            acquired_sha256: sha256_hex(raw_bytes),
+        }
+    }
+
     /// Resolves effective content-type, detects verified PDFs, computes the input SHA-256 once,
     /// and validates `expected_sha256` against it.
     pub fn prepare(
@@ -576,37 +593,16 @@ pub async fn extract_prepared_offline_bytes(
     include_resource_manifest: bool,
     pdf_worker_executable: Option<&std::path::Path>,
 ) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
-    debug_assert!(
-        extract_opts.validate_projection().is_ok(),
-        "unvalidated projection"
-    );
-    if prepared.is_pdf {
-        let pdf_res =
-            extract::pdf::extract_pdf_supervised(raw_bytes, extract_opts, pdf_worker_executable)
-                .await
-                .map_err(|worker_err| {
-                    let reason = pdf_worker_error_reason(worker_err);
-                    OfflineExtractError::UnsupportedContent(format!(
-                "unsupported content ({reason}, application/pdf) in offline extract ({} bytes)",
-                raw_bytes.len()
-            ))
-                })?;
-        return Ok(finalize_offline_extract(
-            pdf_res.document,
-            prepared.content_type.clone(),
-            pdf_res.content_outcome,
-            prepared.acquired_sha256.clone(),
-        ));
-    }
-    extract_offline_non_pdf_inner(
+    extract_prepared_offline_inner(
         raw_bytes,
         None,
         parsed_url,
-        prepared.content_type.clone(),
-        prepared.acquired_sha256.clone(),
+        prepared,
         extract_opts,
         include_resource_manifest,
+        pdf_worker_executable,
     )
+    .await
 }
 
 /// Run the canonical §5.1 offline extraction pipeline synchronously when the payload is not a PDF.
@@ -619,25 +615,15 @@ pub fn try_extract_offline_bytes_sync(
     extract_opts: &ExtractOptions,
     include_resource_manifest: bool,
 ) -> Option<std::result::Result<OfflineExtractResult, OfflineExtractError>> {
-    debug_assert!(
-        extract_opts.validate_projection().is_ok(),
-        "unvalidated projection"
-    );
-    let (content_type, is_pdf) =
-        classify_offline_extract(raw_bytes, parsed_url, initial_content_type);
-    if is_pdf {
-        return None;
-    }
-    let acquired_sha256 = sha256_hex(raw_bytes);
-    Some(extract_offline_non_pdf_inner(
+    let prepared =
+        PreparedOfflineInput::prepare_unchecked(raw_bytes, parsed_url, initial_content_type);
+    try_extract_prepared_offline_bytes_sync(
         raw_bytes,
-        None,
         parsed_url,
-        content_type,
-        acquired_sha256,
+        &prepared,
         extract_opts,
         include_resource_manifest,
-    ))
+    )
 }
 
 fn classify_offline_extract(
@@ -744,11 +730,11 @@ fn extract_offline_non_pdf_inner(
     ))
 }
 
-async fn extract_offline_inner(
+async fn extract_prepared_offline_inner(
     raw_bytes: &[u8],
     utf8_text: Option<&str>,
     parsed_url: &url::Url,
-    initial_content_type: String,
+    prepared: &PreparedOfflineInput,
     extract_opts: &ExtractOptions,
     include_resource_manifest: bool,
     pdf_worker_executable: Option<&std::path::Path>,
@@ -757,11 +743,7 @@ async fn extract_offline_inner(
         extract_opts.validate_projection().is_ok(),
         "unvalidated projection"
     );
-    let (content_type, is_pdf) =
-        classify_offline_extract(raw_bytes, parsed_url, initial_content_type);
-    let acquired_sha256 = sha256_hex(raw_bytes);
-
-    if is_pdf {
+    if prepared.is_pdf {
         let pdf_res =
             extract::pdf::extract_pdf_supervised(raw_bytes, extract_opts, pdf_worker_executable)
                 .await
@@ -774,9 +756,9 @@ async fn extract_offline_inner(
                 })?;
         return Ok(finalize_offline_extract(
             pdf_res.document,
-            content_type,
+            prepared.content_type.clone(),
             pdf_res.content_outcome,
-            acquired_sha256,
+            prepared.acquired_sha256.clone(),
         ));
     }
 
@@ -784,8 +766,8 @@ async fn extract_offline_inner(
         raw_bytes,
         utf8_text,
         parsed_url,
-        content_type,
-        acquired_sha256,
+        prepared.content_type.clone(),
+        prepared.acquired_sha256.clone(),
         extract_opts,
         include_resource_manifest,
     )
@@ -1712,10 +1694,10 @@ pub async fn fetch_target(
         "unvalidated projection"
     );
     let start = Instant::now();
-    let hist_gen = if options.suppress_history {
-        None
+    let hist_ticket = if options.suppress_history {
+        crate::history::HistoryTicket::DISABLED
     } else {
-        ctx.capture_history_generation()
+        ctx.capture_history_ticket_async().await
     };
 
     let surgical = crate::stats::SurgicalFlags {
@@ -1764,9 +1746,9 @@ pub async fn fetch_target(
                 surgical,
             })
             .await;
-            if !options.suppress_history && !is_passive_attach && ctx.history_recording_enabled() {
+            if !options.suppress_history && !is_passive_attach && hist_ticket.is_enabled() {
                 let obs = build_fetch_history_observation(out, nav.raw_bytes as u64, options);
-                ctx.record_history_with_generation_async(hist_gen, move |rec| {
+                ctx.record_history_with_ticket_async(hist_ticket, move |rec| {
                     rec.record_fetch(&obs)
                 })
                 .await;
@@ -1803,7 +1785,7 @@ pub async fn fetch_target(
                 timing_ms,
             )
             .await;
-            if !options.suppress_history && !is_passive_attach && ctx.history_recording_enabled() {
+            if !options.suppress_history && !is_passive_attach && hist_ticket.is_enabled() {
                 if let Some(req_url) = requested_url {
                     let obs = build_failed_fetch_history_observation(
                         req_url,
@@ -1816,7 +1798,7 @@ pub async fn fetch_target(
                         timing_ms,
                         options,
                     );
-                    ctx.record_history_with_generation_async(hist_gen, move |rec| {
+                    ctx.record_history_with_ticket_async(hist_ticket, move |rec| {
                         rec.record_fetch(&obs)
                     })
                     .await;
@@ -1982,6 +1964,7 @@ pub struct SaveEvidenceHistoryInput<'a> {
     pub error_kind: Option<String>,
     pub timing_ms: u64,
     pub options: &'a FetchOptions,
+    pub history_ticket: crate::history::HistoryTicket,
 }
 
 /// Records a finalized `pleb fetch --save-evidence` acquisition (including the committed
@@ -1990,7 +1973,7 @@ pub async fn record_save_evidence_fetch_history(
     ctx: &RuntimeContext,
     input: SaveEvidenceHistoryInput<'_>,
 ) {
-    if !ctx.history_recording_enabled() {
+    if !input.history_ticket.is_enabled() {
         return;
     }
     let obs = if let Some(projected) = input.out {
@@ -2016,7 +1999,7 @@ pub async fn record_save_evidence_fetch_history(
             ..Default::default()
         }
     };
-    ctx.record_history_async(move |rec| rec.record_fetch(&obs))
+    ctx.record_history_with_ticket_async(input.history_ticket, move |rec| rec.record_fetch(&obs))
         .await;
 }
 
@@ -2817,6 +2800,7 @@ async fn record_download_outcome(
     staged: bool,
     fallback_strategy: &'static str,
     transport_name: Option<String>,
+    hist_ticket: crate::history::HistoryTicket,
     outcome: Result<&DownloadSuccess, &FetchError>,
 ) {
     match outcome {
@@ -2838,7 +2822,7 @@ async fn record_download_outcome(
                 surgical: crate::stats::SurgicalFlags::default(),
             })
             .await;
-            if ctx.history_recording_enabled() {
+            if hist_ticket.is_enabled() {
                 let obs = crate::history::FetchObservation {
                     request_url: url.to_string(),
                     final_url: Some(res.final_url.clone()),
@@ -2856,8 +2840,10 @@ async fn record_download_outcome(
                     custody: res.custody.clone(),
                     ..Default::default()
                 };
-                ctx.record_history_async(move |rec| rec.record_fetch(&obs))
-                    .await;
+                ctx.record_history_with_ticket_async(hist_ticket, move |rec| {
+                    rec.record_fetch(&obs)
+                })
+                .await;
             }
         }
         Err(err) => {
@@ -2888,7 +2874,7 @@ async fn record_download_outcome(
                 timing_ms,
             )
             .await;
-            if ctx.history_recording_enabled() {
+            if hist_ticket.is_enabled() {
                 let obs = crate::history::FetchObservation {
                     request_url: url.to_string(),
                     ok: false,
@@ -2901,8 +2887,10 @@ async fn record_download_outcome(
                     error_kind: Some(error_kind),
                     ..Default::default()
                 };
-                ctx.record_history_async(move |rec| rec.record_fetch(&obs))
-                    .await;
+                ctx.record_history_with_ticket_async(hist_ticket, move |rec| {
+                    rec.record_fetch(&obs)
+                })
+                .await;
             }
         }
     }
@@ -2915,6 +2903,7 @@ pub async fn fetch_raw_with_checks(
     checks: Option<DownloadChecks<'_>>,
 ) -> Result<FetchRawResult, FetchError> {
     let start = Instant::now();
+    let hist_ticket = ctx.capture_history_ticket_async().await;
     let mut transport_name: Option<String> = None;
     let inner = async {
         let req_opts = RequestHeaderOptions::default();
@@ -2965,6 +2954,7 @@ pub async fn fetch_raw_with_checks(
                 false,
                 "raw",
                 transport_name,
+                hist_ticket,
                 Ok(&summary),
             )
             .await;
@@ -2978,6 +2968,7 @@ pub async fn fetch_raw_with_checks(
                 false,
                 "raw",
                 transport_name,
+                hist_ticket,
                 Err(err),
             )
             .await;
@@ -2998,6 +2989,7 @@ pub async fn fetch_staged_asset(
     respect_robots: bool,
 ) -> std::result::Result<StagedAssetOutput, FetchError> {
     let start = Instant::now();
+    let hist_ticket = ctx.capture_history_ticket_async().await;
     let mut transport_name: Option<String> = None;
     let inner = async {
         let parsed = parse_http_url(url)?;
@@ -3074,6 +3066,7 @@ pub async fn fetch_staged_asset(
                 true,
                 "staged",
                 transport_name,
+                hist_ticket,
                 Ok(&summary),
             )
             .await;
@@ -3087,6 +3080,7 @@ pub async fn fetch_staged_asset(
                 true,
                 "staged",
                 transport_name,
+                hist_ticket,
                 Err(err),
             )
             .await;
