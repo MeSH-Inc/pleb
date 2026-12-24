@@ -548,6 +548,7 @@ async fn run_batch(
     };
     let mut summary = BatchSummary::default();
     let mut next_index = 0;
+    let batch_group_id = crate::history::mint_group_id(crate::history::now_epoch_ms());
     let mut workers = JoinSet::new();
     let mut pending: HashMap<Id, (usize, Arc<String>)> = HashMap::new();
     let mut input_closed = false;
@@ -595,9 +596,15 @@ async fn run_batch(
                     request.url.clone()
                 });
                 let failure_url = Arc::clone(&diagnostic_url);
+                let mut fetch_opts = request.fetch;
+                let batch_index = next_index;
+                if fetch_opts.history_group_id.is_none() {
+                    fetch_opts.history_group_id = Some(batch_group_id.clone());
+                }
+                fetch_opts.history_batch_index = Some(batch_index);
                 let worker = workers.spawn(async move {
                     let _permit = ctx.politeness.acquire(&origin).await;
-                    let result = fetch_document(&ctx, &request.url, &request.fetch).await;
+                    let result = fetch_document(&ctx, &request.url, &fetch_opts).await;
                     BatchItemResult::from_result(&diagnostic_url, result, request.metadata_only)
                 });
                 pending.insert(worker.id(), (next_index, failure_url));
@@ -628,6 +635,14 @@ pub struct PreparedSearchReadRequests {
 }
 
 impl PreparedSearchReadRequests {
+    /// Links search-and-read child fetches to their parent search history receipt ID.
+    pub fn set_history_parent_id(&mut self, parent_id: Option<String>) {
+        if let Some(pid) = parent_id {
+            for req in &mut self.requests {
+                req.set_history_parent_id(Some(pid.clone()));
+            }
+        }
+    }
     pub fn urls(&self) -> impl Iterator<Item = &str> {
         self.requests.iter().map(super::PublicFetchRequest::url)
     }
@@ -842,6 +857,9 @@ mod tests {
             sections: Vec::new(),
             ui_gates: Vec::new(),
             evidence: None,
+            history_projected_text_sha256: None,
+            history_headings: Vec::new(),
+            history_custody: crate::history::AcquisitionCustody::default(),
         };
 
         // 1. Metadata-only BatchItemResult clears stale feed_ends.

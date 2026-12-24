@@ -1063,20 +1063,68 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
                         )
                         .await
                         .map_err(CliError::from)?;
-                    let mut projected = fetch::project_acquired_to_fetch_output(
+                    let raw_len = acquired.raw_bytes.len() as u64;
+                    let acq_final_url = acquired.final_url.clone();
+                    let acq_sha = acquired.acquired_sha256.clone();
+                    let ev_link = pleb::history::EvidenceLinkReceipt {
+                        collection: receipt.collection.to_string(),
+                        snapshot_id: receipt.snapshot_id.to_string(),
+                        citation: receipt.citation.clone(),
+                    };
+                    let projected_res = fetch::project_acquired_to_fetch_output(
                         &ctx,
                         acquired,
                         &opts.extract,
                         capture_start,
                     )
-                    .await
-                    .map_err(|err| CliError::from_fetch_with_auth(err, ctx.is_authenticated()))?;
-                    projected.evidence = Some(fetch::SavedEvidenceReceipt {
-                        collection: receipt.collection.to_string(),
-                        snapshot_id: receipt.snapshot_id.to_string(),
-                        citation: receipt.citation,
-                    });
-                    projected
+                    .await;
+                    match projected_res {
+                        Ok(mut projected) => {
+                            projected.evidence = Some(fetch::SavedEvidenceReceipt {
+                                collection: receipt.collection.to_string(),
+                                snapshot_id: receipt.snapshot_id.to_string(),
+                                citation: receipt.citation,
+                            });
+                            fetch::record_save_evidence_fetch_history(
+                                &ctx,
+                                fetch::SaveEvidenceHistoryInput {
+                                    out: Some(&projected),
+                                    raw_bytes: raw_len,
+                                    request_url: &display_url,
+                                    final_url: Some(&acq_final_url),
+                                    acquired_sha256: Some(&acq_sha),
+                                    evidence: ev_link,
+                                    error_kind: None,
+                                    timing_ms: projected.timing_ms,
+                                    options: &opts,
+                                },
+                            )
+                            .await;
+                            projected
+                        }
+                        Err(err) => {
+                            let kind = err.kind().to_string();
+                            fetch::record_save_evidence_fetch_history(
+                                &ctx,
+                                fetch::SaveEvidenceHistoryInput {
+                                    out: None,
+                                    raw_bytes: raw_len,
+                                    request_url: &display_url,
+                                    final_url: Some(&acq_final_url),
+                                    acquired_sha256: Some(&acq_sha),
+                                    evidence: ev_link,
+                                    error_kind: Some(kind),
+                                    timing_ms: capture_start.elapsed().as_millis() as u64,
+                                    options: &opts,
+                                },
+                            )
+                            .await;
+                            return Err(CliError::from_fetch_with_auth(
+                                err,
+                                ctx.is_authenticated(),
+                            ));
+                        }
+                    }
                 } else {
                     fetch::fetch_target(&ctx, target, &opts)
                         .await
@@ -1527,7 +1575,7 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
             })?;
             let effective_limit = opts.limit.as_usize();
             if let Some(read_plan) = read {
-                let prepared = fetch::prepare_search_read_requests(
+                let mut prepared = fetch::prepare_search_read_requests(
                     &ctx,
                     &response.results,
                     &query,
@@ -1535,6 +1583,7 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
                     &read_plan,
                 )
                 .map_err(|e| CliError::invalid_input(e.to_string()))?;
+                prepared.set_history_parent_id(response.history_id.clone());
                 let omitted = prepared.omitted;
                 let items =
                     fetch::execute_search_read_requests(std::sync::Arc::clone(&ctx), prepared)
@@ -2580,6 +2629,9 @@ mod tests {
                 untrusted_content: true,
             }],
             evidence: None,
+            history_projected_text_sha256: None,
+            history_headings: Vec::new(),
+            history_custody: Default::default(),
         };
         let options = FetchOptions::default();
         let authenticated = fetch_stderr_cues(&output, &options, true, false);

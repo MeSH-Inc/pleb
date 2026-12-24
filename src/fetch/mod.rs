@@ -246,6 +246,15 @@ pub struct FetchOptions {
     /// Keep publisher reads inside the requested search host(s) and path(s) across redirects.
     pub search_site: Vec<String>,
     pub expected_sha256: Option<crate::arguments::Sha256Digest>,
+    /// Internal history correlation fields (never part of CLI/MCP schemas).
+    #[doc(hidden)]
+    pub history_parent_id: Option<String>,
+    #[doc(hidden)]
+    pub history_group_id: Option<String>,
+    #[doc(hidden)]
+    pub history_batch_index: Option<usize>,
+    #[doc(hidden)]
+    pub suppress_history: bool,
 }
 
 impl Default for FetchOptions {
@@ -264,6 +273,10 @@ impl Default for FetchOptions {
             public_only: false,
             search_site: Vec::new(),
             expected_sha256: None,
+            history_parent_id: None,
+            history_group_id: None,
+            history_batch_index: None,
+            suppress_history: false,
         }
     }
 }
@@ -720,6 +733,15 @@ pub struct FetchOutput {
     pub ui_gates: Vec<crate::extract::UiGateDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<SavedEvidenceReceipt>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub history_projected_text_sha256: Option<String>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub history_headings: Vec<String>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub history_custody: crate::history::AcquisitionCustody,
 }
 
 impl FetchOutput {
@@ -776,6 +798,9 @@ impl FetchOutput {
             sections: document.section_matches,
             ui_gates: document.ui_gates,
             evidence: None,
+            history_projected_text_sha256: document.projected_text_sha256,
+            history_headings: document.pre_slice_headings,
+            history_custody: crate::history::AcquisitionCustody::default(),
         }
     }
 }
@@ -951,6 +976,9 @@ struct AcquiredPage {
     pub(super) pending_pdf_cache: Option<PendingPdfCacheCommit>,
     mirror_metadata: Option<crate::policy::page_cache::MirrorMetadata>,
     pub(super) navigational_links: NavigationLinks,
+    pub(super) acquisition_source: crate::history::AcquisitionSource,
+    pub(super) verified_public_egress: bool,
+    pub(super) history_redirect_urls: Vec<String>,
 }
 
 struct AcquiredPageDetails {
@@ -1022,6 +1050,9 @@ impl AcquiredPage {
                 navigational_links: self.navigational_links,
                 pending_pdf_cache: self.pending_pdf_cache,
                 cached: self.cached,
+                acquisition_source: self.acquisition_source,
+                verified_public_egress: self.verified_public_egress,
+                history_redirect_urls: self.history_redirect_urls,
             },
             AcquiredPageDetails {
                 body_is_utf8: self.body_is_utf8,
@@ -1045,7 +1076,23 @@ impl AcquiredRepresentation {
         start: Instant,
         document: extract::ExtractedDocument,
     ) -> FetchOutput {
-        FetchOutput::from_document(
+        let is_passive_cdp = self.strategy == "cdp_attach";
+        let is_navigated_cdp = self.strategy == "cdp";
+        let mut redirect_urls = self.history_redirect_urls;
+        if redirect_urls.is_empty() && !self.cache_evidence.redirect_urls.is_empty() {
+            redirect_urls = self.cache_evidence.redirect_urls.clone();
+        }
+        let custody = crate::history::AcquisitionCustody {
+            verified_public_egress: self.verified_public_egress
+                || self.cache_evidence.verified_public_egress,
+            acquisition_source: self.acquisition_source,
+            transport_used_cookies: self.cache_evidence.transport_used_cookies,
+            is_passive_cdp,
+            is_navigated_cdp,
+            resolved_private_ip: false,
+            redirect_urls,
+        };
+        let mut out = FetchOutput::from_document(
             &self.requested_url,
             self.final_url,
             self.representation_url,
@@ -1058,7 +1105,9 @@ impl AcquiredRepresentation {
             self.cached,
             start,
             document,
-        )
+        );
+        out.history_custody = custody;
+        out
     }
 }
 
@@ -1587,6 +1636,7 @@ pub async fn fetch_target(
             fetch_attached_cdp(ctx, expected_origin.as_deref(), options, start).await
         }
     };
+    let is_passive_attach = matches!(target, FetchTarget::AttachCdp { .. });
     match &result {
         Ok(nav) => {
             let out = &nav.output;
@@ -1608,6 +1658,11 @@ pub async fn fetch_target(
                     surgical,
                 },
             );
+            if !options.suppress_history && !is_passive_attach {
+                let obs = build_fetch_history_observation(out, nav.raw_bytes as u64, options);
+                ctx.record_history_async(move |rec| rec.record_fetch(&obs))
+                    .await;
+            }
         }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
@@ -1615,6 +1670,7 @@ pub async fn fetch_target(
                 FetchTarget::Navigate(url) => Some(url.as_str()),
                 FetchTarget::AttachCdp { expected_origin } => expected_origin.as_deref(),
             };
+            let error_kind = crate::stats::fetch_error_kind(err).to_string();
             crate::stats::record_for_context(
                 ctx,
                 crate::stats::StatsEvent::Fetch {
@@ -1626,7 +1682,7 @@ pub async fn fetch_target(
                     cached: false,
                     escalated: trace.escalated,
                     outcome: None,
-                    error_kind: Some(crate::stats::fetch_error_kind(err).to_string()),
+                    error_kind: Some(error_kind.clone()),
                     raw_bytes: 0,
                     output_bytes: 0,
                     timing_ms,
@@ -1641,6 +1697,23 @@ pub async fn fetch_target(
                 trace.escalated,
                 timing_ms,
             );
+            if !options.suppress_history && !is_passive_attach {
+                if let Some(req_url) = requested_url {
+                    let obs = build_failed_fetch_history_observation(
+                        req_url,
+                        trace.strategy.clone(),
+                        trace.escalated,
+                        false,
+                        false,
+                        crate::stats::fetch_error_status(err),
+                        error_kind,
+                        timing_ms,
+                        options,
+                    );
+                    ctx.record_history_async(move |rec| rec.record_fetch(&obs))
+                        .await;
+                }
+            }
         }
     }
     let result = result.map(|nav| nav.output);
@@ -1649,6 +1722,191 @@ pub async fn fetch_target(
     } else {
         result
     }
+}
+
+fn surgical_from_options(options: &FetchOptions) -> crate::history::SurgicalReceipt {
+    crate::history::SurgicalReceipt {
+        focus: options.extract.focus.clone(),
+        find: options
+            .extract
+            .find
+            .as_ref()
+            .map(|f| f.iter().map(str::to_string).collect())
+            .unwrap_or_default(),
+        sections: options.extract.sections.clone(),
+        outline: options.extract.outline,
+        offset: (options.extract.offset > 0).then_some(options.extract.offset),
+    }
+}
+
+fn source_mode_str(mode: SourceMode) -> &'static str {
+    match mode {
+        SourceMode::Auto => "auto",
+        SourceMode::Literal => "literal",
+        SourceMode::Negotiate => "negotiate",
+    }
+}
+
+fn find_caution_str(caution: crate::extract::FindCaution) -> &'static str {
+    match caution {
+        crate::extract::FindCaution::PatternSyntax => "pattern_syntax",
+        crate::extract::FindCaution::OutsideScope => "outside_scope",
+    }
+}
+
+fn build_fetch_history_observation(
+    out: &FetchOutput,
+    raw_bytes: u64,
+    options: &FetchOptions,
+) -> crate::history::FetchObservation {
+    let (find_summary, find_checked_scope, find_complete) = match out.find_result.as_ref() {
+        Some(fr) => {
+            let terms = fr
+                .terms
+                .iter()
+                .map(|t| crate::history::FindQuerySummary {
+                    query: t.query.clone(),
+                    total_matches: t.total_matches,
+                    certified_absent: t.certified_absent,
+                    caution: t.caution.map(|c| find_caution_str(c).to_string()),
+                })
+                .collect();
+            (terms, Some(fr.checked_scope.clone()), Some(fr.complete))
+        }
+        None => (Vec::new(), None, None),
+    };
+    crate::history::FetchObservation {
+        request_url: out.url.clone(),
+        final_url: Some(out.final_url.clone()),
+        representation_url: out.representation_url.clone(),
+        ok: true,
+        delivery: crate::history::DeliveryStatus::Returned,
+        status_code: Some(out.status_code),
+        content_type: out.content_type.clone(),
+        strategy: Some(out.strategy.clone()),
+        escalated: out.escalated,
+        cached: out.cached,
+        raw: false,
+        staged: false,
+        content_outcome: Some(out.content_outcome.as_str().to_string()),
+        focus_outcome: out
+            .focus_outcome
+            .map(|f| format!("{f:?}").to_ascii_lowercase()),
+        focus_section: out.focus_section.clone(),
+        title: out.title.clone(),
+        author: out.author.clone(),
+        published_date: out.published_date.clone(),
+        acquired_sha256: Some(out.acquired_sha256.clone()),
+        projected_text_sha256: out.history_projected_text_sha256.clone(),
+        extractor_version: Some(crate::evidence::current_extractor_version()),
+        source_mode: Some(source_mode_str(options.source).to_string()),
+        raw_bytes,
+        output_bytes: out.content_bytes as u64,
+        truncated: out.truncated,
+        timing_ms: out.timing_ms,
+        surgical: surgical_from_options(options),
+        headings: out.history_headings.clone(),
+        headings_partial: false,
+        find_summary,
+        find_checked_scope,
+        find_complete,
+        error_kind: None,
+        evidence: out
+            .evidence
+            .as_ref()
+            .map(|e| crate::history::EvidenceLinkReceipt {
+                collection: e.collection.clone(),
+                snapshot_id: e.snapshot_id.clone(),
+                citation: e.citation.clone(),
+            }),
+        custody: out.history_custody.clone(),
+        parent_id: options.history_parent_id.clone(),
+        group_id: options.history_group_id.clone(),
+        batch_index: options.history_batch_index,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_failed_fetch_history_observation(
+    request_url: &str,
+    strategy: Option<String>,
+    escalated: bool,
+    raw: bool,
+    staged: bool,
+    status_code: Option<u16>,
+    error_kind: String,
+    timing_ms: u64,
+    options: &FetchOptions,
+) -> crate::history::FetchObservation {
+    let is_navigated_cdp = strategy.as_deref() == Some("cdp");
+    crate::history::FetchObservation {
+        request_url: request_url.to_string(),
+        ok: false,
+        delivery: crate::history::DeliveryStatus::Failed,
+        status_code,
+        strategy,
+        escalated,
+        raw,
+        staged,
+        timing_ms,
+        surgical: surgical_from_options(options),
+        error_kind: Some(error_kind),
+        custody: crate::history::AcquisitionCustody {
+            verified_public_egress: options.public_only,
+            is_navigated_cdp,
+            ..Default::default()
+        },
+        parent_id: options.history_parent_id.clone(),
+        group_id: options.history_group_id.clone(),
+        batch_index: options.history_batch_index,
+        ..Default::default()
+    }
+}
+
+/// Parameters for recording a finalized `pleb fetch --save-evidence` receipt.
+pub struct SaveEvidenceHistoryInput<'a> {
+    pub out: Option<&'a FetchOutput>,
+    pub raw_bytes: u64,
+    pub request_url: &'a str,
+    pub final_url: Option<&'a str>,
+    pub acquired_sha256: Option<&'a str>,
+    pub evidence: crate::history::EvidenceLinkReceipt,
+    pub error_kind: Option<String>,
+    pub timing_ms: u64,
+    pub options: &'a FetchOptions,
+}
+
+/// Records a finalized `pleb fetch --save-evidence` acquisition (including the committed
+/// `SavedEvidenceReceipt` even if subsequent caller projection fails).
+pub async fn record_save_evidence_fetch_history(
+    ctx: &RuntimeContext,
+    input: SaveEvidenceHistoryInput<'_>,
+) {
+    let obs = if let Some(projected) = input.out {
+        let mut obs = build_fetch_history_observation(projected, input.raw_bytes, input.options);
+        obs.evidence = Some(input.evidence);
+        obs
+    } else {
+        crate::history::FetchObservation {
+            request_url: input.request_url.to_string(),
+            final_url: input.final_url.map(str::to_string),
+            ok: false,
+            delivery: crate::history::DeliveryStatus::Failed,
+            acquired_sha256: input.acquired_sha256.map(str::to_string),
+            raw_bytes: input.raw_bytes,
+            timing_ms: input.timing_ms,
+            surgical: surgical_from_options(input.options),
+            error_kind: input.error_kind,
+            evidence: Some(input.evidence),
+            custody: crate::history::AcquisitionCustody {
+                verified_public_egress: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    };
+    ctx.record_history_async(move |rec| rec.record_fetch(&obs))
+        .await;
 }
 
 async fn fetch_attached_cdp(
@@ -2431,27 +2689,48 @@ pub async fn fetch_raw_with_checks(
     }
     .await;
     match &inner {
-        Ok(res) => crate::stats::record_for_context(
-            ctx,
-            crate::stats::StatsEvent::Fetch {
-                surface: ctx.config.caller_surface,
+        Ok(res) => {
+            let strat = transport_name.or_else(|| Some("raw".to_string()));
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::Fetch {
+                    surface: ctx.config.caller_surface,
+                    ok: true,
+                    raw: true,
+                    staged: false,
+                    strategy: strat.clone(),
+                    cached: false,
+                    escalated: false,
+                    outcome: None,
+                    error_kind: None,
+                    raw_bytes: res.bytes.len() as u64,
+                    output_bytes: res.bytes.len() as u64,
+                    timing_ms: res.timing_ms,
+                    surgical: crate::stats::SurgicalFlags::default(),
+                },
+            );
+            let obs = crate::history::FetchObservation {
+                request_url: res.url.clone(),
+                final_url: Some(res.final_url.clone()),
                 ok: true,
+                delivery: crate::history::DeliveryStatus::Returned,
+                status_code: Some(res.status_code),
+                content_type: res.content_type.clone(),
+                strategy: strat,
                 raw: true,
-                staged: false,
-                strategy: transport_name.or_else(|| Some("raw".to_string())),
-                cached: false,
-                escalated: false,
-                outcome: None,
-                error_kind: None,
+                acquired_sha256: res.acquired_sha256.clone(),
                 raw_bytes: res.bytes.len() as u64,
                 output_bytes: res.bytes.len() as u64,
                 timing_ms: res.timing_ms,
-                surgical: crate::stats::SurgicalFlags::default(),
-            },
-        ),
+                ..Default::default()
+            };
+            ctx.record_history_async(move |rec| rec.record_fetch(&obs))
+                .await;
+        }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
             let strat = transport_name.clone();
+            let error_kind = crate::stats::fetch_error_kind(err).to_string();
             crate::stats::record_for_context(
                 ctx,
                 crate::stats::StatsEvent::Fetch {
@@ -2463,7 +2742,7 @@ pub async fn fetch_raw_with_checks(
                     cached: false,
                     escalated: false,
                     outcome: None,
-                    error_kind: Some(crate::stats::fetch_error_kind(err).to_string()),
+                    error_kind: Some(error_kind.clone()),
                     raw_bytes: 0,
                     output_bytes: 0,
                     timing_ms,
@@ -2478,6 +2757,19 @@ pub async fn fetch_raw_with_checks(
                 false,
                 timing_ms,
             );
+            let obs = crate::history::FetchObservation {
+                request_url: url.to_string(),
+                ok: false,
+                delivery: crate::history::DeliveryStatus::Failed,
+                status_code: crate::stats::fetch_error_status(err),
+                strategy: strat.or_else(|| Some("raw".to_string())),
+                raw: true,
+                timing_ms,
+                error_kind: Some(error_kind),
+                ..Default::default()
+            };
+            ctx.record_history_async(move |rec| rec.record_fetch(&obs))
+                .await;
         }
     }
     if ctx.is_authenticated() {
@@ -2587,27 +2879,47 @@ pub async fn fetch_staged_asset(
     }
     .await;
     match &inner {
-        Ok(res) => crate::stats::record_for_context(
-            ctx,
-            crate::stats::StatsEvent::Fetch {
-                surface: ctx.config.caller_surface,
+        Ok(res) => {
+            let strat = transport_name.or_else(|| Some("staged".to_string()));
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::Fetch {
+                    surface: ctx.config.caller_surface,
+                    ok: true,
+                    raw: false,
+                    staged: true,
+                    strategy: strat.clone(),
+                    cached: false,
+                    escalated: false,
+                    outcome: None,
+                    error_kind: None,
+                    raw_bytes: res.byte_count as u64,
+                    output_bytes: res.byte_count as u64,
+                    timing_ms: res.timing_ms,
+                    surgical: crate::stats::SurgicalFlags::default(),
+                },
+            );
+            let obs = crate::history::FetchObservation {
+                request_url: res.url.clone(),
+                final_url: Some(res.final_url.clone()),
                 ok: true,
-                raw: false,
+                delivery: crate::history::DeliveryStatus::Returned,
+                status_code: Some(res.status_code),
+                content_type: res.content_type.clone(),
+                strategy: strat,
                 staged: true,
-                strategy: transport_name.or_else(|| Some("staged".to_string())),
-                cached: false,
-                escalated: false,
-                outcome: None,
-                error_kind: None,
                 raw_bytes: res.byte_count as u64,
                 output_bytes: res.byte_count as u64,
                 timing_ms: res.timing_ms,
-                surgical: crate::stats::SurgicalFlags::default(),
-            },
-        ),
+                ..Default::default()
+            };
+            ctx.record_history_async(move |rec| rec.record_fetch(&obs))
+                .await;
+        }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
             let strat = transport_name.clone();
+            let error_kind = crate::stats::fetch_error_kind(err).to_string();
             crate::stats::record_for_context(
                 ctx,
                 crate::stats::StatsEvent::Fetch {
@@ -2619,7 +2931,7 @@ pub async fn fetch_staged_asset(
                     cached: false,
                     escalated: false,
                     outcome: None,
-                    error_kind: Some(crate::stats::fetch_error_kind(err).to_string()),
+                    error_kind: Some(error_kind.clone()),
                     raw_bytes: 0,
                     output_bytes: 0,
                     timing_ms,
@@ -2634,6 +2946,19 @@ pub async fn fetch_staged_asset(
                 false,
                 timing_ms,
             );
+            let obs = crate::history::FetchObservation {
+                request_url: url.to_string(),
+                ok: false,
+                delivery: crate::history::DeliveryStatus::Failed,
+                status_code: crate::stats::fetch_error_status(err),
+                strategy: strat.or_else(|| Some("staged".to_string())),
+                staged: true,
+                timing_ms,
+                error_kind: Some(error_kind),
+                ..Default::default()
+            };
+            ctx.record_history_async(move |rec| rec.record_fetch(&obs))
+                .await;
         }
     }
     if ctx.is_authenticated() {

@@ -61,6 +61,9 @@ pub struct AcquiredRepresentation {
     pub navigational_links: super::NavigationLinks,
     pub(super) pending_pdf_cache: Option<super::PendingPdfCacheCommit>,
     pub(super) cached: bool,
+    pub(super) acquisition_source: crate::history::AcquisitionSource,
+    pub(super) verified_public_egress: bool,
+    pub(super) history_redirect_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

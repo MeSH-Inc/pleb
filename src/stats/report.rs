@@ -950,9 +950,18 @@ pub fn format_stats_report(report: &StatsReport) -> String {
             } else {
                 String::new()
             };
+        let history_note = if storage.history_bytes > 0 || storage.history_files > 0 {
+            format!(
+                " | history {} ({} segment(s))",
+                format_bytes(storage.history_bytes),
+                storage.history_files
+            )
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "  Total: {} | page-cache {} ({} entries){search_cache_note} | evidence {} | artifacts {} | cef-cache {} | data {} | stats {} ({} month file(s){failure_note})",
+            "  Total: {} | page-cache {} ({} entries){search_cache_note} | evidence {} | artifacts {} | cef-cache {} | data {} | stats {} ({} month file(s){failure_note}){history_note}",
             format_bytes(storage.total_bytes),
             format_bytes(storage.page_cache_bytes),
             storage.page_cache_entries,

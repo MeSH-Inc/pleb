@@ -212,6 +212,7 @@ pub(crate) fn lookup_cached_search(
         site_dropped_results: entry.site_dropped_results,
         fallback_from: fallback_from?,
         cached: true,
+        history_id: None,
     })
 }
 
@@ -422,6 +423,7 @@ mod tests {
                 crate::search::FallbackReason::Cooldown,
             )],
             cached: false,
+            history_id: None,
         }
     }
 

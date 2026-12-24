@@ -185,20 +185,20 @@ fn protocol_request(
                 .get("clientInfo")
                 .and_then(Value::as_object)
                 .ok_or_else(|| RpcError::invalid_params("clientInfo must be an object"))?;
-            if !client
+            let client_name = client
                 .get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|name| !name.trim().is_empty())
-            {
-                return Err(RpcError::invalid_params(
-                    "clientInfo.name must be a non-empty string",
-                ));
-            }
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| {
+                    RpcError::invalid_params("clientInfo.name must be a non-empty string")
+                })?;
             if !client.get("version").is_some_and(Value::is_string) {
                 return Err(RpcError::invalid_params(
                     "clientInfo.version must be a string",
                 ));
             }
+            ctx.set_mcp_client_name(client_name.to_string());
             let negotiated = SUPPORTED_PROTOCOLS
                 .iter()
                 .copied()

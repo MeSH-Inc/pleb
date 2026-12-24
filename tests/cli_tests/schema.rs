@@ -454,6 +454,9 @@ fn fetch_output() -> FetchOutput {
         ],
         ui_gates: vec![],
         evidence: None,
+        history_projected_text_sha256: None,
+        history_headings: Vec::new(),
+        history_custody: Default::default(),
     }
 }
 
@@ -923,6 +926,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             pleb::search::FallbackReason::RateLimited,
         )],
         cached: false,
+        history_id: None,
     });
     let mut invalid_search = search.clone();
     invalid_search["results"][0]["snippet"] = json!(false);

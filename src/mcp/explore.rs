@@ -65,8 +65,9 @@ async fn read_search_results(
     read_plan: &crate::arguments::search::SearchReadPlan,
 ) -> Result<Value, RpcError> {
     use crate::fetch::{self, BatchItemResult};
-    let prepared =
+    let mut prepared =
         fetch::prepare_search_read_requests(ctx, &response.results, query, sites, read_plan)?;
+    prepared.set_history_parent_id(response.history_id.clone());
     let omitted = prepared.omitted;
     let bytes = prepared.max_bytes;
     let mut items = Vec::new();

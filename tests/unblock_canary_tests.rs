@@ -418,6 +418,9 @@ fn canary_evaluator_rejects_nonempty_shell_and_separates_challenges() {
         sections: Vec::new(),
         ui_gates: Vec::new(),
         evidence: None,
+        history_projected_text_sha256: None,
+        history_headings: Vec::new(),
+        history_custody: Default::default(),
     };
     let cases = [
         (

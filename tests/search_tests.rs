@@ -370,6 +370,7 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         site_dropped_results: 0,
         fallback_from: vec![],
         cached: false,
+        history_id: None,
     };
     assert_eq!(format_results(&empty), "No results found.");
     assert_eq!(format_urls_only(&empty), "");
@@ -405,6 +406,7 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         site_dropped_results: 0,
         fallback_from: vec![FallbackEntry::new("brave", FallbackReason::RateLimited)],
         cached: false,
+        history_id: None,
     };
     let formatted = format_results(&populated);
     assert!(formatted.contains("1. [Example](https://example.com) (2024-05-22)"));

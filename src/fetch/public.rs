@@ -154,6 +154,10 @@ impl PublicFetchRequest {
         self.url.as_str()
     }
 
+    pub(crate) fn set_history_parent_id(&mut self, parent_id: Option<String>) {
+        self.options.history_parent_id = parent_id;
+    }
+
     pub fn options(&self) -> &FetchOptions {
         &self.options
     }

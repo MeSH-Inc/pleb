@@ -853,7 +853,7 @@ async fn evaluate_page_cache_lookup(
                     });
                 }
                 return Ok(CacheLookupOutcome::FreshHit(Box::new(
-                    cached_entry_to_acquired_page(entry, None),
+                    cached_entry_to_acquired_page(entry, None, false),
                 )));
             }
             PageCacheLookup::Stale(entry)
@@ -1156,6 +1156,8 @@ async fn build_verified_pdf_page(
     if !evidence_capture && !static_probe && !preserve_browser {
         ctx.site_cache.record(site_key, state.network_strategy);
     }
+    let verified_public_egress = cache_evidence.verified_public_egress;
+    let history_redirect_urls = cache_evidence.redirect_urls.clone();
     Ok(AcquiredPage {
         cache_evidence: Some(cache_evidence),
         body: resp.body,
@@ -1175,6 +1177,9 @@ async fn build_verified_pdf_page(
         pending_pdf_cache,
         mirror_metadata: None,
         navigational_links: Vec::new(),
+        acquisition_source: crate::history::AcquisitionSource::Network,
+        verified_public_egress,
+        history_redirect_urls,
     })
 }
 
@@ -1492,7 +1497,7 @@ async fn run_http_acquisition_loop<'a>(
                             });
                         }
                         return Ok(HttpAcquisitionOutcome::EarlyReturn(Box::new(Ok(
-                            cached_entry_to_acquired_page(refreshed, Some(digest)),
+                            cached_entry_to_acquired_page(refreshed, Some(digest), true),
                         ))));
                     }
                 }
@@ -1774,6 +1779,8 @@ async fn finalize_network_page(
     if !evidence_capture && !static_probe && !commit.preserve_browser {
         ctx.site_cache.record(site_key, commit.network_strategy);
     }
+    let verified_public_egress = page.admit_evidence.verified_public_egress;
+    let history_redirect_urls = page.admit_evidence.redirect_urls.clone();
     Ok(AcquiredPage {
         cache_evidence: Some(page.admit_evidence.clone()),
         body: page.body,
@@ -1793,6 +1800,9 @@ async fn finalize_network_page(
         pending_pdf_cache: None,
         mirror_metadata: page.mirror_metadata,
         navigational_links: page.navigational_links,
+        acquisition_source: crate::history::AcquisitionSource::Network,
+        verified_public_egress,
+        history_redirect_urls,
     })
 }
 
@@ -2033,6 +2043,8 @@ async fn handle_js_shell_escalation(
             "JavaScript shell detected ({reason}) and browser escalation was skipped; returning unrendered HTML"
         ),
     });
+    let verified_public_egress = response.cache_evidence.verified_public_egress;
+    let history_redirect_urls = response.cache_evidence.redirect_urls.clone();
     Ok(AcquiredPage {
         cache_evidence: Some(response.cache_evidence),
         body: response.raw_body,
@@ -2055,6 +2067,9 @@ async fn handle_js_shell_escalation(
         pending_pdf_cache: None,
         mirror_metadata: None,
         navigational_links: Vec::new(),
+        acquisition_source: crate::history::AcquisitionSource::Network,
+        verified_public_egress,
+        history_redirect_urls,
     })
 }
 

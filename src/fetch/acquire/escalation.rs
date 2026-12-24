@@ -284,6 +284,9 @@ fn classify_rendered_result_with_parsed(
                 pending_pdf_cache: None,
                 mirror_metadata: None,
                 navigational_links: Vec::new(),
+                acquisition_source: crate::history::AcquisitionSource::Network,
+                verified_public_egress: false,
+                history_redirect_urls: Vec::new(),
             })
         }
         ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
@@ -308,6 +311,9 @@ fn classify_rendered_result_with_parsed(
             pending_pdf_cache: None,
             mirror_metadata: None,
             navigational_links: Vec::new(),
+            acquisition_source: crate::history::AcquisitionSource::Network,
+            verified_public_egress: false,
+            history_redirect_urls: Vec::new(),
         }),
         ResponseClassification::Blocked { status, reason } => Err(FetchError::Blocked {
             url: final_url,
@@ -415,6 +421,9 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
             pending_pdf_cache: None,
             mirror_metadata: None,
             navigational_links: Vec::new(),
+            acquisition_source: crate::history::AcquisitionSource::Network,
+            verified_public_egress: false,
+            history_redirect_urls: Vec::new(),
         }),
         ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
             cache_evidence: None,
@@ -437,6 +446,9 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
             pending_pdf_cache: None,
             mirror_metadata: None,
             navigational_links: Vec::new(),
+            acquisition_source: crate::history::AcquisitionSource::Network,
+            verified_public_egress: false,
+            history_redirect_urls: Vec::new(),
         }),
         ResponseClassification::Blocked { reason, .. } => Err(FetchError::Blocked {
             url: res.final_url,

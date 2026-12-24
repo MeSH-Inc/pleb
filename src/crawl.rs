@@ -524,21 +524,63 @@ pub async fn crawl(
     options: CrawlOptions,
 ) -> Result<CrawlResult> {
     let start = Instant::now();
+    let hist_focus = options.focus.clone();
+    let hist_depth = options.max_depth as usize;
+    let hist_max_pages = options.max_pages as usize;
     let result = crawl_inner(ctx, start_url, options, start).await;
     match &result {
-        Ok(res) => crate::stats::record_for_context(
-            ctx,
-            crate::stats::StatsEvent::Crawl {
-                surface: ctx.config.caller_surface,
-                ok: true,
-                pages_crawled: res.pages.len() as u64,
-                pages_failed: res.failed_pages.len() as u64,
-                urls_discovered: res.urls_discovered as u64,
-                sitemaps_fetched: res.sitemaps_fetched as u64,
+        Ok(res) => {
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::Crawl {
+                    surface: ctx.config.caller_surface,
+                    ok: true,
+                    pages_crawled: res.pages.len() as u64,
+                    pages_failed: res.failed_pages.len() as u64,
+                    urls_discovered: res.urls_discovered as u64,
+                    sitemaps_fetched: res.sitemaps_fetched as u64,
+                    output_bytes: res.output_bytes as u64,
+                    timing_ms: res.timing_ms,
+                },
+            );
+            let alias_hosts: Vec<String> = res
+                .pages
+                .iter()
+                .flat_map(|p| p.alias_urls.iter())
+                .filter_map(|u| url::Url::parse(u).ok()?.host_str().map(str::to_string))
+                .collect();
+            let pages: Vec<crate::history::CrawlPageReceipt> = res
+                .pages
+                .iter()
+                .map(|p| crate::history::CrawlPageReceipt {
+                    url: p.url.clone(),
+                    query_redacted: false,
+                    title: p.title.clone(),
+                    acquired_sha256: Some(p.acquired_sha256.clone()),
+                })
+                .collect();
+            let obs = crate::history::CrawlObservation {
+                seed_url: start_url.to_string(),
+                seed_final_origin: res.seed_final_origin.clone(),
+                focus: hist_focus,
+                depth: hist_depth,
+                max_pages: hist_max_pages,
+                pages_attempted: res.pages_attempted,
+                pages_succeeded: res.pages.len(),
+                pages_failed: res.failed_pages.len(),
+                urls_discovered: res.urls_discovered,
                 output_bytes: res.output_bytes as u64,
                 timing_ms: res.timing_ms,
-            },
-        ),
+                ok: true,
+                delivery: crate::history::DeliveryStatus::Returned,
+                stop_reason: Some(format!("{:?}", res.stop_reason)),
+                pages,
+                alias_hosts,
+                error_kind: None,
+            };
+            ctx.record_history_async(move |rec| rec.record_crawl(&obs))
+                .await;
+        }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
             crate::stats::record_for_context(
@@ -562,6 +604,19 @@ pub async fn crawl(
                 err,
                 timing_ms,
             );
+            let obs = crate::history::CrawlObservation {
+                seed_url: start_url.to_string(),
+                focus: hist_focus,
+                depth: hist_depth,
+                max_pages: hist_max_pages,
+                timing_ms,
+                ok: false,
+                delivery: crate::history::DeliveryStatus::Failed,
+                error_kind: Some("crawl_error".to_string()),
+                ..Default::default()
+            };
+            ctx.record_history_async(move |rec| rec.record_crawl(&obs))
+                .await;
         }
     }
     result
@@ -1364,19 +1419,39 @@ pub struct MapResult {
 
 pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> Result<MapResult> {
     let start = Instant::now();
+    let hist_focus = options.focus.clone();
     let result = map_inner(ctx, start_url, options, start).await;
     match &result {
-        Ok(res) => crate::stats::record_for_context(
-            ctx,
-            crate::stats::StatsEvent::Map {
-                surface: ctx.config.caller_surface,
-                ok: true,
-                urls_found: res.urls.len() as u64,
-                from_sitemap: res.from_sitemap as u64,
-                pages_attempted: res.pages_attempted as u64,
+        Ok(res) => {
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::Map {
+                    surface: ctx.config.caller_surface,
+                    ok: true,
+                    urls_found: res.urls.len() as u64,
+                    from_sitemap: res.from_sitemap as u64,
+                    pages_attempted: res.pages_attempted as u64,
+                    timing_ms: res.timing_ms,
+                },
+            );
+            let obs = crate::history::MapObservation {
+                seed_url: start_url.to_string(),
+                seed_final_origin: res.seed_final_origin.clone(),
+                focus: hist_focus,
+                from_sitemap: res.from_sitemap,
+                pages_attempted: res.pages_attempted,
+                urls_found: res.urls.len(),
                 timing_ms: res.timing_ms,
-            },
-        ),
+                ok: true,
+                delivery: crate::history::DeliveryStatus::Returned,
+                stop_reason: Some(format!("{:?}", res.stop_reason)),
+                urls: res.urls.clone(),
+                alias_hosts: Vec::new(),
+                error_kind: None,
+            };
+            ctx.record_history_async(move |rec| rec.record_map(&obs))
+                .await;
+        }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
             crate::stats::record_for_context(
@@ -1398,6 +1473,17 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                 err,
                 timing_ms,
             );
+            let obs = crate::history::MapObservation {
+                seed_url: start_url.to_string(),
+                focus: hist_focus,
+                timing_ms,
+                ok: false,
+                delivery: crate::history::DeliveryStatus::Failed,
+                error_kind: Some("map_error".to_string()),
+                ..Default::default()
+            };
+            ctx.record_history_async(move |rec| rec.record_map(&obs))
+                .await;
         }
     }
     result

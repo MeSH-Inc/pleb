@@ -236,7 +236,8 @@ pub async fn capture_public_snapshot(
     max_collection_bytes: Option<u64>,
     default_mcp_access: McpAccess,
 ) -> Result<CaptureOutput, EvidenceError> {
-    capture_public_snapshot_checked(
+    let start = std::time::Instant::now();
+    let res = capture_public_snapshot_checked(
         ctx,
         collection,
         url,
@@ -244,8 +245,9 @@ pub async fn capture_public_snapshot(
         max_collection_bytes,
         CaptureAuthority::Local(default_mcp_access),
     )
-    .await
-    .map(|(receipt, _)| receipt)
+    .await;
+    record_evidence_capture_history(ctx, url, start.elapsed().as_millis() as u64, &res).await;
+    res.map(|(receipt, _)| receipt)
 }
 
 /// Captures a live public representation into an already-initialized local evidence collection
@@ -284,7 +286,8 @@ pub(crate) async fn capture_mcp_snapshot(
     max_collection_bytes: Option<u64>,
     preflight: CapturePreflight<'_>,
 ) -> Result<CaptureOutput, EvidenceError> {
-    capture_public_snapshot_checked(
+    let start = std::time::Instant::now();
+    let res = capture_public_snapshot_checked(
         ctx,
         collection,
         url,
@@ -292,8 +295,44 @@ pub(crate) async fn capture_mcp_snapshot(
         max_collection_bytes,
         CaptureAuthority::Mcp(preflight),
     )
-    .await
-    .map(|(receipt, _)| receipt)
+    .await;
+    record_evidence_capture_history(ctx, url, start.elapsed().as_millis() as u64, &res).await;
+    res.map(|(receipt, _)| receipt)
+}
+
+async fn record_evidence_capture_history(
+    ctx: &RuntimeContext,
+    url: &str,
+    timing_ms: u64,
+    res: &Result<(CaptureOutput, crate::fetch::AcquiredRepresentation), EvidenceError>,
+) {
+    let obs = match res {
+        Ok((receipt, acquired)) => crate::history::EvidenceCaptureObservation {
+            request_url: url.to_string(),
+            final_url: Some(acquired.final_url.clone()),
+            title: receipt.provenance.title.clone(),
+            acquired_sha256: Some(receipt.provenance.acquired_sha256.clone()),
+            projected_sha256: Some(receipt.provenance.projected_sha256.clone()),
+            timing_ms,
+            ok: true,
+            evidence: Some(crate::history::EvidenceLinkReceipt {
+                collection: receipt.collection.to_string(),
+                snapshot_id: receipt.snapshot_id.to_string(),
+                citation: receipt.citation.clone(),
+            }),
+            error_kind: None,
+            redirect_urls: acquired.cache_evidence.redirect_urls.clone(),
+        },
+        Err(err) => crate::history::EvidenceCaptureObservation {
+            request_url: url.to_string(),
+            timing_ms,
+            ok: false,
+            error_kind: Some(err.kind().to_string()),
+            ..Default::default()
+        },
+    };
+    ctx.record_history_async(move |rec| rec.record_evidence_capture(&obs))
+        .await;
 }
 
 async fn capture_public_snapshot_checked(

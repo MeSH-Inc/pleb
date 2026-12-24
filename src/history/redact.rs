@@ -1622,7 +1622,7 @@ mod tests {
         let rec = build_search_record(&ctx, &obs).unwrap();
         let bytes = serde_json::to_vec(&rec).unwrap();
         assert!(
-            bytes.len() + 1 <= HistoryMode::Metadata.line_cap_bytes(),
+            bytes.len() < HistoryMode::Metadata.line_cap_bytes(),
             "line exceeded cap: {}",
             bytes.len() + 1
         );

@@ -869,6 +869,10 @@ pub struct StorageFootprint {
     pub stats_months: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub failure_log_entries: usize,
+    #[serde(default, skip_serializing_if = "super::model::is_zero")]
+    pub history_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub history_files: usize,
     pub other_bytes: u64,
     pub total_bytes: u64,
 }
@@ -1198,6 +1202,9 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
     let stats_bytes = dir_size_bounded(&stats_dir(state_dir), 0);
     let stats_months = list_month_keys(state_dir).len();
     let failure_log_entries = count_stored_failures(state_dir);
+    let history_fp = crate::history::storage_footprint(state_dir);
+    let history_bytes = history_fp.bytes;
+    let history_files = history_fp.segment_files;
 
     let mut other_bytes = 0u64;
     if let Ok(entries) = std::fs::read_dir(state_dir) {
@@ -1213,6 +1220,7 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
                         | "cef-cache"
                         | "data"
                         | "stats"
+                        | "history"
                         | "cef"
                 )
             ) {
@@ -1229,6 +1237,7 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
         .saturating_add(cef_cache_bytes)
         .saturating_add(data_bytes)
         .saturating_add(stats_bytes)
+        .saturating_add(history_bytes)
         .saturating_add(other_bytes);
 
     StorageFootprint {
@@ -1243,6 +1252,8 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
         stats_bytes,
         stats_months,
         failure_log_entries,
+        history_bytes,
+        history_files,
         other_bytes,
         total_bytes,
     }

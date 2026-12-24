@@ -485,6 +485,8 @@ pub(super) fn raw_representation(
             logical_url: final_url.clone(),
         },
     };
+    let verified_public_egress = cache_evidence.verified_public_egress;
+    let history_redirect_urls = cache_evidence.redirect_urls.clone();
     AcquiredRepresentation {
         raw_bytes,
         acquired_sha256,
@@ -500,6 +502,13 @@ pub(super) fn raw_representation(
         navigational_links: Vec::new(),
         pending_pdf_cache: None,
         cached,
+        acquisition_source: if cached {
+            crate::history::AcquisitionSource::PageCache
+        } else {
+            crate::history::AcquisitionSource::Network
+        },
+        verified_public_egress,
+        history_redirect_urls,
     }
 }
 
@@ -1086,6 +1095,8 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
     ctx.site_cache
         .record(&SiteCache::key(effective_url), ctx.primary_transport_name());
 
+    let verified_public_egress = resp.cache_evidence.verified_public_egress;
+    let history_redirect_urls = resp.cache_evidence.redirect_urls.clone();
     Ok(Some(AcquiredPage {
         cache_evidence: Some(resp.cache_evidence),
         body: resp.body,
@@ -1105,6 +1116,9 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         pending_pdf_cache: None,
         mirror_metadata: None,
         navigational_links: Vec::new(),
+        acquisition_source: crate::history::AcquisitionSource::Network,
+        verified_public_egress,
+        history_redirect_urls,
     }))
 }
 

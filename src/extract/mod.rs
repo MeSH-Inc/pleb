@@ -387,6 +387,12 @@ pub struct ExtractedDocument {
     pub transcript: bool,
     pub slice_origin: SliceOrigin,
     pub pre_slice_sections: Option<PreSliceSections>,
+    /// SHA-256 digest of the complete pre-slice extracted text (for honest history change timelines).
+    #[doc(hidden)]
+    pub projected_text_sha256: Option<String>,
+    /// Up to 24 ATX Markdown headings captured before focus/find/section/offset slicing.
+    #[doc(hidden)]
+    pub pre_slice_headings: Vec<String>,
     pub warning: Option<String>,
     pub resources: Vec<ResourceDescriptor>,
     pub section_matches: Vec<SectionMatch>,
@@ -1712,6 +1718,12 @@ fn finalize_document(
     sanitize_extracted_document(doc, options);
     let literal_source = matches!(selection, AppliedSelection::LiteralSource);
     let is_markdown = options.format == OutputFormat::Markdown && !literal_source;
+    if !doc.content.is_empty() {
+        doc.projected_text_sha256 = Some(crate::sha256_hex(doc.content.as_bytes()));
+        if is_markdown {
+            doc.pre_slice_headings = scan_pre_slice_headings(&doc.content, 24);
+        }
+    }
     doc.mark_incomplete_if(
         matches!(selection, AppliedSelection::Rows { .. }),
         CompletenessFlags::ROW_CAP_TRUNCATED,
@@ -1937,6 +1949,35 @@ fn finalize_document(
                 .collect(),
         });
     }
+}
+
+fn scan_pre_slice_headings(markdown: &str, max_headings: usize) -> Vec<String> {
+    let mut headings = Vec::new();
+    let mut in_fence = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &trimmed[hashes..];
+            if rest.starts_with(' ') || rest.starts_with('\t') {
+                let clean = sanitize_collapsed_text(rest.trim().trim_end_matches('#').trim(), 120);
+                if !clean.is_empty() {
+                    headings.push(clean);
+                    if headings.len() >= max_headings {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    headings
 }
 
 fn sanitize_extracted_document(doc: &mut ExtractedDocument, options: &ExtractOptions) {

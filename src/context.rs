@@ -94,6 +94,7 @@ pub struct RuntimeConfig {
     pub mcp_public_only: bool,
     pub mcp_profile: McpProfile,
     pub caller_surface: CallerSurface,
+    pub no_history: bool,
     /// Internal integration-test override; never enabled by CLI/MCP production code.
     #[doc(hidden)]
     pub allow_local_page_cache_for_tests: bool,
@@ -132,6 +133,7 @@ impl std::fmt::Debug for RuntimeConfig {
             .field("mcp_public_only", &self.mcp_public_only)
             .field("mcp_profile", &self.mcp_profile)
             .field("caller_surface", &self.caller_surface)
+            .field("no_history", &self.no_history)
             .field(
                 "allow_local_page_cache_for_tests",
                 &self.allow_local_page_cache_for_tests,
@@ -190,6 +192,7 @@ impl Default for RuntimeConfig {
             mcp_public_only: false,
             mcp_profile: McpProfile::Full,
             caller_surface: CallerSurface::Cli,
+            no_history: false,
             allow_local_page_cache_for_tests: false,
             allow_local_mcp_batch_for_tests: false,
         }
@@ -231,6 +234,7 @@ pub struct RuntimeContext {
     http1_client: Mutex<Option<Arc<TransportClient>>>,
     web_bot_auth_signer: Mutex<Option<Option<Arc<WebBotAuthSigner>>>>,
     cdp_renderer: Mutex<Option<Option<Arc<CdpRenderer>>>>,
+    mcp_client_name: Mutex<Option<String>>,
 }
 
 impl RuntimeContext {
@@ -264,6 +268,7 @@ impl RuntimeContext {
             http1_client: Mutex::new(None),
             web_bot_auth_signer: Mutex::new(Some(None)),
             cdp_renderer: Mutex::new(None),
+            mcp_client_name: Mutex::new(None),
         })
     }
 
@@ -273,6 +278,61 @@ impl RuntimeContext {
 
     pub fn is_authenticated(&self) -> bool {
         self.auth_session.is_some()
+    }
+
+    /// Stores the MCP `clientInfo.name` validated during `initialize`.
+    pub fn set_mcp_client_name(&self, name: String) {
+        if let Ok(mut guard) = self.mcp_client_name.lock() {
+            let trimmed = name.trim();
+            *guard = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+    }
+
+    /// Returns the MCP `clientInfo.name`, when initialized over MCP.
+    pub fn mcp_client_name(&self) -> Option<String> {
+        self.mcp_client_name.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Constructs an authorization-gated `HistoryRecorder` (zero reads/writes when
+    /// authenticated, opted out via `--no-history`, or configured `off`).
+    pub fn history_recorder(&self) -> crate::history::HistoryRecorder {
+        if self.is_authenticated() || self.config.no_history {
+            return crate::history::HistoryRecorder::disabled();
+        }
+        crate::history::HistoryRecorder::open_authorized(
+            &self.config.state_dir,
+            false,
+            false,
+            self.config.caller_surface,
+            self.mcp_client_name(),
+        )
+    }
+
+    /// Executes a history recording closure off the async worker / MCP cooperative
+    /// dispatcher so blocking filesystem locks can never stall concurrent requests.
+    pub async fn record_history_async<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(crate::history::HistoryRecorder) -> Option<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        if self.is_authenticated() || self.config.no_history {
+            return None;
+        }
+        let state_dir = self.config.state_dir.clone();
+        let surface = self.config.caller_surface;
+        let client = self.mcp_client_name();
+        tokio::task::spawn_blocking(move || {
+            let recorder = crate::history::HistoryRecorder::open_authorized(
+                &state_dir, false, false, surface, client,
+            );
+            if !recorder.is_enabled() {
+                return None;
+            }
+            f(recorder)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Name of the primary transport that `client()` uses without triggering
@@ -419,6 +479,7 @@ impl RuntimeContext {
             http1_client: Mutex::new(None),
             web_bot_auth_signer: Mutex::new(None),
             cdp_renderer: Mutex::new(None),
+            mcp_client_name: Mutex::new(None),
         })
     }
 

@@ -422,10 +422,12 @@ pub(crate) async fn run_doctor(
         remediation: None,
     });
 
-    // 7. Optional `--live` 1-query search smoke check.
+    // 7. Optional `--live` 1-query search smoke check (never pollutes research history).
     let live_search = if live {
         let start = std::time::Instant::now();
-        let probe = match RuntimeContext::new(config.clone()) {
+        let mut probe_config = config.clone();
+        probe_config.no_history = true;
+        let probe = match RuntimeContext::new(probe_config) {
             Ok(ctx) => {
                 let opts = SearchOptions {
                     limit: SearchLimit::new(1).expect("1 is within SearchLimit"),

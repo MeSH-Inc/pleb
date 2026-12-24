@@ -195,11 +195,14 @@ pub(super) async fn check_cached_robots_urls(
 pub(super) fn cached_entry_to_acquired_page(
     entry: CachedPageEntry,
     acquired_sha256: Option<String>,
+    revalidated: bool,
 ) -> AcquiredPage {
     let extract_base_url = entry
         .extract_base_url
         .as_deref()
         .and_then(|s| url::Url::parse(s).ok());
+    let verified_public_egress = entry.verified_public_egress;
+    let history_redirect_urls = entry.redirect_urls;
     AcquiredPage {
         cache_evidence: None,
         body: entry.body,
@@ -224,6 +227,13 @@ pub(super) fn cached_entry_to_acquired_page(
             .into_iter()
             .filter_map(|link| Some((url::Url::parse(&link.0).ok()?, link.1, link.2)))
             .collect(),
+        acquisition_source: if revalidated {
+            crate::history::AcquisitionSource::Revalidated
+        } else {
+            crate::history::AcquisitionSource::PageCache
+        },
+        verified_public_egress,
+        history_redirect_urls,
     }
 }
 
@@ -535,6 +545,9 @@ pub(super) async fn try_daemon_digest_lookup(
             .into_iter()
             .filter_map(|link| Some((url::Url::parse(&link.0).ok()?, link.1, link.2)))
             .collect(),
+        acquisition_source: crate::history::AcquisitionSource::DaemonBuffer,
+        verified_public_egress: meta.verified_public_egress,
+        history_redirect_urls: Vec::new(),
     }))
 }
 
@@ -685,6 +698,9 @@ mod tests {
             pending_pdf_cache: None,
             mirror_metadata: None,
             navigational_links: Vec::new(),
+            acquisition_source: crate::history::AcquisitionSource::Network,
+            verified_public_egress: false,
+            history_redirect_urls: Vec::new(),
         }
     }
 
