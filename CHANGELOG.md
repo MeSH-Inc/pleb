@@ -6,16 +6,34 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+**Browser renderer note:** if you use the browser renderer, rebuild it once with `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force` to pick up the preference-error memory fix and immediate capture-buffer release.
+
+### Added
+
+- **Opt-in local acquisition history (`pleb history`)**: disabled by default (`mode: off`), creating nothing on disk until enabled via `pleb history config --mode metadata` (receipts, digests, titles, queries) or `--mode rich` (adds headings and bounded snippets). Supports `list`, `search`, `show`, `timeline`, `promote`, `export`, `delete`, `prune`, `clear`, `config`, per-call `--no-history`, and CLI-only `pleb schema history`. Excludes authenticated and passive-CDP reads, redacts sensitive query values and secrets, degrades cookie-reused and navigated-CDP reads to origin-only receipts, and skips local/private hosts unless `--include-local true` is set.
+
+### Security
+
+- **Browser renderer invalid-free fix on preference errors** (renderer): a failing Chromium preference update used to pass a stack string to `cef_string_userfree_free`. Rebuilding the renderer picks up the fix.
+- **Tighter concealed-content filtering**: hidden-text stripping now normalizes case and whitespace on `aria-hidden="true"`, blocks hidden text inside SVG `<title>` and disclosure/gate labels, keeps HTML comments out of section slices, and removes `<script>`/`<style>` blocks in `--format text`.
+- **Bounded parsing on adversarial CSS, XML, PDF and JSON inputs**: CSS `@media` parsing is now iterative instead of recursive, non-ASCII CSS `transform` values no longer panic, XML namespace tracking and extracted resource metadata stay memory-bounded, PDF destination/name-tree/form-invocation/graphics-state walkers enforce strict step and depth caps, and deeply nested JSON validates depth without unbounded pretty-print allocations.
+
 ### Changed
 
 - **Faster first secure connection on macOS**: search, public-only requests, crawl, map, evidence capture and requests through a proxy first load the certificate authorities that macOS trusts. That now takes about a tenth of the time, and simultaneous first connections share one load. pleb trusts the same authorities as before, including any that you or your administrator added or blocked.
 - **Faster PDF reading**: each page is now read once instead of three times, and a font is looked up once per document. Apart from the fixes below, the extracted text is the same.
 - **Less memory in a long-running MCP server**: reading a large cached PDF again and again no longer leaves a copy behind each time.
+- **Faster extraction and lower daemon/MCP overhead**: single-pass CSS cascade, linear-time table/accordion/focus/markdown paths, header-only cache revision checks and zero-clone `304` refreshes, zero-copy daemon digest and renderer HTML framing, reused `robots.txt` rechecks across cached hits and map/sitemap walks, and offloaded blocking work in `pleb mcp` (`pleb_status`, `pleb_extract`, stats) so concurrent MCP calls stay responsive.
 
 ### Fixed
 
 - **PDF fonts written inside the page's own settings**: when several such fonts were listed together, text in the second and later ones was decoded with the first one's letters.
 - **PDFs with many Chinese, Japanese or Korean fonts**: fonts that use the same built-in character table now share one copy. A long document could exceed the memory limit and fail.
+- **PDF image detection and MacRoman decoding**: pages with five or more sibling form XObjects no longer miss embedded images, and MacRoman decoding now covers the complete ISO 32000-1 table.
+- **Daemon search timeouts are reported as timeouts**: search calls routed through the daemon that timed out were classified as network errors instead of timeouts.
+- **History custody, stats durability and search-cache concurrency**: raw, staged and daemon-replayed fetches now preserve history custody metadata; default (non-Cronet) HTTP/1.1 fetches no longer mark empty-jar requests as having sent cookies; search-cache cleanup no longer races concurrent writes; and usage-ledger compaction preserves healthy months if another fails and refuses corrupt config rather than resetting it.
+- **MCP evidence diff ordering**: comparing a pending evidence snapshot against an existing one over MCP now orders the right-hand operand correctly.
+- **JSON Schema parity (`pleb schema`)**: schemas now match runtime validation and serialization for `find` projection constraints (including batch `format: "html"`), `stats_error` CLI error envelopes, and `CredentialSource::Bundle` (`"bundle"`) in status outputs.
 
 ## [1.0.0-rc.16] - 2026-12-23
 

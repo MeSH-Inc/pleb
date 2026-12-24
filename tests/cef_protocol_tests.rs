@@ -386,6 +386,9 @@ fn renderer_override_and_no_home_cef_isolation() {
 #[test]
 fn c_protocol_header_parses_escapes_surrogates_and_clamps_timeouts() {
     let c_harness = r#"
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -1062,7 +1065,6 @@ fn v6_meta_c_protocol_parses_reveal_scroll_and_writes_meta_bytes() {
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#define PLEB_WITH_LIFECYCLE 1
 #include "protocol.h"
 
 int main(void) {
@@ -3140,7 +3142,27 @@ sys.stdin.read()
     assert!(err.to_string().contains(EXPECTED_LIFECYCLE_CAPABILITY));
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+fn list_process_group_pids(pgid: i32) -> Vec<i32> {
+    let mut pids = Vec::new();
+    let entries = std::fs::read_dir("/proc").expect("/proc must be readable on Linux");
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let grp = unsafe { libc::getpgid(pid) };
+        if grp == pgid {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn list_process_group_pids(pgid: i32) -> Vec<i32> {
     let output = std::process::Command::new("ps")
         .args(["-eo", "pid=,pgid="])

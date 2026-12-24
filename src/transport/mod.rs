@@ -929,7 +929,8 @@ impl TransportClient {
                         pdf: opts.pdf_max_body_bytes,
                     },
                     ResponseHeaderPolicy {
-                        transport_used_cookies: cookie_jar.is_some() || auth_header.is_some(),
+                        transport_used_cookies: auth_header.is_some()
+                            || (opts.require_public_capture_headers && cookie_jar.is_some()),
                         require_public_capture_headers: opts.require_public_capture_headers,
                     },
                     None,
@@ -1587,12 +1588,14 @@ async fn execute_http1_redirect_loop(
                     }
                 }
                 let had_cookie = hop_headers.contains_key(http1::header::COOKIE);
+                let used_cookies =
+                    had_cookie || (opts.require_public_capture_headers && cookie_jar.is_some());
                 (
                     (*client).clone(),
                     pinned,
                     hop_headers,
                     had_cookie,
-                    cookie_jar.is_some(),
+                    used_cookies,
                 )
             }
             Http1RedirectMode::PublicOnly => {
@@ -2729,6 +2732,76 @@ mod tests {
             "intermediate oversized Cache-Control header must keep cache_evidence_complete=false across redirect: {:?}",
             resp.cache_evidence
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http1_transport_used_cookies_tracks_sent_cookies_and_public_capture_veto() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let reply = match path {
+                        "/clean" => "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nclean",
+                        "/set" => "HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc; Path=/\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nset",
+                        _ => "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    };
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = TransportClient::new_http1(None, Duration::from_secs(5)).unwrap();
+
+        // 1. Clean non-stateless fetch with an empty jar sends zero cookies.
+        let r1 = client.get(&format!("http://{addr}/clean")).await.unwrap();
+        assert!(!r1.cache_evidence.transport_used_cookies);
+        assert!(!r1.cache_evidence.had_set_cookie_any_hop);
+
+        // 2. Public capture still refuses a cookie-jar-bearing non-stateless request even when the jar is empty.
+        let err = client
+            .get_with_request_options(
+                &format!("http://{addr}/clean"),
+                Duration::from_secs(5),
+                4096,
+                &RequestHeaderOptions {
+                    require_public_capture_headers: true,
+                    stateless_anonymous: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&err),
+            Some(TransportErrorKind::PublicCaptureDisallowed)
+        );
+        assert!(err.to_string().contains("transport_used_cookies"));
+
+        // 3. First response that sets a cookie still sent zero cookies on the wire,
+        //    while marking had_set_cookie_any_hop=true.
+        let r2 = client.get(&format!("http://{addr}/set")).await.unwrap();
+        assert!(!r2.cache_evidence.transport_used_cookies);
+        assert!(r2.cache_evidence.had_set_cookie_any_hop);
+
+        // 4. Subsequent non-stateless request replays the stored cookie and marks transport_used_cookies=true.
+        let r3 = client.get(&format!("http://{addr}/clean")).await.unwrap();
+        assert!(r3.cache_evidence.transport_used_cookies);
 
         server.abort();
     }

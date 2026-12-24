@@ -1178,7 +1178,7 @@ pub enum HistoryAction {
     },
     /// View or update opt-in local acquisition history configuration (`off` by default)
     Config {
-        /// Recording mode (`off` = disabled [default], `metadata` = receipts/digests/titles/queries, `rich` = adds snippets & headings)
+        /// Recording mode (`off` = disabled (default), `metadata` = receipts/digests/titles/queries, `rich` = adds snippets & headings)
         #[arg(long, value_enum)]
         mode: Option<crate::history::HistoryMode>,
         /// Independently toggle recording user-authored queries and selectors (`true`/`false`)
