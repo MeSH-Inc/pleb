@@ -6,7 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
-**Browser renderer note:** if you use the browser renderer, rebuild it once with `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force` to pick up the preference-error memory fix and immediate capture-buffer release.
+## [1.0.0-rc.17] - 2026-12-24
+
+The seventeenth release candidate adds opt-in local acquisition history (`pleb history`), fixes a browser renderer memory bug and concealed-content leaks, bounds adversarial CSS/XML/PDF/JSON parsing, speeds up macOS TLS setup, PDF reading, extraction, and MCP concurrency, and closes schema, custody, and durability gaps.
+
+**Upgrading from `1.0.0-rc.16`:** running MCP servers switch to the new binary by themselves. If you use the browser renderer, rebuild it once with `bash scripts/install-cef-mac.sh --force` or `bash scripts/install-cef-linux.sh --force` to pick up the preference-error memory fix and immediate capture-buffer release. From `1.0.0-rc.13` or older, also restart each app that uses pleb once.
 
 ### Added
 
@@ -666,7 +670,8 @@ Initial `pleb` release, forked from `wickproject/wick`, relicensed MIT, and rebu
 
 - **Telemetry, hosted services, & anti-bot evasion**: Deleted upstream usage telemetry, hosted Cloudflare worker, Pro tier, CAPTCHA auto-clicker, and browser stealth patches; renamed package and binary to `pleb`.
 
-[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.16...HEAD
+[Unreleased]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.17...HEAD
+[1.0.0-rc.17]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.16...v1.0.0-rc.17
 [1.0.0-rc.16]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.15...v1.0.0-rc.16
 [1.0.0-rc.15]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.14...v1.0.0-rc.15
 [1.0.0-rc.14]: https://github.com/MeSH-Inc/pleb/compare/v1.0.0-rc.13...v1.0.0-rc.14

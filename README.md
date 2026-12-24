@@ -21,7 +21,7 @@ MIT licensed, zero telemetry, maintained by Memory Sync Hub LLC (forked from [wi
 brew install MeSH-Inc/tap/pleb
 
 # Pure-Rust HTTP/1.1 + rustls from crates.io (no Chrome TLS)
-cargo install pleb --version '=1.0.0-rc.16' --locked
+cargo install pleb --version '=1.0.0-rc.17' --locked
 ```
 
 For verified release archives, source builds with Cronet, or the optional sandboxed CEF browser renderer for JavaScript-heavy sites, see [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup), [Distribution and Packaging](README-FULL.md#distribution-and-packaging), and [Optional CEF Renderer](README-FULL.md#optional-cef-renderer-v6-meta). `pleb` never phones home for updates; see [Upgrading](README-FULL.md#upgrading).
