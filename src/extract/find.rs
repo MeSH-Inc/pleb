@@ -1,6 +1,6 @@
 //! Whole-document `--find`: the terms asked for, what each matched, and when absence is certified.
 
-use super::focus::{contains_folded, has_find_match, markdown_visible_text_cow};
+use super::focus::{contains_folded, has_find_match, SearchText};
 use super::html_tree::Html;
 
 /// Most terms one search accepts.
@@ -265,20 +265,23 @@ fn read_as_pattern(query: &str) -> PatternReading {
     if has_open_syntax(query) {
         return PatternReading::Open;
     }
+    let mut seen: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
     let mut forms: Vec<Vec<String>> = Vec::new();
     for part in alternatives(query) {
         let Some(more) = forms_of(part) else {
             return PatternReading::Open;
         };
         for form in more {
-            if form != [""] && !forms.contains(&form) {
+            if form != [""] && !seen.contains(&form) {
+                if forms.len() >= MAX_PATTERN_FORMS {
+                    return PatternReading::Open;
+                }
+                seen.insert(form.clone());
                 forms.push(form);
             }
         }
     }
-    if forms.len() > MAX_PATTERN_FORMS {
-        PatternReading::Open
-    } else if forms.is_empty() || forms == [[query]] {
+    if forms.is_empty() || forms == [[query]] {
         PatternReading::Text
     } else {
         PatternReading::Forms(forms)
@@ -424,47 +427,55 @@ fn has_open_syntax(text: &str) -> bool {
 /// `[^1]` footnote or `[Docs](url)`.
 fn has_character_class(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
-    (0..chars.len()).any(|open| {
+    let mut next_close = 0usize;
+    for open in 0..chars.len() {
         if chars[open] != '[' || is_letter_in_both_cases(&chars[open..]) {
-            return false;
+            continue;
         }
         let negated = chars.get(open + 1) == Some(&'^');
         // A `]` in first place is a member of the class.
         let first = open + 1 + usize::from(negated);
-        let Some(close) = (first + 1..chars.len()).find(|&at| chars[at] == ']') else {
-            return false;
-        };
-        let after = &chars[close + 1..];
+        if next_close <= first {
+            let Some(found) = (first + 1..chars.len()).find(|&at| chars[at] == ']') else {
+                return false;
+            };
+            next_close = found;
+        }
+        let after = &chars[next_close + 1..];
         let after = after.strip_prefix(&['\\']).unwrap_or(after);
-        match after.first() {
+        let matched = match after.first() {
             Some('*' | '+' | '{') => negated || !(open > 0 && chars[open - 1].is_alphanumeric()),
             Some(ch) => ch.is_alphanumeric(),
             None => false,
+        };
+        if matched {
+            return true;
         }
-    })
+    }
+    false
 }
 
 /// Whether a term without literal matches could match when read as a pattern or as Markdown.
 ///
 /// The plain forms it stands for are looked up in the text. When none is there, both readings
 /// agree that the term is absent.
+#[cfg(test)]
 pub(super) fn may_match_as_pattern(query: &str, content: &str, is_markdown: bool) -> bool {
+    let search = SearchText::new(content, is_markdown, None);
+    may_match_as_pattern_in(query, &search)
+}
+
+pub(super) fn may_match_as_pattern_in(query: &str, search: &SearchText<'_>) -> bool {
     // A search skips Markdown marks, so a phrase copied with them (`**Note:**`) finds nothing.
-    let is_printed =
-        |text: &str| is_markdown && text.contains(['*', '`']) && contains_folded(content, text);
+    let is_printed = |text: &str| {
+        search.is_markdown() && text.contains(['*', '`']) && search.contains_raw_folded(text)
+    };
     match read_as_pattern(query) {
         PatternReading::Text => is_printed(query),
         PatternReading::Open => true,
         PatternReading::Forms(forms) => forms.iter().any(|form| match form.as_slice() {
-            [plain] => has_find_match(content, plain, is_markdown) || is_printed(plain),
-            pieces => {
-                let visible = if is_markdown {
-                    markdown_visible_text_cow(content)
-                } else {
-                    content.into()
-                };
-                contains_spaced(&visible.to_lowercase(), pieces)
-            }
+            [plain] => search.has_match(plain) || is_printed(plain),
+            pieces => contains_spaced(search.lower_visible(), pieces),
         }),
     }
 }
@@ -475,16 +486,34 @@ fn contains_spaced(text: &str, pieces: &[String]) -> bool {
     let Some((first, others)) = pieces.split_first() else {
         return false;
     };
-    text.char_indices().any(|(at, _)| {
-        text[at..].strip_prefix(first.as_str()).is_some_and(|rest| {
-            let end = others.iter().try_fold(rest, |rest, piece| {
+    if first.is_empty() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find(first.as_str()) {
+        let start = offset + rel;
+        let rest = &text[start + first.len()..];
+        let matched = others
+            .iter()
+            .try_fold(rest, |rest, piece| {
                 let mut rest = rest.chars();
                 rest.next().filter(|&between| between != '\n')?;
                 rest.as_str().strip_prefix(piece.as_str())
-            });
-            end.is_some()
-        })
-    })
+            })
+            .is_some();
+        if matched {
+            return true;
+        }
+        offset = start + text[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Collect terms present in readable parts of an already-parsed HTML tree:
+/// text, JSON blocks and descriptive attributes, but no styles, scripts, class names or URLs.
+pub(super) fn terms_in_html(terms: &FindTerms, html: &Html) -> Vec<String> {
+    let candidates: Vec<&str> = terms.iter().collect();
+    find_terms_in_html(candidates, html)
 }
 
 /// Terms missing from the extracted `content` that readable parts of the HTML `source` hold:
@@ -495,10 +524,18 @@ pub(super) fn terms_elsewhere(
     source: &str,
     is_markdown: bool,
 ) -> Vec<String> {
-    let mut missing: Vec<&str> = terms
+    let missing: Vec<&str> = terms
         .iter()
         .filter(|term| !has_find_match(content, term, is_markdown))
         .collect();
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let html = Html::parse_document(source);
+    find_terms_in_html(missing, &html)
+}
+
+fn find_terms_in_html(mut missing: Vec<&str>, html: &Html) -> Vec<String> {
     let mut found = Vec::new();
     if missing.is_empty() {
         return found;
@@ -513,7 +550,6 @@ pub(super) fn terms_elsewhere(
         });
         missing.is_empty()
     };
-    let html = Html::parse_document(source);
     for node in html.tree.root().descendants() {
         let done = if let Some(text) = node.value().as_text() {
             let readable = node

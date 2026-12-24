@@ -625,27 +625,33 @@ fn dedup_adjacent_empty_alt_images(line: &str) -> std::borrow::Cow<'_, str> {
     if !line.contains("![](") {
         return std::borrow::Cow::Borrowed(line);
     }
-    let (mut out, mut i) = (String::with_capacity(line.len()), 0);
-    while let Some(rel) = line[i..].find("![](") {
-        let start = i + rel;
-        out.push_str(&line[i..start]);
-        let mut depth = 1usize;
-        let Some(tok_end) = line[start + 4..].char_indices().find_map(|(k, c)| match c {
-            '(' => {
-                depth += 1;
-                None
+    let bytes = line.as_bytes();
+    let mut stack: Vec<Option<usize>> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => {
+                let marker = (idx >= 3 && &bytes[idx - 3..idx] == b"![]").then_some(idx - 3);
+                stack.push(marker);
             }
-            ')' if depth == 1 => Some(start + 4 + k + 1),
-            ')' => {
-                depth -= 1;
-                None
+            b')' => {
+                if let Some(Some(start)) = stack.pop() {
+                    spans.push((start, idx + 1));
+                }
             }
-            _ => None,
-        }) else {
-            out.push_str("![](");
-            i = start + 4;
+            _ => {}
+        }
+    }
+    if spans.is_empty() {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    let (mut out, mut i) = (String::with_capacity(line.len()), 0usize);
+    for (start, tok_end) in spans {
+        if start < i {
             continue;
-        };
+        }
+        out.push_str(&line[i..start]);
         let tok = &line[start..tok_end];
         out.push_str(tok);
         i = tok_end;
@@ -952,5 +958,36 @@ mod tests {
         assert_eq!(sep.matches('|').count(), (cols - 2) + 1);
         assert_eq!(lines.next(), Some("| item0 |"));
         assert_eq!(lines.last(), Some("| item3999 |"));
+    }
+
+    #[test]
+    fn pass4_dedup_empty_alt_images_is_linear_and_handles_nested_and_unclosed() {
+        let plain = "no image marker here";
+        assert!(matches!(
+            dedup_adjacent_empty_alt_images(plain),
+            Cow::Borrowed(_)
+        ));
+
+        let nested = "![](a(b)c)  ![](a(b)c) tail";
+        assert_eq!(
+            dedup_adjacent_empty_alt_images(nested).as_ref(),
+            "![](a(b)c) tail"
+        );
+
+        let after_unclosed = "![](".to_string() + "![](ok.png) ![](ok.png)";
+        assert_eq!(
+            dedup_adjacent_empty_alt_images(&after_unclosed).as_ref(),
+            "![](![](ok.png)"
+        );
+
+        let pathological = "![](".repeat(50_000);
+        let started = std::time::Instant::now();
+        let out = dedup_adjacent_empty_alt_images(&pathological);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "dedup took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(out.as_ref(), pathological);
     }
 }

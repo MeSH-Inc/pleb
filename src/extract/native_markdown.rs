@@ -736,16 +736,21 @@ fn rewrite_markdown_links(
                     && frame.link_type == LinkType::Inline)
                     .then(|| {
                         let c = close?;
+                        if !is_skip_link(&md[frame.range.start + 1..c], &frame.dest) {
+                            return None;
+                        }
                         let ls = cmark::line_start_at(md, frame.range.start);
-                        let le = cmark::line_end_after(md, frame.range.end, md.len());
-                        (md[ls..frame.range.start]
+                        if !md[ls..frame.range.start]
                             .bytes()
                             .all(|b| matches!(b, b' ' | b'\t'))
-                            && md[frame.range.end..le]
-                                .bytes()
-                                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                            && is_skip_link(&md[frame.range.start + 1..c], &frame.dest))
-                        .then_some(ls..le)
+                        {
+                            return None;
+                        }
+                        let le = cmark::line_end_after(md, frame.range.end, md.len());
+                        md[frame.range.end..le]
+                            .bytes()
+                            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                            .then_some(ls..le)
                     })
                     .flatten();
 
@@ -961,7 +966,6 @@ fn markdown_to_plain_text_into(
     let (mut in_code_block, mut in_table_row, mut table_cell_idx) = (false, false, 0usize);
     let mut autolink_stack: Vec<bool> = Vec::new();
     let mut html_block_buf: Option<String> = None;
-    let (mut no_close_script, mut no_close_style) = (false, false);
 
     let push_block_sep = |out: &mut String| {
         let trimmed = out.trim_end_matches([' ', '\t', '\r', '\n']);
@@ -986,13 +990,7 @@ fn markdown_to_plain_text_into(
                 if let Some(buf) = html_block_buf.take() {
                     let mut stripped = String::with_capacity(buf.len());
                     let mut dummy_prefix = None;
-                    strip_html_or_mdx_to_plain(
-                        &buf,
-                        &mut no_close_script,
-                        &mut no_close_style,
-                        &mut stripped,
-                        &mut dummy_prefix,
-                    );
+                    strip_html_or_mdx_to_plain(&buf, &mut stripped, &mut dummy_prefix);
                     let cleaned: String = stripped
                         .lines()
                         .map(str::trim)
@@ -1109,17 +1107,11 @@ fn markdown_to_plain_text_into(
                         src.as_bytes()[range.start - 1],
                         b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b':'
                     );
-                if prev_is_ident {
+                if prev_is_ident && !h.starts_with("<!--") {
                     flush_item_prefix(out, &mut pending_item_prefix);
                     out.push_str(&h);
                 } else {
-                    strip_html_or_mdx_to_plain(
-                        &h,
-                        &mut no_close_script,
-                        &mut no_close_style,
-                        out,
-                        &mut pending_item_prefix,
-                    );
+                    strip_html_or_mdx_to_plain(&h, out, &mut pending_item_prefix);
                 }
             }
             _ => {}
@@ -1127,13 +1119,8 @@ fn markdown_to_plain_text_into(
     });
 }
 
-fn strip_html_or_mdx_to_plain(
-    s: &str,
-    no_close_script: &mut bool,
-    no_close_style: &mut bool,
-    out: &mut String,
-    pending_item_prefix: &mut Option<String>,
-) {
+fn strip_html_or_mdx_to_plain(s: &str, out: &mut String, pending_item_prefix: &mut Option<String>) {
+    let (mut no_close_script, mut no_close_style) = (false, false);
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1143,7 +1130,7 @@ fn strip_html_or_mdx_to_plain(
                 continue;
             }
             if let Some((tag_len, block_break)) =
-                match_html_or_mdx_tag(&s[i..], no_close_script, no_close_style)
+                match_html_or_mdx_tag(&s[i..], &mut no_close_script, &mut no_close_style)
             {
                 if block_break && !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
@@ -1688,4 +1675,52 @@ fn round7_promoted_yaml_title_escapes_link_brackets() {
         "{:?}",
         full.content
     );
+}
+
+#[test]
+fn pass4_script_comment_stripping_and_wide_skip_link_line() {
+    use std::time::{Duration, Instant};
+
+    // Inline mention of `<script>` must not disable stripping of subsequent `<script>` blocks.
+    let md_script = "Use the <script> tag\n\n<script>SECRET_BODY()</script>\n\nVisible";
+    let plain_script = markdown_to_plain_text(md_script);
+    assert!(
+        !plain_script.contains("SECRET_BODY"),
+        "script body leaked: {plain_script:?}"
+    );
+    assert!(plain_script.contains("Visible"), "{plain_script:?}");
+
+    // Adjacent HTML comment after an identifier must be stripped; generics/angle literals stay.
+    let md_comment = "word<!--HIDDEN_NOTE--> and Vec<T> and foo<bar>";
+    let plain_comment = markdown_to_plain_text(md_comment);
+    assert!(
+        !plain_comment.contains("HIDDEN_NOTE"),
+        "adjacent comment leaked: {plain_comment:?}"
+    );
+    assert!(
+        plain_comment.contains("Vec<T>") && plain_comment.contains("foo<bar>"),
+        "technical literals altered: {plain_comment:?}"
+    );
+
+    // 50,000 unclosed `<script>` tags stay linear.
+    let many_scripts = "<script>".repeat(50_000);
+    let t0 = Instant::now();
+    let _ = markdown_to_plain_text(&many_scripts);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "many_scripts took {:?}",
+        t0.elapsed()
+    );
+
+    // Wide line packed with inline links with `strip_skip_lines = true` stays linear.
+    let base = Url::parse("https://example.org/").unwrap();
+    let dense_line = "[a](/b) ".repeat(10_000);
+    let t1 = Instant::now();
+    let rewritten = rewrite_markdown_links(&dense_line, &base, &base, true, true, true);
+    assert!(
+        t1.elapsed() < Duration::from_secs(2),
+        "dense_line skip check took {:?}",
+        t1.elapsed()
+    );
+    assert!(rewritten.contains("[a](https://example.org/b)"));
 }

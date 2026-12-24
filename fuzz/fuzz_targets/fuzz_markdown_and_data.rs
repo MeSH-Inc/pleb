@@ -2,12 +2,14 @@
 
 use libfuzzer_sys::fuzz_target;
 use pleb::extract::transcript::extract_transcript;
-use pleb::extract::{extract_document_bytes, ExtractOptions, ExtractedDocument, OutputFormat};
+use pleb::extract::{
+    extract_document_bytes, ExtractOptions, ExtractedDocument, FindTerms, OutputFormat,
+};
 use url::Url;
 
 const FIND_PRESENT_SENTINEL: &str = "PLEB_FUZZ_FIND_SENTINEL_9421";
 
-fn assert_find_soundness(doc: &ExtractedDocument, needle: &str) {
+fn assert_find_soundness(doc: &ExtractedDocument, needle: &str, searchable_source: &str) {
     let Some(ref find) = doc.find_result else {
         return;
     };
@@ -26,10 +28,10 @@ fn assert_find_soundness(doc: &ExtractedDocument, needle: &str) {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             assert!(
-                !doc.content
+                !searchable_source
                     .to_ascii_lowercase()
                     .contains(&needle.to_ascii_lowercase()),
-                "certified_absent claimed absence despite literal present in output"
+                "certified_absent claimed absence despite literal present in searchable source"
             );
         }
     }
@@ -67,7 +69,7 @@ fuzz_target!(|data: &[u8]| {
         }
         1 => {
             let find_opts = ExtractOptions {
-                find: Some("token".to_string()),
+                find: Some(FindTerms::from("token")),
                 max_bytes: Some(512),
                 ..ExtractOptions::default()
             };
@@ -119,7 +121,7 @@ fuzz_target!(|data: &[u8]| {
                 &ExtractOptions::default(),
             );
             let find_opts = ExtractOptions {
-                find: Some("42".to_string()),
+                find: Some(FindTerms::from("42")),
                 ..ExtractOptions::default()
             };
             let _ = extract_document_bytes(payload, &url, Some("application/json"), &find_opts);
@@ -138,16 +140,17 @@ fuzz_target!(|data: &[u8]| {
                 &ExtractOptions::default(),
             );
             let find_opts = ExtractOptions {
-                find: Some("42".to_string()),
+                find: Some(FindTerms::from("42")),
                 ..ExtractOptions::default()
             };
-            let _ = extract_document_bytes(payload, &url, Some("application/x-ndjson"), &find_opts);
+            let _ =
+                extract_document_bytes(payload, &url, Some("application/x-ndjson"), &find_opts);
         }
         5 => {
             let _ =
                 extract_document_bytes(payload, &url, Some("text/csv"), &ExtractOptions::default());
             let find_opts = ExtractOptions {
-                find: Some("a".to_string()),
+                find: Some(FindTerms::from("a")),
                 ..ExtractOptions::default()
             };
             let _ = extract_document_bytes(payload, &url, Some("text/csv"), &find_opts);
@@ -156,7 +159,7 @@ fuzz_target!(|data: &[u8]| {
             let text = String::from_utf8_lossy(payload);
             let _ = extract_transcript(&text, &ExtractOptions::default());
             let find_opts = ExtractOptions {
-                find: Some("cue".to_string()),
+                find: Some(FindTerms::from("cue")),
                 ..ExtractOptions::default()
             };
             let _ = extract_transcript(&text, &find_opts);
@@ -167,34 +170,59 @@ fuzz_target!(|data: &[u8]| {
                 Some((n, b)) => (n.chars().take(32).collect::<String>(), b),
                 None => (text.chars().take(16).collect::<String>(), text.as_ref()),
             };
-            if !needle.trim().is_empty() {
+            if let Some(terms) = FindTerms::new([needle.clone()]) {
                 let find_opts = ExtractOptions {
-                    find: Some(needle.clone()),
+                    find: Some(terms),
                     max_bytes: Some(512),
                     ..ExtractOptions::default()
                 };
-                if let Ok(doc) = extract_document_bytes(
-                    body.as_bytes(),
-                    &url,
-                    Some("text/markdown; charset=utf-8"),
-                    &find_opts,
+                if let (Ok(baseline), Ok(doc)) = (
+                    extract_document_bytes(
+                        body.as_bytes(),
+                        &url,
+                        Some("text/markdown; charset=utf-8"),
+                        &ExtractOptions::default(),
+                    ),
+                    extract_document_bytes(
+                        body.as_bytes(),
+                        &url,
+                        Some("text/markdown; charset=utf-8"),
+                        &find_opts,
+                    ),
                 ) {
-                    assert_find_soundness(&doc, &needle);
+                    let searchable: String = baseline
+                        .content
+                        .lines()
+                        .filter(|line| {
+                            let trimmed = line.trim_start();
+                            !trimmed.starts_with("```") && !trimmed.starts_with("~~~")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert_find_soundness(&doc, &needle, &searchable);
                 }
-                if let Ok(doc) = extract_document_bytes(
-                    body.as_bytes(),
-                    &url,
-                    Some("application/json"),
-                    &find_opts,
+                if let (Ok(baseline), Ok(doc)) = (
+                    extract_document_bytes(
+                        body.as_bytes(),
+                        &url,
+                        Some("application/json"),
+                        &ExtractOptions::default(),
+                    ),
+                    extract_document_bytes(
+                        body.as_bytes(),
+                        &url,
+                        Some("application/json"),
+                        &find_opts,
+                    ),
                 ) {
-                    assert_find_soundness(&doc, &needle);
+                    assert_find_soundness(&doc, &needle, &baseline.content);
                 }
             }
             // Positive control: a clean paragraph containing a unique sentinel must never
             // be certified absent even when preceded by fuzzed Markdown.
             let anchored = format!("# Sentinel\n\n{FIND_PRESENT_SENTINEL}\n\n{text}");
             let sentinel_opts = ExtractOptions {
-                find: Some(FIND_PRESENT_SENTINEL.to_string()),
+                find: Some(FindTerms::from(FIND_PRESENT_SENTINEL)),
                 max_bytes: Some(512),
                 ..ExtractOptions::default()
             };
@@ -204,7 +232,7 @@ fuzz_target!(|data: &[u8]| {
                 Some("text/markdown; charset=utf-8"),
                 &sentinel_opts,
             ) {
-                assert_find_soundness(&doc, FIND_PRESENT_SENTINEL);
+                assert_find_soundness(&doc, FIND_PRESENT_SENTINEL, &anchored);
                 if let Some(ref find) = doc.find_result {
                     assert!(
                         !find.certified_absent,

@@ -1,5 +1,7 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use super::cmark::{self, VisiblePiece as SearchPiece};
 use super::edition::{numbered_version, versions};
@@ -747,6 +749,15 @@ fn prefer_answers<'a>(
     }
 }
 
+struct FocusQuery<'a> {
+    raw: &'a str,
+    terms: &'a [String],
+    index: QueryTermIndex<'a>,
+    section_phrase: Option<String>,
+    block_phrase: Option<String>,
+    literals: Vec<String>,
+}
+
 pub(super) fn focused_projection_with_source(
     content: &str,
     query: &str,
@@ -764,10 +775,13 @@ pub(super) fn focused_projection_with_source(
     } else {
         (Cow::Borrowed(""), Vec::new())
     };
+    let (quoted_literals, all_literals) = extract_query_literals(query);
+    let block_phrase = priority_phrase(query);
+    let index = QueryTermIndex::new(&query_terms);
     if content.len() > max_bytes && is_markdown && preamble.is_empty() && sections.len() == 1 {
         let heading = &sections[0].heading;
         let budget = max_bytes.saturating_sub(heading.len() + PART_SEPARATOR.len());
-        if let Some(code) = focus_code(&sections[0].body, query, &query_terms, budget) {
+        if let Some(code) = focus_code(&sections[0].body, query, &index, budget) {
             return Some((format!("{heading}{PART_SEPARATOR}{code}"), true));
         }
     }
@@ -776,12 +790,63 @@ pub(super) fn focused_projection_with_source(
         .flatten();
     let defined_refs = defined_refs.as_ref();
     let no_sections = sections.is_empty();
+    if sections.is_empty() {
+        let fq = FocusQuery {
+            raw: query,
+            terms: &query_terms,
+            index,
+            section_phrase: block_phrase.clone(),
+            block_phrase,
+            literals: all_literals,
+        };
+        let candidate = compress_blocks(
+            content,
+            &fq,
+            is_markdown,
+            max_bytes,
+            "",
+            if transcript {
+                TimestampMode::Captions
+            } else {
+                TimestampMode::Detect
+            },
+            defined_refs,
+        )?;
+        if candidate.trim() == content.trim() && fits_safely(content, max_bytes, is_markdown) {
+            return Some((content.to_owned(), false));
+        }
+        let (text, truncated) = truncate_for_mode(&candidate, max_bytes, is_markdown);
+        return Some((text, truncated || content.len() > max_bytes));
+    }
+
+    // Past the headingless early return, `sections` is non-empty, which only happens for Markdown.
+    debug_assert!(is_markdown);
+    // An FAQ can repeat the reader's question verbatim in a preface.
+    // Keep the answer sections eligible unless the user quoted the question.
+    let unquoted = query_terms.len() > 1 && quoted_literals.is_empty();
+    let question_text = unquoted
+        && (query.trim_end().ends_with(['?', '？'])
+            || sections
+                .iter()
+                .any(|s| question_only(&s.heading, &s.body, Some(query))));
+    let fq = FocusQuery {
+        raw: query,
+        terms: &query_terms,
+        index,
+        section_phrase: if question_text {
+            None
+        } else {
+            block_phrase.clone()
+        },
+        block_phrase,
+        literals: all_literals,
+    };
+    let phrase = fq.section_phrase.as_deref();
     let compress = |body: &str, budget, heading: &str| {
         compress_blocks(
             body,
-            &query_terms,
-            query,
-            is_markdown,
+            &fq,
+            true,
             budget,
             heading,
             if transcript {
@@ -794,33 +859,12 @@ pub(super) fn focused_projection_with_source(
             defined_refs,
         )
     };
-    if sections.is_empty() {
-        let candidate = compress(content, max_bytes, "")?;
-        if candidate.trim() == content.trim() && fits_safely(content, max_bytes, is_markdown) {
-            return Some((content.to_owned(), false));
-        }
-        let (text, truncated) = truncate_for_mode(&candidate, max_bytes, is_markdown);
-        return Some((text, truncated || content.len() > max_bytes));
-    }
-
-    let (quoted_literals, all_literals) = extract_query_literals(query);
-    // An FAQ can repeat the reader's question verbatim in a preface.
-    // Keep the answer sections eligible unless the user quoted the question.
-    let unquoted = query_terms.len() > 1 && quoted_literals.is_empty();
-    let question_text = unquoted
-        && (query.trim_end().ends_with(['?', '？'])
-            || sections
-                .iter()
-                .any(|s| question_only(&s.heading, &s.body, Some(query))));
-    let phrase = priority_phrase(query).filter(|_| !question_text);
     // Score exact preamble hits alongside the headings before dropping context.
-    let exact_intro =
-        phrase_span_for_mode_with_refs(&preamble, phrase.as_deref(), is_markdown, defined_refs)
-            .is_some()
-            || quoted_literals.iter().any(|lit| {
-                phrase_span_for_mode_with_refs(&preamble, Some(lit), is_markdown, defined_refs)
-                    .is_some()
-            });
+    let exact_intro = phrase_span_for_mode_with_refs(&preamble, phrase, true, defined_refs)
+        .is_some()
+        || quoted_literals.iter().any(|lit| {
+            phrase_span_for_mode_with_refs(&preamble, Some(lit), true, defined_refs).is_some()
+        });
     if exact_intro {
         // The headingless first block competes for bytes like any other
         // hit, but cannot become a parent of a real heading.
@@ -836,21 +880,14 @@ pub(super) fn focused_projection_with_source(
     }
     let heading_labels: Vec<String> = sections
         .iter()
-        .map(|s| {
-            if is_markdown {
-                markdown_inline_visible(&s.heading, true, defined_refs)
-            } else {
-                s.heading.to_string()
-            }
-        })
+        .map(|s| markdown_inline_visible(&s.heading, true, defined_refs))
         .collect();
-    let index = QueryTermIndex::new(&query_terms);
     let (mut scores, section_terms) = bm25_scores_with_terms(
         sections
             .iter()
             .zip(&heading_labels)
             .map(|(s, heading)| (heading.as_str(), s.body.as_ref())),
-        &index,
+        &fq.index,
         true,
     );
     let SectionAnchors {
@@ -863,11 +900,11 @@ pub(super) fn focused_projection_with_source(
         &heading_labels,
         &mut scores,
         query,
-        phrase.as_deref(),
+        phrase,
         &quoted_literals,
-        &all_literals,
+        &fq.literals,
         query_terms.len(),
-        is_markdown,
+        true,
         defined_refs,
     );
     // An omitted question mark must not change an already anchored lookup.
@@ -880,23 +917,20 @@ pub(super) fn focused_projection_with_source(
                 .iter()
                 .map(|s| (s.heading.as_ref(), s.body.as_ref())),
             query,
-            &index,
+            &fq.index,
             &mut scores,
         );
     }
     // HTML listings before the first heading would otherwise be discarded
     // whenever a later heading mentions the same identifier.
-    if is_markdown
-        && preamble.len() > max_bytes
-        && (preamble.contains("```") || preamble.contains("~~~"))
-    {
+    if preamble.len() > max_bytes && (preamble.contains("```") || preamble.contains("~~~")) {
         for block in split_subblocks(&preamble, TimestampMode::Disabled, true) {
             if block.len() > max_bytes
-                && phrase.as_deref().is_none_or(|p| {
+                && phrase.is_none_or(|p| {
                     phrase_span_for_mode_with_refs(&block, Some(p), true, defined_refs).is_some()
                 })
             {
-                if let Some(code) = focus_code(&block, query, &query_terms, max_bytes) {
+                if let Some(code) = focus_code(&block, query, &fq.index, max_bytes) {
                     return Some((code, true));
                 }
             }
@@ -904,7 +938,7 @@ pub(super) fn focused_projection_with_source(
     }
     if !scores.iter().any(|&score| score > 0.0) {
         return compress(&preamble, max_bytes, "")
-            .map(|text| (truncate_for_mode(&text, max_bytes, is_markdown).0, true));
+            .map(|text| (truncate_for_mode(&text, max_bytes, true).0, true));
     }
 
     let toc_budget = (max_bytes / 10).clamp(120, 560);
@@ -912,7 +946,7 @@ pub(super) fn focused_projection_with_source(
     let mut lost_preamble = false;
     if omitted_preamble {
         for_each_term_span(&preamble, |_, _, term| {
-            lost_preamble |= index.lookup(term).is_some()
+            lost_preamble |= fq.index.lookup(term).is_some()
         });
     }
     let preamble = if exact_intro || omitted_preamble {
@@ -922,15 +956,15 @@ pub(super) fn focused_projection_with_source(
     };
     let mut selection = FocusSelection::new(&sections, preamble, toc_budget);
     let question = !anchored && (question_text || query.contains(['?', '？']));
-    let rank_by_cost = index.weights.len() > 1
+    let rank_by_cost = fq.index.weights.len() > 1
         && quoted_literals.is_empty()
         && !phrase_hits.as_ref().is_some_and(|hits| hits.any)
-        && (!anchored || all_literals.len() > 1);
+        && (!anchored || fq.literals.len() > 1);
     let mut ranked = if rank_by_cost {
         // Rank by the cost of delivering the hit, including any breadcrumb. Keep
         // the original BM25 scores for the weak-tail and omission decisions.
         let mut utility = scores.clone();
-        let grammar = all_literals.is_empty() && query_terms.iter().any(|s| grammar_term(s));
+        let grammar = fq.literals.is_empty() && query_terms.iter().any(|s| grammar_term(s));
         // Keep the strongest keyword hit first, for questions too. A long
         // section is delivered as an excerpt, so its whole size is not its
         // cost. Only a requested formal grammar may lead instead.
@@ -945,10 +979,10 @@ pub(super) fn focused_projection_with_source(
                 continue;
             }
             let meta = &selection.metadata[i];
-            if all_literals.is_empty() && section_terms[i].len() > 1 {
+            if fq.literals.is_empty() && section_terms[i].len() > 1 {
                 if question
                     && meta.breadcrumb.is_none()
-                    && first_hit(&heading_labels[i], &index).is_some()
+                    && first_hit(&heading_labels[i], &fq.index).is_some()
                 {
                     *value *= HEADING_BOOST;
                 }
@@ -977,7 +1011,8 @@ pub(super) fn focused_projection_with_source(
     };
     let matched_prose = |i: usize| {
         !section_terms[i].is_empty()
-            && cmark::code_block_at(&cmark::code_block_ranges(&sections[i].body), 0).is_none()
+            && cmark::code_block_at(&cmark::code_block_ranges_in_slice(&sections[i].body), 0)
+                .is_none()
     };
     if !named.is_empty() {
         ranked.sort_by_cached_key(|&i| {
@@ -1008,45 +1043,37 @@ pub(super) fn focused_projection_with_source(
             .is_some_and(|first| hits.all(|hit| hit == first))
         && heading_labels
             .iter()
-            .all(|label| first_hit(label, &index).is_none())
+            .all(|label| first_hit(label, &fq.index).is_none())
     {
-        if let Some(context) = selection.lead_and_hit(&sections, top, &index, max_bytes) {
+        if let Some(context) = selection.lead_and_hit(&sections, top, &fq.index, max_bytes) {
             return Some(context);
         }
     }
-    let body_phrase =
-        phrase_span_for_mode_with_refs(&primary.body, phrase.as_deref(), is_markdown, defined_refs);
+    let body_phrase = phrase_span_for_mode_with_refs(&primary.body, phrase, true, defined_refs);
     let heading_phrase = phrase_hits
         .as_ref()
         .is_some_and(|hits| hits.in_heading[top]);
     let definition = heading_phrase
-        || (phrase.is_none() && first_hit(&heading_labels[top], &index).is_some())
+        || (phrase.is_none() && first_hit(&heading_labels[top], &fq.index).is_some())
         || body_phrase.is_some_and(|(start, _)| start < 128);
     let mut needed = if heading_phrase {
         0
     } else {
-        excerpt_hit(
-            &primary.body,
-            phrase.as_deref(),
-            &index,
-            is_markdown,
-            defined_refs,
+        excerpt_hit(&primary.body, phrase, &fq.index, true, defined_refs).map_or(
+            0,
+            |(start, end)| {
+                let raw_len = end - start;
+                if raw_len > max_bytes && !phrase.is_some_and(is_raw_target_query) {
+                    let mut scanner = LineBoundsScanner::new_slice(&primary.body, true);
+                    let (ls, le) = scanner.bounds_for((start, end));
+                    scanner
+                        .visible_line_and_span(ls, le, start - ls, end - ls, defined_refs)
+                        .map_or(raw_len, |(_, (vs, ve))| ve - vs)
+                } else {
+                    raw_len
+                }
+            },
         )
-        .map_or(0, |(start, end)| {
-            let raw_len = end - start;
-            if is_markdown
-                && raw_len > max_bytes
-                && !phrase.as_deref().is_some_and(is_raw_target_query)
-            {
-                let mut scanner = LineBoundsScanner::new(&primary.body);
-                let (ls, le) = scanner.bounds_for((start, end));
-                scanner
-                    .visible_line_and_span(ls, le, start - ls, end - ls, defined_refs)
-                    .map_or(raw_len, |(_, (vs, ve))| ve - vs)
-            } else {
-                raw_len
-            }
-        })
     };
     // Optional context must leave enough space for the winning block's
     // literal hit and, when later blocks are omitted, its omission marker.
@@ -1061,17 +1088,21 @@ pub(super) fn focused_projection_with_source(
             } else {
                 TimestampMode::Disabled
             },
-            is_markdown,
+            true,
         );
         let scores = block_scores(
             &blocks,
-            &query_terms,
-            phrase.as_deref(),
-            &all_literals,
-            is_markdown,
+            &fq.index,
+            fq.section_phrase.as_deref(),
+            &fq.literals,
+            true,
             defined_refs,
         );
-        if let Some(&winner) = rank_indices(&scores).first() {
+        if let Some((winner, _)) = scores
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+        {
             if winner + 1 < blocks.len() {
                 needed += TRAILING.len();
             }
@@ -1096,7 +1127,7 @@ pub(super) fn focused_projection_with_source(
             && ranked.first().copied() != Some(first);
         let covered_intro = rank_by_cost
             && first != top
-            && all_literals.is_empty()
+            && fq.literals.is_empty()
             && !section_terms[first].is_empty()
             && section_terms[first]
                 .iter()
@@ -1111,7 +1142,7 @@ pub(super) fn focused_projection_with_source(
             selection.try_add(&[first], None, max_bytes / 3);
         }
     }
-    let exceptions = if is_markdown && quoted_literals.is_empty() {
+    let exceptions = if quoted_literals.is_empty() {
         super::exceptions::exception_ranges(
             sections
                 .iter()
@@ -1255,7 +1286,7 @@ pub(super) fn focused_projection_with_source(
     // A whole first definition can crowd out a second definition or the
     // matching clause under it, even when a smaller budget recovered both.
     // Retry with the named evidence together before conceding an omission.
-    if is_markdown && !named.is_empty() && !exact_intro && !sections.iter().any(page_heading) {
+    if !named.is_empty() && !exact_intro && !sections.iter().any(page_heading) {
         let group: Vec<_> = ranked
             .iter()
             .copied()
@@ -1282,7 +1313,7 @@ pub(super) fn focused_projection_with_source(
                         let visible = text.split(COLLAPSED_PREFIX).next().unwrap_or_default();
                         missing_literals(visible, words, true, defined_refs)
                     };
-                let lost = missing(&joint, &excerpts, &all_literals);
+                let lost = missing(&joint, &excerpts, &fq.literals);
                 if lost.is_empty() || missing(&selection, &overrides, &lost) == lost {
                     selection = joint;
                     overrides = excerpts;
@@ -1313,15 +1344,15 @@ pub(super) fn focused_projection_with_source(
         let budget = max_bytes - prefix.len();
         if prefix.is_empty()
             && (heading_phrase
-                || (body_phrase.is_none() && first_hit(&heading_labels[top], &index).is_some()))
+                || (body_phrase.is_none() && first_hit(&heading_labels[top], &fq.index).is_some()))
         {
             return Some((
-                matching_excerpt(
+                matching_excerpt_with_index(
                     &section.heading,
-                    &query_terms,
+                    &fq.index,
                     budget,
-                    is_markdown,
-                    phrase.as_deref(),
+                    true,
+                    phrase,
                     defined_refs,
                 ),
                 true,
@@ -1334,7 +1365,7 @@ pub(super) fn focused_projection_with_source(
         } else {
             prefix.push_str(&section.body);
         }
-        return Some((truncate_for_mode(&prefix, max_bytes, is_markdown).0, true));
+        return Some((truncate_for_mode(&prefix, max_bytes, true).0, true));
     }
 
     // A retry for joint definitions may have replaced the original selection.
@@ -2012,13 +2043,18 @@ fn declaration_context(line: &str, previous: &std::collections::VecDeque<&str>) 
 /// Select whole source lines from a single fenced file. Prefer the full
 /// identifier when available so common parts like "poison" cannot exhaust
 /// the budget before "clear_poison". Keep only the last 48 lines in memory.
-fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Option<String> {
+fn focus_code(
+    body: &str,
+    query: &str,
+    index: &QueryTermIndex<'_>,
+    budget: usize,
+) -> Option<String> {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     use std::collections::VecDeque;
     use std::fmt::Write;
 
     let trimmed = body.trim_end();
-    let spans = cmark::code_block_ranges(trimmed);
+    let spans = cmark::code_block_ranges_in_slice(trimmed);
     let span = spans.first().filter(|s| {
         spans.len() == 1
             && s.is_fenced
@@ -2036,7 +2072,6 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
             _ => {}
         }
     }
-    let code_lines: Vec<&str> = code_body.lines().collect();
     let (opening, closing) = standalone_fence_lines(span, &code_body);
     let capacity = budget.checked_sub(closing.len())?;
     let exact = query.trim().to_lowercase();
@@ -2052,9 +2087,14 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
         if let Some(p) = &phrase {
             return literal_span(line, p).is_some();
         }
-        let mut hit = false;
-        for_each_term_span(line, |_, _, term| hit |= term == exact);
-        hit
+        try_for_each_term_span(line, |_, _, term| {
+            if term == exact {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
     };
     let atomic_hit = |line: &str| {
         atomic_terms
@@ -2064,8 +2104,9 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
     let mut prefer_exact = false;
     let mut prefer_atomic = false;
     let mut prefer_declaration = false;
-    let line_count = code_lines.len();
-    for &line in &code_lines {
+    let mut line_count = 0usize;
+    for line in code_body.lines() {
+        line_count += 1;
         let declaration = is_declaration(line);
         if exact_hit(line) {
             if !prefer_exact {
@@ -2087,7 +2128,6 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
         return None;
     }
 
-    let index = QueryTermIndex::new(terms);
     let short_gap = "// ...\n";
     let truncated_marker = "[... truncated]\n";
     let mut out = opening;
@@ -2095,7 +2135,7 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
     let mut through = 0;
     let mut delivered = 0;
     let mut first_match = None;
-    'windows: for (i, &line) in code_lines.iter().enumerate() {
+    'windows: for (i, line) in code_body.lines().enumerate() {
         let number = i + 1;
         let capacity = if number < line_count {
             capacity.saturating_sub(truncated_marker.len())
@@ -2107,7 +2147,7 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
         } else if prefer_atomic {
             atomic_hit(line)
         } else {
-            first_hit(line, &index).is_some()
+            first_hit(line, index).is_some()
         };
         if hit {
             first_match.get_or_insert(number);
@@ -2172,9 +2212,12 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
 
 fn first_hit(content: &str, index: &QueryTermIndex<'_>) -> Option<(usize, usize)> {
     let mut hit = None;
-    for_each_term_span(content, |start, end, term| {
-        if hit.is_none() && index.lookup(term).is_some() {
+    let _ = try_for_each_term_span(content, |start, end, term| {
+        if index.lookup(term).is_some() {
             hit = Some((start, end));
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
     });
     hit
@@ -2986,81 +3029,179 @@ fn map_visible_span_to_source(
     .then_some((src_start, src_end))
 }
 
-fn find_exact_phrase_spans_inner(
-    text: &str,
-    phrase: &str,
+pub(super) struct SearchText<'a> {
+    source: &'a str,
     is_markdown: bool,
-    defined_refs: Option<&HashSet<String>>,
-    stop_after_first: bool,
-) -> Vec<(usize, usize)> {
-    if phrase.is_empty() || text.is_empty() {
-        return Vec::new();
-    }
-    if !is_markdown || !text.contains(['\\', '[', '*', '_', '`']) {
-        return collect_folded_spans(text, phrase, stop_after_first);
-    }
-    let (visible, pieces) = build_markdown_searchable_with_refs(text, defined_refs);
-    // `build_markdown_searchable` only omits Markdown syntax bytes, so equal length implies
-    // identical bytes and zero need for piece mapping or raw-target rescanning.
-    if visible.len() == text.len() {
-        return collect_folded_spans(text, phrase, stop_after_first);
-    }
-    let mut out = Vec::new();
-    if !pieces.is_empty() {
-        for_each_folded_span(&visible, phrase, |vs, ve| {
-            if let Some(span) = map_visible_span_to_source(&pieces, text, vs, ve) {
-                out.push(span);
-                if stop_after_first {
-                    return FoldedStep::Break;
-                }
-            }
-            FoldedStep::AdvanceEnd
-        });
-    }
-    if stop_after_first && !out.is_empty() {
-        return out;
-    }
-    if is_raw_target_query(phrase) {
-        let raw_spans = collect_folded_spans(text, phrase, stop_after_first);
-        if raw_spans.is_empty() {
-            return out;
-        }
-        if out.is_empty() {
-            return raw_spans;
-        }
-        out.extend(raw_spans);
-        out.sort_unstable();
-        out.dedup_by(|next, prev| next.0 < prev.1);
-        return out;
-    }
-    out
+    provided_refs: Option<&'a HashSet<String>>,
+    owned_refs: OnceCell<Option<HashSet<String>>>,
+    visible: OnceCell<Option<(String, Vec<SearchPiece>)>>,
+    folded_raw: OnceCell<(String, bool)>,
+    folded_vis: OnceCell<(String, bool)>,
+    lower_vis: OnceCell<String>,
 }
 
-fn find_all_exact_phrase_spans_with_refs(
-    text: &str,
-    phrase: &str,
-    is_markdown: bool,
-    defined_refs: Option<&HashSet<String>>,
-) -> Vec<(usize, usize)> {
-    find_exact_phrase_spans_inner(text, phrase, is_markdown, defined_refs, false)
+impl<'a> SearchText<'a> {
+    pub(super) fn new(
+        source: &'a str,
+        is_markdown: bool,
+        provided_refs: Option<&'a HashSet<String>>,
+    ) -> Self {
+        Self {
+            source,
+            is_markdown,
+            provided_refs,
+            owned_refs: OnceCell::new(),
+            visible: OnceCell::new(),
+            folded_raw: OnceCell::new(),
+            folded_vis: OnceCell::new(),
+            lower_vis: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn is_markdown(&self) -> bool {
+        self.is_markdown
+    }
+
+    fn refs(&self) -> Option<&HashSet<String>> {
+        if let Some(r) = self.provided_refs {
+            return Some(r);
+        }
+        if !self.is_markdown || !self.source.contains(['\\', '[', '*', '_', '`']) {
+            return None;
+        }
+        self.owned_refs
+            .get_or_init(|| collect_doc_ref_labels(self.source))
+            .as_ref()
+    }
+
+    fn visible_data(&self) -> Option<&(String, Vec<SearchPiece>)> {
+        self.visible
+            .get_or_init(|| {
+                if !self.is_markdown || !self.source.contains(['\\', '[', '*', '_', '`']) {
+                    return None;
+                }
+                let (vis, pieces) = build_markdown_searchable_with_refs(self.source, self.refs());
+                (vis.len() != self.source.len()).then_some((vis, pieces))
+            })
+            .as_ref()
+    }
+
+    fn folded_raw(&self) -> (&str, bool) {
+        let (s, ascii) = self.folded_raw.get_or_init(|| {
+            let (folded, ascii) = fold_case_with_ascii(self.source);
+            (folded.into_owned(), ascii)
+        });
+        (s.as_str(), *ascii)
+    }
+
+    fn folded_visible(&self) -> (&str, bool) {
+        if let Some((vis, _)) = self.visible_data() {
+            let (s, ascii) = self.folded_vis.get_or_init(|| {
+                let (folded, ascii) = fold_case_with_ascii(vis);
+                (folded.into_owned(), ascii)
+            });
+            (s.as_str(), *ascii)
+        } else {
+            self.folded_raw()
+        }
+    }
+
+    pub(super) fn lower_visible(&self) -> &str {
+        self.lower_vis.get_or_init(|| match self.visible_data() {
+            Some((vis, _)) => vis.to_lowercase(),
+            None => self.source.to_lowercase(),
+        })
+    }
+
+    pub(super) fn contains_raw_folded(&self, phrase: &str) -> bool {
+        if phrase.is_empty() || self.source.is_empty() {
+            return false;
+        }
+        let (folded, ascii) = self.folded_raw();
+        let mut found = false;
+        for_each_folded_span_in(self.source, folded, ascii, phrase, |_, _| {
+            found = true;
+            FoldedStep::Break
+        });
+        found
+    }
+
+    fn collect_raw_spans(&self, phrase: &str, stop_after_first: bool) -> Vec<(usize, usize)> {
+        let (folded, ascii) = self.folded_raw();
+        let mut spans = Vec::new();
+        for_each_folded_span_in(self.source, folded, ascii, phrase, |s, e| {
+            spans.push((s, e));
+            if stop_after_first {
+                FoldedStep::Break
+            } else {
+                FoldedStep::AdvanceEnd
+            }
+        });
+        spans
+    }
+
+    fn find_spans(&self, phrase: &str, stop_after_first: bool) -> Vec<(usize, usize)> {
+        if phrase.is_empty() || self.source.is_empty() {
+            return Vec::new();
+        }
+        let Some((visible, pieces)) = self.visible_data() else {
+            return self.collect_raw_spans(phrase, stop_after_first);
+        };
+        let mut out = Vec::new();
+        if !pieces.is_empty() {
+            let (folded, ascii) = self.folded_visible();
+            for_each_folded_span_in(visible, folded, ascii, phrase, |vs, ve| {
+                if let Some(span) = map_visible_span_to_source(pieces, self.source, vs, ve) {
+                    out.push(span);
+                    if stop_after_first {
+                        return FoldedStep::Break;
+                    }
+                }
+                FoldedStep::AdvanceEnd
+            });
+        }
+        if stop_after_first && !out.is_empty() {
+            return out;
+        }
+        if is_raw_target_query(phrase) {
+            let raw_spans = self.collect_raw_spans(phrase, stop_after_first);
+            if raw_spans.is_empty() {
+                return out;
+            }
+            if out.is_empty() {
+                return raw_spans;
+            }
+            out.extend(raw_spans);
+            out.sort_unstable();
+            out.dedup_by(|next, prev| next.0 < prev.1);
+        }
+        out
+    }
+
+    pub(super) fn find_all(&self, phrase: &str) -> Vec<(usize, usize)> {
+        self.find_spans(phrase, false)
+    }
+
+    pub(super) fn has_match(&self, query: &str) -> bool {
+        let phrase = query.trim();
+        !phrase.is_empty() && !self.source.is_empty() && !self.find_spans(phrase, true).is_empty()
+    }
 }
 
 pub(super) fn has_find_match(text: &str, query: &str, is_markdown: bool) -> bool {
-    let phrase = query.trim();
-    if phrase.is_empty() || text.is_empty() {
-        return false;
-    }
-    let defined_refs = (is_markdown && text.contains(['\\', '[', '*', '_', '`']))
-        .then(|| collect_doc_ref_labels(text))
-        .flatten();
-    !find_exact_phrase_spans_inner(text, phrase, is_markdown, defined_refs.as_ref(), true)
-        .is_empty()
+    SearchText::new(text, is_markdown, None).has_match(query)
 }
 
 struct CachedVisibleLine {
     line_start: usize,
     line_end: usize,
     visible: Option<(String, Vec<SearchPiece>)>,
+}
+
+struct CachedInlineCodeLine {
+    line_start: usize,
+    line_end: usize,
+    spans: Vec<cmark::InlineCodeSpan>,
 }
 
 /// Monotonic line-bounds lookup for sorted non-overlapping byte spans, backed by
@@ -3072,18 +3213,36 @@ struct LineBoundsScanner<'a> {
     last_line_end: usize,
     code_blocks: Vec<cmark::CodeBlockSpan>,
     visible_cache: Option<CachedVisibleLine>,
+    inline_code_cache: Option<CachedInlineCodeLine>,
 }
 
 impl<'a> LineBoundsScanner<'a> {
-    fn new(text: &'a str) -> Self {
-        let fm_end = cmark::frontmatter_end(text);
+    fn new(text: &'a str, is_markdown: bool) -> Self {
+        Self::new_inner(text, is_markdown, true)
+    }
+
+    fn new_slice(text: &'a str, is_markdown: bool) -> Self {
+        Self::new_inner(text, is_markdown, false)
+    }
+
+    fn new_inner(text: &'a str, is_markdown: bool, allow_frontmatter: bool) -> Self {
+        let (fm_end, code_blocks) = if is_markdown {
+            if allow_frontmatter {
+                (cmark::frontmatter_end(text), cmark::code_block_ranges(text))
+            } else {
+                (0, cmark::code_block_ranges_in_slice(text))
+            }
+        } else {
+            (0, Vec::new())
+        };
         Self {
             text,
             fm_end,
             last_line_start: 0,
             last_line_end: 0,
-            code_blocks: cmark::code_block_ranges(text),
+            code_blocks,
             visible_cache: None,
+            inline_code_cache: None,
         }
     }
 
@@ -3117,8 +3276,35 @@ impl<'a> LineBoundsScanner<'a> {
         (line_start, line_end.max(hit_end).min(self.text.len()))
     }
 
-    fn is_code_line_at(&mut self, line_start: usize, _line_end: usize) -> bool {
+    fn is_code_line_at(&self, line_start: usize) -> bool {
         line_start >= self.fm_end && cmark::code_block_at(&self.code_blocks, line_start).is_some()
+    }
+
+    fn inline_code_spans_at(
+        &mut self,
+        line_start: usize,
+        line_end: usize,
+    ) -> &[cmark::InlineCodeSpan] {
+        let hit = self
+            .inline_code_cache
+            .as_ref()
+            .is_some_and(|c| c.line_start == line_start && c.line_end == line_end);
+        if !hit {
+            let raw_line = &self.text[line_start..line_end];
+            let spans = if raw_line.contains('`') {
+                cmark::inline_code_spans(raw_line)
+            } else {
+                Vec::new()
+            };
+            self.inline_code_cache = Some(CachedInlineCodeLine {
+                line_start,
+                line_end,
+                spans,
+            });
+        }
+        self.inline_code_cache
+            .as_ref()
+            .map_or(&[], |c| c.spans.as_slice())
     }
 
     fn visible_line_and_span(
@@ -3129,7 +3315,7 @@ impl<'a> LineBoundsScanner<'a> {
         rel_e: usize,
         defined_refs: Option<&HashSet<String>>,
     ) -> Option<(&str, (usize, usize))> {
-        if line_start < self.fm_end || self.is_code_line_at(line_start, line_end) {
+        if line_start < self.fm_end || self.is_code_line_at(line_start) {
             return None;
         }
         let hit = self
@@ -3217,7 +3403,7 @@ fn visible_markdown_hit_excerpt(
     append_truncated: bool,
     defined_refs: Option<&HashSet<String>>,
 ) -> Option<String> {
-    let mut scanner = LineBoundsScanner::new(text);
+    let mut scanner = LineBoundsScanner::new_slice(text, true);
     let (line_start, line_end) = scanner.bounds_for(hit);
     let (vis_line, (vis_s, vis_e)) = scanner.visible_line_and_span(
         line_start,
@@ -3304,22 +3490,18 @@ fn window_snippet_in_line(
 /// Find the matched inline code span containing `rel_start..rel_end` and whether
 /// `win_start` straddles any earlier matched inline code span on `line`.
 fn inspect_inline_code_for_window(
-    line: &str,
+    spans: &[cmark::InlineCodeSpan],
     rel_start: usize,
     rel_end: usize,
     win_start: usize,
 ) -> (Option<cmark::InlineCodeSpan>, bool) {
-    let mut containing = None;
-    let mut straddles_win_start = false;
-    for cs in cmark::inline_code_spans(line) {
-        if cs.open_start < win_start && win_start < cs.close_end {
-            straddles_win_start = true;
-        }
-        if rel_start >= cs.inner_start && rel_end <= cs.inner_end {
-            containing = Some(cs);
-            break;
-        }
-    }
+    let s_idx = spans.partition_point(|cs| cs.close_end <= win_start);
+    let straddles_win_start = spans.get(s_idx).is_some_and(|cs| cs.open_start < win_start);
+    let c_idx = spans.partition_point(|cs| cs.inner_end < rel_end);
+    let containing = spans
+        .get(c_idx)
+        .copied()
+        .filter(|cs| rel_start >= cs.inner_start && rel_end <= cs.inner_end);
     (containing, straddles_win_start)
 }
 
@@ -3411,8 +3593,8 @@ fn make_find_snippet(
     let rel_end = hit_end
         .saturating_sub(line_start)
         .min(line_end - line_start);
-    let is_literal = is_markdown
-        && (line_start < scanner.fm_end || scanner.is_code_line_at(line_start, line_end));
+    let is_literal =
+        is_markdown && (line_start < scanner.fm_end || scanner.is_code_line_at(line_start));
     if is_markdown
         && !raw_target_query
         && rel_end.saturating_sub(rel_start) >= max_bytes
@@ -3435,10 +3617,12 @@ fn make_find_snippet(
     let (snippet, win_start, rel_covered) =
         window_snippet_in_line(raw_line, rel_start, rel_end, max_bytes);
     if is_markdown && !is_literal && raw_line.contains('`') {
+        let spans = scanner.inline_code_spans_at(line_start, line_end);
         let (containing, straddles_win_start) =
-            inspect_inline_code_for_window(raw_line, rel_start, rel_end, win_start);
+            inspect_inline_code_for_window(spans, rel_start, rel_end, win_start);
         if let Some(cs) = containing {
             if win_start > cs.open_start || rel_covered < cs.close_end || straddles_win_start {
+                let raw_line = &scanner.text[line_start..line_end];
                 let code_inner = &raw_line[cs.inner_start..cs.inner_end];
                 let (inner_snippet, _, inner_covered) = window_snippet_in_line(
                     code_inner,
@@ -3693,9 +3877,46 @@ fn truncate_find_label(label: &str, max_chars: usize) -> String {
     }
 }
 
+struct CachedHeadingLabel {
+    label: String,
+    chars: usize,
+    short_parent: String,
+}
+
+fn cached_heading_label<'c>(
+    regions: &[FindRegion<'_>],
+    cache: &'c mut HashMap<usize, Option<CachedHeadingLabel>>,
+    idx: usize,
+) -> Option<&'c CachedHeadingLabel> {
+    cache
+        .entry(idx)
+        .or_insert_with(|| {
+            let raw = regions[idx].raw_label.as_deref()?;
+            let label = normalize_heading_label(raw);
+            if label.is_empty() {
+                return None;
+            }
+            let chars = label.chars().count();
+            let sep_len = 3; // " > "
+            let parent_budget = (MAX_FIND_SECTION_CHARS / 2).saturating_sub(sep_len);
+            let short_parent = if chars > parent_budget {
+                truncate_find_label(&label, parent_budget)
+            } else {
+                String::new()
+            };
+            Some(CachedHeadingLabel {
+                label,
+                chars,
+                short_parent,
+            })
+        })
+        .as_ref()
+}
+
 fn find_section_label_with_parent(
     regions: &[FindRegion<'_>],
     parents: &[Option<usize>],
+    cache: &mut HashMap<usize, Option<CachedHeadingLabel>>,
     r_idx: usize,
 ) -> Option<String> {
     let leaf_raw = regions[r_idx].raw_label.as_deref()?;
@@ -3703,20 +3924,26 @@ fn find_section_label_with_parent(
     if leaf.is_empty() {
         return None;
     }
+    let leaf_chars = leaf.chars().count();
     if let Some(p_idx) = enclosing_context_heading(regions, parents, r_idx) {
-        if let Some(parent_raw) = regions[p_idx].raw_label.as_deref() {
-            let parent = normalize_heading_label(parent_raw);
-            if !parent.is_empty() && !leaf.starts_with(&parent) {
+        if let Some(parent_entry) = cached_heading_label(regions, cache, p_idx) {
+            if !leaf.starts_with(&parent_entry.label) {
                 let sep = " > ";
-                if parent.chars().count() + sep.len() + leaf.chars().count()
-                    <= MAX_FIND_SECTION_CHARS
-                {
-                    return Some(format!("{parent}{sep}{leaf}"));
+                if parent_entry.chars + sep.len() + leaf_chars <= MAX_FIND_SECTION_CHARS {
+                    return Some(format!("{}{sep}{leaf}", parent_entry.label));
                 }
-                let parent_budget = (MAX_FIND_SECTION_CHARS / 2).saturating_sub(sep.len());
-                let p_short = truncate_find_label(&parent, parent_budget);
+                let p_short = if parent_entry.short_parent.is_empty() {
+                    parent_entry.label.as_str()
+                } else {
+                    parent_entry.short_parent.as_str()
+                };
+                let p_short_chars = if parent_entry.short_parent.is_empty() {
+                    parent_entry.chars
+                } else {
+                    p_short.chars().count()
+                };
                 let leaf_budget = MAX_FIND_SECTION_CHARS
-                    .saturating_sub(p_short.chars().count() + sep.len())
+                    .saturating_sub(p_short_chars + sep.len())
                     .max(12);
                 let l_short = truncate_find_label(&leaf, leaf_budget);
                 return Some(format!("{p_short}{sep}{l_short}"));
@@ -3724,6 +3951,43 @@ fn find_section_label_with_parent(
         }
     }
     Some(truncate_find_label(&leaf, MAX_FIND_SECTION_CHARS))
+}
+
+fn join_with_optional_parents<'a>(
+    parts: impl Iterator<Item = (usize, usize, &'a str)> + Clone,
+    cap: usize,
+    regions: &[FindRegion<'_>],
+    parents: &[Option<usize>],
+    budget: usize,
+    is_markdown: bool,
+) -> Option<String> {
+    let mut with_parents: Vec<&str> = Vec::with_capacity(cap * 2);
+    let mut emitted_parents: HashSet<usize> = HashSet::new();
+    let mut added_parent = false;
+    for (first_r, last_r, part) in parts.clone() {
+        if let Some(p_idx) = enclosing_context_heading(regions, parents, first_r) {
+            if emitted_parents.insert(p_idx) {
+                with_parents.push(regions[p_idx].heading);
+                added_parent = true;
+            }
+        }
+        for covered in first_r..=last_r {
+            emitted_parents.insert(covered);
+        }
+        with_parents.push(part);
+    }
+    let joined_with_parents = with_parents.join("\n\n");
+    if fits_safely(&joined_with_parents, budget, is_markdown) {
+        return Some(joined_with_parents);
+    }
+    if !added_parent {
+        return None;
+    }
+    let joined = parts
+        .map(|(_, _, part)| part)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    fits_safely(&joined, budget, is_markdown).then_some(joined)
 }
 
 /// Whole-document case-insensitive exact phrase search (`--find`).
@@ -3791,6 +4055,7 @@ pub(super) fn find_terms(
         .then(|| collect_doc_ref_labels(content))
         .flatten();
     let defined_refs = defined_refs.as_ref();
+    let search = SearchText::new(content, is_markdown, defined_refs);
 
     // Search original `content` directly so exact newline semantics are preserved
     // (no synthetic `\n\n` reconstruction between heading and body).
@@ -3806,11 +4071,10 @@ pub(super) fn find_terms(
         terms: Vec::with_capacity(queries.count()),
     };
     for (idx, phrase) in queries.iter().enumerate() {
-        let spans =
-            find_all_exact_phrase_spans_with_refs(content, phrase, is_markdown, defined_refs);
+        let spans = search.find_all(phrase);
         let caution = if !spans.is_empty() {
             None
-        } else if super::find::may_match_as_pattern(phrase, content, is_markdown) {
+        } else if super::find::may_match_as_pattern_in(phrase, &search) {
             Some(super::FindCaution::PatternSyntax)
         } else {
             elsewhere
@@ -3900,11 +4164,9 @@ pub(super) fn find_terms(
             ..result
         },
     };
-    let all_spans: Vec<(usize, usize)> = found.iter().map(|hit| hit.span).collect();
-
     let mut regions: Vec<FindRegion<'_>> = Vec::new();
     if is_markdown {
-        let boundaries: Vec<HeadingBoundary<'_>> = heading_boundaries(content).collect();
+        let boundaries = heading_boundaries_with_comments(content).0;
         if boundaries.is_empty() {
             let (body, body_start) = trimmed_slice_with_start(content, 0, content.len());
             regions.push(FindRegion::plain(body, body_start, 0, content.len()));
@@ -3939,7 +4201,8 @@ pub(super) fn find_terms(
 
     // Map each hit's index into its enclosing region in O(M + R) without per-region Vecs.
     let mut r_cursor = 0usize;
-    for (s_idx, &(hit_start, _)) in all_spans.iter().enumerate() {
+    for (s_idx, hit) in found.iter().enumerate() {
+        let hit_start = hit.span.0;
         while r_cursor + 1 < regions.len() && regions[r_cursor + 1].start <= hit_start {
             r_cursor += 1;
         }
@@ -3961,6 +4224,7 @@ pub(super) fn find_terms(
     };
 
     let (subtree_ends, parents) = compute_heading_hierarchy(&regions);
+    let mut label_cache: HashMap<usize, Option<CachedHeadingLabel>> = HashMap::new();
 
     if let [only] = found.as_slice() {
         let raw_target_query = raw_target(only.terms);
@@ -3968,8 +4232,8 @@ pub(super) fn find_terms(
             .iter()
             .position(|r| !r.span_range.is_empty())
             .expect("one hit guarantees a matching region");
-        let span = all_spans[regions[r_idx].span_range.start];
-        let mut scanner = LineBoundsScanner::new(content);
+        let span = found[regions[r_idx].span_range.start].span;
+        let mut scanner = LineBoundsScanner::new(content, is_markdown);
         let (snippet, _, _) = make_find_snippet(
             &mut scanner,
             span,
@@ -3979,7 +4243,7 @@ pub(super) fn find_terms(
             defined_refs,
         );
         let single_match = super::FindMatch {
-            section: find_section_label_with_parent(&regions, &parents, r_idx),
+            section: find_section_label_with_parent(&regions, &parents, &mut label_cache, r_idx),
             snippet,
         };
         let mut last_r = if regions[r_idx].is_heading && regions[r_idx].body.is_empty() {
@@ -4027,7 +4291,7 @@ pub(super) fn find_terms(
     // Normalize heading labels lazily ONLY for matching regions.
     let matching_sections: Vec<Option<String>> = matching_region_indices
         .iter()
-        .map(|&idx| find_section_label_with_parent(&regions, &parents, idx))
+        .map(|&idx| find_section_label_with_parent(&regions, &parents, &mut label_cache, idx))
         .collect();
 
     // Count matching named sections by region index so duplicate heading names count distinctly.
@@ -4040,7 +4304,7 @@ pub(super) fn find_terms(
         format!("Found {total_matches} matches for {matched_terms}:")
     };
 
-    let mut scanner = LineBoundsScanner::new(content);
+    let mut scanner = LineBoundsScanner::new(content, is_markdown);
     let mut excerpts: Vec<FindExcerpt> = Vec::new();
     // Deduplicate by region index (not normalized heading string) so duplicate heading names
     // (e.g. two `## Details` sections) preserve distinct snippets.
@@ -4122,7 +4386,7 @@ pub(super) fn find_terms(
     };
     for (m_pos, &r_idx) in matching_region_indices.iter().enumerate() {
         let region = &regions[r_idx];
-        let max_hit_end = all_spans[region.span_range.end - 1].1;
+        let max_hit_end = found[region.span_range.end - 1].span.1;
         let mut last_r = r_idx;
         if region.is_heading && region.body.is_empty() {
             let has_matching_descendant = matching_region_indices
@@ -4180,38 +4444,20 @@ pub(super) fn find_terms(
     };
 
     if sections_fit {
-        let mut with_parents: Vec<&str> = Vec::with_capacity(section_intervals.len() * 2);
-        let mut emitted_parents: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
-        for &(first_r, last_r, part) in &section_intervals {
-            if let Some(p_idx) = enclosing_context_heading(&regions, &parents, first_r) {
-                if !emitted_parents.contains(&p_idx) {
-                    emitted_parents.insert(p_idx);
-                    with_parents.push(regions[p_idx].heading);
-                }
-            }
-            for covered in first_r..=last_r {
-                emitted_parents.insert(covered);
-            }
-            with_parents.push(part);
-        }
-        let joined_with_parents = with_parents.join("\n\n");
-        let joined_sections = if fits_safely(&joined_with_parents, budget, is_markdown) {
-            joined_with_parents
-        } else {
-            section_intervals
-                .iter()
-                .map(|&(_, _, part)| part)
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        };
-        if fits_safely(&joined_sections, budget, is_markdown) {
+        if let Some(joined_sections) = join_with_optional_parents(
+            section_intervals.iter().copied(),
+            section_intervals.len(),
+            &regions,
+            &parents,
+            budget,
+            is_markdown,
+        ) {
             return outcome(joined_sections, false, true, as_matches(&priority));
         }
     }
 
     // 2) Try returning all unique matching subblocks in O(blocks + spans) by intersecting
-    //    subblock byte ranges against the already-computed global `all_spans` slice.
+    //    subblock byte ranges against the already-computed global `found` slice.
     let mut block_parts: Vec<(usize, String)> = Vec::new();
     let mut block_bytes = 0usize;
     let mut blocks_fit = true;
@@ -4229,7 +4475,8 @@ pub(super) fn find_terms(
         };
         let mut chosen: Vec<usize> = Vec::new();
         let mut b_idx = 0usize;
-        for &(hs, he) in &all_spans[region.span_range.clone()] {
+        for hit in &found[region.span_range.clone()] {
+            let (hs, he) = hit.span;
             if he <= heading_end {
                 continue;
             }
@@ -4280,31 +4527,17 @@ pub(super) fn find_terms(
             block_parts.push((r_idx, part));
         }
     }
-    if blocks_fit {
-        let mut with_parents: Vec<&str> = Vec::with_capacity(block_parts.len() * 2);
-        let mut emitted_parents: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
-        for (r_idx, part) in &block_parts {
-            if let Some(p_idx) = enclosing_context_heading(&regions, &parents, *r_idx) {
-                if !emitted_parents.contains(&p_idx) {
-                    emitted_parents.insert(p_idx);
-                    with_parents.push(regions[p_idx].heading);
-                }
-            }
-            emitted_parents.insert(*r_idx);
-            with_parents.push(part.as_str());
-        }
-        let joined_with_parents = with_parents.join("\n\n");
-        let joined_blocks = if fits_safely(&joined_with_parents, budget, is_markdown) {
-            joined_with_parents
-        } else {
+    if blocks_fit && !block_parts.is_empty() {
+        if let Some(joined_blocks) = join_with_optional_parents(
             block_parts
                 .iter()
-                .map(|(_, part)| part.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        };
-        if !joined_blocks.is_empty() && fits_safely(&joined_blocks, budget, is_markdown) {
+                .map(|(r_idx, part)| (*r_idx, *r_idx, part.as_str())),
+            block_parts.len(),
+            &regions,
+            &parents,
+            budget,
+            is_markdown,
+        ) {
             return outcome(joined_blocks, false, true, as_matches(&priority));
         }
     }
@@ -4578,16 +4811,15 @@ fn excerpt_hit(
         .or_else(|| first_hit(text, index))
 }
 
-fn matching_excerpt(
+fn matching_excerpt_with_index(
     block: &str,
-    terms: &[String],
+    index: &QueryTermIndex<'_>,
     budget: usize,
     markdown: bool,
     phrase: Option<&str>,
     defined_refs: Option<&HashSet<String>>,
 ) -> String {
-    let index = QueryTermIndex::new(terms);
-    let Some((hit, hit_end)) = excerpt_hit(block, phrase, &index, markdown, defined_refs) else {
+    let Some((hit, hit_end)) = excerpt_hit(block, phrase, index, markdown, defined_refs) else {
         return truncate_for_mode(block, budget, markdown).0;
     };
     if hit_end - hit > budget {
@@ -4630,7 +4862,7 @@ fn matching_excerpt(
                 if excerpt_hit(
                     &excerpt[opening.len()..],
                     phrase,
-                    &index,
+                    index,
                     markdown,
                     defined_refs,
                 )
@@ -4684,7 +4916,7 @@ fn matching_excerpt(
                 }
             }
         }
-        if excerpt_hit(&excerpt, phrase, &index, markdown, defined_refs).is_some() {
+        if excerpt_hit(&excerpt, phrase, index, markdown, defined_refs).is_some() {
             if mark && excerpt.len() + 6 <= budget {
                 let excerpt = if end < block.len() {
                     excerpt.strip_suffix("\n-").unwrap_or(&excerpt).trim_end()
@@ -4721,13 +4953,15 @@ fn grammar_term(term: &str) -> bool {
 // Use the parsed opening fence, never a language name inside an example.
 fn grammar_start(body: &str, terms: &[String]) -> Option<usize> {
     let generic = terms.iter().any(|term| grammar_term(term));
-    cmark::code_block_ranges(body).into_iter().find_map(|span| {
-        let tag = span.lang.split_whitespace().next()?;
-        (span.is_closed()
-            && is_grammar_tag(tag)
-            && (generic || terms.iter().any(|term| tag.eq_ignore_ascii_case(term))))
-        .then_some(span.range.start)
-    })
+    cmark::code_block_ranges_in_slice(body)
+        .into_iter()
+        .find_map(|span| {
+            let tag = span.lang.split_whitespace().next()?;
+            (span.is_closed()
+                && is_grammar_tag(tag)
+                && (generic || terms.iter().any(|term| tag.eq_ignore_ascii_case(term))))
+            .then_some(span.range.start)
+        })
 }
 
 fn is_grammar_tag(tag: &str) -> bool {
@@ -4784,43 +5018,39 @@ fn prioritize_listing(
 }
 
 fn block_scores(
-    blocks: &[String],
-    terms: &[String],
+    blocks: &[Cow<'_, str>],
+    index: &QueryTermIndex<'_>,
     phrase: Option<&str>,
     literals: &[String],
     is_markdown: bool,
     defined_refs: Option<&HashSet<String>>,
 ) -> Vec<f64> {
-    let mut scores = bm25_block_scores(blocks, terms);
+    let mut scores =
+        bm25_scores_with_terms(blocks.iter().map(|s| ("", s.as_ref())), index, false).0;
     prioritize_matches(&mut scores, phrase, literals, |i, p| {
-        phrase_span_for_mode_with_refs(&blocks[i], Some(p), is_markdown, defined_refs).is_some()
+        phrase_span_for_mode_with_refs(blocks[i].as_ref(), Some(p), is_markdown, defined_refs)
+            .is_some()
     });
     scores
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compress_blocks(
     body: &str,
-    query_terms: &[String],
-    query: &str,
+    fq: &FocusQuery<'_>,
     markdown: bool,
     max_bytes: usize,
     heading: &str,
     timestamps: TimestampMode,
     defined_refs: Option<&HashSet<String>>,
 ) -> Option<String> {
+    let query_terms = fq.terms;
+    let query = fq.raw;
+    let index = &fq.index;
+    let phrase = fq.block_phrase.as_deref();
+    let literals = fq.literals.as_slice();
     let ranges = split_subblock_ranges(body, timestamps, markdown);
     let mut blocks = subblock_text(body, &ranges);
-    let phrase = priority_phrase(query);
-    let (_, literals) = extract_query_literals(query);
-    let mut scores = block_scores(
-        &blocks,
-        query_terms,
-        phrase.as_deref(),
-        &literals,
-        markdown,
-        defined_refs,
-    );
+    let mut scores = block_scores(&blocks, index, phrase, literals, markdown, defined_refs);
 
     if markdown
         && query_terms.len() > 1
@@ -4829,9 +5059,9 @@ fn compress_blocks(
         && body.contains(['?', '？'])
     {
         prefer_answers(
-            blocks.iter().map(|s| ("", s.as_str())),
+            blocks.iter().map(|s| ("", s.as_ref())),
             query,
-            &QueryTermIndex::new(query_terms),
+            index,
             &mut scores,
         );
     }
@@ -4843,8 +5073,7 @@ fn compress_blocks(
             .any(|t| grammar_term(t) || is_grammar_tag(t))
     {
         if let Some(start) = grammar_start(body, query_terms).filter(|_| {
-            phrase_span_for_mode_with_refs(body, phrase.as_deref(), markdown, defined_refs)
-                .is_none()
+            phrase_span_for_mode_with_refs(body, phrase, markdown, defined_refs).is_none()
         }) {
             prioritize_listing(body, &ranges, &mut scores, start, max_bytes);
         }
@@ -4855,22 +5084,18 @@ fn compress_blocks(
 
     let mut definition_body = None;
     if !heading.is_empty() && !blocks.is_empty() {
-        let index = QueryTermIndex::new(query_terms);
-        let hit = |s: &str| match phrase.as_deref() {
+        let hit = |s: &str| match phrase {
             Some(p) => phrase_span_for_mode_with_refs(s, Some(p), markdown, defined_refs),
-            None => first_hit(s, &index),
+            None => first_hit(s, index),
         };
         let top = ranked[0];
         let heading_hit = if markdown {
-            match phrase.as_deref() {
+            match phrase {
                 Some(p) => {
                     phrase_span_for_mode_with_refs(heading, Some(p), true, defined_refs).is_some()
                 }
-                None => first_hit(
-                    &markdown_inline_visible(heading, true, defined_refs),
-                    &index,
-                )
-                .is_some(),
+                None => first_hit(&markdown_inline_visible(heading, true, defined_refs), index)
+                    .is_some(),
             }
         } else {
             hit(heading).is_some()
@@ -4922,12 +5147,12 @@ fn compress_blocks(
                         );
                         if let Some(body) = definition_excerpt(&blocks[first + 1], room) {
                             let intro = format!("{opening}{PART_SEPARATOR}{body}");
-                            let excerpt = matching_excerpt(
+                            let excerpt = matching_excerpt_with_index(
                                 &blocks[top],
-                                query_terms,
+                                index,
                                 available - intro.len() - sep.len(),
                                 markdown,
-                                phrase.as_deref(),
+                                phrase,
                                 defined_refs,
                             );
                             return Some(format!("{intro}{sep}{excerpt}{trailing}"));
@@ -4942,12 +5167,12 @@ fn compress_blocks(
                         } else {
                             gap
                         };
-                        let excerpt = matching_excerpt(
+                        let excerpt = matching_excerpt_with_index(
                             &blocks[top],
-                            query_terms,
+                            index,
                             available - intro.len() - sep.len(),
                             markdown,
-                            phrase.as_deref(),
+                            phrase,
                             defined_refs,
                         );
                         return Some(format!("{intro}{sep}{excerpt}{trailing}"));
@@ -4992,7 +5217,7 @@ fn compress_blocks(
             let last = next.unwrap_or(winner);
             let span = &blocks[first..=last];
             let tail = !heading.is_empty() && last + 1 < blocks.len();
-            let cost = span.iter().map(String::len).sum::<usize>()
+            let cost = span.iter().map(|s| s.len()).sum::<usize>()
                 + (last - first) * PART_SEPARATOR.len()
                 + usize::from(tail) * TRAILING.len();
             if cost <= max_bytes {
@@ -5005,23 +5230,23 @@ fn compress_blocks(
     let mut chosen = BTreeSet::new();
     let mut bytes = 0;
     let gap_bytes = "[...]\n\n".len();
-    for index in ranked {
-        if scores[index] == 0.0 {
+    for index_id in ranked {
+        if scores[index_id] == 0.0 {
             break;
         }
-        let previous = chosen.range(..index).next_back().copied();
-        let next = chosen.range(index..).next().copied();
+        let previous = chosen.range(..index_id).next_back().copied();
+        let next = chosen.range(index_id..).next().copied();
         let old_gap = previous
             .zip(next)
             .is_some_and(|(left, right)| right > left + 1);
-        let new_gaps = usize::from(previous.is_some_and(|left| index > left + 1))
-            + usize::from(next.is_some_and(|right| right > index + 1));
+        let new_gaps = usize::from(previous.is_some_and(|left| index_id > left + 1))
+            + usize::from(next.is_some_and(|right| right > index_id + 1));
         let overhead =
             bytes + usize::from(!chosen.is_empty()) * PART_SEPARATOR.len() + new_gaps * gap_bytes
                 - usize::from(old_gap) * gap_bytes;
         // Price the tail marker until the final block actually fits.
         let trailing = if !heading.is_empty()
-            && index + 1 < blocks.len()
+            && index_id + 1 < blocks.len()
             && !chosen.contains(&(blocks.len() - 1))
         {
             TRAILING
@@ -5031,39 +5256,34 @@ fn compress_blocks(
         let limit = max_bytes.saturating_sub(trailing.len());
         // A long definition can still supply its first complete sentence.
         // Never shorten the winner here, even if it is the definition itself.
-        if definition_body == Some(index)
-            && chosen.contains(&(index - 1))
-            && overhead + blocks[index].len() > limit
+        if definition_body == Some(index_id)
+            && chosen.contains(&(index_id - 1))
+            && overhead + blocks[index_id].len() > limit
         {
-            if let Some(short) = definition_excerpt(&blocks[index], limit.saturating_sub(overhead))
+            if let Some(short) =
+                definition_excerpt(&blocks[index_id], limit.saturating_sub(overhead))
             {
-                blocks[index] = short.into_owned();
+                blocks[index_id] = Cow::Owned(short.into_owned());
             }
         }
-        if overhead + blocks[index].len() > limit {
+        if overhead + blocks[index_id].len() > limit {
             let Some(code) = markdown.then_some(query).and_then(|query| {
                 focus_code(
-                    &blocks[index],
+                    &blocks[index_id],
                     query,
-                    query_terms,
+                    index,
                     limit.saturating_sub(overhead),
                 )
             }) else {
                 if chosen.is_empty() {
-                    let hit = excerpt_hit(
-                        &blocks[index],
-                        phrase.as_deref(),
-                        &QueryTermIndex::new(query_terms),
-                        markdown,
-                        defined_refs,
-                    );
+                    let hit = excerpt_hit(&blocks[index_id], phrase, index, markdown, defined_refs);
                     let keep_marker = limit > 0 && hit.is_none_or(|(a, b)| b - a <= limit);
-                    let mut excerpt = matching_excerpt(
-                        &blocks[index],
-                        query_terms,
+                    let mut excerpt = matching_excerpt_with_index(
+                        &blocks[index_id],
+                        index,
                         if keep_marker { limit } else { max_bytes },
                         markdown,
-                        phrase.as_deref(),
+                        phrase,
                         defined_refs,
                     );
                     if keep_marker {
@@ -5073,22 +5293,22 @@ fn compress_blocks(
                 }
                 continue;
             };
-            blocks[index] = code;
+            blocks[index_id] = Cow::Owned(code);
         }
-        bytes = overhead + blocks[index].len();
-        chosen.insert(index);
+        bytes = overhead + blocks[index_id].len();
+        chosen.insert(index_id);
     }
     (!chosen.is_empty()).then(|| join_subblocks(&blocks, &chosen, !heading.is_empty()))
 }
 
-fn join_subblocks(blocks: &[String], chosen: &BTreeSet<usize>, mark_tail: bool) -> String {
+fn join_subblocks(blocks: &[Cow<'_, str>], chosen: &BTreeSet<usize>, mark_tail: bool) -> String {
     let mut parts: Vec<&str> = Vec::with_capacity(chosen.len() * 2);
     let mut prev: Option<usize> = None;
     for &idx in chosen {
         if prev.is_some_and(|p| idx > p + 1) {
             parts.push("[...]");
         }
-        parts.push(blocks[idx].as_str());
+        parts.push(blocks[idx].as_ref());
         prev = Some(idx);
     }
     if mark_tail && prev.is_some_and(|i| i + 1 < blocks.len()) {
@@ -5097,8 +5317,29 @@ fn join_subblocks(blocks: &[String], chosen: &BTreeSet<usize>, mark_tail: bool) 
     parts.join(PART_SEPARATOR)
 }
 
+fn slice_comment_ranges(
+    comments: &[std::ops::Range<usize>],
+    start: usize,
+    end: usize,
+) -> Vec<std::ops::Range<usize>> {
+    if comments.is_empty() || start >= end {
+        return Vec::new();
+    }
+    let first = comments.partition_point(|c| c.end <= start);
+    comments[first..]
+        .iter()
+        .take_while(|c| c.start < end)
+        .filter_map(|c| {
+            let cs = c.start.max(start) - start;
+            let ce = c.end.min(end) - start;
+            (cs < ce).then_some(cs..ce)
+        })
+        .collect()
+}
+
 fn split_sections(markdown: &str) -> (Cow<'_, str>, Vec<SectionBlock<'_>>) {
-    let mut headings = heading_boundaries(markdown).peekable();
+    let (boundaries, comments) = heading_boundaries_with_comments(markdown);
+    let mut headings = boundaries.into_iter().peekable();
     let preamble_end = headings
         .peek()
         .map_or(markdown.len(), |heading| heading.start);
@@ -5116,18 +5357,26 @@ fn split_sections(markdown: &str) -> (Cow<'_, str>, Vec<SectionBlock<'_>>) {
         } else {
             heading.source
         };
+        let local_comments = slice_comment_ranges(&comments, heading.end, end);
         sections.push(SectionBlock {
             heading: display,
             level: heading.level,
-            body: section_text(&markdown[heading.end..end], heading.comment_open),
+            body: section_text_with_comments(&markdown[heading.end..end], &local_comments),
             start: heading.start,
         });
     }
-    (section_text(&markdown[..preamble_end], false), sections)
+    let pre_comments = slice_comment_ranges(&comments, 0, preamble_end);
+    (
+        section_text_with_comments(&markdown[..preamble_end], &pre_comments),
+        sections,
+    )
 }
 
-fn section_text(text: &str, comment_open: bool) -> Cow<'_, str> {
-    if !comment_open && !text.contains("<!--") && !text.contains('\r') {
+fn section_text_with_comments<'a>(
+    text: &'a str,
+    comments: &[std::ops::Range<usize>],
+) -> Cow<'a, str> {
+    if comments.is_empty() && !text.contains('\r') {
         let mut start = 0usize;
         for line in text.split('\n') {
             if !line.trim().is_empty() {
@@ -5137,8 +5386,7 @@ fn section_text(text: &str, comment_open: bool) -> Cow<'_, str> {
         }
         return Cow::Borrowed("");
     }
-    let comments = cmark::html_comment_ranges(text, comment_open);
-    let stripped = cmark::strip_ranges(text, &comments);
+    let stripped = cmark::strip_ranges(text, comments);
     let lines: Vec<&str> = stripped
         .lines()
         .skip_while(|l| l.trim().is_empty())
@@ -5153,15 +5401,20 @@ pub(crate) struct HeadingBoundary<'a> {
     pub label: Cow<'a, str>,
     source: Cow<'a, str>,
     setext: bool,
-    comment_open: bool,
 }
 
 pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = HeadingBoundary<'_>> {
+    heading_boundaries_with_comments(markdown).0.into_iter()
+}
+
+fn heading_boundaries_with_comments(
+    markdown: &str,
+) -> (Vec<HeadingBoundary<'_>>, Vec<std::ops::Range<usize>>) {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
     let fm_end = cmark::frontmatter_end(markdown);
     let body = &markdown[fm_end..];
-    let comments = cmark::html_comment_ranges(markdown, false);
+    let comments = cmark::html_comment_ranges(markdown);
     let bytes = markdown.as_bytes();
     let mut out: Vec<HeadingBoundary<'_>> = Vec::new();
     let mut container_depth = 0usize;
@@ -5194,13 +5447,9 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
                 }
                 let raw_no_nl = markdown[start..end].trim_end_matches(['\r', '\n']);
                 let raw_end = start + raw_no_nl.len();
-                let mut comment_open = false;
                 let mut local_comments = Vec::new();
                 let mut j = c_idx;
                 while let Some(c) = comments.get(j).filter(|c| c.start < end) {
-                    if c.end > end {
-                        comment_open = true;
-                    }
                     let cs = c.start.max(start) - start;
                     let ce = c.end.min(raw_end).saturating_sub(start);
                     if cs < ce {
@@ -5210,7 +5459,7 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
                 }
                 let has_comment = !local_comments.is_empty();
                 let visible = cmark::strip_ranges(raw_no_nl, &local_comments);
-                let lvl = cmark::heading_level_u8(level);
+                let lvl = level as u8;
                 let trimmed_block = visible.trim_start_matches(' ');
                 let is_atx = !visible.contains(['\n', '\r'])
                     && visible.len() - trimmed_block.len() <= 3
@@ -5259,13 +5508,12 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
                     label,
                     source,
                     setext,
-                    comment_open,
                 });
             }
             _ => {}
         }
     }
-    out.into_iter()
+    (out, comments)
 }
 
 fn atx_heading_label(block: &str) -> Option<(u8, &str)> {
@@ -5314,7 +5562,7 @@ fn split_subblock_ranges(
             })
             && cues >= 2;
     let code_blocks = if is_markdown {
-        cmark::code_block_ranges(body)
+        cmark::code_block_ranges_in_slice(body)
     } else {
         Vec::new()
     };
@@ -5380,19 +5628,23 @@ fn split_subblock_ranges(
     ranges
 }
 
-fn split_subblocks(body: &str, timestamps: TimestampMode, is_markdown: bool) -> Vec<String> {
+fn split_subblocks<'a>(
+    body: &'a str,
+    timestamps: TimestampMode,
+    is_markdown: bool,
+) -> Vec<Cow<'a, str>> {
     subblock_text(body, &split_subblock_ranges(body, timestamps, is_markdown))
 }
 
-fn subblock_text(body: &str, ranges: &[(usize, usize)]) -> Vec<String> {
+fn subblock_text<'a>(body: &'a str, ranges: &[(usize, usize)]) -> Vec<Cow<'a, str>> {
     ranges
         .iter()
         .map(|&(s, e)| {
             let slice = &body[s..e];
             if slice.contains('\r') {
-                slice.lines().collect::<Vec<_>>().join("\n")
+                Cow::Owned(slice.lines().collect::<Vec<_>>().join("\n"))
             } else {
-                slice.to_owned()
+                Cow::Borrowed(slice)
             }
         })
         .collect()
@@ -5537,7 +5789,10 @@ pub(super) fn scoring_terms(query: &str) -> Vec<String> {
 
 pub(crate) fn tokenize_query_terms(text: &str) -> Vec<String> {
     let mut terms = Vec::new();
-    scan_term_spans(text, true, |_, _, term| terms.push(term.to_owned()));
+    let _ = scan_term_spans(text, true, |_, _, term| {
+        terms.push(term.to_owned());
+        ControlFlow::Continue(())
+    });
     terms
 }
 
@@ -5548,8 +5803,18 @@ pub(crate) fn tokenize_terms(text: &str) -> Vec<String> {
     terms
 }
 
-pub(crate) fn for_each_term_span(text: &str, emit: impl FnMut(usize, usize, &str)) {
-    scan_term_spans(text, false, emit);
+pub(crate) fn for_each_term_span(text: &str, mut emit: impl FnMut(usize, usize, &str)) {
+    let _ = scan_term_spans(text, false, |s, e, term| {
+        emit(s, e, term);
+        ControlFlow::Continue(())
+    });
+}
+
+fn try_for_each_term_span(
+    text: &str,
+    emit: impl FnMut(usize, usize, &str) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    scan_term_spans(text, false, emit)
 }
 
 fn emit_lowercased(
@@ -5557,24 +5822,21 @@ fn emit_lowercased(
     end: usize,
     slice: &str,
     lower_buf: &mut String,
-    emit: &mut impl FnMut(usize, usize, &str),
-) {
+    emit: &mut impl FnMut(usize, usize, &str) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     if slice.is_ascii() {
         if !slice.bytes().any(|b| b.is_ascii_uppercase()) {
-            emit(start, end, slice);
-            return;
+            return emit(start, end, slice);
         }
         lower_buf.clear();
         lower_buf.reserve(slice.len());
         for b in slice.bytes() {
             lower_buf.push(b.to_ascii_lowercase() as char);
         }
-        emit(start, end, lower_buf.as_str());
-        return;
+        return emit(start, end, lower_buf.as_str());
     }
     if !slice.chars().any(char::is_uppercase) {
-        emit(start, end, slice);
-        return;
+        return emit(start, end, slice);
     }
     lower_buf.clear();
     lower_buf.reserve(slice.len());
@@ -5583,10 +5845,14 @@ fn emit_lowercased(
             lower_buf.push(lc);
         }
     }
-    emit(start, end, lower_buf.as_str());
+    emit(start, end, lower_buf.as_str())
 }
 
-fn scan_term_spans(text: &str, query: bool, mut emit: impl FnMut(usize, usize, &str)) {
+fn scan_term_spans(
+    text: &str,
+    query: bool,
+    mut emit: impl FnMut(usize, usize, &str) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let mut lower_buf = String::new();
     // Canonical dates participate in ranking only. Preserve original byte
     // spans for snippets and keep --find and quoted literals exact.
@@ -5603,12 +5869,12 @@ fn scan_term_spans(text: &str, query: bool, mut emit: impl FnMut(usize, usize, &
                 query,
                 &mut lower_buf,
                 &mut emit,
-            );
-            emit(span.start, span.end, &key);
+            )?;
+            emit(span.start, span.end, &key)?;
             offset = span.end;
         }
     }
-    scan_words(&text[offset..], offset, query, &mut lower_buf, &mut emit);
+    scan_words(&text[offset..], offset, query, &mut lower_buf, &mut emit)
 }
 
 fn scan_words(
@@ -5616,19 +5882,44 @@ fn scan_words(
     offset: usize,
     query: bool,
     lower_buf: &mut String,
-    emit: &mut impl FnMut(usize, usize, &str),
-) {
+    emit: &mut impl FnMut(usize, usize, &str) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let mut start = None;
-    for (index, ch) in text.char_indices() {
-        if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '+' | '=') {
-            start.get_or_insert(index);
-        } else if let Some(begin) = start.take() {
-            emit_identifier_tokens(&text[begin..index], offset + begin, query, lower_buf, emit);
+    if text.is_ascii() {
+        for (index, &b) in text.as_bytes().iter().enumerate() {
+            if b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'-' | b'.' | b':' | b'/' | b'+' | b'=')
+            {
+                start.get_or_insert(index);
+            } else if let Some(begin) = start.take() {
+                emit_identifier_tokens(
+                    &text[begin..index],
+                    offset + begin,
+                    query,
+                    lower_buf,
+                    emit,
+                )?;
+            }
+        }
+    } else {
+        for (index, ch) in text.char_indices() {
+            if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '+' | '=') {
+                start.get_or_insert(index);
+            } else if let Some(begin) = start.take() {
+                emit_identifier_tokens(
+                    &text[begin..index],
+                    offset + begin,
+                    query,
+                    lower_buf,
+                    emit,
+                )?;
+            }
         }
     }
     if let Some(begin) = start {
-        emit_identifier_tokens(&text[begin..], offset + begin, query, lower_buf, emit);
+        emit_identifier_tokens(&text[begin..], offset + begin, query, lower_buf, emit)?;
     }
+    ControlFlow::Continue(())
 }
 
 fn emit_identifier_tokens(
@@ -5636,8 +5927,8 @@ fn emit_identifier_tokens(
     offset: usize,
     query: bool,
     lower_buf: &mut String,
-    emit: &mut impl FnMut(usize, usize, &str),
-) {
+    emit: &mut impl FnMut(usize, usize, &str) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let leading = raw.trim_start_matches(|ch: char| !ch.is_alphanumeric());
     // Retain the dot in hidden filenames, including "./.config" paths.
     let prefix = raw.len() - leading.len();
@@ -5648,7 +5939,7 @@ fn emit_identifier_tokens(
     };
     let identifier = leading.trim_end_matches(|ch: char| !ch.is_alphanumeric());
     if identifier.is_empty() {
-        return;
+        return ControlFlow::Continue(());
     }
     let offset = offset + raw.len() - leading.len();
     if !query || !identifier.chars().all(is_unsegmented_script) {
@@ -5658,13 +5949,13 @@ fn emit_identifier_tokens(
             identifier,
             lower_buf,
             emit,
-        );
+        )?;
     }
 
     // A version is one anchor. Giving v3.1 partial credit for v3.2 would
     // put a known different edition ahead of a link with no edition label.
     if identifier.contains('.') && numbered_version(identifier) {
-        return;
+        return ControlFlow::Continue(());
     }
     // Keep dotted components intact even when all of their numeric parts
     // are too short to index independently.
@@ -5672,7 +5963,7 @@ fn emit_identifier_tokens(
         let mut start = offset;
         for component in identifier.split(['/', '=', ':']) {
             if component.contains('.') && component.chars().any(char::is_alphanumeric) {
-                emit_lowercased(start, start + component.len(), component, lower_buf, emit);
+                emit_lowercased(start, start + component.len(), component, lower_buf, emit)?;
             }
             start += component.len() + 1;
         }
@@ -5690,13 +5981,13 @@ fn emit_identifier_tokens(
                 segment,
                 lower_buf,
                 emit,
-            );
+            )?;
         }
         let mut start = 0;
         let mut previous = None;
         for (index, ch) in segment.char_indices() {
             if ch.is_uppercase() && previous.is_some_and(char::is_lowercase) {
-                emit_word_part(segment, start, index, segment_start, query, lower_buf, emit);
+                emit_word_part(segment, start, index, segment_start, query, lower_buf, emit)?;
                 start = index;
             }
             previous = Some(ch);
@@ -5709,9 +6000,10 @@ fn emit_identifier_tokens(
             query,
             lower_buf,
             emit,
-        );
+        )?;
         segment_start += segment.len() + 1;
     }
+    ControlFlow::Continue(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5722,18 +6014,18 @@ fn emit_word_part(
     offset: usize,
     query: bool,
     lower_buf: &mut String,
-    emit: &mut impl FnMut(usize, usize, &str),
-) {
+    emit: &mut impl FnMut(usize, usize, &str) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let part = &segment[start..end];
     if part.len() >= 2
         && part.len() < segment.len()
         && (!query || !part.chars().all(is_unsegmented_script))
     {
-        emit_lowercased(offset + start, offset + end, part, lower_buf, emit);
+        emit_lowercased(offset + start, offset + end, part, lower_buf, emit)?;
     }
 
     if part.is_ascii() {
-        return;
+        return ControlFlow::Continue(());
     }
     let mut chars = part.char_indices().peekable();
     while let Some((run_start, ch)) = chars.next() {
@@ -5749,7 +6041,7 @@ fn emit_word_part(
         let run_offset = offset + start + run_start;
         if !unsegmented {
             if run.len() != part.len() {
-                emit_lowercased(run_offset, run_offset + run.len(), run, lower_buf, emit);
+                emit_lowercased(run_offset, run_offset + run.len(), run, lower_buf, emit)?;
             }
             continue;
         }
@@ -5757,30 +6049,31 @@ fn emit_word_part(
             if run.chars().take(MAX_UNSEGMENTED_TERM_CHARS + 1).count()
                 <= MAX_UNSEGMENTED_TERM_CHARS
             {
-                emit(run_offset, run_offset + run.len(), run);
+                emit(run_offset, run_offset + run.len(), run)?;
             } else {
                 let mut indices = run.char_indices();
                 let mut previous = indices.next().unwrap().0;
                 for (index, ch) in indices {
                     let end = index + ch.len_utf8();
-                    emit(run_offset + previous, run_offset + end, &run[previous..end]);
+                    emit(run_offset + previous, run_offset + end, &run[previous..end])?;
                     previous = index;
                 }
             }
             continue;
         }
         if run.len() != part.len() {
-            emit(run_offset, run_offset + run.len(), run);
+            emit(run_offset, run_offset + run.len(), run)?;
         }
         for (index, _) in run.char_indices() {
             for (relative, ch) in run[index..].char_indices().take(MAX_UNSEGMENTED_TERM_CHARS) {
                 let end = index + relative + ch.len_utf8();
                 if end - index < run.len() {
-                    emit(run_offset + index, run_offset + end, &run[index..end]);
+                    emit(run_offset + index, run_offset + end, &run[index..end])?;
                 }
             }
         }
     }
+    ControlFlow::Continue(())
 }
 
 fn is_unsegmented_script(ch: char) -> bool {
@@ -5896,6 +6189,7 @@ fn bare_version_in_a_query_matches_only_its_own_label() {
 
 const HEADING_BOOST: f64 = 1.6;
 
+#[cfg(test)]
 fn bm25_block_scores(blocks: &[String], query_terms: &[String]) -> Vec<f64> {
     let index = QueryTermIndex::new(query_terms);
     bm25_scores_with_terms(blocks.iter().map(|s| ("", s.as_str())), &index, false).0
@@ -6114,11 +6408,12 @@ fn focus_windows_oversized_code_between_prose_and_headings() {
     }
     let code = "~~~\nvery long previous line\nneedle\n~~~";
     let terms = tokenize_query_terms("needle");
+    let index = QueryTermIndex::new(&terms);
     assert_eq!(
-        focus_code(code, "needle", &terms, 21).as_deref(),
+        focus_code(code, "needle", &index, 21).as_deref(),
         Some("~~~\n// ...\nneedle\n~~~")
     );
-    assert!(focus_code(code, "needle", &terms, 20).is_none());
+    assert!(focus_code(code, "needle", &index, 20).is_none());
 }
 
 #[test]
@@ -8058,7 +8353,7 @@ fn find_round2_linear_pathologies_and_unicode_cursor() {
 
     // Multiline spans still track exact single-line cache boundaries.
     let multi = "aa\nbb\ncc\ndd";
-    let mut scanner = LineBoundsScanner::new(multi);
+    let mut scanner = LineBoundsScanner::new(multi, true);
     assert_eq!(scanner.bounds_for((1, 4)), (0, 5)); // spans "a\nb" -> lines 0..1
     assert_eq!(scanner.bounds_for((4, 5)), (3, 5)); // second "b" on line 1 (O(1) cache hit)
     assert_eq!(scanner.bounds_for((6, 8)), (6, 8)); // "cc" on line 2
@@ -8559,8 +8854,9 @@ fn round4_linear_comments_nested_brackets_indented_code_and_raw_target_priority(
 
     // 1. O(N) inline comment scanning with trailing or interleaved backticks.
     let many_comments = format!("Title\n\n{} tail `code`", "a<!--x-->".repeat(20_000));
+    let many_ranges = cmark::html_comment_ranges(&many_comments);
     let t0 = Instant::now();
-    let stripped = section_text(&many_comments, false);
+    let stripped = section_text_with_comments(&many_comments, &many_ranges);
     assert!(
         t0.elapsed() < Duration::from_secs(2),
         "many_comments took {:?}",
@@ -8569,8 +8865,9 @@ fn round4_linear_comments_nested_brackets_indented_code_and_raw_target_priority(
     assert!(stripped.ends_with(" tail `code`"));
 
     let interleaved = format!("Title\n\n{}", "word<!-- ref -->`code` ".repeat(2_000));
+    let interleaved_ranges = cmark::html_comment_ranges(&interleaved);
     let t1 = Instant::now();
-    let stripped_inter = section_text(&interleaved, false);
+    let stripped_inter = section_text_with_comments(&interleaved, &interleaved_ranges);
     assert!(
         t1.elapsed() < Duration::from_secs(2),
         "interleaved took {:?}",
@@ -10303,4 +10600,126 @@ A missing record returns ownership to the caller.";
             .contains(r"archive\_tag"),
         "{text}"
     );
+}
+
+#[test]
+fn pass4_comment_frontmatter_leaks_wide_backticks_and_tokenizer_parity() {
+    use std::time::{Duration, Instant};
+
+    // 1. Section body starting with `---\nVersion: 2\n<!-- hidden -->\n---` must strip comment.
+    let md_hr = "## Startup\n\n---\nVersion: 2\n<!-- hidden -->\n---";
+    let (_, secs_hr) = split_sections(md_hr);
+    assert_eq!(secs_hr.len(), 1);
+    assert!(
+        !secs_hr[0].body.contains("hidden"),
+        "hidden comment leaked: {:?}",
+        secs_hr[0].body
+    );
+    assert!(
+        secs_hr[0].body.contains("Version: 2"),
+        "{:?}",
+        secs_hr[0].body
+    );
+
+    // 2. Comment spanning heading into fake frontmatter block must be stripped completely.
+    let md_span = "## Topic <!--\n---\nkey: concealed\n---\n-->\n\nVisible prose.";
+    let (_, secs_span) = split_sections(md_span);
+    assert_eq!(secs_span.len(), 1);
+    assert!(
+        !secs_span[0].body.contains("concealed"),
+        "concealed comment leaked: {:?}",
+        secs_span[0].body
+    );
+    assert!(
+        secs_span[0].body.contains("Visible prose."),
+        "{:?}",
+        secs_span[0].body
+    );
+
+    // 3. Wide line with inline backticks and many hits stays linear.
+    let wide = format!("{} `note`", "x ".repeat(25_000));
+    let t0 = Instant::now();
+    let res = apply_find(
+        &wide,
+        "x",
+        super::ExtractionScope::Clean,
+        true,
+        Some(512),
+        false,
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "wide backtick find took {:?}",
+        t0.elapsed()
+    );
+    assert!(res.result.total_matches >= 25_000);
+
+    // 4. Huge parent heading with many matching children normalizes parent once.
+    let mut big_doc = format!("## {}\n", "ParentWord ".repeat(300));
+    for i in 0..40 {
+        big_doc.push_str(&format!("\n### Child {i}\n\nmatch_token here\n"));
+    }
+    let out = apply_find(
+        &big_doc,
+        "match_token",
+        super::ExtractionScope::Clean,
+        true,
+        Some(512),
+        false,
+    );
+    assert_eq!(out.result.total_matches, 40);
+    assert!(out.result.matches.iter().all(|m| m
+        .section
+        .as_deref()
+        .is_some_and(|s| s.contains("ParentWord"))));
+
+    // 5. Differential test: ASCII fast path in `scan_words` matches Unicode `char_indices` path.
+    let samples = [
+        "hello world foo_bar baz-qux camelCase HTTPServer",
+        "don't can't user@example.com https://a.b/c?x=1&y=2",
+        "v1.2.3 ./.config .hidden 2024-05-06 --flag=val a::b/c+d",
+        "UPPER lower MiXeD 123 4567890 ___ --- ... :::",
+        "日本語とEnglishの混在 café résumé naïve",
+    ];
+    let reference_scan_words = |text: &str, query: bool| -> Vec<(usize, usize, String)> {
+        let mut out = Vec::new();
+        let mut lower_buf = String::new();
+        let mut emit = |s: usize, e: usize, term: &str| {
+            out.push((s, e, term.to_owned()));
+            ControlFlow::Continue(())
+        };
+        let mut start = None;
+        for (index, ch) in text.char_indices() {
+            if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '+' | '=') {
+                start.get_or_insert(index);
+            } else if let Some(begin) = start.take() {
+                let _ = emit_identifier_tokens(
+                    &text[begin..index],
+                    begin,
+                    query,
+                    &mut lower_buf,
+                    &mut emit,
+                );
+            }
+        }
+        if let Some(begin) = start {
+            let _ = emit_identifier_tokens(&text[begin..], begin, query, &mut lower_buf, &mut emit);
+        }
+        out
+    };
+    for sample in samples {
+        for query in [false, true] {
+            let mut fast = Vec::new();
+            let mut lower_buf = String::new();
+            let _ = scan_words(sample, 0, query, &mut lower_buf, &mut |s, e, t| {
+                fast.push((s, e, t.to_owned()));
+                ControlFlow::Continue(())
+            });
+            assert_eq!(
+                fast,
+                reference_scan_words(sample, query),
+                "sample={sample:?} query={query}"
+            );
+        }
+    }
 }

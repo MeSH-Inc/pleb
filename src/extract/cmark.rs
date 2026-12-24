@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use pulldown_cmark::{
-    BrokenLink, CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+    BrokenLink, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd,
 };
 
 use super::native_markdown::{normalize_ref_label, parse_leading_frontmatter};
@@ -84,12 +84,16 @@ pub(super) fn walk_events(
     on_item: &mut dyn FnMut(WalkItem<'_>),
 ) {
     let valid_def = |src: &str, label: &str, dest: &str, has_title: bool, span: Range<usize>| {
-        !label.trim_start().starts_with('^')
-            && !(skip_bare && is_bare_ref_def(src, dest, has_title, span))
+        if skip_bare {
+            !is_ignored_ref_def(src, label, dest, has_title, span)
+        } else {
+            !label.trim_start().starts_with('^')
+        }
     };
     let parser =
         Parser::new_with_broken_link_callback(body, options(), Some(RefLinkCb(extra_refs, None)));
     let mut max_cost = 0usize;
+    let mut first_batch: Vec<(String, Range<usize>)> = Vec::new();
     for (label, def) in parser.reference_definitions().iter() {
         on_item(WalkItem::Def(
             label,
@@ -105,6 +109,7 @@ pub(super) fn walk_events(
             def.span.clone(),
         ) {
             max_cost = max_cost.max(def.dest.len() + def.title.as_deref().map_or(0, str::len));
+            first_batch.push((normalize_ref_label(label), def.span.clone()));
         }
     }
     if (body.len() / 3).saturating_mul(max_cost) < body.len().max(100_000) {
@@ -116,35 +121,40 @@ pub(super) fn walk_events(
     drop(parser);
     let mut bytes = body.as_bytes().to_vec();
     let mut masked = HashSet::new();
-    for pass in 0..4 {
-        let Ok(cur) = std::str::from_utf8(&bytes) else {
-            return;
+    let mask_batch =
+        |batch: Vec<(String, Range<usize>)>, bytes: &mut [u8], masked: &mut HashSet<String>| {
+            for (norm, span) in batch {
+                masked.insert(norm);
+                bytes[span]
+                    .iter_mut()
+                    .filter(|b| !matches!(**b, b'\r' | b'\n'))
+                    .for_each(|b| *b = b' ');
+            }
         };
-        let batch: Vec<(String, Range<usize>)> = Parser::new_ext(cur, options())
-            .reference_definitions()
-            .iter()
-            .filter(|(l, d)| valid_def(cur, l, &d.dest, d.title.is_some(), d.span.clone()))
-            .map(|(l, d)| {
-                if pass > 0 {
+    if !first_batch.is_empty() {
+        mask_batch(first_batch, &mut bytes, &mut masked);
+        for _ in 1..4 {
+            let Ok(cur) = std::str::from_utf8(&bytes) else {
+                return;
+            };
+            let batch: Vec<(String, Range<usize>)> = Parser::new_ext(cur, options())
+                .reference_definitions()
+                .iter()
+                .filter(|(l, d)| valid_def(cur, l, &d.dest, d.title.is_some(), d.span.clone()))
+                .map(|(l, d)| {
                     on_item(WalkItem::Def(
                         l,
                         &d.dest,
                         d.title.as_deref(),
                         d.span.clone(),
                     ));
-                }
-                (normalize_ref_label(l), d.span.clone())
-            })
-            .collect();
-        if batch.is_empty() {
-            break;
-        }
-        for (norm, span) in batch {
-            masked.insert(norm);
-            bytes[span]
-                .iter_mut()
-                .filter(|b| !matches!(**b, b'\r' | b'\n'))
-                .for_each(|b| *b = b' ');
+                    (normalize_ref_label(l), d.span.clone())
+                })
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            mask_batch(batch, &mut bytes, &mut masked);
         }
     }
     if let Ok(scratch) = std::str::from_utf8(&bytes) {
@@ -249,7 +259,22 @@ pub(super) fn line_end_after(s: &str, pos: usize, limit: usize) -> usize {
 }
 
 pub(super) fn code_block_ranges(md: &str) -> Vec<CodeBlockSpan> {
-    let fm_end = frontmatter_end(md);
+    code_block_ranges_inner(md, true)
+}
+
+pub(super) fn code_block_ranges_in_slice(md: &str) -> Vec<CodeBlockSpan> {
+    code_block_ranges_inner(md, false)
+}
+
+fn code_block_ranges_inner(md: &str, allow_frontmatter: bool) -> Vec<CodeBlockSpan> {
+    if !md.contains("```") && !md.contains("~~~") && !md.contains("    ") && !md.contains('\t') {
+        return Vec::new();
+    }
+    let fm_end = if allow_frontmatter {
+        frontmatter_end(md)
+    } else {
+        0
+    };
     let mut out = Vec::new();
     let mut active: Option<(Range<usize>, CodeBlockKind<'_>, usize)> = None;
     for (ev, range) in Parser::new_ext(&md[fm_end..], options()).into_offset_iter() {
@@ -387,8 +412,8 @@ pub(super) fn inline_code_spans(md: &str) -> Vec<InlineCodeSpan> {
 }
 
 /// Find `<!-- ... -->` comment byte spans in `md` outside code blocks and inline code spans.
-pub(super) fn html_comment_ranges(md: &str, starts_inside_comment: bool) -> Vec<Range<usize>> {
-    if !starts_inside_comment && !md.contains("<!--") {
+pub(super) fn html_comment_ranges(md: &str) -> Vec<Range<usize>> {
+    if !md.contains("<!--") {
         return Vec::new();
     }
     let fm_end = frontmatter_end(md);
@@ -408,11 +433,6 @@ pub(super) fn html_comment_ranges(md: &str, starts_inside_comment: bool) -> Vec<
     }
     let mut comments = Vec::new();
     let (mut pos, mut p_idx) = (fm_end, 0usize);
-    if starts_inside_comment {
-        let end = md[pos..].find("-->").map_or(md.len(), |n| pos + n + 3);
-        comments.push(pos..end);
-        pos = end;
-    }
     while let Some(rel) = md[pos..].find("<!--") {
         let open = pos + rel;
         while p_idx < protected.len() && protected[p_idx].end <= open {
@@ -628,42 +648,99 @@ fn emit_unmasked(
     visible
 }
 
-pub(super) fn heading_level_u8(level: HeadingLevel) -> u8 {
-    level as u8
-}
-
 pub(super) fn visit_inline_destinations(
     md: &str,
     include_images: bool,
     mut visit: impl FnMut(&str, &str),
 ) {
+    struct DestFrame {
+        emit: bool,
+        dest: String,
+        label_start: usize,
+        last_inner_end: usize,
+        end: usize,
+    }
     let body = &md[frontmatter_end(md)..];
-    let mut stack: Vec<Option<(bool, String, Range<usize>)>> = Vec::new();
+    let bytes = body.as_bytes();
+    let mut stack: Vec<DestFrame> = Vec::new();
+    let bump = |end: usize, stack: &mut [DestFrame]| {
+        if let Some(top) = stack.last_mut() {
+            top.last_inner_end = top.last_inner_end.max(end);
+        }
+    };
     for (ev, range) in Parser::new_ext(body, options()).into_offset_iter() {
         match ev {
+            Event::Start(Tag::Link {
+                link_type: LinkType::Autolink | LinkType::Email,
+                ..
+            }) => {
+                bump(range.end, &mut stack);
+                stack.push(DestFrame {
+                    emit: false,
+                    dest: String::new(),
+                    label_start: range.start,
+                    last_inner_end: range.end,
+                    end: range.end,
+                });
+            }
             Event::Start(Tag::Link {
                 link_type,
                 dest_url,
                 ..
-            }) => stack.push(
-                (link_type == LinkType::Inline).then(|| (false, dest_url.into_string(), range)),
-            ),
+            }) => {
+                let label_start = (range.start + 1).min(range.end);
+                stack.push(DestFrame {
+                    emit: link_type == LinkType::Inline,
+                    dest: if link_type == LinkType::Inline {
+                        dest_url.into_string()
+                    } else {
+                        String::new()
+                    },
+                    label_start,
+                    last_inner_end: label_start,
+                    end: range.end,
+                });
+            }
             Event::Start(Tag::Image {
                 link_type,
                 dest_url,
                 ..
-            }) => stack.push(
-                (include_images && link_type == LinkType::Inline)
-                    .then(|| (true, dest_url.into_string(), range)),
-            ),
+            }) => {
+                let is_img = bytes.get(range.start..range.start + 2) == Some(b"![");
+                let label_start = (range.start + 1 + usize::from(is_img)).min(range.end);
+                let emit = include_images && link_type == LinkType::Inline;
+                stack.push(DestFrame {
+                    emit,
+                    dest: if emit {
+                        dest_url.into_string()
+                    } else {
+                        String::new()
+                    },
+                    label_start,
+                    last_inner_end: label_start,
+                    end: range.end,
+                });
+            }
             Event::End(TagEnd::Link | TagEnd::Image) => {
-                if let Some(Some((is_img, dest, r))) = stack.pop() {
-                    let label = body
-                        .get(r.start + 1 + usize::from(is_img)..r.end)
-                        .and_then(|s| s.rsplit_once("]("))
-                        .map_or("", |(l, _)| l);
-                    visit(label, &dest);
+                if let Some(frame) = stack.pop() {
+                    if frame.emit {
+                        let label = body
+                            .get(frame.last_inner_end..frame.end)
+                            .and_then(|s| s.find(']'))
+                            .and_then(|rel| body.get(frame.label_start..frame.last_inner_end + rel))
+                            .unwrap_or("");
+                        visit(label, &frame.dest);
+                    }
+                    bump(frame.end, &mut stack);
                 }
+            }
+            Event::Text(_)
+            | Event::Code(_)
+            | Event::InlineHtml(_)
+            | Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
+                bump(range.end, &mut stack);
             }
             _ => {}
         }
@@ -718,6 +795,16 @@ mod tests {
             with_imgs.push((l.to_string(), u.to_string()))
         });
         assert_eq!(with_imgs.len(), 2);
+
+        let titled = r#"[Guide](/path "a](b")"#;
+        let mut titled_links = Vec::new();
+        visit_inline_destinations(titled, false, |l, u| {
+            titled_links.push((l.to_string(), u.to_string()))
+        });
+        assert_eq!(
+            titled_links,
+            vec![("Guide".to_string(), "/path".to_string())]
+        );
     }
 
     #[test]

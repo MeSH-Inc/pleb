@@ -84,6 +84,7 @@ pub struct DocumentMetadata {
 /// link discovery, and pruned extraction.
 pub struct ParsedHtml {
     doc: Html,
+    tree_rewritten: bool,
     text_metrics_cache: OnceLock<DomTextMetrics>,
 }
 
@@ -151,16 +152,28 @@ fn inherited_priority(node: NodeRef<'_>, tag: &Element, parent: LinkPriority) ->
 impl ParsedHtml {
     pub fn parse(html: &str) -> Self {
         let mut doc = Html::parse_document(html);
+        let mut tree_rewritten = false;
         if contains_ascii_ci(html.as_bytes(), b"shadowrootmode") {
             unwrap_declarative_shadow_dom(&mut doc);
+            tree_rewritten = true;
         }
         if html.contains("$RC(") || html.contains("$RS(") {
             resolve_react_streaming_ssr(&mut doc);
+            tree_rewritten = true;
         }
         Self {
             doc,
+            tree_rewritten,
             text_metrics_cache: OnceLock::new(),
         }
+    }
+
+    pub(super) fn tree_rewritten(&self) -> bool {
+        self.tree_rewritten
+    }
+
+    pub(super) fn html(&self) -> &Html {
+        &self.doc
     }
 
     pub(super) fn opening_masthead(&self) -> Option<String> {

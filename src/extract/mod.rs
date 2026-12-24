@@ -1271,6 +1271,9 @@ fn extract_document_parsed_inner(
     }
 
     let doc = parsed.unwrap_or_else(|| ParsedHtml::parse(body));
+    let precomputed_elsewhere = find
+        .filter(|_| !doc.tree_rewritten())
+        .map(|terms| find::terms_in_html(terms, doc.html()));
     let strip_concealed = strips_concealed_unicode(options);
     let (mut title, meta, effective_base) = doc.extract_head_and_metadata(page_url);
     if strip_concealed {
@@ -1336,10 +1339,21 @@ fn extract_document_parsed_inner(
             (raw_content, resources, ui_gates, gate_notes)
         }
     };
-    let find_elsewhere = find.map_or_else(Vec::new, |terms| {
-        let is_markdown = options.format == OutputFormat::Markdown;
-        find::terms_elsewhere(terms, &raw_content, body, is_markdown)
-    });
+    let find_elsewhere = match (find, precomputed_elsewhere) {
+        (Some(_), Some(mut hits)) => {
+            if !hits.is_empty() {
+                let is_markdown = options.format == OutputFormat::Markdown;
+                let search = focus::SearchText::new(&raw_content, is_markdown, None);
+                hits.retain(|term| !search.has_match(term));
+            }
+            hits
+        }
+        (Some(terms), None) => {
+            let is_markdown = options.format == OutputFormat::Markdown;
+            find::terms_elsewhere(terms, &raw_content, body, is_markdown)
+        }
+        (None, _) => Vec::new(),
+    };
     let warning = if meta.is_paid_content
         && options.format != OutputFormat::Html
         && looks_paywall_truncated(&raw_content)
