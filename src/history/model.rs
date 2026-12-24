@@ -627,7 +627,7 @@ pub struct EvidenceReceipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryPayload {
-    Fetch(FetchReceipt),
+    Fetch(Box<FetchReceipt>),
     Search(SearchReceipt),
     Crawl(CrawlReceipt),
     Map(MapReceipt),
