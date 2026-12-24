@@ -62,7 +62,7 @@ pleb auth budget
 pleb status
 ```
 
-Also built in: offline extraction from files or stdin (`pleb extract`), durable verifiable snapshots (`pleb evidence`), batch JSONL streaming (`pleb fetch - --jsonl`), and offline Draft 2020-12 JSON schemas (`pleb schema [operation]`). See [Command Reference](README-FULL.md#command-reference).
+Also built in: offline extraction from files or stdin (`pleb extract`), durable verifiable snapshots (`pleb evidence`), opt-in local acquisition history (`pleb history`, `off` by default), batch JSONL streaming (`pleb fetch - --jsonl`), and offline Draft 2020-12 JSON schemas (`pleb schema [operation]`). See [Command Reference](README-FULL.md#command-reference).
 
 ## Benchmarks and Boundaries
 

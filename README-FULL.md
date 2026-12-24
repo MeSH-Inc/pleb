@@ -573,6 +573,27 @@ Declarations live in `<state_dir>/search-budgets.json`, which `pleb session clea
 
 `pleb` maintains a local, zero-telemetry daily usage ledger under `<state_dir>/stats/` (`0o700` directory, `0o600` files) using a shared-lock append journal (`journal.jsonl`) that compacts lazily into monthly daily-rollup files (`YYYY-MM.json`). Aggregate rollups never store URLs, hostnames, search queries, or credentials, survive `pleb session clear`, and are never written during authenticated `--storage-state` / `--cookie-header` runs. Unauthenticated failures are also captured in a bounded, redacted ring buffer (`failures.jsonl`, max 200 entries; query/fragment/userinfo stripped by default, origin-only with `--failure-log host`, or disabled with `--failure-log off` / `PLEB_FAILURE_LOG=off`) that `pleb session clear` wipes (docs/54).
 
+### Opt-In Acquisition History (`pleb history`)
+
+`pleb history` is an **opt-in** (`off` by default), local, zero-telemetry acquisition receipt store under `<state_dir>/history/` (`0o700` dir, `0o600` segmented JSONL files, `docs/70-opt-in-research-history.md`). It records structured acquisition and routing provenance—not raw page bodies (those belong in `pleb evidence`)—and never touches `<state_dir>/history/` during authenticated (`--storage-state` / `--cookie-header`), passive CDP (`--no-navigate`), `pleb doctor --live`, or `--no-history` runs. Cookie-reused (`transport_used_cookies`) and navigated-CDP fetches degrade automatically to origin-only receipts.
+
+```bash
+pleb history config --mode metadata
+pleb history config --mode rich --retention-days 90 --max-mb 64 --exclude-domain corp.example.com
+pleb history
+pleb history list --since 7d --op fetch --domain docs.rs --limit 25
+pleb history search '"rate limit" retry' --since 30d --json
+pleb history show h_00000000000_000000000000000000000000
+pleb history timeline https://docs.rs/tokio/latest/tokio/
+pleb history promote h_00000000000_000000000000000000000000 audit
+pleb history export --since 7d --format md
+pleb history delete --domain corp.example.com
+pleb history prune --before 30d
+pleb history clear
+```
+
+`pleb history` survives `pleb session clear` (pass `pleb session clear --include-history` to wipe segments alongside caches). `pleb schema history` prints the CLI-only Draft 2020-12 JSON schemas without modifying the frozen 7-tool MCP catalog.
+
 ```bash
 pleb stats
 pleb stats --since 7d --daily
@@ -760,7 +781,7 @@ Use the citation from the capture receipt in the read call. Run `pleb schema evi
 
 ### Network Flags
 
-`fetch`, `search`, `crawl`, `map`, `mcp`, `daemon run`, `status`, and `doctor` accept these flags after the subcommand name, as in `pleb fetch --no-daemon <url>`; other subcommands reject them. Environment variables apply wherever the flag does.
+`fetch`, `search`, `crawl`, `map`, `mcp`, `daemon run`, `status`, `doctor`, and `history promote` accept these flags after the subcommand name, as in `pleb fetch --no-daemon <url>`; other subcommands reject them. Environment variables apply wherever the flag does.
 
 <!-- pleb:reference network -->
 | Flag | Environment variable | Type | Default | Description |
@@ -850,6 +871,7 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--stage-resources` | `stage_resources` | list of string | — | Stage assets. Copy IDs from the page's resource manifest or cue; small text resources are inlined. |
 | `--scroll` | `scroll` | integer `0..=20` | `0` | Scroll steps. |
 | `--wait-for-selector` | `wait_for_selector` | string | — | CSS selector to await. |
+| `--no-history` | — | boolean | — | Suppress local opt-in acquisition history recording for this invocation. |
 <!-- /pleb:reference -->
 
 - `--raw` writes response bytes without extraction or host rewrites. It rejects projection flags including `--max-bytes`, `--jsonl`, `--stage`, batch mode and output to a terminal. Use `--output PATH` for a file.
@@ -957,6 +979,7 @@ pleb search --extra-snippets "cronet http2"
 | `--focus` | `focus` | string | — | Read focus topic. Overrides the operator-stripped default focus derived from `query`. |
 | `--outline` | `outline` | boolean | — | Read hit outlines (2000 B). Fetches top public hits and returns their outlines for SHA-256-pinned section reads. |
 | `--no-links` | `no_links` | boolean | — | Omit links when reading. |
+| `--no-history` | — | boolean | — | Suppress local opt-in acquisition history recording for this invocation. |
 <!-- /pleb:reference -->
 
 `--freshness` applies the requested time filter to each provider tried under `--provider auto`, including the DuckDuckGo fallback. It leaves routing order unchanged. `--provider auto` balances configured providers and `federated` merges them with reciprocal rank fusion; `--mode` steers routing order under `auto`. `--site` strips the scheme and slashes from the domain. Extra snippets are suppressed unless `--extra-snippets` is set, even when a provider returns them. `--urls-only` prints one bare URL per line and an empty `stdout` on zero results.
@@ -997,6 +1020,7 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 | `--storage-state` | — | string | — | Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`. |
 | `--cookie-header` | — | string | — | Read a raw `Cookie:` header (`name=value; ...`) from stdin (`-` only); requires `--cookie-domain`. |
 | `--cookie-domain` | — | string | — | Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`. |
+| `--no-history` | — | boolean | — | Suppress local opt-in acquisition history recording for this invocation. |
 <!-- /pleb:reference -->
 
 `pleb map <URL>` lists URLs discovered through sitemaps and links, or JSON with `--json`.
@@ -1012,6 +1036,7 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 | `--max-attempts` | `max_attempts` | integer `1..=200` | `20` | Page attempts. |
 | `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
 | `--robots` | `robots` | `respect`, `ignore` | `respect` | robots.txt policy. |
+| `--no-history` | — | boolean | — | Suppress local opt-in acquisition history recording for this invocation. |
 <!-- /pleb:reference -->
 
 ### Daemon, Session, Status, MCP, Setup, and Skill Commands
@@ -1023,11 +1048,12 @@ pleb hook claude-websearch  # Claude Code WebSearch hook adapter (--mode redirec
 pleb doctor                 # Unified diagnostics: binary/replaced processes, harnesses/hooks, skill drift, Cronet/CEF/CDP/daemon, PDF sandbox posture, search budgets (--live runs a 1-result search probe; --json supported)
 pleb mcp                    # Run stdio JSON-RPC 2.0 MCP server (--profile full|core, --public-only; recoverable >4 MiB frames; in-place binary upgrade via execve)
 pleb status                 # Binary, build ID, Cronet, CEF, CDP, daemon, page cache, PDF sandbox, state dir, search providers (--json supported)
+pleb history                # Opt-in (`off` by default) local acquisition receipt log (`list`, `search`, `show`, `timeline`, `promote`, `export`, `delete`, `prune`, `clear`, `config`)
 pleb stats                  # Local zero-PII usage ledger (see Usage Ledger above; also `pleb stats config` and `pleb stats reset`)
 pleb daemon status          # Transport daemon status (--json supported)
 pleb daemon stop            # Stop the running transport daemon (--json supported)
 pleb daemon run             # Run daemon in foreground (auto-started on demand; accepts --daemon-idle-timeout)
-pleb session clear          # Stop daemon and clear caches/artifacts/failure log while preserving credentials, budgets, usage rollups, rules, and evidence
+pleb session clear          # Stop daemon and clear caches/artifacts/failure log while preserving credentials, budgets, usage rollups, opt-in history (`--include-history` also wipes history segments), rules, and evidence
 pleb skill print            # Emit bundled skills/pleb/SKILL.md (--json supported)
 pleb skill install          # Write bundled SKILL.md into local agent skill directories (or --dir <PATH>, --force)
 ```
@@ -1116,6 +1142,8 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_ASKPASS` | Program run by `pleb auth setup --dialog` and `pleb auth set --dialog` instead of the platform dialog; receives the prompt as its only argument and prints the secret on stdout (empty output skips). |
 | `PLEB_EXA_SEARCH_TYPE` | Exa search type: `lite` (default; $4 per 1,000 requests, index only) or `auto` ($7). See docs/39. |
 | `PLEB_FAILURE_LOG` | Overrides persisted `stats/config.json` failure-log mode: `on` (origin+path without query/fragment, default), `host` (origin only), or `off` (disabled). |
+| `PLEB_HISTORY` | Overrides persisted `history/config.json` recording mode: `off` (default), `metadata`, or `rich` (fails closed to `off` on unrecognized values). |
+| `PLEB_HISTORY_TAG` | Optional grouping slug (`^[a-z0-9][a-z0-9._-]{0,47}$`) attached to opted-in history receipts. |
 | `PLEB_NO_KEYCHAIN=1` | Disables macOS Keychain reads/writes (forces `credentials.json` under `--storage auto`; required for hermetic tests). |
 | `PLEB_CEF_RENDERER` | Explicit path to a `v6-meta` `pleb-renderer` binary (overrides `<state_dir>/cef` discovery). |
 | `PLEB_CEF_MAX_SLOTS` | Global daemon-wide CEF renderer concurrency cap (`1..=4`, default `2`), splitting the `128 MiB` aggregate disk cache across active slots. |
@@ -1144,6 +1172,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `onboarding.json` | `0o600` | **Preserved** | Search-key onboarding decline state written by `pleb auth setup --decline` |
 | `stats/YYYY-MM.json`, `stats/journal.jsonl`, `stats/config.json` | `0o700` / `0o600` | **Preserved** | Zero-PII daily usage ledger rollups and persistent stats configuration (`pleb stats reset` clears rollups) |
 | `stats/failures.jsonl` | `0o600` | Yes | Bounded (200-entry) redacted recent-failure diagnostic log (`pleb stats --failures`; opt-out via `pleb stats config --failure-log off` or `PLEB_FAILURE_LOG=off`) |
+| `history/` (`config.json`, `key.bin`, `meta.json`, `segments/`) | `0o700` / `0o600` | **Preserved** *(wipe via `--include-history`)* | Opt-in (`off` by default) segmented JSONL acquisition receipt store (`pleb history`; `pleb history clear` wipes segments) |
 | `credentials.enc`, `credentials.json` | `0o600` | **Preserved** | Encrypted Keychain-backed vault (`credentials.enc`) and file-backed credentials (`credentials.json`); `vault-key` Keychain item is also preserved |
 | `site-rules.json` | user-managed | **Preserved** | Optional local host-routing overlay merged over bundled `data/site-rules.json` |
 | `cef/` | `0o700` | **Preserved** | Default install location for `pleb-renderer.app` / `pleb-renderer` |

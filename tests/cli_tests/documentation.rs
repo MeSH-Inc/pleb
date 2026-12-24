@@ -577,6 +577,8 @@ fn subcommands_and_env_vars_are_documented() {
         "PLEB_EXA_SEARCH_TYPE",
         "PLEB_ASKPASS",
         "PLEB_FAILURE_LOG",
+        "PLEB_HISTORY",
+        "PLEB_HISTORY_TAG",
         "PLEB_NO_KEYCHAIN",
         "PLEB_CEF_RENDERER",
         "PLEB_CEF_MAX_SLOTS",
