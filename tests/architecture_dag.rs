@@ -16,17 +16,16 @@ use syn::{Attribute, Expr, ImplItem, Item, ItemUse, Path as SynPath, Stmt, Trait
 fn module_layer(module: &str) -> Option<(u8, &'static str)> {
     Some(match module {
         // Layer 0: pure foundation (zero upward imports)
-        "anchored_file" | "calendar" | "fs_private" | "http_evidence" | "log" | "politeness" => {
-            (0, "foundation")
-        }
+        "anchored_file" | "calendar" | "fs_private" | "http_evidence" | "log" | "politeness"
+        | "surface" => (0, "foundation"),
         // Layer 1: auth
         "auth" => (1, "auth"),
         // Layer 2: policy
         "policy" => (2, "policy"),
         // Layer 3: extract (+ artifacts)
         "extract" | "artifacts" => (3, "extract"),
-        // Layer 4: transport
-        "transport" => (4, "transport"),
+        // Layer 4: transport + history (pure Layer 4; zero new reverse edges)
+        "transport" | "history" => (4, "transport"),
         // Layer 5: daemon
         "daemon" => (5, "daemon"),
         // Layer 6: fetch

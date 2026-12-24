@@ -140,6 +140,8 @@ pub mod fetch;
 #[doc(hidden)]
 pub mod fs_private;
 #[doc(hidden)]
+pub mod history;
+#[doc(hidden)]
 pub mod http_evidence;
 #[doc(hidden)]
 pub mod log;
@@ -156,5 +158,7 @@ pub mod search;
 pub mod setup;
 #[doc(hidden)]
 pub mod stats;
+#[doc(hidden)]
+pub mod surface;
 #[doc(hidden)]
 pub mod transport;

@@ -50,14 +50,8 @@ pub(crate) use crate::fs_private::{
     cleanup_abandoned_atomic_temps, ensure_cache_dir_tag, remove_private_state_entry,
 };
 
-/// Surface from which a pleb operation was invoked (for local usage ledger attribution).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CallerSurface {
-    #[default]
-    Cli,
-    Mcp,
-}
+/// Surface from which a pleb operation was invoked (re-exported from Layer-0 `surface`).
+pub use crate::surface::{env_flag_enabled, parse_flag_value, CallerSurface};
 
 /// MCP tool catalog profile exposed by `pleb mcp`.
 #[derive(
@@ -200,22 +194,6 @@ impl Default for RuntimeConfig {
             allow_local_mcp_batch_for_tests: false,
         }
     }
-}
-
-/// Parses one boolean flag value from the shared `PLEB_*` vocabulary: `1`, `true`, `yes`,
-/// or `on` enable; `0`, `false`, `no`, `off`, or empty disable (trimmed, ASCII
-/// case-insensitive). Returns `None` for anything else.
-pub fn parse_flag_value(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" | "" => Some(false),
-        _ => None,
-    }
-}
-
-/// Reports whether boolean environment flag `name` is set to an enabling value.
-pub fn env_flag_enabled(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| parse_flag_value(&v) == Some(true))
 }
 
 pub fn default_state_dir() -> PathBuf {
