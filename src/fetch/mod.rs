@@ -60,6 +60,19 @@ const MAX_STAGED_ARTIFACTS: usize = 8;
 const MAX_SUBRESOURCE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Typed reason explaining why an acquired payload could not be extracted.
+pub(super) fn pdf_worker_error_reason(
+    err: crate::extract::pdf::PdfWorkerError,
+) -> UnsupportedContentReason {
+    use crate::extract::pdf::PdfWorkerError;
+    match err {
+        PdfWorkerError::Encrypted => UnsupportedContentReason::EncryptedPdf,
+        PdfWorkerError::Timeout => UnsupportedContentReason::PdfWorkerTimeout,
+        PdfWorkerError::ParseError | PdfWorkerError::WorkerFailed => {
+            UnsupportedContentReason::PdfParseError
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnsupportedContentReason {
@@ -623,7 +636,7 @@ async fn extract_offline_inner(
             extract::pdf::extract_pdf_supervised(raw_bytes, extract_opts, pdf_worker_executable)
                 .await
                 .map_err(|worker_err| {
-                    let reason = worker_err.into_unsupported_reason();
+                    let reason = pdf_worker_error_reason(worker_err);
                     OfflineExtractError::UnsupportedContent(format!(
                 "unsupported content ({reason}, application/pdf) in offline extract ({} bytes)",
                 raw_bytes.len()
@@ -2262,7 +2275,7 @@ async fn extract_and_finalize_page_with_links(
                     url: representation.final_url.clone(),
                     content_type: representation.content_type.clone(),
                     byte_count: representation.raw_bytes.len(),
-                    reason: worker_err.into_unsupported_reason(),
+                    reason: pdf_worker_error_reason(worker_err),
                 });
             }
         };

@@ -1,6 +1,7 @@
 use super::markdown::{FenceLine, FenceTracker};
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use hayro_cmap::{BfString, CMap, CMapName, CidFamily};
@@ -13,6 +14,10 @@ use hayro_syntax::xref::XRef;
 use hayro_syntax::{LoadPdfError, Pdf};
 
 const MAX_FORM_XOBJECT_DEPTH: usize = 8;
+const MAX_FORM_INVOCATIONS_PER_PAGE: usize = 4096;
+const MAX_GRAPHICS_STATE_DEPTH: usize = 256;
+const MAX_DEST_HOPS: usize = 8;
+const MAX_NAME_TREE_NODES: usize = 8192;
 const MAX_XY_CUT_DEPTH: usize = 4;
 const MAX_OUTLINE_WALK_NODES: usize = 1024;
 const MAX_NAME_TREE_DEPTH: usize = 16;
@@ -37,7 +42,7 @@ const REPAIR_MARKER_OBJECT: i32 = 2_147_483_629;
 
 /// Sentinel password guaranteed not to match empty-password encrypted PDFs so
 /// `Pdf::new_with_password` fails closed on every `/Encrypt` dictionary per Spec §5.2.
-const REJECT_ENCRYPTED_PASSWORD: &str = "\x01__pleb_reject_encrypted_pdf__";
+pub(super) const REJECT_ENCRYPTED_PASSWORD: &str = "\x01__pleb_reject_encrypted_pdf__";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PdfOpenError {
@@ -54,7 +59,6 @@ pub(super) struct OutlineNode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PdfAnnotationEntry {
-    pub(super) subtype: String,
     pub(super) author: Option<String>,
     pub(super) text: String,
 }
@@ -81,6 +85,7 @@ pub(super) struct DocumentExtras {
 pub(super) struct ReadOnlyPdf {
     pdf: Pdf,
     analysis: OnceCell<DocumentAnalysis>,
+    page_index_by_id: OnceCell<HashMap<ObjectIdentifier, usize>>,
     font_cache: RefCell<FontCache>,
     retained_page_bytes: usize,
 }
@@ -142,6 +147,7 @@ struct PageSpans {
     figure_spans: Vec<Span>,
     vertical_spans: Vec<Span>,
     suppressed_concealed: bool,
+    incomplete: bool,
     inline_image: bool,
 }
 
@@ -168,6 +174,7 @@ struct PreparedPage {
     figure_spans: Vec<Span>,
     vertical_spans: Vec<Span>,
     suppressed_concealed: bool,
+    incomplete: bool,
 }
 
 impl ReadOnlyPdf {
@@ -181,12 +188,25 @@ impl ReadOnlyPdf {
             Ok(pdf) => Ok(Self {
                 pdf,
                 analysis: OnceCell::new(),
+                page_index_by_id: OnceCell::new(),
                 font_cache: RefCell::new(FontCache::default()),
                 retained_page_bytes: MAX_RETAINED_PAGE_BYTES,
             }),
             Err(LoadPdfError::Decryption(_)) => Err(PdfOpenError::Encrypted),
             Err(LoadPdfError::Invalid) => Err(PdfOpenError::ParseError),
         }
+    }
+
+    fn page_index_map(&self) -> &HashMap<ObjectIdentifier, usize> {
+        self.page_index_by_id.get_or_init(|| {
+            let mut map = HashMap::new();
+            for (idx, page) in self.pdf.pages().iter().enumerate() {
+                if let Some(id) = page.raw().obj_id() {
+                    map.insert(id, idx);
+                }
+            }
+            map
+        })
     }
 
     pub(super) fn page_count(&self) -> usize {
@@ -203,12 +223,7 @@ impl ReadOnlyPdf {
         let outlines = catalog.get::<Dict<'_>>(b"Outlines")?;
         let first_ref = outlines.get_ref(b"First")?;
 
-        let mut page_index_by_id: HashMap<ObjectIdentifier, usize> = HashMap::new();
-        for (idx, page) in self.pdf.pages().iter().enumerate() {
-            if let Some(id) = page.raw().obj_id() {
-                page_index_by_id.insert(id, idx);
-            }
-        }
+        let page_index_by_id = self.page_index_map();
         let named_dests = collect_named_destinations(&catalog);
 
         let mut visited = HashSet::new();
@@ -219,7 +234,7 @@ impl ReadOnlyPdf {
             0,
             max_depth,
             max_items,
-            &page_index_by_id,
+            page_index_by_id,
             &named_dests,
             &mut visited,
             &mut budget,
@@ -267,6 +282,7 @@ impl ReadOnlyPdf {
             figure_spans: ex.figure_spans,
             vertical_spans: ex.vertical_spans,
             suppressed_concealed: ex.suppressed_concealed,
+            incomplete: ex.incomplete,
             inline_image: ex.inline_image,
         }
     }
@@ -286,6 +302,7 @@ impl ReadOnlyPdf {
             figure_spans: page_spans.figure_spans,
             vertical_spans: page_spans.vertical_spans,
             suppressed_concealed: page_spans.suppressed_concealed,
+            incomplete: page_spans.incomplete,
         }
     }
 
@@ -446,14 +463,14 @@ impl ReadOnlyPdf {
         markdown: bool,
     ) -> Result<(String, Option<String>), ()> {
         self.extract_page_checked(page_idx, markdown)
-            .map(|(text, title, _)| (text, title))
+            .map(|(text, title, _, _)| (text, title))
     }
 
     pub(super) fn extract_page_checked(
         &self,
         page_idx: usize,
         markdown: bool,
-    ) -> Result<(String, Option<String>, bool), ()> {
+    ) -> Result<(String, Option<String>, bool, bool), ()> {
         let page = self.pdf.pages().get(page_idx).ok_or(())?;
         let running = self.learn_margins(self.page_count());
         let analysis = self.analysis.get().expect("learned document margins");
@@ -469,6 +486,7 @@ impl ReadOnlyPdf {
             figure_spans,
             vertical_spans,
             suppressed_concealed,
+            incomplete,
         } = retained.unwrap_or_else(|| self.prepare(page, page_idx, None, running));
         if let Some(fragment) = analysis.joins.get(&page_idx) {
             if let Some(line) = layout.lines.first_mut() {
@@ -516,21 +534,17 @@ impl ReadOnlyPdf {
                 }
             }
         }
-        Ok((text, title, suppressed_concealed))
+        Ok((text, title, suppressed_concealed, incomplete))
     }
 
     pub(super) fn extract_document_extras(&self, pages_to_inspect: usize) -> DocumentExtras {
         let xref = self.pdf.xref();
         let mut extras = DocumentExtras::default();
-        let mut page_index_by_id: HashMap<ObjectIdentifier, usize> = HashMap::new();
-        for (idx, page) in self.pdf.pages().iter().take(pages_to_inspect).enumerate() {
-            if let Some(id) = page.raw().obj_id() {
-                page_index_by_id.insert(id, idx);
-            }
-        }
+        let page_index_by_id = self.page_index_map();
 
         let mut seen_widget_ids: HashSet<ObjectIdentifier> = HashSet::new();
-        let mut emitted_fields: HashSet<(Option<usize>, String, String)> = HashSet::new();
+        let mut emitted_fields: HashSet<(Option<usize>, Rc<str>, Rc<str>)> = HashSet::new();
+        let mut emitted_name_values: HashSet<(Rc<str>, Rc<str>)> = HashSet::new();
         let mut annot_budget = MAX_ANNOT_WALK_NODES;
 
         for (page_idx, page) in self.pdf.pages().iter().take(pages_to_inspect).enumerate() {
@@ -600,8 +614,14 @@ impl ReadOnlyPdf {
                         extras.has_unresolved_annotations = true;
                     }
                     if let Some(field) = field_opt {
-                        let dedup_key = (Some(page_idx), field.name.clone(), field.value.clone());
-                        if emitted_fields.insert(dedup_key) {
+                        let name_rc: Rc<str> = Rc::from(field.name.as_str());
+                        let val_rc: Rc<str> = Rc::from(field.value.as_str());
+                        if emitted_fields.insert((
+                            Some(page_idx),
+                            Rc::clone(&name_rc),
+                            Rc::clone(&val_rc),
+                        )) {
+                            emitted_name_values.insert((name_rc, val_rc));
                             extras
                                 .per_page
                                 .entry(page_idx)
@@ -634,15 +654,7 @@ impl ReadOnlyPdf {
                         .entry(page_idx)
                         .or_default()
                         .annotations
-                        .push(PdfAnnotationEntry {
-                            subtype: if subtype.is_empty() {
-                                "Annotation".to_string()
-                            } else {
-                                subtype.clone()
-                            },
-                            author,
-                            text,
-                        });
+                        .push(PdfAnnotationEntry { author, text });
                     if !is_text_markup {
                         extras.has_unresolved_annotations = true;
                     }
@@ -663,9 +675,11 @@ impl ReadOnlyPdf {
                         xref,
                         &fields,
                         0,
-                        &page_index_by_id,
+                        pages_to_inspect,
+                        page_index_by_id,
                         &seen_widget_ids,
                         &mut emitted_fields,
+                        &mut emitted_name_values,
                         &mut visited_acro,
                         &mut ancestors_acro,
                         &mut budget,
@@ -721,74 +735,59 @@ fn decode_bounded_pdf_text(bytes: &[u8]) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn resolve_field_name(
-    xref: &XRef,
-    dict: &Dict<'_>,
+fn collect_parent_chain<'a>(
+    xref: &'a XRef,
+    dict: &Dict<'a>,
     start_id: Option<ObjectIdentifier>,
-) -> (String, bool) {
-    let mut parts: Vec<String> = Vec::new();
+) -> (Vec<(ObjectIdentifier, Dict<'a>)>, bool) {
+    let mut chain = Vec::new();
     let mut visited: HashSet<ObjectIdentifier> = HashSet::new();
     if let Some(id) = start_id {
         visited.insert(id);
     }
-    if let Some(t) = read_pdf_text(dict, b"T") {
-        parts.push(t);
-    }
     let mut cur_parent = dict.get_ref(b"Parent").map(ObjectIdentifier::from);
-    let mut depth = 0usize;
     let mut hit_guard = false;
     while let Some(pid) = cur_parent {
-        if depth >= MAX_FIELD_TREE_DEPTH || !visited.insert(pid) {
+        if chain.len() >= MAX_FIELD_TREE_DEPTH || !visited.insert(pid) {
             hit_guard = true;
             break;
         }
-        depth += 1;
         let Some(parent_dict) = xref.get::<Dict<'_>>(pid) else {
             break;
         };
-        if let Some(t) = read_pdf_text(&parent_dict, b"T") {
-            parts.push(t);
-        }
         cur_parent = parent_dict.get_ref(b"Parent").map(ObjectIdentifier::from);
+        chain.push((pid, parent_dict));
     }
-    if parts.is_empty() {
-        if let Some(tu) = read_pdf_text(dict, b"TU") {
-            return (tu, hit_guard);
-        }
-        return (String::new(), hit_guard);
-    }
-    parts.reverse();
-    (parts.join("."), hit_guard)
+    (chain, hit_guard)
 }
 
-fn resolve_field_type(
-    xref: &XRef,
-    dict: &Dict<'_>,
-    start_id: Option<ObjectIdentifier>,
-) -> (Option<String>, bool) {
+fn resolve_field_name(dict: &Dict<'_>, parents: &[(ObjectIdentifier, Dict<'_>)]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(t) = read_pdf_text(dict, b"T") {
+        parts.push(t);
+    }
+    for (_, parent_dict) in parents {
+        if let Some(t) = read_pdf_text(parent_dict, b"T") {
+            parts.push(t);
+        }
+    }
+    if parts.is_empty() {
+        return read_pdf_text(dict, b"TU").unwrap_or_default();
+    }
+    parts.reverse();
+    parts.join(".")
+}
+
+fn resolve_field_type(dict: &Dict<'_>, parents: &[(ObjectIdentifier, Dict<'_>)]) -> Option<String> {
     if let Some(ft) = read_pdf_name(dict, b"FT") {
-        return (Some(ft), false);
+        return Some(ft);
     }
-    let mut visited: HashSet<ObjectIdentifier> = HashSet::new();
-    if let Some(id) = start_id {
-        visited.insert(id);
-    }
-    let mut cur_parent = dict.get_ref(b"Parent").map(ObjectIdentifier::from);
-    let mut depth = 0usize;
-    while let Some(pid) = cur_parent {
-        if depth >= MAX_FIELD_TREE_DEPTH || !visited.insert(pid) {
-            return (None, true);
+    for (_, parent_dict) in parents {
+        if let Some(ft) = read_pdf_name(parent_dict, b"FT") {
+            return Some(ft);
         }
-        depth += 1;
-        let Some(parent_dict) = xref.get::<Dict<'_>>(pid) else {
-            break;
-        };
-        if let Some(ft) = read_pdf_name(&parent_dict, b"FT") {
-            return (Some(ft), false);
-        }
-        cur_parent = parent_dict.get_ref(b"Parent").map(ObjectIdentifier::from);
     }
-    (None, false)
+    None
 }
 
 fn decode_value_object(obj: Object<'_>) -> (Option<String>, bool) {
@@ -834,46 +833,32 @@ fn extract_form_field(
     obj_id: Option<ObjectIdentifier>,
     allow_as_fallback: bool,
 ) -> (Option<PdfFormFieldEntry>, bool, Option<ObjectIdentifier>) {
-    let (ft, ft_guard) = resolve_field_type(xref, dict, obj_id);
+    let (parents, hit_guard) = collect_parent_chain(xref, dict, obj_id);
+    let ft = resolve_field_type(dict, &parents);
     if ft.as_deref() == Some("Sig") {
         return (None, true, None);
     }
-    let (name, name_guard) = resolve_field_name(xref, dict, obj_id);
-    let mut unresolved = ft_guard || name_guard;
+    let name = resolve_field_name(dict, &parents);
+    let mut unresolved = hit_guard;
     let mut parent_val_id = None;
 
-    // Look for /V on dict first, then walk /Parent chain.
+    // Look for /V on dict first, then walk the pre-collected /Parent chain.
     let mut value: Option<String> = None;
     if let Some(v_obj) = dict.get::<Object<'_>>(b"V") {
         let (decoded, unres) = decode_value_object(v_obj);
         unresolved |= unres;
         value = decoded;
     } else {
-        let mut visited: HashSet<ObjectIdentifier> = HashSet::new();
-        if let Some(id) = obj_id {
-            visited.insert(id);
-        }
-        let mut cur_parent = dict.get_ref(b"Parent").map(ObjectIdentifier::from);
-        let mut depth = 0usize;
-        while let Some(pid) = cur_parent {
-            if depth >= MAX_FIELD_TREE_DEPTH || !visited.insert(pid) {
-                unresolved = true;
-                break;
-            }
-            depth += 1;
-            let Some(parent_dict) = xref.get::<Dict<'_>>(pid) else {
-                break;
-            };
+        for (pid, parent_dict) in &parents {
             if let Some(v_obj) = parent_dict.get::<Object<'_>>(b"V") {
                 let (decoded, unres) = decode_value_object(v_obj);
                 unresolved |= unres;
                 if decoded.is_some() {
-                    parent_val_id = Some(pid);
+                    parent_val_id = Some(*pid);
                     value = decoded;
                 }
                 break;
             }
-            cur_parent = parent_dict.get_ref(b"Parent").map(ObjectIdentifier::from);
         }
     }
 
@@ -895,9 +880,11 @@ fn walk_acroform_fields(
     xref: &XRef,
     fields: &Array<'_>,
     depth: usize,
+    pages_to_inspect: usize,
     page_index_by_id: &HashMap<ObjectIdentifier, usize>,
     seen_widget_ids: &HashSet<ObjectIdentifier>,
-    emitted_fields: &mut HashSet<(Option<usize>, String, String)>,
+    emitted_fields: &mut HashSet<(Option<usize>, Rc<str>, Rc<str>)>,
+    emitted_name_values: &mut HashSet<(Rc<str>, Rc<str>)>,
     visited: &mut HashSet<ObjectIdentifier>,
     ancestors: &mut HashSet<ObjectIdentifier>,
     budget: &mut usize,
@@ -948,9 +935,11 @@ fn walk_acroform_fields(
                 xref,
                 kids_arr,
                 depth + 1,
+                pages_to_inspect,
                 page_index_by_id,
                 seen_widget_ids,
                 emitted_fields,
+                emitted_name_values,
                 visited,
                 ancestors,
                 budget,
@@ -976,13 +965,15 @@ fn walk_acroform_fields(
                 let page_idx = dict
                     .get_ref(b"P")
                     .map(ObjectIdentifier::from)
-                    .and_then(|pid| page_index_by_id.get(&pid).copied());
-                let dedup_key = (page_idx, field.name.clone(), field.value.clone());
-                let already_on_any_page = page_idx.is_none()
-                    && emitted_fields
-                        .iter()
-                        .any(|(_, n, v)| *n == field.name && *v == field.value);
-                if !already_on_any_page && emitted_fields.insert(dedup_key) {
+                    .and_then(|pid| page_index_by_id.get(&pid).copied())
+                    .filter(|&idx| idx < pages_to_inspect);
+                let name_rc: Rc<str> = Rc::from(field.name.as_str());
+                let val_rc: Rc<str> = Rc::from(field.value.as_str());
+                let nv_key = (Rc::clone(&name_rc), Rc::clone(&val_rc));
+                let already_on_any_page =
+                    page_idx.is_none() && emitted_name_values.contains(&nv_key);
+                if !already_on_any_page && emitted_fields.insert((page_idx, name_rc, val_rc)) {
+                    emitted_name_values.insert(nv_key);
                     if let Some(idx) = page_idx {
                         extras
                             .per_page
@@ -1004,6 +995,21 @@ fn resources_contain_image_xobject(
     visited_forms: &mut HashSet<ObjectIdentifier>,
     depth: usize,
 ) -> bool {
+    let mut cur = Some(resources);
+    while let Some(res) = cur {
+        if scan_resource_scope_for_image(res, visited_forms, depth) {
+            return true;
+        }
+        cur = res.parent();
+    }
+    false
+}
+
+fn scan_resource_scope_for_image(
+    resources: &Resources<'_>,
+    visited_forms: &mut HashSet<ObjectIdentifier>,
+    depth: usize,
+) -> bool {
     if depth > MAX_FORM_XOBJECT_DEPTH {
         return false;
     }
@@ -1021,16 +1027,14 @@ fn resources_contain_image_xobject(
                     }
                     if let Some(child_res_dict) = stream.dict().get::<Dict<'_>>(keys::RESOURCES) {
                         let child_res = Resources::from_parent(child_res_dict, resources.clone());
-                        if resources_contain_image_xobject(&child_res, visited_forms, depth + 1) {
+                        // Inspect only the form's local /Resources dict; never re-walk parents.
+                        if scan_resource_scope_for_image(&child_res, visited_forms, depth + 1) {
                             return true;
                         }
                     }
                 }
             }
         }
-    }
-    if let Some(parent) = resources.parent() {
-        return resources_contain_image_xobject(parent, visited_forms, depth + 1);
     }
     false
 }
@@ -1125,35 +1129,49 @@ fn resolve_outline_page_index(
 }
 
 fn resolve_dest_object(
-    obj: Object<'_>,
+    mut obj: Object<'_>,
     page_index_by_id: &HashMap<ObjectIdentifier, usize>,
     named_dests: &HashMap<Vec<u8>, ObjectIdentifier>,
 ) -> Option<usize> {
-    match obj {
-        Object::Array(arr) => {
-            if let Some(page_id) = first_array_page_ref(&arr) {
-                if let Some(&idx) = page_index_by_id.get(&page_id) {
-                    return Some(idx);
+    let mut visited: HashSet<ObjectIdentifier> = HashSet::new();
+    for _ in 0..MAX_DEST_HOPS {
+        match obj {
+            Object::Array(arr) => {
+                if let Some(page_id) = first_array_page_ref(&arr) {
+                    if let Some(&idx) = page_index_by_id.get(&page_id) {
+                        return Some(idx);
+                    }
                 }
-            }
-            if let Some(page_num) = arr.iter::<i32>().next() {
-                if page_num >= 0 {
-                    return Some(page_num as usize);
+                if let Some(page_num) = arr.iter::<i32>().next() {
+                    if page_num >= 0 {
+                        return Some(page_num as usize);
+                    }
                 }
+                return None;
             }
-            None
+            Object::Name(name) => {
+                return named_dests
+                    .get(name.as_ref())
+                    .and_then(|id| page_index_by_id.get(id).copied());
+            }
+            Object::String(s) => {
+                return named_dests
+                    .get(s.as_ref())
+                    .and_then(|id| page_index_by_id.get(id).copied());
+            }
+            Object::Dict(d) => {
+                if let Some(id) = d.obj_id() {
+                    if !visited.insert(id) {
+                        return None;
+                    }
+                }
+                let inner = d.get::<Object<'_>>(b"D")?;
+                obj = inner;
+            }
+            _ => return None,
         }
-        Object::Name(name) => named_dests
-            .get(name.as_ref())
-            .and_then(|id| page_index_by_id.get(id).copied()),
-        Object::String(s) => named_dests
-            .get(s.as_ref())
-            .and_then(|id| page_index_by_id.get(id).copied()),
-        Object::Dict(d) => d
-            .get::<Object<'_>>(b"D")
-            .and_then(|inner| resolve_dest_object(inner, page_index_by_id, named_dests)),
-        _ => None,
     }
+    None
 }
 
 fn first_array_page_ref(arr: &Array<'_>) -> Option<ObjectIdentifier> {
@@ -1181,7 +1199,8 @@ fn collect_named_destinations(catalog: &Dict<'_>) -> HashMap<Vec<u8>, ObjectIden
     // PDF 1.2+ /Names -> /Dests name tree.
     if let Some(names) = catalog.get::<Dict<'_>>(b"Names") {
         if let Some(dests_tree) = names.get::<Dict<'_>>(b"Dests") {
-            walk_dest_name_tree(&dests_tree, &mut map, 0);
+            let mut budget = MAX_NAME_TREE_NODES;
+            walk_dest_name_tree(&dests_tree, &mut map, 0, &mut budget);
         }
     }
     map
@@ -1191,13 +1210,19 @@ fn walk_dest_name_tree(
     node: &Dict<'_>,
     out: &mut HashMap<Vec<u8>, ObjectIdentifier>,
     depth: usize,
+    budget: &mut usize,
 ) {
-    if depth >= MAX_NAME_TREE_DEPTH || out.len() >= 4096 {
+    if depth >= MAX_NAME_TREE_DEPTH || out.len() >= 4096 || *budget == 0 {
         return;
     }
+    *budget -= 1;
     if let Some(names_arr) = node.get::<Array<'_>>(b"Names") {
         let mut iter = names_arr.iter::<Object<'_>>();
         while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+            if out.len() >= 4096 || *budget == 0 {
+                return;
+            }
+            *budget -= 1;
             if let Object::String(key_str) = k {
                 if let Some(page_id) = extract_dest_page_id(Some(v)) {
                     out.insert(key_str.as_ref().to_vec(), page_id);
@@ -1207,7 +1232,10 @@ fn walk_dest_name_tree(
     }
     if let Some(kids) = node.get::<Array<'_>>(b"Kids") {
         for kid in kids.iter::<Dict<'_>>() {
-            walk_dest_name_tree(&kid, out, depth + 1);
+            if out.len() >= 4096 || *budget == 0 {
+                return;
+            }
+            walk_dest_name_tree(&kid, out, depth + 1, budget);
         }
     }
 }
@@ -1308,6 +1336,7 @@ fn decode_pdf_text_string(bytes: &[u8]) -> String {
 enum BaseEncoding {
     WinAnsi,
     MacRoman,
+    /// Falls back to WinAnsi until a dedicated Adobe StandardEncoding table is needed.
     Standard,
 }
 
@@ -1691,42 +1720,55 @@ impl FontInfo {
     }
 }
 
-fn parse_cid_widths(arr: &Array<'_>, out: &mut HashMap<u32, f32>) {
-    let items: Vec<Object<'_>> = arr.iter::<Object<'_>>().collect();
-    let mut i = 0;
-    while i < items.len() {
-        let Some(first) = items[i].clone().into_i32() else {
-            i += 1;
+fn parse_cid_widths<'a>(arr: &Array<'a>, out: &mut HashMap<u32, f32>) {
+    let mut iter = arr.iter::<Object<'a>>();
+    let mut buf: VecDeque<Object<'a>> = VecDeque::with_capacity(3);
+    while out.len() < 65_536 {
+        let Some(obj) = buf.pop_front().or_else(|| iter.next()) else {
+            break;
+        };
+        let Some(first) = obj.into_i32().filter(|&n| n >= 0) else {
             continue;
         };
-        if first < 0 {
-            i += 1;
-            continue;
-        }
         let first_cid = first as u32;
-        if let Some(Object::Array(widths)) = items.get(i + 1) {
-            for (offset, w) in widths.iter::<f32>().enumerate() {
-                if w.is_finite() && w >= 0.0 && out.len() < 65_536 {
-                    out.insert(first_cid.saturating_add(offset as u32), w);
-                }
-            }
-            i += 2;
-        } else if let (Some(Object::Number(last_n)), Some(Object::Number(w_n))) =
-            (items.get(i + 1), items.get(i + 2))
-        {
-            let last_cid = last_n.as_i64().max(i64::from(first)) as u32;
-            let w = w_n.as_f32();
-            if w.is_finite() && w >= 0.0 {
-                let count = last_cid.saturating_sub(first_cid).min(4096);
-                for off in 0..=count {
-                    if out.len() < 65_536 {
-                        out.insert(first_cid.saturating_add(off), w);
+        let Some(second) = buf.pop_front().or_else(|| iter.next()) else {
+            break;
+        };
+        match second {
+            Object::Array(widths) => {
+                for (offset, w) in widths.iter::<f32>().enumerate() {
+                    if out.len() >= 65_536 {
+                        break;
+                    }
+                    if w.is_finite() && w >= 0.0 {
+                        out.insert(first_cid.saturating_add(offset as u32), w);
                     }
                 }
             }
-            i += 3;
-        } else {
-            i += 1;
+            Object::Number(last_n) => {
+                let Some(third) = buf.pop_front().or_else(|| iter.next()) else {
+                    break;
+                };
+                if let Object::Number(w_n) = third {
+                    let last_cid = last_n.as_i64().max(i64::from(first)) as u32;
+                    let w = w_n.as_f32();
+                    if w.is_finite() && w >= 0.0 {
+                        let count = last_cid.saturating_sub(first_cid).min(4096);
+                        for off in 0..=count {
+                            if out.len() >= 65_536 {
+                                break;
+                            }
+                            out.insert(first_cid.saturating_add(off), w);
+                        }
+                    }
+                } else {
+                    buf.push_front(third);
+                    buf.push_front(Object::Number(last_n));
+                }
+            }
+            other => {
+                buf.push_front(other);
+            }
         }
     }
 }
@@ -1750,6 +1792,27 @@ fn push_bf(bf: &BfString, out: &mut String) -> bool {
     }
 }
 
+/// Complete ISO 32000-1 Table D.2 PDF MacRomanEncoding mapping for `0x80..=0xFF`.
+/// `0xCA` (non-breaking space) maps to ASCII space `' '`; undefined code `0xF0` maps to `'\0'`.
+const MAC_ROMAN_80_FF: [char; 128] = [
+    'Ä', 'Å', 'Ç', 'É', 'Ñ', 'Ö', 'Ü', 'á', 'à', 'â', 'ä', 'ã', 'å', 'ç', 'é',
+    'è', // 0x80..=0x8F
+    'ê', 'ë', 'í', 'ì', 'î', 'ï', 'ñ', 'ó', 'ò', 'ô', 'ö', 'õ', 'ú', 'ù', 'û',
+    'ü', // 0x90..=0x9F
+    '†', '°', '¢', '£', '§', '•', '¶', 'ß', '®', '©', '™', '´', '¨', '≠', 'Æ',
+    'Ø', // 0xA0..=0xAF
+    '∞', '±', '≤', '≥', '¥', 'µ', '∂', '∑', '∏', 'π', '∫', 'ª', 'º', 'Ω', 'æ',
+    'ø', // 0xB0..=0xBF
+    '¿', '¡', '¬', '√', 'ƒ', '≈', '∆', '«', '»', '…', ' ', 'À', 'Ã', 'Õ', 'Œ',
+    'œ', // 0xC0..=0xCF
+    '–', '—', '“', '”', '‘', '’', '÷', '◊', 'ÿ', 'Ÿ', '⁄', '€', '‹', '›', 'ﬁ',
+    'ﬂ', // 0xD0..=0xDF
+    '‡', '·', '‚', '„', '‰', 'Â', 'Ê', 'Á', 'Ë', 'È', 'Í', 'Î', 'Ï', 'Ì', 'Ó',
+    'Ô', // 0xE0..=0xEF
+    '\0', 'Ò', 'Ú', 'Û', 'Ù', 'ı', 'ˆ', '˜', '¯', '˘', '˙', '˚', '¸', '˝', '˛',
+    'ˇ', // 0xF0..=0xFF
+];
+
 fn push_single_byte(b: u8, diffs: &HashMap<u8, String>, enc: BaseEncoding, out: &mut String) {
     if let Some(s) = diffs.get(&b) {
         out.push_str(s);
@@ -1761,80 +1824,20 @@ fn push_single_byte(b: u8, diffs: &HashMap<u8, String>, enc: BaseEncoding, out: 
     }
     let ch = match enc {
         BaseEncoding::WinAnsi | BaseEncoding::Standard => match b {
-            0x80 => '€',
-            0x82 => '‚',
-            0x83 => 'ƒ',
-            0x84 => '„',
-            0x85 => '…',
-            0x86 => '†',
-            0x87 => '‡',
-            0x88 => 'ˆ',
-            0x89 => '‰',
-            0x8A => 'Š',
-            0x8B => '‹',
-            0x8C => 'Œ',
-            0x8E => 'Ž',
-            0x91 => '‘',
-            0x92 => '’',
-            0x93 => '“',
-            0x94 => '”',
-            0x95 => '•',
-            0x96 => '–',
-            0x97 => '—',
-            0x98 => '˜',
-            0x99 => '™',
-            0x9A => 'š',
-            0x9B => '›',
-            0x9C => 'œ',
-            0x9E => 'ž',
-            0x9F => 'Ÿ',
+            0x81 | 0x8D | 0x8F | 0x90 | 0x9D => return,
+            0x80..=0x9F => super::charset::WINDOWS_1252_80_9F[(b - 0x80) as usize],
             0xA0 => ' ',
             0xA1..=0xFF => char::from(b),
             _ => return,
         },
         BaseEncoding::MacRoman => match b {
-            0x80 => 'Ä',
-            0x81 => 'Å',
-            0x82 => 'Ç',
-            0x83 => 'É',
-            0x84 => 'Ñ',
-            0x85 => 'Ö',
-            0x86 => 'Ü',
-            0x87 => 'á',
-            0x88 => 'à',
-            0x89 => 'â',
-            0x8A => 'ä',
-            0x8B => 'ã',
-            0x8C => 'å',
-            0x8D => 'ç',
-            0x8E => 'é',
-            0x8F => 'è',
-            0x90 => 'ê',
-            0x91 => 'ë',
-            0x92 => 'í',
-            0x93 => 'ì',
-            0x94 => 'î',
-            0x95 => 'ï',
-            0x96 => 'ñ',
-            0x97 => 'ó',
-            0x98 => 'ò',
-            0x99 => 'ô',
-            0x9A => 'ö',
-            0x9B => 'õ',
-            0x9C => 'ú',
-            0x9D => 'ù',
-            0x9E => 'û',
-            0x9F => 'ü',
-            0xA5 => '•',
-            0xCA => ' ',
-            0xC9 => '…',
-            0xD0 => '–',
-            0xD1 => '—',
-            0xD2 => '“',
-            0xD3 => '”',
-            0xD4 => '‘',
-            0xD5 => '’',
-            _ if b >= 0x80 => char::from(b),
+            0x80..=0xFF => {
+                let mapped = MAC_ROMAN_80_FF[(b - 0x80) as usize];
+                if mapped == '\0' {
+                    return;
+                }
+                mapped
+            }
             _ => return,
         },
     };
@@ -2359,8 +2362,6 @@ struct PageTextExtractor<'a> {
     tlm: Matrix,
     font_cache: &'a mut FontCache,
     rotation: Rotation,
-    crop_x0: f32,
-    crop_y0: f32,
     clip_x0: f32,
     clip_y0: f32,
     clip_x1: f32,
@@ -2389,6 +2390,8 @@ struct PageTextExtractor<'a> {
     painted_rects: Vec<((f32, f32, f32, f32), bool)>,
     pending_rect: Option<(f32, f32, f32, f32)>,
     suppressed_concealed: bool,
+    incomplete: bool,
+    form_invocations: usize,
     /// The page's own content stream, not a form, contains an inline image.
     inline_image: bool,
     visited_forms: HashSet<ObjectIdentifier>,
@@ -2426,8 +2429,6 @@ impl<'a> PageTextExtractor<'a> {
             xref,
             font_cache,
             rotation: page.rotation(),
-            crop_x0: clip_x0,
-            crop_y0: clip_y0,
             clip_x0,
             clip_y0,
             clip_x1,
@@ -2443,29 +2444,34 @@ impl<'a> PageTextExtractor<'a> {
             painted_rects: Vec::new(),
             pending_rect: None,
             suppressed_concealed: false,
+            incomplete: false,
+            form_invocations: 0,
             inline_image: false,
             visited_forms: HashSet::new(),
         }
     }
 
-    fn transformed_rect_bbox(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> (f32, f32, f32, f32) {
-        let corners = [
-            self.state.ctm.point(x0, y0),
-            self.state.ctm.point(x1, y0),
-            self.state.ctm.point(x0, y1),
-            self.state.ctm.point(x1, y1),
-        ];
+    fn fold_bbox(points: [(f32, f32); 4]) -> (f32, f32, f32, f32) {
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        for (cx, cy) in corners {
+        for (cx, cy) in points {
             min_x = min_x.min(cx);
             min_y = min_y.min(cy);
             max_x = max_x.max(cx);
             max_y = max_y.max(cy);
         }
         (min_x, min_y, max_x, max_y)
+    }
+
+    fn transformed_rect_bbox(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> (f32, f32, f32, f32) {
+        Self::fold_bbox([
+            self.state.ctm.point(x0, y0),
+            self.state.ctm.point(x1, y0),
+            self.state.ctm.point(x0, y1),
+            self.state.ctm.point(x1, y1),
+        ])
     }
 
     fn record_raster_unit_square(&mut self) {
@@ -2565,8 +2571,8 @@ impl<'a> PageTextExtractor<'a> {
     }
 
     fn map_page_point(&self, x: f32, y: f32) -> (f32, f32) {
-        let cx = x - self.crop_x0;
-        let cy = y - self.crop_y0;
+        let cx = x - self.clip_x0;
+        let cy = y - self.clip_y0;
         match self.rotation {
             Rotation::None => (cx, cy),
             Rotation::Horizontal => (cy, self.page_w - cx),
@@ -2617,22 +2623,12 @@ impl<'a> PageTextExtractor<'a> {
 
             let y_lo_local = self.state.text_rise - 0.25 * fs;
             let y_hi_local = self.state.text_rise + 0.9 * fs;
-            let corners = [
+            let (bmin_x, bmin_y, bmax_x, bmax_y) = Self::fold_bbox([
                 combined.point(0.0, y_lo_local),
                 combined.point(advance, y_lo_local),
                 combined.point(0.0, y_hi_local),
                 combined.point(advance, y_hi_local),
-            ];
-            let mut bmin_x = f32::INFINITY;
-            let mut bmin_y = f32::INFINITY;
-            let mut bmax_x = f32::NEG_INFINITY;
-            let mut bmax_y = f32::NEG_INFINITY;
-            for (cx, cy) in corners {
-                bmin_x = bmin_x.min(cx);
-                bmin_y = bmin_y.min(cy);
-                bmax_x = bmax_x.max(cx);
-                bmax_y = bmax_y.max(cy);
-            }
+            ]);
             if !bmin_x.is_finite()
                 || !bmin_y.is_finite()
                 || !bmax_x.is_finite()
@@ -2733,6 +2729,43 @@ impl<'a> PageTextExtractor<'a> {
         None
     }
 
+    fn set_color(&mut self, stroke: bool, cs: Option<PdfColorSpace>, color: PdfColor) {
+        if stroke {
+            if let Some(cs) = cs {
+                self.state.stroke_cs = cs;
+            }
+            self.state.stroke_color = color;
+        } else {
+            if let Some(cs) = cs {
+                self.state.fill_cs = cs;
+            }
+            self.state.fill_color = color;
+        }
+    }
+
+    fn set_gray_color(&mut self, stroke: bool, v: f32) {
+        let color = if v.is_finite() {
+            PdfColor::Gray(v)
+        } else {
+            PdfColor::NonWhite
+        };
+        self.set_color(stroke, Some(PdfColorSpace::DeviceGray), color);
+    }
+
+    fn set_sc_color(&mut self, stroke: bool, vals: &[f32], named: bool) {
+        let color = if named {
+            PdfColor::NonWhite
+        } else {
+            let cs = if stroke {
+                self.state.stroke_cs
+            } else {
+                self.state.fill_cs
+            };
+            PdfColor::from_components(cs, vals)
+        };
+        self.set_color(stroke, None, color);
+    }
+
     fn run_stream(&mut self, data: &[u8], resources: &Resources<'_>, depth: usize) {
         if depth > MAX_FORM_XOBJECT_DEPTH {
             return;
@@ -2787,95 +2820,90 @@ impl<'a> PageTextExtractor<'a> {
                     overbar = line;
                 }
                 TypedInstruction::ColorSpaceNonStroke(cs) => {
-                    self.state.fill_cs = PdfColorSpace::from_name(cs.0.as_str());
-                    self.state.fill_color = PdfColor::NonWhite;
+                    self.set_color(
+                        false,
+                        Some(PdfColorSpace::from_name(cs.0.as_str())),
+                        PdfColor::NonWhite,
+                    );
                 }
                 TypedInstruction::ColorSpaceStroke(cs) => {
-                    self.state.stroke_cs = PdfColorSpace::from_name(cs.0.as_str());
-                    self.state.stroke_color = PdfColor::NonWhite;
+                    self.set_color(
+                        true,
+                        Some(PdfColorSpace::from_name(cs.0.as_str())),
+                        PdfColor::NonWhite,
+                    );
                 }
                 TypedInstruction::NonStrokeColorDeviceGray(g) => {
-                    self.state.fill_cs = PdfColorSpace::DeviceGray;
-                    let v = g.0.as_f32();
-                    self.state.fill_color = if v.is_finite() {
-                        PdfColor::Gray(v)
-                    } else {
-                        PdfColor::NonWhite
-                    };
+                    self.set_gray_color(false, g.0.as_f32());
                 }
                 TypedInstruction::StrokeColorDeviceGray(g) => {
-                    self.state.stroke_cs = PdfColorSpace::DeviceGray;
-                    let v = g.0.as_f32();
-                    self.state.stroke_color = if v.is_finite() {
-                        PdfColor::Gray(v)
-                    } else {
-                        PdfColor::NonWhite
-                    };
+                    self.set_gray_color(true, g.0.as_f32());
                 }
                 TypedInstruction::NonStrokeColorDeviceRgb(rgb) => {
-                    self.state.fill_cs = PdfColorSpace::DeviceRgb;
-                    self.state.fill_color = PdfColor::from_components(
-                        PdfColorSpace::DeviceRgb,
-                        &[rgb.0.as_f32(), rgb.1.as_f32(), rgb.2.as_f32()],
+                    self.set_color(
+                        false,
+                        Some(PdfColorSpace::DeviceRgb),
+                        PdfColor::from_components(
+                            PdfColorSpace::DeviceRgb,
+                            &[rgb.0.as_f32(), rgb.1.as_f32(), rgb.2.as_f32()],
+                        ),
                     );
                 }
                 TypedInstruction::StrokeColorDeviceRgb(rgb) => {
-                    self.state.stroke_cs = PdfColorSpace::DeviceRgb;
-                    self.state.stroke_color = PdfColor::from_components(
-                        PdfColorSpace::DeviceRgb,
-                        &[rgb.0.as_f32(), rgb.1.as_f32(), rgb.2.as_f32()],
+                    self.set_color(
+                        true,
+                        Some(PdfColorSpace::DeviceRgb),
+                        PdfColor::from_components(
+                            PdfColorSpace::DeviceRgb,
+                            &[rgb.0.as_f32(), rgb.1.as_f32(), rgb.2.as_f32()],
+                        ),
                     );
                 }
                 TypedInstruction::NonStrokeColorCmyk(cmyk) => {
-                    self.state.fill_cs = PdfColorSpace::DeviceCmyk;
-                    self.state.fill_color = PdfColor::from_components(
-                        PdfColorSpace::DeviceCmyk,
-                        &[
-                            cmyk.0.as_f32(),
-                            cmyk.1.as_f32(),
-                            cmyk.2.as_f32(),
-                            cmyk.3.as_f32(),
-                        ],
+                    self.set_color(
+                        false,
+                        Some(PdfColorSpace::DeviceCmyk),
+                        PdfColor::from_components(
+                            PdfColorSpace::DeviceCmyk,
+                            &[
+                                cmyk.0.as_f32(),
+                                cmyk.1.as_f32(),
+                                cmyk.2.as_f32(),
+                                cmyk.3.as_f32(),
+                            ],
+                        ),
                     );
                 }
                 TypedInstruction::StrokeColorCmyk(cmyk) => {
-                    self.state.stroke_cs = PdfColorSpace::DeviceCmyk;
-                    self.state.stroke_color = PdfColor::from_components(
-                        PdfColorSpace::DeviceCmyk,
-                        &[
-                            cmyk.0.as_f32(),
-                            cmyk.1.as_f32(),
-                            cmyk.2.as_f32(),
-                            cmyk.3.as_f32(),
-                        ],
+                    self.set_color(
+                        true,
+                        Some(PdfColorSpace::DeviceCmyk),
+                        PdfColor::from_components(
+                            PdfColorSpace::DeviceCmyk,
+                            &[
+                                cmyk.0.as_f32(),
+                                cmyk.1.as_f32(),
+                                cmyk.2.as_f32(),
+                                cmyk.3.as_f32(),
+                            ],
+                        ),
                     );
                 }
                 TypedInstruction::NonStrokeColor(sc) => {
                     let vals: Vec<f32> = sc.0.iter().map(|n| n.as_f32()).collect();
-                    self.state.fill_color = PdfColor::from_components(self.state.fill_cs, &vals);
+                    self.set_sc_color(false, &vals, false);
                 }
                 TypedInstruction::NonStrokeColorNamed(scn) => {
-                    if scn.1.is_some() {
-                        self.state.fill_color = PdfColor::NonWhite;
-                    } else {
-                        let vals: Vec<f32> = scn.0.iter().map(|n| n.as_f32()).collect();
-                        self.state.fill_color =
-                            PdfColor::from_components(self.state.fill_cs, &vals);
-                    }
+                    let vals: Vec<f32> = scn.0.iter().map(|n| n.as_f32()).collect();
+                    self.set_sc_color(false, &vals, scn.1.is_some());
                 }
                 TypedInstruction::StrokeColor(sc) => {
                     let vals: Vec<f32> = sc.0.iter().map(|n| n.as_f32()).collect();
-                    self.state.stroke_color =
-                        PdfColor::from_components(self.state.stroke_cs, &vals);
+                    self.set_sc_color(true, &vals, false);
                 }
                 TypedInstruction::StrokeColorNamed(scn) => {
-                    if scn.1.is_some() {
-                        self.state.stroke_color = PdfColor::NonWhite;
-                    } else {
-                        let vals: Vec<f32> = scn.0.iter().map(|n| n.as_f32()).collect();
-                        self.state.stroke_color =
-                            PdfColor::from_components(self.state.stroke_cs, &vals);
-                    }
+                    let vals: Vec<f32> = scn.0.iter().map(|n| n.as_f32()).collect();
+                    self.set_sc_color(true, &vals, scn.1.is_some());
                 }
                 TypedInstruction::SetGraphicsState(gs) => {
                     if let Some(gs_dict) = resources.get_ext_g_state(gs.0) {
@@ -2893,7 +2921,11 @@ impl<'a> PageTextExtractor<'a> {
                     self.record_raster_unit_square();
                 }
                 TypedInstruction::SaveState(_) => {
-                    self.state_stack.push(self.state.clone());
+                    if self.state_stack.len() < MAX_GRAPHICS_STATE_DEPTH {
+                        self.state_stack.push(self.state.clone());
+                    } else {
+                        self.incomplete = true;
+                    }
                 }
                 TypedInstruction::RestoreState(_) => {
                     if let Some(prev) = self.state_stack.pop() {
@@ -3012,19 +3044,31 @@ impl<'a> PageTextExtractor<'a> {
                         if is_image {
                             self.record_raster_unit_square();
                         } else if is_form {
+                            if depth + 1 > MAX_FORM_XOBJECT_DEPTH
+                                || self.form_invocations >= MAX_FORM_INVOCATIONS_PER_PAGE
+                            {
+                                self.incomplete = true;
+                                continue;
+                            }
                             let form_id = stream.dict().obj_id();
                             if let Some(id) = form_id {
                                 if !self.visited_forms.insert(id) {
                                     continue;
                                 }
                             }
+                            self.form_invocations += 1;
                             if let Ok(decoded) = stream.decoded() {
-                                let child_res = stream
+                                let owned_child_res = stream
                                     .dict()
                                     .get::<Dict<'_>>(keys::RESOURCES)
-                                    .map(|d| Resources::from_parent(d, resources.clone()))
-                                    .unwrap_or_else(|| resources.clone());
-                                self.state_stack.push(self.state.clone());
+                                    .map(|d| Resources::from_parent(d, resources.clone()));
+                                let child_res = owned_child_res.as_ref().unwrap_or(resources);
+                                let pushed_state =
+                                    self.state_stack.len() < MAX_GRAPHICS_STATE_DEPTH;
+                                if pushed_state {
+                                    self.state_stack.push(self.state.clone());
+                                }
+                                let saved_state = (!pushed_state).then(|| self.state.clone());
                                 if let Some(mat_arr) = stream.dict().get::<Array<'_>>(keys::MATRIX)
                                 {
                                     let vals: Vec<f32> = mat_arr.iter::<f32>().collect();
@@ -3037,14 +3081,18 @@ impl<'a> PageTextExtractor<'a> {
                                 }
                                 let start = self.spans.len();
                                 let vertical_start = self.vertical_spans.len();
-                                self.run_stream(&decoded, &child_res, depth + 1);
+                                self.run_stream(&decoded, child_res, depth + 1);
                                 // An embedded form dominated by rotated labels is
                                 // typically a plot. Its labels may overlap body text.
                                 let vertical = self.vertical_spans.len() - vertical_start;
                                 if vertical >= 3 && vertical > self.spans.len() - start {
                                     self.figure_spans.extend(self.spans.drain(start..));
                                 }
-                                if let Some(prev) = self.state_stack.pop() {
+                                if pushed_state {
+                                    if let Some(prev) = self.state_stack.pop() {
+                                        self.state = prev;
+                                    }
+                                } else if let Some(prev) = saved_state {
                                     self.state = prev;
                                 }
                             }
@@ -5888,5 +5936,87 @@ mod tests {
         bytes[row(10) + 17] = b'f';
         bytes[row(11)..row(11) + 10].copy_from_slice(b"0000000003");
         assert_eq!(read(bytes)[1], "α");
+    }
+
+    #[test]
+    fn image_xobject_is_detected_in_sixth_sibling_form() {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R /F5 9 0 R /F6 10 0 R >> >> /Contents 4 0 R >>".to_string(),
+            stream_object("/F6 Do\n"),
+        ];
+        // Five sibling Form XObjects with their own local /Resources and no image.
+        for _ in 0..5 {
+            objects.push(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /Font << >> >> /Length 0 >>\nstream\n\nendstream".to_string(),
+            );
+        }
+        // Sixth sibling Form XObject references an Image XObject (obj 11).
+        objects.push(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /Im1 11 0 R >> >> /Length 0 >>\nstream\n\nendstream".to_string(),
+        );
+        objects.push(
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /Length 1 >>\nstream\nx\nendstream".to_string(),
+        );
+        let bytes = assemble_pdf(&objects, None);
+        let pdf = ReadOnlyPdf::from_bytes(bytes).unwrap();
+        assert!(pdf.page_has_images(0));
+    }
+
+    #[test]
+    fn cyclic_dest_and_name_tree_work_budget_terminate_cleanly() {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R /Names << /Dests 6 0 R >> >>"
+                .to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_string(),
+            "<< /Type /Outlines /First 5 0 R /Last 5 0 R >>".to_string(),
+            "<< /Title (Loop) /Parent 4 0 R /Dest 5 0 R /D 5 0 R >>".to_string(),
+            "<< /Names [(a) [3 0 R /Fit] (b) [3 0 R /Fit] (c) [3 0 R /Fit]] >>".to_string(),
+        ];
+        let bytes = assemble_pdf(&objects, None);
+        let pdf = ReadOnlyPdf::from_bytes(bytes).unwrap();
+        // Cyclic /D destination dict resolves safely to None without overflowing the stack.
+        let xref = pdf.pdf.xref();
+        let cyclic = xref.get::<Dict<'_>>(ObjectIdentifier::new(5, 0)).unwrap();
+        assert_eq!(
+            resolve_dest_object(Object::Dict(cyclic), pdf.page_index_map(), &HashMap::new()),
+            None
+        );
+
+        // Name-tree work budget stops traversal once exhausted.
+        let tree = xref.get::<Dict<'_>>(ObjectIdentifier::new(6, 0)).unwrap();
+        let mut out = HashMap::new();
+        let mut budget = 2usize; // 1 for the node + 1 for the first /Names entry.
+        walk_dest_name_tree(&tree, &mut out, 0, &mut budget);
+        assert_eq!(out.len(), 1);
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn mac_roman_and_win_ansi_single_byte_decoding() {
+        let diffs = HashMap::new();
+        let decode = |enc: BaseEncoding, bytes: &[u8]| -> String {
+            let mut out = String::new();
+            for &b in bytes {
+                push_single_byte(b, &diffs, enc, &mut out);
+            }
+            out
+        };
+        assert_eq!(
+            decode(
+                BaseEncoding::MacRoman,
+                &[0xDE, 0xDF, 0xA7, 0xAE, 0xAA, 0xA5, 0xD2, 0xD3, 0xD4, 0xD5, 0xCA, 0xF0]
+            ),
+            "ﬁﬂßÆ™•“”‘’ "
+        );
+        assert_eq!(
+            decode(
+                BaseEncoding::WinAnsi,
+                &[0x80, 0x81, 0x8D, 0x8F, 0x90, 0x9D, 0x99, 0xA0]
+            ),
+            "€™ "
+        );
     }
 }

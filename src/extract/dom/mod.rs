@@ -886,6 +886,7 @@ impl ParsedHtml {
         reveal: RevealPolicy,
         format: OutputFormat,
         resources_base: Option<&Url>,
+        collect_resources: bool,
         render: impl FnOnce(NodeRef<'_>, &HashMap<NodeId, RescuedPanelMeta>, &RenderHints, &mut String),
     ) -> (
         String,
@@ -901,8 +902,10 @@ impl ParsedHtml {
         let mut out = String::new();
         let mut resources = Vec::new();
         if let Some(root) = self.doc.tree.get(root_id) {
-            if let Some(base) = resources_base {
-                resources = index_resources_in_subtree(&self.doc, root, base);
+            if collect_resources {
+                if let Some(base) = resources_base {
+                    resources = index_resources_in_subtree(&self.doc, root, base);
+                }
             }
             render(root, &plan.rescued_panels, &hints, &mut out);
         }
@@ -933,6 +936,7 @@ impl ParsedHtml {
             reveal,
             OutputFormat::Markdown,
             Some(base_url),
+            true,
             |r, rescued, hints, o| {
                 super::html_markdown::render_pruned_dom_to_markdown(r, rescued, hints, opts, o)
             },
@@ -945,6 +949,32 @@ impl ParsedHtml {
         )
     }
 
+    pub(crate) fn into_markdown_fragment(
+        self,
+        mode: ExtractionScope,
+        base_url: &Url,
+        include_images: bool,
+        include_links: bool,
+    ) -> String {
+        let opts = super::html_markdown::MarkdownRenderOptions {
+            full: mode == ExtractionScope::Full,
+            base_url,
+            include_images,
+            include_links,
+        };
+        let (raw, _, _, _) = self.prune_and_render_with_gates(
+            mode,
+            RevealPolicy::None,
+            OutputFormat::Markdown,
+            Some(base_url),
+            false,
+            |r, rescued, hints, o| {
+                super::html_markdown::render_pruned_dom_to_markdown(r, rescued, hints, opts, o)
+            },
+        );
+        super::markdown::compact_html_markdown(&raw, opts.full)
+    }
+
     pub(crate) fn into_sanitized_html_fragment(
         self,
         base_url: &Url,
@@ -954,6 +984,7 @@ impl ParsedHtml {
             RevealPolicy::None,
             OutputFormat::Html,
             Some(base_url),
+            true,
             |root, _, _, out| serialize_sanitized_html_fragment(root, out),
         );
         (html, resources)
@@ -980,6 +1011,7 @@ impl ParsedHtml {
             reveal,
             OutputFormat::Text,
             base_url,
+            true,
             |r, rescued, hints, o| collect_plain_text(r, false, false, rescued, hints, o),
         );
         (normalize_plain_text(&raw), resources, ui_gates, notes)
@@ -996,6 +1028,7 @@ impl ParsedHtml {
             RevealPolicy::None,
             format,
             Some(base_url),
+            true,
             |_, _, _, _| {},
         );
         (resources, ui_gates)

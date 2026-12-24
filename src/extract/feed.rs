@@ -848,15 +848,12 @@ fn clean_fragment(
         };
     }
     let body = if as_html {
-        ParsedHtml::parse(&format!("<html><body>{trimmed}</body></html>"))
-            .into_markdown_with_gates(
-                ExtractionScope::Clean,
-                super::RevealPolicy::None,
-                page_url,
-                options.include_images,
-                options.include_links,
-            )
-            .0
+        ParsedHtml::parse(&format!("<html><body>{trimmed}</body></html>")).into_markdown_fragment(
+            ExtractionScope::Clean,
+            page_url,
+            options.include_images,
+            options.include_links,
+        )
     } else {
         compact_markdown(&super::escape_md_link_brackets(trimmed))
     };
@@ -962,7 +959,10 @@ fn detect_xml_feed_root(body: &str) -> Option<&'static str> {
             Ok((_, Event::Decl(_) | Event::PI(_) | Event::Comment(_) | Event::DocType(_))) => {}
             Ok((_, Event::Text(t))) if t.trim().is_empty() => {}
             Ok((ns, Event::Start(e) | Event::Empty(e))) => {
-                return feed_root_kind(e.name().into_inner(), xml::ns_key(ns).as_deref());
+                return feed_root_kind(
+                    e.name().into_inner(),
+                    xml::NsRef::from_resolve(ns).bound_uri(),
+                );
             }
             _ => return None,
         }
@@ -983,13 +983,14 @@ fn is_parseable_xml_feed(body: &str) -> bool {
 fn feed_children<'a, 'b>(
     el: &'a XmlElement,
     name: &'b str,
-    atom_ns: Option<Option<&'b str>>,
+    is_atom: bool,
 ) -> impl Iterator<Item = &'a XmlElement> + use<'a, 'b> {
     el.nodes.iter().filter_map(move |n| match n {
         XmlNode::Element(c) => {
-            let matched = match atom_ns {
-                Some(ns) => c.ns.as_deref() == ns && c.local_name().eq_ignore_ascii_case(name),
-                None => c.name.eq_ignore_ascii_case(name),
+            let matched = if is_atom {
+                c.in_root_ns && c.local_name().eq_ignore_ascii_case(name)
+            } else {
+                c.name.eq_ignore_ascii_case(name)
             };
             matched.then_some(c)
         }
@@ -997,21 +998,13 @@ fn feed_children<'a, 'b>(
     })
 }
 
-fn feed_child<'a>(
-    el: &'a XmlElement,
-    name: &str,
-    atom_ns: Option<Option<&str>>,
-) -> Option<&'a XmlElement> {
-    feed_children(el, name, atom_ns).next()
+fn feed_child<'a>(el: &'a XmlElement, name: &str, is_atom: bool) -> Option<&'a XmlElement> {
+    feed_children(el, name, is_atom).next()
 }
 
-fn feed_child_inline_text(
-    el: &XmlElement,
-    name: &str,
-    atom_ns: Option<Option<&str>>,
-) -> Option<String> {
+fn feed_child_inline_text(el: &XmlElement, name: &str, is_atom: bool) -> Option<String> {
     let mut out = String::new();
-    collect_descendant_text(&feed_child(el, name, atom_ns)?.nodes, &mut out);
+    collect_descendant_text(&feed_child(el, name, is_atom)?.nodes, &mut out);
     let s = collapse_inline(&out);
     (!s.is_empty()).then_some(s)
 }
@@ -1049,33 +1042,32 @@ fn parse_xml_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
     let kind = kind?;
     let root = &parsed.root;
     let is_atom = kind == "feed";
-    let atom_ns = is_atom.then_some(root.ns.as_deref());
     let (header, container) = match kind {
         "rss" => {
-            let ch = feed_child(root, "channel", None)?;
+            let ch = feed_child(root, "channel", false)?;
             (ch, ch)
         }
-        "rdf:rdf" => (feed_child(root, "channel", None).unwrap_or(root), root),
+        "rdf:rdf" => (feed_child(root, "channel", false).unwrap_or(root), root),
         _ => (root, root),
     };
-    let title = feed_child_inline_text(header, "title", atom_ns);
+    let title = feed_child_inline_text(header, "title", is_atom);
     let description = feed_child(
         header,
         if is_atom { "subtitle" } else { "description" },
-        atom_ns,
+        is_atom,
     )
     .and_then(|el| xml_el_to_body(el, is_atom));
     let entry_tag = if is_atom { "entry" } else { "item" };
-    let total_entries = feed_children(container, entry_tag, atom_ns).count();
-    let items = feed_children(container, entry_tag, atom_ns)
+    let total_entries = feed_children(container, entry_tag, is_atom).count();
+    let items = feed_children(container, entry_tag, is_atom)
         .take(limit)
         .map(|entry| {
-            let item_title = feed_child_inline_text(entry, "title", atom_ns)
+            let item_title = feed_child_inline_text(entry, "title", is_atom)
                 .unwrap_or_else(|| "Untitled".to_string());
             let link = if is_atom {
                 let mut fallback = None;
                 let mut primary = None;
-                for link in feed_children(entry, "link", atom_ns) {
+                for link in feed_children(entry, "link", is_atom) {
                     let Some(href) = link.attr("href").map(str::trim).filter(|s| !s.is_empty())
                     else {
                         continue;
@@ -1092,11 +1084,11 @@ fn parse_xml_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
                 }
                 primary.or(fallback)
             } else {
-                feed_child(entry, "link", None)
+                feed_child(entry, "link", false)
                     .map(|el| el.direct_text().trim().to_string())
                     .filter(|s| !s.is_empty())
                     .or_else(|| {
-                        let g = feed_child(entry, "guid", None)?;
+                        let g = feed_child(entry, "guid", false)?;
                         let perm = g
                             .attr("isPermaLink")
                             .is_none_or(|v| !v.eq_ignore_ascii_case("false"));
@@ -1113,11 +1105,11 @@ fn parse_xml_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
             };
             let published = date_tags
                 .iter()
-                .find_map(|&t| feed_child_inline_text(entry, t, atom_ns));
+                .find_map(|&t| feed_child_inline_text(entry, t, is_atom));
             let summary = feed_child(
                 entry,
                 if is_atom { "summary" } else { "description" },
-                atom_ns,
+                is_atom,
             )
             .and_then(|el| xml_el_to_body(el, is_atom));
             let content = feed_child(
@@ -1127,7 +1119,7 @@ fn parse_xml_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
                 } else {
                     "content:encoded"
                 },
-                atom_ns,
+                is_atom,
             )
             .and_then(|el| xml_el_to_body(el, is_atom));
             FeedItem {

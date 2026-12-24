@@ -43,7 +43,7 @@ pub const IMAGE_ACCEPT_HEADER: &str =
     "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
 pub const ASSET_ACCEPT_HEADER: &str = "*/*";
 pub const DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-pub const DEFAULT_PDF_MAX_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
+pub use crate::extract::pdf::DEFAULT_PDF_MAX_RESPONSE_BYTES;
 pub const DEFAULT_RAW_MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

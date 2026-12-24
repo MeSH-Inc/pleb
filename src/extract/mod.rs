@@ -1133,11 +1133,18 @@ enum AppliedSelection {
     MultiSection(Vec<SectionMatch>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectionUnitStart {
+    pub byte_start: usize,
+    pub heading: String,
+    pub alignment_key: String,
+}
+
 /// Holds renderer output while callers append manifests or browser-captured content.
 pub(crate) struct ExtractedDocumentDraft {
     pub(crate) document: ExtractedDocument,
     selection: AppliedSelection,
-    pub(crate) open_api_spans: Vec<crate::fetch::ProjectionUnitStart>,
+    pub(crate) open_api_spans: Vec<ProjectionUnitStart>,
 }
 
 impl From<ExtractedDocument> for ExtractedDocumentDraft {

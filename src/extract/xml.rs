@@ -7,6 +7,7 @@ use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
 
 pub(crate) const MAX_XML_DEPTH: usize = 64;
+pub(crate) const MAX_NS_URI_BYTES: usize = 256;
 
 /// Create a namespace-aware `quick-xml` reader over `input` (stripping leading UTF-8 BOMs).
 /// DTDs are ignored by callers (`Event::DocType`) so no entity expansion occurs.
@@ -19,13 +20,73 @@ pub(crate) fn new_ns_reader(input: &str, strict_end_names: bool) -> NsReader<&[u
     reader
 }
 
-/// Normalize a `quick-xml` namespace resolution into an owned comparable key
-/// (`Some(uri)` for bound namespaces, `Some("\0prefix")` for undeclared prefixes, `None` for unbound).
-pub(crate) fn ns_key(res: ResolveResult<'_>) -> Option<String> {
-    match res {
-        ResolveResult::Bound(ns) => Some(ns.into_inner().trim().to_string()),
-        ResolveResult::Unknown(prefix) => Some(format!("\0{prefix}")),
-        ResolveResult::Unbound => None,
+/// Borrowed, length-bounded namespace reference derived from `quick_xml::ResolveResult`.
+/// URIs or prefixes exceeding `MAX_NS_URI_BYTES` collapse to `Oversized` without allocating
+/// and never match any known namespace or root namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NsRef<'a> {
+    Unbound,
+    Bound(&'a str),
+    Unknown(String),
+    Oversized,
+}
+
+impl<'a> NsRef<'a> {
+    pub(crate) fn from_resolve(res: ResolveResult<'a>) -> Self {
+        match res {
+            ResolveResult::Bound(ns) => {
+                let trimmed = ns.into_inner().trim();
+                if trimmed.len() > MAX_NS_URI_BYTES {
+                    Self::Oversized
+                } else {
+                    Self::Bound(trimmed)
+                }
+            }
+            ResolveResult::Unknown(prefix) => {
+                if prefix.len() > MAX_NS_URI_BYTES {
+                    Self::Oversized
+                } else {
+                    Self::Unknown(prefix)
+                }
+            }
+            ResolveResult::Unbound => Self::Unbound,
+        }
+    }
+
+    pub(crate) fn bound_uri(&self) -> Option<&'a str> {
+        match self {
+            Self::Bound(uri) => Some(uri),
+            _ => None,
+        }
+    }
+}
+
+/// Owned, length-bounded namespace key stored at most once per parsed XML/sitemap root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RootNs {
+    Unbound,
+    Bound(String),
+    Unknown(String),
+    Oversized,
+}
+
+impl RootNs {
+    pub(crate) fn from_ref(ns: NsRef<'_>) -> Self {
+        match ns {
+            NsRef::Unbound => Self::Unbound,
+            NsRef::Bound(uri) => Self::Bound(uri.to_string()),
+            NsRef::Unknown(prefix) => Self::Unknown(prefix),
+            NsRef::Oversized => Self::Oversized,
+        }
+    }
+
+    pub(crate) fn matches(&self, ns: &NsRef<'_>) -> bool {
+        match (self, ns) {
+            (Self::Unbound, NsRef::Unbound) => true,
+            (Self::Bound(a), NsRef::Bound(b)) => a == b,
+            (Self::Unknown(a), NsRef::Unknown(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -132,7 +193,7 @@ pub(crate) enum XmlNode {
 
 pub(crate) struct XmlElement {
     pub(crate) name: String,
-    pub(crate) ns: Option<String>,
+    pub(crate) in_root_ns: bool,
     pub(crate) attrs: Vec<(String, String)>,
     pub(crate) nodes: Vec<XmlNode>,
 }
@@ -189,6 +250,7 @@ pub(crate) fn parse_xml_root(
     let mut reader = new_ns_reader(input, false);
     let mut stack: Vec<XmlElement> = Vec::new();
     let mut root: Option<XmlElement> = None;
+    let mut root_ns: Option<RootNs> = None;
     let (mut closed, mut incomplete, mut has_channel) = (false, false, false);
 
     let attach = |stack: &mut [XmlElement], root: &mut Option<XmlElement>, el: XmlElement| {
@@ -212,11 +274,18 @@ pub(crate) fn parse_xml_root(
             Ok((_, Event::Decl(_) | Event::DocType(_) | Event::PI(_) | Event::Comment(_))) => {}
             Ok((ns, ref ev @ (Event::Start(ref e) | Event::Empty(ref e)))) => {
                 let name = e.name().into_inner();
-                let resolved_ns = ns_key(ns);
-                if root.is_none() && stack.is_empty() && !accept_root(name, resolved_ns.as_deref())
-                {
-                    return None;
-                }
+                let ns_ref = NsRef::from_resolve(ns);
+                let in_root_ns = if root.is_none() && stack.is_empty() {
+                    if !accept_root(name, ns_ref.bound_uri()) {
+                        return None;
+                    }
+                    let owned = RootNs::from_ref(ns_ref);
+                    let matches = !matches!(owned, RootNs::Oversized);
+                    root_ns = Some(owned);
+                    matches
+                } else {
+                    root_ns.as_ref().is_some_and(|r| r.matches(&ns_ref))
+                };
                 if root.is_some() || stack.len() >= MAX_XML_DEPTH {
                     incomplete = true;
                     break;
@@ -228,7 +297,7 @@ pub(crate) fn parse_xml_root(
                 }
                 let el = XmlElement {
                     name: name.to_string(),
-                    ns: resolved_ns,
+                    in_root_ns,
                     attrs,
                     nodes: Vec::new(),
                 };
@@ -458,5 +527,30 @@ mod tests {
             extract_validated_transcript(deep_tt.as_bytes(), Some("application/xml"), &find_needle)
                 .unwrap();
         assert!(deep_tt_doc.is_source_incomplete());
+    }
+
+    #[test]
+    fn oversized_xmlns_uri_is_bounded_and_non_matching() {
+        let huge_ns = format!("https://example.org/{}", "a".repeat(8192));
+        let children = "<entry><title>item</title></entry>".repeat(2000);
+        let xml = format!(r#"<feed xmlns="{huge_ns}">{children}</feed>"#);
+        let mut root_accepted = false;
+        let parsed = super::parse_xml_root(&xml, false, &mut |name, ns| {
+            assert_eq!(ns, None, "oversized xmlns must not be exposed as a URI");
+            root_accepted = name == "feed";
+            root_accepted
+        })
+        .expect("feed root with oversized xmlns should parse");
+        assert!(root_accepted);
+        assert!(parsed.closed && !parsed.incomplete);
+        assert!(!parsed.root.in_root_ns);
+        let child_count = parsed
+            .root
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, super::XmlNode::Element(el) if !el.in_root_ns))
+            .count();
+        assert_eq!(child_count, 2000);
+        assert!(std::mem::size_of::<super::XmlElement>() <= 88);
     }
 }

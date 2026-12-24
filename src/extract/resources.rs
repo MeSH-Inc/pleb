@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::rc::Rc;
 use url::Url;
 
 use super::html_tree::{has_ancestor_tag, Element, Html, Node, NodeRef};
@@ -141,6 +142,16 @@ const TECHNICAL_VISUAL_EXACT_TOKENS: &[&str] = &[
     "graphviz",
 ];
 
+const MAX_RESOURCE_CONTEXT_BYTES: usize = 512;
+
+fn cap_resource_context(raw: String) -> Rc<str> {
+    if raw.len() <= MAX_RESOURCE_CONTEXT_BYTES {
+        return Rc::from(raw);
+    }
+    let end = super::floor_char_boundary(&raw, MAX_RESOURCE_CONTEXT_BYTES);
+    Rc::from(raw[..end].trim_end())
+}
+
 pub(crate) fn index_resources_in_subtree(
     doc: &Html,
     root: NodeRef<'_>,
@@ -152,82 +163,85 @@ pub(crate) fn index_resources_in_subtree(
         seen_urls: HashSet::new(),
         resources: Vec::new(),
     };
-    walk_for_resources(root, false, None, &mut ctx);
+    walk_for_resources(root, &mut ctx);
     ctx.current_heading = None;
-    index_head_citation_pdf(doc, &mut ctx);
-    for (link, el) in doc.elements() {
-        if el.name() != "link"
-            || el.attr("rel").is_none()
-            || el.attr("type").is_none()
-            || el.attr("href").is_none()
-            || !has_ancestor_tag(link, "head")
-        {
-            continue;
-        }
-        if !el.attr("rel").is_some_and(|rel| {
-            rel.split_ascii_whitespace()
-                .any(|token| token.eq_ignore_ascii_case("alternate"))
-        }) {
-            continue;
-        }
-        let mime = super::extract_mime(el.attr("type"));
-        if !matches!(
-            mime.as_deref(),
-            Some("application/rss+xml" | "application/atom+xml" | "application/feed+json")
-        ) {
-            continue;
-        }
-        if let Some(url) = el
-            .attr("href")
-            .and_then(|raw| resolve_http_url(raw, base_url))
-        {
-            ctx.push(
-                ResourceKind::Document,
-                url.to_string(),
-                mime,
-                el.attr("title").and_then(collapse_non_empty),
-                None,
-                ResourceSalience::Medium,
-            );
-        }
-    }
+    index_head_metadata(doc, &mut ctx);
     ctx.resources
 }
 
-fn index_head_citation_pdf(doc: &Html, ctx: &mut ResourceIndexContext<'_>) {
+fn index_head_metadata(doc: &Html, ctx: &mut ResourceIndexContext<'_>) {
     let (mut pdf_url, mut citation_title) = (None, None);
+    let mut alt_feeds: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     for (node, el) in doc.elements() {
-        if el.name() != "meta" || !has_ancestor_tag(node, "head") {
+        let name = el.name();
+        if !matches!(name, "meta" | "link") || !has_ancestor_tag(node, "head") {
             continue;
         }
-        let (Some(name), Some(content)) = (
-            el.attr("name").map(str::trim),
-            el.attr("content").map(str::trim).filter(|s| !s.is_empty()),
-        ) else {
-            continue;
-        };
-        if pdf_url.is_none() && name.eq_ignore_ascii_case("citation_pdf_url") {
-            pdf_url = Some(content);
-        } else if citation_title.is_none() && name.eq_ignore_ascii_case("citation_title") {
-            citation_title = collapse_non_empty(content);
+        if name == "meta" {
+            let (Some(meta_name), Some(content)) = (
+                el.attr("name").map(str::trim),
+                el.attr("content").map(str::trim).filter(|s| !s.is_empty()),
+            ) else {
+                continue;
+            };
+            if pdf_url.is_none() && meta_name.eq_ignore_ascii_case("citation_pdf_url") {
+                pdf_url = Some(content);
+            } else if citation_title.is_none() && meta_name.eq_ignore_ascii_case("citation_title") {
+                citation_title = collapse_non_empty(content);
+            }
+        } else {
+            let (Some(rel), Some(raw_type), Some(href)) =
+                (el.attr("rel"), el.attr("type"), el.attr("href"))
+            else {
+                continue;
+            };
+            if !rel
+                .split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("alternate"))
+            {
+                continue;
+            }
+            let mime = super::extract_mime(Some(raw_type));
+            if !matches!(
+                mime.as_deref(),
+                Some("application/rss+xml" | "application/atom+xml" | "application/feed+json")
+            ) {
+                continue;
+            }
+            if let Some(url) = resolve_http_url(href, ctx.base_url) {
+                alt_feeds.push((
+                    url.to_string(),
+                    mime,
+                    el.attr("title").and_then(collapse_non_empty),
+                ));
+            }
         }
     }
-    let Some(resolved_url) = pdf_url.and_then(|raw| resolve_http_url(raw, ctx.base_url)) else {
-        return;
-    };
-    ctx.push(
-        ResourceKind::Document,
-        resolved_url.to_string(),
-        Some("application/pdf".to_string()),
-        citation_title.or_else(|| Some("PDF".to_string())),
-        None,
-        ResourceSalience::High,
-    );
+    if let Some(resolved_url) = pdf_url.and_then(|raw| resolve_http_url(raw, ctx.base_url)) {
+        ctx.push(
+            ResourceKind::Document,
+            resolved_url.to_string(),
+            Some("application/pdf".to_string()),
+            citation_title.or_else(|| Some("PDF".to_string())),
+            None,
+            ResourceSalience::High,
+        );
+    }
+    for (url, mime, title) in alt_feeds {
+        ctx.push(
+            ResourceKind::Document,
+            url,
+            mime,
+            title,
+            None,
+            ResourceSalience::Medium,
+        );
+    }
 }
 
 struct ResourceIndexContext<'a> {
     base_url: &'a Url,
-    current_heading: Option<String>,
+    current_heading: Option<Rc<str>>,
     seen_urls: HashSet<String>,
     resources: Vec<ResourceDescriptor>,
 }
@@ -251,7 +265,7 @@ impl ResourceIndexContext<'_> {
             kind,
             url,
             mime_hint,
-            section_heading: self.current_heading.clone(),
+            section_heading: self.current_heading.as_deref().map(str::to_owned),
             label,
             dimensions,
             salience,
@@ -262,12 +276,7 @@ impl ResourceIndexContext<'_> {
     }
 }
 
-fn walk_for_resources(
-    root: NodeRef<'_>,
-    in_figure: bool,
-    figure_caption: Option<&str>,
-    ctx: &mut ResourceIndexContext<'_>,
-) {
+fn walk_for_resources(root: NodeRef<'_>, ctx: &mut ResourceIndexContext<'_>) {
     enum Step<'a> {
         Enter {
             node: NodeRef<'a>,
@@ -275,20 +284,16 @@ fn walk_for_resources(
             in_article: bool,
             caption_idx: Option<usize>,
         },
-        RestoreHeading(Option<String>),
+        RestoreHeading(Option<Rc<str>>),
         PopCaption,
     }
 
-    let mut captions: Vec<String> = Vec::new();
-    let initial_caption_idx = figure_caption.map(|c| {
-        captions.push(c.to_string());
-        0
-    });
+    let mut captions: Vec<Rc<str>> = Vec::new();
     let mut stack: Vec<Step<'_>> = vec![Step::Enter {
         node: root,
         in_article: false,
-        in_figure,
-        caption_idx: initial_caption_idx,
+        in_figure: false,
+        caption_idx: None,
     }];
 
     while let Some(step) = stack.pop() {
@@ -329,7 +334,7 @@ fn walk_for_resources(
 
         if matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
             if let Some(heading) = collapsed_node_text(node) {
-                ctx.current_heading = Some(heading);
+                ctx.current_heading = Some(cap_resource_context(heading));
             }
         }
 
@@ -337,7 +342,7 @@ fn walk_for_resources(
             let saved_heading = ctx.current_heading.clone();
             if tag == "article" {
                 if let Some(heading) = first_article_heading(node) {
-                    ctx.current_heading = Some(heading);
+                    ctx.current_heading = Some(cap_resource_context(heading));
                 }
             }
             stack.push(Step::RestoreHeading(saved_heading));
@@ -355,7 +360,7 @@ fn walk_for_resources(
         if tag == "figure" || has_class_token(el, "figure") {
             let next_caption_idx = if let Some(caption) = find_figcaption_text(node) {
                 let idx = captions.len();
-                captions.push(caption);
+                captions.push(cap_resource_context(caption));
                 stack.push(Step::PopCaption);
                 Some(idx)
             } else {
@@ -372,7 +377,7 @@ fn walk_for_resources(
             continue;
         }
 
-        let current_caption = caption_idx.and_then(|idx| captions.get(idx).map(String::as_str));
+        let current_caption = caption_idx.and_then(|idx| captions.get(idx).map(Rc::as_ref));
 
         if tag == "picture" {
             if let Some((src, alt, title)) = resolve_picture_image(node) {

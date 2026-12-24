@@ -2670,7 +2670,7 @@ fn parse_sitemap_xml(xml: &str) -> Option<ParsedSitemap> {
                     return None;
                 }
                 let local = e.local_name().into_inner();
-                let elem_ns = extract::xml::ns_key(ns);
+                let elem_ns = extract::xml::NsRef::from_resolve(ns);
                 if depth == 0 {
                     if index.is_some() {
                         return None;
@@ -2680,9 +2680,9 @@ fn parse_sitemap_xml(xml: &str) -> Option<ParsedSitemap> {
                         "urlset" => false,
                         _ => return None,
                     });
-                    root_ns = elem_ns;
+                    root_ns = Some(extract::xml::RootNs::from_ref(elem_ns));
                 } else if matches!(ev, Event::Start(_)) {
-                    let same_ns = elem_ns == root_ns;
+                    let same_ns = root_ns.as_ref().is_some_and(|r| r.matches(&elem_ns));
                     if depth == 1 {
                         in_entry = same_ns && local == if index? { "sitemap" } else { "url" };
                     } else if depth == 2 && in_entry && same_ns && local == "loc" {

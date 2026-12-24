@@ -708,19 +708,79 @@ fn pretty_raw_json(
                 .map_err(serde_json::Error::io)
         }
         Some(b'[' | b'{') => {
-            let val: Value = serde_json::from_str(s)?;
-            let pretty = serde_json::to_string_pretty(&val)?;
-            for (idx, line) in pretty.split('\n').enumerate() {
-                if idx > 0 {
-                    w.write_all(b"\n").map_err(serde_json::Error::io)?;
-                    write_json_indent(w, depth).map_err(serde_json::Error::io)?;
-                }
-                w.write_all(line.as_bytes())
-                    .map_err(serde_json::Error::io)?;
-            }
-            Ok(())
+            // Budget exhausted: validate RFC 8259 syntax, lone surrogates, and cumulative depth
+            // without allocating a Value tree or unbounded pretty String, then stream raw bytes.
+            let mut de = serde_json::Deserializer::from_str(s);
+            serde::de::DeserializeSeed::deserialize(
+                DepthCheckSeed(MAX_RAW_JSON_DEPTH.saturating_sub(depth)),
+                &mut de,
+            )?;
+            de.end()?;
+            w.write_all(s.as_bytes()).map_err(serde_json::Error::io)
         }
         _ => w.write_all(s.as_bytes()).map_err(serde_json::Error::io),
+    }
+}
+
+struct DepthCheckSeed(usize);
+
+impl<'de> serde::de::DeserializeSeed<'de> for DepthCheckSeed {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for DepthCheckSeed {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a valid JSON value within nesting depth limit")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        use serde::de::Error as _;
+        if self.0 == 0 {
+            return Err(A::Error::custom("JSON nesting depth limit exceeded"));
+        }
+        while seq.next_element_seed(DepthCheckSeed(self.0 - 1))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        use serde::de::Error as _;
+        if self.0 == 0 {
+            return Err(A::Error::custom("JSON nesting depth limit exceeded"));
+        }
+        while map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+            map.next_value_seed(DepthCheckSeed(self.0 - 1))?;
+        }
+        Ok(())
     }
 }
 
@@ -739,42 +799,32 @@ fn pretty_json_bounded(raw: &str, max_bytes: usize) -> Option<(String, bool)> {
     Some((text, w.truncated))
 }
 
+fn is_short_scalar_array(arr: &[Value]) -> bool {
+    arr.len() <= 8 && arr.iter().all(is_scalar)
+}
+
 fn scalar_summary_cow(val: &Value) -> Cow<'_, str> {
     match val {
         Value::Null => Cow::Borrowed("null"),
         Value::Bool(true) => Cow::Borrowed("true"),
         Value::Bool(false) => Cow::Borrowed("false"),
+        Value::Number(n) => Cow::Owned(n.to_string()),
         Value::String(s) => Cow::Borrowed(s.as_str()),
         Value::Array(arr) if arr.is_empty() => Cow::Borrowed("[]"),
+        Value::Array(arr) if is_short_scalar_array(arr) => Cow::Owned(
+            arr.iter()
+                .map(scalar_summary_cow)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        Value::Array(arr) => Cow::Owned(format!("[{} items]", arr.len())),
         Value::Object(map) if map.is_empty() => Cow::Borrowed("{}"),
-        _ => Cow::Owned(scalar_summary(val)),
+        Value::Object(map) => Cow::Owned(format!("{{{} keys}}", map.len())),
     }
 }
 
 fn scalar_summary(val: &Value) -> String {
-    match val {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Array(arr) => {
-            if arr.is_empty() {
-                "[]".to_string()
-            } else if arr.iter().all(is_scalar) && arr.len() <= 8 {
-                let parts: Vec<String> = arr.iter().map(scalar_summary).collect();
-                parts.join(", ")
-            } else {
-                format!("[{} items]", arr.len())
-            }
-        }
-        Value::Object(map) => {
-            if map.is_empty() {
-                "{}".to_string()
-            } else {
-                format!("{{{} keys}}", map.len())
-            }
-        }
-    }
+    scalar_summary_cow(val).into_owned()
 }
 
 fn is_scalar(val: &Value) -> bool {
@@ -786,7 +836,7 @@ fn is_scalar(val: &Value) -> bool {
 
 fn is_lossy_scalar_summary(val: &Value) -> bool {
     match val {
-        Value::Array(arr) => !arr.is_empty() && !(arr.iter().all(is_scalar) && arr.len() <= 8),
+        Value::Array(arr) => !arr.is_empty() && !is_short_scalar_array(arr),
         Value::Object(map) => !map.is_empty(),
         _ => false,
     }
@@ -936,19 +986,17 @@ fn render_full_mode(
 fn collect_object_columns(items: &[&serde_json::Map<String, Value>]) -> (Vec<String>, bool) {
     let mut cols: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
-    let mut wide = false;
     for map in items.iter().take(MAX_DATA_TABLE_ROWS) {
         for key in map.keys() {
             if seen.insert(key.as_str()) {
                 if cols.len() >= MAX_DATA_TABLE_COLS {
-                    wide = true;
-                } else {
-                    cols.push(key.clone());
+                    return (cols, true);
                 }
+                cols.push(key.clone());
             }
         }
     }
-    (cols, wide)
+    (cols, false)
 }
 
 fn write_table(
@@ -1016,25 +1064,28 @@ fn write_records_overflow_note(w: &mut BoundedWriter, total_rows: usize, is_md: 
     }
 }
 
-fn write_vertical_records(
+fn write_vertical_record_iter<'a, I, P>(
     w: &mut BoundedWriter,
-    records: &[Vec<(String, String)>],
+    records: I,
     total_rows: usize,
     heading_level: usize,
     is_md: bool,
-) {
+) where
+    I: IntoIterator<Item = P>,
+    P: IntoIterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
+{
     let hashes = is_md.then(|| "#".repeat(heading_level.clamp(2, 6)));
-    for (idx, pairs) in records.iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
+    for (idx, pairs) in records.into_iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
         if w.check_full_before_item() {
             break;
         }
         write_record_heading(w, idx, hashes.as_deref());
-        for (k, v) in pairs.iter().take(MAX_DATA_TOP_KEYS) {
+        for (k, v) in pairs.into_iter().take(MAX_DATA_TOP_KEYS) {
             if w.check_full_before_item() {
                 break;
             }
-            let ek = w.escape_cell(k, MAX_DATA_CELL_CHARS, is_md);
-            let ev = w.escape_cell(v, MAX_DATA_CELL_CHARS, is_md);
+            let ek = w.escape_cell(&k, MAX_DATA_CELL_CHARS, is_md);
+            let ev = w.escape_cell(&v, MAX_DATA_CELL_CHARS, is_md);
             w.push_kv(is_md, &ek, &ev);
         }
         w.push_line("");
@@ -1088,32 +1139,22 @@ fn write_json_object_rows(
         write_table(w, &cols, &rows, obj_refs.len(), is_md);
         return;
     }
-    let mut lossy = false;
-    let records: Vec<Vec<(String, String)>> = obj_refs
-        .iter()
-        .take(MAX_DATA_TABLE_ROWS)
-        .map(|m| {
-            m.iter()
-                .take(MAX_DATA_TOP_KEYS)
-                .map(|(k, v)| {
-                    if is_lossy_scalar_summary(v) {
-                        lossy = true;
-                    }
-                    (k.clone(), scalar_summary(v))
-                })
-                .collect()
+    let records = obj_refs.iter().take(MAX_DATA_TABLE_ROWS).map(|m| {
+        m.iter()
+            .take(MAX_DATA_TOP_KEYS)
+            .map(|(k, v)| (Cow::Borrowed(k.as_str()), scalar_summary_cow(v)))
+    });
+    if obj_refs.len() > MAX_DATA_TABLE_ROWS
+        || obj_refs.iter().take(MAX_DATA_TABLE_ROWS).any(|m| {
+            m.len() > MAX_DATA_TOP_KEYS
+                || m.values()
+                    .take(MAX_DATA_TOP_KEYS)
+                    .any(is_lossy_scalar_summary)
         })
-        .collect();
-    if lossy
-        || obj_refs.len() > MAX_DATA_TABLE_ROWS
-        || obj_refs
-            .iter()
-            .take(MAX_DATA_TABLE_ROWS)
-            .any(|m| m.len() > MAX_DATA_TOP_KEYS)
     {
         w.mark_structural_truncation();
     }
-    write_vertical_records(w, &records, obj_refs.len(), heading_level, is_md);
+    write_vertical_record_iter(w, records, obj_refs.len(), heading_level, is_md);
 }
 
 fn write_json_array_with_objs(
@@ -1671,14 +1712,22 @@ fn scan_html_tokens(
 ) -> (Vec<HtmlToken<'_>>, HashMap<unicase::Ascii<&'_ str>, usize>) {
     let mut tokens = Vec::new();
     let mut closing_positions: HashMap<unicase::Ascii<&str>, usize> = HashMap::new();
+    let mut comment_close_missing = false;
     let mut i = 0;
     while let Some(rel) = s[i..].find('<') {
         let lt = i + rel;
         if include_comments && s[lt..].starts_with("<!--") {
-            let end = s[lt + 4..]
-                .find("-->")
-                .map(|off| lt + 4 + off + 2)
-                .unwrap_or(lt + 3);
+            let end = if comment_close_missing {
+                lt + 3
+            } else {
+                match s[lt + 4..].find("-->") {
+                    Some(off) => lt + 4 + off + 2,
+                    None => {
+                        comment_close_missing = true;
+                        lt + 3
+                    }
+                }
+            };
             tokens.push(HtmlToken::Comment { start: lt, end });
             i = end + 1;
             continue;
@@ -1848,9 +1897,8 @@ fn render_embedded_html(fragment: &str, render: JsonRenderFlags) -> String {
     let mut raw = if render.is_md {
         let base =
             ::url::Url::parse(super::url::OFFLINE_NO_BASE_URL).expect("valid offline sentinel URL");
-        let (md, _, _, _) = parsed.into_markdown_with_gates(
+        let md = parsed.into_markdown_fragment(
             ExtractionScope::Clean,
-            super::RevealPolicy::None,
             &base,
             render.include_images,
             render.include_links,
@@ -2236,13 +2284,13 @@ fn collect_distilled_columns<'a>(
     let mut raw_keys: Vec<&'a str> = Vec::new();
     let mut seen_raw: HashSet<DistilledPath<'a>> = HashSet::new();
     let mut truncated_keys = false;
-    for map in &items[..sample_len] {
+    'collect_keys: for map in &items[..sample_len] {
         for key in map.keys() {
             let top = DistilledPath::Top(key.as_str());
             if !seen_raw.contains(&top) {
                 if raw_keys.len() >= JSON_DISTILL_MAX_RAW_KEYS {
                     truncated_keys = true;
-                    continue;
+                    break 'collect_keys;
                 }
                 seen_raw.insert(top);
                 raw_keys.push(key.as_str());
@@ -3101,12 +3149,40 @@ fn project_json(
             selection = super::AppliedSelection::Rows { matched: true };
         }
     }
-    let truncated = w.is_truncated() || input_too_large;
-    let mut document =
-        ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated).with_warning(
-            data_warning(DataFormat::Json, input_too_large, false, w.truncated),
-        );
+    finish_projection(
+        w,
+        DataFormat::Json,
+        input_too_large,
+        false,
+        false,
+        false,
+        selection,
+        options,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_projection(
+    w: BoundedWriter,
+    format: DataFormat,
+    input_too_large: bool,
+    bad_lines: bool,
+    row_cap_truncated: bool,
+    extra_truncated: bool,
+    mut selection: super::AppliedSelection,
+    options: &ExtractOptions,
+) -> ExtractedDocumentDraft {
+    let warning = data_warning(format, input_too_large, bad_lines, w.truncated);
+    let truncated =
+        w.is_truncated() || input_too_large || row_cap_truncated || extra_truncated || bad_lines;
+    let mut document = ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
+        .with_warning(warning);
     document.mark_incomplete_if(input_too_large, super::CompletenessFlags::UPSTREAM_CLIPPED);
+    document.mark_incomplete_if(bad_lines, super::CompletenessFlags::MALFORMED_RECORD);
+    document.mark_incomplete_if(
+        row_cap_truncated,
+        super::CompletenessFlags::ROW_CAP_TRUNCATED,
+    );
     finalize_data_outline(&w, &mut document, &mut selection, options);
     ExtractedDocumentDraft {
         selection,
@@ -3167,16 +3243,14 @@ fn json_root_outline_note(val: &Value, root_type: &str, distill: bool) -> String
             if let Some((container_key, arr)) = detect_single_array_envelope(map) {
                 let key = escape_md_cell(container_key, 48).0;
                 let unit = plural(arr.len(), "item", "items");
-                let meta_keys: Vec<String> = map
-                    .keys()
-                    .filter(|k| k.as_str() != container_key)
-                    .cloned()
-                    .collect();
+                let mut meta_iter = map.keys().filter(|k| k.as_str() != container_key);
+                let meta_keys: Vec<String> = meta_iter.by_ref().take(4).cloned().collect();
                 if !meta_keys.is_empty() {
+                    let has_more = meta_iter.next().is_some();
                     return format!(
                         "JSON object, {key} ({} {unit}; meta: {})",
                         arr.len(),
-                        format_outline_label_preview(&meta_keys, false, 4)
+                        format_outline_label_preview(&meta_keys, has_more, 4)
                     );
                 }
                 return format!("JSON object, {key} ({} {unit})", arr.len());
@@ -3192,8 +3266,7 @@ fn json_root_outline_note(val: &Value, root_type: &str, distill: bool) -> String
                             }
                         }
                     }
-                    is_scalar(v)
-                        || matches!(v, Value::Array(a) if a.len() <= 8 && a.iter().all(is_scalar))
+                    is_scalar(v) || matches!(v, Value::Array(a) if is_short_scalar_array(a))
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
@@ -4005,17 +4078,25 @@ fn project_ndjson(
     w.push_summary_header_noted(is_md, &summary, summary_note);
     w.push_line("");
     let ndjson_all_objects = !parsed.is_empty() && parsed.iter().all(Value::is_object);
+    let ndjson_obj_refs: Vec<&serde_json::Map<String, Value>> = if ndjson_all_objects {
+        parsed.iter().filter_map(Value::as_object).collect()
+    } else {
+        Vec::new()
+    };
+    let precomputed_cols = (ndjson_all_objects
+        && ((is_md && w.track_outline)
+            || (options.focus.is_some()
+                && options.scope != ExtractionScope::Full
+                && total_lines <= MAX_DATA_TABLE_ROWS)))
+        .then(|| collect_object_columns(&ndjson_obj_refs));
     if is_md {
         let records_note = w.track_outline.then(|| {
             let unit = plural(total_lines, "line", "lines");
-            if ndjson_all_objects {
-                let objs: Vec<&serde_json::Map<String, Value>> =
-                    parsed.iter().filter_map(Value::as_object).collect();
-                let (cols, wide) = collect_object_columns(&objs);
+            if let Some((cols, wide)) = precomputed_cols.as_ref() {
                 if !cols.is_empty() {
                     return format!(
                         "{total_lines} {unit}; cols: {}",
-                        format_outline_label_preview(&cols, wide, 8)
+                        format_outline_label_preview(cols, *wide, 8)
                     );
                 }
             }
@@ -4034,11 +4115,8 @@ fn project_ndjson(
         && options.scope != ExtractionScope::Full
         && ndjson_all_objects
         && total_lines <= MAX_DATA_TABLE_ROWS)
-        .then(|| {
-            let obj_refs: Vec<&serde_json::Map<String, Value>> =
-                parsed.iter().filter_map(Value::as_object).collect();
-            collect_object_columns(&obj_refs)
-        });
+        .then_some(precomputed_cols)
+        .flatten();
     let ndjson_wide = precomputed_cols.as_ref().is_some_and(|&(_, wide)| wide);
     let preview_lossy = options.focus.is_some()
         && (options.scope == ExtractionScope::Full
@@ -4098,27 +4176,16 @@ fn project_ndjson(
         );
     }
 
-    let truncated =
-        w.is_truncated() || input_too_large || total_lines > MAX_DATA_TABLE_ROWS || bad_lines > 0;
-    let mut document = ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
-        .with_warning(data_warning(
-            DataFormat::Ndjson,
-            input_too_large,
-            bad_lines > 0,
-            w.truncated,
-        ));
-    document.mark_incomplete_if(input_too_large, super::CompletenessFlags::UPSTREAM_CLIPPED);
-    document.mark_incomplete_if(bad_lines > 0, super::CompletenessFlags::MALFORMED_RECORD);
-    document.mark_incomplete_if(
+    finish_projection(
+        w,
+        DataFormat::Ndjson,
+        input_too_large,
+        bad_lines > 0,
         total_lines > MAX_DATA_TABLE_ROWS,
-        super::CompletenessFlags::ROW_CAP_TRUNCATED,
-    );
-    let mut selection = selection;
-    finalize_data_outline(&w, &mut document, &mut selection, options);
-    ExtractedDocumentDraft {
+        false,
         selection,
-        ..document.into()
-    }
+        options,
+    )
 }
 
 /// Streaming RFC 4180 delimited scanner (`csv`/`tsv`) supporting quoted fields,
@@ -4555,16 +4622,16 @@ fn project_delimited(
             header_values.resize(rows.len(), String::new());
             let values: Vec<_> = header_values.into_iter().map(|v| vec![v]).collect();
             write_table(&mut w, &column, &values, total_rows, is_md);
-            let truncated = w.is_truncated()
-                || input_too_large
-                || total_rows > MAX_DATA_TABLE_ROWS
-                || cell_truncated;
-            let document = ExtractedDocument::plain(None, w.buf.trim_end().to_owned(), truncated)
-                .with_warning(data_warning(format, input_too_large, false, w.truncated));
-            return ExtractedDocumentDraft {
-                selection: super::AppliedSelection::Rows { matched: true },
-                ..document.into()
-            };
+            return finish_projection(
+                w,
+                format,
+                input_too_large,
+                false,
+                false,
+                total_rows > MAX_DATA_TABLE_ROWS || cell_truncated,
+                super::AppliedSelection::Rows { matched: true },
+                options,
+            );
         }
     }
     if !wide && !matched {
@@ -4627,32 +4694,29 @@ fn project_delimited(
             w.push_noted_heading("## Records", rows_cols_note);
             w.push_line("");
         }
-        let records: Vec<Vec<(String, String)>> = rows
-            .iter()
-            .enumerate()
-            .map(|(number, r)| {
-                let first = matched.then(|| &matching_columns[number]);
-                let leading = first.map(|(idx, value, _)| {
-                    let name = headers
-                        .get(*idx)
-                        .cloned()
-                        .unwrap_or_else(|| format!("col_{}", idx + 1));
-                    (name, value.clone())
-                });
-                leading
-                    .into_iter()
-                    .chain(
-                        headers
-                            .iter()
-                            .enumerate()
-                            .filter(|(idx, _)| first.is_none_or(|(col, ..)| idx != col))
-                            .map(|(idx, h)| (h.clone(), r.get(idx).cloned().unwrap_or_default())),
-                    )
-                    .take(MAX_DATA_TOP_KEYS)
-                    .collect()
-            })
-            .collect();
-        write_vertical_records(&mut w, &records, displayed_total, 3, is_md);
+        let records = rows.iter().enumerate().map(|(number, r)| {
+            let first = matched.then(|| &matching_columns[number]);
+            let leading = first.map(|(idx, value, _)| {
+                let name = headers
+                    .get(*idx)
+                    .map(|h| Cow::Borrowed(h.as_str()))
+                    .unwrap_or_else(|| Cow::Owned(format!("col_{}", idx + 1)));
+                (name, Cow::Borrowed(value.as_str()))
+            });
+            leading.into_iter().chain(
+                headers
+                    .iter()
+                    .enumerate()
+                    .filter(move |(idx, _)| first.is_none_or(|(col, ..)| idx != col))
+                    .map(move |(idx, h)| {
+                        (
+                            Cow::Borrowed(h.as_str()),
+                            Cow::Borrowed(r.get(idx).map(String::as_str).unwrap_or("")),
+                        )
+                    }),
+            )
+        });
+        write_vertical_record_iter(&mut w, records, displayed_total, 3, is_md);
     } else {
         if is_md {
             w.push_noted_heading("## Table", rows_cols_note);
@@ -4684,24 +4748,16 @@ fn project_delimited(
         }
         w.mark_structural_truncation();
     }
-    let truncated = w.is_truncated()
-        || input_too_large
-        || total_rows > MAX_DATA_TABLE_ROWS
-        || dropped_extra_cols
-        || cell_truncated;
-    let mut document = ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
-        .with_warning(data_warning(format, input_too_large, false, w.truncated));
-    document.mark_incomplete_if(input_too_large, super::CompletenessFlags::UPSTREAM_CLIPPED);
-    document.mark_incomplete_if(
+    finish_projection(
+        w,
+        format,
+        input_too_large,
+        false,
         total_rows > MAX_DATA_TABLE_ROWS,
-        super::CompletenessFlags::ROW_CAP_TRUNCATED,
-    );
-    let mut selection = selection;
-    finalize_data_outline(&w, &mut document, &mut selection, options);
-    ExtractedDocumentDraft {
+        dropped_extra_cols || cell_truncated,
         selection,
-        ..document.into()
-    }
+        options,
+    )
 }
 
 /// Extract and finalize a structured document independently of the HTML extraction pipeline.

@@ -11,9 +11,9 @@ use tokio::sync::Semaphore;
 
 use crate::extract::markdown::demote_nested_headings;
 use crate::extract::{floor_char_boundary, ExtractOptions, ExtractedDocument, OutputFormat};
-use crate::fetch::{ContentOutcome, UnsupportedContentReason};
-use crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES;
+use crate::policy::ContentOutcome;
 
+pub const DEFAULT_PDF_MAX_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_PDF_PAGES: usize = 200;
 pub const MAX_PDF_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub const PDF_EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -84,16 +84,6 @@ pub enum PdfWorkerError {
     ParseError,
     Timeout,
     WorkerFailed,
-}
-
-impl PdfWorkerError {
-    pub fn into_unsupported_reason(self) -> UnsupportedContentReason {
-        match self {
-            Self::Encrypted => UnsupportedContentReason::EncryptedPdf,
-            Self::Timeout => UnsupportedContentReason::PdfWorkerTimeout,
-            Self::ParseError | Self::WorkerFailed => UnsupportedContentReason::PdfParseError,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,124 +573,84 @@ pub const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
 #[doc(hidden)]
 pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
-/// Tight post-stdin Linux `x86_64` syscall allowlist for pure-safe in-memory PDF extraction.
-/// Closes `io_uring_*`, path opens/mutations (`open*`, `truncate`, `fchmodat`, `fchownat`,
-/// `utimensat`, `mknodat`, `rmdir`, `*setxattr`), `kill`/`tkill`/`tgkill`, sockets, `exec*`,
-/// process creation, and unknown future syscalls by construction.
-const LINUX_X86_64_ALLOWED_SYSCALLS: &[u32] = &[
-    1,   // write
-    3,   // close
-    5,   // fstat (fd-only, no path)
-    8,   // lseek
-    9,   // mmap
-    10,  // mprotect
-    11,  // munmap
-    12,  // brk
-    13,  // rt_sigaction
-    14,  // rt_sigprocmask
-    15,  // rt_sigreturn
-    20,  // writev
-    24,  // sched_yield
-    25,  // mremap
-    28,  // madvise
-    39,  // getpid
-    60,  // exit
-    96,  // gettimeofday
-    131, // sigaltstack
-    186, // gettid
-    202, // futex
-    219, // restart_syscall
-    228, // clock_gettime
-    231, // exit_group
-    318, // getrandom
-];
+macro_rules! define_linux_seccomp_allowlist {
+    ($name:ident, $arch:literal, [ $( ($nr:expr, $sys:ident) ),+ $(,)? ]) => {
+        const $name: &[u32] = &[ $( $nr ),+ ];
+        #[cfg(all(target_os = "linux", target_arch = $arch))]
+        const _: () = {
+            $( assert!($nr == libc::$sys as u32); )+
+        };
+    };
+}
 
-/// Tight post-stdin Linux `aarch64` syscall allowlist matching `LINUX_X86_64_ALLOWED_SYSCALLS`.
-const LINUX_AARCH64_ALLOWED_SYSCALLS: &[u32] = &[
-    57,  // close
-    62,  // lseek
-    64,  // write
-    66,  // writev
-    80,  // fstat (fd-only, no path)
-    93,  // exit
-    94,  // exit_group
-    98,  // futex
-    113, // clock_gettime
-    124, // sched_yield
-    128, // restart_syscall
-    132, // sigaltstack
-    134, // rt_sigaction
-    135, // rt_sigprocmask
-    139, // rt_sigreturn
-    169, // gettimeofday
-    172, // getpid
-    178, // gettid
-    214, // brk
-    215, // munmap
-    216, // mremap
-    222, // mmap
-    226, // mprotect
-    233, // madvise
-    278, // getrandom
-];
+// Tight post-stdin Linux `x86_64` syscall allowlist for pure-safe in-memory PDF extraction.
+// Closes `io_uring_*`, path opens/mutations (`open*`, `truncate`, `fchmodat`, `fchownat`,
+// `utimensat`, `mknodat`, `rmdir`, `*setxattr`), `kill`/`tkill`/`tgkill`, sockets, `exec*`,
+// process creation, and unknown future syscalls by construction.
+define_linux_seccomp_allowlist!(
+    LINUX_X86_64_ALLOWED_SYSCALLS,
+    "x86_64",
+    [
+        (1, SYS_write),
+        (3, SYS_close),
+        (5, SYS_fstat), // fd-only, no path
+        (8, SYS_lseek),
+        (9, SYS_mmap),
+        (10, SYS_mprotect),
+        (11, SYS_munmap),
+        (12, SYS_brk),
+        (13, SYS_rt_sigaction),
+        (14, SYS_rt_sigprocmask),
+        (15, SYS_rt_sigreturn),
+        (20, SYS_writev),
+        (24, SYS_sched_yield),
+        (25, SYS_mremap),
+        (28, SYS_madvise),
+        (39, SYS_getpid),
+        (60, SYS_exit),
+        (96, SYS_gettimeofday),
+        (131, SYS_sigaltstack),
+        (186, SYS_gettid),
+        (202, SYS_futex),
+        (219, SYS_restart_syscall),
+        (228, SYS_clock_gettime),
+        (231, SYS_exit_group),
+        (318, SYS_getrandom),
+    ]
+);
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const _: () = {
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[0] == libc::SYS_write as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[1] == libc::SYS_close as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[2] == libc::SYS_fstat as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[3] == libc::SYS_lseek as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[4] == libc::SYS_mmap as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[5] == libc::SYS_mprotect as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[6] == libc::SYS_munmap as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[7] == libc::SYS_brk as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[8] == libc::SYS_rt_sigaction as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[9] == libc::SYS_rt_sigprocmask as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[10] == libc::SYS_rt_sigreturn as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[11] == libc::SYS_writev as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[12] == libc::SYS_sched_yield as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[13] == libc::SYS_mremap as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[14] == libc::SYS_madvise as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[15] == libc::SYS_getpid as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[16] == libc::SYS_exit as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[17] == libc::SYS_gettimeofday as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[18] == libc::SYS_sigaltstack as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[19] == libc::SYS_gettid as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[20] == libc::SYS_futex as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[21] == libc::SYS_restart_syscall as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[22] == libc::SYS_clock_gettime as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[23] == libc::SYS_exit_group as u32);
-    assert!(LINUX_X86_64_ALLOWED_SYSCALLS[24] == libc::SYS_getrandom as u32);
-};
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const _: () = {
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[0] == libc::SYS_close as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[1] == libc::SYS_lseek as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[2] == libc::SYS_write as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[3] == libc::SYS_writev as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[4] == libc::SYS_fstat as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[5] == libc::SYS_exit as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[6] == libc::SYS_exit_group as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[7] == libc::SYS_futex as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[8] == libc::SYS_clock_gettime as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[9] == libc::SYS_sched_yield as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[10] == libc::SYS_restart_syscall as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[11] == libc::SYS_sigaltstack as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[12] == libc::SYS_rt_sigaction as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[13] == libc::SYS_rt_sigprocmask as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[14] == libc::SYS_rt_sigreturn as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[15] == libc::SYS_gettimeofday as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[16] == libc::SYS_getpid as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[17] == libc::SYS_gettid as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[18] == libc::SYS_brk as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[19] == libc::SYS_munmap as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[20] == libc::SYS_mremap as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[21] == libc::SYS_mmap as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[22] == libc::SYS_mprotect as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[23] == libc::SYS_madvise as u32);
-    assert!(LINUX_AARCH64_ALLOWED_SYSCALLS[24] == libc::SYS_getrandom as u32);
-};
+// Tight post-stdin Linux `aarch64` syscall allowlist matching `LINUX_X86_64_ALLOWED_SYSCALLS`.
+define_linux_seccomp_allowlist!(
+    LINUX_AARCH64_ALLOWED_SYSCALLS,
+    "aarch64",
+    [
+        (57, SYS_close),
+        (62, SYS_lseek),
+        (64, SYS_write),
+        (66, SYS_writev),
+        (80, SYS_fstat), // fd-only, no path
+        (93, SYS_exit),
+        (94, SYS_exit_group),
+        (98, SYS_futex),
+        (113, SYS_clock_gettime),
+        (124, SYS_sched_yield),
+        (128, SYS_restart_syscall),
+        (132, SYS_sigaltstack),
+        (134, SYS_rt_sigaction),
+        (135, SYS_rt_sigprocmask),
+        (139, SYS_rt_sigreturn),
+        (169, SYS_gettimeofday),
+        (172, SYS_getpid),
+        (178, SYS_gettid),
+        (214, SYS_brk),
+        (215, SYS_munmap),
+        (216, SYS_mremap),
+        (222, SYS_mmap),
+        (226, SYS_mprotect),
+        (233, SYS_madvise),
+        (278, SYS_getrandom),
+    ]
+);
 
 /// Builds a classic BPF seccomp **allowlist** filter that:
 /// 1. Verifies `seccomp_data.arch == audit_arch` (killing the process on mismatch).
@@ -893,7 +843,6 @@ fn prewarm_pdf_worker_state() {
 
 /// Layer 1 (step A): changes working directory to `/` and closes `stdin` (fd 0) plus all
 /// inherited file descriptors `> 2`, leaving only `stdout` (1) and `stderr` (2).
-#[cfg(unix)]
 fn close_non_stdio_fds_and_chdir_root() -> Result<()> {
     if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
         bail!("chdir(\"/\") failed: {}", std::io::Error::last_os_error());
@@ -944,7 +893,6 @@ fn close_non_stdio_fds_and_chdir_root() -> Result<()> {
 /// Layer 1 (step B): clamps `RLIMIT_CORE`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE`, and `RLIMIT_NPROC`
 /// to `0` so the worker cannot dump core, grow regular files, allocate new FDs/sockets, or
 /// spawn child processes.
-#[cfg(unix)]
 fn apply_zero_posix_rlimits() -> Result<()> {
     let zero = libc::rlimit {
         rlim_cur: 0,
@@ -1124,7 +1072,6 @@ fn apply_worker_post_stdin_sandbox() -> Result<PdfSandboxPosture> {
     }
 
     #[cfg(all(
-        unix,
         not(target_os = "macos"),
         not(all(
             target_os = "linux",
@@ -1134,11 +1081,6 @@ fn apply_worker_post_stdin_sandbox() -> Result<PdfSandboxPosture> {
     {
         close_non_stdio_fds_and_chdir_root()?;
         apply_zero_posix_rlimits()?;
-        Ok(PdfSandboxPosture::RlimitOnly)
-    }
-
-    #[cfg(not(unix))]
-    {
         Ok(PdfSandboxPosture::RlimitOnly)
     }
 }
@@ -1215,7 +1157,6 @@ pub fn probe_pdf_worker_sandbox_status() -> PdfSandboxStatus {
     }
 
     #[cfg(all(
-        unix,
         not(target_os = "macos"),
         not(all(
             target_os = "linux",
@@ -1231,20 +1172,9 @@ pub fn probe_pdf_worker_sandbox_status() -> PdfSandboxStatus {
                 .to_string(),
         }
     }
-
-    #[cfg(not(unix))]
-    {
-        PdfSandboxStatus {
-            posture: PdfSandboxPosture::RlimitOnly,
-            kernel_enforced: false,
-            rlimits_enforced: false,
-            detail: "non-Unix target without OS worker sandbox".to_string(),
-        }
-    }
 }
 
 /// Test-only hook exercising Layer 1 POSIX resource containment independently of Layer 2 MAC/seccomp.
-#[cfg(unix)]
 #[doc(hidden)]
 pub fn test_apply_posix_layer1_only() -> Result<()> {
     prewarm_pdf_worker_state();
@@ -1339,7 +1269,7 @@ pub fn fuzz_parse_pdf_bytes(bytes: &[u8]) {
     if matches!(
         hayro_syntax::Pdf::new_with_password(
             Arc::new(bytes.to_vec()),
-            "\x01__pleb_reject_encrypted_pdf__",
+            super::pdf_engine::REJECT_ENCRYPTED_PASSWORD,
         ),
         Err(hayro_syntax::LoadPdfError::Decryption(_))
     ) {
@@ -1361,7 +1291,6 @@ pub fn fuzz_parse_pdf_bytes(bytes: &[u8]) {
 }
 
 fn apply_worker_rlimits() {
-    #[cfg(unix)]
     unsafe {
         // Best-effort soft resource limits (some OS/sandbox configurations disallow raising/setting RLIMIT_AS).
         let cpu = libc::rlimit {
@@ -1637,6 +1566,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     let mut failed_pages = 0usize;
     let mut has_unextracted_image_page = false;
     let mut has_suppressed_invisible_text = false;
+    let mut has_incomplete_pages = false;
     let mut page_starts = Vec::new();
 
     let extras = doc.extract_document_extras(pages_to_inspect);
@@ -1646,7 +1576,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     doc.learn_margins(pages_to_inspect);
     for page_idx in 0..pages_to_inspect {
         inspected_pages += 1;
-        let (mut page_text, heading, suppressed_invisible) =
+        let (mut page_text, heading, suppressed_invisible, page_incomplete) =
             match doc.extract_page_checked(page_idx, is_md) {
                 Ok(text) => text,
                 Err(()) => {
@@ -1658,6 +1588,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
                 }
             };
         has_suppressed_invisible_text = has_suppressed_invisible_text || suppressed_invisible;
+        has_incomplete_pages = has_incomplete_pages || page_incomplete;
         title = title.or(heading);
         if req.strip_concealed_unicode {
             super::strip_concealed_unicode(&mut page_text);
@@ -1805,7 +1736,8 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             has_incomplete_pages: failed_pages > 0
                 || has_unextracted_image_page
                 || has_unresolved_annotations
-                || has_suppressed_invisible_text,
+                || has_suppressed_invisible_text
+                || has_incomplete_pages,
             outcome: Some(outcome),
             warning_kind,
             page_starts,

@@ -66,12 +66,7 @@ pub struct AcquiredRepresentation {
     pub(super) history_redirect_urls: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectionUnitStart {
-    pub byte_start: usize,
-    pub heading: String,
-    pub alignment_key: String,
-}
+pub use crate::extract::ProjectionUnitStart;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectionUnitsHint {
@@ -341,7 +336,7 @@ pub(super) async fn project_representation_with_options(
                     url: "stored representation".into(),
                     content_type: Some("application/pdf".into()),
                     byte_count: raw_bytes.len(),
-                    reason: error.into_unsupported_reason(),
+                    reason: super::pdf_worker_error_reason(error),
                 })?;
         return Ok(ProjectedRepresentation {
             document: result.document,

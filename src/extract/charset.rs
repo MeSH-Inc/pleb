@@ -3,7 +3,7 @@
 /// WHATWG Windows-1252 mapping for byte range `0x80..=0x9F`.
 /// Undefined code points (`0x81`, `0x8D`, `0x8F`, `0x90`, `0x9D`) map to their
 /// corresponding C1 control characters per the WHATWG Encoding Standard.
-const WINDOWS_1252_80_9F: [char; 32] = [
+pub(crate) const WINDOWS_1252_80_9F: [char; 32] = [
     '\u{20AC}', // 0x80 €
     '\u{0081}', // 0x81
     '\u{201A}', // 0x82 ‚

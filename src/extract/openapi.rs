@@ -1,15 +1,17 @@
-use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
 
 use super::data::{escape_md_cell, BoundedWriter};
 use super::{
-    focus, strip_concealed_unicode, AppliedSelection, ExtractOptions, ExtractionScope, OutputFormat,
+    focus, strip_concealed_unicode, AppliedSelection, ExtractOptions, ExtractionScope,
+    OutputFormat, ProjectionUnitStart,
 };
 
 pub(super) const MAX_OPENAPI_OUTPUT_BYTES: usize = 128 * 1024;
 const MAX_REF_DEPTH: usize = 4;
+const MAX_JSON_POINTER_BYTES: usize = 4096;
 const MAX_INDEX_OPERATIONS: usize = 24;
 const MAX_SCHEMA_DEPTH: usize = 3;
 const MAX_SCHEMA_FIELDS: usize = 8;
@@ -113,11 +115,7 @@ impl<'a> Specification<'a> {
         writer: &mut BoundedWriter,
         options: &ExtractOptions,
         selection: Selection<'_>,
-    ) -> (
-        AppliedSelection,
-        Option<String>,
-        Vec<crate::fetch::ProjectionUnitStart>,
-    ) {
+    ) -> (AppliedSelection, Option<String>, Vec<ProjectionUnitStart>) {
         let mut operations = Vec::new();
         let mut unresolved = Vec::new();
         for (path, item) in self.paths.iter().filter(|(path, _)| path.starts_with('/')) {
@@ -214,7 +212,7 @@ impl<'a> Specification<'a> {
                     strip_concealed_unicode(&mut heading);
                     strip_concealed_unicode(&mut alignment_key);
                 }
-                crate::fetch::ProjectionUnitStart {
+                ProjectionUnitStart {
                     byte_start: start,
                     heading,
                     alignment_key,
@@ -275,7 +273,7 @@ impl<'a> Specification<'a> {
                                 strip_concealed_unicode(&mut heading);
                                 strip_concealed_unicode(&mut alignment_key);
                             }
-                            spans.push(crate::fetch::ProjectionUnitStart {
+                            spans.push(ProjectionUnitStart {
                                 byte_start: schema_start,
                                 heading,
                                 alignment_key,
@@ -689,6 +687,33 @@ impl<'a> Specification<'a> {
         if let Some(allowed) = schema.as_bool() {
             return if allowed { "any" } else { "never" }.to_owned();
         }
+        if ancestors.is_empty() {
+            let key = (std::ptr::from_ref(schema) as usize, depth);
+            if let Some((cached, omissions)) = clipping.shape_cache.borrow().get(&key) {
+                clipping
+                    .omissions
+                    .set(clipping.omissions.get() + *omissions);
+                return cached.clone();
+            }
+            let before = clipping.omissions.get();
+            let rendered = self.shape_uncached(clipping, schema, depth, ancestors);
+            let delta = clipping.omissions.get().saturating_sub(before);
+            clipping
+                .shape_cache
+                .borrow_mut()
+                .insert(key, (rendered.clone(), delta));
+            return rendered;
+        }
+        self.shape_uncached(clipping, schema, depth, ancestors)
+    }
+
+    fn shape_uncached(
+        &self,
+        clipping: &Clipping,
+        schema: &'a Value,
+        depth: usize,
+        ancestors: &[&'a Value],
+    ) -> String {
         let kind = text(&schema["type"]);
         let format = clipped(clipping, text(&schema["format"]), 60);
         if depth >= MAX_SCHEMA_DEPTH {
@@ -1010,6 +1035,7 @@ fn text(value: &Value) -> &str {
 #[derive(Default)]
 struct Clipping {
     omissions: Cell<usize>,
+    shape_cache: RefCell<HashMap<(usize, usize), (String, usize)>>,
 }
 
 fn clipped(clipping: &Clipping, value: &str, characters: usize) -> String {
@@ -1065,6 +1091,9 @@ fn field(clipping: &Clipping, name: &str, required: bool, shape: &str) -> String
 }
 
 fn resolve_json_pointer<'a>(mut current: &'a Value, pointer: &str) -> Option<&'a Value> {
+    if pointer.len() > MAX_JSON_POINTER_BYTES {
+        return None;
+    }
     for raw_segment in pointer.strip_prefix('/')?.split('/') {
         let decoded = super::url::percent_decode(raw_segment).ok()?;
         let token = decoded.replace("~1", "/").replace("~0", "~");
@@ -1079,6 +1108,9 @@ fn resolve_json_pointer<'a>(mut current: &'a Value, pointer: &str) -> Option<&'a
 
 fn reference_name(clipping: &Clipping, reference: &str) -> String {
     let name = reference.rsplit('/').next().unwrap_or(reference);
+    if name.len() > MAX_JSON_POINTER_BYTES {
+        return clipped(clipping, name, 100);
+    }
     let decoded = super::url::percent_decode(name).unwrap_or_else(|_| name.into());
     clipped(
         clipping,

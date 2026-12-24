@@ -1,4 +1,5 @@
 use anyhow::Result;
+use std::rc::Rc;
 
 use super::{
     dom::collapse_inline_whitespace, ExtractOptions, ExtractedDocument, ExtractionScope,
@@ -255,9 +256,9 @@ fn parse_vtt_or_srt(stripped: &str, is_markdown: bool) -> Option<ParsedTranscrip
     let mut out_lines: Vec<String> = Vec::new();
     let mut cue = None;
     let mut last_anchor = None;
-    let mut active_speaker: Option<String> = None;
-    let mut pending_voice: Option<String> = None;
-    let mut last_emitted: Option<(Option<String>, String)> = None;
+    let mut active_speaker: Option<Rc<str>> = None;
+    let mut pending_voice: Option<Rc<str>> = None;
+    let mut last_emitted: Option<String> = None;
 
     let mut i = skip_webvtt_header(&lines);
     let mut in_skip_block = false;
@@ -332,45 +333,29 @@ fn parse_vtt_or_srt(stripped: &str, is_markdown: bool) -> Option<ParsedTranscrip
         for (speaker, segment) in extract_voice_segments(trimmed, &mut pending_voice) {
             let stripped_tags = strip_inline_cue_tags(&segment);
             let decoded = super::xml::decode_xml_entities(&stripped_tags);
-            let normalized = collapse_inline_whitespace(&decoded);
-            let text = normalized.trim();
-
-            if text.is_empty() {
+            if decoded.trim().is_empty() {
                 continue;
             }
 
             let speaker_changed = match speaker {
-                Some(ref s) if active_speaker.as_deref() != Some(s.as_str()) => {
-                    active_speaker = Some(s.clone());
+                Some(ref s) if active_speaker.as_deref() != Some(s.as_ref()) => {
+                    active_speaker = Some(Rc::clone(s));
                     true
                 }
                 _ => false,
             };
 
-            let dedup_key = (active_speaker.clone(), text.to_string());
-            if last_emitted.as_ref() == Some(&dedup_key) {
-                continue;
-            }
-            last_emitted = Some(dedup_key);
-
-            out_lines.push(
-                match active_speaker.as_deref().filter(|_| speaker_changed) {
-                    Some(s) if is_markdown => format!("**[{s}]:** {text}"),
-                    Some(s) => format!("[{s}]: {text}"),
-                    None => text.to_string(),
-                },
+            let label = active_speaker.as_deref().filter(|_| speaker_changed);
+            push_timed_cue(
+                &mut out_lines,
+                &mut last_anchor,
+                &mut last_emitted,
+                cue,
+                label,
+                is_markdown,
+                speaker_changed,
+                &decoded,
             );
-
-            if let Some(time) = cue {
-                if speaker_changed || last_anchor.is_none_or(|prev| time.saturating_sub(prev) >= 60)
-                {
-                    last_anchor = Some(time);
-                    out_lines
-                        .last_mut()
-                        .unwrap()
-                        .insert_str(0, &format!("[{:02}:{:02}] ", time / 60, time % 60));
-                }
-            }
         }
         i += 1;
     }
@@ -391,22 +376,30 @@ fn parse_vtt_or_srt(stripped: &str, is_markdown: bool) -> Option<ParsedTranscrip
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_timed_cue(
     out_lines: &mut Vec<String>,
     last_anchor: &mut Option<u64>,
     last_emitted: &mut Option<String>,
     time: Option<u64>,
+    speaker: Option<&str>,
+    is_markdown: bool,
+    force_anchor: bool,
     raw_text: &str,
 ) {
     let normalized = collapse_inline_whitespace(raw_text);
     let text = normalized.trim();
-    if text.is_empty() || last_emitted.as_deref() == Some(text) {
+    if text.is_empty() || (!force_anchor && last_emitted.as_deref() == Some(text)) {
         return;
     }
     *last_emitted = Some(text.to_string());
-    let mut line = text.to_string();
+    let mut line = match speaker {
+        Some(s) if is_markdown => format!("**[{s}]:** {text}"),
+        Some(s) => format!("[{s}]: {text}"),
+        None => text.to_string(),
+    };
     if let Some(secs) = time {
-        if last_anchor.is_none_or(|prev| secs.saturating_sub(prev) >= 60) {
+        if force_anchor || last_anchor.is_none_or(|prev| secs.saturating_sub(prev) >= 60) {
             *last_anchor = Some(secs);
             line.insert_str(0, &format!("[{:02}:{:02}] ", secs / 60, secs % 60));
         }
@@ -459,7 +452,16 @@ fn walk_timedtext_nodes(
                         .map(|ms| ms / 1000)
                 };
                 if time.is_some() {
-                    push_timed_cue(&mut state.0, &mut state.1, &mut state.2, time, &buf);
+                    push_timed_cue(
+                        &mut state.0,
+                        &mut state.1,
+                        &mut state.2,
+                        time,
+                        None,
+                        false,
+                        false,
+                        &buf,
+                    );
                 } else {
                     state.3 = true;
                 }
@@ -527,6 +529,9 @@ fn extract_timedtext_json3(body: &str) -> Option<(String, bool)> {
             &mut last_anchor,
             &mut last_emitted,
             Some(start_ms / 1000),
+            None,
+            false,
+            false,
             &combined,
         );
     }
@@ -577,10 +582,10 @@ fn is_timing_line(trimmed: &str) -> bool {
 
 fn extract_voice_segments(
     line: &str,
-    pending_voice: &mut Option<String>,
-) -> Vec<(Option<String>, String)> {
-    let mut segments: Vec<(Option<String>, String)> = Vec::new();
-    let mut cur_speaker: Option<String> = pending_voice.clone();
+    pending_voice: &mut Option<Rc<str>>,
+) -> Vec<(Option<Rc<str>>, String)> {
+    let mut segments: Vec<(Option<Rc<str>>, String)> = Vec::new();
+    let mut cur_speaker: Option<Rc<str>> = pending_voice.clone();
     let mut cur_text = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let mut i = 0usize;
@@ -608,8 +613,9 @@ fn extract_voice_segments(
                     if !cur_text.is_empty() {
                         segments.push((cur_speaker.take(), std::mem::take(&mut cur_text)));
                     }
-                    cur_speaker = Some(cleaned.to_string());
-                    *pending_voice = Some(cleaned.to_string());
+                    let speaker_rc: Rc<str> = Rc::from(cleaned);
+                    cur_speaker = Some(Rc::clone(&speaker_rc));
+                    *pending_voice = Some(speaker_rc);
                 }
                 i += rel_end + 1;
                 continue;
