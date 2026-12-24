@@ -4,7 +4,7 @@ use super::{ensure_public_only_url, AcquireRequest};
 use crate::calendar::now_unix_secs;
 use crate::context::RuntimeContext;
 use crate::fetch::{
-    acquired_digest, parse_http_url, sha256_hex, AcquiredPage, ContentOutcome, FetchError,
+    parse_http_url, sha256_hex, verify_acquired_digest, AcquiredPage, ContentOutcome, FetchError,
 };
 use crate::http_evidence::{HttpCacheEvidence, PublicCaptureRefusal};
 use crate::policy::page_cache::{
@@ -297,7 +297,7 @@ pub(super) async fn revalidate_cached_page(
     evidence: &HttpCacheEvidence,
     expected_sha256: Option<&str>,
 ) -> Result<Option<(CachedPageEntry, String)>, FetchError> {
-    let digest = acquired_digest(&stale.body, expected_sha256);
+    let digest = verify_acquired_digest(stale.body_sha256.clone(), expected_sha256);
     match ctx
         .page_cache
         .refresh_on_304_with_admission_async(

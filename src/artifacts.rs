@@ -1,15 +1,15 @@
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 use url::Url;
 
-use crate::context::ensure_private_dir;
 use crate::extract::ResourceKind;
+use crate::fs_private::{
+    ensure_cache_dir_tag, ensure_private_dir, write_private_file_atomic_advisory,
+};
 
 pub const MAX_ARTIFACT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STEM_LEN: usize = 40;
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct StagedArtifact {
@@ -107,11 +107,11 @@ pub fn stage_artifact_in_dir(
     let stem = sanitize_stem(source_url);
     ensure_private_dir(target_dir)?;
     if apply_cache_eviction {
-        crate::context::ensure_cache_dir_tag(target_dir);
+        ensure_cache_dir_tag(target_dir);
     }
 
     let final_path = target_dir.join(format!("{hash:016x}-{stem}.{ext}"));
-    write_atomic_private(target_dir, &final_path, bytes)?;
+    write_private_file_atomic_advisory(&final_path, bytes)?;
 
     if apply_cache_eviction {
         let _ =
@@ -146,7 +146,7 @@ pub fn evict_artifacts_over_budget(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with(".tmp.") || name == "CACHEDIR.TAG" {
+        if is_artifact_temp_name(name) || name == "CACHEDIR.TAG" {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -184,37 +184,20 @@ pub fn evict_artifacts_over_budget(
     Ok(evicted)
 }
 
-fn write_atomic_private(dir: &Path, final_path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!(".tmp.{}-{seq}", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+fn is_artifact_temp_name(name: &str) -> bool {
+    if name.starts_with(".tmp.") {
+        return true;
     }
-
-    let write_res = (|| -> Result<()> {
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, final_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-
-    Ok(())
+    let Some((_, rest)) = name.rsplit_once(".tmp.") else {
+        return false;
+    };
+    let Some((pid_str, seq_str)) = rest.split_once('.') else {
+        return false;
+    };
+    !pid_str.is_empty()
+        && pid_str.bytes().all(|b| b.is_ascii_digit())
+        && !seq_str.is_empty()
+        && seq_str.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Verify recognizable file signatures without parsing or rewriting the payload.
@@ -374,7 +357,10 @@ fn fnv1a_64(url_bytes: &[u8], payload: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn temp_dir(tag: &str) -> PathBuf {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);

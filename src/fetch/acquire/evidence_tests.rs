@@ -212,34 +212,36 @@ async fn check_cached_markdown(mime: &str) {
         vary: vec!["Accept".into()],
         ..Default::default()
     };
-    ctx.page_cache.commit_or_evict(
-        ctx.page_cache.current_generation(),
-        &key,
-        None,
-        crate::policy::PageCacheStoreInput {
-            request_url: url.to_string(),
-            final_url: url.to_string(),
-            extract_base_url: None,
-            navigational_links: Some(vec![crate::policy::page_cache::CachedLink(
-                "https://example.org/html-only".into(),
-                None,
-                extract::dom::LinkPriority::Normal,
-            )]),
-            status_code: 200,
-            content_type: Some(mime.into()),
-            strategy: "markdown_negotiated".into(),
-            content_outcome: ContentOutcome::Complete,
-            body,
-        },
-        &evidence,
-        now_unix_secs(),
-        &sha256_hex(body),
-        Some(crate::policy::page_cache::MirrorMetadata {
-            title: Some("HTML plans".into()),
-            author: Some("HTML Editor".into()),
-            published_date: Some("2026-08-01".into()),
-        }),
-    );
+    ctx.page_cache
+        .commit_or_evict_async(
+            ctx.page_cache.current_generation(),
+            key,
+            None,
+            crate::policy::PageCacheStoreInput {
+                request_url: url.to_string(),
+                final_url: url.to_string(),
+                extract_base_url: None,
+                navigational_links: Some(vec![crate::policy::page_cache::CachedLink(
+                    "https://example.org/html-only".into(),
+                    None,
+                    extract::dom::LinkPriority::Normal,
+                )]),
+                status_code: 200,
+                content_type: Some(mime.into()),
+                strategy: "markdown_negotiated".into(),
+                content_outcome: ContentOutcome::Complete,
+                body,
+            },
+            &evidence,
+            now_unix_secs(),
+            &sha256_hex(body),
+            Some(crate::policy::page_cache::MirrorMetadata {
+                title: Some("HTML plans".into()),
+                author: Some("HTML Editor".into()),
+                published_date: Some("2026-08-01".into()),
+            }),
+        )
+        .await;
     let fetched = crate::fetch::fetch_document_with_links(
         &ctx,
         url.as_str(),

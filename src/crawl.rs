@@ -2371,7 +2371,7 @@ async fn fetch_sitemap(
                     if options.respect_robots
                         && rules
                             .as_ref()
-                            .is_some_and(|rules| !rules.is_url_allowed(parsed_url.as_str()))
+                            .is_some_and(|rules| !rules.is_url_allowed_parsed(&parsed_url))
                     {
                         continue;
                     }

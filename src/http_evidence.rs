@@ -129,7 +129,7 @@ impl CacheControlDirectives {
                 .find(|ch: char| ch == '=' || ch.is_ascii_whitespace())
                 .unwrap_or(element.len());
             let (name, remainder) = element.split_at(name_end);
-            if name.is_empty() || !name.bytes().all(is_tchar) {
+            if name.is_empty() || !name.bytes().all(is_http_token_byte) {
                 self.saw_invalid = true;
                 return;
             }
@@ -200,7 +200,7 @@ fn cache_directive_value(value: &str) -> Option<std::borrow::Cow<'_, str>> {
             }
         }
         None
-    } else if value.is_empty() || !value.bytes().all(is_tchar) {
+    } else if value.is_empty() || !value.bytes().all(is_http_token_byte) {
         None
     } else {
         Some(value.into())
@@ -240,7 +240,7 @@ pub(crate) fn cache_control_forbids_digest_buffer(headers: &[String]) -> bool {
     directives.saw_no_store || directives.saw_invalid
 }
 
-fn is_tchar(b: u8) -> bool {
+pub(crate) fn is_http_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,
@@ -338,6 +338,16 @@ impl HttpCacheEvidence {
         }
     }
 
+    fn has_no_store_with(&self, directives: &CacheControlDirectives) -> bool {
+        self.any_no_store
+            || matches!(
+                self.first_refusal,
+                Some(PublicCaptureRefusal::NoStore | PublicCaptureRefusal::InvalidCacheControl)
+            )
+            || (!self.cache_control.is_empty()
+                && (directives.saw_no_store || directives.saw_invalid))
+    }
+
     pub fn has_no_store_any_hop(&self) -> bool {
         self.any_no_store
             || matches!(
@@ -356,8 +366,10 @@ impl HttpCacheEvidence {
     /// alongside chain-wide disqualifiers, completeness, cookie usage, `no-store`,
     /// public-egress attestation, and redirect history with earlier refusals taking precedence.
     pub fn merge_hop_at(&mut self, previous: &Self, fallback_now_unix: u64) {
-        self.first_refusal =
-            classify_hop_evidence_refusal(previous).or_else(|| classify_hop_evidence_refusal(self));
+        let self_directives = parse_cache_control_directives(&self.cache_control);
+        let prev_directives = parse_cache_control_directives(&previous.cache_control);
+        self.first_refusal = classify_hop_evidence_refusal_with(previous, &prev_directives)
+            .or_else(|| classify_hop_evidence_refusal_with(self, &self_directives));
         self.disqualified_any_hop = self.first_refusal.is_some();
         self.verified_public_egress &= previous.verified_public_egress;
         if !previous.redirect_urls.is_empty() {
@@ -367,12 +379,14 @@ impl HttpCacheEvidence {
         let prev_now = previous.received_at_unix.unwrap_or(fallback_now_unix);
         let prev_deadline = min_opt(
             previous.max_chain_expires_at_unix,
-            explicit_hop_deadline_unix(previous, prev_now),
+            explicit_freshness_secs(&prev_directives, previous, prev_now, true)
+                .map(|ttl| prev_now.saturating_add(ttl)),
         );
         self.max_chain_expires_at_unix = min_opt(self.max_chain_expires_at_unix, prev_deadline);
         self.cache_evidence_complete &= previous.cache_evidence_complete;
         self.had_set_cookie_any_hop |= previous.had_set_cookie_any_hop;
-        self.any_no_store = self.has_no_store_any_hop() || previous.has_no_store_any_hop();
+        self.any_no_store = self.has_no_store_with(&self_directives)
+            || previous.has_no_store_with(&prev_directives);
         self.transport_used_cookies |= previous.transport_used_cookies;
     }
 
@@ -396,6 +410,31 @@ impl HttpCacheEvidence {
 
     /// Bounded header observation with an explicit receipt timestamp (`now_unix`).
     pub fn capture_header_at(&mut self, name: &str, value: &str, now_unix: u64) {
+        fn push_header_list(target: &mut Vec<String>, value: &str, complete: &mut bool) {
+            if target.len() < MAX_CACHE_HEADER_ENTRIES {
+                if let Some(clean) =
+                    sanitize_bounded_cache_header(value, MAX_CACHE_CONTROL_HEADER_BYTES)
+                {
+                    target.push(clean);
+                } else if !value.trim().is_empty() {
+                    *complete = false;
+                }
+            } else {
+                *complete = false;
+            }
+        }
+        fn set_single_header(target: &mut Option<String>, value: &str, complete: &mut bool) {
+            if target.is_none() {
+                if let Some(clean) = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES) {
+                    *target = Some(clean);
+                } else {
+                    *complete = false;
+                }
+            } else {
+                *complete = false;
+            }
+        }
+
         self.received_at_unix.get_or_insert(now_unix);
         if name.eq_ignore_ascii_case("set-cookie") {
             self.had_set_cookie_any_hop = true;
@@ -408,49 +447,17 @@ impl HttpCacheEvidence {
                 self.last_modified = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES);
             }
         } else if name.eq_ignore_ascii_case("cache-control") {
-            if self.cache_control.len() < MAX_CACHE_HEADER_ENTRIES {
-                if let Some(clean) =
-                    sanitize_bounded_cache_header(value, MAX_CACHE_CONTROL_HEADER_BYTES)
-                {
-                    self.cache_control.push(clean);
-                } else if !value.trim().is_empty() {
-                    self.cache_evidence_complete = false;
-                }
-            } else {
-                self.cache_evidence_complete = false;
-            }
+            push_header_list(
+                &mut self.cache_control,
+                value,
+                &mut self.cache_evidence_complete,
+            );
         } else if name.eq_ignore_ascii_case("vary") {
-            if self.vary.len() < MAX_CACHE_HEADER_ENTRIES {
-                if let Some(clean) =
-                    sanitize_bounded_cache_header(value, MAX_CACHE_CONTROL_HEADER_BYTES)
-                {
-                    self.vary.push(clean);
-                } else if !value.trim().is_empty() {
-                    self.cache_evidence_complete = false;
-                }
-            } else {
-                self.cache_evidence_complete = false;
-            }
+            push_header_list(&mut self.vary, value, &mut self.cache_evidence_complete);
         } else if name.eq_ignore_ascii_case("expires") {
-            if self.expires.is_none() {
-                if let Some(clean) = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES) {
-                    self.expires = Some(clean);
-                } else {
-                    self.cache_evidence_complete = false;
-                }
-            } else {
-                self.cache_evidence_complete = false;
-            }
+            set_single_header(&mut self.expires, value, &mut self.cache_evidence_complete);
         } else if name.eq_ignore_ascii_case("date") {
-            if self.date.is_none() {
-                if let Some(clean) = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES) {
-                    self.date = Some(clean);
-                } else {
-                    self.cache_evidence_complete = false;
-                }
-            } else {
-                self.cache_evidence_complete = false;
-            }
+            set_single_header(&mut self.date, value, &mut self.cache_evidence_complete);
         } else if name.eq_ignore_ascii_case("age") {
             if self.age_secs.is_some() {
                 self.cache_evidence_complete = false;
@@ -471,7 +478,10 @@ impl HttpCacheEvidence {
     }
 }
 
-pub fn classify_single_hop_refusal(evidence: &HttpCacheEvidence) -> Option<PublicCaptureRefusal> {
+pub(crate) fn classify_single_hop_refusal_with(
+    evidence: &HttpCacheEvidence,
+    directives: &CacheControlDirectives,
+) -> Option<PublicCaptureRefusal> {
     if evidence.transport_used_cookies {
         Some(PublicCaptureRefusal::TransportUsedCookies)
     } else if !evidence.cache_evidence_complete {
@@ -481,20 +491,33 @@ pub fn classify_single_hop_refusal(evidence: &HttpCacheEvidence) -> Option<Publi
     } else if !is_vary_supported(&evidence.vary, evidence.anonymous_cache_request) {
         Some(PublicCaptureRefusal::UnsupportedVary)
     } else {
-        parse_cache_control_directives(&evidence.cache_control).refusal()
+        directives.refusal()
     }
 }
 
-pub fn classify_hop_evidence_refusal(evidence: &HttpCacheEvidence) -> Option<PublicCaptureRefusal> {
+pub(crate) fn classify_hop_evidence_refusal_with(
+    evidence: &HttpCacheEvidence,
+    directives: &CacheControlDirectives,
+) -> Option<PublicCaptureRefusal> {
     evidence
         .first_refusal
-        .or_else(|| classify_single_hop_refusal(evidence))
+        .or_else(|| classify_single_hop_refusal_with(evidence, directives))
         .or(evidence
             .any_no_store
             .then_some(PublicCaptureRefusal::NoStore))
         .or(evidence
             .disqualified_any_hop
             .then_some(PublicCaptureRefusal::IncompleteHeaders))
+}
+
+pub fn classify_single_hop_refusal(evidence: &HttpCacheEvidence) -> Option<PublicCaptureRefusal> {
+    let directives = parse_cache_control_directives(&evidence.cache_control);
+    classify_single_hop_refusal_with(evidence, &directives)
+}
+
+pub fn classify_hop_evidence_refusal(evidence: &HttpCacheEvidence) -> Option<PublicCaptureRefusal> {
+    let directives = parse_cache_control_directives(&evidence.cache_control);
+    classify_hop_evidence_refusal_with(evidence, &directives)
 }
 
 /// Returns whether any contributing hop disqualifies anonymous cache or public capture admission.

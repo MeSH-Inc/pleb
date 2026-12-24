@@ -70,10 +70,15 @@ pub struct OriginPermit {
     _permit: OwnedSemaphorePermit,
 }
 
+struct OriginTable {
+    map: HashMap<String, OriginState>,
+    next_prune_len: usize,
+}
+
 /// Thread-safe per-origin concurrency and spacing coordinator.
 pub struct OriginPoliteness {
     max_concurrent: usize,
-    origins: Mutex<HashMap<String, OriginState>>,
+    origins: Mutex<OriginTable>,
 }
 
 impl Default for OriginPoliteness {
@@ -90,7 +95,10 @@ impl OriginPoliteness {
     pub fn with_max_concurrent(max_concurrent: usize) -> Self {
         Self {
             max_concurrent: max_concurrent.max(1),
-            origins: Mutex::new(HashMap::new()),
+            origins: Mutex::new(OriginTable {
+                map: HashMap::new(),
+                next_prune_len: PRUNE_THRESHOLD,
+            }),
         }
     }
 
@@ -111,8 +119,9 @@ impl OriginPoliteness {
         if delay.is_zero() || origin.is_empty() {
             return;
         }
-        let mut map = self.origins.lock().expect("politeness mutex poisoned");
-        let state = map
+        let mut table = self.origins.lock().expect("politeness mutex poisoned");
+        let state = table
+            .map
             .entry(origin.to_owned())
             .or_insert_with(|| OriginState::new(self.max_concurrent));
         state.record_delay(delay);
@@ -148,19 +157,28 @@ impl OriginPoliteness {
         requested_spacing: Duration,
     ) -> OriginPermit {
         let semaphore = {
-            let mut map = self.origins.lock().expect("politeness mutex poisoned");
-            if map.len() > PRUNE_THRESHOLD {
+            let mut table = self.origins.lock().expect("politeness mutex poisoned");
+            if table.map.len() > table.next_prune_len {
                 let now = Instant::now();
-                map.retain(|k, state| {
+                table.map.retain(|k, state| {
                     k == origin
                         || Arc::strong_count(&state.semaphore) > 1
                         || !state.min_spacing.is_zero()
                         || state.next_dispatch_at.is_some_and(|t| t > now)
                 });
+                table.next_prune_len = table
+                    .map
+                    .len()
+                    .saturating_add(PRUNE_THRESHOLD / 2)
+                    .max(PRUNE_THRESHOLD);
             }
-            let state = map
-                .entry(origin.to_owned())
-                .or_insert_with(|| OriginState::new(self.max_concurrent));
+            let state = match table.map.get(origin) {
+                Some(state) => state,
+                None => table
+                    .map
+                    .entry(origin.to_owned())
+                    .or_insert_with(|| OriginState::new(self.max_concurrent)),
+            };
             Arc::clone(&state.semaphore)
         };
 
@@ -170,10 +188,14 @@ impl OriginPoliteness {
             .expect("origin semaphore is never closed");
 
         let wait_until = {
-            let mut map = self.origins.lock().expect("politeness mutex poisoned");
-            let state = map
-                .entry(origin.to_owned())
-                .or_insert_with(|| OriginState::new(self.max_concurrent));
+            let mut table = self.origins.lock().expect("politeness mutex poisoned");
+            let state = match table.map.get_mut(origin) {
+                Some(state) => state,
+                None => table
+                    .map
+                    .entry(origin.to_owned())
+                    .or_insert_with(|| OriginState::new(self.max_concurrent)),
+            };
             state.reserve_dispatch(requested_spacing)
         };
 
@@ -189,6 +211,7 @@ impl OriginPoliteness {
         self.origins
             .lock()
             .expect("politeness mutex poisoned")
+            .map
             .get(origin)
             .map_or(Duration::ZERO, |s| s.min_spacing)
     }

@@ -14,11 +14,10 @@ use std::sync::atomic::{compiler_fence, Ordering};
 pub mod bundle;
 pub mod storage_state;
 
-use crate::context::{
-    acquire_private_lock, cleanup_abandoned_atomic_temps, ensure_private_dir,
-    write_private_file_atomic,
+use crate::fs_private::{
+    acquire_private_lock, acquire_private_lock_shared, cleanup_abandoned_atomic_temps,
+    ensure_private_dir, sync_private_dir, write_private_file_atomic,
 };
-use crate::fs_private::{acquire_private_lock_shared, sync_private_dir};
 
 pub const MAX_SECRET_BYTES: usize = 4096;
 const MAX_WEB_BOT_AUTH_AGENT_BYTES: usize = 512;
@@ -226,13 +225,6 @@ pub enum CredentialStorage {
     File,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct CredentialStatus {
-    pub provider: CredentialProvider,
-    pub configured: bool,
-    pub source: Option<CredentialSource>,
-}
-
 pub struct ResolvedCredential {
     pub provider: CredentialProvider,
     pub value: SecretString,
@@ -281,6 +273,14 @@ pub fn environment_override(provider: CredentialProvider) -> Result<Option<&'sta
 
 fn trim_secret_edges(raw: &str) -> &str {
     raw.trim_matches([' ', '\r', '\n'])
+}
+
+/// Compute the RFC 7638 JWK thumbprint for an Ed25519 public key (`x` coordinate bytes).
+pub fn ed25519_jwk_thumbprint(x_bytes: &[u8; 32]) -> String {
+    let x_b64 = URL_SAFE_NO_PAD.encode(x_bytes);
+    let canonical = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x_b64}"}}"#);
+    let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest.as_ref())
 }
 
 pub(crate) struct ValidatedEd25519Jwk {
@@ -358,7 +358,7 @@ pub(crate) fn parse_ed25519_jwk(raw: &str) -> Result<ValidatedEd25519Jwk> {
         d_canon.as_str(),
         x_canon
     ));
-    let key_id = crate::transport::web_bot_auth::ed25519_jwk_thumbprint(&x_bytes);
+    let key_id = ed25519_jwk_thumbprint(&x_bytes);
 
     Ok(ValidatedEd25519Jwk {
         canonical_json,
@@ -552,7 +552,7 @@ pub fn validate_credential(provider: CredentialProvider, raw: &str) -> Result<Se
 }
 
 fn keychain_disabled() -> bool {
-    crate::context::env_flag_enabled(NO_KEYCHAIN_ENV)
+    crate::surface::env_flag_enabled(NO_KEYCHAIN_ENV)
 }
 
 fn keychain_enabled() -> bool {
@@ -581,16 +581,6 @@ fn encode_lowercase_hex(bytes: &[u8]) -> ZeroizingBytes {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
 fn decode_hex_vault_key(raw: &str) -> Result<ZeroizingBytes> {
     let trimmed = trim_secret_edges(raw);
     if trimmed.len() != VAULT_KEY_LEN * 2 {
@@ -598,7 +588,7 @@ fn decode_hex_vault_key(raw: &str) -> Result<ZeroizingBytes> {
     }
     let mut out = ZeroizingBytes(Vec::with_capacity(VAULT_KEY_LEN));
     for &[hi_b, lo_b] in trimmed.as_bytes().as_chunks::<2>().0 {
-        let (Some(hi), Some(lo)) = (decode_hex_nibble(hi_b), decode_hex_nibble(lo_b)) else {
+        let (Some(hi), Some(lo)) = (crate::hex_nibble(hi_b), crate::hex_nibble(lo_b)) else {
             bail!("invalid credentials vault key in macOS Keychain: malformed key encoding");
         };
         out.0.push((hi << 4) | lo);
@@ -864,7 +854,6 @@ fn write_credentials_map_locked(creds_path: &Path, map: &BTreeMap<String, String
     json_bytes.push(b'\n');
     let json_bytes = ZeroizingBytes(json_bytes);
     write_credential_file(creds_path, &json_bytes.0)?;
-    cleanup_abandoned_atomic_temps(creds_path);
     Ok(())
 }
 
@@ -881,44 +870,42 @@ fn seal_vault_map(map: &BTreeMap<String, String>, key: &[u8]) -> Result<Zeroizin
         .fill(&mut nonce_bytes)
         .map_err(|_| anyhow::anyhow!("failed to generate credentials vault nonce"))?;
 
-    let serialized = ZeroizingBytes(
-        serde_json::to_vec(map)
-            .map_err(|_| anyhow::anyhow!("failed to serialize credentials vault"))?,
-    );
     let body_start = VAULT_MAGIC.len() + VAULT_NONCE_LEN;
-    let mut out = ZeroizingBytes(Vec::with_capacity(
-        body_start + serialized.0.len() + AES_256_GCM.tag_len(),
-    ));
+    let mut out = ZeroizingBytes(Vec::with_capacity(body_start + 256 + AES_256_GCM.tag_len()));
     out.0.extend_from_slice(VAULT_MAGIC);
     out.0.extend_from_slice(&nonce_bytes);
-    let mut ciphertext = ZeroizingBytes(serialized.0.clone());
-    drop(serialized);
+    serde_json::to_writer(&mut out.0, map)
+        .map_err(|_| anyhow::anyhow!("failed to serialize credentials vault"))?;
 
-    aead_key
-        .seal_in_place_append_tag(
+    let tag = aead_key
+        .seal_in_place_separate_tag(
             Nonce::assume_unique_for_key(nonce_bytes),
             Aad::from(VAULT_AAD),
-            &mut ciphertext.0,
+            &mut out.0[body_start..],
         )
         .map_err(|_| anyhow::anyhow!("failed to encrypt credentials vault"))?;
-    out.0.extend_from_slice(&ciphertext.0);
+    out.0.extend_from_slice(tag.as_ref());
     Ok(out)
 }
 
-fn open_vault_map(vault_path: &Path, raw: &[u8], key: &[u8]) -> Result<ZeroizingCredentialMap> {
+fn open_vault_map(
+    vault_path: &Path,
+    raw: &mut ZeroizingBytes,
+    key: &[u8],
+) -> Result<ZeroizingCredentialMap> {
     if key.len() != VAULT_KEY_LEN {
         bail!("invalid credentials vault key length");
     }
     let min_len = VAULT_MAGIC.len() + VAULT_NONCE_LEN + AES_256_GCM.tag_len();
-    if raw.len() < min_len || &raw[..VAULT_MAGIC.len()] != VAULT_MAGIC {
+    if raw.0.len() < min_len || &raw.0[..VAULT_MAGIC.len()] != VAULT_MAGIC {
         bail!(
             "corrupt credentials vault {}: unrecognized format",
             vault_path.display()
         );
     }
     let mut nonce_bytes = [0u8; VAULT_NONCE_LEN];
-    nonce_bytes.copy_from_slice(&raw[VAULT_MAGIC.len()..VAULT_MAGIC.len() + VAULT_NONCE_LEN]);
-    let mut buf = ZeroizingBytes(raw[VAULT_MAGIC.len() + VAULT_NONCE_LEN..].to_vec());
+    nonce_bytes.copy_from_slice(&raw.0[VAULT_MAGIC.len()..VAULT_MAGIC.len() + VAULT_NONCE_LEN]);
+    let body_start = VAULT_MAGIC.len() + VAULT_NONCE_LEN;
 
     let unbound = UnboundKey::new(&AES_256_GCM, key)
         .map_err(|_| anyhow::anyhow!("failed to initialize credentials vault cipher"))?;
@@ -927,7 +914,7 @@ fn open_vault_map(vault_path: &Path, raw: &[u8], key: &[u8]) -> Result<Zeroizing
         .open_in_place(
             Nonce::assume_unique_for_key(nonce_bytes),
             Aad::from(VAULT_AAD),
-            &mut buf.0,
+            &mut raw.0[body_start..],
         )
         .map_err(|_| {
             anyhow::anyhow!(
@@ -969,11 +956,11 @@ fn read_vault_map_locked(
     vault_path: &Path,
     store: &dyn VaultKeyStore,
 ) -> Result<Option<ZeroizingCredentialMap>> {
-    let Some(raw_bytes) = read_private_file_bytes_locked(vault_path)? else {
+    let Some(mut raw_bytes) = read_private_file_bytes_locked(vault_path)? else {
         return Ok(None);
     };
     let key = require_vault_key(vault_path, store)?;
-    open_vault_map(vault_path, &raw_bytes.0, &key.0).map(Some)
+    open_vault_map(vault_path, &mut raw_bytes, &key.0).map(Some)
 }
 
 fn vault_delete_with_store(
@@ -987,11 +974,11 @@ fn vault_delete_with_store(
     let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
     let vault_path = state_dir.join(VAULT_FILE_NAME);
     cleanup_abandoned_atomic_temps(&vault_path);
-    let Some(raw_bytes) = read_private_file_bytes_locked(&vault_path)? else {
+    let Some(mut raw_bytes) = read_private_file_bytes_locked(&vault_path)? else {
         return Ok(false);
     };
     let key = require_vault_key(&vault_path, store)?;
-    let mut map = open_vault_map(&vault_path, &raw_bytes.0, &key.0)?;
+    let mut map = open_vault_map(&vault_path, &mut raw_bytes, &key.0)?;
     let Some(removed_val) = map.0.remove(provider.as_str()) else {
         return Ok(false);
     };
@@ -1006,7 +993,6 @@ fn vault_delete_with_store(
         let sealed = seal_vault_map(&map.0, &key.0)?;
         write_credential_file(&vault_path, &sealed.0)?;
     }
-    cleanup_abandoned_atomic_temps(&vault_path);
     Ok(true)
 }
 
@@ -1190,7 +1176,7 @@ pub fn init_web_bot_auth(
         d_b64.as_str(),
         x_b64
     ));
-    let keyid = crate::transport::web_bot_auth::ed25519_jwk_thumbprint(&x_bytes);
+    let keyid = ed25519_jwk_thumbprint(&x_bytes);
 
     let source = set_credentials_atomic(
         state_dir,
@@ -1311,91 +1297,102 @@ pub fn import_search_env_credentials(
         });
     }
 
-    // Inspect already-stored credentials in the vault/file (ignoring env vars) so existing stored
-    // keys are preserved unless `--force` is set.
+    // Determine store without touching disk or initializing a vault.
     let store: Option<&dyn VaultKeyStore> = if storage == CredentialStorage::Keychain {
         require_keychain_available()?;
         Some(&SystemKeychainStore)
     } else {
         keychain_enabled().then_some(&SystemKeychainStore)
     };
-    let file_path = state_dir.join(CREDENTIALS_FILE_NAME);
-    let vault_path = state_dir.join(VAULT_FILE_NAME);
-    let mut already_stored = std::collections::BTreeSet::new();
-    if !force {
-        if let Ok((file_map, _)) = read_credentials_map_locked(&file_path) {
+    import_search_env_with_store(
+        state_dir, env_found, not_set, storage, force, dry_run, store,
+    )
+}
+
+fn import_search_env_with_store(
+    state_dir: &Path,
+    env_found: Vec<(CredentialProvider, SecretString)>,
+    not_set: Vec<&'static str>,
+    storage: CredentialStorage,
+    force: bool,
+    dry_run: bool,
+    store: Option<&dyn VaultKeyStore>,
+) -> Result<ImportEnvReport> {
+    if dry_run {
+        let file_path = state_dir.join(CREDENTIALS_FILE_NAME);
+        let vault_path = state_dir.join(VAULT_FILE_NAME);
+        let mut already_stored = std::collections::BTreeSet::new();
+        if !force {
+            let (file_map, _) = read_credentials_map_locked(&file_path)?;
             for k in file_map.0.keys() {
                 already_stored.insert(k.clone());
             }
-        }
-        if let Some(store) = store {
-            if let Ok(Some(vault_map)) = read_vault_map_locked(&vault_path, store) {
-                for k in vault_map.0.keys() {
-                    already_stored.insert(k.clone());
+            if let Some(store) = store {
+                if let Some(vault_map) = read_vault_map_locked(&vault_path, store)? {
+                    for k in vault_map.0.keys() {
+                        already_stored.insert(k.clone());
+                    }
                 }
             }
         }
-    }
-
-    let mut to_store: Vec<(CredentialProvider, SecretString)> = Vec::new();
-    let mut skipped: Vec<ImportedEnvEntry> = Vec::new();
-    for (provider, secret) in env_found {
-        if !force && already_stored.contains(provider.as_str()) {
-            skipped.push(ImportedEnvEntry {
-                provider: provider.as_str(),
-                env_var: provider.env_var(),
-                status: "already_stored",
-            });
+        let mut imported = Vec::new();
+        let mut skipped = Vec::new();
+        for (provider, secret) in env_found {
+            if !force && already_stored.contains(provider.as_str()) {
+                skipped.push(ImportedEnvEntry {
+                    provider: provider.as_str(),
+                    env_var: provider.env_var(),
+                    status: "already_stored",
+                });
+            } else {
+                imported.push(ImportedEnvEntry {
+                    provider: provider.as_str(),
+                    env_var: provider.env_var(),
+                    status: "planned",
+                });
+            }
             drop(secret);
-        } else {
-            to_store.push((provider, secret));
         }
-    }
-
-    if to_store.is_empty() {
-        return Ok(ImportEnvReport {
-            dry_run,
-            source: None,
-            imported: Vec::new(),
-            skipped,
-            not_set,
-        });
-    }
-
-    if dry_run {
-        let planned = to_store
-            .iter()
-            .map(|(p, _)| ImportedEnvEntry {
-                provider: p.as_str(),
-                env_var: p.env_var(),
-                status: "planned",
-            })
-            .collect();
         return Ok(ImportEnvReport {
             dry_run: true,
             source: None,
-            imported: planned,
+            imported,
             skipped,
             not_set,
         });
     }
 
     let refs: Vec<(CredentialProvider, &SecretString)> =
-        to_store.iter().map(|(p, s)| (*p, s)).collect();
-    let source =
-        set_credentials_with_store(state_dir, &refs, storage, CredentialWrite::Replace, store)?;
-    let imported = to_store
-        .iter()
-        .map(|(p, _)| ImportedEnvEntry {
-            provider: p.as_str(),
-            env_var: p.env_var(),
-            status: "imported",
-        })
-        .collect();
-    drop(to_store);
+        env_found.iter().map(|(p, s)| (*p, s)).collect();
+    let outcome = apply_credentials_with_store(
+        state_dir,
+        &refs,
+        storage,
+        CredentialWrite::Import { force },
+        store,
+    )?;
+    let mut imported = Vec::with_capacity(outcome.written.len());
+    let mut skipped = Vec::with_capacity(outcome.skipped.len());
+    for (provider, _) in &env_found {
+        if outcome.skipped.contains(provider) {
+            skipped.push(ImportedEnvEntry {
+                provider: provider.as_str(),
+                env_var: provider.env_var(),
+                status: "already_stored",
+            });
+        } else if outcome.written.contains(provider) {
+            imported.push(ImportedEnvEntry {
+                provider: provider.as_str(),
+                env_var: provider.env_var(),
+                status: "imported",
+            });
+        }
+    }
+    let source = (!imported.is_empty()).then_some(outcome.source);
+    drop(env_found);
     Ok(ImportEnvReport {
         dry_run: false,
-        source: Some(source),
+        source,
         imported,
         skipped,
         not_set,
@@ -1406,6 +1403,13 @@ pub fn import_search_env_credentials(
 enum CredentialWrite {
     Replace,
     Initialize { force: bool },
+    Import { force: bool },
+}
+
+struct CredentialWriteOutcome {
+    source: CredentialSource,
+    written: Vec<CredentialProvider>,
+    skipped: Vec<CredentialProvider>,
 }
 
 fn set_credentials_atomic(
@@ -1430,6 +1434,17 @@ fn set_credentials_with_store(
     write: CredentialWrite,
     store: Option<&dyn VaultKeyStore>,
 ) -> Result<CredentialSource> {
+    apply_credentials_with_store(state_dir, credentials, storage, write, store)
+        .map(|outcome| outcome.source)
+}
+
+fn apply_credentials_with_store(
+    state_dir: &Path,
+    credentials: &[(CredentialProvider, &SecretString)],
+    storage: CredentialStorage,
+    write: CredentialWrite,
+    store: Option<&dyn VaultKeyStore>,
+) -> Result<CredentialWriteOutcome> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
     let file_path = state_dir.join(CREDENTIALS_FILE_NAME);
@@ -1437,6 +1452,7 @@ fn set_credentials_with_store(
     cleanup_abandoned_atomic_temps(&file_path);
     cleanup_abandoned_atomic_temps(&vault_path);
     let require_absent = matches!(write, CredentialWrite::Initialize { force: false });
+    let skip_existing = matches!(write, CredentialWrite::Import { force: false });
     let contains_credentials = |map: &ZeroizingCredentialMap| {
         credentials
             .iter()
@@ -1460,53 +1476,122 @@ fn set_credentials_with_store(
 
     if let Some(store) = store.filter(|_| storage != CredentialStorage::File) {
         let existing = read_private_file_bytes_locked(&vault_path)?;
-        let (key, mut map) = if let Some(raw) = existing {
+        let (key, mut map) = if let Some(mut raw) = existing {
             let key = require_vault_key(&vault_path, store)?;
-            let map = open_vault_map(&vault_path, &raw.0, &key.0)?;
+            let map = open_vault_map(&vault_path, &mut raw, &key.0)?;
             (Some(key), map)
         } else {
             (None, ZeroizingCredentialMap(BTreeMap::new()))
         };
+        let other_file_map = if require_absent || skip_existing {
+            Some(read_credentials_map_locked(&file_path)?.0)
+        } else {
+            None
+        };
         if require_absent
             && (contains_credentials(&map)
-                || contains_credentials(&read_credentials_map_locked(&file_path)?.0))
+                || other_file_map.as_ref().is_some_and(contains_credentials))
         {
             return Err(already_configured());
+        }
+        let (to_write, skipped) = if skip_existing {
+            let mut to_write = Vec::with_capacity(credentials.len());
+            let mut skipped = Vec::new();
+            for &(provider, secret) in credentials {
+                let exists = map.0.contains_key(provider.as_str())
+                    || other_file_map
+                        .as_ref()
+                        .is_some_and(|m| m.0.contains_key(provider.as_str()));
+                if exists {
+                    skipped.push(provider);
+                } else {
+                    to_write.push((provider, secret));
+                }
+            }
+            (to_write, skipped)
+        } else {
+            (credentials.to_vec(), Vec::new())
+        };
+        if to_write.is_empty() {
+            return Ok(CredentialWriteOutcome {
+                source: CredentialSource::Keychain,
+                written: Vec::new(),
+                skipped,
+            });
         }
         let key = match key {
             Some(key) => key,
             None => store.get_or_create_key()?,
         };
-        map.set_many(credentials);
+        map.set_many(&to_write);
         let sealed = seal_vault_map(&map.0, &key.0)?;
         write_credential_file(&vault_path, &sealed.0)?;
-        cleanup_abandoned_atomic_temps(&vault_path);
-        return Ok(CredentialSource::Keychain);
+        return Ok(CredentialWriteOutcome {
+            source: CredentialSource::Keychain,
+            written: to_write.into_iter().map(|(p, _)| p).collect(),
+            skipped,
+        });
     }
 
-    if let Some(store) = store {
+    let other_vault_map = if let Some(store) = store {
         let writes_web_bot_auth = credentials.iter().any(|(provider, _)| {
             matches!(
                 provider,
                 CredentialProvider::WebBotAuthJwk | CredentialProvider::WebBotAuthAgent
             )
         });
-        if storage == CredentialStorage::File
-            && writes_web_bot_auth
-            && read_vault_map_locked(&vault_path, store)?
+        if storage == CredentialStorage::File && writes_web_bot_auth {
+            if read_vault_map_locked(&vault_path, store)?
                 .as_ref()
                 .is_some_and(contains_credentials)
-        {
-            bail!("Web Bot Auth credentials already exist in Keychain; remove the Keychain credential first or omit --storage file");
+            {
+                bail!("Web Bot Auth credentials already exist in Keychain; remove the Keychain credential first or omit --storage file");
+            }
+            None
+        } else if skip_existing {
+            read_vault_map_locked(&vault_path, store)?
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     let (mut map, _) = read_credentials_map_locked(&file_path)?;
     if require_absent && contains_credentials(&map) {
         return Err(already_configured());
     }
-    map.set_many(credentials);
+    let (to_write, skipped) = if skip_existing {
+        let mut to_write = Vec::with_capacity(credentials.len());
+        let mut skipped = Vec::new();
+        for &(provider, secret) in credentials {
+            let exists = map.0.contains_key(provider.as_str())
+                || other_vault_map
+                    .as_ref()
+                    .is_some_and(|m| m.0.contains_key(provider.as_str()));
+            if exists {
+                skipped.push(provider);
+            } else {
+                to_write.push((provider, secret));
+            }
+        }
+        (to_write, skipped)
+    } else {
+        (credentials.to_vec(), Vec::new())
+    };
+    if to_write.is_empty() {
+        return Ok(CredentialWriteOutcome {
+            source: CredentialSource::File,
+            written: Vec::new(),
+            skipped,
+        });
+    }
+    map.set_many(&to_write);
     write_credentials_map_locked(&file_path, &map.0)?;
-    Ok(CredentialSource::File)
+    Ok(CredentialWriteOutcome {
+        source: CredentialSource::File,
+        written: to_write.into_iter().map(|(p, _)| p).collect(),
+        skipped,
+    })
 }
 
 pub fn remove_credential(
@@ -1599,29 +1684,6 @@ pub fn resolve_credentials(
     Ok(map)
 }
 
-pub fn resolve_all_credentials(
-    state_dir: &Path,
-) -> Result<Vec<(CredentialProvider, Option<ResolvedCredential>)>> {
-    let mut map = resolve_credentials(state_dir, CredentialProvider::ALL)?;
-    Ok(CredentialProvider::ALL
-        .iter()
-        .copied()
-        .map(|provider| (provider, map.remove(&provider)))
-        .collect())
-}
-
-pub fn all_credential_statuses(state_dir: &Path) -> Result<Vec<CredentialStatus>> {
-    let resolved = resolve_all_credentials(state_dir)?;
-    Ok(resolved
-        .into_iter()
-        .map(|(provider, cred)| CredentialStatus {
-            provider,
-            configured: cred.is_some(),
-            source: cred.map(|r| r.source),
-        })
-        .collect())
-}
-
 pub fn agent_identity_status_from_results(
     results: &[(CredentialProvider, Result<Option<ResolvedCredential>>)],
     no_web_bot_auth: bool,
@@ -1668,29 +1730,6 @@ pub fn agent_identity_status_from_results(
     }
 
     status
-}
-
-pub fn resolve_agent_identity_status(
-    state_dir: &Path,
-    no_web_bot_auth: bool,
-) -> AgentIdentityStatus {
-    let results = match resolve_with_system_store(
-        state_dir,
-        &[
-            CredentialProvider::WebBotAuthJwk,
-            CredentialProvider::WebBotAuthAgent,
-        ],
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            return AgentIdentityStatus {
-                web_bot_auth_enabled: !no_web_bot_auth,
-                status_error: Some(err.to_string()),
-                ..Default::default()
-            };
-        }
-    };
-    agent_identity_status_from_results(&results, no_web_bot_auth)
 }
 
 pub fn cdp_access_status_from_results(
@@ -1758,26 +1797,6 @@ pub fn cdp_access_status_from_results(
     }
 
     status
-}
-
-pub fn resolve_cdp_access_status(state_dir: &Path) -> CdpAccessStatus {
-    let results = match resolve_with_system_store(
-        state_dir,
-        &[
-            CredentialProvider::CdpAccessClientId,
-            CredentialProvider::CdpAccessClientSecret,
-            CredentialProvider::CdpAccessHost,
-        ],
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            return CdpAccessStatus {
-                status_error: Some(err.to_string()),
-                ..Default::default()
-            };
-        }
-    };
-    cdp_access_status_from_results(&results)
 }
 
 #[cfg(test)]
@@ -2342,7 +2361,7 @@ mod vault_tests {
         );
         assert!(decode_hex_vault_key("not-hex").is_err());
 
-        use crate::context::parse_flag_value;
+        use crate::surface::parse_flag_value;
         for truthy in ["1", "true", "TRUE", " True ", "yes", "On"] {
             assert_eq!(parse_flag_value(truthy), Some(true), "{truthy:?}");
         }
@@ -2350,5 +2369,73 @@ mod vault_tests {
             assert_eq!(parse_flag_value(falsy), Some(false), "{falsy:?}");
         }
         assert_eq!(parse_flag_value("maybe"), None);
+    }
+
+    #[test]
+    fn concurrent_non_force_env_import_imports_once_and_skips_in_loser() {
+        let dir = TempVaultDir::new();
+        let barrier = Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let run = |brave_val: &'static str, tavily_val: &'static str| {
+                let env_found = vec![
+                    (CredentialProvider::Brave, SecretString::new(brave_val)),
+                    (CredentialProvider::Tavily, SecretString::new(tavily_val)),
+                ];
+                barrier.wait();
+                import_search_env_with_store(
+                    &dir.0,
+                    env_found,
+                    Vec::new(),
+                    CredentialStorage::File,
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap()
+            };
+            let a = scope.spawn(move || run("brave-a", "tavily-a"));
+            let b = scope.spawn(move || run("brave-b", "tavily-b"));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let (winner, loser) = if first.imported.len() == 2 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(winner.imported.len(), 2);
+        assert!(winner.skipped.is_empty());
+        assert_eq!(winner.source, Some(CredentialSource::File));
+        assert!(loser.imported.is_empty());
+        assert_eq!(loser.skipped.len(), 2);
+        assert_eq!(loser.source, None);
+        let (file, _) = read_credentials_map_locked(&dir.0.join(CREDENTIALS_FILE_NAME)).unwrap();
+        let stored_brave = &file.0[CredentialProvider::Brave.as_str()];
+        let stored_tavily = &file.0[CredentialProvider::Tavily.as_str()];
+        assert!(
+            (stored_brave == "brave-a" && stored_tavily == "tavily-a")
+                || (stored_brave == "brave-b" && stored_tavily == "tavily-b"),
+            "atomic import must not mix entries across racing writers: {stored_brave} / {stored_tavily}"
+        );
+    }
+
+    #[test]
+    fn dry_run_env_import_does_not_create_state_dir_or_write_files() {
+        let dir = TempVaultDir::new();
+        let missing_state = dir.0.join("not-created");
+        let report = import_search_env_with_store(
+            &missing_state,
+            vec![(CredentialProvider::Brave, SecretString::new("brave-dry"))],
+            Vec::new(),
+            CredentialStorage::File,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(report.dry_run);
+        assert_eq!(report.source, None);
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.imported[0].status, "planned");
+        assert!(!missing_state.exists());
     }
 }

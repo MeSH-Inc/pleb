@@ -24,13 +24,6 @@ pub const REFRESH_SKEW_SECS: u64 = 30;
 pub const MAX_CACHED_AUTHORITIES: usize = 256;
 pub const MAX_SIGNED_REDIRECT_HOPS: usize = 10;
 
-pub fn ed25519_jwk_thumbprint(x_bytes: &[u8; 32]) -> String {
-    let x_b64 = URL_SAFE_NO_PAD.encode(x_bytes);
-    let canonical = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x_b64}"}}"#);
-    let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
-    URL_SAFE_NO_PAD.encode(digest.as_ref())
-}
-
 #[derive(Default)]
 struct SignatureCache {
     entries: HashMap<String, CachedSignature>,

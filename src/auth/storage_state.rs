@@ -373,20 +373,6 @@ impl EphemeralAuthHeader {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
-
-    /// Converts the header into a sensitive `HeaderValue`.
-    pub(crate) fn to_sensitive_header_value(
-        &self,
-    ) -> Result<crate::transport::http1::header::HeaderValue, StorageStateError> {
-        let mut val = crate::transport::http1::header::HeaderValue::from_str(self.0.as_str())
-            .map_err(|_| {
-                StorageStateError::InvalidCookie(
-                    "cookie header contains invalid HTTP header octets".to_string(),
-                )
-            })?;
-        val.set_sensitive(true);
-        Ok(val)
-    }
 }
 
 impl fmt::Debug for EphemeralAuthHeader {
@@ -449,7 +435,6 @@ struct PinnedCookie {
     http_only: bool,
     secure: bool,
     same_site: SameSite,
-    order: u64,
 }
 
 impl PinnedCookie {
@@ -485,11 +470,14 @@ impl fmt::Debug for PinnedCookie {
 }
 
 /// In-memory domain-pinned cookie jar and origin `localStorage` snapshot.
+///
+/// Creation order is maintained implicitly by `Vec` position via append,
+/// in-place replacement, stable `retain`, and order-preserving `remove`
+/// (never `swap_remove`).
 pub struct PinnedCookieJar {
     pin: CookieDomainPin,
     cookies: Vec<PinnedCookie>,
     origins: BTreeMap<CanonicalOrigin, Vec<OriginStorageEntry>>,
-    next_order: u64,
     excluded_out_of_pin_count: usize,
     expired_dropped_count: usize,
 }
@@ -586,44 +574,36 @@ pub fn now_unix_secs() -> f64 {
 /// checks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `fstat` regular file, owner
 /// UID, `0o600` or stricter, and bounded read into `ZeroizingBytes`).
 pub(crate) fn read_storage_state_path(path: &Path) -> Result<ZeroizingBytes, StorageStateError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-        let file = opts
-            .open(path)
-            .map_err(|err| StorageStateError::FileOpen(err.kind().to_string()))?;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = opts
+        .open(path)
+        .map_err(|err| StorageStateError::FileOpen(err.kind().to_string()))?;
 
-        let meta = file
-            .metadata()
-            .map_err(|err| StorageStateError::FileOpen(err.kind().to_string()))?;
-        if !meta.is_file() {
-            return Err(StorageStateError::NotRegularFile);
-        }
-        let expected_uid = unsafe { libc::geteuid() };
-        if meta.uid() != expected_uid {
-            return Err(StorageStateError::OwnerMismatch {
-                actual: meta.uid(),
-                expected: expected_uid,
-            });
-        }
-        let mode = meta.mode() & 0o7777;
-        if mode & 0o077 != 0 {
-            return Err(StorageStateError::InsecurePermissions { mode });
-        }
+    let meta = file
+        .metadata()
+        .map_err(|err| StorageStateError::FileOpen(err.kind().to_string()))?;
+    if !meta.is_file() {
+        return Err(StorageStateError::NotRegularFile);
+    }
+    let expected_uid = unsafe { libc::geteuid() };
+    if meta.uid() != expected_uid {
+        return Err(StorageStateError::OwnerMismatch {
+            actual: meta.uid(),
+            expected: expected_uid,
+        });
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(StorageStateError::InsecurePermissions { mode });
+    }
 
-        let cap_hint = (meta.len() as usize)
-            .min(MAX_STORAGE_STATE_BYTES)
-            .saturating_add(1);
-        read_bounded_secret_reader(file, MAX_STORAGE_STATE_BYTES, cap_hint)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Err(StorageStateError::UnsupportedPlatformPath)
-    }
+    let cap_hint = (meta.len() as usize)
+        .min(MAX_STORAGE_STATE_BYTES)
+        .saturating_add(1);
+    read_bounded_secret_reader(file, MAX_STORAGE_STATE_BYTES, cap_hint)
 }
 
 /// Reads at most `MAX_STORAGE_STATE_BYTES + 1` bytes from `reader` directly
@@ -732,7 +712,6 @@ impl PinnedCookieJar {
 
         let mut cookies = Vec::new();
         let mut seen_names: HashSet<&str> = HashSet::new();
-        let mut next_order = 0u64;
         let mut serialized_len = 0usize;
 
         for segment in body.split(';') {
@@ -790,9 +769,7 @@ impl PinnedCookieJar {
                 http_only: false,
                 secure,
                 same_site: SameSite::Lax,
-                order: next_order,
             });
-            next_order += 1;
         }
 
         if cookies.is_empty() {
@@ -805,7 +782,6 @@ impl PinnedCookieJar {
             pin,
             cookies,
             origins: BTreeMap::new(),
-            next_order,
             excluded_out_of_pin_count: 0,
             expired_dropped_count: 0,
         })
@@ -836,7 +812,6 @@ impl PinnedCookieJar {
         let mut seen_identities: HashSet<(String, String, String)> = HashSet::new();
         let mut excluded_out_of_pin_count = 0usize;
         let mut expired_dropped_count = 0usize;
-        let mut next_order = 0u64;
 
         for raw_cookie in parsed.cookies {
             // Record host_only BEFORE stripping leading dot.
@@ -956,9 +931,7 @@ impl PinnedCookieJar {
                 http_only: raw_cookie.http_only,
                 secure: raw_cookie.secure,
                 same_site,
-                order: next_order,
             });
-            next_order += 1;
         }
 
         // Filter and bound origins localStorage entries.
@@ -1007,7 +980,6 @@ impl PinnedCookieJar {
             pin,
             cookies,
             origins,
-            next_order,
             excluded_out_of_pin_count,
             expired_dropped_count,
         })
@@ -1182,12 +1154,8 @@ impl PinnedCookieJar {
             return Ok(None);
         }
 
-        matching.sort_by(|a, b| {
-            b.path
-                .len()
-                .cmp(&a.path.len())
-                .then_with(|| a.order.cmp(&b.order))
-        });
+        // `sort_by_key` is stable, preserving creation order within equal path lengths.
+        matching.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
 
         let mut total_len = 0usize;
         for (idx, cookie) in matching.iter().enumerate() {
@@ -1246,23 +1214,154 @@ impl PinnedCookieJar {
         raw_header: &str,
         now_unix: f64,
     ) {
-        let mut parts = raw_header.split(';');
-        let Some(name_value) = parts.next() else {
+        let Some(parsed) = ParsedSetCookie::parse(raw_header) else {
             return;
         };
-        let Some((raw_name, raw_value)) = name_value.split_once('=') else {
+
+        // Never downgrade CHIPS Partitioned cookies into unpartitioned jar.
+        if parsed.partitioned {
             return;
-        };
-        let name = raw_name.trim();
-        let value = raw_value.trim();
-        if !is_valid_cookie_name(name) || !is_valid_cookie_value(value) {
+        }
+        // RFC 6265bis: non-HTTPS origins cannot set Secure cookies.
+        if parsed.secure && setting_origin.scheme != "https" {
+            return;
+        }
+        // SameSite=None requires Secure.
+        if parsed.same_site == SameSite::None && !parsed.secure {
             return;
         }
 
-        let mut domain_attr: Option<&str> = None;
-        let mut path_attr: Option<&str> = None;
-        let mut max_age: Option<i64> = None;
-        let mut expires_attr: Option<f64> = None;
+        // Domain attribute handling (RFC 6265 §5.3 step 6).
+        let (domain, host_only) = if let Some(raw_dom) = parsed.domain {
+            let stripped = raw_dom.strip_prefix('.').unwrap_or(raw_dom);
+            // localhost cannot receive domain cookies.
+            if self.pin.is_localhost {
+                return;
+            }
+            let Ok(canonical) = canonicalize_strict_dns_host(stripped, false) else {
+                return;
+            };
+            if !domain_matches(&setting_origin.host, &canonical)
+                || !self.pin.matches_host(&canonical)
+            {
+                return;
+            }
+            (canonical, false)
+        } else {
+            (setting_origin.host.clone(), true)
+        };
+
+        let explicit_path_is_root = parsed.path == Some("/");
+        let path = match parsed.path {
+            Some(p) => p.to_string(),
+            None => rfc6265_default_path(setting_raw_path),
+        };
+
+        // RFC 6265bis §4.1.3: __Host- requires an EXPLICIT Path=/ attribute.
+        if starts_with_ascii_ci(parsed.name, "__Host-") && !explicit_path_is_root {
+            return;
+        }
+        if validate_cookie_prefixes(parsed.name, parsed.secure, host_only, &path).is_err() {
+            return;
+        }
+
+        let expires = parsed.resolve_expiry(now_unix);
+
+        // Purge expired entries before secure-overlay and capacity checks.
+        self.cookies
+            .retain(|c| c.expires.is_none_or(|exp| exp > now_unix));
+
+        // RFC 6265bis §5.7: non-HTTPS origin must not shadow or overwrite ANY
+        // live same-name Secure cookie whose domain and path overlap.
+        if setting_origin.scheme != "https"
+            && self.cookies.iter().any(|existing| {
+                cookie_shadows_secure(
+                    existing.secure,
+                    &existing.name,
+                    &existing.domain,
+                    &existing.path,
+                    parsed.name,
+                    &domain,
+                    &path,
+                )
+            })
+        {
+            return;
+        }
+
+        let existing_idx = self
+            .cookies
+            .iter()
+            .position(|c| c.name == parsed.name && c.domain == domain && c.path == path);
+
+        if expires.is_some_and(|exp| exp <= now_unix) {
+            if let Some(idx) = existing_idx {
+                self.cookies.remove(idx);
+            }
+            return;
+        }
+
+        if let Some(idx) = existing_idx {
+            self.cookies[idx] = PinnedCookie {
+                name: parsed.name.to_string(),
+                value: SecretString::new(parsed.value),
+                domain,
+                host_only,
+                path,
+                expires,
+                http_only: parsed.http_only,
+                secure: parsed.secure,
+                same_site: parsed.same_site,
+            };
+        } else {
+            if self.cookies.len() >= MAX_PINNED_COOKIES {
+                return;
+            }
+            self.cookies.push(PinnedCookie {
+                name: parsed.name.to_string(),
+                value: SecretString::new(parsed.value),
+                domain,
+                host_only,
+                path,
+                expires,
+                http_only: parsed.http_only,
+                secure: parsed.secure,
+                same_site: parsed.same_site,
+            });
+        }
+    }
+}
+
+/// Borrowed parsed representation of a single `Set-Cookie` response header,
+/// shared by both the pinned authenticated jar and the bounded anonymous session jar.
+pub(crate) struct ParsedSetCookie<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) value: &'a str,
+    pub(crate) domain: Option<&'a str>,
+    pub(crate) path: Option<&'a str>,
+    pub(crate) max_age: Option<i64>,
+    pub(crate) expires: Option<f64>,
+    pub(crate) secure: bool,
+    pub(crate) http_only: bool,
+    pub(crate) same_site: SameSite,
+    pub(crate) partitioned: bool,
+}
+
+impl<'a> ParsedSetCookie<'a> {
+    pub(crate) fn parse(raw_header: &'a str) -> Option<Self> {
+        let mut parts = raw_header.split(';');
+        let name_value = parts.next()?;
+        let (raw_name, raw_value) = name_value.split_once('=')?;
+        let name = raw_name.trim();
+        let value = raw_value.trim();
+        if !is_valid_cookie_name(name) || !is_valid_cookie_value(value) {
+            return None;
+        }
+
+        let mut domain = None;
+        let mut path = None;
+        let mut max_age = None;
+        let mut expires = None;
         let mut secure = false;
         let mut http_only = false;
         let mut same_site = SameSite::Lax;
@@ -1286,11 +1385,11 @@ impl PinnedCookieJar {
             } else if let Some(v) = raw_v {
                 if raw_k.eq_ignore_ascii_case("domain") {
                     if !v.is_empty() {
-                        domain_attr = Some(v);
+                        domain = Some(v);
                     }
                 } else if raw_k.eq_ignore_ascii_case("path") {
                     if v.starts_with('/') && is_valid_cookie_path(v) {
-                        path_attr = Some(v);
+                        path = Some(v);
                     }
                 } else if raw_k.eq_ignore_ascii_case("max-age") {
                     if let Ok(secs) = v.parse::<i64>() {
@@ -1298,7 +1397,7 @@ impl PinnedCookieJar {
                     }
                 } else if raw_k.eq_ignore_ascii_case("expires") {
                     if let Some(ts) = parse_rfc6265_http_date(v) {
-                        expires_attr = Some(ts);
+                        expires = Some(ts);
                     }
                 } else if raw_k.eq_ignore_ascii_case("samesite") {
                     if let Some(ss) = SameSite::parse_set_cookie_attr(v) {
@@ -1308,130 +1407,50 @@ impl PinnedCookieJar {
             }
         }
 
-        // Never downgrade CHIPS Partitioned cookies into unpartitioned jar.
-        if partitioned {
-            return;
-        }
-        // RFC 6265bis: non-HTTPS origins cannot set Secure cookies.
-        if secure && setting_origin.scheme != "https" {
-            return;
-        }
-        // SameSite=None requires Secure.
-        if same_site == SameSite::None && !secure {
-            return;
-        }
+        Some(Self {
+            name,
+            value,
+            domain,
+            path,
+            max_age,
+            expires,
+            secure,
+            http_only,
+            same_site,
+            partitioned,
+        })
+    }
 
-        // Domain attribute handling (RFC 6265 §5.3 step 6).
-        let (domain, host_only) = if let Some(raw_dom) = domain_attr {
-            let stripped = raw_dom.strip_prefix('.').unwrap_or(raw_dom);
-            // localhost cannot receive domain cookies.
-            if self.pin.is_localhost {
-                return;
-            }
-            let Ok(canonical) = canonicalize_strict_dns_host(stripped, false) else {
-                return;
-            };
-            if !domain_matches(&setting_origin.host, &canonical)
-                || !self.pin.matches_host(&canonical)
-            {
-                return;
-            }
-            (canonical, false)
-        } else {
-            (setting_origin.host.clone(), true)
-        };
-
-        let explicit_path_is_root = path_attr == Some("/");
-        let path = match path_attr {
-            Some(p) => p.to_string(),
-            None => rfc6265_default_path(setting_raw_path),
-        };
-
-        // RFC 6265bis §4.1.3: __Host- requires an EXPLICIT Path=/ attribute.
-        if starts_with_ascii_ci(name, "__Host-") && !explicit_path_is_root {
-            return;
-        }
-        if validate_cookie_prefixes(name, secure, host_only, &path).is_err() {
-            return;
-        }
-
-        // Max-Age takes precedence over Expires (RFC 6265 §5.3 step 5).
-        let expires = if let Some(secs) = max_age {
+    /// Computes effective expiry (`Max-Age` takes precedence over `Expires` per RFC 6265 §5.3).
+    pub(crate) fn resolve_expiry(&self, now_unix: f64) -> Option<f64> {
+        if let Some(secs) = self.max_age {
             if secs <= 0 {
                 Some(0.0)
             } else {
                 Some(now_unix + secs as f64)
             }
         } else {
-            expires_attr
-        };
-
-        // Purge expired entries before secure-overlay and capacity checks.
-        self.cookies
-            .retain(|c| c.expires.is_none_or(|exp| exp > now_unix));
-
-        // RFC 6265bis §5.7: non-HTTPS origin must not shadow or overwrite ANY
-        // live same-name Secure cookie whose domain and path overlap.
-        if setting_origin.scheme != "https" {
-            let shadows_secure = self.cookies.iter().any(|existing| {
-                existing.secure
-                    && existing.name == name
-                    && (domain_matches(&domain, &existing.domain)
-                        || domain_matches(&existing.domain, &domain))
-                    && (rfc6265_path_matches(&path, &existing.path)
-                        || rfc6265_path_matches(&existing.path, &path))
-            });
-            if shadows_secure {
-                return;
-            }
-        }
-
-        let existing_idx = self
-            .cookies
-            .iter()
-            .position(|c| c.name == name && c.domain == domain && c.path == path);
-
-        if expires.is_some_and(|exp| exp <= now_unix) {
-            if let Some(idx) = existing_idx {
-                self.cookies.remove(idx);
-            }
-            return;
-        }
-
-        if let Some(idx) = existing_idx {
-            let preserved_order = self.cookies[idx].order;
-            self.cookies[idx] = PinnedCookie {
-                name: name.to_string(),
-                value: SecretString::new(value),
-                domain,
-                host_only,
-                path,
-                expires,
-                http_only,
-                secure,
-                same_site,
-                order: preserved_order,
-            };
-        } else {
-            if self.cookies.len() >= MAX_PINNED_COOKIES {
-                return;
-            }
-            let order = self.next_order;
-            self.next_order += 1;
-            self.cookies.push(PinnedCookie {
-                name: name.to_string(),
-                value: SecretString::new(value),
-                domain,
-                host_only,
-                path,
-                expires,
-                http_only,
-                secure,
-                same_site,
-                order,
-            });
+            self.expires
         }
     }
+}
+
+/// RFC 6265bis §5.7: returns true if a non-HTTPS cookie would shadow or overwrite a live Secure cookie.
+pub(crate) fn cookie_shadows_secure(
+    existing_secure: bool,
+    existing_name: &str,
+    existing_domain: &str,
+    existing_path: &str,
+    new_name: &str,
+    new_domain: &str,
+    new_path: &str,
+) -> bool {
+    existing_secure
+        && existing_name == new_name
+        && (domain_matches(new_domain, existing_domain)
+            || domain_matches(existing_domain, new_domain))
+        && (rfc6265_path_matches(new_path, existing_path)
+            || rfc6265_path_matches(existing_path, new_path))
 }
 
 /// Strictly parses and canonicalizes a bare DNS hostname (no URL syntax, no
@@ -1565,28 +1584,7 @@ pub(crate) fn domain_matches(host: &str, domain: &str) -> bool {
 }
 
 pub(crate) fn is_valid_cookie_name(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(is_rfc7230_tchar)
-}
-
-fn is_rfc7230_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
+    !name.is_empty() && name.bytes().all(crate::http_evidence::is_http_token_byte)
 }
 
 pub(crate) fn is_valid_cookie_value(value: &str) -> bool {
@@ -1612,7 +1610,7 @@ pub(crate) fn is_valid_cookie_path(path: &str) -> bool {
             .all(|b| (0x20..=0x7E).contains(&b) && b != b';')
 }
 
-fn validate_cookie_prefixes(
+pub(crate) fn validate_cookie_prefixes(
     name: &str,
     secure: bool,
     host_only: bool,
@@ -1802,8 +1800,8 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let days = crate::search::days_from_civil(year, month, day);
-    (crate::search::civil_from_days(days) == (year, month, day)).then_some(days)
+    let days = crate::calendar::days_from_civil(year, month, day);
+    (crate::calendar::civil_from_days(days) == (year, month, day)).then_some(days)
 }
 
 trait SerdeCategoryMessage {
@@ -2326,7 +2324,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[test]
     fn unix_file_reader_enforces_no_symlink_no_fifo_and_0600_mode() {
         use std::os::unix::fs::{symlink, PermissionsExt};

@@ -9,13 +9,12 @@ const EMBEDDED_PSL_GZ: &[u8] = include_bytes!("../../data/public_suffix_list.txt
 
 const FLAG_RULE: u8 = 1 << 0;
 const FLAG_EXCEPTION: u8 = 1 << 1;
-const NO_CHILD: u32 = u32::MAX;
+const FLAG_WILDCARD: u8 = 1 << 2;
 const STACK_LABEL_CAP: usize = 16;
 
 #[derive(Clone, Copy)]
 struct FlatNode {
     edge_start: u32,
-    wildcard_child: u32,
     edge_len: u16,
     flags: u8,
 }
@@ -36,7 +35,6 @@ struct PublicSuffixTrie {
 #[derive(Default)]
 struct BuildNode {
     flags: u8,
-    wildcard_child: u32,
     children: Vec<((u32, u16), u32)>,
 }
 
@@ -44,7 +42,6 @@ impl BuildNode {
     fn new() -> Self {
         Self {
             flags: 0,
-            wildcard_child: NO_CHILD,
             children: Vec::new(),
         }
     }
@@ -88,24 +85,23 @@ impl TrieBuilder {
         }
     }
 
-    fn insert_labels<'a>(&mut self, rev_labels: impl Iterator<Item = &'a str>, is_exception: bool) {
+    fn insert_labels<'a>(
+        &mut self,
+        mut rev_labels: impl Iterator<Item = &'a str>,
+        is_exception: bool,
+    ) {
         let mut idx = 0usize;
-        for label in rev_labels {
+        while let Some(label) = rev_labels.next() {
             if label.is_empty() {
                 return;
             }
             if label == "*" {
-                let next_idx = if self.nodes[idx].wildcard_child != NO_CHILD {
-                    self.nodes[idx].wildcard_child as usize
-                } else {
-                    let new_idx = self.nodes.len();
-                    self.nodes.push(BuildNode::new());
-                    self.nodes[idx].wildcard_child =
-                        u32::try_from(new_idx).expect("PSL trie exceeds u32 nodes");
-                    new_idx
-                };
-                idx = next_idx;
-                continue;
+                assert!(
+                    !is_exception && rev_labels.next().is_none(),
+                    "PSL wildcard must only appear as the leftmost whole label of a non-exception rule"
+                );
+                self.nodes[idx].flags |= FLAG_WILDCARD;
+                return;
             }
             let span = self.intern_label(label);
             let edge_key = (idx as u32, span.0, span.1);
@@ -151,7 +147,6 @@ impl TrieBuilder {
             }
             nodes.push(FlatNode {
                 edge_start,
-                wildcard_child: build.wildcard_child,
                 edge_len,
                 flags: build.flags,
             });
@@ -233,50 +228,34 @@ impl PublicSuffixTrie {
     fn suffix_label_count(&self, rev_labels: &[&str]) -> usize {
         let mut best_exception: Option<usize> = None;
         let mut best_rule: Option<usize> = None;
+        let mut node_idx = 0usize;
 
-        // Explore exact and wildcard branches with a small stack (zero-alloc for <= 16 labels).
-        let mut stack_buf = [(0u32, 0usize); 32];
-        let mut stack_len = 1usize;
-        let mut overflow: Vec<(u32, usize)> = Vec::new();
-
-        while let Some((node_idx, depth)) = if let Some(item) = overflow.pop() {
-            Some(item)
-        } else if stack_len > 0 {
-            stack_len -= 1;
-            Some(stack_buf[stack_len])
-        } else {
-            None
-        } {
-            let node = self.nodes[node_idx as usize];
+        for (depth, &label) in rev_labels.iter().enumerate() {
+            let node = self.nodes[node_idx];
             if depth > 0 {
                 if (node.flags & FLAG_EXCEPTION) != 0 {
-                    best_exception = Some(best_exception.map_or(depth, |prev| prev.max(depth)));
+                    best_exception = Some(depth);
                 }
                 if (node.flags & FLAG_RULE) != 0 {
-                    best_rule = Some(best_rule.map_or(depth, |prev| prev.max(depth)));
+                    best_rule = Some(depth);
                 }
             }
-            if depth >= rev_labels.len() {
-                continue;
+            if (node.flags & FLAG_WILDCARD) != 0 {
+                best_rule = Some(depth + 1);
             }
-            let label = rev_labels[depth];
-            if node.wildcard_child != NO_CHILD {
-                let item = (node.wildcard_child, depth + 1);
-                if stack_len < stack_buf.len() {
-                    stack_buf[stack_len] = item;
-                    stack_len += 1;
-                } else {
-                    overflow.push(item);
-                }
+            let Some(child) = self.find_exact_child(node, label) else {
+                node_idx = usize::MAX;
+                break;
+            };
+            node_idx = child as usize;
+        }
+        if node_idx != usize::MAX {
+            let node = self.nodes[node_idx];
+            if (node.flags & FLAG_EXCEPTION) != 0 {
+                best_exception = Some(rev_labels.len());
             }
-            if let Some(child) = self.find_exact_child(node, label) {
-                let item = (child, depth + 1);
-                if stack_len < stack_buf.len() {
-                    stack_buf[stack_len] = item;
-                    stack_len += 1;
-                } else {
-                    overflow.push(item);
-                }
+            if (node.flags & FLAG_RULE) != 0 {
+                best_rule = Some(rev_labels.len());
             }
         }
 
@@ -434,5 +413,82 @@ mod tests {
             (0..20).map(|i| format!("l{i}.")).collect::<String>()
         );
         assert_eq!(registrable_domain(&deep), Some("example.co.uk"));
+    }
+
+    #[test]
+    fn flat_wildcard_flag_matches_every_embedded_psl_rule_and_exception() {
+        let mut decoder = GzDecoder::new(EMBEDDED_PSL_GZ);
+        let mut raw = String::new();
+        decoder.read_to_string(&mut raw).unwrap();
+
+        let mut exact_rules = std::collections::HashSet::<String>::new();
+        let mut wildcard_parents = std::collections::HashSet::<String>::new();
+        let mut exceptions = std::collections::HashSet::<String>::new();
+        let mut sample_hosts = Vec::<String>::new();
+
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") || !trimmed.is_ascii() {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix('!') {
+                let lower = rest.to_ascii_lowercase();
+                sample_hosts.push(lower.clone());
+                sample_hosts.push(format!("sub.{lower}"));
+                exceptions.insert(lower);
+            } else if let Some(rest) = trimmed.strip_prefix("*.") {
+                let parent = rest.to_ascii_lowercase();
+                let sample = format!("zzsample99.{parent}");
+                sample_hosts.push(sample.clone());
+                sample_hosts.push(format!("host.{sample}"));
+                wildcard_parents.insert(parent);
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                sample_hosts.push(lower.clone());
+                sample_hosts.push(format!("zzhost99.{lower}"));
+                exact_rules.insert(lower);
+            }
+        }
+
+        let reference_suffix_len = |host: &str| -> usize {
+            let labels: Vec<&str> = host.split('.').collect();
+            for i in 0..labels.len() {
+                let candidate = labels[i..].join(".");
+                if exceptions.contains(&candidate) {
+                    return (labels.len() - i).saturating_sub(1);
+                }
+            }
+            for i in 0..labels.len() {
+                let candidate = labels[i..].join(".");
+                if exact_rules.contains(&candidate) {
+                    return labels.len() - i;
+                }
+                if i + 1 < labels.len() {
+                    let parent = labels[i + 1..].join(".");
+                    if wildcard_parents.contains(&parent) {
+                        return labels.len() - i;
+                    }
+                }
+            }
+            1
+        };
+
+        let trie = global_trie();
+        for host in &sample_hosts {
+            let rev: Vec<&str> = host.split('.').rev().collect();
+            assert_eq!(
+                trie.suffix_label_count(&rev),
+                reference_suffix_len(host),
+                "PSL suffix_label_count mismatch for {host}"
+            );
+        }
+        // Deep host (> STACK_LABEL_CAP) under a wildcard + exception suffix.
+        for host in [
+            "a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.www.ck",
+            "a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.zzsample99.ck",
+        ] {
+            let rev: Vec<&str> = host.split('.').rev().collect();
+            assert_eq!(trie.suffix_label_count(&rev), reference_suffix_len(host));
+        }
     }
 }

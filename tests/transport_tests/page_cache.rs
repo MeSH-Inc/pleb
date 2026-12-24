@@ -912,10 +912,12 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
         ..Default::default()
     };
     assert!(
-        cache
-            .refresh_on_304(gen_snap, &key, &stale_v1, &ev_304, 1_003)
-            .unwrap()
-            .is_none(),
+        matches!(
+            cache
+                .refresh_on_304_with_admission(gen_snap, &key, stale_v1, &ev_304, 1_003, true)
+                .unwrap(),
+            pleb::policy::page_cache::Refresh304Outcome::Unusable
+        ),
         "delayed 304 for stale revision must not overwrite newer v2"
     );
     let (pleb::policy::PageCacheLookup::Fresh(still_v2), _) =
@@ -998,10 +1000,12 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
         cache_evidence_complete: true,
         ..Default::default()
     };
-    let refreshed_hl = cache
-        .refresh_on_304(gen_snap, &key_hl, &stale_hl, &bare_304, 2_070)
+    let pleb::policy::page_cache::Refresh304Outcome::Refreshed(refreshed_hl) = cache
+        .refresh_on_304_with_admission(gen_snap, &key_hl, stale_hl, &bare_304, 2_070, true)
         .unwrap()
-        .expect("header-light 304 should refresh with carried age");
+    else {
+        panic!("header-light 304 should refresh with carried age");
+    };
     assert!(
         refreshed_hl.expires_at_unix <= 2_070,
         "header-light 304 must not extend freshness past now; got expires_at={}",
@@ -1044,14 +1048,17 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
     else {
         panic!("expected stale entry after 3600s local cap");
     };
-    let refreshed_cap = cache
-        .refresh_on_304(gen_snap, &key_cap, &stale_cap, &bare_304, 6_601)
+    let stale_cap_expires = stale_cap.expires_at_unix;
+    let pleb::policy::page_cache::Refresh304Outcome::Refreshed(refreshed_cap) = cache
+        .refresh_on_304_with_admission(gen_snap, &key_cap, stale_cap, &bare_304, 6_601, true)
         .unwrap()
-        .expect("bare 304 should refresh bounded by stored expiry");
+    else {
+        panic!("bare 304 should refresh bounded by stored expiry");
+    };
     assert!(
-        refreshed_cap.expires_at_unix <= stale_cap.expires_at_unix,
+        refreshed_cap.expires_at_unix <= stale_cap_expires,
         "bare 304 must not renew local 3600s max-TTL cap: stored={}, refreshed={}",
-        stale_cap.expires_at_unix,
+        stale_cap_expires,
         refreshed_cap.expires_at_unix
     );
 
@@ -1731,7 +1738,7 @@ fn refresh_304_declines_only_for_a_live_cacheable_revision() {
     };
     assert!(matches!(
         cache
-            .refresh_on_304_with_admission(generation, &key, &old, &cacheable_304, 2, false)
+            .refresh_on_304_with_admission(generation, &key, old.clone(), &cacheable_304, 2, false)
             .unwrap(),
         Refresh304Outcome::AdmissionDeclined
     ));
@@ -1749,7 +1756,7 @@ fn refresh_304_declines_only_for_a_live_cacheable_revision() {
     for evidence in [&cacheable_304, &disqualifying_304] {
         assert!(matches!(
             cache
-                .refresh_on_304_with_admission(generation, &key, &old, evidence, 3, false)
+                .refresh_on_304_with_admission(generation, &key, old.clone(), evidence, 3, false)
                 .unwrap(),
             Refresh304Outcome::Unusable
         ));
@@ -1760,14 +1767,21 @@ fn refresh_304_declines_only_for_a_live_cacheable_revision() {
 
     assert!(matches!(
         cache
-            .refresh_on_304_with_admission(generation, &key, &new, &disqualifying_304, 3, false)
+            .refresh_on_304_with_admission(
+                generation,
+                &key,
+                new.clone(),
+                &disqualifying_304,
+                3,
+                false
+            )
             .unwrap(),
         Refresh304Outcome::Unusable
     ));
     assert!(matches!(cache.lookup(&key, 3), PageCacheLookup::Miss));
     assert!(matches!(
         cache
-            .refresh_on_304_with_admission(generation, &key, &new, &cacheable_304, 3, false)
+            .refresh_on_304_with_admission(generation, &key, new, &cacheable_304, 3, false)
             .unwrap(),
         Refresh304Outcome::Unusable
     ));
@@ -2666,10 +2680,12 @@ fn multi_hop_monotonic_reduction_and_three_custody_owners_stay_independent() {
     };
     let mut final_304 = HttpCacheEvidence::hop_accumulator(true);
     final_304.capture_header_at("Cache-Control", "no-store", 40_020);
-    assert!(cache
-        .refresh_on_304(gen, &key, &stale, &final_304, 40_020)
-        .unwrap()
-        .is_none());
+    assert!(matches!(
+        cache
+            .refresh_on_304_with_admission(gen, &key, stale, &final_304, 40_020, true)
+            .unwrap(),
+        pleb::policy::page_cache::Refresh304Outcome::Unusable
+    ));
     assert!(matches!(cache.lookup(&key, 40_020), PageCacheLookup::Miss));
 }
 
@@ -2692,11 +2708,11 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
     ev.capture_header_at("ETag", "\"c1\"", now);
 
     assert!(cache
-        .store_async(
+        .store(
             cache.current_generation(),
             None,
-            key.clone(),
-            PageCacheStoreInput {
+            &key,
+            &PageCacheStoreInput {
                 request_url: url.to_string(),
                 final_url: url.to_string(),
                 extract_base_url: None,
@@ -2710,7 +2726,6 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
             &ev,
             now,
         )
-        .await
         .unwrap());
 
     let lock_path = dir.path().join("page-cache.lock");
@@ -2722,8 +2737,11 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
 
     let cache_for_read = cache.clone();
     let key_for_read = key.clone();
-    let blocked_lookup =
-        tokio::spawn(async move { cache_for_read.lookup_async(key_for_read, now + 1).await });
+    let blocked_lookup = tokio::spawn(async move {
+        tokio::task::spawn_blocking(move || cache_for_read.lookup(&key_for_read, now + 1))
+            .await
+            .unwrap()
+    });
 
     let cache_for_write = cache.clone();
     let url2 = url::Url::parse("https://example.org/concurrent-2").unwrap();
@@ -2732,12 +2750,12 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
     let key2_for_write = key2.clone();
     let gen_for_write = cache.current_generation();
     let blocked_store = tokio::spawn(async move {
-        cache_for_write
-            .store_async(
+        tokio::task::spawn_blocking(move || {
+            cache_for_write.store(
                 gen_for_write,
                 None,
-                key2_for_write,
-                PageCacheStoreInput {
+                &key2_for_write,
+                &PageCacheStoreInput {
                     request_url: url2.to_string(),
                     final_url: url2.to_string(),
                     extract_base_url: None,
@@ -2751,7 +2769,9 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
                 &ev_for_write,
                 now,
             )
-            .await
+        })
+        .await
+        .unwrap()
     });
 
     // Independent Tokio task on the SAME single-threaded executor must keep making progress
@@ -2840,7 +2860,9 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
         let cache = cache.clone();
         let key = key.clone();
         reader_handles.push(tokio::spawn(async move {
-            cache.lookup_with_generation_async(key, now + 1).await
+            tokio::task::spawn_blocking(move || cache.lookup_with_generation(&key, now + 1))
+                .await
+                .unwrap()
         }));
     }
     let cached_fetch = tokio::time::timeout(
@@ -2868,12 +2890,12 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
     let ev_for_writer = ev.clone();
     let gen_for_writer = cache.current_generation();
     let waiting_writer = tokio::spawn(async move {
-        cache_for_writer
-            .store_async(
+        tokio::task::spawn_blocking(move || {
+            cache_for_writer.store(
                 gen_for_writer,
                 None,
-                key3,
-                PageCacheStoreInput {
+                &key3,
+                &PageCacheStoreInput {
                     request_url: url3.to_string(),
                     final_url: url3.to_string(),
                     extract_base_url: None,
@@ -2887,7 +2909,9 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
                 &ev_for_writer,
                 now,
             )
-            .await
+        })
+        .await
+        .unwrap()
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(
@@ -2916,7 +2940,11 @@ async fn page_cache_async_offloading_does_not_stall_tokio_and_shared_locks_allow
         .map(|_| {
             let cache = cache.clone();
             let key2 = key2.clone();
-            tokio::spawn(async move { cache.lookup_async(key2, now + 1).await })
+            tokio::spawn(async move {
+                tokio::task::spawn_blocking(move || cache.lookup(&key2, now + 1))
+                    .await
+                    .unwrap()
+            })
         })
         .collect();
     for handle in corrupt_handles {

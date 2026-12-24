@@ -553,7 +553,14 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// Whether `ip` is not a public address, or is one that leads back to this computer or its
 /// network.
 pub fn is_local_or_private_ip(ip: IpAddr) -> bool {
-    is_reserved_ip(ip) || super::attached::is_attached(ip)
+    is_local_or_private_ip_with(ip, &mut super::attached::InterfaceSnapshot::new())
+}
+
+fn is_local_or_private_ip_with(
+    ip: IpAddr,
+    ifaces: &mut super::attached::InterfaceSnapshot,
+) -> bool {
+    is_reserved_ip(ip) || ifaces.is_attached(ip)
 }
 
 fn is_reserved_ip(ip: IpAddr) -> bool {
@@ -578,10 +585,11 @@ fn is_reserved_ip(ip: IpAddr) -> bool {
 
 /// Public egress requires a nonempty DNS answer set containing only public addresses.
 pub fn resolved_addresses_are_public(addresses: &[std::net::SocketAddr]) -> bool {
+    let mut ifaces = super::attached::InterfaceSnapshot::new();
     !addresses.is_empty()
         && addresses
             .iter()
-            .all(|addr| !is_local_or_private_ip(addr.ip()))
+            .all(|addr| !is_local_or_private_ip_with(addr.ip(), &mut ifaces))
 }
 
 /// What a non-public address leads to.
@@ -600,7 +608,15 @@ enum LocalKind {
 /// Two kinds of answer look reserved but stand for a public site: a VPN or proxy tool may answer
 /// every name from 198.18.0.0/15 and route it itself, and an IPv6-only network answers with the
 /// IPv4 address inside 64:ff9b::/96.
+#[cfg(test)]
 fn local_kind(ip: IpAddr) -> Option<LocalKind> {
+    local_kind_with(ip, &mut super::attached::InterfaceSnapshot::new())
+}
+
+fn local_kind_with(
+    ip: IpAddr,
+    ifaces: &mut super::attached::InterfaceSnapshot,
+) -> Option<LocalKind> {
     let ip = match ip {
         IpAddr::V6(v6) => match v6.segments() {
             [0, 0, 0, 0, 0, 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
@@ -623,22 +639,29 @@ fn local_kind(ip: IpAddr) -> Option<LocalKind> {
         IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => return Some(LocalKind::LinkLocal),
         IpAddr::V6(_) => {}
     }
-    is_local_or_private_ip(ip).then_some(LocalKind::Private)
+    is_local_or_private_ip_with(ip, ifaces).then_some(LocalKind::Private)
 }
 
 /// Whether any of `addresses` is one that a page on a public site must not send pleb to.
 pub fn leads_to_local(addresses: &[std::net::SocketAddr]) -> bool {
-    addresses.iter().any(|addr| local_kind(addr.ip()).is_some())
+    let mut ifaces = super::attached::InterfaceSnapshot::new();
+    addresses
+        .iter()
+        .any(|addr| local_kind_with(addr.ip(), &mut ifaces).is_some())
 }
 
 /// Whether the host with addresses `from` is itself on the kind of network that `to` leads to.
 pub fn reaches_same_kind(from: &[std::net::SocketAddr], to: &[std::net::SocketAddr]) -> bool {
-    let from: Vec<_> = from.iter().map(|addr| local_kind(addr.ip())).collect();
+    let mut ifaces = super::attached::InterfaceSnapshot::new();
+    let from: Vec<_> = from
+        .iter()
+        .map(|addr| local_kind_with(addr.ip(), &mut ifaces))
+        .collect();
     !from.is_empty()
         && !from.contains(&None)
-        && to
-            .iter()
-            .all(|addr| local_kind(addr.ip()).is_none_or(|kind| from.contains(&Some(kind))))
+        && to.iter().all(|addr| {
+            local_kind_with(addr.ip(), &mut ifaces).is_none_or(|kind| from.contains(&Some(kind)))
+        })
 }
 
 fn is_ambiguous_numeric_ipv4(norm: &str) -> bool {
@@ -738,30 +761,7 @@ fn is_subdomain_of(child: &str, parent: &str) -> bool {
 }
 
 fn is_shared_public_suffix(domain: &str) -> bool {
-    matches!(
-        domain,
-        "co.uk"
-            | "org.uk"
-            | "ac.uk"
-            | "gov.uk"
-            | "com.au"
-            | "net.au"
-            | "org.au"
-            | "co.jp"
-            | "ne.jp"
-            | "or.jp"
-            | "com.br"
-            | "com.cn"
-            | "co.in"
-            | "co.nz"
-            | "github.io"
-            | "gitlab.io"
-            | "pages.dev"
-            | "netlify.app"
-            | "vercel.app"
-            | "herokuapp.com"
-            | "appspot.com"
-    )
+    crate::policy::public_suffix::registrable_domain(domain).is_none()
 }
 
 #[cfg(test)]

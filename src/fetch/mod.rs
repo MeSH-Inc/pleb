@@ -666,7 +666,10 @@ fn acquired_digest(
     verify_acquired_digest(sha256_hex(bytes), expected)
 }
 
-fn verify_acquired_digest(actual: String, expected: Option<&str>) -> Result<String, FetchError> {
+pub(crate) fn verify_acquired_digest(
+    actual: String,
+    expected: Option<&str>,
+) -> Result<String, FetchError> {
     if let Some(expected) = expected.filter(|expected| !actual.eq_ignore_ascii_case(expected)) {
         return Err(FetchError::DigestMismatch {
             expected: expected.to_ascii_lowercase(),

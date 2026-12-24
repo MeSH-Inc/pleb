@@ -29,9 +29,9 @@ pub use state::{
 };
 
 pub use budget::{
-    declare_user_budget, read_budget_config, read_user_budgets, saved_policy, set_saved_policy,
-    AllowancePeriod, BudgetConfig, BudgetDeclaration, BudgetPolicy, BudgetSource, BudgetStanding,
-    BudgetStatus, UsageEndpoints, UserBudget,
+    declare_user_budget, declare_user_budgets, read_budget_config, read_user_budgets, saved_policy,
+    set_saved_policy, AllowancePeriod, BudgetConfig, BudgetDeclaration, BudgetPolicy, BudgetSource,
+    BudgetStanding, BudgetStatus, UsageEndpoints, UserBudget,
 };
 
 use budget::BudgetSkip;
@@ -511,7 +511,10 @@ fn build_search_provider_status_map(
     let health = provider_health_summary(state_dir)?;
     // Built-in free-tier defaults describe a key's credits, so they apply only once a key is set.
     let declared_budgets = read_user_budgets(state_dir);
-    let effective_budgets = budget::effective_user_budgets(state_dir);
+    let mut effective_budgets = declared_budgets.clone();
+    for &provider in ConcreteProvider::ALL {
+        budget::apply_default_budget(&mut effective_budgets, provider);
+    }
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1256,11 +1259,16 @@ fn cached_credentials(state_dir: &Path) -> Result<Arc<SearchCredentials>> {
 }
 
 fn resolve_all_credentials(state_dir: &Path) -> Result<SearchCredentials> {
+    let resolved = auth::resolve_credentials(state_dir, CredentialProvider::SEARCH_PROVIDERS)?;
+    Ok(map_search_credentials(&resolved))
+}
+
+fn map_search_credentials(
+    resolved: &BTreeMap<CredentialProvider, ResolvedCredential>,
+) -> SearchCredentials {
     let mut creds = BTreeMap::new();
     let mut fingerprints = BTreeMap::new();
-    for (cp, resolved) in
-        auth::resolve_credentials(state_dir, CredentialProvider::SEARCH_PROVIDERS)?
-    {
+    for (cp, cred) in resolved {
         let provider = match cp {
             CredentialProvider::Brave => ConcreteProvider::Brave,
             CredentialProvider::Tavily => ConcreteProvider::Tavily,
@@ -1270,10 +1278,17 @@ fn resolve_all_credentials(state_dir: &Path) -> Result<SearchCredentials> {
             CredentialProvider::Searxng => ConcreteProvider::Searxng,
             _ => continue,
         };
-        fingerprints.insert(provider, key_fingerprint(resolved.value.as_str()));
-        creds.insert(provider, resolved);
+        fingerprints.insert(provider, key_fingerprint(cred.value.as_str()));
+        creds.insert(
+            provider,
+            ResolvedCredential {
+                provider: cred.provider,
+                value: auth::SecretString::new(cred.value.as_str()),
+                source: cred.source,
+            },
+        );
     }
-    Ok((creds, fingerprints))
+    (creds, fingerprints)
 }
 
 /// Where a search credential comes from and what `auto` routing uses it for.
@@ -3264,9 +3279,22 @@ fn budget_conserve_set(
 /// Refreshes usage-endpoint snapshots for configured providers whose snapshot is older than
 /// the refresh TTL (or all of them with `force`). Failures are logged and recorded as attempts.
 pub async fn refresh_stale_budgets(ctx: &RuntimeContext, usage: &UsageEndpoints, force: bool) {
-    let Ok((creds, fingerprints)) = resolve_all_credentials(&ctx.config.state_dir) else {
+    let Ok(resolved) =
+        auth::resolve_credentials(&ctx.config.state_dir, CredentialProvider::SEARCH_PROVIDERS)
+    else {
         return;
     };
+    refresh_stale_budgets_for_resolved(ctx, usage, force, &resolved).await;
+}
+
+/// Same as [`refresh_stale_budgets`], reusing already-resolved search credentials.
+pub async fn refresh_stale_budgets_for_resolved(
+    ctx: &RuntimeContext,
+    usage: &UsageEndpoints,
+    force: bool,
+    resolved: &BTreeMap<CredentialProvider, ResolvedCredential>,
+) {
+    let (creds, fingerprints) = map_search_credentials(resolved);
     BudgetRefresh::stale(ctx, usage, force, &creds, &fingerprints)
         .run(ctx)
         .await;

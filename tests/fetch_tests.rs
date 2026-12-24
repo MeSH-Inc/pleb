@@ -789,6 +789,13 @@ async fn robots_cache_coalesces_concurrent_cold_requests() {
                     let _ = socket
                         .write_all(&http_response("200 OK", "text/plain", body.as_bytes()))
                         .await;
+                } else if path == "/custom-map.xml" {
+                    let body = format!(
+                        r#"<urlset><url><loc>{origin}/from-custom-map</loc></url></urlset>"#
+                    );
+                    let _ = socket
+                        .write_all(&http_response("200 OK", "application/xml", body.as_bytes()))
+                        .await;
                 } else {
                     let _ = socket
                         .write_all(&http_response("404 Not Found", "text/plain", b"missing"))
@@ -831,9 +838,23 @@ async fn robots_cache_coalesces_concurrent_cold_requests() {
         assert_eq!(allowed, i % 2 == 0);
     }
 
-    let client = ctx.client().unwrap();
-    let sitemaps = ctx.robots.sitemap_urls(&client, &format!("{base}/")).await;
-    assert_eq!(sitemaps, vec![format!("{base}/custom-map.xml")]);
+    let mapped = map(
+        &ctx,
+        &format!("{base}/"),
+        MapOptions {
+            limit: 10,
+            use_sitemap: true,
+            respect_robots: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        mapped.urls.iter().any(|u| u.ends_with("/from-custom-map")),
+        "expected /from-custom-map from custom robots Sitemap directive, got {:?}",
+        mapped.urls
+    );
     assert_eq!(
         robots_hits.load(Ordering::SeqCst),
         1,
@@ -6340,11 +6361,11 @@ async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_wi
     ev_v1.capture_header_at("ETag", "\"v1\"", now);
     assert!(ctx
         .page_cache
-        .store_async(
+        .store(
             ctx.page_cache.current_generation(),
             None,
-            key.clone(),
-            PageCacheStoreInput {
+            &key,
+            &PageCacheStoreInput {
                 request_url: url_str.clone(),
                 final_url: url_str.clone(),
                 extract_base_url: None,
@@ -6358,12 +6379,8 @@ async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_wi
             &ev_v1,
             now,
         )
-        .await
         .unwrap());
-    let (PageCacheLookup::Stale(stale_v1), gen) = ctx
-        .page_cache
-        .lookup_with_generation_async(key.clone(), now)
-        .await
+    let (PageCacheLookup::Stale(stale_v1), gen) = ctx.page_cache.lookup_with_generation(&key, now)
     else {
         panic!("expected stale v1 entry");
     };
@@ -6393,11 +6410,11 @@ async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_wi
     ev_v2.capture_header_at("ETag", "\"v2-winner\"", now);
     assert!(ctx
         .page_cache
-        .store_async(
+        .store(
             gen,
             Some(stale_v1.revision),
-            key.clone(),
-            PageCacheStoreInput {
+            &key,
+            &PageCacheStoreInput {
                 request_url: url_str.clone(),
                 final_url: url_str.clone(),
                 extract_base_url: None,
@@ -6411,7 +6428,6 @@ async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_wi
             &ev_v2,
             now,
         )
-        .await
         .unwrap());
 
     release_304.notify_one();
@@ -6428,7 +6444,7 @@ async fn w1b_304_revision_loss_falls_back_unconditionally_without_overwriting_wi
     assert_eq!(uncond_hits.load(Ordering::SeqCst), 1);
 
     // Winning v2 record must remain intact (skip_cache_admit prevented retry overwrite).
-    let PageCacheLookup::Fresh(stored) = ctx.page_cache.lookup_async(key, now).await else {
+    let PageCacheLookup::Fresh(stored) = ctx.page_cache.lookup(&key, now) else {
         panic!("expected winning v2 entry to remain fresh");
     };
     assert_eq!(stored.etag.as_deref(), Some("\"v2-winner\""));
@@ -6502,9 +6518,7 @@ async fn w1b_post_extraction_pdf_admission_commits_valid_and_evicts_stale_on_cor
     assert!(first.content.contains("Async PDF cache admission body."));
     assert_eq!(page_cache_stats(state.path()).entries, 1);
     assert!(matches!(
-        ctx.page_cache
-            .lookup_async(key.clone(), now_unix_secs())
-            .await,
+        ctx.page_cache.lookup(&key, now_unix_secs()),
         PageCacheLookup::Stale(_)
     ));
 
@@ -6515,7 +6529,7 @@ async fn w1b_post_extraction_pdf_admission_commits_valid_and_evicts_stale_on_cor
         .expect_err("corrupt PDF must fail extraction");
     assert!(matches!(err, FetchError::UnsupportedContentType { .. }));
     assert!(matches!(
-        ctx.page_cache.lookup_async(key, now_unix_secs()).await,
+        ctx.page_cache.lookup(&key, now_unix_secs()),
         PageCacheLookup::Miss
     ));
 

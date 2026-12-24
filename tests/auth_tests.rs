@@ -3,8 +3,8 @@ mod common;
 use common::TempStateDir;
 use pleb::auth::bundle::{CredentialGroup, BUNDLE_ENV};
 use pleb::auth::{
-    all_credential_statuses, environment_override, export_credential_bundle, init_web_bot_auth,
-    remove_credential, resolve_agent_identity_status, resolve_cdp_access_status,
+    agent_identity_status_from_results, cdp_access_status_from_results, environment_override,
+    export_credential_bundle, init_web_bot_auth, remove_credential, resolve_all_provider_results,
     resolve_credential, set_credential, CredentialProvider, CredentialSource, CredentialStorage,
     ResolvedCredential, SecretString, MAX_SECRET_BYTES,
 };
@@ -82,13 +82,13 @@ fn env_takes_precedence_over_file_and_remove_is_idempotent() {
         assert_eq!(resolved.source, CredentialSource::File);
         assert_eq!(resolved.value.as_str(), "brave-file-secret");
 
-        let statuses = all_credential_statuses(dir.path()).unwrap();
-        let brave_status = statuses
+        let results = resolve_all_provider_results(dir.path()).unwrap();
+        let (_, brave_res) = results
             .iter()
-            .find(|s| s.provider == CredentialProvider::Brave)
+            .find(|(p, _)| *p == CredentialProvider::Brave)
             .unwrap();
-        assert!(brave_status.configured);
-        assert_eq!(brave_status.source, Some(CredentialSource::File));
+        let brave_cred = brave_res.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(brave_cred.source, CredentialSource::File);
     }
 
     {
@@ -505,7 +505,10 @@ fn web_bot_auth_jwk_canonicalizes_pretty_json_and_never_leaks_secrets_on_error()
     }
 
     // Status reporting: partial (only JWK), then complete, then disabled flag, then corrupt env.
-    let partial = resolve_agent_identity_status(dir.path(), false);
+    let partial = agent_identity_status_from_results(
+        &resolve_all_provider_results(dir.path()).unwrap(),
+        false,
+    );
     assert!(partial.web_bot_auth_enabled);
     assert!(partial.jwk_configured);
     assert_eq!(partial.jwk_source, Some(CredentialSource::File));
@@ -520,14 +523,20 @@ fn web_bot_auth_jwk_canonicalizes_pretty_json_and_never_leaks_secrets_on_error()
         CredentialStorage::File,
     )
     .unwrap();
-    let ready = resolve_agent_identity_status(dir.path(), false);
+    let ready = agent_identity_status_from_results(
+        &resolve_all_provider_results(dir.path()).unwrap(),
+        false,
+    );
     assert!(ready.web_bot_auth_enabled);
     assert!(ready.jwk_configured);
     assert!(ready.agent_configured);
     assert_eq!(ready.keyid.as_deref(), Some(thumbprint));
     assert_eq!(ready.status_error, None);
 
-    let disabled = resolve_agent_identity_status(dir.path(), true);
+    let disabled = agent_identity_status_from_results(
+        &resolve_all_provider_results(dir.path()).unwrap(),
+        true,
+    );
     assert!(!disabled.web_bot_auth_enabled);
     assert_eq!(disabled.keyid.as_deref(), Some(thumbprint));
 
@@ -537,7 +546,10 @@ fn web_bot_auth_jwk_canonicalizes_pretty_json_and_never_leaks_secrets_on_error()
         "PLEB_WEB_BOT_AUTH_JWK",
         Some(r#"{"kty":"OKP","crv":"Ed25519","d":"secret-leak-guard","x":"bad"}"#),
     )]);
-    let corrupt_status = resolve_agent_identity_status(dir.path(), false);
+    let corrupt_status = agent_identity_status_from_results(
+        &resolve_all_provider_results(dir.path()).unwrap(),
+        false,
+    );
     let err_msg = corrupt_status
         .status_error
         .expect("corrupt env JWK must populate status_error");
@@ -658,7 +670,8 @@ fn validates_web_bot_auth_agent_and_cdp_access_credentials_and_status() {
     );
 
     // Partial CDP Access tuple surfaces status_error without marking configured.
-    let partial = resolve_cdp_access_status(dir.path());
+    let partial =
+        cdp_access_status_from_results(&resolve_all_provider_results(dir.path()).unwrap());
     assert!(!partial.configured);
     assert!(partial.host_configured);
     assert_eq!(partial.host_source, Some(CredentialSource::File));
@@ -698,7 +711,8 @@ fn validates_web_bot_auth_agent_and_cdp_access_credentials_and_status() {
         CredentialStorage::File,
     )
     .unwrap();
-    let complete = resolve_cdp_access_status(dir.path());
+    let complete =
+        cdp_access_status_from_results(&resolve_all_provider_results(dir.path()).unwrap());
     assert!(complete.configured);
     assert!(complete.client_id_configured);
     assert!(complete.client_secret_configured);

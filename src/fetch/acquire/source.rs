@@ -15,8 +15,8 @@ use crate::context::RuntimeContext;
 use crate::extract;
 use crate::fetch::representation::{raw_forge_draft, raw_forge_markdown_draft_decoded};
 use crate::fetch::{
-    acquired_digest, sha256_hex, verify_acquired_digest, AcquiredPage, AcquiredRepresentation,
-    ContentOutcome, FetchError, FetchOptions, FetchOutput, NavigationLinks, ProjectionRecipe,
+    sha256_hex, verify_acquired_digest, AcquiredPage, AcquiredRepresentation, ContentOutcome,
+    FetchError, FetchOptions, FetchOutput, NavigationLinks, ProjectionRecipe,
 };
 use crate::http_evidence::HttpCacheEvidence;
 use crate::policy::page_cache::AcceptClass;
@@ -149,7 +149,10 @@ pub(in crate::fetch) async fn acquire_raw_source(
                 )
                 .await?;
                 if entry.body.len() <= max_bytes {
-                    let digest = acquired_digest(&entry.body, options.expected_sha256.as_deref())?;
+                    let digest = verify_acquired_digest(
+                        entry.body_sha256,
+                        options.expected_sha256.as_deref(),
+                    )?;
                     return Ok(Some(raw_representation(
                         original_url,
                         effective_url,

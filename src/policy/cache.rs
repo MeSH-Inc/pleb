@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
+use crate::calendar::now_unix_secs;
 use crate::fs_private::{
     acquire_private_lock, cleanup_abandoned_atomic_temps, write_private_file_atomic_advisory,
 };
@@ -18,6 +19,12 @@ const DISK_REFRESH_INTERVAL_SECS: u64 = 3600;
 struct VersionedSiteCache {
     schema_version: u32,
     entries: HashMap<String, SiteCacheEntry>,
+}
+
+#[derive(Serialize)]
+struct VersionedSiteCacheRef<'a> {
+    schema_version: u32,
+    entries: &'a HashMap<String, SiteCacheEntry>,
 }
 
 /// A page family that needed a browser. Pages the network answers need no entry.
@@ -49,7 +56,6 @@ struct Loaded {
 struct FileStamp {
     modified: Option<SystemTime>,
     len: u64,
-    #[cfg(unix)]
     inode: u64,
 }
 
@@ -59,7 +65,6 @@ impl FileStamp {
         Some(Self {
             modified: meta.modified().ok(),
             len: meta.len(),
-            #[cfg(unix)]
             inode: std::os::unix::fs::MetadataExt::ino(&meta),
         })
     }
@@ -143,7 +148,7 @@ impl SiteCache {
     }
 
     pub fn get(&self, host: &str) -> Option<SiteCacheEntry> {
-        self.get_at(host, now_epoch_secs())
+        self.get_at(host, now_unix_secs())
     }
 
     pub fn get_at(&self, host: &str, now_secs: u64) -> Option<SiteCacheEntry> {
@@ -156,7 +161,7 @@ impl SiteCache {
     /// Learns from how a page was fetched. A browser that worked becomes a hint; an answer
     /// from the network removes the hint.
     pub fn record(&self, host: &str, strategy: &str) {
-        self.record_at(host, strategy, now_epoch_secs());
+        self.record_at(host, strategy, now_unix_secs());
     }
 
     pub fn record_at(&self, host: &str, strategy: &str, now_secs: u64) {
@@ -169,11 +174,11 @@ impl SiteCache {
 
     /// Drops the hint after a browser timed out.
     pub(crate) fn forget(&self, host: &str) {
-        self.update(host, None, now_epoch_secs());
+        self.update(host, None, now_unix_secs());
     }
 
     pub(crate) fn record_cef(&self, host: &str, checked: Option<&str>) {
-        self.update(host, Some(("cef", checked)), now_epoch_secs());
+        self.update(host, Some(("cef", checked)), now_unix_secs());
     }
 
     fn update(&self, host: &str, hint: Option<(&str, Option<&str>)>, now_secs: u64) {
@@ -315,32 +320,17 @@ enum CacheReadError {
 }
 
 fn read_cache_map(path: &Path) -> Result<HashMap<String, SiteCacheEntry>, CacheReadError> {
-    let data = {
-        #[cfg(unix)]
-        {
-            match crate::anchored_file::open_path_without_symlinks(path) {
-                Ok(mut file) => {
-                    let mut buf = Vec::new();
-                    use std::io::Read as _;
-                    file.read_to_end(&mut buf).map_err(CacheReadError::Io)?;
-                    buf
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(HashMap::new());
-                }
-                Err(err) => return Err(CacheReadError::Io(err)),
-            }
+    let data = match crate::anchored_file::open_path_without_symlinks(path) {
+        Ok(mut file) => {
+            let mut buf = Vec::new();
+            use std::io::Read as _;
+            file.read_to_end(&mut buf).map_err(CacheReadError::Io)?;
+            buf
         }
-        #[cfg(not(unix))]
-        {
-            match std::fs::read(path) {
-                Ok(data) => data,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(HashMap::new());
-                }
-                Err(err) => return Err(CacheReadError::Io(err)),
-            }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HashMap::new());
         }
+        Err(err) => return Err(CacheReadError::Io(err)),
     };
     let value: serde_json::Value =
         serde_json::from_slice(&data).map_err(CacheReadError::Corrupt)?;
@@ -382,22 +372,15 @@ fn save_atomic(path: &Path, entries: &HashMap<String, SiteCacheEntry>) -> std::i
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let payload = VersionedSiteCache {
+    let payload = VersionedSiteCacheRef {
         schema_version: SITE_CACHE_SCHEMA_VERSION,
-        entries: entries.clone(),
+        entries,
     };
     let data = serde_json::to_vec_pretty(&payload)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     write_private_file_atomic_advisory(path, &data)?;
     cleanup_abandoned_atomic_temps(path);
     Ok(())
-}
-
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 #[cfg(test)]

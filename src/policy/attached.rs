@@ -40,15 +40,32 @@ impl Interface {
     }
 }
 
+/// Strictly synchronous, call-local lazy snapshot of host interfaces.
+/// Never cached across `.await` points or TTL windows; fails closed on error.
+pub(super) struct InterfaceSnapshot(Option<Option<Vec<Interface>>>);
+
+impl InterfaceSnapshot {
+    pub(super) fn new() -> Self {
+        Self(None)
+    }
+
+    pub(super) fn is_attached(&mut self, ip: IpAddr) -> bool {
+        let ifaces = self.0.get_or_insert_with(|| interfaces().ok());
+        ifaces
+            .as_deref()
+            .is_none_or(|all| all.iter().any(|i| i.reaches(ip)))
+    }
+}
+
 /// Whether `ip` belongs to this computer or to a network it is directly attached to.
 ///
 /// The interfaces are read on every call, because temporary IPv6 addresses change while a daemon
 /// runs. If they cannot be read, the answer is yes.
+#[cfg(test)]
 pub(super) fn is_attached(ip: IpAddr) -> bool {
-    interfaces().map_or(true, |all| all.iter().any(|i| i.reaches(ip)))
+    InterfaceSnapshot::new().is_attached(ip)
 }
 
-#[cfg(unix)]
 fn interfaces() -> std::io::Result<Vec<Interface>> {
     let mut first: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `first` is a valid place for the list, which is freed once below.
@@ -77,14 +94,8 @@ fn interfaces() -> std::io::Result<Vec<Interface>> {
     Ok(found)
 }
 
-#[cfg(not(unix))]
-fn interfaces() -> std::io::Result<Vec<Interface>> {
-    Ok(Vec::new())
-}
-
 /// # Safety
 /// `address` is null or points to a socket address as long as its family needs.
-#[cfg(unix)]
 unsafe fn read_address(address: *const libc::sockaddr) -> Option<IpAddr> {
     if address.is_null() {
         return None;
@@ -106,7 +117,6 @@ unsafe fn read_address(address: *const libc::sockaddr) -> Option<IpAddr> {
 ///
 /// # Safety
 /// `mask` is null or points to the netmask of `address`.
-#[cfg(unix)]
 unsafe fn read_prefix(mask: *const libc::sockaddr, address: IpAddr) -> u32 {
     if mask.is_null() {
         return 0;
@@ -175,7 +185,6 @@ mod tests {
         assert!(!reaches(&on("93.184.216.34", 0, false), "1.1.1.1"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn every_address_of_this_computer_is_attached_and_public_sites_are_not() {
         let all = interfaces().unwrap();
@@ -193,7 +202,6 @@ mod tests {
     }
 
     /// Needs a computer with a globally routable address; others have nothing to check.
-    #[cfg(unix)]
     #[test]
     fn own_public_addresses_are_refused_like_private_ones() {
         use crate::policy::source::{is_safe_subresource_url, resolved_addresses_are_public};

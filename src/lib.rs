@@ -32,8 +32,19 @@ macro_rules! error_kinds {
     };
 }
 
-#[cfg(unix)]
+#[cfg(not(unix))]
+compile_error!("pleb requires a Unix target (macOS or Linux)");
+
 mod anchored_file;
+
+pub(crate) fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
 
 pub(crate) const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 

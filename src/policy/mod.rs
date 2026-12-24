@@ -10,8 +10,8 @@ pub mod source;
 pub use cache::{SiteCache, SiteCacheEntry};
 pub use classify::{
     classify_response, classify_response_with_context, classify_response_with_headers,
-    classify_response_with_parsed, detect_challenge, detect_interstitial_challenge,
-    detect_js_shell, parse_retry_after_secs, BlockReason, ResponseClassification,
+    classify_response_with_parsed, detect_js_shell, parse_retry_after_secs, BlockReason,
+    ResponseClassification,
 };
 pub use page_cache::{
     PageCache, PageCacheKey, PageCacheLookup, PageCacheStats, PageCacheStoreInput,
@@ -222,12 +222,14 @@ pub fn plan_strategy(
         EscalationBackend::None
     };
 
+    let fallback = |escalation| StrategyPlan {
+        primary: PrimaryTransport::Cronet,
+        escalation,
+        allow_cronet_fallback: false,
+    };
+
     match render_mode {
-        RenderMode::Cronet => StrategyPlan {
-            primary: PrimaryTransport::Cronet,
-            escalation: EscalationBackend::None,
-            allow_cronet_fallback: false,
-        },
+        RenderMode::Cronet => fallback(EscalationBackend::None),
         RenderMode::Cef => StrategyPlan {
             primary: PrimaryTransport::Cef,
             escalation: EscalationBackend::None,
@@ -239,71 +241,20 @@ pub fn plan_strategy(
             allow_cronet_fallback: false,
         },
         RenderMode::Auto => {
-            let rule_render = rule.and_then(|r| r.render.as_deref());
-            match rule_render {
-                Some("cdp") => {
-                    if cdp_available {
-                        StrategyPlan {
-                            primary: PrimaryTransport::Cdp,
-                            escalation: EscalationBackend::None,
-                            allow_cronet_fallback: true,
-                        }
-                    } else {
-                        StrategyPlan {
-                            primary: PrimaryTransport::Cronet,
-                            escalation: default_escalation,
-                            allow_cronet_fallback: false,
-                        }
-                    }
-                }
-                Some("cef") => {
-                    if prefer_cdp && cdp_available {
-                        StrategyPlan {
-                            primary: PrimaryTransport::Cdp,
-                            escalation: EscalationBackend::None,
-                            allow_cronet_fallback: true,
-                        }
-                    } else if cef_available {
-                        StrategyPlan {
-                            primary: PrimaryTransport::Cef,
-                            escalation: EscalationBackend::None,
-                            allow_cronet_fallback: true,
-                        }
-                    } else {
-                        StrategyPlan {
-                            primary: PrimaryTransport::Cronet,
-                            escalation: default_escalation,
-                            allow_cronet_fallback: false,
-                        }
-                    }
-                }
-                Some("cronet") => StrategyPlan {
-                    primary: PrimaryTransport::Cronet,
-                    escalation: default_escalation,
-                    allow_cronet_fallback: false,
-                },
-                _ => match cached.map(|c| c.strategy.as_str()) {
-                    Some("cdp") if cdp_available => StrategyPlan {
-                        primary: PrimaryTransport::Cdp,
-                        escalation: EscalationBackend::None,
-                        allow_cronet_fallback: true,
-                    },
-                    Some("cef") if prefer_cdp && cdp_available => StrategyPlan {
-                        primary: PrimaryTransport::Cdp,
-                        escalation: EscalationBackend::None,
-                        allow_cronet_fallback: true,
-                    },
-                    Some("cef") if cef_available => StrategyPlan {
-                        primary: PrimaryTransport::Cef,
-                        escalation: EscalationBackend::None,
-                        allow_cronet_fallback: true,
-                    },
-                    _ => StrategyPlan {
-                        primary: PrimaryTransport::Cronet,
-                        escalation: default_escalation,
-                        allow_cronet_fallback: false,
-                    },
-                },
+            let preferred = match rule.and_then(|r| r.render.as_deref()) {
+                known @ Some("cdp" | "cef" | "cronet") => known,
+                _ => cached.map(|c| c.strategy.as_str()),
+            };
+            let browser = |primary| StrategyPlan {
+                primary,
+                escalation: EscalationBackend::None,
+                allow_cronet_fallback: true,
+            };
+            match preferred {
+                Some("cdp") if cdp_available => browser(PrimaryTransport::Cdp),
+                Some("cef") if prefer_cdp && cdp_available => browser(PrimaryTransport::Cdp),
+                Some("cef") if cef_available => browser(PrimaryTransport::Cef),
+                _ => fallback(default_escalation),
             }
         }
     }

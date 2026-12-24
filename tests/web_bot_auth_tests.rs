@@ -5,13 +5,15 @@ use base64::{
     Engine as _,
 };
 use common::TempStateDir;
-use pleb::auth::{set_credential, CredentialProvider, CredentialStorage, SecretString};
+use pleb::auth::{
+    ed25519_jwk_thumbprint, set_credential, CredentialProvider, CredentialStorage, SecretString,
+};
 use pleb::daemon::protocol::{read_bounded_line, write_frame, DaemonRequest, DaemonResponseHeader};
 use pleb::daemon::{run_daemon, socket_path, PROTOCOL_VERSION};
 use pleb::transport::cef::{CefRenderOptions, CefRenderer};
 use pleb::transport::web_bot_auth::{
-    ed25519_jwk_thumbprint, execute_signed_get, WebBotAuthSigner, MAX_CACHED_AUTHORITIES,
-    MAX_SIGNED_REDIRECT_HOPS, REFRESH_SKEW_SECS, SIGNATURE_TTL_SECS,
+    execute_signed_get, WebBotAuthSigner, MAX_CACHED_AUTHORITIES, MAX_SIGNED_REDIRECT_HOPS,
+    REFRESH_SKEW_SECS, SIGNATURE_TTL_SECS,
 };
 use pleb::transport::{
     transport_error_kind, RequestHeaderOptions, TransportClient, TransportErrorKind,

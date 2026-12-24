@@ -140,8 +140,22 @@ impl RobotsRules {
         if self.rules.is_empty() {
             return true;
         }
-        let target = extract_target_path_and_query(url);
-        let normalized_target = normalize_robots_path(&target);
+        let Ok(parsed) = url::Url::parse(url) else {
+            return self.is_target_allowed("/");
+        };
+        self.is_url_allowed_parsed(&parsed)
+    }
+
+    pub(crate) fn is_url_allowed_parsed(&self, parsed: &url::Url) -> bool {
+        if self.rules.is_empty() {
+            return true;
+        }
+        let target = target_path_and_query(parsed);
+        self.is_target_allowed(&target)
+    }
+
+    fn is_target_allowed(&self, target: &str) -> bool {
+        let normalized_target = normalize_robots_path(target);
 
         let mut best_allow: Option<usize> = None;
         let mut best_disallow: Option<usize> = None;
@@ -301,14 +315,6 @@ impl RobotsCache {
         rules.is_url_allowed(url)
     }
 
-    /// Extract `Sitemap:` directive URLs (case-insensitive) from the origin's cached `robots.txt`.
-    pub async fn sitemap_urls(&self, client: &TransportClient, url: &str) -> Vec<String> {
-        self.sitemap_rules(client, url, false)
-            .await
-            .map(|rules| rules.sitemaps.clone())
-            .unwrap_or_default()
-    }
-
     /// Use one origin policy for both sitemap discovery and all of its entries.
     pub(crate) async fn sitemap_rules(
         &self,
@@ -465,10 +471,7 @@ fn extract_product_token(value: &str) -> &str {
     &trimmed[..end]
 }
 
-fn extract_target_path_and_query(url: &str) -> String {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return "/".to_string();
-    };
+fn target_path_and_query(parsed: &url::Url) -> String {
     let path = parsed.path();
     let path = if path.is_empty() { "/" } else { path };
     match parsed.query() {
@@ -490,8 +493,8 @@ fn normalize_robots_path(input: &str) -> String {
         let b = bytes[i];
         if b == b'%' {
             if let (Some(hi), Some(lo)) = (
-                bytes.get(i + 1).copied().and_then(hex_nibble),
-                bytes.get(i + 2).copied().and_then(hex_nibble),
+                bytes.get(i + 1).copied().and_then(crate::hex_nibble),
+                bytes.get(i + 2).copied().and_then(crate::hex_nibble),
             ) {
                 let decoded = (hi << 4) | lo;
                 if is_unreserved_uri_byte(decoded) {
@@ -523,16 +526,8 @@ fn is_unreserved_uri_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
-/// Linear-time RFC 9309 wildcard matcher (`*` matches any sequence, trailing `$` anchors to end).
+/// Linear-time RFC 9309 wildcard matcher (`*` matches any sequence, trailing `$` anchors to end)
+/// using greedy literal-run matching with `memchr::memmem::find`.
 fn pattern_matches(pattern: &str, path: &str) -> bool {
     let (anchored_end, pat_str) = match pattern.strip_suffix('$') {
         Some(prefix) => (true, prefix),
@@ -541,40 +536,39 @@ fn pattern_matches(pattern: &str, path: &str) -> bool {
     let pat = pat_str.as_bytes();
     let txt = path.as_bytes();
 
-    let mut pi = 0usize;
-    let mut ti = 0usize;
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
+    let Some(first_star) = memchr::memchr(b'*', pat) else {
+        return if anchored_end {
+            txt == pat
+        } else {
+            txt.starts_with(pat)
+        };
+    };
 
-    while pi < pat.len() || (anchored_end && ti < txt.len()) {
-        if pi < pat.len() && pat[pi] == b'*' {
-            while pi < pat.len() && pat[pi] == b'*' {
-                pi += 1;
-            }
-            if !anchored_end && pi == pat.len() {
-                return true;
-            }
-            star_pi = Some(pi);
-            star_ti = ti;
-            continue;
-        }
-        if pi < pat.len() && ti < txt.len() && pat[pi] == txt[ti] {
-            pi += 1;
-            ti += 1;
-            continue;
-        }
-        if let Some(sp) = star_pi {
-            if star_ti < txt.len() {
-                star_ti += 1;
-                ti = star_ti;
-                pi = sp;
-                continue;
-            }
-        }
+    let prefix = &pat[..first_star];
+    if !txt.starts_with(prefix) {
         return false;
     }
+    let mut pos = prefix.len();
+    let mut rest = &pat[first_star + 1..];
 
-    true
+    while let Some(next_star) = memchr::memchr(b'*', rest) {
+        let lit = &rest[..next_star];
+        if !lit.is_empty() {
+            let Some(found) = memchr::memmem::find(&txt[pos..], lit) else {
+                return false;
+            };
+            pos += found + lit.len();
+        }
+        rest = &rest[next_star + 1..];
+    }
+
+    if rest.is_empty() {
+        true
+    } else if anchored_end {
+        txt[pos..].ends_with(rest)
+    } else {
+        memchr::memmem::find(&txt[pos..], rest).is_some()
+    }
 }
 
 #[cfg(test)]
@@ -660,5 +654,133 @@ mod cache_tests {
         assert!(rules.is_url_allowed("https://example.com/a/b"));
         assert_eq!(rules.sitemaps, vec!["https://example.com/sitemap.xml"]);
         assert_eq!(rules.crawl_delay, Some(Duration::from_secs_f64(2.5)));
+    }
+
+    #[test]
+    fn wildcard_literal_run_matcher_matches_backtracking_reference() {
+        fn reference_matches(pattern: &str, path: &str) -> bool {
+            let (anchored_end, pat_str) = match pattern.strip_suffix('$') {
+                Some(prefix) => (true, prefix),
+                None => (false, pattern),
+            };
+            let pat = pat_str.as_bytes();
+            let txt = path.as_bytes();
+            let mut pi = 0usize;
+            let mut ti = 0usize;
+            let mut star_pi: Option<usize> = None;
+            let mut star_ti = 0usize;
+            while pi < pat.len() || (anchored_end && ti < txt.len()) {
+                if pi < pat.len() && pat[pi] == b'*' {
+                    while pi < pat.len() && pat[pi] == b'*' {
+                        pi += 1;
+                    }
+                    if !anchored_end && pi == pat.len() {
+                        return true;
+                    }
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    continue;
+                }
+                if pi < pat.len() && ti < txt.len() && pat[pi] == txt[ti] {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                if let Some(sp) = star_pi {
+                    if star_ti < txt.len() {
+                        star_ti += 1;
+                        ti = star_ti;
+                        pi = sp;
+                        continue;
+                    }
+                }
+                return false;
+            }
+            true
+        }
+
+        let patterns = [
+            "",
+            "$",
+            "*",
+            "*$",
+            "**",
+            "**$",
+            "/",
+            "/$",
+            "/a",
+            "/a$",
+            "/a*",
+            "/a*$",
+            "/*a",
+            "/*a$",
+            "a*a",
+            "a*a$",
+            "a**b*c",
+            "a**b*c$",
+            "/*/*/",
+            "/*/*/$",
+            "/*.pdf$",
+            "/ab*ab*ab$",
+            "*a*b*c*",
+        ];
+        let paths = [
+            "",
+            "/",
+            "/a",
+            "/ab",
+            "/aa",
+            "/a/b/c/",
+            "/a/b/c/d",
+            "/files/report.pdf",
+            "/files/report.pdf?x=1",
+            "a",
+            "aa",
+            "ab",
+            "abc",
+            "aXXbYYc",
+            "aXXbYYcZ",
+            "/abababab",
+            "/ab1ab2ab",
+            "/ab1ab2ab3",
+        ];
+        for pat in patterns {
+            for path in paths {
+                assert_eq!(
+                    pattern_matches(pat, path),
+                    reference_matches(pat, path),
+                    "mismatch for pattern={pat:?} path={path:?}"
+                );
+            }
+        }
+        // Exhaustive small alphabet fuzzing (deterministic PRNG).
+        let alphabet = *b"ab*";
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for _ in 0..5000 {
+            let pat_len = next() % 8;
+            let mut pat = String::with_capacity(pat_len + 1);
+            for _ in 0..pat_len {
+                pat.push(alphabet[next() % alphabet.len()] as char);
+            }
+            if next() % 2 == 0 {
+                pat.push('$');
+            }
+            let txt_len = next() % 10;
+            let mut txt = String::with_capacity(txt_len);
+            for _ in 0..txt_len {
+                txt.push(if next() % 2 == 0 { 'a' } else { 'b' });
+            }
+            assert_eq!(
+                pattern_matches(&pat, &txt),
+                reference_matches(&pat, &txt),
+                "mismatch for pattern={pat:?} path={txt:?}"
+            );
+        }
     }
 }

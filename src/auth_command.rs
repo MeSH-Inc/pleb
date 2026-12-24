@@ -105,15 +105,21 @@ pub(crate) fn run_sync_auth(
             Ok(ExitCode::SUCCESS)
         }
         AuthAction::Export { include } => {
+            #[derive(serde::Serialize)]
+            struct ExportBundleJson<'a> {
+                env_var: &'static str,
+                providers: &'a [&'static str],
+                value: &'a str,
+            }
             let exported = auth::export_credential_bundle(&config.state_dir, &include)
                 .map_err(|e| CliError::runtime("auth_error", e))?;
             let providers: Vec<&str> = exported.providers.iter().map(|p| p.as_str()).collect();
             if json {
-                print_json(&serde_json::json!({
-                    "env_var": auth::bundle::BUNDLE_ENV,
-                    "providers": providers,
-                    "value": exported.value.as_str(),
-                }))?;
+                print_json(&ExportBundleJson {
+                    env_var: auth::bundle::BUNDLE_ENV,
+                    providers: &providers,
+                    value: exported.value.as_str(),
+                })?;
             } else {
                 println!("{}", exported.value.as_str());
                 if !quiet {
@@ -296,7 +302,6 @@ fn read_secret_from_tty(provider: CredentialProvider) -> Result<SecretString, Cl
 
 /// Reads one line from the controlling terminal with echo disabled. The caller owns zeroizing
 /// the returned bytes.
-#[cfg(unix)]
 fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
@@ -439,18 +444,6 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
     }
 
     Ok(buf)
-}
-
-#[cfg(not(unix))]
-fn read_hidden_tty_line(_prompt: &str) -> Result<Vec<u8>, CliError> {
-    if !std::io::stdin().is_terminal() {
-        return Err(CliError::invalid_input(
-            "stdin is not a terminal; pass --stdin to read a credential from a pipe",
-        ));
-    }
-    Err(CliError::invalid_input(
-        "interactive TTY credential prompts are only supported on Unix; pass --stdin",
-    ))
 }
 
 const ASKPASS_ENV: &str = "PLEB_ASKPASS";
@@ -878,11 +871,8 @@ pub(crate) async fn run_auth_budget(
                 "pass --monthly <credits>, --once <credits>, --paid, --free, or --clear",
             ));
         }
-        let mut entry = None;
-        for declaration in declarations {
-            entry = search::declare_user_budget(&state_dir, provider.as_str(), declaration)
-                .map_err(|e| CliError::runtime("auth_error", e))?;
-        }
+        let entry = search::declare_user_budgets(&state_dir, provider.as_str(), &declarations)
+            .map_err(|e| CliError::runtime("auth_error", e))?;
         if json {
             print_json(&serde_json::json!({
                 "provider": provider.as_str(),
@@ -903,8 +893,16 @@ pub(crate) async fn run_auth_budget(
     }
     let policy = search::saved_policy(&state_dir);
     let ctx = RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
-    search::refresh_stale_budgets(&ctx, &search::UsageEndpoints::default(), true).await;
-    let statuses = search::search_provider_statuses(&state_dir)
+    let resolved = auth::resolve_credentials(&state_dir, CredentialProvider::SEARCH_PROVIDERS)
+        .map_err(|e| CliError::runtime("auth_error", e))?;
+    search::refresh_stale_budgets_for_resolved(
+        &ctx,
+        &search::UsageEndpoints::default(),
+        true,
+        &resolved,
+    )
+    .await;
+    let statuses = search::search_provider_statuses_from_resolved(&state_dir, &resolved)
         .map_err(|e| CliError::runtime("auth_error", e))?;
     let budgets: BTreeMap<String, Option<search::BudgetStatus>> = statuses
         .into_iter()

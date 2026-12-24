@@ -852,8 +852,9 @@ async fn evaluate_page_cache_lookup(
                         limit_bytes: entry_limit,
                     });
                 }
+                let digest = entry.body_sha256.clone();
                 return Ok(CacheLookupOutcome::FreshHit(Box::new(
-                    cached_entry_to_acquired_page(entry, None, false),
+                    cached_entry_to_acquired_page(entry, Some(digest), false),
                 )));
             }
             PageCacheLookup::Stale(entry)
@@ -861,7 +862,7 @@ async fn evaluate_page_cache_lookup(
                     && entry.supports_conditional_revalidation() =>
             {
                 check_cached_robots(ctx, &entry, host, req.respect_robots, req.public_only).await?;
-                if probe_pin.is_none_or(|pin| sha256_hex(&entry.body).eq_ignore_ascii_case(pin)) {
+                if probe_pin.is_none_or(|pin| entry.body_sha256.eq_ignore_ascii_case(pin)) {
                     state.stale_evict_revision = Some(entry.revision);
                     state.stale_entry = Some(entry);
                 }

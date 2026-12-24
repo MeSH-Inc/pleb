@@ -30,7 +30,6 @@ pub(crate) fn sync_private_dir(path: &Path) -> std::io::Result<()> {
 /// Explains a permission refusal on pleb state, which inside an agent sandbox means the CLI
 /// cannot reach `~/.pleb` or the Keychain at all.
 fn unwritable_state_hint(error: &std::io::Error) -> &'static str {
-    #[cfg(unix)]
     if matches!(
         error.raw_os_error(),
         Some(libc::EPERM | libc::EACCES | libc::EROFS)
@@ -38,22 +37,19 @@ fn unwritable_state_hint(error: &std::io::Error) -> &'static str {
         return "; this process cannot write pleb state (inside an agent sandbox, use the pleb MCP tools, \
                 or set PLEB_HOME to a writable directory and pass credentials with PLEB_CREDENTIALS)";
     }
-    let _ = error;
     ""
 }
 
 pub(crate) fn open_private_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let mut lock_opts = std::fs::OpenOptions::new();
     lock_opts
         .create(true)
         .truncate(false)
         .read(true)
-        .write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        lock_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
     let lock_file = lock_opts.open(lock_path).map_err(|error| {
         std::io::Error::new(
             error.kind(),
@@ -64,20 +60,16 @@ pub(crate) fn open_private_lock_file(lock_path: &Path) -> std::io::Result<std::f
             ),
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = lock_file.metadata()?;
-        let current_uid = unsafe { libc::geteuid() };
-        if !meta.is_file() || meta.uid() != current_uid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("refusing to use lock file {}", lock_path.display()),
-            ));
-        }
-        if meta.mode() & 0o077 != 0 {
-            lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
+    let meta = lock_file.metadata()?;
+    let current_uid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != current_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to use lock file {}", lock_path.display()),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(lock_file)
 }
@@ -176,7 +168,6 @@ fn write_private_file_atomic_with(
             let candidate = parent.join(format!("{file_name}.tmp.{pid}.{seq}"));
             let mut opts = std::fs::OpenOptions::new();
             opts.create_new(true).write(true);
-            #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
@@ -195,7 +186,6 @@ fn write_private_file_atomic_with(
         })??;
 
     let write_result = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             temp_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -216,47 +206,27 @@ fn write_private_file_atomic_with(
     Ok(())
 }
 
-#[cfg(any(not(unix), test))]
+#[cfg(test)]
 const CACHE_DIR_TAG_NAME: &str = "CACHEDIR.TAG";
 const CACHE_DIR_TAG_CONTENT: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by pleb.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
 
 /// Best-effort creation of a standard `CACHEDIR.TAG` marker inside an already-validated
 /// disposable pleb-owned cache directory so cache-aware backup tools skip it automatically.
-/// On Unix, opens the directory descriptor with `O_NOFOLLOW` and creates the tag via `openat`
+/// Opens the directory descriptor with `O_NOFOLLOW` and creates the tag via `openat`
 /// so neither a symlinked directory nor a symlinked tag entry is ever followed.
 pub(crate) fn ensure_cache_dir_tag(dir: &Path) {
-    #[cfg(unix)]
-    {
-        let Ok(dir_fd) = crate::anchored_file::open_state_directory(dir) else {
-            return;
-        };
-        let Ok(meta) = dir_fd.metadata() else {
-            return;
-        };
-        if !meta.is_dir() || !crate::anchored_file::owned_by_current_user(&meta) {
-            return;
-        }
-        let flags =
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        if let Ok(mut file) = crate::anchored_file::open_at(&dir_fd, c"CACHEDIR.TAG", flags, 0o600)
-        {
-            let _ = file.write_all(CACHE_DIR_TAG_CONTENT);
-        }
+    let Ok(dir_fd) = crate::anchored_file::open_state_directory(dir) else {
+        return;
+    };
+    let Ok(meta) = dir_fd.metadata() else {
+        return;
+    };
+    if !meta.is_dir() || !crate::anchored_file::owned_by_current_user(&meta) {
+        return;
     }
-    #[cfg(not(unix))]
-    {
-        let Ok(meta) = std::fs::symlink_metadata(dir) else {
-            return;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return;
-        }
-        let tag_path = dir.join(CACHE_DIR_TAG_NAME);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        if let Ok(mut file) = opts.open(&tag_path) {
-            let _ = file.write_all(CACHE_DIR_TAG_CONTENT);
-        }
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    if let Ok(mut file) = crate::anchored_file::open_at(&dir_fd, c"CACHEDIR.TAG", flags, 0o600) {
+        let _ = file.write_all(CACHE_DIR_TAG_CONTENT);
     }
 }
 
@@ -276,7 +246,6 @@ pub(crate) fn cleanup_abandoned_atomic_temps(path: &Path) -> usize {
         return 0;
     };
     let prefix = format!("{file_name}.tmp.");
-    #[cfg(unix)]
     let dir_fd = {
         let Ok(fd) = crate::anchored_file::open_state_directory(parent) else {
             return 0;
@@ -314,45 +283,29 @@ pub(crate) fn cleanup_abandoned_atomic_temps(path: &Path) -> usize {
         {
             continue;
         }
-        #[cfg(unix)]
-        {
-            use std::ffi::CString;
-            use std::os::fd::AsRawFd;
-            let Ok(c_name) = CString::new(name_str) else {
-                continue;
-            };
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            let rc = unsafe {
-                libc::fstatat(
-                    dir_fd.as_raw_fd(),
-                    c_name.as_ptr(),
-                    &mut st,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            };
-            if rc != 0 {
-                continue;
-            }
-            let current_uid = unsafe { libc::geteuid() };
-            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != current_uid {
-                continue;
-            }
-            if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) } == 0 {
-                removed += 1;
-            }
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        let Ok(c_name) = CString::new(name_str) else {
+            continue;
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            continue;
         }
-        #[cfg(not(unix))]
-        {
-            let candidate = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
-            if std::fs::remove_file(&candidate).is_ok() {
-                removed += 1;
-            }
+        let current_uid = unsafe { libc::geteuid() };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != current_uid {
+            continue;
+        }
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) } == 0 {
+            removed += 1;
         }
     }
     removed
@@ -368,7 +321,6 @@ pub(crate) fn remove_private_state_entry(path: &Path) -> Result<()> {
     if meta.file_type().is_symlink() {
         anyhow::bail!("refusing to clear symlinked state entry {}", path.display());
     }
-    #[cfg(unix)]
     if !crate::anchored_file::owned_by_current_user(&meta) {
         anyhow::bail!(
             "refusing to clear state entry not owned by current user: {}",
@@ -388,7 +340,6 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    #[cfg(unix)]
     #[test]
     fn every_atomic_writer_replaces_the_file_and_keeps_it_private() {
         use std::os::unix::fs::PermissionsExt;
@@ -439,7 +390,6 @@ mod tests {
         let keep_dir = dir.join("site-cache.json.tmp.777.0");
         std::fs::create_dir(&keep_dir).unwrap();
 
-        #[cfg(unix)]
         let (sym_target, sym_link) = {
             let sym_target = dir.join("protected.txt");
             let sym_link = dir.join("site-cache.json.tmp.888.1");
@@ -459,14 +409,11 @@ mod tests {
         assert!(keep_extra_suffix.exists());
         assert!(keep_other.exists());
         assert!(keep_dir.is_dir());
-        #[cfg(unix)]
-        {
-            assert!(std::fs::symlink_metadata(&sym_link)
-                .unwrap()
-                .file_type()
-                .is_symlink());
-            assert_eq!(std::fs::read(&sym_target).unwrap(), b"keep-me");
-        }
+        assert!(std::fs::symlink_metadata(&sym_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&sym_target).unwrap(), b"keep-me");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -486,23 +433,20 @@ mod tests {
         ensure_cache_dir_tag(&dir);
         assert_eq!(std::fs::read_to_string(&tag).unwrap(), content);
 
-        #[cfg(unix)]
-        {
-            std::fs::remove_file(&tag).unwrap();
-            let target = dir.join("protected.txt");
-            std::fs::write(&target, b"untouched").unwrap();
-            std::os::unix::fs::symlink(&target, &tag).unwrap();
-            ensure_cache_dir_tag(&dir);
-            assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        std::fs::remove_file(&tag).unwrap();
+        let target = dir.join("protected.txt");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &tag).unwrap();
+        ensure_cache_dir_tag(&dir);
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
 
-            // Symlinked directory itself must never be followed or tagged.
-            let real_user_dir = dir.join("user-data");
-            ensure_private_dir(&real_user_dir).unwrap();
-            let sym_dir = dir.join("symlinked-cache-dir");
-            std::os::unix::fs::symlink(&real_user_dir, &sym_dir).unwrap();
-            ensure_cache_dir_tag(&sym_dir);
-            assert!(!real_user_dir.join(CACHE_DIR_TAG_NAME).exists());
-        }
+        // Symlinked directory itself must never be followed or tagged.
+        let real_user_dir = dir.join("user-data");
+        ensure_private_dir(&real_user_dir).unwrap();
+        let sym_dir = dir.join("symlinked-cache-dir");
+        std::os::unix::fs::symlink(&real_user_dir, &sym_dir).unwrap();
+        ensure_cache_dir_tag(&sym_dir);
+        assert!(!real_user_dir.join(CACHE_DIR_TAG_NAME).exists());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

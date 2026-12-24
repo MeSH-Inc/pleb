@@ -810,12 +810,6 @@ pub fn saved_policy(state_dir: &Path) -> BudgetPolicy {
     read_budget_config(state_dir).policy.unwrap_or_default()
 }
 
-fn save_user_budgets(state_dir: &Path, budgets: &BTreeMap<String, UserBudget>) -> Result<()> {
-    let mut config = read_budget_config(state_dir);
-    config.providers = budgets.clone();
-    save_budget_config(state_dir, &config)
-}
-
 /// Saves counted spend. A power loss may forget the last searches but keeps what the user
 /// declared in the same file, so on macOS this avoids the full flush.
 pub(crate) fn save_spend(state_dir: &Path, budgets: &BTreeMap<String, UserBudget>) -> Result<()> {
@@ -862,34 +856,50 @@ pub enum BudgetDeclaration {
     Clear,
 }
 
+/// Applies declarations to `search-budgets.json` in one locked transaction and returns the
+/// resulting entry.
+pub fn declare_user_budgets(
+    state_dir: &Path,
+    provider: &str,
+    declarations: &[BudgetDeclaration],
+) -> Result<Option<UserBudget>> {
+    ensure_private_dir(state_dir)?;
+    let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
+    let mut config = read_budget_config(state_dir);
+    let now_secs = now_epoch_secs();
+    for &declaration in declarations {
+        match declaration {
+            BudgetDeclaration::Clear => {
+                config.providers.remove(provider);
+            }
+            BudgetDeclaration::Paid(paid) => {
+                config
+                    .providers
+                    .entry(provider.to_string())
+                    .or_default()
+                    .paid = paid;
+            }
+            BudgetDeclaration::Allowance { credits, period } => {
+                let entry = config.providers.entry(provider.to_string()).or_default();
+                entry.allowance = Some(credits);
+                entry.period = Some(period);
+                entry.declared_at_epoch_secs = now_secs;
+                entry.spent = 0;
+                entry.spent_period_key = entry.period_key(now_secs);
+            }
+        }
+    }
+    save_budget_config(state_dir, &config)?;
+    Ok(config.providers.get(provider).cloned())
+}
+
 /// Applies one declaration to `search-budgets.json` and returns the resulting entry.
 pub fn declare_user_budget(
     state_dir: &Path,
     provider: &str,
     declaration: BudgetDeclaration,
 ) -> Result<Option<UserBudget>> {
-    ensure_private_dir(state_dir)?;
-    let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
-    let mut budgets = read_user_budgets(state_dir);
-    let now_secs = now_epoch_secs();
-    match declaration {
-        BudgetDeclaration::Clear => {
-            budgets.remove(provider);
-        }
-        BudgetDeclaration::Paid(paid) => {
-            budgets.entry(provider.to_string()).or_default().paid = paid;
-        }
-        BudgetDeclaration::Allowance { credits, period } => {
-            let entry = budgets.entry(provider.to_string()).or_default();
-            entry.allowance = Some(credits);
-            entry.period = Some(period);
-            entry.declared_at_epoch_secs = now_secs;
-            entry.spent = 0;
-            entry.spent_period_key = entry.period_key(now_secs);
-        }
-    }
-    save_user_budgets(state_dir, &budgets)?;
-    Ok(budgets.get(provider).cloned())
+    declare_user_budgets(state_dir, provider, &[declaration])
 }
 
 #[cfg(test)]

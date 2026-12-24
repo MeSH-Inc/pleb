@@ -915,9 +915,14 @@ impl TransportClient {
                 })?;
                 let mut headers = request_headers_http1(url, opts)?;
                 if let Some(auth) = auth_header {
-                    let val = auth.to_sensitive_header_value().map_err(|e| {
-                        TransportError::new(TransportErrorKind::Network, e.to_string())
-                    })?;
+                    let mut val =
+                        http1::header::HeaderValue::from_str(auth.as_str()).map_err(|_| {
+                            TransportError::new(
+                                TransportErrorKind::Network,
+                                "cookie header contains invalid HTTP header octets",
+                            )
+                        })?;
+                    val.set_sensitive(true);
                     headers.insert(http1::header::COOKIE, val);
                 }
                 execute_http1_get(
@@ -1290,14 +1295,16 @@ struct SessionCookie {
     path: String,
     expires: Option<f64>,
     secure: bool,
-    order: u64,
 }
 
 /// Bounded in-memory RFC 6265 cookie jar for unauthenticated HTTP/1.1 sessions.
+///
+/// Creation order is maintained implicitly by `Vec` position via append,
+/// in-place replacement, stable `retain`, and order-preserving `remove`
+/// (never `swap_remove`).
 #[derive(Debug, Default)]
 struct SessionCookieJar {
     cookies: Vec<SessionCookie>,
-    next_order: u64,
 }
 
 impl SessionCookieJar {
@@ -1331,66 +1338,19 @@ impl SessionCookieJar {
         now_unix: f64,
     ) {
         use crate::auth::storage_state::{
-            domain_matches, is_valid_cookie_name, is_valid_cookie_path, is_valid_cookie_value,
-            parse_rfc6265_http_date, rfc6265_default_path, rfc6265_path_matches,
+            cookie_shadows_secure, domain_matches, rfc6265_default_path, validate_cookie_prefixes,
+            ParsedSetCookie,
         };
 
-        let mut parts = raw_header.split(';');
-        let Some(name_value) = parts.next() else {
+        let Some(parsed) = ParsedSetCookie::parse(raw_header) else {
             return;
         };
-        let Some((raw_name, raw_value)) = name_value.split_once('=') else {
-            return;
-        };
-        let name = raw_name.trim();
-        let value = raw_value.trim();
-        if !is_valid_cookie_name(name) || !is_valid_cookie_value(value) {
+
+        if parsed.secure && !is_https {
             return;
         }
 
-        let mut domain_attr: Option<&str> = None;
-        let mut path_attr: Option<&str> = None;
-        let mut max_age: Option<i64> = None;
-        let mut expires_attr: Option<f64> = None;
-        let mut secure = false;
-
-        for attr in parts {
-            let trimmed = attr.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let (raw_k, raw_v) = match trimmed.split_once('=') {
-                Some((k, v)) => (k.trim(), Some(v.trim())),
-                None => (trimmed, None),
-            };
-            if raw_k.eq_ignore_ascii_case("secure") {
-                secure = true;
-            } else if let Some(v) = raw_v {
-                if raw_k.eq_ignore_ascii_case("domain") {
-                    if !v.is_empty() {
-                        domain_attr = Some(v);
-                    }
-                } else if raw_k.eq_ignore_ascii_case("path") {
-                    if v.starts_with('/') && is_valid_cookie_path(v) {
-                        path_attr = Some(v);
-                    }
-                } else if raw_k.eq_ignore_ascii_case("max-age") {
-                    if let Ok(secs) = v.parse::<i64>() {
-                        max_age = Some(secs);
-                    }
-                } else if raw_k.eq_ignore_ascii_case("expires") {
-                    if let Some(ts) = parse_rfc6265_http_date(v) {
-                        expires_attr = Some(ts);
-                    }
-                }
-            }
-        }
-
-        if secure && !is_https {
-            return;
-        }
-
-        let (domain, host_only) = if let Some(raw_dom) = domain_attr {
+        let (domain, host_only) = if let Some(raw_dom) = parsed.domain {
             let dom = raw_dom
                 .strip_prefix('.')
                 .unwrap_or(raw_dom)
@@ -1410,53 +1370,47 @@ impl SessionCookieJar {
             (req_host.to_string(), true)
         };
 
-        let explicit_root = path_attr == Some("/");
-        let path = match path_attr {
+        let explicit_root = parsed.path == Some("/");
+        let path = match parsed.path {
             Some(p) => p.to_string(),
             None => rfc6265_default_path(req_path),
         };
 
-        if name.len() >= 9 && name[..9].eq_ignore_ascii_case("__secure-") && !secure {
-            return;
-        }
-        if name.len() >= 7
-            && name[..7].eq_ignore_ascii_case("__host-")
-            && (!secure || !host_only || !explicit_root)
+        if parsed.name.len() >= 7
+            && parsed.name[..7].eq_ignore_ascii_case("__host-")
+            && !explicit_root
         {
             return;
         }
+        if validate_cookie_prefixes(parsed.name, parsed.secure, host_only, &path).is_err() {
+            return;
+        }
 
-        let expires = if let Some(secs) = max_age {
-            if secs <= 0 {
-                Some(0.0)
-            } else {
-                Some(now_unix + secs as f64)
-            }
-        } else {
-            expires_attr
-        };
+        let expires = parsed.resolve_expiry(now_unix);
 
         self.cookies
             .retain(|c| c.expires.is_none_or(|exp| exp > now_unix));
 
-        if !is_https {
-            let shadows_secure = self.cookies.iter().any(|existing| {
-                existing.secure
-                    && existing.name == name
-                    && (domain_matches(&domain, &existing.domain)
-                        || domain_matches(&existing.domain, &domain))
-                    && (rfc6265_path_matches(&path, &existing.path)
-                        || rfc6265_path_matches(&existing.path, &path))
-            });
-            if shadows_secure {
-                return;
-            }
+        if !is_https
+            && self.cookies.iter().any(|existing| {
+                cookie_shadows_secure(
+                    existing.secure,
+                    &existing.name,
+                    &existing.domain,
+                    &existing.path,
+                    parsed.name,
+                    &domain,
+                    &path,
+                )
+            })
+        {
+            return;
         }
 
         let existing_idx = self
             .cookies
             .iter()
-            .position(|c| c.name == name && c.domain == domain && c.path == path);
+            .position(|c| c.name == parsed.name && c.domain == domain && c.path == path);
 
         if expires.is_some_and(|exp| exp <= now_unix) {
             if let Some(idx) = existing_idx {
@@ -1466,36 +1420,28 @@ impl SessionCookieJar {
         }
 
         if let Some(idx) = existing_idx {
-            let preserved_order = self.cookies[idx].order;
             self.cookies[idx] = SessionCookie {
-                name: name.to_string(),
-                value: value.to_string(),
+                name: parsed.name.to_string(),
+                value: parsed.value.to_string(),
                 domain,
                 host_only,
                 path,
                 expires,
-                secure,
-                order: preserved_order,
+                secure: parsed.secure,
             };
         } else {
             if self.cookies.len() >= MAX_SESSION_COOKIES {
-                if let Some((oldest_idx, _)) =
-                    self.cookies.iter().enumerate().min_by_key(|(_, c)| c.order)
-                {
-                    self.cookies.remove(oldest_idx);
-                }
+                // Index 0 is always the oldest cookie because insertion order is preserved.
+                self.cookies.remove(0);
             }
-            let order = self.next_order;
-            self.next_order += 1;
             self.cookies.push(SessionCookie {
-                name: name.to_string(),
-                value: value.to_string(),
+                name: parsed.name.to_string(),
+                value: parsed.value.to_string(),
                 domain,
                 host_only,
                 path,
                 expires,
-                secure,
-                order,
+                secure: parsed.secure,
             });
         }
     }
@@ -1536,7 +1482,8 @@ impl SessionCookieJar {
             return None;
         }
 
-        matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.order.cmp(&b.order)));
+        // `sort_by_key` is stable, preserving creation order within equal path lengths.
+        matched.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
         let mut out = String::new();
         for (idx, c) in matched.iter().enumerate() {
             if idx > 0 {

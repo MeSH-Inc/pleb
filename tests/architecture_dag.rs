@@ -56,15 +56,11 @@ const ALLOWED_REVERSE_EDGES: &[(&str, &str)] = &[
     // Foundation (Layer 0)
     // (Must remain empty — foundation modules carry zero upward imports!)
     // Auth (Layer 1)
-    ("auth", "context"),
     ("auth", "policy"),
-    ("auth", "search"),
-    ("auth", "transport"),
     // Policy (Layer 2)
     ("policy", "extract"),
     ("policy", "transport"),
     // Extract / Artifacts (Layer 3)
-    ("artifacts", "context"),
     ("extract", "arguments"),
     ("extract", "fetch"),
     ("extract", "search"),

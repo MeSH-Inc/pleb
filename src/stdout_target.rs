@@ -1,10 +1,7 @@
 //! Where this command's stdout goes: shown to the caller, or into a file or another command.
-#[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
-#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-#[cfg(unix)]
 fn stat(fd: BorrowedFd) -> Option<std::fs::Metadata> {
     std::fs::File::from(fd.try_clone_to_owned().ok()?)
         .metadata()
@@ -12,7 +9,6 @@ fn stat(fd: BorrowedFd) -> Option<std::fs::Metadata> {
 }
 
 /// Whether stdout is a pipe that does not also carry stderr.
-#[cfg(unix)]
 pub(crate) fn stdout_is_separate_pipe() -> bool {
     let Some(out) = stat(std::io::stdout().as_fd()) else {
         return false;
@@ -28,7 +24,6 @@ pub(crate) fn stdout_is_separate_pipe() -> bool {
 /// Agent harnesses also capture stdout in a pipe or a file. They hold the pipe themselves instead
 /// of reading it as standard input, and append to a file that stdout and stderr share. Anything
 /// unclear counts as shown.
-#[cfg(unix)]
 pub(crate) fn stdout_is_saved_or_piped() -> bool {
     let stdout = std::io::stdout();
     let Some(out) = stat(stdout.as_fd()) else {
@@ -115,17 +110,7 @@ fn a_command_reads_stdout() -> bool {
     })
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn a_command_reads_stdout() -> bool {
-    false
-}
-
-#[cfg(not(unix))]
-pub(crate) fn stdout_is_separate_pipe() -> bool {
-    false
-}
-
-#[cfg(not(unix))]
-pub(crate) fn stdout_is_saved_or_piped() -> bool {
     false
 }

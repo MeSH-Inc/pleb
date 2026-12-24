@@ -56,10 +56,12 @@ impl CredentialGroup {
 
 /// Encodes validated credentials into one bundle value.
 pub(super) fn encode_bundle(credentials: &[(CredentialProvider, &SecretString)]) -> SecretString {
-    let mut map = ZeroizingCredentialMap(BTreeMap::new());
-    map.set_many(credentials);
+    let map: BTreeMap<&str, &str> = credentials
+        .iter()
+        .map(|(provider, secret)| (provider.as_str(), secret.as_str()))
+        .collect();
     let json =
-        ZeroizingBytes::new(serde_json::to_vec(&map.0).expect("string map serializes to JSON"));
+        ZeroizingBytes::new(serde_json::to_vec(&map).expect("string map serializes to JSON"));
     let mut encoded =
         String::with_capacity(BUNDLE_PREFIX.len() + json.as_slice().len() * 4 / 3 + 4);
     encoded.push_str(BUNDLE_PREFIX);
