@@ -87,7 +87,6 @@ const ALLOWED_REVERSE_EDGES: &[(&str, &str)] = &[
     // (Currently has zero reverse edges!)
     // MCP (Layer 12)
     ("mcp", "arguments"),
-    ("mcp", "schema"),
 ];
 
 fn consume_cfg_meta(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {

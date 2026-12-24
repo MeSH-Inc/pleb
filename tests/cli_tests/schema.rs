@@ -502,10 +502,12 @@ fn mcp_exchange(
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
         }),
     );
-    stdout
+    let mut responses: Vec<Value> = stdout
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+        .collect();
+    responses.sort_by_key(|value| value["id"].as_u64());
+    responses
 }
 
 fn mcp_wire(

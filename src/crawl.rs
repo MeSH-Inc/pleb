@@ -531,7 +531,7 @@ pub async fn crawl(
     let result = crawl_inner(ctx, start_url, options, start).await;
     match &result {
         Ok(res) => {
-            ctx.record_stats(crate::stats::StatsEvent::Crawl {
+            ctx.record_stats_async(crate::stats::StatsEvent::Crawl {
                 surface: ctx.config.caller_surface,
                 ok: true,
                 pages_crawled: res.pages.len() as u64,
@@ -540,8 +540,9 @@ pub async fn crawl(
                 sitemaps_fetched: res.sitemaps_fetched as u64,
                 output_bytes: res.output_bytes as u64,
                 timing_ms: res.timing_ms,
-            });
-            if ctx.history_recording_allowed() {
+            })
+            .await;
+            if ctx.history_recording_enabled() {
                 let alias_hosts: Vec<String> = res
                     .pages
                     .iter()
@@ -585,7 +586,7 @@ pub async fn crawl(
         }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
-            ctx.record_stats(crate::stats::StatsEvent::Crawl {
+            ctx.record_stats_async(crate::stats::StatsEvent::Crawl {
                 surface: ctx.config.caller_surface,
                 ok: false,
                 pages_crawled: 0,
@@ -594,15 +595,17 @@ pub async fn crawl(
                 sitemaps_fetched: 0,
                 output_bytes: 0,
                 timing_ms,
-            });
-            ctx.record_traversal_failure(
+            })
+            .await;
+            ctx.record_traversal_failure_async(
                 crate::stats::FailureOp::Crawl,
                 start_url,
                 "crawl_error",
                 err,
                 timing_ms,
-            );
-            if ctx.history_recording_allowed() {
+            )
+            .await;
+            if ctx.history_recording_enabled() {
                 let obs = crate::history::CrawlObservation {
                     seed_url: start_url.to_string(),
                     focus: hist_focus,
@@ -1427,15 +1430,16 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     let result = map_inner(ctx, start_url, options, start).await;
     match &result {
         Ok(res) => {
-            ctx.record_stats(crate::stats::StatsEvent::Map {
+            ctx.record_stats_async(crate::stats::StatsEvent::Map {
                 surface: ctx.config.caller_surface,
                 ok: true,
                 urls_found: res.urls.len() as u64,
                 from_sitemap: res.from_sitemap as u64,
                 pages_attempted: res.pages_attempted as u64,
                 timing_ms: res.timing_ms,
-            });
-            if ctx.history_recording_allowed() {
+            })
+            .await;
+            if ctx.history_recording_enabled() {
                 let obs = crate::history::MapObservation {
                     seed_url: start_url.to_string(),
                     seed_final_origin: res.seed_final_origin.clone(),
@@ -1457,22 +1461,24 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
-            ctx.record_stats(crate::stats::StatsEvent::Map {
+            ctx.record_stats_async(crate::stats::StatsEvent::Map {
                 surface: ctx.config.caller_surface,
                 ok: false,
                 urls_found: 0,
                 from_sitemap: 0,
                 pages_attempted: 0,
                 timing_ms,
-            });
-            ctx.record_traversal_failure(
+            })
+            .await;
+            ctx.record_traversal_failure_async(
                 crate::stats::FailureOp::Map,
                 start_url,
                 "map_error",
                 err,
                 timing_ms,
-            );
-            if ctx.history_recording_allowed() {
+            )
+            .await;
+            if ctx.history_recording_enabled() {
                 let obs = crate::history::MapObservation {
                     seed_url: start_url.to_string(),
                     focus: hist_focus,

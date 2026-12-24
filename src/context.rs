@@ -206,6 +206,55 @@ pub struct RuntimeContext {
     mcp_client_name: Mutex<Option<String>>,
 }
 
+/// Read-only status probe snapshot with credential material dropped immediately
+/// after deriving sanitized status structs.
+pub struct RuntimeStatusProbe {
+    pub cef_probe: crate::transport::cef::RendererProbe,
+    pub page_cache: crate::policy::PageCacheStats,
+    pub search_providers: std::collections::BTreeMap<String, crate::search::SearchProviderStatus>,
+    pub search_onboarding: crate::search::SearchOnboarding,
+    pub agent_identity: crate::auth::AgentIdentityStatus,
+    pub cdp_access: crate::auth::CdpAccessStatus,
+    pub credential_errors: Vec<String>,
+    pub evidence_collections: Vec<crate::evidence::ExposedEvidenceCollection>,
+}
+
+/// Performs the blocking read-only runtime status probes (Keychain/credentials,
+/// provider standing, CEF binary inspection, page cache stats, and exposed
+/// evidence collections), dropping raw credential material before returning.
+pub fn probe_runtime_status(config: &RuntimeConfig) -> Result<RuntimeStatusProbe> {
+    let state_dir = &config.state_dir;
+    let credentials = crate::auth::resolve_all_provider_results(state_dir)?;
+    let credential_errors = credentials
+        .iter()
+        .filter_map(|(provider, res)| {
+            res.as_ref()
+                .err()
+                .map(|err| format!("{}: {err}", provider.as_str()))
+        })
+        .collect();
+    let search_providers =
+        crate::search::search_provider_statuses_from_results(state_dir, &credentials)?;
+    let agent_identity =
+        crate::auth::agent_identity_status_from_results(&credentials, config.no_web_bot_auth);
+    let cdp_access = crate::auth::cdp_access_status_from_results(&credentials);
+    drop(credentials);
+    let search_onboarding = crate::search::search_onboarding(state_dir, &search_providers);
+    let cef_probe = config.probe_cef_renderer();
+    let page_cache = crate::policy::page_cache::page_cache_stats(state_dir);
+    let evidence_collections = crate::evidence::list_exposed_collections_readonly(state_dir);
+    Ok(RuntimeStatusProbe {
+        cef_probe,
+        page_cache,
+        search_providers,
+        search_onboarding,
+        agent_identity,
+        cdp_access,
+        credential_errors,
+        evidence_collections,
+    })
+}
+
 impl RuntimeContext {
     /// Constructs an isolated `AuthenticatedRuntime` BEFORE normal context
     /// setup: never creates or reads `state_dir`, never checks or talks to
@@ -262,10 +311,19 @@ impl RuntimeContext {
         self.mcp_client_name.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Cheap in-memory check before constructing history observations or cloning
-    /// large payloads. The authoritative check remains inside `record_history_async`.
+    /// Cheap in-memory check before inspecting history config on disk.
     pub fn history_recording_allowed(&self) -> bool {
         !self.is_authenticated() && !self.config.no_history
+    }
+
+    /// Read-only check verifying history is effectively enabled (env override or
+    /// persisted config, fail-closed on invalid config, without creating dirs)
+    /// before constructing expensive search/crawl/map observations.
+    pub fn history_recording_enabled(&self) -> bool {
+        self.history_recording_allowed()
+            && crate::history::resolve_history_config(&self.config.state_dir)
+                .mode
+                .is_enabled()
     }
 
     /// Cheap read-only probe capturing the current history generation before acquisition
@@ -331,8 +389,22 @@ impl RuntimeContext {
         crate::stats::record_event(&self.config.state_dir, event);
     }
 
-    /// Best-effort redacted fetch failure log write; strictly skipped for authenticated sessions.
-    pub(crate) fn record_fetch_failure(
+    /// Awaited off-thread stats event append preserving the caller-side timestamp.
+    /// Strictly skipped for authenticated sessions.
+    pub async fn record_stats_async(&self, event: crate::stats::StatsEvent) {
+        if self.is_authenticated() {
+            return;
+        }
+        let state_dir = self.config.state_dir.clone();
+        let ts = crate::calendar::now_unix_secs();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::stats::record_event_at(&state_dir, event, ts);
+        })
+        .await;
+    }
+
+    /// Awaited off-thread redacted fetch failure log write preserving the caller-side timestamp.
+    pub(crate) async fn record_fetch_failure_async(
         &self,
         err: &crate::fetch::FetchError,
         requested_url: Option<&str>,
@@ -343,8 +415,7 @@ impl RuntimeContext {
         if self.is_authenticated() {
             return;
         }
-        crate::stats::record_fetch_failure(
-            &self.config.state_dir,
+        let pending = crate::stats::PendingFailure::from_fetch_error(
             self.config.caller_surface,
             err,
             requested_url,
@@ -352,10 +423,12 @@ impl RuntimeContext {
             escalated,
             timing_ms,
         );
+        let state_dir = self.config.state_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || pending.record(&state_dir)).await;
     }
 
-    /// Best-effort redacted search provider failure log write; strictly skipped for authenticated sessions.
-    pub(crate) fn record_search_failure(
+    /// Awaited off-thread redacted search provider failure log write preserving timestamp.
+    pub(crate) async fn record_search_failure_async(
         &self,
         provider: &str,
         status: Option<u16>,
@@ -364,17 +437,40 @@ impl RuntimeContext {
         if self.is_authenticated() {
             return;
         }
-        crate::stats::record_search_failure(
-            &self.config.state_dir,
+        let pending = crate::stats::PendingFailure::from_search_failure(
             self.config.caller_surface,
             provider,
             status,
             timing_ms,
         );
+        let state_dir = self.config.state_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || pending.record(&state_dir)).await;
     }
 
-    /// Best-effort redacted crawl/map failure log write; strictly skipped for authenticated sessions.
-    pub(crate) fn record_traversal_failure(
+    /// Awaited off-thread redacted extract failure log write preserving timestamp.
+    pub(crate) async fn record_extract_failure_async(
+        &self,
+        kind: &str,
+        url: Option<&str>,
+        detail: &str,
+        timing_ms: u64,
+    ) {
+        if self.is_authenticated() {
+            return;
+        }
+        let pending = crate::stats::PendingFailure::from_extract_failure(
+            self.config.caller_surface,
+            kind,
+            url,
+            detail,
+            timing_ms,
+        );
+        let state_dir = self.config.state_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || pending.record(&state_dir)).await;
+    }
+
+    /// Awaited off-thread redacted crawl/map failure log write preserving timestamp.
+    pub(crate) async fn record_traversal_failure_async(
         &self,
         op: crate::stats::FailureOp,
         start_url: &str,
@@ -385,8 +481,7 @@ impl RuntimeContext {
         if self.is_authenticated() {
             return;
         }
-        crate::stats::record_traversal_failure(
-            &self.config.state_dir,
+        let pending = crate::stats::PendingFailure::from_traversal_failure(
             self.config.caller_surface,
             op,
             start_url,
@@ -394,6 +489,8 @@ impl RuntimeContext {
             err,
             timing_ms,
         );
+        let state_dir = self.config.state_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || pending.record(&state_dir)).await;
     }
 
     /// Lazily initialize the primary `TransportClient` on first network use so
@@ -428,7 +525,6 @@ impl RuntimeContext {
                 #[cfg(not(feature = "cronet"))]
                 TransportClient::new_http1_with_policy(ProxyPolicy::Direct, self.config.timeout)
             };
-            #[cfg(unix)]
             if self.config.use_daemon {
                 TransportClient::new_daemon(
                     self.config.state_dir.clone(),
@@ -441,8 +537,6 @@ impl RuntimeContext {
             } else {
                 standalone()?
             }
-            #[cfg(not(unix))]
-            standalone()?
         };
         let client = Arc::new(client);
         *guard = Some(Arc::clone(&client));
@@ -473,16 +567,12 @@ impl RuntimeContext {
     pub fn new(mut config: RuntimeConfig) -> Result<Self> {
         ensure_private_dir(&config.state_dir)?;
 
-        #[cfg(unix)]
-        {
-            if config.use_daemon || config.daemon_executable.is_some() {
-                crate::daemon::record_startup_executable_identity();
-            }
-            if let Some(exe) = config.daemon_executable.take() {
-                config.daemon_executable = Some(crate::daemon::prepare_override_executable(exe));
-            }
+        if config.use_daemon || config.daemon_executable.is_some() {
+            crate::daemon::record_startup_executable_identity();
         }
-        #[cfg(unix)]
+        if let Some(exe) = config.daemon_executable.take() {
+            config.daemon_executable = Some(crate::daemon::prepare_override_executable(exe));
+        }
         if !config.use_daemon && crate::daemon::is_daemon_running(&config.state_dir) {
             anyhow::bail!(
                 "a background pleb daemon owns {} (run `pleb daemon stop` or pass an isolated `--state-dir`)",

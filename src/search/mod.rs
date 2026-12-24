@@ -1444,7 +1444,7 @@ pub async fn search_with_endpoints(
         let now_secs = now_unix_secs();
         if let Some(mut hit) = cache::lookup_cached_search(&ctx.config.state_dir, key, now_secs) {
             hit.timing_ms = start.elapsed().as_millis() as u64;
-            ctx.record_stats(crate::stats::StatsEvent::SearchQuery {
+            ctx.record_stats_async(crate::stats::StatsEvent::SearchQuery {
                 surface: ctx.config.caller_surface,
                 mode,
                 ok: true,
@@ -1457,8 +1457,9 @@ pub async fn search_with_endpoints(
                     .iter()
                     .map(|entry| entry.provider.clone())
                     .collect(),
-            });
-            if ctx.history_recording_allowed() {
+            })
+            .await;
+            if ctx.history_recording_enabled() {
                 let obs = build_search_history_observation(
                     query,
                     options,
@@ -1557,7 +1558,7 @@ pub async fn search_with_endpoints(
         Ok(resp) => resp,
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
-            ctx.record_stats(crate::stats::StatsEvent::SearchQuery {
+            ctx.record_stats_async(crate::stats::StatsEvent::SearchQuery {
                 surface: ctx.config.caller_surface,
                 mode,
                 ok: false,
@@ -1566,8 +1567,9 @@ pub async fn search_with_endpoints(
                 paced_ms: 0,
                 collapsed_duplicates: 0,
                 fallback_from: Vec::new(),
-            });
-            if ctx.history_recording_allowed() {
+            })
+            .await;
+            if ctx.history_recording_enabled() {
                 let obs = build_search_history_observation(
                     query,
                     options,
@@ -1641,7 +1643,7 @@ pub async fn search_with_endpoints(
             cache::DEFAULT_SEARCH_CACHE_TTL_SECS,
         );
     }
-    ctx.record_stats(crate::stats::StatsEvent::SearchQuery {
+    ctx.record_stats_async(crate::stats::StatsEvent::SearchQuery {
         surface: ctx.config.caller_surface,
         mode,
         ok: true,
@@ -1654,8 +1656,9 @@ pub async fn search_with_endpoints(
             .iter()
             .map(|entry| entry.provider.clone())
             .collect(),
-    });
-    if ctx.history_recording_allowed() {
+    })
+    .await;
+    if ctx.history_recording_enabled() {
         let obs = build_search_history_observation(
             query,
             options,
@@ -1860,7 +1863,7 @@ async fn settle_provider_call(
                 },
             )
             .await?;
-            ctx.record_stats(crate::stats::StatsEvent::SearchProvider {
+            ctx.record_stats_async(crate::stats::StatsEvent::SearchProvider {
                 provider: provider.as_str().to_string(),
                 outcome: crate::stats::ProviderCallOutcome::Succeeded,
                 error_kind: None,
@@ -1868,7 +1871,8 @@ async fn settle_provider_call(
                 exa_variant: exa_variant_for(provider),
                 paced_ms,
                 timing_ms,
-            });
+            })
+            .await;
             attempt_log.push(crate::history::SearchAttemptRecord {
                 provider: provider.as_str().to_string(),
                 outcome: "succeeded".to_string(),
@@ -1892,7 +1896,8 @@ async fn settle_provider_call(
                 },
             )
             .await;
-            record_search_provider_failure(ctx, provider, failure.status, paced_ms, timing_ms);
+            record_search_provider_failure(ctx, provider, failure.status, paced_ms, timing_ms)
+                .await;
             attempt_log.push(crate::history::SearchAttemptRecord {
                 provider: provider.as_str().to_string(),
                 outcome: crate::stats::provider_error_kind(failure.status).to_string(),
@@ -1972,14 +1977,14 @@ async fn search_explicit(
     }
 }
 
-fn record_search_provider_failure(
+async fn record_search_provider_failure(
     ctx: &RuntimeContext,
     provider: ConcreteProvider,
     status: Option<u16>,
     paced_ms: u64,
     timing_ms: u64,
 ) {
-    ctx.record_stats(crate::stats::StatsEvent::SearchProvider {
+    ctx.record_stats_async(crate::stats::StatsEvent::SearchProvider {
         provider: provider.as_str().to_string(),
         outcome: crate::stats::provider_failure_outcome(status),
         error_kind: Some(crate::stats::provider_error_kind(status).to_string()),
@@ -1987,8 +1992,10 @@ fn record_search_provider_failure(
         exa_variant: None,
         paced_ms,
         timing_ms,
-    });
-    ctx.record_search_failure(provider.as_str(), status, timing_ms);
+    })
+    .await;
+    ctx.record_search_failure_async(provider.as_str(), status, timing_ms)
+        .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2437,7 +2444,7 @@ async fn search_federated(
         // was only slower than the others, not failing.
         for provider in pending {
             let abandoned_cost = budget::estimated_cost(provider, sub_limit, options);
-            ctx.record_stats(crate::stats::StatsEvent::SearchProvider {
+            ctx.record_stats_async(crate::stats::StatsEvent::SearchProvider {
                 provider: provider.as_str().to_string(),
                 outcome: crate::stats::ProviderCallOutcome::Abandoned,
                 error_kind: None,
@@ -2445,7 +2452,8 @@ async fn search_federated(
                 exa_variant: None,
                 paced_ms: 0,
                 timing_ms: 0,
-            });
+            })
+            .await;
             attempt_log.push(crate::history::SearchAttemptRecord {
                 provider: provider.as_str().to_string(),
                 outcome: "abandoned".to_string(),

@@ -148,9 +148,6 @@ pub(super) fn format_mcp_search(
         };
         tool_ok(text)
     };
-    if let Some(full) = budget.fitting(assemble(total)) {
-        return Ok(full);
-    }
     budget.require_fit(budget.fit_prefix(total, assemble))
 }
 
@@ -430,10 +427,16 @@ pub(super) fn format_mcp_crawl_output(
         return Ok(full);
     }
     for headers in [true, false] {
-        if budget.fits(&assemble(0, total, total_leaves, total_failures, headers)) {
-            return Ok(budget.fit_prefix(maximum, |cap| {
-                assemble(cap, total, total_leaves, total_failures, headers)
-            }));
+        let empty = assemble(0, total, total_leaves, total_failures, headers);
+        if budget.fits(&empty) {
+            return Ok(super::evidence::fit_response_prefix_with_bounds(
+                maximum,
+                headers.then_some(false),
+                Some(empty),
+                |cap| assemble(cap, total, total_leaves, total_failures, headers),
+                |result| budget.fits(result),
+            )
+            .expect("empty crawl candidate already fit"));
         }
     }
     let pages = fitting_item_count(total, |count| budget.fits(&assemble(0, count, 0, 0, false)));
@@ -511,7 +514,16 @@ pub(super) fn format_structured_map(
     }
     let urls = fitting_item_count(total, |count| budget.fits(&assemble(count, 0, 0)));
     let leaves = fitting_item_count(total_leaves, |count| budget.fits(&assemble(urls, count, 0)));
-    budget.require_fit(budget.fit_prefix(total_failures, |count| assemble(urls, leaves, count)))
+    budget.require_fit(
+        super::evidence::fit_response_prefix_with_bounds(
+            total_failures,
+            (urls == total && leaves == total_leaves).then_some(false),
+            None,
+            |count| assemble(urls, leaves, count),
+            |result| budget.fits(result),
+        )
+        .unwrap_or_else(|| assemble(urls, leaves, 0)),
+    )
 }
 
 pub(super) fn format_mcp_map_output(

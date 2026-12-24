@@ -369,22 +369,20 @@ pub fn parse_group<T: DeserializeOwned>(
     })
 }
 
-enum PathSegment {
-    Key(String),
+enum PathSegment<'a> {
+    Key(&'a str),
     Index(usize),
 }
 
 #[derive(Default)]
-struct PathTracker {
-    stack: RefCell<Vec<PathSegment>>,
+struct PathTracker<'a> {
+    stack: RefCell<Vec<PathSegment<'a>>>,
     error_path: RefCell<Option<String>>,
 }
 
-impl PathTracker {
-    fn push_key(&self, key: &str) {
-        self.stack
-            .borrow_mut()
-            .push(PathSegment::Key(key.to_owned()));
+impl<'a> PathTracker<'a> {
+    fn push_key(&self, key: &'a str) {
+        self.stack.borrow_mut().push(PathSegment::Key(key));
     }
 
     fn push_index(&self, index: usize) {
@@ -426,7 +424,7 @@ impl PathTracker {
 
 struct TrackedMapDeserializer<'de, 't> {
     map: &'de Map<String, Value>,
-    track: &'t PathTracker,
+    track: &'t PathTracker<'de>,
 }
 
 impl<'de> Deserializer<'de> for TrackedMapDeserializer<'de, '_> {
@@ -449,7 +447,7 @@ impl<'de> Deserializer<'de> for TrackedMapDeserializer<'de, '_> {
 
 struct TrackedValue<'de, 't> {
     value: &'de Value,
-    track: &'t PathTracker,
+    track: &'t PathTracker<'de>,
 }
 
 impl<'de> Deserializer<'de> for TrackedValue<'de, '_> {
@@ -670,7 +668,7 @@ impl<'de> Deserializer<'de> for TrackedValue<'de, '_> {
 struct TrackedMapAccess<'de, 't> {
     iter: serde_json::map::Iter<'de>,
     pending: Option<(&'de str, &'de Value)>,
-    track: &'t PathTracker,
+    track: &'t PathTracker<'de>,
 }
 
 impl<'de> de::MapAccess<'de> for TrackedMapAccess<'de, '_> {
@@ -711,7 +709,7 @@ impl<'de> de::MapAccess<'de> for TrackedMapAccess<'de, '_> {
 
 struct TrackedSeqAccess<'de, 't> {
     iter: std::iter::Enumerate<std::slice::Iter<'de, Value>>,
-    track: &'t PathTracker,
+    track: &'t PathTracker<'de>,
 }
 
 impl<'de> de::SeqAccess<'de> for TrackedSeqAccess<'de, '_> {
@@ -740,7 +738,7 @@ impl<'de> de::SeqAccess<'de> for TrackedSeqAccess<'de, '_> {
 struct TrackedEnumAccess<'de, 't> {
     variant: &'de str,
     payload: &'de Value,
-    track: &'t PathTracker,
+    track: &'t PathTracker<'de>,
 }
 
 impl<'de, 't> de::EnumAccess<'de> for TrackedEnumAccess<'de, 't> {
@@ -768,7 +766,7 @@ impl<'de, 't> de::EnumAccess<'de> for TrackedEnumAccess<'de, 't> {
 struct TrackedVariantAccess<'de, 't> {
     variant: &'de str,
     payload: &'de Value,
-    track: &'t PathTracker,
+    track: &'t PathTracker<'de>,
 }
 
 impl<'de> de::VariantAccess<'de> for TrackedVariantAccess<'de, '_> {

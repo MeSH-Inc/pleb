@@ -47,11 +47,12 @@ pub(super) async fn call_evidence(
         EvidenceActionKind::Delete => crate::stats::EvidenceOpKind::Delete,
     };
     let result = call_evidence_inner(ctx, budget, args, commit_boundary).await;
-    ctx.record_stats(crate::stats::StatsEvent::Evidence {
+    ctx.record_stats_async(crate::stats::StatsEvent::Evidence {
         surface: crate::surface::CallerSurface::Mcp,
         op,
         ok: result.is_ok(),
-    });
+    })
+    .await;
     result
 }
 
@@ -657,17 +658,35 @@ fn fit_evidence(
 
 pub(super) fn fit_response_prefix(
     maximum: usize,
+    candidate: impl FnMut(usize) -> Value,
+    fits: impl Fn(&Value) -> bool,
+) -> Option<Value> {
+    fit_response_prefix_with_bounds(maximum, None, None, candidate, fits)
+}
+
+pub(super) fn fit_response_prefix_with_bounds(
+    maximum: usize,
+    known_full_fits: Option<bool>,
+    known_empty: Option<Value>,
     mut candidate: impl FnMut(usize) -> Value,
     fits: impl Fn(&Value) -> bool,
 ) -> Option<Value> {
-    let full = candidate(maximum);
-    if fits(&full) {
-        return Some(full);
+    if known_full_fits != Some(false) {
+        let full = candidate(maximum);
+        if fits(&full) {
+            return Some(full);
+        }
     }
-    let empty = candidate(0);
-    if !fits(&empty) {
-        return None;
-    }
+    let empty = match known_empty {
+        Some(empty) => empty,
+        None => {
+            let empty = candidate(0);
+            if !fits(&empty) {
+                return None;
+            }
+            empty
+        }
+    };
     let count = fitting_item_count(maximum, |count| fits(&candidate(count)));
     Some(if count == 0 { empty } else { candidate(count) })
 }

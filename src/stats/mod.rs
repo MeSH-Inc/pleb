@@ -258,36 +258,6 @@ fn fetch_error_target_url<'a>(err: &'a FetchError, requested: Option<&'a str>) -
     }
 }
 
-fn fetch_error_detail(err: &FetchError, mode: FailureLogMode) -> Option<String> {
-    match err {
-        FetchError::Blocked { detail, .. } => sanitize_failure_detail(detail, mode),
-        FetchError::Challenge { reason, .. } => sanitize_failure_detail(reason, mode),
-        FetchError::HttpError { .. } | FetchError::RobotsDisallowed { .. } => None,
-        FetchError::UnsupportedContentType {
-            content_type,
-            reason,
-            ..
-        } => {
-            let raw = match content_type.as_deref() {
-                Some(ct) => format!("{ct} ({reason})"),
-                None => reason.to_string(),
-            };
-            sanitize_failure_detail(&raw, mode)
-        }
-        FetchError::ResponseTooLarge { limit_bytes, .. } => {
-            Some(format!("exceeded {limit_bytes} byte limit"))
-        }
-        FetchError::DigestMismatch { .. } => Some("representation SHA-256 mismatch".to_string()),
-        FetchError::CefUnavailable(msg) | FetchError::CdpUnavailable(msg) => {
-            sanitize_failure_detail(msg, mode)
-        }
-        FetchError::InvalidUrl(_) => Some("invalid URL".to_string()),
-        FetchError::InvalidInput(msg) => sanitize_failure_detail(msg, mode),
-        FetchError::Timeout { detail, .. } => sanitize_failure_detail(detail, mode),
-        FetchError::Transport(inner) => sanitize_failure_detail(&inner.to_string(), mode),
-    }
-}
-
 /// Deterministic append of one failure record (used by unit tests and internal helpers).
 pub fn record_failure_entry(state_dir: &Path, entry: FailureEntry) {
     if let Err(err) = storage::append_failure_entry(state_dir, &entry) {
@@ -295,10 +265,11 @@ pub fn record_failure_entry(state_dir: &Path, entry: FailureEntry) {
     }
 }
 
-fn record_failure_if_enabled(
+fn record_failure_if_enabled_at(
     state_dir: &Path,
     surface: CallerSurface,
     op: FailureOp,
+    ts: u64,
     build: impl FnOnce(FailureLogMode) -> FailureEntry,
 ) {
     let cfg = storage::resolve_stats_config(state_dir);
@@ -306,46 +277,87 @@ fn record_failure_if_enabled(
         return;
     }
     let mut entry = build(cfg.failure_log);
-    entry.ts = now_unix_secs();
+    entry.ts = ts;
     entry.surface = surface;
     entry.op = op;
     record_failure_entry(state_dir, entry);
 }
 
-/// Best-effort redacted fetch failure log write; strictly skipped when `failure_log == off`.
-pub(crate) fn record_fetch_failure(
-    state_dir: &Path,
+/// Owned snapshot of a failure captured on an async caller before offloading
+/// config inspection, redaction, locking, and journal writes to `spawn_blocking`.
+pub(crate) struct PendingFailure {
+    ts: u64,
     surface: CallerSurface,
-    err: &FetchError,
-    requested_url: Option<&str>,
-    strategy: Option<&str>,
+    op: FailureOp,
+    kind: String,
+    status: Option<u16>,
+    strategy: Option<String>,
     escalated: bool,
     timing_ms: u64,
-) {
-    record_failure_if_enabled(state_dir, surface, FailureOp::Fetch, |mode| FailureEntry {
-        ts: 0,
-        surface,
-        op: FailureOp::Fetch,
-        kind: fetch_error_kind(err).to_string(),
-        status: fetch_error_status(err),
-        strategy: strategy.map(str::to_string),
-        escalated,
-        timing_ms,
-        target: fetch_error_target_url(err, requested_url)
-            .and_then(|raw| sanitize_failure_target(raw, mode)),
-        detail: fetch_error_detail(err, mode),
-    });
+    raw_target: Option<String>,
+    raw_detail: Option<String>,
+    detail_is_presanitized: bool,
 }
 
-/// Best-effort redacted search provider failure log write; never records search queries or raw upstream bodies.
-pub(crate) fn record_search_failure(
-    state_dir: &Path,
-    surface: CallerSurface,
-    provider: &str,
-    status: Option<u16>,
-    timing_ms: u64,
-) {
-    record_failure_if_enabled(state_dir, surface, FailureOp::Search, |_| {
+impl PendingFailure {
+    pub(crate) fn from_fetch_error(
+        surface: CallerSurface,
+        err: &FetchError,
+        requested_url: Option<&str>,
+        strategy: Option<&str>,
+        escalated: bool,
+        timing_ms: u64,
+    ) -> Self {
+        let (raw_detail, detail_is_presanitized) = match err {
+            FetchError::Blocked { detail, .. } => (Some(detail.clone()), false),
+            FetchError::Challenge { reason, .. } => (Some(reason.clone()), false),
+            FetchError::HttpError { .. } | FetchError::RobotsDisallowed { .. } => (None, true),
+            FetchError::UnsupportedContentType {
+                content_type,
+                reason,
+                ..
+            } => {
+                let raw = match content_type.as_deref() {
+                    Some(ct) => format!("{ct} ({reason})"),
+                    None => reason.to_string(),
+                };
+                (Some(raw), false)
+            }
+            FetchError::ResponseTooLarge { limit_bytes, .. } => {
+                (Some(format!("exceeded {limit_bytes} byte limit")), true)
+            }
+            FetchError::DigestMismatch { .. } => {
+                (Some("representation SHA-256 mismatch".to_string()), true)
+            }
+            FetchError::CefUnavailable(msg) | FetchError::CdpUnavailable(msg) => {
+                (Some(msg.clone()), false)
+            }
+            FetchError::InvalidUrl(_) => (Some("invalid URL".to_string()), true),
+            FetchError::InvalidInput(msg) => (Some(msg.clone()), false),
+            FetchError::Timeout { detail, .. } => (Some(detail.clone()), false),
+            FetchError::Transport(inner) => (Some(inner.to_string()), false),
+        };
+        Self {
+            ts: now_unix_secs(),
+            surface,
+            op: FailureOp::Fetch,
+            kind: fetch_error_kind(err).to_string(),
+            status: fetch_error_status(err),
+            strategy: strategy.map(str::to_string),
+            escalated,
+            timing_ms,
+            raw_target: fetch_error_target_url(err, requested_url).map(str::to_string),
+            raw_detail,
+            detail_is_presanitized,
+        }
+    }
+
+    pub(crate) fn from_search_failure(
+        surface: CallerSurface,
+        provider: &str,
+        status: Option<u16>,
+        timing_ms: u64,
+    ) -> Self {
         let detail = match status {
             Some(429) => Some("HTTP 429 rate limited".to_string()),
             Some(402 | 432 | 433) => {
@@ -354,8 +366,8 @@ pub(crate) fn record_search_failure(
             Some(code) => Some(format!("HTTP {code} provider error")),
             None => Some("provider transport error".to_string()),
         };
-        FailureEntry {
-            ts: 0,
+        Self {
+            ts: now_unix_secs(),
             surface,
             op: FailureOp::Search,
             kind: provider_error_kind(status).to_string(),
@@ -363,10 +375,90 @@ pub(crate) fn record_search_failure(
             strategy: Some(provider.to_string()),
             escalated: false,
             timing_ms,
-            target: Some(format!("provider:{provider}")),
-            detail,
+            raw_target: Some(format!("provider:{provider}")),
+            raw_detail: detail,
+            detail_is_presanitized: true,
         }
-    });
+    }
+
+    pub(crate) fn from_extract_failure(
+        surface: CallerSurface,
+        kind: &str,
+        url: Option<&str>,
+        detail: &str,
+        timing_ms: u64,
+    ) -> Self {
+        Self {
+            ts: now_unix_secs(),
+            surface,
+            op: FailureOp::Extract,
+            kind: kind.to_string(),
+            status: None,
+            strategy: None,
+            escalated: false,
+            timing_ms,
+            raw_target: url.map(str::to_string),
+            raw_detail: Some(detail.to_string()),
+            detail_is_presanitized: false,
+        }
+    }
+
+    pub(crate) fn from_traversal_failure(
+        surface: CallerSurface,
+        op: FailureOp,
+        start_url: &str,
+        kind: &str,
+        err: &anyhow::Error,
+        timing_ms: u64,
+    ) -> Self {
+        Self {
+            ts: now_unix_secs(),
+            surface,
+            op,
+            kind: kind.to_string(),
+            status: None,
+            strategy: None,
+            escalated: false,
+            timing_ms,
+            raw_target: Some(start_url.to_string()),
+            raw_detail: Some(err.to_string()),
+            detail_is_presanitized: false,
+        }
+    }
+
+    pub(crate) fn record(self, state_dir: &Path) {
+        let op = self.op;
+        let surface = self.surface;
+        let ts = self.ts;
+        record_failure_if_enabled_at(state_dir, surface, op, ts, |mode| {
+            let target = match op {
+                FailureOp::Search => self.raw_target,
+                _ => self
+                    .raw_target
+                    .as_deref()
+                    .and_then(|raw| sanitize_failure_target(raw, mode)),
+            };
+            let detail = if self.detail_is_presanitized {
+                self.raw_detail
+            } else {
+                self.raw_detail
+                    .as_deref()
+                    .and_then(|raw| sanitize_failure_detail(raw, mode))
+            };
+            FailureEntry {
+                ts: 0,
+                surface,
+                op,
+                kind: self.kind,
+                status: self.status,
+                strategy: self.strategy,
+                escalated: self.escalated,
+                timing_ms: self.timing_ms,
+                target,
+                detail,
+            }
+        });
+    }
 }
 
 /// Best-effort redacted offline extract failure log write (never logs local filesystem paths).
@@ -378,44 +470,7 @@ pub fn record_extract_failure(
     detail: &str,
     timing_ms: u64,
 ) {
-    record_failure_if_enabled(state_dir, surface, FailureOp::Extract, |mode| {
-        FailureEntry {
-            ts: 0,
-            surface,
-            op: FailureOp::Extract,
-            kind: kind.to_string(),
-            status: None,
-            strategy: None,
-            escalated: false,
-            timing_ms,
-            target: url.and_then(|raw| sanitize_failure_target(raw, mode)),
-            detail: sanitize_failure_detail(detail, mode),
-        }
-    });
-}
-
-/// Best-effort redacted crawl/map run failure log write.
-pub(crate) fn record_traversal_failure(
-    state_dir: &Path,
-    surface: CallerSurface,
-    op: FailureOp,
-    start_url: &str,
-    kind: &str,
-    err: &anyhow::Error,
-    timing_ms: u64,
-) {
-    record_failure_if_enabled(state_dir, surface, op, |mode| FailureEntry {
-        ts: 0,
-        surface,
-        op,
-        kind: kind.to_string(),
-        status: None,
-        strategy: None,
-        escalated: false,
-        timing_ms,
-        target: sanitize_failure_target(start_url, mode),
-        detail: sanitize_failure_detail(&err.to_string(), mode),
-    });
+    PendingFailure::from_extract_failure(surface, kind, url, detail, timing_ms).record(state_dir);
 }
 
 #[cfg(test)]

@@ -44,6 +44,41 @@ fn emit_history<T: Serialize>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn prepare_history_query_filter(
+    since: Option<String>,
+    op: Option<pleb::history::HistoryOp>,
+    domain: Option<String>,
+    surface: Option<pleb::surface::CallerSurface>,
+    client: Option<String>,
+    tag: Option<String>,
+    failed: bool,
+    limit: usize,
+    json: bool,
+    jsonl: bool,
+) -> Result<(u64, HistoryQueryFilter), CliError> {
+    if json && jsonl {
+        return Err(CliError::invalid_input(
+            "the argument '--json' cannot be used with '--jsonl'",
+        ));
+    }
+    let now_ms = history::now_epoch_ms();
+    let since_ms = parse_optional_since_ms(since.as_deref(), now_ms)?;
+    Ok((
+        now_ms,
+        HistoryQueryFilter {
+            since_ms,
+            op,
+            domain,
+            surface,
+            client,
+            tag,
+            failed_only: failed,
+            limit,
+        },
+    ))
+}
+
 pub fn try_run_sync(
     action: Option<HistoryAction>,
     config: &RuntimeConfig,
@@ -78,39 +113,21 @@ pub fn try_run_sync(
             failed,
             limit,
             jsonl,
-        } => {
-            if json && jsonl {
-                Err(CliError::invalid_input(
-                    "the argument '--json' cannot be used with '--jsonl'",
-                ))
-            } else {
-                let now_ms = history::now_epoch_ms();
-                let since_ms = match parse_optional_since_ms(since.as_deref(), now_ms) {
-                    Ok(ms) => ms,
-                    Err(err) => return SyncDispatch::Done(Err(err)),
-                };
-                let filter = HistoryQueryFilter {
-                    since_ms,
-                    op,
-                    domain,
-                    surface,
-                    client,
-                    tag,
-                    failed_only: failed,
-                    limit,
-                };
-                match history::list_history_at(state_dir, &filter, now_ms) {
-                    Ok(out) => {
-                        if jsonl {
-                            emit_jsonl(&out.records)
-                        } else {
-                            emit_history(json, false, &out, history::format_history_list)
-                        }
+        } => match prepare_history_query_filter(
+            since, op, domain, surface, client, tag, failed, limit, json, jsonl,
+        ) {
+            Ok((now_ms, filter)) => match history::list_history_at(state_dir, &filter, now_ms) {
+                Ok(out) => {
+                    if jsonl {
+                        emit_jsonl(&out.records)
+                    } else {
+                        emit_history(json, false, &out, history::format_history_list)
                     }
-                    Err(err) => Err(CliError::invalid_input(err.to_string())),
                 }
-            }
-        }
+                Err(err) => Err(CliError::invalid_input(err.to_string())),
+            },
+            Err(err) => Err(err),
+        },
         HistoryAction::Search {
             query,
             since,
@@ -122,27 +139,10 @@ pub fn try_run_sync(
             failed,
             limit,
             jsonl,
-        } => {
-            if json && jsonl {
-                Err(CliError::invalid_input(
-                    "the argument '--json' cannot be used with '--jsonl'",
-                ))
-            } else {
-                let now_ms = history::now_epoch_ms();
-                let since_ms = match parse_optional_since_ms(since.as_deref(), now_ms) {
-                    Ok(ms) => ms,
-                    Err(err) => return SyncDispatch::Done(Err(err)),
-                };
-                let filter = HistoryQueryFilter {
-                    since_ms,
-                    op,
-                    domain,
-                    surface,
-                    client,
-                    tag,
-                    failed_only: failed,
-                    limit,
-                };
+        } => match prepare_history_query_filter(
+            since, op, domain, surface, client, tag, failed, limit, json, jsonl,
+        ) {
+            Ok((now_ms, filter)) => {
                 match history::search_history_at(state_dir, &query, &filter, now_ms) {
                     Ok(out) => {
                         if jsonl {
@@ -154,7 +154,8 @@ pub fn try_run_sync(
                     Err(err) => Err(CliError::invalid_input(err.to_string())),
                 }
             }
-        }
+            Err(err) => Err(err),
+        },
         HistoryAction::Show { id } => match history::show_history(state_dir, &id) {
             Ok(Some(out)) => emit_history(json, false, &out, history::format_history_show),
             Ok(None) => Err(CliError::runtime(

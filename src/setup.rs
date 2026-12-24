@@ -313,8 +313,41 @@ pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
 const HOOK_EVENTS: [&str; 2] = ["PreToolUse", "PostToolUseFailure"];
 const MAX_HOOK_STDIN_BYTES: u64 = 256 * 1024;
 
-/// Executes the Claude Code `WebFetch` hook protocol for `PreToolUse` (`redirect`) or `PostToolUseFailure` (`fallback`).
-pub fn run_claude_webfetch_hook(
+struct ClaudeHookSpec {
+    tool_name: &'static str,
+    pleb_tool: &'static str,
+    pleb_cli: &'static str,
+    input_field: &'static str,
+    max_chars: usize,
+    reason_clause: &'static str,
+    guidance: &'static str,
+    quote_value: bool,
+}
+
+const WEBFETCH_HOOK_SPEC: ClaudeHookSpec = ClaudeHookSpec {
+    tool_name: "WebFetch",
+    pleb_tool: "mcp__pleb__pleb_fetch",
+    pleb_cli: "pleb fetch",
+    input_field: "url",
+    max_chars: 1024,
+    reason_clause: "local Chrome TLS + 403/SPA escalation",
+    guidance: "Use focus for a known term. Otherwise start with outline=true, max_bytes=2000, then request sections (CLI --outline --max-bytes 2000, then --section).",
+    quote_value: false,
+};
+
+const WEBSEARCH_HOOK_SPEC: ClaudeHookSpec = ClaudeHookSpec {
+    tool_name: "WebSearch",
+    pleb_tool: "mcp__pleb__pleb_search",
+    pleb_cli: "pleb search",
+    input_field: "query",
+    max_chars: 512,
+    reason_clause: "local multi-provider credit routing + search cache",
+    guidance: "Pass read_bytes=4000 to search and read top public pages in one call, or follow up with pleb_fetch.",
+    quote_value: true,
+};
+
+fn run_claude_hook(
+    spec: &ClaudeHookSpec,
     mode: HookMode,
     stdin: &mut impl Read,
     stdout: &mut impl Write,
@@ -338,32 +371,63 @@ pub fn run_claude_webfetch_hook(
         return Ok(0);
     }
 
-    let sanitized_url = parsed
+    let sanitized_value = parsed
         .as_ref()
         .and_then(|v| v.get("tool_input"))
-        .and_then(|ti| ti.get("url"))
+        .and_then(|ti| ti.get(spec.input_field))
         .and_then(Value::as_str)
         .map(|s| {
             s.chars()
                 .filter(|c| !c.is_control())
-                .take(1024)
+                .take(spec.max_chars)
                 .collect::<String>()
         })
         .filter(|s| !s.trim().is_empty());
 
-    let guidance = "Use focus for a known term. Otherwise start with outline=true, max_bytes=2000, then request sections (CLI --outline --max-bytes 2000, then --section).";
+    let fmt_val = |v: &str| {
+        if spec.quote_value {
+            format!("{v:?}")
+        } else {
+            format!("\"{v}\"")
+        }
+    };
+    let fmt_subject = |v: &str| {
+        if spec.quote_value {
+            format!("{v:?}")
+        } else {
+            v.to_string()
+        }
+    };
+    let fmt_cli = |v: &str| {
+        if spec.quote_value {
+            format!("{} {v:?}", spec.pleb_cli)
+        } else {
+            format!("{} \"{v}\"", spec.pleb_cli)
+        }
+    };
+
     match mode {
         HookMode::Fallback => {
-            let msg = match sanitized_url {
-                Some(url) => format!(
-                    "WebFetch failed for {url}. Retry with `mcp__pleb__pleb_fetch` (load via ToolSearch if needed, url=\"{url}\") or `pleb fetch \"{url}\"` (local Chrome TLS + 403/SPA escalation)."
+            let msg = match sanitized_value.as_deref() {
+                Some(val) => format!(
+                    "{} failed for {}. Retry with `{}` (load via ToolSearch if needed, {}={}) or `{}` ({}).",
+                    spec.tool_name,
+                    fmt_subject(val),
+                    spec.pleb_tool,
+                    spec.input_field,
+                    fmt_val(val),
+                    fmt_cli(val),
+                    spec.reason_clause,
                 ),
-                None => "WebFetch failed. Retry with `mcp__pleb__pleb_fetch` (load via ToolSearch if needed) or `pleb fetch <url>` (local Chrome TLS + 403/SPA escalation).".to_string(),
+                None => format!(
+                    "{} failed. Retry with `{}` (load via ToolSearch if needed) or `{} <{}>` ({}).",
+                    spec.tool_name, spec.pleb_tool, spec.pleb_cli, spec.input_field, spec.reason_clause,
+                ),
             };
             let payload = json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PostToolUseFailure",
-                    "additionalContext": format!("{msg} {guidance}"),
+                    "additionalContext": format!("{msg} {}", spec.guidance),
                 }
             });
             writeln!(stdout, "{payload}")?;
@@ -371,18 +435,37 @@ pub fn run_claude_webfetch_hook(
             Ok(0)
         }
         HookMode::Redirect => {
-            let msg = match sanitized_url {
-                Some(url) => format!(
-                    "Use `mcp__pleb__pleb_fetch` (load via ToolSearch if needed, url=\"{url}\") or `pleb fetch \"{url}\"` instead of built-in WebFetch (local Chrome TLS + 403/SPA escalation)."
+            let msg = match sanitized_value.as_deref() {
+                Some(val) => format!(
+                    "Use `{}` (load via ToolSearch if needed, {}={}) or `{}` instead of built-in {} ({}).",
+                    spec.pleb_tool,
+                    spec.input_field,
+                    fmt_val(val),
+                    fmt_cli(val),
+                    spec.tool_name,
+                    spec.reason_clause,
                 ),
-                None => "Use `mcp__pleb__pleb_fetch` (load via ToolSearch if needed) or `pleb fetch <url>` instead of built-in WebFetch.".to_string(),
+                None => format!(
+                    "Use `{}` (load via ToolSearch if needed) or `{} <{}>` instead of built-in {}.",
+                    spec.pleb_tool, spec.pleb_cli, spec.input_field, spec.tool_name,
+                ),
             };
-            writeln!(stderr, "{msg} {guidance}")?;
+            writeln!(stderr, "{msg} {}", spec.guidance)?;
             stderr.flush()?;
             Ok(2)
         }
         HookMode::None => Ok(0),
     }
+}
+
+/// Executes the Claude Code `WebFetch` hook protocol for `PreToolUse` (`redirect`) or `PostToolUseFailure` (`fallback`).
+pub fn run_claude_webfetch_hook(
+    mode: HookMode,
+    stdin: &mut impl Read,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<u8> {
+    run_claude_hook(&WEBFETCH_HOOK_SPEC, mode, stdin, stdout, stderr)
 }
 
 /// Executes the Claude Code `WebSearch` hook protocol for `PreToolUse` (`redirect`) or `PostToolUseFailure` (`fallback`).
@@ -392,69 +475,7 @@ pub fn run_claude_websearch_hook(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<u8> {
-    let mut buf = Vec::new();
-    stdin.take(MAX_HOOK_STDIN_BYTES).read_to_end(&mut buf)?;
-    if mode == HookMode::None {
-        return Ok(0);
-    }
-
-    let parsed = (!buf.is_empty())
-        .then(|| serde_json::from_slice::<Value>(&buf).ok())
-        .flatten();
-    if parsed
-        .as_ref()
-        .and_then(|v| v.get("is_interrupt"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(0);
-    }
-
-    let sanitized_query = parsed
-        .as_ref()
-        .and_then(|v| v.get("tool_input"))
-        .and_then(|ti| ti.get("query"))
-        .and_then(Value::as_str)
-        .map(|s| {
-            s.chars()
-                .filter(|c| !c.is_control())
-                .take(512)
-                .collect::<String>()
-        })
-        .filter(|s| !s.trim().is_empty());
-
-    let guidance = "Pass read_bytes=4000 to search and read top public pages in one call, or follow up with pleb_fetch.";
-    match mode {
-        HookMode::Fallback => {
-            let msg = match sanitized_query {
-                Some(query) => format!(
-                    "WebSearch failed for {query:?}. Retry with `mcp__pleb__pleb_search` (load via ToolSearch if needed, query={query:?}) or `pleb search {query:?}` (local multi-provider credit routing + search cache)."
-                ),
-                None => "WebSearch failed. Retry with `mcp__pleb__pleb_search` (load via ToolSearch if needed) or `pleb search <query>` (local multi-provider credit routing + search cache).".to_string(),
-            };
-            let payload = json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PostToolUseFailure",
-                    "additionalContext": format!("{msg} {guidance}"),
-                }
-            });
-            writeln!(stdout, "{payload}")?;
-            stdout.flush()?;
-            Ok(0)
-        }
-        HookMode::Redirect => {
-            let msg = match sanitized_query {
-                Some(query) => format!(
-                    "Use `mcp__pleb__pleb_search` (load via ToolSearch if needed, query={query:?}) or `pleb search {query:?}` instead of built-in WebSearch (local multi-provider credit routing + search cache)."
-                ),
-                None => "Use `mcp__pleb__pleb_search` (load via ToolSearch if needed) or `pleb search <query>` instead of built-in WebSearch.".to_string(),
-            };
-            writeln!(stderr, "{msg} {guidance}")?;
-            stderr.flush()?;
-            Ok(2)
-        }
-        HookMode::None => Ok(0),
-    }
+    run_claude_hook(&WEBSEARCH_HOOK_SPEC, mode, stdin, stdout, stderr)
 }
 
 fn configure_claude_hooks(
@@ -514,55 +535,23 @@ fn configure_claude_hooks(
         }));
     }
 
-    let mut root: Value = if exists {
-        let raw = std::fs::read_to_string(&settings_path)
-            .with_context(|| format!("failed to read {}", settings_path.display()))?;
-        if raw.trim().is_empty() {
-            Value::Object(Map::new())
+    let status = update_settings_json(&settings_path, remove, |root, original| {
+        let removed_any = strip_pleb_hooks(root);
+        if remove {
+            Ok(if removed_any {
+                "removed"
+            } else {
+                "not_present"
+            })
         } else {
-            let parsed: Value = serde_json::from_str(&raw)
-                .with_context(|| format!("invalid JSON in {}", settings_path.display()))?;
-            if !parsed.is_object() {
-                bail!(
-                    "expected top-level JSON object in {}",
-                    settings_path.display()
-                );
-            }
-            parsed
+            insert_pleb_hooks(root, mode, &webfetch_cmd, &websearch_cmd, &settings_path)?;
+            Ok(if root == original {
+                "up_to_date"
+            } else {
+                "configured"
+            })
         }
-    } else {
-        Value::Object(Map::new())
-    };
-
-    let original = root.clone();
-    let removed_any = strip_pleb_hooks(&mut root);
-
-    let status = if remove {
-        if removed_any {
-            "removed"
-        } else {
-            "not_present"
-        }
-    } else {
-        insert_pleb_hooks(
-            &mut root,
-            mode,
-            &webfetch_cmd,
-            &websearch_cmd,
-            &settings_path,
-        )?;
-        if root == original {
-            "up_to_date"
-        } else {
-            "configured"
-        }
-    };
-
-    if root != original || (!exists && !remove) {
-        let mut encoded = serde_json::to_string_pretty(&root)?;
-        encoded.push('\n');
-        write_settings_atomic(&settings_path, encoded.as_bytes())?;
-    }
+    })?;
 
     Ok(Some(HookSetupResult {
         target: "claude",
@@ -831,84 +820,55 @@ fn configure_json_mcp_host(
         }));
     }
 
-    let mut root: Value = if file_exists {
-        let raw = std::fs::read_to_string(&spec.config_path)
-            .with_context(|| format!("failed to read {}", spec.config_path.display()))?;
-        if raw.trim().is_empty() {
-            Value::Object(Map::new())
+    let status = update_settings_json(&spec.config_path, remove, |root, original| {
+        if remove {
+            let removed = root
+                .as_object_mut()
+                .and_then(|o| o.get_mut(spec.top_key))
+                .and_then(Value::as_object_mut)
+                .is_some_and(|servers| servers.remove("pleb").is_some());
+            Ok(if removed { "removed" } else { "not_present" })
         } else {
-            let parsed: Value = serde_json::from_str(&raw)
-                .with_context(|| format!("invalid JSON in {}", spec.config_path.display()))?;
-            if !parsed.is_object() {
-                bail!(
-                    "expected top-level JSON object in {}",
-                    spec.config_path.display()
-                );
-            }
-            parsed
-        }
-    } else {
-        Value::Object(Map::new())
-    };
-
-    let original = root.clone();
-    let status = if remove {
-        let removed = root
-            .as_object_mut()
-            .and_then(|o| o.get_mut(spec.top_key))
-            .and_then(Value::as_object_mut)
-            .is_some_and(|servers| servers.remove("pleb").is_some());
-        if removed {
-            "removed"
-        } else {
-            "not_present"
-        }
-    } else {
-        let entry = if spec.opencode_format {
-            let mut full_cmd = Vec::with_capacity(1 + mcp_args.len());
-            full_cmd.push(pleb_bin);
-            full_cmd.extend(mcp_args.iter().copied());
-            json!({
-                "type": "local",
-                "command": full_cmd,
-                "enabled": true,
-            })
-        } else {
-            json!({
-                "command": pleb_bin,
-                "args": mcp_args,
-            })
-        };
-        let root_obj = root.as_object_mut().ok_or_else(|| {
-            anyhow::anyhow!(
-                "expected top-level JSON object in {}",
-                spec.config_path.display()
-            )
-        })?;
-        let servers = root_obj
-            .entry(spec.top_key)
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .ok_or_else(|| {
+            let entry = if spec.opencode_format {
+                let mut full_cmd = Vec::with_capacity(1 + mcp_args.len());
+                full_cmd.push(pleb_bin);
+                full_cmd.extend(mcp_args.iter().copied());
+                json!({
+                    "type": "local",
+                    "command": full_cmd,
+                    "enabled": true,
+                })
+            } else {
+                json!({
+                    "command": pleb_bin,
+                    "args": mcp_args,
+                })
+            };
+            let root_obj = root.as_object_mut().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "expected \"{}\" to be a JSON object in {}",
-                    spec.top_key,
+                    "expected top-level JSON object in {}",
                     spec.config_path.display()
                 )
             })?;
-        servers.insert("pleb".to_string(), entry);
-        if root == original {
-            "up_to_date"
-        } else {
-            "configured"
+            let servers = root_obj
+                .entry(spec.top_key)
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "expected \"{}\" to be a JSON object in {}",
+                        spec.top_key,
+                        spec.config_path.display()
+                    )
+                })?;
+            servers.insert("pleb".to_string(), entry);
+            Ok(if root == original {
+                "up_to_date"
+            } else {
+                "configured"
+            })
         }
-    };
-
-    if root != original || (!file_exists && !remove) {
-        let mut encoded = serde_json::to_string_pretty(&root)?;
-        encoded.push('\n');
-        write_settings_atomic(&spec.config_path, encoded.as_bytes())?;
-    }
+    })?;
 
     Ok(Some(HarnessSetupResult {
         target: spec.target,
@@ -1060,7 +1020,53 @@ fn resolve_claude_settings_path(scope: ClaudeScope) -> Result<PathBuf> {
     }
 }
 
-fn write_settings_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+fn update_settings_json(
+    path: &Path,
+    remove: bool,
+    mutate: impl FnOnce(&mut Value, &Value) -> Result<&'static str>,
+) -> Result<&'static str> {
+    let (mut root, existed, existing_mode) = match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let mode = std::fs::metadata(path).ok().map(|m| {
+                use std::os::unix::fs::PermissionsExt;
+                m.permissions().mode() & 0o777
+            });
+            let parsed = if raw.trim().is_empty() {
+                Value::Object(Map::new())
+            } else {
+                let value: Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("invalid JSON in {}", path.display()))?;
+                if !value.is_object() {
+                    bail!("expected top-level JSON object in {}", path.display());
+                }
+                value
+            };
+            (parsed, true, mode)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if remove {
+                return Ok("not_present");
+            }
+            (Value::Object(Map::new()), false, None)
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+
+    let original = root.clone();
+    let status = mutate(&mut root, &original)?;
+    if root != original || (!existed && !remove) {
+        let mut encoded = serde_json::to_string_pretty(&root)?;
+        encoded.push('\n');
+        write_settings_atomic(path, encoded.as_bytes(), existing_mode)?;
+    }
+    Ok(status)
+}
+
+fn write_settings_atomic(path: &Path, bytes: &[u8], preserve_mode: Option<u32>) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let parent = path.parent().ok_or_else(|| {
         anyhow::anyhow!("settings path {} missing parent directory", path.display())
     })?;
@@ -1072,8 +1078,28 @@ fn write_settings_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .unwrap_or("settings.json");
     let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    std::fs::write(&tmp_path, bytes)
-        .with_context(|| format!("failed to write temporary settings {}", tmp_path.display()))?;
+    let mode = preserve_mode.unwrap_or(0o600);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp_path)
+        .with_context(|| format!("failed to create temporary settings {}", tmp_path.display()))?;
+    let write_res = (|| {
+        file.write_all(bytes)?;
+        if let Some(m) = preserve_mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(m))?;
+        }
+        file.sync_all()
+    })();
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("failed to write temporary settings {}", tmp_path.display()));
+    }
+    drop(file);
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).with_context(|| format!("failed to replace {}", path.display()));
@@ -1250,14 +1276,7 @@ pub fn resolve_pleb_binary(explicit: Option<&Path>) -> Result<PathBuf> {
             return Ok(PathBuf::from(env_path));
         }
     }
-    #[cfg(unix)]
-    {
-        crate::daemon::resolve_invocation_binary_path()
-    }
-    #[cfg(not(unix))]
-    {
-        std::env::current_exe().context("failed to resolve current pleb executable")
-    }
+    crate::daemon::resolve_invocation_binary_path()
 }
 
 fn resolve_harness_binary(env_var: &str, name: &str) -> Option<PathBuf> {
@@ -1289,19 +1308,10 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    meta.is_file() && meta.permissions().mode() & 0o111 != 0
 }

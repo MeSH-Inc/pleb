@@ -212,9 +212,7 @@ pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
 }
 
 pub(crate) fn print_daemon_status(status: &DaemonStatusJson) {
-    if !status.supported {
-        println!("Transport daemon: unsupported on this OS");
-    } else if status.running {
+    if status.running {
         println!(
             "Transport daemon: running (pid {}, {} active, {} slot(s), {} CEF warm)",
             status.pid.unwrap_or(0),
@@ -424,14 +422,6 @@ pub(crate) fn preflight_authenticated_context(
     // Validate/create private --output-dir ONLY after storage state and usable
     // credential checks pass, so rejected invocations never modify directory modes.
     if let Some(ref out_dir) = output_dir {
-        #[cfg(not(unix))]
-        {
-            let _ = out_dir;
-            return Err(CliError::invalid_input(
-                "private authenticated --output-dir staging is not yet supported on this platform",
-            ));
-        }
-        #[cfg(unix)]
         pleb::context::ensure_private_dir(out_dir)
             .map_err(|e| CliError::invalid_input(format!("invalid --output-dir: {e}")))?;
     }
@@ -441,24 +431,31 @@ pub(crate) fn preflight_authenticated_context(
 }
 
 pub(crate) fn batch_jsonl_stdout() -> std::io::Result<impl Write> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsFd;
-        // The standard stdout wrapper silently discards EBADF.
-        let descriptor = std::io::stdout().as_fd().try_clone_to_owned()?;
-        Ok(std::io::BufWriter::new(std::fs::File::from(descriptor)))
-    }
-    #[cfg(not(unix))]
-    Ok(std::io::stdout())
+    use std::os::fd::AsFd;
+    // The standard stdout wrapper silently discards EBADF.
+    let descriptor = std::io::stdout().as_fd().try_clone_to_owned()?;
+    Ok(std::io::BufWriter::new(std::fs::File::from(descriptor)))
 }
 
 pub(crate) const BATCH_BYTES: usize = 32 * 1024;
 
-struct ByteCounter(usize);
+struct ByteCounter {
+    bytes: usize,
+    limit: Option<usize>,
+}
 
 impl Write for ByteCounter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
+        let next = self.bytes.saturating_add(buf.len());
+        if let Some(limit) = self.limit {
+            if next >= limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "json exceeds budget",
+                ));
+            }
+        }
+        self.bytes = next;
         Ok(buf.len())
     }
 
@@ -468,9 +465,29 @@ impl Write for ByteCounter {
 }
 
 fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> std::io::Result<usize> {
-    let mut counter = ByteCounter(0);
+    let mut counter = ByteCounter {
+        bytes: 0,
+        limit: None,
+    };
     serde_json::to_writer(&mut counter, value)?;
-    Ok(counter.0)
+    Ok(counter.bytes)
+}
+
+fn json_len_below<T: serde::Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> std::io::Result<Option<usize>> {
+    let mut counter = ByteCounter {
+        bytes: 0,
+        limit: Some(limit),
+    };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(Some(counter.bytes)),
+        Err(err) if err.is_io() && err.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => {
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn decimal_digits(mut n: usize) -> usize {
@@ -517,25 +534,37 @@ pub(crate) fn bounded_jsonl(
     limit: usize,
     markdown: bool,
 ) -> std::io::Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec(item)?;
-    if bytes.len() >= limit {
-        if let BatchItemResult::Success(original) = item {
-            if let Some(orig_content) = original.content.as_deref() {
-                let high = orig_content.len();
-                if high > 0 {
-                    // Measure invariant record bytes once so binary search never clones
-                    // or re-serializes oversized `resources`/`ui_gates` arrays.
-                    let orig_mutable = mutable_json_overhead(
-                        orig_content,
-                        &original.sections,
-                        original.content_bytes,
-                        original.truncated,
-                        original.next_offset,
-                        original.find_result.as_ref().map(|f| f.expanded),
-                    )?;
-                    let fixed_len = bytes.len() - orig_mutable;
-                    let projected_find_expanded = original.find_result.as_ref().map(|_| false);
+    if let Some(len) = json_len_below(item, limit)? {
+        let mut bytes = Vec::with_capacity(len + 1);
+        serde_json::to_writer(&mut bytes, item)?;
+        bytes.push(b'\n');
+        return Ok(bytes);
+    }
 
+    let mut bytes = Vec::new();
+    if let BatchItemResult::Success(original) = item {
+        if let Some(orig_content) = original.content.as_deref() {
+            let high = orig_content.len();
+            if high > 0 {
+                // Measure invariant record bytes once so binary search never clones
+                // or re-serializes oversized `resources`/`ui_gates` arrays, and abort
+                // early if invariant metadata alone already exceeds `limit`.
+                let orig_mutable = mutable_json_overhead(
+                    orig_content,
+                    &original.sections,
+                    original.content_bytes,
+                    original.truncated,
+                    original.next_offset,
+                    original.find_result.as_ref().map(|f| f.expanded),
+                )?;
+                let projected_find_expanded = original.find_result.as_ref().map(|_| false);
+                let min_mutable_floor =
+                    2 + decimal_digits(0) + 4 + usize::from(projected_find_expanded.is_some()) * 5;
+                let max_full_len = limit
+                    .saturating_add(orig_mutable)
+                    .saturating_sub(min_mutable_floor);
+                if let Some(full_len) = json_len_below(item, max_full_len)? {
+                    let fixed_len = full_len - orig_mutable;
                     let probe_len = |mid: usize| -> std::io::Result<usize> {
                         if let Some((content, sections, content_bytes, next_offset)) =
                             original.project_content_limit(mid, markdown)
@@ -550,7 +579,7 @@ pub(crate) fn bounded_jsonl(
                                     projected_find_expanded,
                                 )?)
                         } else {
-                            Ok(bytes.len())
+                            Ok(full_len)
                         }
                     };
 
@@ -575,34 +604,36 @@ pub(crate) fn bounded_jsonl(
                         }
                         let mut row = original.clone();
                         row.limit_content(best_mid, markdown);
-                        bytes = serde_json::to_vec(&row)?;
+                        bytes = Vec::with_capacity(best_predicted + 1);
+                        serde_json::to_writer(&mut bytes, &row)?;
                         debug_assert_eq!(bytes.len(), best_predicted);
                     }
                 }
             }
         }
-        if bytes.len() >= limit {
-            let (url, kind) = match item {
-                BatchItemResult::Success(s) => (&s.url, None),
-                BatchItemResult::Failure(f) => (&f.url, Some(&f.kind)),
-            };
-            let mut omission = serde_json::json!({"index":index,"omitted":true});
-            if let Some(kind) = kind {
-                omission["kind"] = serde_json::json!(kind);
+    }
+    if bytes.is_empty() || bytes.len() >= limit {
+        bytes.clear();
+        let (url, kind) = match item {
+            BatchItemResult::Success(s) => (&s.url, None),
+            BatchItemResult::Failure(f) => (&f.url, Some(&f.kind)),
+        };
+        let mut omission = serde_json::json!({"index":index,"omitted":true});
+        if let Some(kind) = kind {
+            omission["kind"] = serde_json::json!(kind);
+        }
+        bytes = serde_json::to_vec(&omission)?;
+        omission["ok"] = serde_json::json!(kind.is_none());
+        omission["truncated"] = serde_json::json!(true);
+        for include_url in [false, true] {
+            if include_url {
+                omission["url"] = serde_json::json!(url);
             }
-            bytes = serde_json::to_vec(&omission)?;
-            omission["ok"] = serde_json::json!(kind.is_none());
-            omission["truncated"] = serde_json::json!(true);
-            for include_url in [false, true] {
-                if include_url {
-                    omission["url"] = serde_json::json!(url);
-                }
-                let candidate = serde_json::to_vec(&omission)?;
-                if candidate.len() >= limit {
-                    break;
-                }
-                bytes = candidate;
+            let candidate = serde_json::to_vec(&omission)?;
+            if candidate.len() >= limit {
+                break;
             }
+            bytes = candidate;
         }
     }
     bytes.push(b'\n');
@@ -660,14 +691,6 @@ pub(crate) fn write_cli_output_file(
     private_atomic: bool,
 ) -> Result<(), CliError> {
     if private_atomic {
-        #[cfg(not(unix))]
-        {
-            let _ = (path, bytes);
-            return Err(CliError::invalid_input(
-                "private authenticated -o file writes are not yet supported on this platform",
-            ));
-        }
-        #[cfg(unix)]
         pleb::context::write_private_file_atomic(path, bytes)
             .map_err(|e| CliError::runtime("io_error", e))
     } else {

@@ -48,16 +48,15 @@ use pleb::arguments::fetch::FetchPlan;
 use pleb::arguments::search::SearchPlan;
 use pleb::arguments::traversal::{CrawlPlan, MapPlan};
 use pleb::arguments::{Surface, ValidationContext};
-use pleb::auth;
 use pleb::cli::{
     AuthAction, Cli, Command, DaemonAction, ExtractCommandLine, FetchCommandLine, GlobalArguments,
     HookAction, SessionAction, SkillAction, StatsAction,
 };
 use pleb::context::{
-    clear_state_dir, default_state_dir, CallerSurface, RuntimeConfig, RuntimeContext,
+    clear_state_dir, default_state_dir, probe_runtime_status, CallerSurface, RuntimeConfig,
+    RuntimeContext,
 };
 use pleb::crawl;
-#[cfg(unix)]
 use pleb::daemon;
 use pleb::daemon::daemon_status_json;
 use pleb::extract::{format_page_section, InDomRescue, OutputFormat};
@@ -106,7 +105,6 @@ fn main() -> ExitCode {
         return ExitCode::from(pleb::extract::pdf::run_pdf_worker_stdio() as u8);
     }
 
-    #[cfg(unix)]
     pleb::daemon::record_startup_executable_identity();
 
     let cli = match Cli::try_parse() {
@@ -170,9 +168,9 @@ fn main() -> ExitCode {
     let (async_job, multi_thread) = match try_run_sync(cli, pipes_page) {
         MainDispatch::Done(Ok(code)) => return code,
         MainDispatch::Done(Err(err)) => return fail(&err),
-        MainDispatch::Async(async_cli) => {
+        MainDispatch::Async(async_cli, config) => {
             let multi_thread = needs_multi_thread_runtime(&async_cli.command);
-            (AsyncJob::Command(async_cli), multi_thread)
+            (AsyncJob::Command(async_cli, config), multi_thread)
         }
         MainDispatch::PdfExtract(prepared) => (AsyncJob::PdfExtract(prepared), false),
     };
@@ -190,7 +188,7 @@ fn main() -> ExitCode {
     };
 
     let result = match async_job {
-        AsyncJob::Command(cli) => runtime.block_on(run(*cli, pipes_page)),
+        AsyncJob::Command(cli, config) => runtime.block_on(run(*cli, *config, pipes_page)),
         AsyncJob::PdfExtract(prepared) => runtime.block_on(run_pdf_extract(*prepared)),
     };
     match result {
@@ -204,12 +202,12 @@ fn main() -> ExitCode {
 
 enum MainDispatch {
     Done(Result<ExitCode, CliError>),
-    Async(Box<Cli>),
+    Async(Box<Cli>, Box<RuntimeConfig>),
     PdfExtract(Box<PreparedExtract>),
 }
 
 enum AsyncJob {
-    Command(Box<Cli>),
+    Command(Box<Cli>, Box<RuntimeConfig>),
     PdfExtract(Box<PreparedExtract>),
 }
 
@@ -278,20 +276,26 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
         Command::Evidence { action } => match evidence_command::try_run_sync(action, &config, json)
         {
             SyncDispatch::Done(res) => MainDispatch::Done(res),
-            SyncDispatch::Async(action) => MainDispatch::Async(Box::new(Cli {
-                global: cli.global,
-                command: Command::Evidence { action: *action },
-            })),
+            SyncDispatch::Async(action) => MainDispatch::Async(
+                Box::new(Cli {
+                    global: cli.global,
+                    command: Command::Evidence { action: *action },
+                }),
+                Box::new(config),
+            ),
         },
         Command::History { action } => {
             match history_command::try_run_sync(action, &config, quiet, json) {
                 SyncDispatch::Done(res) => MainDispatch::Done(res),
-                SyncDispatch::Async(action) => MainDispatch::Async(Box::new(Cli {
-                    global: cli.global,
-                    command: Command::History {
-                        action: Some(*action),
-                    },
-                })),
+                SyncDispatch::Async(action) => MainDispatch::Async(
+                    Box::new(Cli {
+                        global: cli.global,
+                        command: Command::History {
+                            action: Some(*action),
+                        },
+                    }),
+                    Box::new(config),
+                ),
             }
         }
         Command::Skill { action } => MainDispatch::Done((|| match action {
@@ -369,7 +373,7 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
                     })
                     .collect();
             }
-            if !remove {
+            if !remove && (json || !quiet) {
                 report.search_onboarding =
                     Some(match search::search_provider_statuses(&config.state_dir) {
                         Ok(statuses) => search::search_onboarding(&config.state_dir, &statuses),
@@ -406,10 +410,13 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
         })()),
         Command::Auth {
             action: action @ (AuthAction::Setup { .. } | AuthAction::Budget { .. }),
-        } => MainDispatch::Async(Box::new(Cli {
-            global: cli.global,
-            command: Command::Auth { action },
-        })),
+        } => MainDispatch::Async(
+            Box::new(Cli {
+                global: cli.global,
+                command: Command::Auth { action },
+            }),
+            Box::new(config),
+        ),
         Command::Auth { action } => MainDispatch::Done(run_sync_auth(action, &config, quiet, json)),
         Command::Extract {
             command_line,
@@ -442,20 +449,23 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
             limit,
         } => {
             if refresh && action.is_none() {
-                MainDispatch::Async(Box::new(Cli {
-                    global: cli.global,
-                    command: Command::Stats {
-                        action,
-                        since,
-                        month,
-                        daily,
-                        section,
-                        provider,
-                        refresh,
-                        failures,
-                        limit,
-                    },
-                }))
+                MainDispatch::Async(
+                    Box::new(Cli {
+                        global: cli.global,
+                        command: Command::Stats {
+                            action,
+                            since,
+                            month,
+                            daily,
+                            section,
+                            provider,
+                            refresh,
+                            failures,
+                            limit,
+                        },
+                    }),
+                    Box::new(config),
+                )
             } else {
                 MainDispatch::Done(run_sync_stats(
                     &config.state_dir,
@@ -473,15 +483,17 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
                 ))
             }
         }
-        other => MainDispatch::Async(Box::new(Cli {
-            global: cli.global,
-            command: other,
-        })),
+        other => MainDispatch::Async(
+            Box::new(Cli {
+                global: cli.global,
+                command: other,
+            }),
+            Box::new(config),
+        ),
     }
 }
 
-async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
-    let config = build_runtime_config(&cli.command, &cli.global);
+async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCode, CliError> {
     let GlobalArguments { quiet, json, .. } = cli.global;
 
     match cli.command {
@@ -493,28 +505,15 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
         Command::History { action: None } => unreachable!("bare history dispatches sync"),
         Command::Daemon { action } => match action {
             DaemonAction::Run { .. } => {
-                #[cfg(unix)]
-                {
-                    // Narrow process creation mask before binding daemon.sock so the
-                    // socket inode is created strictly 0o600/0o700 without a race window.
-                    unsafe {
-                        libc::umask(0o077);
-                    }
-                    daemon::run_daemon(
-                        config.state_dir,
-                        config.daemon_idle_timeout,
-                        config.verbose,
-                    )
+                // Narrow process creation mask before binding daemon.sock so the
+                // socket inode is created strictly 0o600/0o700 without a race window.
+                unsafe {
+                    libc::umask(0o077);
+                }
+                daemon::run_daemon(config.state_dir, config.daemon_idle_timeout, config.verbose)
                     .await
                     .map_err(|e| CliError::runtime("daemon_error", e))?;
-                    Ok(ExitCode::SUCCESS)
-                }
-                #[cfg(not(unix))]
-                {
-                    Err(CliError::invalid_input(
-                        "Transport daemon mode is only supported on Unix systems",
-                    ))
-                }
+                Ok(ExitCode::SUCCESS)
             }
             DaemonAction::Status => {
                 let status = daemon_status_json(&config.state_dir).await;
@@ -526,43 +525,31 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
                 Ok(ExitCode::SUCCESS)
             }
             DaemonAction::Stop => {
-                #[cfg(unix)]
-                {
-                    let stopped = daemon::daemon_stop(&config.state_dir)
-                        .await
-                        .map_err(|e| CliError::runtime("daemon_error", e))?;
-                    if json {
-                        println!("{}", serde_json::json!({ "stopped": stopped }));
-                    } else if !quiet {
-                        if stopped {
-                            println!("Stopped transport daemon");
-                        } else {
-                            println!("Transport daemon not running");
-                        }
+                let stopped = daemon::daemon_stop(&config.state_dir)
+                    .await
+                    .map_err(|e| CliError::runtime("daemon_error", e))?;
+                if json {
+                    println!("{}", serde_json::json!({ "stopped": stopped }));
+                } else if !quiet {
+                    if stopped {
+                        println!("Stopped transport daemon");
+                    } else {
+                        println!("Transport daemon not running");
                     }
-                    Ok(ExitCode::SUCCESS)
                 }
-                #[cfg(not(unix))]
-                {
-                    Err(CliError::invalid_input(
-                        "Transport daemon mode is only supported on Unix systems",
-                    ))
-                }
+                Ok(ExitCode::SUCCESS)
             }
         },
         Command::Session { action } => match action {
             SessionAction::Clear { include_history } => {
-                #[cfg(unix)]
-                {
-                    daemon::daemon_stop(&config.state_dir)
-                        .await
-                        .map_err(|e| CliError::runtime("session_error", e))?;
-                    if daemon::is_daemon_running(&config.state_dir) {
-                        return Err(CliError::runtime(
-                            "session_error",
-                            "daemon is still running after stop; cannot clear state directory",
-                        ));
-                    }
+                daemon::daemon_stop(&config.state_dir)
+                    .await
+                    .map_err(|e| CliError::runtime("session_error", e))?;
+                if daemon::is_daemon_running(&config.state_dir) {
+                    return Err(CliError::runtime(
+                        "session_error",
+                        "daemon is still running after stop; cannot clear state directory",
+                    ));
                 }
                 clear_state_dir(&config.state_dir)
                     .map_err(|e| CliError::runtime("session_error", e))?;
@@ -599,23 +586,18 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
             }
         },
         Command::Status { .. } => {
-            let probe = config.probe_cef_renderer();
-            let renderer_json = probe.to_status();
             let daemon_json = daemon_status_json(&config.state_dir).await;
-            let all_creds = auth::resolve_all_provider_results(&config.state_dir)
-                .map_err(|e| CliError::runtime("status_error", e))?;
-            let search_providers =
-                search::search_provider_statuses_from_results(&config.state_dir, &all_creds)
-                    .map_err(|e| CliError::runtime("status_error", e))?;
-            let agent_identity =
-                auth::agent_identity_status_from_results(&all_creds, config.no_web_bot_auth);
-            let cdp_access = auth::cdp_access_status_from_results(&all_creds);
-            let cdp_renderer = build_cdp_status(&config, cdp_access);
-            let page_cache = pleb::policy::page_cache::page_cache_stats(&config.state_dir);
+            let status_probe =
+                probe_runtime_status(&config).map_err(|e| CliError::runtime("status_error", e))?;
+            let probe = status_probe.cef_probe;
+            let renderer_json = probe.to_status();
+            let search_providers = status_probe.search_providers;
+            let search_onboarding = status_probe.search_onboarding;
+            let agent_identity = status_probe.agent_identity;
+            let cdp_renderer = build_cdp_status(&config, status_probe.cdp_access);
+            let page_cache = status_probe.page_cache;
             let skills = probe_installed_skills();
-            let search_onboarding = search::search_onboarding(&config.state_dir, &search_providers);
-            let evidence_collections =
-                pleb::evidence::list_exposed_collections_readonly(&config.state_dir);
+            let evidence_collections = status_probe.evidence_collections;
 
             if json {
                 let payload = StatusJson {
@@ -1578,13 +1560,8 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
 
             Ok(ExitCode::from(exit_code))
         }
-        Command::Extract {
-            command_line,
-            arguments,
-        } => {
-            let prepared =
-                prepare_extract(config, command_line, arguments, quiet, json, pipes_page)?;
-            run_pdf_extract(prepared).await
+        Command::Extract { .. } => {
+            unreachable!("extract is prepared in try_run_sync before runtime startup")
         }
         Command::Search { arguments, .. } => {
             let SearchPlan {
@@ -2783,7 +2760,8 @@ mod tests {
                 "https://example.com/private",
             ])
             .unwrap();
-            let err = run(cli, false).await.unwrap_err();
+            let config = build_runtime_config(&cli.command, &cli.global);
+            let err = run(cli, config, false).await.unwrap_err();
             assert_eq!(err.exit_code, 8);
             assert_eq!(err.kind, "cdp_unavailable");
             assert!(err.message.contains("cannot be used with --proxy"));

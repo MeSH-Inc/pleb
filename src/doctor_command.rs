@@ -272,10 +272,8 @@ pub(crate) async fn run_doctor(
                 daemon.cronet_slots,
                 daemon.cef_renderers_alive
             )
-        } else if daemon.supported {
-            "stopped (auto-starts on demand)".to_string()
         } else {
-            "unsupported on this platform".to_string()
+            "stopped (auto-starts on demand)".to_string()
         },
         remediation: None,
     });
@@ -363,7 +361,10 @@ pub(crate) async fn run_doctor(
                         ),
                     });
                 }
-                match search::search_provider_statuses_from_results(&config.state_dir, &all_creds) {
+                let statuses =
+                    search::search_provider_statuses_from_results(&config.state_dir, &all_creds);
+                drop(all_creds);
+                match statuses {
                     Ok(statuses) => {
                         let onboarding = search::search_onboarding(&config.state_dir, &statuses);
                         record_search_checks(&mut checks, &statuses, &onboarding);

@@ -7,10 +7,10 @@ use std::time::Instant;
 use super::explore::fitting_item_count;
 use super::plan::{ExtractInputArguments, FetchToolPlan};
 use super::{
-    clamp_meta_field, json_line_len, labeled_page, lean_document_metadata, tool_error,
-    tool_error_from_fetch, tool_pages, tool_success, wire_url, RpcError, WireBudget,
-    MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_DOCUMENT_OUTPUT_BYTES, MAX_MCP_INLINE_EXTRACT_BYTES,
-    MAX_MCP_SINGLE_STRUCTURED_BYTES,
+    clamp_meta_field, counted_json_len, json_line_len, labeled_page, lean_document_metadata,
+    serialized_envelope_len_ref, tool_error, tool_error_from_fetch, tool_pages, tool_success,
+    wire_url, RpcError, WireBudget, MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_DOCUMENT_OUTPUT_BYTES,
+    MAX_MCP_INLINE_EXTRACT_BYTES, MAX_MCP_SINGLE_STRUCTURED_BYTES,
 };
 use crate::arguments::extract::ExtractPlan;
 use crate::arguments::fetch::FetchPlan;
@@ -239,51 +239,8 @@ pub(super) fn set_omission(object: &mut Value, key: &str, count: usize) {
     set_optional(object, key, (count > 0).then_some(count));
 }
 
-/// Counts serialized bytes. `embedded` counts them as they travel inside a JSON string, where
-/// compact JSON needs one more byte for each quote and backslash.
-struct ByteCounter {
-    bytes: usize,
-    embedded: bool,
-}
-
-impl std::io::Write for ByteCounter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let escapes = if self.embedded {
-            buf.iter().filter(|b| matches!(b, b'"' | b'\\')).count()
-        } else {
-            0
-        };
-        self.bytes = self.bytes.saturating_add(buf.len() + escapes);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn serialized_json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     counted_json_len(value, false)
-}
-
-fn counted_json_len<T: serde::Serialize + ?Sized>(value: &T, embedded: bool) -> usize {
-    let mut counter = ByteCounter { bytes: 0, embedded };
-    serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.bytes)
-}
-
-pub(super) fn serialized_envelope_len(id: &Value, result: &Value) -> usize {
-    #[derive(serde::Serialize)]
-    struct EnvelopeRef<'a> {
-        jsonrpc: &'static str,
-        id: &'a Value,
-        result: &'a Value,
-    }
-    serialized_json_len(&EnvelopeRef {
-        jsonrpc: "2.0",
-        id,
-        result,
-    })
-    .saturating_add(1)
 }
 
 fn decimal_digits(mut value: usize) -> usize {
@@ -676,10 +633,54 @@ impl BatchReply {
     }
 
     fn wire_len(&self, budget: WireBudget<'_>) -> usize {
-        budget.response_len(&match self {
-            Self::Pages(metadata, pages) => tool_pages(metadata, pages.clone()),
-            Self::Text(text) => tool_success(text.clone(), None),
-        })
+        match self {
+            Self::Pages(metadata, pages) => {
+                struct PagesContentRef<'a> {
+                    metadata: String,
+                    pages: &'a [String],
+                }
+                impl serde::Serialize for PagesContentRef<'_> {
+                    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                        use serde::ser::SerializeSeq;
+                        #[derive(serde::Serialize)]
+                        struct Block<'a> {
+                            #[serde(rename = "type")]
+                            kind: &'static str,
+                            text: &'a str,
+                        }
+                        let mut seq = s.serialize_seq(None)?;
+                        seq.serialize_element(&Block {
+                            kind: "text",
+                            text: &self.metadata,
+                        })?;
+                        for page in self.pages.iter().filter(|p| !p.is_empty()) {
+                            seq.serialize_element(&Block {
+                                kind: "text",
+                                text: page,
+                            })?;
+                        }
+                        seq.end()
+                    }
+                }
+                #[derive(serde::Serialize)]
+                struct PagesResultRef<'a> {
+                    content: PagesContentRef<'a>,
+                    #[serde(rename = "isError")]
+                    is_error: bool,
+                }
+                serialized_envelope_len_ref(
+                    budget.id,
+                    &PagesResultRef {
+                        content: PagesContentRef {
+                            metadata: metadata.to_string(),
+                            pages,
+                        },
+                        is_error: false,
+                    },
+                )
+            }
+            Self::Text(text) => super::serialized_tool_ok_envelope_len(budget.id, text),
+        }
     }
 }
 
@@ -1138,95 +1139,183 @@ pub(super) async fn call_extract(
         extract_opts.max_bytes,
         extract_opts.focus.is_some() || extract_opts.find.is_some(),
     );
-    let inline_content = input.content.as_deref();
-
-    enum ExtractInput<'a> {
-        Utf8(&'a str),
-        Bytes(Vec<u8>),
+    enum PreparedExtractJob {
+        Ready {
+            outcome:
+                Box<std::result::Result<fetch::OfflineExtractResult, fetch::OfflineExtractError>>,
+            raw_byte_len: u64,
+            input_is_pdf: bool,
+        },
+        NeedsPdfWorker {
+            bytes: Vec<u8>,
+            prepared: fetch::PreparedOfflineInput,
+            raw_byte_len: u64,
+            input_is_pdf: bool,
+        },
     }
 
-    let (source, initial_content_type) = if let Some(text) = inline_content {
-        if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
-            return Err(RpcError::invalid_params(format!(
-                "'content' exceeded {MAX_MCP_INLINE_EXTRACT_BYTES} byte inline limit; stage large inputs and pass 'artifact_path'"
-            )));
+    let state_dir = ctx.config.state_dir.clone();
+    let parsed_url_for_job = parsed_url.clone();
+    let opts_for_job = extract_opts.clone();
+    let resource_manifest = plan.resource_manifest;
+    let job = tokio::task::spawn_blocking(move || -> std::result::Result<PreparedExtractJob, RpcError> {
+        enum OwnedSource {
+            Utf8(String),
+            Bytes(Vec<u8>),
         }
-        let bytes = text.as_bytes();
-        let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-        let trimmed_inline = without_bom
-            .iter()
-            .position(|b| !b.is_ascii_whitespace())
-            .map(|i| &without_bom[i..])
-            .unwrap_or(&[]);
-        let starts_with_pdf = trimmed_inline.starts_with(b"%PDF-");
-        let is_textual_with_embedded_marker = !starts_with_pdf
-            && (crate::extract::has_positive_html_prefix(bytes, explicit_ct.as_deref())
-                || explicit_ct
-                    .as_deref()
-                    .and_then(|raw| crate::extract::extract_mime(Some(raw)))
-                    .is_some_and(|m| {
-                        !matches!(m.as_str(), "application/pdf" | "application/x-pdf")
+
+        let (source, initial_content_type) = if let Some(text) = input.content {
+            if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
+                return Err(RpcError::invalid_params(format!(
+                    "'content' exceeded {MAX_MCP_INLINE_EXTRACT_BYTES} byte inline limit; stage large inputs and pass 'artifact_path'"
+                )));
+            }
+            let bytes = text.as_bytes();
+            let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            let trimmed_inline = without_bom
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .map(|i| &without_bom[i..])
+                .unwrap_or(&[]);
+            let starts_with_pdf = trimmed_inline.starts_with(b"%PDF-");
+            let is_textual_with_embedded_marker = !starts_with_pdf
+                && (crate::extract::has_positive_html_prefix(bytes, explicit_ct.as_deref())
+                    || explicit_ct
+                        .as_deref()
+                        .and_then(|raw| crate::extract::extract_mime(Some(raw)))
+                        .is_some_and(|m| {
+                            !matches!(m.as_str(), "application/pdf" | "application/x-pdf")
+                        })
+                    || trimmed_inline.starts_with(b"{")
+                    || trimmed_inline.starts_with(b"["));
+            if !is_textual_with_embedded_marker && crate::artifacts::has_pdf_magic(bytes) {
+                return Err(RpcError::invalid_params(
+                    "binary PDFs cannot be passed as inline 'content'; pass a staged 'artifact_path'",
+                ));
+            }
+            let ct = explicit_ct.unwrap_or_else(|| {
+                fetch::infer_offline_content_type_for_bytes(None, parsed_url_for_job.path(), bytes)
+                    .to_string()
+            });
+            (OwnedSource::Utf8(text), ct)
+        } else {
+            let raw_ref = input.artifact_path.expect("checked XOR above");
+            let (basename, ext) =
+                resolve_confined_artifact_basename(&state_dir, raw_ref.as_str())?;
+            let (bytes, ct) = read_confined_artifact_bytes_and_type(
+                &state_dir,
+                &basename,
+                ext.as_deref(),
+                explicit_ct.as_deref(),
+                parsed_url_for_job.path(),
+            )?;
+            (OwnedSource::Bytes(bytes), ct)
+        };
+
+        let raw_byte_len = match &source {
+            OwnedSource::Utf8(text) => text.len() as u64,
+            OwnedSource::Bytes(raw_bytes) => raw_bytes.len() as u64,
+        };
+        let input_is_pdf = initial_content_type.to_ascii_lowercase().contains("pdf");
+
+        match source {
+            OwnedSource::Utf8(text) => {
+                let prepared = fetch::PreparedOfflineInput::prepare(
+                    text.as_bytes(),
+                    &parsed_url_for_job,
+                    initial_content_type,
+                    None,
+                )
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                if let Some(outcome) = fetch::try_extract_prepared_offline_utf8_sync(
+                    &text,
+                    &parsed_url_for_job,
+                    &prepared,
+                    &opts_for_job,
+                    resource_manifest,
+                ) {
+                    Ok(PreparedExtractJob::Ready {
+                        outcome: Box::new(outcome),
+                        raw_byte_len,
+                        input_is_pdf,
                     })
-                || trimmed_inline.starts_with(b"{")
-                || trimmed_inline.starts_with(b"["));
-        if !is_textual_with_embedded_marker && crate::artifacts::has_pdf_magic(bytes) {
-            return Err(RpcError::invalid_params(
-                "binary PDFs cannot be passed as inline 'content'; pass a staged 'artifact_path'",
-            ));
+                } else {
+                    Ok(PreparedExtractJob::NeedsPdfWorker {
+                        bytes: text.into_bytes(),
+                        prepared,
+                        raw_byte_len,
+                        input_is_pdf,
+                    })
+                }
+            }
+            OwnedSource::Bytes(bytes) => {
+                let prepared = fetch::PreparedOfflineInput::prepare(
+                    &bytes,
+                    &parsed_url_for_job,
+                    initial_content_type,
+                    None,
+                )
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                if let Some(outcome) = fetch::try_extract_prepared_offline_bytes_sync(
+                    &bytes,
+                    &parsed_url_for_job,
+                    &prepared,
+                    &opts_for_job,
+                    resource_manifest,
+                ) {
+                    Ok(PreparedExtractJob::Ready {
+                        outcome: Box::new(outcome),
+                        raw_byte_len,
+                        input_is_pdf,
+                    })
+                } else {
+                    Ok(PreparedExtractJob::NeedsPdfWorker {
+                        bytes,
+                        prepared,
+                        raw_byte_len,
+                        input_is_pdf,
+                    })
+                }
+            }
         }
-        let ct = explicit_ct.unwrap_or_else(|| {
-            fetch::infer_offline_content_type_for_bytes(None, parsed_url.path(), bytes).to_string()
-        });
-        (ExtractInput::Utf8(text), ct)
-    } else {
-        let raw_ref = input.artifact_path.expect("checked XOR above");
-        let (basename, ext) =
-            resolve_confined_artifact_basename(&ctx.config.state_dir, raw_ref.as_str())?;
-        let (bytes, ct) = read_confined_artifact_bytes_and_type(
-            &ctx.config.state_dir,
-            &basename,
-            ext.as_deref(),
-            explicit_ct.as_deref(),
-            parsed_url.path(),
-        )?;
-        (ExtractInput::Bytes(bytes), ct)
-    };
+    })
+    .await
+    .map_err(|err| RpcError {
+        code: -32603,
+        message: format!("offline extract task failed: {err}"),
+    })??;
 
-    let raw_byte_len = match &source {
-        ExtractInput::Utf8(text) => text.len() as u64,
-        ExtractInput::Bytes(raw_bytes) => raw_bytes.len() as u64,
-    };
-    let input_is_pdf = initial_content_type.to_ascii_lowercase().contains("pdf");
-
-    let offline = match match source {
-        ExtractInput::Utf8(text) => {
-            fetch::extract_offline_utf8(
-                text,
+    let (offline_res, raw_byte_len, input_is_pdf) = match job {
+        PreparedExtractJob::Ready {
+            outcome,
+            raw_byte_len,
+            input_is_pdf,
+        } => (*outcome, raw_byte_len, input_is_pdf),
+        PreparedExtractJob::NeedsPdfWorker {
+            bytes,
+            prepared,
+            raw_byte_len,
+            input_is_pdf,
+        } => {
+            let outcome = fetch::extract_prepared_offline_bytes(
+                &bytes,
                 &parsed_url,
-                initial_content_type,
+                &prepared,
                 &extract_opts,
                 plan.resource_manifest,
                 ctx.config.pdf_worker_executable.as_deref(),
             )
-            .await
+            .await;
+            (outcome, raw_byte_len, input_is_pdf)
         }
-        ExtractInput::Bytes(raw_bytes) => {
-            fetch::extract_offline_bytes(
-                &raw_bytes,
-                &parsed_url,
-                initial_content_type,
-                &extract_opts,
-                plan.resource_manifest,
-                ctx.config.pdf_worker_executable.as_deref(),
-            )
-            .await
-        }
-    } {
+    };
+
+    let offline = match offline_res {
         Ok(res) => res,
         Err(fetch::OfflineExtractError::UnsupportedContent(error)) => {
             let timing_ms = start.elapsed().as_millis() as u64;
             let kind = "unsupported_content";
-            ctx.record_stats(crate::stats::StatsEvent::Extract {
+            ctx.record_stats_async(crate::stats::StatsEvent::Extract {
                 surface: crate::surface::CallerSurface::Mcp,
                 ok: false,
                 pdf: input_is_pdf,
@@ -1234,17 +1323,15 @@ pub(super) async fn call_extract(
                 raw_bytes: raw_byte_len,
                 output_bytes: 0,
                 timing_ms,
-            });
-            if !ctx.is_authenticated() {
-                crate::stats::record_extract_failure(
-                    &ctx.config.state_dir,
-                    crate::context::CallerSurface::Mcp,
-                    kind,
-                    plan.url.as_ref().map(url::Url::as_str),
-                    &error,
-                    timing_ms,
-                );
-            }
+            })
+            .await;
+            ctx.record_extract_failure_async(
+                kind,
+                plan.url.as_ref().map(url::Url::as_str),
+                &error,
+                timing_ms,
+            )
+            .await;
             return Ok(tool_error(
                 structured,
                 json!({
@@ -1261,7 +1348,7 @@ pub(super) async fn call_extract(
             } else {
                 "extract_error"
             };
-            ctx.record_stats(crate::stats::StatsEvent::Extract {
+            ctx.record_stats_async(crate::stats::StatsEvent::Extract {
                 surface: crate::surface::CallerSurface::Mcp,
                 ok: false,
                 pdf: input_is_pdf,
@@ -1269,17 +1356,15 @@ pub(super) async fn call_extract(
                 raw_bytes: raw_byte_len,
                 output_bytes: 0,
                 timing_ms,
-            });
-            if !ctx.is_authenticated() {
-                crate::stats::record_extract_failure(
-                    &ctx.config.state_dir,
-                    crate::context::CallerSurface::Mcp,
-                    kind,
-                    plan.url.as_ref().map(url::Url::as_str),
-                    &err.to_string(),
-                    timing_ms,
-                );
-            }
+            })
+            .await;
+            ctx.record_extract_failure_async(
+                kind,
+                plan.url.as_ref().map(url::Url::as_str),
+                &err.to_string(),
+                timing_ms,
+            )
+            .await;
             return Ok(tool_error(
                 structured,
                 json!({
@@ -1296,7 +1381,7 @@ pub(super) async fn call_extract(
         content_outcome,
         acquired_sha256,
     } = offline;
-    ctx.record_stats(crate::stats::StatsEvent::Extract {
+    ctx.record_stats_async(crate::stats::StatsEvent::Extract {
         surface: crate::surface::CallerSurface::Mcp,
         ok: true,
         pdf: input_is_pdf || content_type.to_ascii_lowercase().contains("pdf"),
@@ -1304,7 +1389,8 @@ pub(super) async fn call_extract(
         raw_bytes: raw_byte_len,
         output_bytes: doc.content.len() as u64,
         timing_ms: start.elapsed().as_millis() as u64,
-    });
+    })
+    .await;
 
     let next_offset = visible_offset(doc.next_offset, doc.slice_origin, metadata_only);
     let sections_cue = extract_opts.sections_cue(
@@ -1526,7 +1612,6 @@ pub(super) fn resolve_confined_artifact_basename(
     Ok((basename, ext))
 }
 
-#[cfg(unix)]
 fn read_confined_artifact_bytes_and_type(
     state_dir: &Path,
     basename: &str,
@@ -1535,80 +1620,45 @@ fn read_confined_artifact_bytes_and_type(
     url_path: &str,
 ) -> std::result::Result<(Vec<u8>, String), RpcError> {
     use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::FromRawFd;
-
-    struct FdGuard(libc::c_int);
-    impl Drop for FdGuard {
-        fn drop(&mut self) {
-            if self.0 >= 0 {
-                unsafe {
-                    libc::close(self.0);
-                }
-            }
-        }
-    }
+    use std::os::unix::fs::MetadataExt;
 
     let artifacts_dir = state_dir.join("artifacts");
-    let c_dir = CString::new(artifacts_dir.as_os_str().as_bytes())
-        .map_err(|_| RpcError::invalid_params("invalid artifacts directory path"))?;
     let c_name = CString::new(basename.as_bytes())
         .map_err(|_| RpcError::invalid_params("invalid artifact basename"))?;
 
-    let dir_fd = unsafe {
-        libc::open(
-            c_dir.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if dir_fd < 0 {
-        return Err(RpcError::invalid_params(
-            "staged artifact directory is unavailable or invalid",
-        ));
-    }
-    let _dir_guard = FdGuard(dir_fd);
-
-    let current_uid = unsafe { libc::geteuid() };
-    let mut dir_stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(dir_fd, &mut dir_stat) } != 0 {
-        return Err(RpcError::invalid_params(
-            "failed to inspect artifacts directory",
-        ));
-    }
-    if (dir_stat.st_mode & libc::S_IFMT) != libc::S_IFDIR
-        || dir_stat.st_uid != current_uid
-        || (dir_stat.st_mode & 0o077) != 0
+    let dir = crate::anchored_file::open_directory(&artifacts_dir).map_err(|_| {
+        RpcError::invalid_params("staged artifact directory is unavailable or invalid")
+    })?;
+    let dir_meta = dir
+        .metadata()
+        .map_err(|_| RpcError::invalid_params("failed to inspect artifacts directory"))?;
+    if !dir_meta.is_dir()
+        || !crate::anchored_file::owned_by_current_user(&dir_meta)
+        || (dir_meta.mode() & 0o077) != 0
     {
         return Err(RpcError::invalid_params(
             "refusing to read from non-private artifacts directory",
         ));
     }
 
-    let file_fd = unsafe {
-        libc::openat(
-            dir_fd,
-            c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if file_fd < 0 {
-        return Err(RpcError::invalid_params(
+    let mut file = crate::anchored_file::open_at(
+        &dir,
+        &c_name,
+        libc::O_RDONLY | crate::anchored_file::PRIVATE_FILE_FLAGS,
+        0,
+    )
+    .map_err(|_| {
+        RpcError::invalid_params(
             "staged artifact not found or disallowed (symlinks/outside paths rejected)",
-        ));
-    }
-    // Wrap immediately in File so the FD is always closed on any error return.
-    let mut file = unsafe { std::fs::File::from_raw_fd(file_fd) };
-
-    let mut file_stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(file_fd, &mut file_stat) } != 0 {
-        return Err(RpcError::invalid_params(
-            "failed to inspect staged artifact",
-        ));
-    }
-    if (file_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
-        || file_stat.st_uid != current_uid
-        || file_stat.st_nlink != 1
-        || (file_stat.st_mode & 0o177) != 0
+        )
+    })?;
+    let file_meta = file
+        .metadata()
+        .map_err(|_| RpcError::invalid_params("failed to inspect staged artifact"))?;
+    if !file_meta.is_file()
+        || !crate::anchored_file::owned_by_current_user(&file_meta)
+        || file_meta.nlink() != 1
+        || (file_meta.mode() & 0o177) != 0
     {
         return Err(RpcError::invalid_params(
             "staged artifact failed confinement checks (must be owner-only non-executable regular file with nlink=1 and 0600/0400 mode)",
@@ -1616,42 +1666,6 @@ fn read_confined_artifact_bytes_and_type(
     }
 
     // Read a bounded prefix from the verified FD to determine exact type & limit once.
-    let mut buf = Vec::new();
-    (&mut file)
-        .take(crate::extract::HTML_PREFIX_BYTES as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| RpcError::invalid_params(format!("failed reading staged artifact: {e}")))?;
-    let (effective_ct, limit) = resolve_artifact_type_and_limit(&buf, explicit_ct, ext, url_path);
-    let remaining_limit = limit.saturating_sub(buf.len());
-    file.take((remaining_limit as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| RpcError::invalid_params(format!("failed reading staged artifact: {e}")))?;
-    if buf.len() > limit {
-        return Err(RpcError::invalid_params(format!(
-            "staged artifact exceeded {limit} byte extraction limit"
-        )));
-    }
-    Ok((buf, effective_ct))
-}
-
-#[cfg(not(unix))]
-fn read_confined_artifact_bytes_and_type(
-    state_dir: &Path,
-    basename: &str,
-    ext: Option<&str>,
-    explicit_ct: Option<&str>,
-    url_path: &str,
-) -> std::result::Result<(Vec<u8>, String), RpcError> {
-    let target = state_dir.join("artifacts").join(basename);
-    let meta = std::fs::symlink_metadata(&target)
-        .map_err(|_| RpcError::invalid_params("staged artifact not found"))?;
-    if !meta.is_file() {
-        return Err(RpcError::invalid_params(
-            "staged artifact must be a regular file",
-        ));
-    }
-    let mut file = std::fs::File::open(&target)
-        .map_err(|e| RpcError::invalid_params(format!("failed opening staged artifact: {e}")))?;
     let mut buf = Vec::new();
     (&mut file)
         .take(crate::extract::HTML_PREFIX_BYTES as u64)

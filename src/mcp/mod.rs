@@ -1,3 +1,4 @@
+mod catalog;
 mod evidence;
 mod explore;
 mod fetch;
@@ -7,6 +8,7 @@ mod upgrade;
 #[cfg(test)]
 mod wire_tests;
 
+pub(crate) use catalog::{typed_input, ToolOperation};
 #[cfg(test)]
 pub(crate) use evidence::fit_structured_evidence_read_for_test;
 pub(crate) use plan::EvidenceActionContract;
@@ -32,10 +34,9 @@ use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::arguments::ValidationContext;
-use crate::context::{McpProfile, RuntimeContext};
+use crate::context::{probe_runtime_status, McpProfile, RuntimeContext};
 use crate::fetch::{FetchError, PublicRequestError};
-use crate::schema::mcp_tool_definitions_for_profile;
-use crate::search;
+use catalog::mcp_tool_definitions_for_profile;
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MCP_BATCH_RESPONSE_BYTES: usize = 256 * 1024;
@@ -84,10 +85,84 @@ impl From<PublicRequestError> for RpcError {
     }
 }
 
-fn fit_diagnostic(mut message: String, envelope: impl Fn(&str) -> Value) -> Value {
-    let full = envelope(&message);
-    if json_line_len(&full) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-        return full;
+#[derive(serde::Serialize)]
+struct ResultEnvelopeRef<'a, R: serde::Serialize + ?Sized> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    result: &'a R,
+}
+
+#[derive(serde::Serialize)]
+struct ErrorEnvelopeRef<'a> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    error: ErrorBodyRef<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct ErrorBodyRef<'a> {
+    code: i64,
+    message: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct TextBlockRef<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct ToolOkRef<'a> {
+    content: [TextBlockRef<'a>; 1],
+    #[serde(rename = "isError")]
+    is_error: bool,
+}
+
+struct JsonLineCounter {
+    bytes: usize,
+    embedded: bool,
+}
+
+impl std::io::Write for JsonLineCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let escapes = if self.embedded {
+            buf.iter().filter(|b| matches!(b, b'"' | b'\\')).count()
+        } else {
+            0
+        };
+        self.bytes = self.bytes.saturating_add(buf.len() + escapes);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn counted_json_len<T: serde::Serialize + ?Sized>(value: &T, embedded: bool) -> usize {
+    let mut counter = JsonLineCounter { bytes: 0, embedded };
+    serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.bytes)
+}
+
+pub(super) fn serialized_envelope_len_ref<R: serde::Serialize + ?Sized>(
+    id: &Value,
+    result: &R,
+) -> usize {
+    counted_json_len(
+        &ResultEnvelopeRef {
+            jsonrpc: "2.0",
+            id,
+            result,
+        },
+        false,
+    )
+    .saturating_add(1)
+}
+
+fn fit_diagnostic_ref(mut message: String, len_of: impl Fn(&str) -> usize) -> String {
+    if len_of(&message) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+        return message;
     }
 
     let mut low = 0;
@@ -95,9 +170,10 @@ fn fit_diagnostic(mut message: String, envelope: impl Fn(&str) -> Value) -> Valu
     while high - low > 1 {
         let mid = (low + high) / 2;
         let cut = crate::extract::floor_char_boundary(&message, mid);
-        if json_line_len(&envelope(&format!("{}…", &message[..cut])))
-            <= MAX_MCP_BATCH_RESPONSE_BYTES
-        {
+        let mut candidate = String::with_capacity(cut + "…".len());
+        candidate.push_str(&message[..cut]);
+        candidate.push('…');
+        if len_of(&candidate) <= MAX_MCP_BATCH_RESPONSE_BYTES {
             low = mid;
         } else {
             high = mid;
@@ -105,11 +181,18 @@ fn fit_diagnostic(mut message: String, envelope: impl Fn(&str) -> Value) -> Valu
     }
     message.truncate(crate::extract::floor_char_boundary(&message, low));
     message.push('…');
-    envelope(&message)
+    message
 }
 
-fn result_envelope(id: &Value, result: &Value) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"result":result})
+async fn write_serialized_line<W: AsyncWrite + Unpin, T: serde::Serialize + ?Sized>(
+    writer: &mut W,
+    payload: &T,
+) -> Result<()> {
+    let mut encoded = serde_json::to_vec(payload)?;
+    encoded.push(b'\n');
+    writer.write_all(&encoded).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 async fn write_json_result<W: AsyncWrite + Unpin>(
@@ -117,23 +200,43 @@ async fn write_json_result<W: AsyncWrite + Unpin>(
     id: Value,
     result: Value,
 ) -> Result<()> {
-    let envelope = |result: &Value| result_envelope(&id, result);
-    let mut response = envelope(&result);
-    if result["isError"] == true && json_line_len(&response) > MAX_MCP_BATCH_RESPONSE_BYTES {
+    let full = ResultEnvelopeRef {
+        jsonrpc: "2.0",
+        id: &id,
+        result: &result,
+    };
+    if result["isError"] == true
+        && counted_json_len(&full, false).saturating_add(1) > MAX_MCP_BATCH_RESPONSE_BYTES
+    {
         let structured = result.get("structuredContent").is_some();
-        let payload: Value = match result.get("structuredContent") {
+        let mut payload: Value = match result.get("structuredContent") {
             Some(value) => value.clone(),
             None => serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or(""))?,
         };
         if let Some(message) = payload["error"].as_str().map(str::to_owned) {
-            response = fit_diagnostic(message, |diagnostic| {
-                let mut payload = payload.clone();
-                payload["error"] = json!(diagnostic);
-                envelope(&tool_error(structured, payload))
+            let build = |diagnostic: &str| {
+                let mut candidate = payload.clone();
+                candidate["error"] = json!(diagnostic);
+                tool_error(structured, candidate)
+            };
+            let fitted_msg = fit_diagnostic_ref(message, |diagnostic| {
+                let err_result = build(diagnostic);
+                serialized_envelope_len_ref(&id, &err_result)
             });
+            payload["error"] = json!(fitted_msg);
+            let fitted_result = tool_error(structured, payload);
+            return write_serialized_line(
+                writer,
+                &ResultEnvelopeRef {
+                    jsonrpc: "2.0",
+                    id: &id,
+                    result: &fitted_result,
+                },
+            )
+            .await;
         }
     }
-    write_json_line(writer, &response).await
+    write_serialized_line(writer, &full).await
 }
 
 async fn write_json_error<W: AsyncWrite + Unpin>(
@@ -142,22 +245,33 @@ async fn write_json_error<W: AsyncWrite + Unpin>(
     code: i64,
     message: impl Into<String>,
 ) -> Result<()> {
-    let response = fit_diagnostic(message.into(), |message| {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": code, "message": message },
-        })
+    let fitted = fit_diagnostic_ref(message.into(), |msg| {
+        counted_json_len(
+            &ErrorEnvelopeRef {
+                jsonrpc: "2.0",
+                id: &id,
+                error: ErrorBodyRef { code, message: msg },
+            },
+            false,
+        )
+        .saturating_add(1)
     });
-    write_json_line(writer, &response).await
+    write_serialized_line(
+        writer,
+        &ErrorEnvelopeRef {
+            jsonrpc: "2.0",
+            id: &id,
+            error: ErrorBodyRef {
+                code,
+                message: &fitted,
+            },
+        },
+    )
+    .await
 }
 
 async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, payload: &Value) -> Result<()> {
-    let mut encoded = serde_json::to_string(payload)?;
-    encoded.push('\n');
-    writer.write_all(encoded.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
+    write_serialized_line(writer, payload).await
 }
 
 fn protocol_request(
@@ -239,19 +353,21 @@ fn protocol_request(
 
 fn plan_request(
     ctx: &RuntimeContext,
-    params: Option<&Value>,
+    params: Option<Value>,
 ) -> std::result::Result<ToolCall, RpcError> {
-    let params_obj = params
-        .and_then(Value::as_object)
-        .ok_or_else(|| RpcError::invalid_params("tools/call requires an object params"))?;
+    let Some(Value::Object(mut params_obj)) = params else {
+        return Err(RpcError::invalid_params(
+            "tools/call requires an object params",
+        ));
+    };
     let name = params_obj
         .get("name")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| RpcError::invalid_params("missing tool name"))?;
-    let empty_args = serde_json::Map::new();
-    let args = match params_obj.get("arguments") {
-        None => &empty_args,
+        .ok_or_else(|| RpcError::invalid_params("missing tool name"))?
+        .to_owned();
+    let args = match params_obj.remove("arguments") {
+        None => serde_json::Map::new(),
         Some(Value::Object(map)) => map,
         Some(_) => {
             return Err(RpcError::invalid_params(
@@ -259,9 +375,9 @@ fn plan_request(
             ))
         }
     };
-    plan::plan_tool_call_for_profile(
+    plan::plan_tool_call_owned_for_profile(
         ctx.config.mcp_profile,
-        name,
+        &name,
         args,
         &ValidationContext::new(&ctx.config),
     )
@@ -328,16 +444,16 @@ pub(super) fn wire_url(raw: &str) -> String {
     raw.replace(['\r', '\n'], " ")
 }
 
-pub(super) fn json_line_len(value: &Value) -> usize {
-    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len() + 1)
+pub(super) fn json_line_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    counted_json_len(value, false).saturating_add(1)
 }
 
 pub(super) fn serialized_tool_ok_envelope_len(req_id: &Value, text: &str) -> usize {
-    json_line_len(&json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "result": tool_ok(text.to_string()),
-    }))
+    let result = ToolOkRef {
+        content: [TextBlockRef { kind: "text", text }],
+        is_error: false,
+    };
+    serialized_envelope_len_ref(req_id, &result)
 }
 
 #[derive(Clone, Copy)]
@@ -352,7 +468,7 @@ impl WireBudget<'_> {
     }
 
     pub(super) fn response_len(self, result: &Value) -> usize {
-        fetch::serialized_envelope_len(self.id, result)
+        serialized_envelope_len_ref(self.id, result)
     }
 
     pub(super) fn fits(self, result: &Value) -> bool {
@@ -424,37 +540,40 @@ fn format_mcp_status(budget: WireBudget<'_>, status: Value) -> Result<Value, Rpc
 }
 
 async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
-    let state_dir = &ctx.config.state_dir;
-    let credentials = crate::auth::resolve_all_provider_results(state_dir)?;
-    let search_providers = search::search_provider_statuses_from_results(state_dir, &credentials)?;
-    let agent_identity =
-        crate::auth::agent_identity_status_from_results(&credentials, ctx.config.no_web_bot_auth);
-    let search_onboarding = search::search_onboarding(state_dir, &search_providers);
-    let cef_renderer = ctx.config.probe_cef_renderer().to_status();
-
+    let config = ctx.config.clone();
+    let state_dir = config.state_dir.clone();
     let cdp_url = ctx
         .configured_cdp_url()
         .map(|u| crate::transport::cdp::sanitize_cdp_url_for_display(&u));
-    let evidence_collections = crate::evidence::list_exposed_collections_readonly(state_dir);
+    let prefer_cdp = ctx.config.prefer_cdp;
+
+    // Run blocking Keychain/credential, provider health, CEF binary inspection,
+    // page cache accounting, and evidence dir reads off the cooperative dispatcher.
+    let probe_task = tokio::task::spawn_blocking(move || probe_runtime_status(&config));
+    let daemon_status = crate::daemon::daemon_status_json(&state_dir).await;
+    let probe = probe_task
+        .await
+        .map_err(|err| anyhow::anyhow!("status probe task failed: {err}"))??;
+
     let mut payload = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "build_id": crate::daemon::BUILD_ID,
         "cronet_enabled": cfg!(feature = "cronet"),
-        "cef_renderer": cef_renderer,
+        "cef_renderer": probe.cef_probe.to_status(),
         "cdp_renderer": {
             "configured": cdp_url.is_some(),
             "url": cdp_url,
-            "prefer_cdp": ctx.config.prefer_cdp,
+            "prefer_cdp": prefer_cdp,
         },
-        "daemon": crate::daemon::daemon_status_json(state_dir).await,
+        "daemon": daemon_status,
         "state_dir": state_dir.display().to_string(),
-        "page_cache": crate::policy::page_cache::page_cache_stats(state_dir),
-        "search_providers": search_providers,
-        "search_onboarding": search_onboarding,
-        "agent_identity": agent_identity,
+        "page_cache": probe.page_cache,
+        "search_providers": probe.search_providers,
+        "search_onboarding": probe.search_onboarding,
+        "agent_identity": probe.agent_identity,
     });
-    if !evidence_collections.is_empty() {
-        payload["evidence_collections"] = json!(evidence_collections);
+    if !probe.evidence_collections.is_empty() {
+        payload["evidence_collections"] = json!(probe.evidence_collections);
     }
     Ok(payload)
 }

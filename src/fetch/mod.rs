@@ -537,6 +537,35 @@ pub fn try_extract_prepared_offline_bytes_sync(
     ))
 }
 
+/// Run the canonical §5.1 offline extraction pipeline synchronously on an already-decoded
+/// UTF-8 string using a pre-validated [`PreparedOfflineInput`].
+///
+/// Returns `None` when the payload is a verified PDF that requires the supervised async worker.
+pub fn try_extract_prepared_offline_utf8_sync(
+    text: &str,
+    parsed_url: &url::Url,
+    prepared: &PreparedOfflineInput,
+    extract_opts: &ExtractOptions,
+    include_resource_manifest: bool,
+) -> Option<std::result::Result<OfflineExtractResult, OfflineExtractError>> {
+    debug_assert!(
+        extract_opts.validate_projection().is_ok(),
+        "unvalidated projection"
+    );
+    if prepared.is_pdf {
+        return None;
+    }
+    Some(extract_offline_non_pdf_inner(
+        text.as_bytes(),
+        Some(text),
+        parsed_url,
+        prepared.content_type.clone(),
+        prepared.acquired_sha256.clone(),
+        extract_opts,
+        include_resource_manifest,
+    ))
+}
+
 /// Run the canonical §5.1 offline extraction pipeline using a pre-validated
 /// [`PreparedOfflineInput`] (reusing its computed SHA-256 digest across async PDF extraction).
 pub async fn extract_prepared_offline_bytes(
@@ -1719,7 +1748,7 @@ pub async fn fetch_target(
     match &result {
         Ok(nav) => {
             let out = &nav.output;
-            ctx.record_stats(crate::stats::StatsEvent::Fetch {
+            ctx.record_stats_async(crate::stats::StatsEvent::Fetch {
                 surface: ctx.config.caller_surface,
                 ok: true,
                 raw: false,
@@ -1733,8 +1762,9 @@ pub async fn fetch_target(
                 output_bytes: out.content_bytes as u64,
                 timing_ms: out.timing_ms,
                 surgical,
-            });
-            if !options.suppress_history && !is_passive_attach && ctx.history_recording_allowed() {
+            })
+            .await;
+            if !options.suppress_history && !is_passive_attach && ctx.history_recording_enabled() {
                 let obs = build_fetch_history_observation(out, nav.raw_bytes as u64, options);
                 ctx.record_history_with_generation_async(hist_gen, move |rec| {
                     rec.record_fetch(&obs)
@@ -1749,7 +1779,7 @@ pub async fn fetch_target(
                 FetchTarget::AttachCdp { expected_origin } => expected_origin.as_deref(),
             };
             let error_kind = crate::stats::fetch_error_kind(err).to_string();
-            ctx.record_stats(crate::stats::StatsEvent::Fetch {
+            ctx.record_stats_async(crate::stats::StatsEvent::Fetch {
                 surface: ctx.config.caller_surface,
                 ok: false,
                 raw: false,
@@ -1763,15 +1793,17 @@ pub async fn fetch_target(
                 output_bytes: 0,
                 timing_ms,
                 surgical,
-            });
-            ctx.record_fetch_failure(
+            })
+            .await;
+            ctx.record_fetch_failure_async(
                 err,
                 requested_url,
                 trace.strategy.as_deref(),
                 trace.escalated,
                 timing_ms,
-            );
-            if !options.suppress_history && !is_passive_attach && ctx.history_recording_allowed() {
+            )
+            .await;
+            if !options.suppress_history && !is_passive_attach && ctx.history_recording_enabled() {
                 if let Some(req_url) = requested_url {
                     let obs = build_failed_fetch_history_observation(
                         req_url,
@@ -1958,7 +1990,7 @@ pub async fn record_save_evidence_fetch_history(
     ctx: &RuntimeContext,
     input: SaveEvidenceHistoryInput<'_>,
 ) {
-    if !ctx.history_recording_allowed() {
+    if !ctx.history_recording_enabled() {
         return;
     }
     let obs = if let Some(projected) = input.out {
@@ -2790,7 +2822,7 @@ async fn record_download_outcome(
     match outcome {
         Ok(res) => {
             let strat = transport_name.or_else(|| Some(fallback_strategy.to_string()));
-            ctx.record_stats(crate::stats::StatsEvent::Fetch {
+            ctx.record_stats_async(crate::stats::StatsEvent::Fetch {
                 surface: ctx.config.caller_surface,
                 ok: true,
                 raw,
@@ -2804,8 +2836,9 @@ async fn record_download_outcome(
                 output_bytes: res.bytes,
                 timing_ms: res.timing_ms,
                 surgical: crate::stats::SurgicalFlags::default(),
-            });
-            if ctx.history_recording_allowed() {
+            })
+            .await;
+            if ctx.history_recording_enabled() {
                 let obs = crate::history::FetchObservation {
                     request_url: url.to_string(),
                     final_url: Some(res.final_url.clone()),
@@ -2831,7 +2864,7 @@ async fn record_download_outcome(
             let timing_ms = start.elapsed().as_millis() as u64;
             let strat = transport_name;
             let error_kind = crate::stats::fetch_error_kind(err).to_string();
-            ctx.record_stats(crate::stats::StatsEvent::Fetch {
+            ctx.record_stats_async(crate::stats::StatsEvent::Fetch {
                 surface: ctx.config.caller_surface,
                 ok: false,
                 raw,
@@ -2845,15 +2878,17 @@ async fn record_download_outcome(
                 output_bytes: 0,
                 timing_ms,
                 surgical: crate::stats::SurgicalFlags::default(),
-            });
-            ctx.record_fetch_failure(
+            })
+            .await;
+            ctx.record_fetch_failure_async(
                 err,
                 Some(url),
                 strat.as_deref().or(Some(fallback_strategy)),
                 false,
                 timing_ms,
-            );
-            if ctx.history_recording_allowed() {
+            )
+            .await;
+            if ctx.history_recording_enabled() {
                 let obs = crate::history::FetchObservation {
                     request_url: url.to_string(),
                     ok: false,

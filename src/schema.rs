@@ -4,19 +4,13 @@ use clap::ValueEnum;
 use schemars::generate::{Contract, SchemaSettings};
 use schemars::JsonSchema;
 use serde_json::{json, Map, Value};
-use std::sync::OnceLock;
 
 use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
-use crate::arguments::{catalog_input_schema, compact_tool_input};
-use crate::context::McpProfile;
 use crate::evidence::diff::DiffOutput;
 use crate::evidence::ops::{CaptureOutput, DeleteOutput, InitOutput, ListOutput, ReadOutput};
 use crate::evidence::search::SearchOutput as EvidenceSearchOutput;
 use crate::extract::{ResourceKind, MAX_SECTION_SELECTORS};
-use crate::mcp::{
-    CrawlToolArguments, EvidenceActionContract, EvidenceActionKind, EvidenceToolArguments,
-    ExtractToolArguments, FetchToolArguments, MapToolArguments, SearchToolArguments,
-};
+use crate::mcp::{typed_input, EvidenceActionContract, EvidenceActionKind, ToolOperation};
 
 pub const CONTRACT_VERSION: u32 = 1;
 const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -53,10 +47,25 @@ impl SchemaOperation {
             .get_name()
             .into()
     }
+
+    fn tool_operation(self) -> ToolOperation {
+        match self {
+            Self::Fetch => ToolOperation::Fetch,
+            Self::Search => ToolOperation::Search,
+            Self::Crawl => ToolOperation::Crawl,
+            Self::Map => ToolOperation::Map,
+            Self::Extract => ToolOperation::Extract,
+            Self::Evidence => ToolOperation::Evidence,
+            Self::Status => ToolOperation::Status,
+            Self::All | Self::History => {
+                unreachable!("all and history are handled outside MCP operations")
+            }
+        }
+    }
 }
 
 pub fn contract_catalog(operation: SchemaOperation) -> Value {
-    let definitions = output_definitions();
+    let definitions = output_definitions_for(operation);
     let errors = schema_entries(
         &definitions,
         [
@@ -273,225 +282,10 @@ fn standalone_schema(mut body: Value, all_defs: &Value) -> Value {
     body
 }
 
-const CORE_OPERATIONS: [SchemaOperation; 3] = [
-    SchemaOperation::Fetch,
-    SchemaOperation::Search,
-    SchemaOperation::Status,
-];
-const CORE_FETCH_PROPERTIES: &[&str] = &[
-    "url",
-    "focus",
-    "find",
-    "outline",
-    "sections",
-    "max_bytes",
-    "offset",
-    "expected_sha256",
-    "no_links",
-];
-const CORE_SEARCH_PROPERTIES: &[&str] = &[
-    "query",
-    "read_bytes",
-    "focus",
-    "outline",
-    "no_links",
-    "limit",
-    "mode",
-    "freshness",
-    "site",
-    "exclude_site",
-    "after",
-    "budget",
-    "no_cache",
-];
-
-fn build_tool_annotations(operation: SchemaOperation) -> Value {
-    // Fetch staging can evict artifacts. Extract only reads inputs and lists resources.
-    let writes = matches!(
-        operation,
-        SchemaOperation::Fetch | SchemaOperation::Evidence
-    );
-    json!({
-        "readOnlyHint": !writes,
-        "destructiveHint": operation == SchemaOperation::Evidence,
-        "idempotentHint": !writes,
-        "openWorldHint": !matches!(operation, SchemaOperation::Status | SchemaOperation::Extract),
-    })
-}
-
-pub(crate) fn mcp_tool_definitions_for_profile(profile: McpProfile) -> &'static [Value] {
-    match profile {
-        McpProfile::Full => mcp_tool_definitions(),
-        McpProfile::Core => mcp_core_tool_definitions(),
-    }
-}
-
-pub(crate) fn mcp_tool_definitions() -> &'static [Value] {
-    static TOOLS: OnceLock<[Value; SchemaOperation::OPERATIONS.len()]> = OnceLock::new();
-    TOOLS.get_or_init(|| {
-        SchemaOperation::OPERATIONS.map(|operation| {
-            let schema = typed_input(operation);
-            let mut input = compact_tool_input(schema.clone());
-            if operation == SchemaOperation::Evidence {
-                let properties = &mut input["properties"];
-                // Full citation and diff operand grammars live in the catalog.
-                for name in ["citation", "left", "right"] {
-                    properties[name] = json!({"type": "string"});
-                }
-            }
-            if let Some(properties) = input["properties"].as_object_mut() {
-                for (key, prop) in properties.iter_mut() {
-                    prop["description"] = json!(description_summary(&schema["properties"][key]));
-                }
-            }
-            json!({
-                "name": format!("pleb_{}", operation.name()),
-                "description": description_summary(schema),
-                "inputSchema": input,
-                "annotations": build_tool_annotations(operation),
-            })
-        })
-    })
-}
-
-fn mcp_core_tool_definitions() -> &'static [Value] {
-    static TOOLS: OnceLock<[Value; CORE_OPERATIONS.len()]> = OnceLock::new();
-    TOOLS.get_or_init(|| {
-        CORE_OPERATIONS.map(|operation| {
-            let schema = typed_input(operation);
-            let compact = compact_tool_input(schema.clone());
-            let allowed: &[&str] = match operation {
-                SchemaOperation::Fetch => CORE_FETCH_PROPERTIES,
-                SchemaOperation::Search => CORE_SEARCH_PROPERTIES,
-                SchemaOperation::Status => &[],
-                _ => unreachable!("core profile only exposes fetch, search, and status"),
-            };
-            let mut props = Map::new();
-            for &key in allowed {
-                let mut prop = compact["properties"][key].clone();
-                prop["description"] = json!(description_summary(&schema["properties"][key]));
-                props.insert(key.to_owned(), prop);
-            }
-            let mut input = json!({
-                "type": "object",
-                "properties": props,
-                "additionalProperties": false,
-            });
-            match operation {
-                SchemaOperation::Fetch => {
-                    input["required"] = json!(["url"]);
-                }
-                SchemaOperation::Search => {
-                    input["required"] = json!(["query"]);
-                }
-                SchemaOperation::Status => {}
-                _ => unreachable!(),
-            }
-            let description = match operation {
-                SchemaOperation::Fetch => {
-                    "Fetch a URL as clean Markdown. Use focus, find, or outline then sections."
-                }
-                SchemaOperation::Search => {
-                    "Web search. Use read_bytes or outline to read top public hits."
-                }
-                SchemaOperation::Status => description_summary(schema),
-                _ => unreachable!(),
-            };
-            json!({
-                "name": format!("pleb_{}", operation.name()),
-                "description": description,
-                "inputSchema": input,
-                "annotations": build_tool_annotations(operation),
-            })
-        })
-    })
-}
-
-fn description_summary(schema: &Value) -> &str {
-    let description = schema["description"]
-        .as_str()
-        .expect("tool or property schema carries a description");
-    description
-        .split_once("\n\n")
-        .map_or(description, |(summary, _)| summary)
-}
-
-fn operation_index(operation: SchemaOperation) -> usize {
-    SchemaOperation::OPERATIONS
-        .iter()
-        .position(|candidate| *candidate == operation)
-        .expect("MCP tool operation")
-}
-
-pub(crate) fn mcp_input_property_keys_for_profile(
-    operation: SchemaOperation,
-    profile: McpProfile,
-) -> &'static [String] {
-    match profile {
-        McpProfile::Full => mcp_input_property_keys(operation),
-        McpProfile::Core => {
-            static CORE_KEYS: OnceLock<[Vec<String>; CORE_OPERATIONS.len()]> = OnceLock::new();
-            let keys = CORE_KEYS.get_or_init(|| {
-                [
-                    CORE_FETCH_PROPERTIES
-                        .iter()
-                        .map(|&s| s.to_owned())
-                        .collect(),
-                    CORE_SEARCH_PROPERTIES
-                        .iter()
-                        .map(|&s| s.to_owned())
-                        .collect(),
-                    Vec::new(),
-                ]
-            });
-            let idx = CORE_OPERATIONS
-                .iter()
-                .position(|candidate| *candidate == operation)
-                .expect("core MCP tool operation");
-            &keys[idx]
-        }
-    }
-}
-
-pub(crate) fn mcp_input_property_keys(operation: SchemaOperation) -> &'static [String] {
-    static KEYS: OnceLock<[Vec<String>; SchemaOperation::OPERATIONS.len()]> = OnceLock::new();
-    &KEYS.get_or_init(|| {
-        SchemaOperation::OPERATIONS.map(|operation| {
-            typed_input(operation)["properties"]
-                .as_object()
-                .expect("MCP tool input declares properties")
-                .keys()
-                .cloned()
-                .collect()
-        })
-    })[operation_index(operation)]
-}
-
-fn typed_input(operation: SchemaOperation) -> &'static Value {
-    use SchemaOperation::*;
-    static INPUTS: OnceLock<[Value; SchemaOperation::OPERATIONS.len()]> = OnceLock::new();
-    &INPUTS.get_or_init(|| {
-        SchemaOperation::OPERATIONS.map(|operation| match operation {
-            Fetch => catalog_input_schema::<FetchToolArguments>(),
-            Extract => catalog_input_schema::<ExtractToolArguments>(),
-            Search => catalog_input_schema::<SearchToolArguments>(),
-            Crawl => catalog_input_schema::<CrawlToolArguments>(),
-            Map => catalog_input_schema::<MapToolArguments>(),
-            Evidence => catalog_input_schema::<EvidenceToolArguments>(),
-            Status => json!({
-                "description": "Runtime status, search onboarding, and exposed evidence.",
-                "type": "object",
-                "properties": {}
-            }),
-            All | History => unreachable!("all and history are handled outside MCP operations"),
-        })
-    })[operation_index(operation)]
-}
-
 /// Catalog input of `operation`: generated properties plus the cross-field conditionals
 /// that `validate()` enforces.
 fn canonical_input(operation: SchemaOperation) -> Value {
-    let mut input = typed_input(operation).clone();
+    let mut input = typed_input(operation.tool_operation()).clone();
     input["additionalProperties"] = json!(false);
     match operation {
         SchemaOperation::Fetch => {
@@ -736,7 +530,8 @@ fn object(required: Value, optional: Value) -> Value {
     })
 }
 
-fn output_definitions() -> Value {
+fn output_definitions_for(operation: SchemaOperation) -> Value {
+    let include = |op: SchemaOperation| operation == SchemaOperation::All || operation == op;
     let string = json!({"type": "string"});
     let nullable_string = nullable(&string);
     let strings = array(string.clone());
@@ -984,236 +779,494 @@ fn output_definitions() -> Value {
     });
     let mut fetch_metadata_output = object(fetch_required, fetch_optional.clone());
     fetch_metadata_output["not"] = json!({"required": ["content"]});
-    let mut definitions = json!({
-        "FetchOutput": object(fetch_body_required, fetch_optional),
-        "FetchMetadataOutput": fetch_metadata_output,
-        "BatchItemResult": {"oneOf": [reference("BatchItemSuccess"), reference("BatchItemFailure")]},
-        "BatchItemSuccess": object(batch_success_required, batch_success_optional),
-        "BatchItemFailure": object(batch_failure_required, batch_failure_optional),
-        "SearchSnippetFallback": object(json!({
-            "title": string, "snippet": string,
-        }), json!({
-            "published_date": string, "extra_snippets": nonempty_strings,
-        })),
-        "SearchReadOutput": object(json!({
-            "provider": string,
-            "items": array(reference("BatchItemResult")),
-        }), json!({
-            "providers_used": nonempty_strings,
-            "timing_ms": positive_count,
-            "paced_ms": positive_count,
-            "collapsed_duplicates": positive_count,
-            "site_dropped_results": positive_count,
-            "omitted_results": positive_count,
-            "fallback_from": nonempty_array(reference("FallbackEntry")),
-            "cached": cached.clone(),
-        })),
-
-        "ErrorEnvelope": object(error_required.clone(), json!({"block_reason":reference("BlockReason"),"hint":string})),
-        "BlockReason": {
+    let mut definitions = Map::new();
+    definitions.insert(
+        "ErrorEnvelope".into(),
+        object(
+            error_required.clone(),
+            json!({"block_reason":reference("BlockReason"),"hint":string}),
+        ),
+    );
+    definitions.insert(
+        "BlockReason".into(),
+        json!({
             "enum": ["cloudflare_challenge", "bot_challenge", "edge_waf_block", "origin_forbidden",
                 "login_wall", "cookie_wall", "rate_limited"]
-        },
-        "StagedAssetOutput": object(json!({
-            "url": string, "final_url": string, "status_code": status_code,
-            "content_type": nullable_string, "byte_count": count, "staged_path": string, "timing_ms": count,
-        }), json!({})),
-        "ExtractOutput": object(extract_required, extract_optional),
-        "ContentOutcome": {"enum": ["complete", "incomplete_shell", "image_only_document"]},
-        "SectionMatch": object(json!({
-            "selector": nonblank_string(), "matched": boolean,
-            "content_bytes": count, "truncated": boolean,
-        }), json!({"warning": string})),
-        "ResourceDescriptor": object(json!({
-            "identifier": string, "url": string,
-            "kind": resource_kind_schema(),
-            "salience": {"enum": ["high", "medium"]},
-        }), json!({
-            "mime_hint": string, "section_heading": string, "label": string, "staged_path": string,
-            "byte_count": count, "content_type": string,
-            "dimensions": {"type": "array", "minItems": 2, "maxItems": 2, "items": count},
-        })),
-        "UiGateDescriptor": object(json!({
-            "identifier": string,
-            "kind": {"enum": ["tablist", "disclosure", "pagination", "switch", "modal_overlay", "visual_canvas"]},
-            "presence": {"enum": ["in_dom", "unmounted", "mixed", "opaque"]},
-            "gated_count": count, "untrusted_content": boolean,
-        }), json!({
-            "section_heading": string, "in_dom_labels": nonempty_strings, "unmounted_labels": nonempty_strings,
-            "capped": {"const": true}, "active_label": string,
-        })),
-        "SearchResponse": object(json!({
-            "provider": string, "results": array(reference("SearchResult")),
-        }), search_optional),
-        "SearchResult": object(json!({
-            "title": string, "url": string, "snippet": string,
-        }), json!({"published_date": string, "extra_snippets": nonempty_strings, "alternate_urls": nonempty_strings})),
-        "CrawlResult": object(json!({
-            "pages": array(reference("CrawlPage")), "urls_discovered": count,
-            "pages_attempted": count, "output_bytes": count, "timing_ms": count,
-            "stop_reason": reference("TraversalStopReason"),
-        }), crawl_optional),
-        "CrawlPage": object(json!({
-            "url": {"type": "string", "description": "Final URL after navigation and redirects."},
-            "title": nullable_string, "content": string, "content_bytes": count, "depth": count,
-            "status_code": status_code, "strategy": string, "content_outcome": reference("ContentOutcome"),
-            "truncated": boolean, "acquired_sha256": digest,
-        }), json!({
-            "requested_url": string, "representation_url": string, "alias_urls": nonempty_strings,
-            "content_type": string, "cached": cached, "next_offset": count, "warning": string,
-            "focus_outcome": focus_outcome,
-            "focus_section": focus_section,
-        })),
-        "CrawlFailure": object(json!({"url": string, "depth": count, "error": string, "kind": string}), json!({})),
-        "DiscoveredDocumentLeaf": object(json!({
-            "url": string, "parent_url": string, "depth": count,
-            "kind": {"enum": ["pdf", "json", "ndjson", "csv", "tsv", "feed"]},
-        }), json!({"title": string})),
-        "TraversalStopReason": {"enum": [
-            "frontier_exhausted", "result_limit_reached", "attempt_limit_reached",
-            "discovery_limit_reached", "output_budget_reached"
-        ]},
-        "MapResult": object(json!({
-            "urls": strings, "timing_ms": count, "from_sitemap": count, "pages_attempted": count,
-            "stop_reason": reference("TraversalStopReason"),
-        }), map_optional),
-        "StatusJson": object(status_required, json!({
-            "evidence_collections": nonempty_array(reference("ExposedEvidenceCollection")),
-            "skills": nonempty_array(reference("SkillStatusEntry")),
-        })),
-        "McpStatusJson": object(mcp_status_required, json!({
-            "evidence_collections": nonempty_array(reference("ExposedEvidenceCollection")),
-        })),
-        "RendererStatus": object(json!({
-            "status": {"enum": ["ready", "protocol_mismatch", "not_installed"]},
-            "path": nullable_string, "found_protocol": nullable_string, "expected_protocol": string,
-            "sandbox_capability": nullable_string,
-            "sandbox_status": {"enum": ["unverified", "legacy_unsandboxed", "protocol_mismatch", "not_installed"]},
-        }), json!({})),
-        "CdpStatus": object(cdp_required, json!({})),
-        "CliCdpStatus": object(cli_cdp_required, json!({})),
-        "CdpAccessStatus": object(json!({
-            "configured": boolean, "client_id_configured": boolean, "client_id_source": credential_source,
-            "client_secret_configured": boolean, "client_secret_source": credential_source,
-            "host_configured": boolean, "host_source": credential_source, "access_host": nullable_string,
-            "status_error": nullable_string,
-        }), json!({})),
-        "AgentIdentityStatus": object(json!({
-            "web_bot_auth_enabled": boolean, "jwk_configured": boolean, "jwk_source": credential_source,
-            "agent_configured": boolean, "agent_source": credential_source, "keyid": nullable_string,
-            "status_error": nullable_string,
-        }), json!({})),
-        "DaemonStatus": object(json!({
-            "supported": boolean, "running": boolean, "pid": nullable(&count),
-            "protocol_version": nullable(&count), "build_id": nullable_string,
-            "active_requests": count, "cronet_slots": count, "cef_renderers_alive": count,
-        }), json!({})),
-        "PageCacheStats": object(json!({"entries": count, "bytes": count}), json!({})),
-        "CredentialSource": {"enum": ["environment", "keychain", "file"]},
-        "SkillStatusEntry": object(json!({
-            "path": string, "status": {"enum": ["up_to_date", "stale", "modified"]},
-        }), json!({})),
-    });
-    // Assigned outside the literal above, which is at the `json!` recursion limit.
-    definitions["ExposedEvidenceCollection"] = object(
-        json!({
-            "collection": string,
-            "mcp_access": {"enum": ["read_only", "read_write"]},
-        }),
-        json!({}),
-    );
-    definitions["SavedEvidenceReceipt"] = object(
-        json!({
-            "collection": string,
-            "snapshot_id": string,
-            "citation": string,
-        }),
-        json!({}),
-    );
-    definitions["FindMatch"] = object(json!({"snippet": string}), json!({"section": string}));
-    definitions["FindTerm"] = object(
-        json!({"query": string, "total_matches": count, "certified_absent": boolean}),
-        json!({"caution": {"enum": ["pattern_syntax", "outside_scope"]}}),
-    );
-    definitions["FindResult"] = object(
-        json!({
-            "checked_scope": string,
-            "complete": boolean,
-            "certified_absent": boolean,
-            "total_matches": count,
-            "expanded": boolean,
-        }),
-        json!({
-            "digest": digest,
-            "matches": nonempty_array(reference("FindMatch")),
-            "terms": nonempty_array(reference("FindTerm")),
         }),
     );
-    structured["FallbackReason"] = json!({
-        "enum": ["exhausted", "rate_limited", "cooldown", "empty", "timed_out", "error"]
-    });
-    structured["FallbackEntry"] = object(
-        json!({
-            "provider": string, "reason": reference("FallbackReason"),
-        }),
-        json!({}),
+    definitions.insert(
+        "BatchItemFailure".into(),
+        object(batch_failure_required, batch_failure_optional),
     );
-    structured["SearchCapabilityCoverage"] = object(
-        json!({
-            "exact": boolean, "semantic": boolean, "unmetered": boolean,
-        }),
-        json!({}),
+    definitions.insert(
+        "SearchSnippetFallback".into(),
+        object(
+            json!({"title": string, "snippet": string}),
+            json!({"published_date": string, "extra_snippets": nonempty_strings}),
+        ),
     );
-    structured["SearchOnboarding"] = object(
-        json!({"state": {"enum": ["pending", "declined", "configured", "unknown"]}}),
-        json!({
-            "coverage": reference("SearchCapabilityCoverage"),
-            "missing": nonempty_array(reference("MissingSearchProvider")), "next": string,
-            "error": string,
-        }),
-    );
-    structured["SearchProviderStatus"] = object(
-        json!({
-            "configured": boolean, "source": credential_source, "cooldown_remaining_secs": count,
-            "month_requests": count, "last_error_status": nullable(&status_code),
-        }),
-        json!({"budget": reference("SearchBudgetStatus")}),
-    );
-    structured["SearchBudgetStatus"] = object(
-        json!({
-            "standing": {"enum": ["unmetered", "on_pace", "unknown", "conserve", "exhausted"]},
-            "paid": boolean,
-        }),
-        json!({
-            "remaining": count, "limit": count, "cycle_end_epoch_secs": count,
-            "source": {"enum": ["header", "usage_endpoint", "user", "default"]},
-            "observed_at_epoch_secs": count,
-        }),
-    );
-    structured["MissingSearchProvider"] = object(
-        json!({
-            "provider": string, "role": string, "obtain_label": string, "obtain_url": string,
-            "env_var": string,
-        }),
-        json!({}),
-    );
-    let Value::Object(structured) = structured else {
-        unreachable!("structured schema definitions are an object");
-    };
-    let entries = definitions.as_object_mut().unwrap();
-    entries.insert(
+    definitions.insert(
         "McpToolError".into(),
         object(
             json!({"kind": error_required["kind"], "error": string, "hint": string}),
             error_optional,
         ),
     );
-    entries.extend(structured);
-    entries.extend(evidence_output_definitions());
-    definitions
+    if include(SchemaOperation::Fetch)
+        || include(SchemaOperation::Extract)
+        || include(SchemaOperation::Search)
+        || include(SchemaOperation::Crawl)
+        || include(SchemaOperation::Map)
+    {
+        definitions.insert(
+            "ContentOutcome".into(),
+            json!({"enum": ["complete", "incomplete_shell", "image_only_document"]}),
+        );
+    }
+    if include(SchemaOperation::Fetch)
+        || include(SchemaOperation::Extract)
+        || include(SchemaOperation::Search)
+    {
+        definitions.insert(
+            "SectionMatch".into(),
+            object(
+                json!({
+                    "selector": nonblank_string(), "matched": boolean,
+                    "content_bytes": count, "truncated": boolean,
+                }),
+                json!({"warning": string}),
+            ),
+        );
+        definitions.insert(
+            "ResourceDescriptor".into(),
+            object(
+                json!({
+                    "identifier": string, "url": string,
+                    "kind": resource_kind_schema(),
+                    "salience": {"enum": ["high", "medium"]},
+                }),
+                json!({
+                    "mime_hint": string, "section_heading": string, "label": string, "staged_path": string,
+                    "byte_count": count, "content_type": string,
+                    "dimensions": {"type": "array", "minItems": 2, "maxItems": 2, "items": count},
+                }),
+            ),
+        );
+        definitions.insert(
+            "UiGateDescriptor".into(),
+            object(
+                json!({
+                    "identifier": string,
+                    "kind": {"enum": ["tablist", "disclosure", "pagination", "switch", "modal_overlay", "visual_canvas"]},
+                    "presence": {"enum": ["in_dom", "unmounted", "mixed", "opaque"]},
+                    "gated_count": count, "untrusted_content": boolean,
+                }),
+                json!({
+                    "section_heading": string, "in_dom_labels": nonempty_strings, "unmounted_labels": nonempty_strings,
+                    "capped": {"const": true}, "active_label": string,
+                }),
+            ),
+        );
+        definitions.insert(
+            "FindMatch".into(),
+            object(json!({"snippet": string}), json!({"section": string})),
+        );
+        definitions.insert(
+            "FindTerm".into(),
+            object(
+                json!({"query": string, "total_matches": count, "certified_absent": boolean}),
+                json!({"caution": {"enum": ["pattern_syntax", "outside_scope"]}}),
+            ),
+        );
+        definitions.insert(
+            "FindResult".into(),
+            object(
+                json!({
+                    "checked_scope": string,
+                    "complete": boolean,
+                    "certified_absent": boolean,
+                    "total_matches": count,
+                    "expanded": boolean,
+                }),
+                json!({
+                    "digest": digest,
+                    "matches": nonempty_array(reference("FindMatch")),
+                    "terms": nonempty_array(reference("FindTerm")),
+                }),
+            ),
+        );
+    }
+    if include(SchemaOperation::Fetch) || include(SchemaOperation::Search) {
+        definitions.insert(
+            "BatchItemResult".into(),
+            json!({"oneOf": [reference("BatchItemSuccess"), reference("BatchItemFailure")]}),
+        );
+        definitions.insert(
+            "BatchItemSuccess".into(),
+            object(batch_success_required, batch_success_optional),
+        );
+        definitions.insert(
+            "McpFetchItem".into(),
+            structured
+                .as_object_mut()
+                .unwrap()
+                .remove("McpFetchItem")
+                .unwrap(),
+        );
+        definitions.insert(
+            "McpFetchSuccess".into(),
+            structured
+                .as_object_mut()
+                .unwrap()
+                .remove("McpFetchSuccess")
+                .unwrap(),
+        );
+        definitions.insert(
+            "McpFetchFailure".into(),
+            structured
+                .as_object_mut()
+                .unwrap()
+                .remove("McpFetchFailure")
+                .unwrap(),
+        );
+    }
+    if include(SchemaOperation::Fetch) {
+        definitions.insert(
+            "FetchOutput".into(),
+            object(fetch_body_required, fetch_optional.clone()),
+        );
+        definitions.insert("FetchMetadataOutput".into(), fetch_metadata_output);
+        definitions.insert(
+            "StagedAssetOutput".into(),
+            object(
+                json!({
+                    "url": string, "final_url": string, "status_code": status_code,
+                    "content_type": nullable_string, "byte_count": count, "staged_path": string, "timing_ms": count,
+                }),
+                json!({}),
+            ),
+        );
+        definitions.insert(
+            "SavedEvidenceReceipt".into(),
+            object(
+                json!({
+                    "collection": string,
+                    "snapshot_id": string,
+                    "citation": string,
+                }),
+                json!({}),
+            ),
+        );
+        let s = structured.as_object_mut().unwrap();
+        definitions.insert("McpFetch".into(), s.remove("McpFetch").unwrap());
+        definitions.insert("McpFetchBatch".into(), s.remove("McpFetchBatch").unwrap());
+    }
+    if include(SchemaOperation::Extract) {
+        definitions.insert(
+            "ExtractOutput".into(),
+            object(extract_required, extract_optional),
+        );
+        definitions.insert(
+            "McpExtract".into(),
+            structured
+                .as_object_mut()
+                .unwrap()
+                .remove("McpExtract")
+                .unwrap(),
+        );
+    }
+    if include(SchemaOperation::Search) {
+        definitions.insert(
+            "SearchReadOutput".into(),
+            object(
+                json!({
+                    "provider": string,
+                    "items": array(reference("BatchItemResult")),
+                }),
+                json!({
+                    "providers_used": nonempty_strings,
+                    "timing_ms": positive_count,
+                    "paced_ms": positive_count,
+                    "collapsed_duplicates": positive_count,
+                    "site_dropped_results": positive_count,
+                    "omitted_results": positive_count,
+                    "fallback_from": nonempty_array(reference("FallbackEntry")),
+                    "cached": cached.clone(),
+                }),
+            ),
+        );
+        definitions.insert(
+            "SearchResponse".into(),
+            object(
+                json!({
+                    "provider": string, "results": array(reference("SearchResult")),
+                }),
+                search_optional,
+            ),
+        );
+        definitions.insert(
+            "SearchResult".into(),
+            object(
+                json!({
+                    "title": string, "url": string, "snippet": string,
+                }),
+                json!({"published_date": string, "extra_snippets": nonempty_strings, "alternate_urls": nonempty_strings}),
+            ),
+        );
+        definitions.insert(
+            "FallbackReason".into(),
+            json!({"enum": ["exhausted", "rate_limited", "cooldown", "empty", "timed_out", "error"]}),
+        );
+        definitions.insert(
+            "FallbackEntry".into(),
+            object(
+                json!({"provider": string, "reason": reference("FallbackReason")}),
+                json!({}),
+            ),
+        );
+        let s = structured.as_object_mut().unwrap();
+        for key in ["McpSearchRead", "McpSearch", "McpSearchUrls"] {
+            definitions.insert(key.into(), s.remove(key).unwrap());
+        }
+    }
+    if include(SchemaOperation::Crawl) || include(SchemaOperation::Map) {
+        definitions.insert(
+            "CrawlFailure".into(),
+            object(
+                json!({"url": string, "depth": count, "error": string, "kind": string}),
+                json!({}),
+            ),
+        );
+        definitions.insert(
+            "DiscoveredDocumentLeaf".into(),
+            object(
+                json!({
+                    "url": string, "parent_url": string, "depth": count,
+                    "kind": {"enum": ["pdf", "json", "ndjson", "csv", "tsv", "feed"]},
+                }),
+                json!({"title": string}),
+            ),
+        );
+        definitions.insert(
+            "TraversalStopReason".into(),
+            json!({"enum": [
+                "frontier_exhausted", "result_limit_reached", "attempt_limit_reached",
+                "discovery_limit_reached", "output_budget_reached"
+            ]}),
+        );
+    }
+    if include(SchemaOperation::Crawl) {
+        definitions.insert(
+            "CrawlResult".into(),
+            object(
+                json!({
+                    "pages": array(reference("CrawlPage")), "urls_discovered": count,
+                    "pages_attempted": count, "output_bytes": count, "timing_ms": count,
+                    "stop_reason": reference("TraversalStopReason"),
+                }),
+                crawl_optional,
+            ),
+        );
+        definitions.insert(
+            "CrawlPage".into(),
+            object(
+                json!({
+                    "url": {"type": "string", "description": "Final URL after navigation and redirects."},
+                    "title": nullable_string, "content": string, "content_bytes": count, "depth": count,
+                    "status_code": status_code, "strategy": string, "content_outcome": reference("ContentOutcome"),
+                    "truncated": boolean, "acquired_sha256": digest,
+                }),
+                json!({
+                    "requested_url": string, "representation_url": string, "alias_urls": nonempty_strings,
+                    "content_type": string, "cached": cached, "next_offset": count, "warning": string,
+                    "focus_outcome": focus_outcome,
+                    "focus_section": focus_section,
+                }),
+            ),
+        );
+        let s = structured.as_object_mut().unwrap();
+        for key in ["McpCrawl", "McpCrawlPage"] {
+            definitions.insert(key.into(), s.remove(key).unwrap());
+        }
+    }
+    if include(SchemaOperation::Map) {
+        definitions.insert(
+            "MapResult".into(),
+            object(
+                json!({
+                    "urls": strings, "timing_ms": count, "from_sitemap": count, "pages_attempted": count,
+                    "stop_reason": reference("TraversalStopReason"),
+                }),
+                map_optional,
+            ),
+        );
+        definitions.insert(
+            "McpMap".into(),
+            structured
+                .as_object_mut()
+                .unwrap()
+                .remove("McpMap")
+                .unwrap(),
+        );
+    }
+    if include(SchemaOperation::Status) {
+        definitions.insert(
+            "StatusJson".into(),
+            object(
+                status_required,
+                json!({
+                    "evidence_collections": nonempty_array(reference("ExposedEvidenceCollection")),
+                    "skills": nonempty_array(reference("SkillStatusEntry")),
+                }),
+            ),
+        );
+        definitions.insert(
+            "McpStatusJson".into(),
+            object(
+                mcp_status_required,
+                json!({
+                    "evidence_collections": nonempty_array(reference("ExposedEvidenceCollection")),
+                }),
+            ),
+        );
+        definitions.insert(
+            "RendererStatus".into(),
+            object(
+                json!({
+                    "status": {"enum": ["ready", "protocol_mismatch", "not_installed"]},
+                    "path": nullable_string, "found_protocol": nullable_string, "expected_protocol": string,
+                    "sandbox_capability": nullable_string,
+                    "sandbox_status": {"enum": ["unverified", "legacy_unsandboxed", "protocol_mismatch", "not_installed"]},
+                }),
+                json!({}),
+            ),
+        );
+        definitions.insert("CdpStatus".into(), object(cdp_required, json!({})));
+        definitions.insert("CliCdpStatus".into(), object(cli_cdp_required, json!({})));
+        definitions.insert(
+            "CdpAccessStatus".into(),
+            object(
+                json!({
+                    "configured": boolean, "client_id_configured": boolean, "client_id_source": credential_source,
+                    "client_secret_configured": boolean, "client_secret_source": credential_source,
+                    "host_configured": boolean, "host_source": credential_source, "access_host": nullable_string,
+                    "status_error": nullable_string,
+                }),
+                json!({}),
+            ),
+        );
+        definitions.insert(
+            "AgentIdentityStatus".into(),
+            object(
+                json!({
+                    "web_bot_auth_enabled": boolean, "jwk_configured": boolean, "jwk_source": credential_source,
+                    "agent_configured": boolean, "agent_source": credential_source, "keyid": nullable_string,
+                    "status_error": nullable_string,
+                }),
+                json!({}),
+            ),
+        );
+        definitions.insert(
+            "DaemonStatus".into(),
+            object(
+                json!({
+                    "supported": boolean, "running": boolean, "pid": nullable(&count),
+                    "protocol_version": nullable(&count), "build_id": nullable_string,
+                    "active_requests": count, "cronet_slots": count, "cef_renderers_alive": count,
+                }),
+                json!({}),
+            ),
+        );
+        definitions.insert(
+            "PageCacheStats".into(),
+            object(json!({"entries": count, "bytes": count}), json!({})),
+        );
+        definitions.insert(
+            "CredentialSource".into(),
+            json!({"enum": ["environment", "keychain", "file"]}),
+        );
+        definitions.insert(
+            "SkillStatusEntry".into(),
+            object(
+                json!({
+                    "path": string, "status": {"enum": ["up_to_date", "stale", "modified"]},
+                }),
+                json!({}),
+            ),
+        );
+        definitions.insert(
+            "ExposedEvidenceCollection".into(),
+            object(
+                json!({
+                    "collection": string,
+                    "mcp_access": {"enum": ["read_only", "read_write"]},
+                }),
+                json!({}),
+            ),
+        );
+        definitions.insert(
+            "SearchCapabilityCoverage".into(),
+            object(
+                json!({
+                    "exact": boolean, "semantic": boolean, "unmetered": boolean,
+                }),
+                json!({}),
+            ),
+        );
+        definitions.insert(
+            "SearchOnboarding".into(),
+            object(
+                json!({"state": {"enum": ["pending", "declined", "configured", "unknown"]}}),
+                json!({
+                    "coverage": reference("SearchCapabilityCoverage"),
+                    "missing": nonempty_array(reference("MissingSearchProvider")), "next": string,
+                    "error": string,
+                }),
+            ),
+        );
+        definitions.insert(
+            "SearchProviderStatus".into(),
+            object(
+                json!({
+                    "configured": boolean, "source": credential_source, "cooldown_remaining_secs": count,
+                    "month_requests": count, "last_error_status": nullable(&status_code),
+                }),
+                json!({"budget": reference("SearchBudgetStatus")}),
+            ),
+        );
+        definitions.insert(
+            "SearchBudgetStatus".into(),
+            object(
+                json!({
+                    "standing": {"enum": ["unmetered", "on_pace", "unknown", "conserve", "exhausted"]},
+                    "paid": boolean,
+                }),
+                json!({
+                    "remaining": count, "limit": count, "cycle_end_epoch_secs": count,
+                    "source": {"enum": ["header", "usage_endpoint", "user", "default"]},
+                    "observed_at_epoch_secs": count,
+                }),
+            ),
+        );
+        definitions.insert(
+            "MissingSearchProvider".into(),
+            object(
+                json!({
+                    "provider": string, "role": string, "obtain_label": string, "obtain_url": string,
+                    "env_var": string,
+                }),
+                json!({}),
+            ),
+        );
+    }
+    if include(SchemaOperation::Evidence) {
+        definitions.extend(evidence_output_definitions());
+    }
+    Value::Object(definitions)
 }
 
 fn evidence_output_definitions() -> Map<String, Value> {
+    let outline = evidence_output_schema::<crate::evidence::ops::OutlineOutput>();
     let capture = evidence_output_schema::<CaptureOutput>();
     let read = evidence_output_schema::<ReadOutput>();
     let search = evidence_output_schema::<EvidenceSearchOutput>();
@@ -1268,7 +1321,7 @@ fn evidence_output_definitions() -> Map<String, Value> {
     mcp_delete["properties"]["deleted_snapshot_id"]["type"] = json!("string");
 
     let mut definitions = json!({
-        "OutlineOutput": evidence_output_schema::<crate::evidence::ops::OutlineOutput>(),
+        "OutlineOutput": outline.clone(),
         "InitOutput": evidence_output_schema::<InitOutput>(),
         "CaptureOutput": capture,
         "ReadOutput": read,
@@ -1276,7 +1329,7 @@ fn evidence_output_definitions() -> Map<String, Value> {
         "DiffOutput": diff,
         "ListOutput": list,
         "DeleteOutput": delete,
-        "McpEvidenceOutline": evidence_action_output(evidence_output_schema::<crate::evidence::ops::OutlineOutput>(),EvidenceActionKind::Outline,Some("omitted_units")),
+        "McpEvidenceOutline": evidence_action_output(outline, EvidenceActionKind::Outline, Some("omitted_units")),
         "McpEvidenceCapture": evidence_action_output(capture, EvidenceActionKind::Capture, Some("omitted_units")),
         "McpEvidenceRead": mcp_read,
         "McpEvidenceSearch": evidence_action_output(search, EvidenceActionKind::Search, Some("omitted_matches")),

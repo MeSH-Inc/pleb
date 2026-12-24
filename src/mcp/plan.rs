@@ -2,6 +2,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use std::borrow::Cow;
+
+use super::catalog::{mcp_input_property_keys, mcp_input_property_keys_for_profile, ToolOperation};
 use super::{
     invalid_evidence_arguments, DEFAULT_MCP_BATCH_ITEM_BYTES, MAX_MCP_BATCH_CONTENT_BYTES,
     MAX_MCP_BATCH_URLS,
@@ -23,7 +26,6 @@ use crate::evidence::{CitationHandle, CollectionName, SnapshotId};
 use crate::extract::OutputFormat;
 use crate::fetch::FetchOptions;
 use crate::policy::{RenderMode, ResourcePolicy};
-use crate::schema::{mcp_input_property_keys, SchemaOperation};
 
 /// A `tools/call` whose arguments passed parsing and every argument rule.
 pub enum ToolCall {
@@ -63,50 +65,31 @@ impl std::fmt::Display for ToolCallError {
 
 impl std::error::Error for ToolCallError {}
 
-/// Parses and validates the arguments of tool `name` under the `Full` MCP profile.
-pub fn plan_tool_call(
-    name: &str,
-    arguments: &serde_json::Map<String, Value>,
-    context: &ValidationContext,
-) -> std::result::Result<ToolCall, ToolCallError> {
-    plan_tool_call_for_profile(McpProfile::Full, name, arguments, context)
-}
-
-/// Parses and validates the arguments of tool `name` under the selected MCP `profile`.
-pub fn plan_tool_call_for_profile(
-    profile: McpProfile,
-    name: &str,
-    arguments: &serde_json::Map<String, Value>,
-    context: &ValidationContext,
-) -> std::result::Result<ToolCall, ToolCallError> {
-    use SchemaOperation::*;
-    let (operation, surface) = match name {
+fn resolve_tool_operation(profile: McpProfile, name: &str) -> Option<(ToolOperation, Surface)> {
+    use ToolOperation::*;
+    Some(match name {
         "pleb_fetch" => (Fetch, Surface::McpFetch),
         "pleb_search" => (Search, Surface::McpSearch),
         "pleb_status" => (Status, Surface::McpStatus),
         "pleb_extract" if profile == McpProfile::Full => (Extract, Surface::McpExtract),
         "pleb_crawl" if profile == McpProfile::Full => (Crawl, Surface::McpCrawl),
         "pleb_map" if profile == McpProfile::Full => (Map, Surface::McpMap),
-        "pleb_evidence" if profile == McpProfile::Full => {
-            reject_unknown_keys(arguments, mcp_input_property_keys(Evidence))
-                .map_err(invalid_evidence_arguments)?;
-            EvidenceActionContract::validate_arguments(arguments)?;
-            let mut normalized = arguments.clone();
-            remove_absent(&mut normalized);
-            let evidence: EvidenceToolArguments =
-                parse_group(&normalized).map_err(invalid_evidence_arguments)?;
-            evidence.validate_diff_operands()?;
-            return Ok(ToolCall::Evidence(Box::new(evidence)));
-        }
-        _ => return Err(ToolCallError::UnknownTool(name.to_owned())),
-    };
-    let mut arguments = arguments.clone();
-    remove_absent(&mut arguments);
-    let arguments = &arguments;
+        _ => return None,
+    })
+}
+
+fn validate_planned_operation(
+    profile: McpProfile,
+    operation: ToolOperation,
+    surface: Surface,
+    arguments: &serde_json::Map<String, Value>,
+    context: &ValidationContext,
+) -> std::result::Result<ToolCall, ToolCallError> {
+    use ToolOperation::*;
     let plan = || {
         reject_unknown_keys(
             arguments,
-            crate::schema::mcp_input_property_keys_for_profile(operation, profile),
+            mcp_input_property_keys_for_profile(operation, profile),
         )?;
         let call = match operation {
             Fetch => ToolCall::Fetch(FetchToolArguments::validate(arguments, context)?),
@@ -128,13 +111,85 @@ pub fn plan_tool_call_for_profile(
             Crawl => ToolCall::Crawl(parse_group::<CrawlArguments>(arguments)?.plan()),
             Map => ToolCall::Map(parse_group::<MapArguments>(arguments)?.plan()),
             Status => ToolCall::Status,
-            All | Evidence | History => {
-                unreachable!("evidence is planned before shared rules; history is CLI-only")
-            }
+            Evidence => unreachable!("evidence is planned before shared rules"),
         };
         Ok(call)
     };
     plan().map_err(|error| ToolCallError::Arguments { surface, error })
+}
+
+fn validate_evidence_call(
+    arguments: &serde_json::Map<String, Value>,
+) -> std::result::Result<ToolCall, ToolCallError> {
+    let evidence: EvidenceToolArguments =
+        parse_group(arguments).map_err(invalid_evidence_arguments)?;
+    evidence.validate_diff_operands()?;
+    Ok(ToolCall::Evidence(Box::new(evidence)))
+}
+
+/// Parses and validates the arguments of tool `name` under the `Full` MCP profile.
+pub fn plan_tool_call(
+    name: &str,
+    arguments: &serde_json::Map<String, Value>,
+    context: &ValidationContext,
+) -> std::result::Result<ToolCall, ToolCallError> {
+    plan_tool_call_for_profile(McpProfile::Full, name, arguments, context)
+}
+
+/// Parses and validates the arguments of tool `name` under the selected MCP `profile`.
+/// Uses copy-on-write so maps without absent entries are never cloned.
+pub fn plan_tool_call_for_profile(
+    profile: McpProfile,
+    name: &str,
+    arguments: &serde_json::Map<String, Value>,
+    context: &ValidationContext,
+) -> std::result::Result<ToolCall, ToolCallError> {
+    if name == "pleb_evidence" && profile == McpProfile::Full {
+        reject_unknown_keys(arguments, mcp_input_property_keys(ToolOperation::Evidence))
+            .map_err(invalid_evidence_arguments)?;
+        EvidenceActionContract::validate_arguments(arguments)?;
+        let normalized = if arguments.values().any(is_absent) {
+            let mut owned = arguments.clone();
+            remove_absent(&mut owned);
+            Cow::Owned(owned)
+        } else {
+            Cow::Borrowed(arguments)
+        };
+        return validate_evidence_call(&normalized);
+    }
+    let Some((operation, surface)) = resolve_tool_operation(profile, name) else {
+        return Err(ToolCallError::UnknownTool(name.to_owned()));
+    };
+    let normalized = if arguments.values().any(is_absent) {
+        let mut owned = arguments.clone();
+        remove_absent(&mut owned);
+        Cow::Owned(owned)
+    } else {
+        Cow::Borrowed(arguments)
+    };
+    validate_planned_operation(profile, operation, surface, &normalized, context)
+}
+
+/// Parses and validates an owned `tools/call` argument map in place without
+/// cloning inline payloads.
+pub(super) fn plan_tool_call_owned_for_profile(
+    profile: McpProfile,
+    name: &str,
+    mut arguments: serde_json::Map<String, Value>,
+    context: &ValidationContext,
+) -> std::result::Result<ToolCall, ToolCallError> {
+    if name == "pleb_evidence" && profile == McpProfile::Full {
+        reject_unknown_keys(&arguments, mcp_input_property_keys(ToolOperation::Evidence))
+            .map_err(invalid_evidence_arguments)?;
+        EvidenceActionContract::validate_arguments(&arguments)?;
+        remove_absent(&mut arguments);
+        return validate_evidence_call(&arguments);
+    }
+    let Some((operation, surface)) = resolve_tool_operation(profile, name) else {
+        return Err(ToolCallError::UnknownTool(name.to_owned()));
+    };
+    remove_absent(&mut arguments);
+    validate_planned_operation(profile, operation, surface, &arguments, context)
 }
 
 /// Fetch URLs. Use focus, find, or outline then sections.

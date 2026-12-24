@@ -44,9 +44,7 @@ use super::{
     write_json_line, write_json_result, EvidenceActionKind, FetchToolPlan, RpcError, ToolCall,
     WireBudget, MAX_MCP_LINE_BYTES,
 };
-use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
 use crate::context::RuntimeContext;
-use crate::schema::{mcp_input_property_keys, SchemaOperation};
 
 const MAX_MCP_ID_BYTES: usize = 1024;
 const MAX_CONCURRENT_MCP_CALLS: usize = 4;
@@ -148,12 +146,82 @@ struct Request {
     bytes: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvidenceScope<'a> {
+    All,
+    One(&'a str),
+    Two(&'a str, &'a str),
+}
+
+impl<'a> EvidenceScope<'a> {
+    fn pair(a: &'a str, b: &'a str) -> Self {
+        if a == b {
+            Self::One(a)
+        } else {
+            Self::Two(a, b)
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::All, _) | (_, Self::All) => true,
+            (Self::One(a), Self::One(b)) => a == b,
+            (Self::One(a), Self::Two(b, c)) | (Self::Two(b, c), Self::One(a)) => a == b || a == c,
+            (Self::Two(a, b), Self::Two(c, d)) => a == c || a == d || b == c || b == d,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnedEvidenceScope {
+    All,
+    One(String),
+    Two(String, String),
+}
+
+impl OwnedEvidenceScope {
+    fn from_iter(mut iter: impl Iterator<Item = String>) -> Self {
+        let Some(first) = iter.next() else {
+            return Self::All;
+        };
+        for next in iter {
+            if next != first {
+                return Self::Two(first, next);
+            }
+        }
+        Self::One(first)
+    }
+
+    fn as_borrowed(&self) -> EvidenceScope<'_> {
+        match self {
+            Self::All => EvidenceScope::All,
+            Self::One(a) => EvidenceScope::One(a.as_str()),
+            Self::Two(a, b) => EvidenceScope::Two(a.as_str(), b.as_str()),
+        }
+    }
+}
+
+fn parse_citation_collection(raw: &str) -> Option<&str> {
+    raw.strip_prefix("cite:")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|col| !col.is_empty())
+}
+
+fn parse_diff_operand_collection(raw: &str) -> Option<&str> {
+    if raw.starts_with("cite:") {
+        parse_citation_collection(raw)
+    } else {
+        raw.split_once('/')
+            .map(|(col, _)| col)
+            .filter(|col| !col.is_empty())
+    }
+}
+
 impl Request {
-    /// Returns the collection name referenced by a `pleb_evidence` request, if any.
-    /// `None` for non-evidence calls; `Some(None)` for `pleb_evidence` calls that
-    /// span collections (e.g. `list` without a collection filter) or whose target
-    /// cannot be determined before planning.
-    fn evidence_collection_scope(&self) -> Option<Option<&str>> {
+    /// Returns the collection scope referenced by a `pleb_evidence` request, if any.
+    /// `None` for non-evidence calls; `Some(EvidenceScope::All)` for wildcard calls
+    /// (e.g. unfiltered `list`) or calls whose target cannot be resolved before planning.
+    fn evidence_admission_scope(&self) -> Option<EvidenceScope<'_>> {
         if self.method != "tools/call" {
             return None;
         }
@@ -161,25 +229,36 @@ impl Request {
         if params.get("name").and_then(Value::as_str) != Some("pleb_evidence") {
             return None;
         }
-        let args = params.get("arguments").and_then(Value::as_object);
-        let Some(args) = args else {
-            return Some(None);
+        let Some(args) = params.get("arguments").and_then(Value::as_object) else {
+            return Some(EvidenceScope::All);
         };
         if let Some(col) = args.get("collection").and_then(Value::as_str) {
-            return Some(Some(col));
+            return Some(EvidenceScope::One(col));
         }
-        for key in ["citation", "left", "right"] {
-            if let Some(raw) = args.get(key).and_then(Value::as_str) {
-                if let Some(col) = raw
-                    .strip_prefix("cite:")
-                    .and_then(|rest| rest.split('/').next())
-                    .filter(|col| !col.is_empty())
-                {
-                    return Some(Some(col));
-                }
-            }
+        if let Some(raw) = args.get("citation").and_then(Value::as_str) {
+            return Some(
+                parse_citation_collection(raw).map_or(EvidenceScope::All, EvidenceScope::One),
+            );
         }
-        Some(None)
+        let left_present = args.get("left").is_some_and(|v| !v.is_null());
+        let right_present = args.get("right").is_some_and(|v| !v.is_null());
+        if left_present || right_present {
+            let left = args
+                .get("left")
+                .and_then(Value::as_str)
+                .and_then(parse_diff_operand_collection);
+            let right = args
+                .get("right")
+                .and_then(Value::as_str)
+                .and_then(parse_diff_operand_collection);
+            return Some(match (left_present, right_present, left, right) {
+                (true, true, Some(a), Some(b)) => EvidenceScope::pair(a, b),
+                (true, false, Some(a), _) => EvidenceScope::One(a),
+                (false, true, _, Some(b)) => EvidenceScope::One(b),
+                _ => EvidenceScope::All,
+            });
+        }
+        Some(EvidenceScope::All)
     }
 }
 
@@ -307,13 +386,13 @@ struct ActiveCall {
     id: Value,
     canon_id: CanonicalRequestId,
     commit_boundary: CommitBoundary,
-    /// Collection targeted by an active `pleb_evidence(delete)` (blocks later same-collection calls).
-    delete_barrier: Option<String>,
+    /// Collection scope targeted by an active `pleb_evidence(delete)` (blocks later overlapping calls).
+    delete_barrier: Option<OwnedEvidenceScope>,
     /// Collection scope(s) held by an active non-`capture` evidence call so a later `delete`
     /// never overtakes an already-running `read`/`outline`/`search`/`diff`/`list` on the same
     /// collection. `Capture` keeps this `None` so network fetches never block same-collection
-    /// reads or deletes. `Some(vec![])` denotes a wildcard scope (e.g. unfiltered `list`).
-    evidence_read_scopes: Option<Vec<String>>,
+    /// reads or deletes. `OwnedEvidenceScope::All` denotes a wildcard scope (e.g. unfiltered `list`).
+    evidence_read_scopes: Option<OwnedEvidenceScope>,
     fut: CallFuture,
 }
 
@@ -346,61 +425,44 @@ fn request_is_evidence_delete(request: &Request) -> bool {
         == Some("delete")
 }
 
-fn scope_overlaps_target(scope: Option<&str>, target: &str) -> bool {
-    scope.is_none_or(|col| col == target)
-}
-
-fn active_scopes_overlap(active_scopes: &[String], target: Option<&str>) -> bool {
-    match target {
-        None => true,
-        Some(col) => active_scopes.is_empty() || active_scopes.iter().any(|s| s == col),
-    }
-}
-
 fn blocked_by_collection_barrier(
     request: &Request,
     pending_prefix: &[Request],
     active: &[ActiveCall],
 ) -> bool {
-    let Some(scope) = request.evidence_collection_scope() else {
+    let Some(scope) = request.evidence_admission_scope() else {
         return false;
     };
     let is_delete = request_is_evidence_delete(request);
-    // Any evidence call on collection C waits behind an active or earlier queued `Delete` on C
-    // so a later read/list/write never skips ahead of a pending deletion on the same collection.
+    // Any evidence call on collection C waits behind an active or earlier queued `Delete`
+    // whose scope overlaps C so a later read/list/write never skips ahead of a pending deletion.
     if active.iter().any(|call| {
         call.delete_barrier
-            .as_deref()
-            .is_some_and(|deleting| scope_overlaps_target(scope, deleting))
+            .as_ref()
+            .is_some_and(|deleting| deleting.as_borrowed().overlaps(scope))
     }) || pending_prefix.iter().any(|earlier| {
         request_is_evidence_delete(earlier)
             && earlier
-                .evidence_collection_scope()
-                .is_some_and(|deleting| match (deleting, scope) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                })
+                .evidence_admission_scope()
+                .is_some_and(|deleting| deleting.overlaps(scope))
     }) {
         return true;
     }
     // A `Delete` on collection C also waits behind any active non-`Capture`
-    // evidence call on C (and any earlier queued `pleb_evidence` call touching C)
+    // evidence call (and any earlier queued `pleb_evidence` call) whose scope overlaps C
     // so `delete` never overtakes an already-submitted `read`/`outline`/`search`/`list`/`diff`.
     if is_delete {
         if active.iter().any(|call| {
             call.evidence_read_scopes
-                .as_deref()
-                .is_some_and(|scopes| active_scopes_overlap(scopes, scope))
+                .as_ref()
+                .is_some_and(|scopes| scopes.as_borrowed().overlaps(scope))
         }) {
             return true;
         }
         if pending_prefix.iter().any(|earlier| {
             earlier
-                .evidence_collection_scope()
-                .is_some_and(|earlier| match (earlier, scope) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                })
+                .evidence_admission_scope()
+                .is_some_and(|earlier| earlier.overlaps(scope))
         }) {
             return true;
         }
@@ -438,7 +500,13 @@ fn build_active_call(
     };
     let (delete_barrier, evidence_read_scopes) = match &plan {
         ToolCall::Evidence(args) if args.action == EvidenceActionKind::Delete => (
-            args.collection.as_ref().map(|col| col.as_str().to_owned()),
+            Some(
+                args.collection
+                    .as_ref()
+                    .map_or(OwnedEvidenceScope::All, |col| {
+                        OwnedEvidenceScope::One(col.as_str().to_owned())
+                    }),
+            ),
             None,
         ),
         ToolCall::Evidence(args) if args.action == EvidenceActionKind::Capture => (None, None),
@@ -456,7 +524,10 @@ fn build_active_call(
             if let Some(right) = &args.right {
                 scopes.push(diff_ref_collection(right));
             }
-            (None, Some(scopes))
+            (
+                None,
+                Some(OwnedEvidenceScope::from_iter(scopes.into_iter())),
+            )
         }
         _ => (None, None),
     };
@@ -528,7 +599,7 @@ async fn admit_runnable(
             continue;
         }
         let req = pending.remove(idx).expect("index exists");
-        match plan_request(ctx, req.params.as_ref()) {
+        match plan_request(ctx, req.params) {
             Ok(plan) => {
                 active.push(build_active_call(
                     ctx,
@@ -633,9 +704,6 @@ async fn serve_session(
     progress: Arc<Progress>,
     protocol: Option<&'static str>,
 ) -> Result<()> {
-    mcp_input_property_keys(SchemaOperation::Fetch);
-    public_batch_exclusions();
-    BatchItemArguments::override_names();
     let (tx, output) = mpsc::channel(8);
     let replies = ReplySink {
         tx,
@@ -753,7 +821,7 @@ mod tests {
             id,
             canon_id: canon.clone(),
             commit_boundary: boundary.clone(),
-            delete_barrier: Some("audit".into()),
+            delete_barrier: Some(OwnedEvidenceScope::One("audit".into())),
             evidence_read_scopes: None,
             fut: Box::pin(async move {
                 let _flag = flag;
@@ -800,18 +868,18 @@ mod tests {
             params: Some(json!({"name": "pleb_evidence", "arguments": args})),
             bytes: 64,
         };
-        let mk_active =
-            |id: u64, delete_barrier: Option<&str>, evidence_read_scopes: Option<Vec<&str>>| {
-                ActiveCall {
-                    id: json!(id),
-                    canon_id: CanonicalRequestId::Unsigned(id),
-                    commit_boundary: CommitBoundary::new(),
-                    delete_barrier: delete_barrier.map(str::to_owned),
-                    evidence_read_scopes: evidence_read_scopes
-                        .map(|v| v.into_iter().map(str::to_owned).collect()),
-                    fut: Box::pin(async { Ok(json!({})) }),
-                }
-            };
+        let mk_active = |id: u64,
+                         delete_barrier: Option<OwnedEvidenceScope>,
+                         evidence_read_scopes: Option<OwnedEvidenceScope>| {
+            ActiveCall {
+                id: json!(id),
+                canon_id: CanonicalRequestId::Unsigned(id),
+                commit_boundary: CommitBoundary::new(),
+                delete_barrier,
+                evidence_read_scopes,
+                fut: Box::pin(async { Ok(json!({})) }),
+            }
+        };
 
         let del_audit = mk_req(
             2,
@@ -831,7 +899,11 @@ mod tests {
         );
 
         // Active read on `audit` blocks subsequent `delete(audit)`, not `read(other)`.
-        let active_read = [mk_active(1, None, Some(vec!["audit"]))];
+        let active_read = [mk_active(
+            1,
+            None,
+            Some(OwnedEvidenceScope::One("audit".into())),
+        )];
         assert!(blocked_by_collection_barrier(&del_audit, &[], &active_read));
         assert!(!blocked_by_collection_barrier(
             &read_other,
@@ -845,7 +917,11 @@ mod tests {
         ));
 
         // Active `delete(audit)` blocks subsequent `read(audit)`, not `read(other)`.
-        let active_del = [mk_active(1, Some("audit"), None)];
+        let active_del = [mk_active(
+            1,
+            Some(OwnedEvidenceScope::One("audit".into())),
+            None,
+        )];
         assert!(blocked_by_collection_barrier(&read_audit, &[], &active_del));
         assert!(!blocked_by_collection_barrier(
             &read_other,
@@ -867,7 +943,11 @@ mod tests {
         ));
 
         // Active cross-collection `diff` touching `audit` and `other` blocks `delete(audit)`.
-        let active_diff = [mk_active(1, None, Some(vec!["audit", "other"]))];
+        let active_diff = [mk_active(
+            1,
+            None,
+            Some(OwnedEvidenceScope::Two("audit".into(), "other".into())),
+        )];
         assert!(blocked_by_collection_barrier(
             &diff_cross,
             &[],
@@ -889,6 +969,115 @@ mod tests {
             &read_other,
             std::slice::from_ref(&del_audit),
             &[]
+        ));
+    }
+
+    #[test]
+    fn queued_cross_collection_diff_blocks_right_hand_delete_and_releases_on_cancel() {
+        let mk_req = |id: u64, args: Value| Request {
+            id: json!(id),
+            canon_id: CanonicalRequestId::Unsigned(id),
+            method: "tools/call".into(),
+            params: Some(json!({"name": "pleb_evidence", "arguments": args})),
+            bytes: 64,
+        };
+
+        let del_a = mk_req(
+            10,
+            json!({"action": "delete", "collection": "col_a", "snapshot_id": "ev_0123456789abcdef"}),
+        );
+        let del_b = mk_req(
+            11,
+            json!({"action": "delete", "collection": "col_b", "snapshot_id": "ev_0123456789abcdef"}),
+        );
+        let del_c = mk_req(
+            12,
+            json!({"action": "delete", "collection": "col_c", "snapshot_id": "ev_0123456789abcdef"}),
+        );
+
+        // Citation diff: left=col_a, right=col_b
+        let diff_cite_ab = mk_req(
+            1,
+            json!({
+                "action": "diff",
+                "left": "cite:col_a/ev_0123456789abcdef#u1",
+                "right": "cite:col_b/ev_0123456789abcdef#u2",
+            }),
+        );
+        // Reversed operands: left=col_b, right=col_a
+        let diff_cite_ba = mk_req(
+            2,
+            json!({
+                "action": "diff",
+                "left": "cite:col_b/ev_0123456789abcdef#u2",
+                "right": "cite:col_a/ev_0123456789abcdef#u1",
+            }),
+        );
+        // Bare snapshot references: left=col_a/ev_..., right=col_b/ev_...
+        let diff_bare_ab = mk_req(
+            3,
+            json!({
+                "action": "diff",
+                "left": "col_a/ev_0123456789abcdef",
+                "right": "col_b/ev_fedcba9876543210",
+            }),
+        );
+        // Malformed diff where right operand has no collection separator -> conservative wildcard
+        let diff_malformed = mk_req(
+            4,
+            json!({
+                "action": "diff",
+                "left": "col_a/ev_0123456789abcdef",
+                "right": "not_a_ref",
+            }),
+        );
+
+        for diff in [&diff_cite_ab, &diff_cite_ba, &diff_bare_ab] {
+            assert!(
+                blocked_by_collection_barrier(&del_a, std::slice::from_ref(diff), &[]),
+                "diff must block delete(col_a)"
+            );
+            assert!(
+                blocked_by_collection_barrier(&del_b, std::slice::from_ref(diff), &[]),
+                "diff must block delete(col_b)"
+            );
+            assert!(
+                !blocked_by_collection_barrier(&del_c, std::slice::from_ref(diff), &[]),
+                "diff(col_a, col_b) must NOT block unrelated delete(col_c)"
+            );
+        }
+
+        // Verify bare operand scope extraction explicitly.
+        assert_eq!(
+            diff_bare_ab.evidence_admission_scope(),
+            Some(EvidenceScope::Two("col_a", "col_b"))
+        );
+        assert_eq!(
+            diff_malformed.evidence_admission_scope(),
+            Some(EvidenceScope::All)
+        );
+        assert!(blocked_by_collection_barrier(
+            &del_c,
+            std::slice::from_ref(&diff_malformed),
+            &[]
+        ));
+
+        // Cancelling queued diff(col_a, col_b) immediately unblocks queued delete(col_b).
+        let mut active = Vec::new();
+        let mut pending = VecDeque::from([diff_bare_ab, del_b]);
+        let slices = pending.make_contiguous();
+        assert!(blocked_by_collection_barrier(
+            &slices[1],
+            &slices[..1],
+            &active
+        ));
+        cancel_active_or_pending(&CanonicalRequestId::Unsigned(3), &mut active, &mut pending);
+        let slices = pending.make_contiguous();
+        assert_eq!(slices.len(), 1);
+        assert!(!blocked_by_collection_barrier(
+            &slices[0],
+            &slices[..0],
+            &active
         ));
     }
 }

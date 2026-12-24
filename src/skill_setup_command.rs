@@ -201,9 +201,15 @@ fn is_managed_skill(dest: &std::path::Path, content: &str) -> bool {
     }
 }
 
-fn write_managed_skill_checksum(dest: &std::path::Path, content: &str) -> std::io::Result<()> {
-    let checksum = format!("{}\n", fetch::sha256_hex(content.as_bytes()));
-    write_file_atomic(&dest.join(SKILL_CHECKSUM_FILE), checksum.as_bytes())
+fn write_managed_skill_checksum_hex(dest: &std::path::Path, digest: &str) -> std::io::Result<()> {
+    let expected = format!("{digest}\n");
+    let checksum_path = dest.join(SKILL_CHECKSUM_FILE);
+    if let Ok(existing) = read_skill_text(&checksum_path, 128) {
+        if existing == expected {
+            return Ok(());
+        }
+    }
+    write_file_atomic(&checksum_path, expected.as_bytes())
 }
 
 pub(crate) fn probe_installed_skills() -> Vec<SkillStatusEntry> {
@@ -243,6 +249,7 @@ pub(crate) fn install_bundled_skill_targets(
     targets: Vec<PathBuf>,
     force: bool,
 ) -> Result<Vec<SkillInstallEntry>, CliError> {
+    let bundled_digest = fetch::sha256_hex(BUNDLED_SKILL_MD.as_bytes());
     let mut entries = Vec::with_capacity(targets.len());
     for dest in targets {
         let skill_path = dest.join("SKILL.md");
@@ -312,7 +319,7 @@ pub(crate) fn install_bundled_skill_targets(
                 let existing = read_skill_text(&skill_path, MAX_SKILL_BYTES)
                     .map_err(|e| CliError::runtime("skill_error", e))?;
                 if existing == BUNDLED_SKILL_MD {
-                    write_managed_skill_checksum(&dest, BUNDLED_SKILL_MD)
+                    write_managed_skill_checksum_hex(&dest, &bundled_digest)
                         .map_err(|e| CliError::runtime("skill_error", e))?;
                     entries.push(SkillInstallEntry {
                         path: skill_path.display().to_string(),
@@ -339,7 +346,7 @@ pub(crate) fn install_bundled_skill_targets(
 
         write_skill_file_atomic(&skill_path, BUNDLED_SKILL_MD)
             .map_err(|e| CliError::runtime("skill_error", e))?;
-        write_managed_skill_checksum(&dest, BUNDLED_SKILL_MD)
+        write_managed_skill_checksum_hex(&dest, &bundled_digest)
             .map_err(|e| CliError::runtime("skill_error", e))?;
         entries.push(SkillInstallEntry {
             path: skill_path.display().to_string(),
