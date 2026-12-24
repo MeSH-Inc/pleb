@@ -4647,6 +4647,81 @@ pub(crate) fn priority_phrase(query: &str) -> Option<String> {
     .then(|| q.to_owned())
 }
 
+pub(crate) fn find_phrase_span(
+    text: &str,
+    phrase: &str,
+    mut accept: impl FnMut(usize, usize) -> bool,
+) -> Option<(usize, usize)> {
+    if phrase.is_empty() || text.is_empty() {
+        return None;
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let unsegmented = !phrase.contains('.') && phrase.chars().any(is_unsegmented_script);
+    let raw_target = is_raw_target_query(phrase);
+    let check_left = !raw_target || phrase.starts_with(word);
+    let check_right = !raw_target || phrase.ends_with(word);
+    let scan_literal = |haystack: &str, on_hit: &mut dyn FnMut(usize, usize) -> bool| {
+        let (folded, ascii) = fold_case_with_ascii(haystack);
+        let mut found = None;
+        for_each_folded_span_in(haystack, &folded, ascii, phrase, |start, end| {
+            let valid = if unsegmented {
+                true
+            } else {
+                let before = &haystack[..start];
+                let after = &haystack[end..];
+                let dotted_neighbor = (phrase.contains('.') || numbered_version(phrase))
+                    && ((phrase.starts_with(|c: char| c.is_ascii_digit())
+                        && before.ends_with(['-', '+']))
+                        || (check_left
+                            && before
+                                .strip_suffix(['.', '-'])
+                                .is_some_and(|s| s.ends_with(word)))
+                        || (check_right
+                            && after
+                                .strip_prefix(['.', '-'])
+                                .is_some_and(|s| s.starts_with(word))));
+                (!check_left || !before.ends_with(word))
+                    && (!check_right || !after.ends_with(word))
+                    && !dotted_neighbor
+            };
+            if valid && on_hit(start, end) {
+                found = Some((start, end));
+                FoldedStep::Break
+            } else {
+                FoldedStep::AdvanceOne
+            }
+        });
+        found
+    };
+
+    if !text.contains(['\\', '[', '*', '_', '`']) {
+        return scan_literal(text, &mut accept);
+    }
+    let defined_refs = collect_doc_ref_labels(text);
+    let (visible, pieces) = build_markdown_searchable_with_refs(text, defined_refs.as_ref());
+    if visible.len() == text.len() {
+        return scan_literal(text, &mut accept);
+    }
+    let mut saw_vis = false;
+    let mut mapped_hit = None;
+    let mut map_accept = |vs: usize, ve: usize| {
+        if let Some((start, end)) = map_visible_span_to_source(&pieces, text, vs, ve) {
+            saw_vis = true;
+            if accept(start, end) {
+                mapped_hit = Some((start, end));
+                return true;
+            }
+        }
+        false
+    };
+    let _ = scan_literal(&visible, &mut map_accept);
+    if mapped_hit.is_some() || saw_vis || !is_raw_target_query(phrase) {
+        return mapped_hit;
+    }
+    scan_literal(text, &mut accept)
+}
+
+#[cfg(test)]
 pub(crate) fn phrase_span(text: &str, phrase: Option<&str>) -> Option<(usize, usize)> {
     phrase_span_for_mode(text, phrase, true)
 }

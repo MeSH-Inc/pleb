@@ -251,92 +251,103 @@ pub(crate) async fn diff_evidence_with_access(
     max_bytes: Option<usize>,
     required_access: super::McpAccess,
 ) -> Result<DiffOutput, EvidenceError> {
+    let state_dir_owned = state_dir.to_path_buf();
     let StagedDiff {
         left_handle,
         right_handle,
         literal,
         left,
         right,
-    } = stage_diff(state_dir, target, reextract, required_access)?;
+    } = tokio::task::spawn_blocking(move || {
+        stage_diff(&state_dir_owned, target, reextract, required_access)
+    })
+    .await
+    .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
     let left = left.project(pdf_worker_executable).await?;
     let right = right.project(pdf_worker_executable).await?;
 
-    let budget = max_bytes.unwrap_or(DEFAULT_DIFF_BYTES);
-    let projected_text_changed = left.comparison().0 != right.comparison().0;
-    let (left_citation, right_citation, passage_changed, details) = if literal {
-        let (left_slice, left_citation) = resolve_slice(&left, &left_handle)?;
-        let (right_slice, right_citation) = resolve_slice(&right, &right_handle)?;
-        let left_slice_sha256 = fetch::sha256_hex(left_slice.as_bytes());
-        let right_slice_sha256 = fetch::sha256_hex(right_slice.as_bytes());
-        let rendered = render_line_diff(left_slice, right_slice, budget, &mut { MAX_DIFF_WORK });
-        (
+    tokio::task::spawn_blocking(move || {
+        let budget = max_bytes.unwrap_or(DEFAULT_DIFF_BYTES);
+        let projected_text_changed = left.comparison().0 != right.comparison().0;
+        let (left_citation, right_citation, passage_changed, details) = if literal {
+            let (left_slice, left_citation) = resolve_slice(&left, &left_handle)?;
+            let (right_slice, right_citation) = resolve_slice(&right, &right_handle)?;
+            let left_slice_sha256 = fetch::sha256_hex(left_slice.as_bytes());
+            let right_slice_sha256 = fetch::sha256_hex(right_slice.as_bytes());
+            let rendered =
+                render_line_diff(left_slice, right_slice, budget, &mut { MAX_DIFF_WORK });
+            (
+                left_citation,
+                right_citation,
+                left_slice_sha256 != right_slice_sha256,
+                DiffDetails::Passage {
+                    left_slice_sha256,
+                    right_slice_sha256,
+                    line_diff_truncated: rendered.truncated(),
+                    line_diff_skipped: rendered.limit,
+                    line_diff_total_bytes: rendered.total,
+                    line_diff_window_bytes: rendered.total.unwrap_or_default(),
+                    line_diff: rendered.text,
+                },
+            )
+        } else {
+            (
+                left.comparison_citation(
+                    &left_handle,
+                    &left.stored_projection,
+                    left.comparison().0,
+                    "doc",
+                ),
+                right.comparison_citation(
+                    &right_handle,
+                    &right.stored_projection,
+                    right.comparison().0,
+                    "doc",
+                ),
+                projected_text_changed,
+                align_snapshots(&left, &right, budget),
+            )
+        };
+        let (truncated, recommended_max_bytes) = match &details {
+            DiffDetails::Passage {
+                line_diff_truncated,
+                line_diff_total_bytes,
+                ..
+            } => (
+                *line_diff_truncated,
+                line_diff_total_bytes.filter(|&total| total > budget),
+            ),
+            DiffDetails::Snapshot { changed_units, .. } => {
+                let total = changed_units
+                    .iter()
+                    .map(|u| u.line_diff_window_bytes)
+                    .sum::<usize>();
+                (
+                    changed_units.iter().any(|u| u.line_diff_truncated),
+                    (total > budget).then_some(total),
+                )
+            }
+        };
+        Ok(DiffOutput {
+            truncated,
+            recommended_max_bytes,
+            comparison_mode: if reextract {
+                ComparisonMode::Reextracted
+            } else {
+                ComparisonMode::Stored
+            },
             left_citation,
             right_citation,
-            left_slice_sha256 != right_slice_sha256,
-            DiffDetails::Passage {
-                left_slice_sha256,
-                right_slice_sha256,
-                line_diff_truncated: rendered.truncated(),
-                line_diff_skipped: rendered.limit,
-                line_diff_total_bytes: rendered.total,
-                line_diff_window_bytes: rendered.total.unwrap_or_default(),
-                line_diff: rendered.text,
-            },
-        )
-    } else {
-        (
-            left.comparison_citation(
-                &left_handle,
-                &left.stored_projection,
-                left.comparison().0,
-                "doc",
-            ),
-            right.comparison_citation(
-                &right_handle,
-                &right.stored_projection,
-                right.comparison().0,
-                "doc",
-            ),
+            source_bytes_changed: left.record.acquired_sha256 != right.record.acquired_sha256,
             projected_text_changed,
-            align_snapshots(&left, &right, budget),
-        )
-    };
-    let (truncated, recommended_max_bytes) = match &details {
-        DiffDetails::Passage {
-            line_diff_truncated,
-            line_diff_total_bytes,
-            ..
-        } => (
-            *line_diff_truncated,
-            line_diff_total_bytes.filter(|&total| total > budget),
-        ),
-        DiffDetails::Snapshot { changed_units, .. } => {
-            let total = changed_units
-                .iter()
-                .map(|u| u.line_diff_window_bytes)
-                .sum::<usize>();
-            (
-                changed_units.iter().any(|u| u.line_diff_truncated),
-                (total > budget).then_some(total),
-            )
-        }
-    };
-    Ok(DiffOutput {
-        truncated,
-        recommended_max_bytes,
-        comparison_mode: if reextract {
-            ComparisonMode::Reextracted
-        } else {
-            ComparisonMode::Stored
-        },
-        left_citation,
-        right_citation,
-        source_bytes_changed: left.record.acquired_sha256 != right.record.acquired_sha256,
-        projected_text_changed,
-        passage_changed,
-        extractor_version_changed: left.record.extractor_version != right.record.extractor_version,
-        details,
+            passage_changed,
+            extractor_version_changed: left.record.extractor_version
+                != right.record.extractor_version,
+            details,
+        })
     })
+    .await
+    .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))?
 }
 
 pub(super) struct StagedDiff {

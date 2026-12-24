@@ -98,6 +98,7 @@ pub struct SanitizedUrl {
     pub origin: String,
     pub host: String,
     pub query_redacted: bool,
+    pub truncated: bool,
 }
 
 /// Normalizes a domain rule or host name (strips optional scheme/port/wildcard prefix,
@@ -149,21 +150,25 @@ pub fn normalize_domain_pattern(raw: &str) -> Option<String> {
     }
 }
 
-/// Canonical domain matcher: exact match or subdomain match (`jira.corp.example.com` matches
-/// `corp.example.com` and `*.corp.example.com`).
-pub fn host_matches_domain(host: &str, domain_rule: &str) -> bool {
+fn host_matches_normalized_rule(host: &str, norm_rule: &str) -> bool {
     let Some(norm_host) = normalize_domain_pattern(host) else {
-        return false;
-    };
-    let Some(norm_rule) = normalize_domain_pattern(domain_rule) else {
         return false;
     };
     if norm_host == norm_rule {
         return true;
     }
     norm_host.len() > norm_rule.len() + 1
-        && norm_host.ends_with(&norm_rule)
+        && norm_host.ends_with(norm_rule)
         && norm_host.as_bytes()[norm_host.len() - norm_rule.len() - 1] == b'.'
+}
+
+/// Canonical domain matcher: exact match or subdomain match (`jira.corp.example.com` matches
+/// `corp.example.com` and `*.corp.example.com`).
+pub fn host_matches_domain(host: &str, domain_rule: &str) -> bool {
+    let Some(norm_rule) = normalize_domain_pattern(domain_rule) else {
+        return false;
+    };
+    host_matches_normalized_rule(host, &norm_rule)
 }
 
 pub fn url_matches_any_domain(raw_url: &str, domains: &[String]) -> bool {
@@ -176,11 +181,22 @@ pub fn url_matches_any_domain(raw_url: &str, domains: &[String]) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    domains.iter().any(|rule| host_matches_domain(host, rule))
+    host_matches_any_domain(host, domains)
 }
 
 pub fn host_matches_any_domain(host: &str, domains: &[String]) -> bool {
-    domains.iter().any(|rule| host_matches_domain(host, rule))
+    if domains.is_empty() {
+        return false;
+    }
+    let Some(norm_host) = normalize_domain_pattern(host) else {
+        return false;
+    };
+    domains.iter().any(|norm_rule| {
+        norm_host == *norm_rule
+            || (norm_host.len() > norm_rule.len() + 1
+                && norm_host.ends_with(norm_rule.as_str())
+                && norm_host.as_bytes()[norm_host.len() - norm_rule.len() - 1] == b'.')
+    })
 }
 
 /// Checks whether a URL uses an allowed `http`/`https` scheme and whether its host is local/private.
@@ -363,7 +379,8 @@ fn sanitize_url_depth(raw: &str, depth: u8) -> Option<SanitizedUrl> {
     }
 
     let mut display = parsed.to_string();
-    if display.len() > MAX_URL_BYTES {
+    let truncated = display.len() > MAX_URL_BYTES;
+    if truncated {
         let end = floor_char_boundary(&display, MAX_URL_BYTES);
         display.truncate(end);
     }
@@ -373,6 +390,7 @@ fn sanitize_url_depth(raw: &str, depth: u8) -> Option<SanitizedUrl> {
         origin,
         host,
         query_redacted,
+        truncated,
     })
 }
 
@@ -444,69 +462,49 @@ pub fn scrub_text(raw: &str, max_bytes: usize) -> String {
     }
 }
 
-/// Extracts bounded ATX Markdown headings from pre-slice extracted Markdown without
-/// re-parsing HTML (skips fenced code blocks).
-pub fn extract_headings_from_markdown(markdown: &str, max_headings: usize) -> (Vec<String>, usize) {
-    let mut headings = Vec::new();
-    let mut omitted = 0usize;
-    let mut in_fence = false;
-    for line in markdown.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) {
-            let rest = &trimmed[hashes..];
-            if rest.starts_with(' ') || rest.starts_with('\t') {
-                let text = rest.trim().trim_end_matches('#').trim();
-                let clean = sanitize_collapsed_text(text, MAX_HEADING_BYTES);
-                if !clean.is_empty() {
-                    if headings.len() < max_headings {
-                        headings.push(clean);
-                    } else {
-                        omitted = omitted.saturating_add(1);
-                    }
-                }
-            }
-        }
-    }
-    (headings, omitted)
-}
-
-/// Checks whether a search `site:` filter references an excluded domain.
-fn site_filter_matches_excluded(site: Option<&str>, excluded: &[String]) -> bool {
-    let Some(raw) = site else {
-        return false;
-    };
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .any(|entry| {
-            let host = entry.split('/').next().unwrap_or(entry);
-            host_matches_any_domain(host, excluded)
-        })
-}
-
-/// Checks whether a search query contains an inline `site:<host>` targeting an excluded domain.
-fn query_inline_site_excluded(query: &str, excluded: &[String]) -> bool {
+/// Checks whether a search query or its `site`/`exclude_site` filters reference any excluded domain.
+/// Reuses canonical `policy::source` parsers so `(site:a.com OR site:b.com) x`, `Site:a.com`,
+/// and `-site:a.com` / `--exclude-site` are handled identically across search and history.
+fn search_constraints_match_excluded(
+    query: Option<&str>,
+    site: Option<&str>,
+    exclude_site: Option<&str>,
+    excluded: &[String],
+) -> bool {
     if excluded.is_empty() {
         return false;
     }
-    for tok in query.split_whitespace() {
-        let stripped = tok.trim_start_matches('-');
-        if let Some(rest) = stripped
-            .strip_prefix("site:")
-            .or_else(|| stripped.strip_prefix("SITE:"))
+    let q = query.unwrap_or("");
+    let matches_site = |entry: &str| {
+        let host = entry.split('/').next().unwrap_or(entry);
+        host_matches_any_domain(host, excluded)
+    };
+    if site.is_some_and(|s| {
+        crate::policy::normalize_sites(s)
+            .iter()
+            .any(|e| matches_site(e))
+    }) {
+        return true;
+    }
+    if exclude_site.is_some_and(|s| {
+        crate::policy::normalize_sites(s)
+            .iter()
+            .any(|e| matches_site(e))
+    }) {
+        return true;
+    }
+    if !q.is_empty() {
+        if crate::policy::site_constraints(q, None)
+            .iter()
+            .any(|e| matches_site(e))
         {
-            let host = rest.split('/').next().unwrap_or(rest);
-            if host_matches_any_domain(host, excluded) {
-                return true;
-            }
+            return true;
+        }
+        if crate::policy::exclude_site_constraints(q, None)
+            .iter()
+            .any(|e| matches_site(e))
+        {
+            return true;
         }
     }
     false
@@ -527,6 +525,46 @@ pub struct RecordBuildContext<'a> {
 fn sanitize_client(raw: Option<&str>) -> Option<String> {
     raw.map(|s| sanitize_collapsed_text(s, 64))
         .filter(|s| !s.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_record_envelope(
+    ctx: &RecordBuildContext<'_>,
+    id: String,
+    op: HistoryOp,
+    ok: bool,
+    delivery: super::model::DeliveryStatus,
+    custody: CustodyLevel,
+    timing_ms: u64,
+    cached: bool,
+    parent_id: Option<String>,
+    group_id: Option<String>,
+    batch_index: Option<usize>,
+    untrusted_content: bool,
+    payload: HistoryPayload,
+) -> HistoryRecord {
+    let mut record = HistoryRecord {
+        v: HISTORY_SCHEMA_VERSION,
+        id,
+        ts_ms: ctx.ts_ms,
+        ts: ctx.ts_ms / 1000,
+        surface: ctx.surface,
+        client: sanitize_client(ctx.client),
+        tag: ctx.tag.map(str::to_string),
+        op,
+        ok,
+        delivery,
+        custody,
+        timing_ms,
+        cached,
+        parent_id,
+        group_id,
+        batch_index,
+        untrusted_content,
+        payload,
+    };
+    enforce_line_budget(&mut record, ctx.mode.line_cap_bytes());
+    record
 }
 
 /// Builds a redacted, custody-enforced, line-budgeted `HistoryRecord` from a fetch observation.
@@ -592,14 +630,10 @@ pub fn build_fetch_record(
     let record_excerpts = ctx.config.effective_record_excerpts(ctx.mode) && !degraded;
 
     let receipt = if degraded {
+        // Explicit allowlist from Default: never carry titles, paths, queries, digests, or excerpts.
         FetchReceipt {
             request_url: req.origin,
-            request_query_redacted: false,
             final_url: final_san.map(|u| u.origin),
-            final_query_redacted: false,
-            representation_url: None,
-            representation_query_redacted: false,
-            url_hmac: None,
             status_code: obs.status_code,
             content_type: obs
                 .content_type
@@ -615,27 +649,13 @@ pub fn build_fetch_record(
             raw: obs.raw,
             staged: obs.staged,
             content_outcome: obs.content_outcome.clone(),
-            focus_outcome: None,
-            focus_section: None,
-            title: None,
-            author: None,
-            published_date: None,
-            acquired_sha256: None,
-            projected_text_sha256: None,
             extractor_version: obs.extractor_version.clone(),
             source_mode: obs.source_mode.clone(),
             raw_bytes: obs.raw_bytes,
             output_bytes: obs.output_bytes,
             truncated: obs.truncated,
-            surgical: SurgicalReceipt::default(),
-            headings: Vec::new(),
-            omitted_headings: 0,
-            headings_partial: false,
-            find_summary: Vec::new(),
-            find_checked_scope: None,
-            find_complete: None,
             error_kind: obs.error_kind.clone(),
-            evidence: None,
+            ..FetchReceipt::default()
         }
     } else {
         let hmac_source = obs.final_url.as_deref().unwrap_or(&obs.request_url);
@@ -712,6 +732,9 @@ pub fn build_fetch_record(
             Vec::new()
         };
 
+        let url_truncated = req.truncated
+            || final_san.as_ref().is_some_and(|u| u.truncated)
+            || repr_san.as_ref().is_some_and(|u| u.truncated);
         FetchReceipt {
             request_url: req.display,
             request_query_redacted: req.query_redacted,
@@ -719,6 +742,7 @@ pub fn build_fetch_record(
             final_query_redacted: final_san.as_ref().is_some_and(|u| u.query_redacted),
             representation_url: repr_san.as_ref().map(|u| u.display.clone()),
             representation_query_redacted: repr_san.as_ref().is_some_and(|u| u.query_redacted),
+            url_truncated,
             url_hmac,
             status_code: obs.status_code,
             content_type: obs
@@ -787,28 +811,21 @@ pub fn build_fetch_record(
         || receipt.author.is_some()
         || receipt.focus_section.is_some();
 
-    let mut record = HistoryRecord {
-        v: HISTORY_SCHEMA_VERSION,
-        id: mint_history_id(ctx.ts_ms),
-        ts_ms: ctx.ts_ms,
-        ts: ctx.ts_ms / 1000,
-        surface: ctx.surface,
-        client: sanitize_client(ctx.client),
-        tag: ctx.tag.map(str::to_string),
-        op: HistoryOp::Fetch,
-        ok: obs.ok,
-        delivery: obs.delivery,
-        custody: custody_level,
-        timing_ms: obs.timing_ms,
-        cached: obs.cached,
-        parent_id: obs.parent_id.clone(),
-        group_id: obs.group_id.clone(),
-        batch_index: obs.batch_index,
-        untrusted_content: untrusted,
-        payload: HistoryPayload::Fetch(Box::new(receipt)),
-    };
-    enforce_line_budget(&mut record, ctx.mode.line_cap_bytes());
-    Some(record)
+    Some(build_record_envelope(
+        ctx,
+        mint_history_id(ctx.ts_ms),
+        HistoryOp::Fetch,
+        obs.ok,
+        obs.delivery,
+        custody_level,
+        obs.timing_ms,
+        obs.cached,
+        obs.parent_id.clone(),
+        obs.group_id.clone(),
+        obs.batch_index,
+        untrusted,
+        HistoryPayload::Fetch(Box::new(receipt)),
+    ))
 }
 
 /// Builds a redacted, line-budgeted `HistoryRecord` from a search observation.
@@ -820,9 +837,12 @@ pub fn build_search_record(
         return None;
     }
     let excluded = &ctx.config.exclude_domains;
-    if site_filter_matches_excluded(obs.filters.site.as_deref(), excluded)
-        || query_inline_site_excluded(&obs.query, excluded)
-    {
+    if search_constraints_match_excluded(
+        Some(&obs.query),
+        obs.filters.site.as_deref(),
+        obs.filters.exclude_site.as_deref(),
+        excluded,
+    ) {
         return None;
     }
 
@@ -907,28 +927,21 @@ pub fn build_search_record(
         error_kind: obs.error_kind.clone(),
     };
 
-    let mut record = HistoryRecord {
-        v: HISTORY_SCHEMA_VERSION,
+    Some(build_record_envelope(
+        ctx,
         id,
-        ts_ms: ctx.ts_ms,
-        ts: ctx.ts_ms / 1000,
-        surface: ctx.surface,
-        client: sanitize_client(ctx.client),
-        tag: ctx.tag.map(str::to_string),
-        op: HistoryOp::Search,
-        ok: obs.ok,
-        delivery: obs.delivery,
-        custody: CustodyLevel::Full,
-        timing_ms: obs.timing_ms,
-        cached: obs.cached,
-        parent_id: None,
-        group_id: None,
-        batch_index: None,
-        untrusted_content: untrusted,
-        payload: HistoryPayload::Search(receipt),
-    };
-    enforce_line_budget(&mut record, ctx.mode.line_cap_bytes());
-    Some(record)
+        HistoryOp::Search,
+        obs.ok,
+        obs.delivery,
+        CustodyLevel::Full,
+        obs.timing_ms,
+        obs.cached,
+        None,
+        None,
+        None,
+        untrusted,
+        HistoryPayload::Search(receipt),
+    ))
 }
 
 /// Builds a redacted, line-budgeted `HistoryRecord` from a crawl observation.
@@ -1023,28 +1036,21 @@ pub fn build_crawl_record(
         error_kind: obs.error_kind.clone(),
     };
 
-    let mut record = HistoryRecord {
-        v: HISTORY_SCHEMA_VERSION,
-        id: mint_history_id(ctx.ts_ms),
-        ts_ms: ctx.ts_ms,
-        ts: ctx.ts_ms / 1000,
-        surface: ctx.surface,
-        client: sanitize_client(ctx.client),
-        tag: ctx.tag.map(str::to_string),
-        op: HistoryOp::Crawl,
-        ok: obs.ok,
-        delivery: obs.delivery,
-        custody: CustodyLevel::Full,
-        timing_ms: obs.timing_ms,
-        cached: false,
-        parent_id: None,
-        group_id: None,
-        batch_index: None,
-        untrusted_content: untrusted,
-        payload: HistoryPayload::Crawl(receipt),
-    };
-    enforce_line_budget(&mut record, ctx.mode.line_cap_bytes());
-    Some(record)
+    Some(build_record_envelope(
+        ctx,
+        mint_history_id(ctx.ts_ms),
+        HistoryOp::Crawl,
+        obs.ok,
+        obs.delivery,
+        CustodyLevel::Full,
+        obs.timing_ms,
+        false,
+        None,
+        None,
+        None,
+        untrusted,
+        HistoryPayload::Crawl(receipt),
+    ))
 }
 
 /// Builds a redacted, line-budgeted `HistoryRecord` from a map observation.
@@ -1125,28 +1131,21 @@ pub fn build_map_record(
         error_kind: obs.error_kind.clone(),
     };
 
-    let mut record = HistoryRecord {
-        v: HISTORY_SCHEMA_VERSION,
-        id: mint_history_id(ctx.ts_ms),
-        ts_ms: ctx.ts_ms,
-        ts: ctx.ts_ms / 1000,
-        surface: ctx.surface,
-        client: sanitize_client(ctx.client),
-        tag: ctx.tag.map(str::to_string),
-        op: HistoryOp::Map,
-        ok: obs.ok,
-        delivery: obs.delivery,
-        custody: CustodyLevel::Full,
-        timing_ms: obs.timing_ms,
-        cached: false,
-        parent_id: None,
-        group_id: None,
-        batch_index: None,
-        untrusted_content: false,
-        payload: HistoryPayload::Map(receipt),
-    };
-    enforce_line_budget(&mut record, ctx.mode.line_cap_bytes());
-    Some(record)
+    Some(build_record_envelope(
+        ctx,
+        mint_history_id(ctx.ts_ms),
+        HistoryOp::Map,
+        obs.ok,
+        obs.delivery,
+        CustodyLevel::Full,
+        obs.timing_ms,
+        false,
+        None,
+        None,
+        None,
+        false,
+        HistoryPayload::Map(receipt),
+    ))
 }
 
 /// Builds a lightweight pointer `HistoryRecord` from a direct `pleb evidence capture`.
@@ -1191,11 +1190,13 @@ pub fn build_evidence_record(
         .filter(|s| !s.is_empty());
     let untrusted = title.is_some();
 
+    let url_truncated = req.truncated || final_san.as_ref().is_some_and(|u| u.truncated);
     let receipt = EvidenceReceipt {
         request_url: req.display,
         request_query_redacted: req.query_redacted,
         final_url: final_san.as_ref().map(|u| u.display.clone()),
         final_query_redacted: final_san.as_ref().is_some_and(|u| u.query_redacted),
+        url_truncated,
         url_hmac,
         title,
         acquired_sha256: obs.acquired_sha256.clone(),
@@ -1204,32 +1205,25 @@ pub fn build_evidence_record(
         error_kind: obs.error_kind.clone(),
     };
 
-    let mut record = HistoryRecord {
-        v: HISTORY_SCHEMA_VERSION,
-        id: mint_history_id(ctx.ts_ms),
-        ts_ms: ctx.ts_ms,
-        ts: ctx.ts_ms / 1000,
-        surface: ctx.surface,
-        client: sanitize_client(ctx.client),
-        tag: ctx.tag.map(str::to_string),
-        op: HistoryOp::Evidence,
-        ok: obs.ok,
-        delivery: if obs.ok {
+    Some(build_record_envelope(
+        ctx,
+        mint_history_id(ctx.ts_ms),
+        HistoryOp::Evidence,
+        obs.ok,
+        if obs.ok {
             super::model::DeliveryStatus::Returned
         } else {
             super::model::DeliveryStatus::Failed
         },
-        custody: CustodyLevel::Full,
-        timing_ms: obs.timing_ms,
-        cached: false,
-        parent_id: None,
-        group_id: None,
-        batch_index: None,
-        untrusted_content: untrusted,
-        payload: HistoryPayload::Evidence(receipt),
-    };
-    enforce_line_budget(&mut record, ctx.mode.line_cap_bytes());
-    Some(record)
+        CustodyLevel::Full,
+        obs.timing_ms,
+        false,
+        None,
+        None,
+        None,
+        untrusted,
+        HistoryPayload::Evidence(receipt),
+    ))
 }
 
 fn serialized_line_bytes(record: &HistoryRecord) -> usize {
@@ -1238,155 +1232,166 @@ fn serialized_line_bytes(record: &HistoryRecord) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-fn truncate_string_utf8(s: &mut String, max_bytes: usize) {
+fn truncate_string_utf8(s: &mut String, max_bytes: usize) -> usize {
     if s.len() > max_bytes {
+        let before = s.len();
         let end = floor_char_boundary(s, max_bytes);
         s.truncate(end);
+        before.saturating_sub(s.len())
+    } else {
+        0
     }
 }
 
 /// Deterministic shedding order guaranteeing `serde_json::to_vec(record).len() + 1 <= max_bytes`
-/// without ever producing truncated/invalid JSON.
+/// without ever producing truncated/invalid JSON or quadratic full-record re-serialization.
 pub fn enforce_line_budget(record: &mut HistoryRecord, max_bytes: usize) {
+    let mut current = serialized_line_bytes(record);
+    if current <= max_bytes {
+        return;
+    }
+    let mut est = current;
     for _ in 0..256 {
-        if serialized_line_bytes(record) <= max_bytes {
+        let Some(saved) = shed_one_step(&mut record.payload) else {
             return;
-        }
-        if !shed_one_step(&mut record.payload) {
-            return;
+        };
+        est = est.saturating_sub(saved);
+        if est <= max_bytes {
+            current = serialized_line_bytes(record);
+            if current <= max_bytes {
+                return;
+            }
+            est = current;
         }
     }
 }
 
-fn shed_one_step(payload: &mut HistoryPayload) -> bool {
+fn shed_one_step(payload: &mut HistoryPayload) -> Option<usize> {
     match payload {
         HistoryPayload::Fetch(f) => {
-            if f.headings.pop().is_some() {
+            if let Some(h) = f.headings.pop() {
                 f.omitted_headings = f.omitted_headings.saturating_add(1);
-                return true;
+                return Some(h.len() + 3);
             }
             if !f.find_summary.is_empty() {
+                let saved: usize = f.find_summary.iter().map(|s| s.query.len() + 48).sum();
                 f.find_summary.clear();
-                return true;
+                return Some(saved);
             }
             if !f.surgical.find.is_empty()
                 || !f.surgical.sections.is_empty()
                 || f.surgical.focus.is_some()
             {
+                let saved = f.surgical.find.iter().map(|s| s.len() + 3).sum::<usize>()
+                    + f.surgical
+                        .sections
+                        .iter()
+                        .map(|s| s.len() + 3)
+                        .sum::<usize>()
+                    + f.surgical.focus.as_ref().map_or(0, |s| s.len() + 10);
                 f.surgical.find.clear();
                 f.surgical.sections.clear();
                 f.surgical.focus = None;
-                return true;
+                return Some(saved);
             }
-            let mut changed = false;
+            let mut saved = 0usize;
             if let Some(t) = f.title.as_mut() {
-                if t.len() > 96 {
-                    truncate_string_utf8(t, 96);
-                    changed = true;
-                }
+                saved += truncate_string_utf8(t, 96);
             }
-            if f.author.take().is_some() {
-                changed = true;
+            if let Some(a) = f.author.take() {
+                saved += a.len() + 12;
             }
-            if f.focus_section.take().is_some() {
-                changed = true;
+            if let Some(s) = f.focus_section.take() {
+                saved += s.len() + 18;
             }
-            if f.request_url.len() > 256 {
-                truncate_string_utf8(&mut f.request_url, 256);
-                changed = true;
+            let req_cut = truncate_string_utf8(&mut f.request_url, 256);
+            let fin_cut = f
+                .final_url
+                .as_mut()
+                .map_or(0, |u| truncate_string_utf8(u, 256));
+            let repr_cut = f
+                .representation_url
+                .as_mut()
+                .map_or(0, |u| truncate_string_utf8(u, 256));
+            if req_cut + fin_cut + repr_cut > 0 {
+                f.url_truncated = true;
+                saved += req_cut + fin_cut + repr_cut;
             }
-            if let Some(u) = f.final_url.as_mut() {
-                if u.len() > 256 {
-                    truncate_string_utf8(u, 256);
-                    changed = true;
-                }
-            }
-            if let Some(u) = f.representation_url.as_mut() {
-                if u.len() > 256 {
-                    truncate_string_utf8(u, 256);
-                    changed = true;
-                }
-            }
-            changed
+            (saved > 0).then_some(saved)
         }
         HistoryPayload::Search(s) => {
             // 1. Shed snippets and alternate URLs from lowest-ranked results first.
             for res in s.results.iter_mut().rev() {
-                if res.snippet.take().is_some() {
+                if let Some(snip) = res.snippet.take() {
                     s.omitted_snippets = s.omitted_snippets.saturating_add(1);
-                    return true;
+                    return Some(snip.len() + 14);
                 }
                 if !res.alternate_urls.is_empty() {
+                    let saved: usize = res.alternate_urls.iter().map(|u| u.len() + 3).sum();
                     res.alternate_urls.clear();
-                    return true;
+                    return Some(saved);
                 }
             }
             // 2. Pop trailing search results.
-            if s.results.pop().is_some() {
+            if let Some(res) = s.results.pop() {
                 s.omitted_results = s.omitted_results.saturating_add(1);
-                return true;
+                return Some(res.url.len() + res.title.len() + 48);
             }
-            // 3. Shed attempts / query tail as last resort.
-            if s.attempts.pop().is_some() {
-                return true;
+            // 3. Shed attempts / oversized filters / query tail as last resort.
+            if let Some(att) = s.attempts.pop() {
+                return Some(att.provider.len() + att.outcome.len() + 48);
+            }
+            let mut saved = 0usize;
+            if let Some(site) = s.filters.site.as_mut() {
+                saved += truncate_string_utf8(site, 160);
+            }
+            if let Some(ex) = s.filters.exclude_site.as_mut() {
+                saved += truncate_string_utf8(ex, 160);
             }
             if let Some(q) = s.query.as_mut() {
-                if q.len() > 160 {
-                    truncate_string_utf8(q, 160);
-                    return true;
-                }
+                saved += truncate_string_utf8(q, 160);
             }
-            false
+            (saved > 0).then_some(saved)
         }
         HistoryPayload::Crawl(c) => {
-            if c.pages.pop().is_some() {
+            if let Some(page) = c.pages.pop() {
                 c.omitted_pages = c.omitted_pages.saturating_add(1);
-                return true;
+                return Some(page.url.len() + page.title.as_ref().map_or(0, String::len) + 24);
             }
-            let mut changed = false;
-            if c.focus.take().is_some() {
-                changed = true;
+            let mut saved = 0usize;
+            if let Some(focus) = c.focus.take() {
+                saved += focus.len() + 10;
             }
-            if c.seed_url.len() > 256 {
-                truncate_string_utf8(&mut c.seed_url, 256);
-                changed = true;
-            }
-            changed
+            saved += truncate_string_utf8(&mut c.seed_url, 256);
+            (saved > 0).then_some(saved)
         }
         HistoryPayload::Map(m) => {
-            if m.urls.pop().is_some() {
+            if let Some(url) = m.urls.pop() {
                 m.omitted_urls = m.omitted_urls.saturating_add(1);
-                return true;
+                return Some(url.len() + 3);
             }
-            let mut changed = false;
-            if m.focus.take().is_some() {
-                changed = true;
+            let mut saved = 0usize;
+            if let Some(focus) = m.focus.take() {
+                saved += focus.len() + 10;
             }
-            if m.seed_url.len() > 256 {
-                truncate_string_utf8(&mut m.seed_url, 256);
-                changed = true;
-            }
-            changed
+            saved += truncate_string_utf8(&mut m.seed_url, 256);
+            (saved > 0).then_some(saved)
         }
         HistoryPayload::Evidence(e) => {
-            let mut changed = false;
+            let mut saved = 0usize;
             if let Some(t) = e.title.as_mut() {
-                if t.len() > 96 {
-                    truncate_string_utf8(t, 96);
-                    changed = true;
-                }
+                saved += truncate_string_utf8(t, 96);
             }
-            if e.request_url.len() > 256 {
-                truncate_string_utf8(&mut e.request_url, 256);
-                changed = true;
+            let req_cut = truncate_string_utf8(&mut e.request_url, 256);
+            let fin_cut = e
+                .final_url
+                .as_mut()
+                .map_or(0, |u| truncate_string_utf8(u, 256));
+            if req_cut + fin_cut > 0 {
+                e.url_truncated = true;
+                saved += req_cut + fin_cut;
             }
-            if let Some(u) = e.final_url.as_mut() {
-                if u.len() > 256 {
-                    truncate_string_utf8(u, 256);
-                    changed = true;
-                }
-            }
-            changed
+            (saved > 0).then_some(saved)
         }
     }
 }
@@ -1405,12 +1410,12 @@ pub fn record_primary_matches_domain(record: &HistoryRecord, domain: &str) -> bo
                 || f.final_url.as_deref().is_some_and(matches_url)
                 || f.representation_url.as_deref().is_some_and(matches_url)
         }
-        HistoryPayload::Search(s) => {
-            site_filter_matches_excluded(s.filters.site.as_deref(), &[domain.to_string()])
-                || s.query
-                    .as_deref()
-                    .is_some_and(|q| query_inline_site_excluded(q, &[domain.to_string()]))
-        }
+        HistoryPayload::Search(s) => search_constraints_match_excluded(
+            s.query.as_deref(),
+            s.filters.site.as_deref(),
+            s.filters.exclude_site.as_deref(),
+            &[domain.to_string()],
+        ),
         HistoryPayload::Crawl(c) => {
             matches_url(&c.seed_url) || c.seed_final_origin.as_deref().is_some_and(matches_url)
         }
@@ -1632,10 +1637,96 @@ mod tests {
     }
 
     #[test]
-    fn extract_headings_skips_code_fences_and_caps_count() {
-        let md = "# Top\n```md\n# Not A Heading\n```\n## Real Two\n### Real Three ##\n";
-        let (headings, omitted) = extract_headings_from_markdown(md, 2);
-        assert_eq!(headings, vec!["Top", "Real Two"]);
-        assert_eq!(omitted, 1);
+    fn search_exclusion_matches_parenthesized_uppercase_and_exclude_site_filters() {
+        let cfg = HistoryConfig {
+            mode: HistoryMode::Metadata,
+            exclude_domains: vec!["corp.example".into()],
+            ..HistoryConfig::default()
+        };
+        let ctx = RecordBuildContext {
+            ts_ms: 1_798_060_000_000,
+            surface: CallerSurface::Cli,
+            client: None,
+            tag: None,
+            mode: HistoryMode::Metadata,
+            config: &cfg,
+            hmac_key: &TEST_KEY,
+        };
+        for (query, site, exclude_site) in [
+            ("(site:corp.example OR site:b.com) roadmap", None, None),
+            ("Site:sub.corp.example pricing", None, None),
+            ("rust docs", None, Some("corp.example")),
+            ("-site:corp.example rust", None, None),
+        ] {
+            let obs = SearchObservation {
+                query: query.into(),
+                requested_provider: "auto".into(),
+                ok: true,
+                filters: super::super::model::SearchFiltersReceipt {
+                    site: site.map(str::to_string),
+                    exclude_site: exclude_site.map(str::to_string),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(
+                build_search_record(&ctx, &obs).is_none(),
+                "expected exclusion for query={query:?} site={site:?} exclude_site={exclude_site:?}"
+            );
+        }
+
+        // Verify delete matcher uses the same canonical rules.
+        let open_cfg = HistoryConfig {
+            mode: HistoryMode::Metadata,
+            ..HistoryConfig::default()
+        };
+        let open_ctx = RecordBuildContext {
+            config: &open_cfg,
+            ..ctx
+        };
+        let rec = build_search_record(
+            &open_ctx,
+            &SearchObservation {
+                query: "(Site:corp.example OR site:other.org) x".into(),
+                requested_provider: "auto".into(),
+                ok: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(record_primary_matches_domain(&rec, "corp.example"));
+        assert!(record_primary_matches_domain(&rec, "other.org"));
+        assert!(!record_primary_matches_domain(&rec, "unrelated.net"));
+    }
+
+    #[test]
+    fn oversized_url_sets_url_truncated_flag() {
+        let cfg = HistoryConfig {
+            mode: HistoryMode::Metadata,
+            ..HistoryConfig::default()
+        };
+        let ctx = RecordBuildContext {
+            ts_ms: 1_798_060_000_000,
+            surface: CallerSurface::Cli,
+            client: None,
+            tag: None,
+            mode: HistoryMode::Metadata,
+            config: &cfg,
+            hmac_key: &TEST_KEY,
+        };
+        let long_url = format!("https://example.org/{}", "a".repeat(MAX_URL_BYTES + 100));
+        let rec = build_fetch_record(
+            &ctx,
+            &FetchObservation {
+                request_url: long_url,
+                ok: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let HistoryPayload::Fetch(f) = rec.payload else {
+            panic!("expected fetch");
+        };
+        assert!(f.url_truncated);
     }
 }

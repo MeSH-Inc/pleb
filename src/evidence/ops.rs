@@ -11,7 +11,6 @@ use super::{
     EvidenceError, EvidenceStore, IntegrityReport, McpAccess, OriginKind, PassageUnit, SnapshotId,
     SnapshotRecord, UnitKind, DEFAULT_MAX_SNAPSHOTS, DEFAULT_MAX_TOTAL_BYTES,
 };
-use crate::arguments::Sha256Digest;
 use crate::context::RuntimeContext;
 use crate::extract;
 use crate::fetch::{
@@ -19,6 +18,7 @@ use crate::fetch::{
     PublicFetchRequest, UnsupportedContentReason,
 };
 use crate::policy::RenderMode;
+use crate::surface::Sha256Digest;
 use crate::transport::{DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES, DEFAULT_PDF_MAX_RESPONSE_BYTES};
 
 #[derive(Debug, Serialize, JsonSchema, PartialEq, Eq)]
@@ -386,10 +386,6 @@ async fn capture_public_snapshot_checked(
     let initial = initial_manifest(collection, max_collection_bytes, initial_access)?;
     if !require_existing {
         check_collection_if_present(state_dir, collection, check)?;
-    } else if required_access == McpAccess::None {
-        let store = existing_store(state_dir, collection, McpAccess::None)?;
-        let locked = store.lock_collection(collection)?;
-        check(locked.manifest())?;
     } else {
         let store = existing_store(state_dir, collection, required_access)?;
         let locked = store.lock_collection_with_access(collection, required_access)?;

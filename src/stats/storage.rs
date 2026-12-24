@@ -4,9 +4,9 @@ use anyhow::Result;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::calendar::{civil_from_days, days_from_civil};
 use crate::fs_private::{
@@ -36,13 +36,6 @@ const MAX_STORAGE_WALK_DEPTH: usize = 8;
 
 pub(crate) fn stats_dir(state_dir: &Path) -> PathBuf {
     state_dir.join(STATS_DIR_NAME)
-}
-
-pub(crate) fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 pub(crate) fn utc_day_number(epoch_secs: u64) -> i64 {
@@ -131,55 +124,40 @@ pub(crate) fn months_in_range(start_day: i64, end_day: i64) -> Vec<String> {
 
 fn open_private_append(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
+    opts.create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
     let file = opts.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = file.metadata()?;
-        let current_uid = unsafe { libc::geteuid() };
-        if !meta.is_file() || meta.uid() != current_uid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("refusing to write stats journal {}", path.display()),
-            ));
-        }
-        if meta.mode() & 0o077 != 0 {
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
+    let meta = file.metadata()?;
+    let current_uid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != current_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to write stats journal {}", path.display()),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     Ok(file)
 }
 
 fn open_private_read(path: &Path) -> std::io::Result<Option<File>> {
     let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
+    opts.read(true).custom_flags(libc::O_NOFOLLOW);
     let file = match opts.open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        let current_uid = unsafe { libc::geteuid() };
-        if !meta.is_file() || meta.uid() != current_uid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("refusing to read stats file {}", path.display()),
-            ));
-        }
+    let meta = file.metadata()?;
+    let current_uid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != current_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to read stats file {}", path.display()),
+        ));
     }
     Ok(Some(file))
 }
@@ -237,54 +215,63 @@ pub(crate) fn compact_blocking(state_dir: &Path) -> Result<bool> {
     compact_under_exclusive_lock(&dir)
 }
 
-fn read_journal_entries(journal_path: &Path) -> Result<Vec<JournalLine>> {
-    let Some(file) = open_private_read(journal_path)? else {
+fn read_jsonl_lossy<T: serde::de::DeserializeOwned>(path: &Path, label: &str) -> Result<Vec<T>> {
+    let Some(file) = open_private_read(path)? else {
         return Ok(Vec::new());
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut lines = Vec::new();
-    for raw in reader.lines() {
-        let Ok(line) = raw else {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
             break;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            crate::log::warn!("skipping non-UTF-8 stats {label} line");
+            continue;
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<JournalLine>(trimmed) {
+        match serde_json::from_str::<T>(trimmed) {
             Ok(parsed) => lines.push(parsed),
             Err(err) => {
-                crate::log::warn!("skipping malformed stats journal line: {err}");
+                crate::log::warn!("skipping malformed stats {label} line: {err}");
             }
         }
     }
     Ok(lines)
 }
 
-fn read_monthly_ledger(path: &Path, month: &str) -> MonthlyLedger {
-    let file = match open_private_read(path) {
-        Ok(Some(file)) => file,
-        Ok(None) => return MonthlyLedger::new(month.to_string()),
-        Err(err) => {
-            crate::log::warn!("failed to read stats ledger {}: {err}", path.display());
-            return MonthlyLedger::new(month.to_string());
-        }
+fn read_journal_entries(journal_path: &Path) -> Result<Vec<JournalLine>> {
+    read_jsonl_lossy(journal_path, "journal")
+}
+
+fn read_monthly_ledger(path: &Path) -> Result<Option<MonthlyLedger>> {
+    let Some(mut file) = open_private_read(path)? else {
+        return Ok(None);
     };
-    match serde_json::from_reader::<_, MonthlyLedger>(BufReader::new(file)) {
-        Ok(ledger) if ledger.schema_version == LEDGER_SCHEMA_VERSION => ledger,
-        Ok(ledger) => {
-            crate::log::warn!(
-                "ignoring stats ledger {} with unsupported schema_version {}",
-                path.display(),
-                ledger.schema_version
-            );
-            MonthlyLedger::new(month.to_string())
-        }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let ledger: MonthlyLedger = serde_json::from_slice(&bytes)?;
+    if ledger.schema_version != LEDGER_SCHEMA_VERSION {
+        anyhow::bail!(
+            "unsupported schema_version {} (supported: {LEDGER_SCHEMA_VERSION})",
+            ledger.schema_version
+        );
+    }
+    Ok(Some(ledger))
+}
+
+fn read_monthly_ledger_lossy(path: &Path, month: &str) -> MonthlyLedger {
+    match read_monthly_ledger(path) {
+        Ok(Some(ledger)) => ledger,
+        Ok(None) => MonthlyLedger::new(month.to_string()),
         Err(err) => {
-            crate::log::warn!(
-                "stats ledger {} contains corrupted JSON: {err}",
-                path.display()
-            );
+            crate::log::warn!("failed to load stats ledger {}: {err}", path.display());
             MonthlyLedger::new(month.to_string())
         }
     }
@@ -309,19 +296,35 @@ fn compact_under_exclusive_lock(dir: &Path) -> Result<bool> {
             .push((day_key, entry.e));
     }
 
+    let mut compacted_any = false;
+    let mut aborted = false;
     for (month_key, month_events) in by_month {
         let path = dir.join(format!("{month_key}.json"));
-        let mut ledger = read_monthly_ledger(&path, &month_key);
+        let mut ledger = match read_monthly_ledger(&path) {
+            Ok(Some(existing)) => existing,
+            Ok(None) => MonthlyLedger::new(month_key.clone()),
+            Err(err) => {
+                crate::log::warn!(
+                    "aborting stats compaction for {month_key} to preserve existing ledger and journal: {err}"
+                );
+                aborted = true;
+                continue;
+            }
+        };
         for (day_key, event) in month_events {
             ledger.days.entry(day_key).or_default().apply(&event);
         }
         let encoded = serde_json::to_vec(&ledger)?;
         write_private_file_atomic(&path, &encoded)?;
         cleanup_abandoned_atomic_temps(&path);
+        compacted_any = true;
     }
 
+    if aborted {
+        return Ok(false);
+    }
     remove_private_state_entry(&journal_path)?;
-    Ok(true)
+    Ok(compacted_any)
 }
 
 /// Discovers all valid `YYYY-MM` monthly rollup files in `<state_dir>/stats/`.
@@ -383,7 +386,7 @@ pub(crate) fn load_days(
     let all_months = list_month_keys(state_dir);
     let mut ledger_since: Option<String> = None;
     for month in &all_months {
-        let ledger = read_monthly_ledger(&dir.join(format!("{month}.json")), month);
+        let ledger = read_monthly_ledger_lossy(&dir.join(format!("{month}.json")), month);
         if let Some((first, _)) = ledger.days.iter().find(|(_, b)| !b.is_empty()) {
             ledger_since = Some(first.clone());
             break;
@@ -403,7 +406,7 @@ pub(crate) fn load_days(
 
     let mut days: BTreeMap<String, DailyBucket> = BTreeMap::new();
     for month in target_months {
-        let ledger = read_monthly_ledger(&dir.join(format!("{month}.json")), &month);
+        let ledger = read_monthly_ledger_lossy(&dir.join(format!("{month}.json")), &month);
         for (day_key, bucket) in ledger.days {
             if bucket.is_empty() {
                 continue;
@@ -446,33 +449,52 @@ pub(crate) fn load_days(
 }
 
 /// Reads `<state_dir>/stats/config.json` without creating any directories or files.
-/// Returns `(mode, file_present)` defaulting to `(FailureLogMode::On, false)`.
+/// Returns `(mode, file_present)` defaulting to `(FailureLogMode::On, false)` only when absent;
+/// unreadable, corrupt, or unsupported config files fail closed to `(FailureLogMode::Off, true)`.
 fn read_persisted_config(state_dir: &Path) -> (FailureLogMode, bool) {
     let path = stats_dir(state_dir).join(CONFIG_FILE_NAME);
-    let file = match open_private_read(&path) {
+    let mut file = match open_private_read(&path) {
         Ok(Some(file)) => file,
         Ok(None) => return (FailureLogMode::On, false),
-        Err(err) => {
-            crate::log::debug!("stats config read skipped ({}): {err}", path.display());
-            return (FailureLogMode::On, false);
-        }
-    };
-    match serde_json::from_reader::<_, StatsConfig>(BufReader::new(file)) {
-        Ok(cfg) if cfg.schema_version == STATS_CONFIG_SCHEMA_VERSION => (cfg.failure_log, true),
-        Ok(cfg) => {
+        Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
             crate::log::debug!(
-                "ignoring stats config {} with unsupported schema_version {}",
-                path.display(),
-                cfg.schema_version
-            );
-            (FailureLogMode::On, false)
-        }
-        Err(err) => {
-            crate::log::debug!(
-                "stats config {} contains corrupted JSON: {err}",
+                "stats failure log disabled (fail-closed): non-directory path {}: {err}",
                 path.display()
             );
-            (FailureLogMode::On, false)
+            return (FailureLogMode::Off, true);
+        }
+        Err(err) => {
+            crate::log::warn!(
+                "stats failure log disabled (fail-closed): failed to read {}: {err}",
+                path.display()
+            );
+            return (FailureLogMode::Off, true);
+        }
+    };
+    let mut bytes = Vec::new();
+    if let Err(err) = file.read_to_end(&mut bytes) {
+        crate::log::warn!(
+            "stats failure log disabled (fail-closed): failed to read {}: {err}",
+            path.display()
+        );
+        return (FailureLogMode::Off, true);
+    }
+    match serde_json::from_slice::<StatsConfig>(&bytes) {
+        Ok(cfg) if cfg.schema_version == STATS_CONFIG_SCHEMA_VERSION => (cfg.failure_log, true),
+        Ok(cfg) => {
+            crate::log::warn!(
+                "stats failure log disabled (fail-closed): unsupported schema_version {} in {}",
+                cfg.schema_version,
+                path.display()
+            );
+            (FailureLogMode::Off, true)
+        }
+        Err(err) => {
+            crate::log::warn!(
+                "stats failure log disabled (fail-closed): corrupt config {}: {err}",
+                path.display()
+            );
+            (FailureLogMode::Off, true)
         }
     }
 }
@@ -534,27 +556,7 @@ pub fn set_failure_log_mode(
 }
 
 fn read_failure_entries(path: &Path) -> Result<Vec<FailureEntry>> {
-    let Some(file) = open_private_read(path)? else {
-        return Ok(Vec::new());
-    };
-    let reader = BufReader::new(file);
-    let mut entries = Vec::new();
-    for raw in reader.lines() {
-        let Ok(line) = raw else {
-            break;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<FailureEntry>(trimmed) {
-            Ok(parsed) => entries.push(parsed),
-            Err(err) => {
-                crate::log::warn!("skipping malformed stats failure line: {err}");
-            }
-        }
-    }
-    Ok(entries)
+    read_jsonl_lossy(path, "failure")
 }
 
 fn rewrite_failure_entries(dir: &Path, entries: &[FailureEntry]) -> Result<()> {
@@ -878,18 +880,10 @@ pub struct StorageFootprint {
 }
 
 fn allocated_file_bytes(meta: &std::fs::Metadata) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // Clamp logical length to physical 512-byte blocks so sparse Chromium cache files
-        // report actual disk usage rather than hundreds of GiB of virtual holes, while keeping
-        // exact byte counts for small regular files.
-        meta.len().min(meta.blocks().saturating_mul(512))
-    }
-    #[cfg(not(unix))]
-    {
-        meta.len()
-    }
+    // Clamp logical length to physical 512-byte blocks so sparse Chromium cache files
+    // report actual disk usage rather than hundreds of GiB of virtual holes, while keeping
+    // exact byte counts for small regular files.
+    meta.len().min(meta.blocks().saturating_mul(512))
 }
 
 fn dir_size_bounded_portable(root: &Path, depth: usize) -> u64 {
@@ -1256,6 +1250,85 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
         history_files,
         other_bytes,
         total_bytes,
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(9100);
+
+    fn temp_state(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(format!(
+            "/tmp/pleb-t-{}-stats-{tag}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure_private_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn compaction_aborts_and_preserves_ledger_and_journal_on_corrupt_or_future_ledger() {
+        let state = temp_state("abort-compact");
+        let dir = stats_dir(&state);
+        ensure_private_dir(&dir).unwrap();
+        let ts = days_from_civil(2026, 12, 16) as u64 * 86_400 + 3600;
+        let event = StatsEvent::Evidence {
+            surface: crate::surface::CallerSurface::Cli,
+            op: super::super::model::EvidenceOpKind::Capture,
+            ok: true,
+        };
+        append_event_at(&state, event, ts).unwrap();
+        let journal_path = dir.join(JOURNAL_FILE_NAME);
+        let ledger_path = dir.join("2026-12.json");
+
+        // 1. Future schema version: compaction must abort and leave BOTH files intact!
+        let future_bytes = br#"{"schema_version":99,"month":"2026-12","days":{}}"#;
+        write_private_file_atomic(&ledger_path, future_bytes).unwrap();
+        assert!(!compact_under_exclusive_lock(&dir).unwrap());
+        assert_eq!(std::fs::read(&ledger_path).unwrap(), future_bytes);
+        assert!(journal_path.exists());
+
+        // 2. Corrupt JSON ledger: compaction must abort and leave BOTH files intact!
+        let corrupt_bytes = b"{not-valid-json";
+        write_private_file_atomic(&ledger_path, corrupt_bytes).unwrap();
+        assert!(!compact_under_exclusive_lock(&dir).unwrap());
+        assert_eq!(std::fs::read(&ledger_path).unwrap(), corrupt_bytes);
+        assert!(journal_path.exists());
+
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn corrupt_or_unsupported_stats_config_fails_closed_to_off() {
+        let state = temp_state("cfg-failclosed");
+        // Missing config defaults to On.
+        let missing = resolve_stats_config(&state);
+        assert_eq!(missing.failure_log, FailureLogMode::On);
+        assert_eq!(missing.source, FailureLogConfigSource::Default);
+
+        let dir = stats_dir(&state);
+        ensure_private_dir(&dir).unwrap();
+        let cfg_path = dir.join(CONFIG_FILE_NAME);
+
+        // Corrupt JSON fails closed to Off.
+        write_private_file_atomic(&cfg_path, b"{broken").unwrap();
+        let corrupt = resolve_stats_config(&state);
+        assert_eq!(corrupt.failure_log, FailureLogMode::Off);
+        assert_eq!(corrupt.persisted_failure_log, FailureLogMode::Off);
+
+        // Unsupported schema_version fails closed to Off.
+        write_private_file_atomic(&cfg_path, br#"{"schema_version":99,"failure_log":"on"}"#)
+            .unwrap();
+        let future = resolve_stats_config(&state);
+        assert_eq!(future.failure_log, FailureLogMode::Off);
+        assert_eq!(future.persisted_failure_log, FailureLogMode::Off);
+
+        let _ = std::fs::remove_dir_all(&state);
     }
 }
 

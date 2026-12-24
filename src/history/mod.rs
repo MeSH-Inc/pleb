@@ -13,8 +13,6 @@ pub mod storage;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
-
 use crate::surface::CallerSurface;
 
 pub use format::{
@@ -43,49 +41,21 @@ pub use query::{
     show_history, show_history_at, timeline_history, timeline_history_at, HistoryListOutput,
     HistoryQueryFilter, HistorySearchOutput, HistoryShowOutput, HistoryTimelineOutput,
 };
-pub use redact::{extract_headings_from_markdown, normalize_domain_pattern, sanitize_url};
+pub use redact::{normalize_domain_pattern, sanitize_url};
 pub use storage::{
-    clear_history, compute_storage_footprint as storage_footprint, delete_by_domain, delete_by_ids,
-    has_stored_history, history_config_path, history_dir, now_epoch_ms, prune_history_before,
-    resolve_history_config, resolve_history_config_with_env, update_history_config, ClearOutcome,
-    DeleteOutcome, HistoryConfigUpdate, PruneOutcome, HISTORY_DIR_NAME,
+    capture_history_generation, clear_history, compute_storage_footprint as storage_footprint,
+    delete_by_domain, delete_by_ids, has_stored_history, history_config_path, history_dir,
+    now_epoch_ms, prune_history_before, resolve_history_config, resolve_history_config_with_env,
+    update_history_config, ClearOutcome, DeleteOutcome, HistoryConfigUpdate, PruneOutcome,
+    HISTORY_DIR_NAME,
 };
-
-/// Internal persistence abstraction so `1.1` segmented JSONL can evolve or gain
-/// derived indexes in `1.2+` without breaking callers or CLI contracts.
-pub trait HistoryStore: Send + Sync {
-    fn append(&self, record: &HistoryRecord, expected_generation: u64) -> Result<bool>;
-    fn health(&self) -> Result<HistoryHealth>;
-}
-
-/// Default `1.1` size-bounded segmented JSONL implementation of [`HistoryStore`].
-#[derive(Debug, Clone)]
-pub struct SegmentedHistoryStore {
-    state_dir: PathBuf,
-    config: HistoryConfig,
-}
-
-impl SegmentedHistoryStore {
-    pub fn new(state_dir: PathBuf, config: HistoryConfig) -> Self {
-        Self { state_dir, config }
-    }
-}
-
-impl HistoryStore for SegmentedHistoryStore {
-    fn append(&self, record: &HistoryRecord, expected_generation: u64) -> Result<bool> {
-        storage::append_record_bounded(&self.state_dir, record, expected_generation, &self.config)
-    }
-
-    fn health(&self) -> Result<HistoryHealth> {
-        Ok(storage::resolve_history_config(&self.state_dir).health)
-    }
-}
 
 /// Authorization-gated, disabled-by-default recorder handle.
 ///
 /// Constructed only when history is explicitly enabled AND the invocation is
 /// neither authenticated (`--storage-state` / `--cookie-header`) nor opted out
-/// (`--no-history`).
+/// (`--no-history`). Hot-path appends open, lock, read config/meta/key, build,
+/// and append in a single locked operation.
 #[derive(Clone, Debug)]
 pub struct HistoryRecorder {
     inner: Option<ActiveHistoryRecorder>,
@@ -98,9 +68,7 @@ struct ActiveHistoryRecorder {
     client: Option<String>,
     tag: Option<String>,
     mode: HistoryMode,
-    config: HistoryConfig,
-    hmac_key: [u8; 32],
-    generation: u64,
+    expected_generation: Option<u64>,
 }
 
 impl HistoryRecorder {
@@ -109,15 +77,33 @@ impl HistoryRecorder {
         Self { inner: None }
     }
 
-    /// Initializes an active recorder ONLY when authorized (`!is_authenticated && !no_history`)
-    /// and effective mode is enabled (`metadata` or `rich`). Fails closed to `disabled()` on
-    /// any invalid config, env error, or lock contention.
+    /// Initializes an active recorder handle ONLY when authorized (`!is_authenticated && !no_history`)
+    /// and effective mode is enabled (`metadata` or `rich`). Performs only a read-only config probe;
+    /// actual directory/lock/meta/key work happens once inside the single locked append.
     pub fn open_authorized(
         state_dir: &Path,
         is_authenticated: bool,
         no_history: bool,
         surface: CallerSurface,
         client: Option<String>,
+    ) -> Self {
+        Self::open_authorized_with_generation(
+            state_dir,
+            is_authenticated,
+            no_history,
+            surface,
+            client,
+            None,
+        )
+    }
+
+    pub fn open_authorized_with_generation(
+        state_dir: &Path,
+        is_authenticated: bool,
+        no_history: bool,
+        surface: CallerSurface,
+        client: Option<String>,
+        expected_generation: Option<u64>,
     ) -> Self {
         if is_authenticated || no_history {
             return Self::disabled();
@@ -129,12 +115,8 @@ impl HistoryRecorder {
         if !resolved.mode.is_enabled() {
             return Self::disabled();
         }
-        let Ok(Some((generation, hmac_key, cfg))) =
-            storage::prepare_active_recorder_state(state_dir)
-        else {
-            storage::bump_dropped_records(state_dir);
-            return Self::disabled();
-        };
+        let expected_generation = expected_generation
+            .or_else(|| (resolved.health.generation != 0).then_some(resolved.health.generation));
         Self {
             inner: Some(ActiveHistoryRecorder {
                 state_dir: state_dir.to_path_buf(),
@@ -142,9 +124,7 @@ impl HistoryRecorder {
                 client,
                 tag: resolved.active_tag,
                 mode: resolved.mode,
-                config: cfg,
-                hmac_key,
-                generation,
+                expected_generation,
             }),
         }
     }
@@ -153,118 +133,56 @@ impl HistoryRecorder {
         self.inner.is_some()
     }
 
-    pub fn mode(&self) -> HistoryMode {
-        self.inner.as_ref().map_or(HistoryMode::Off, |r| r.mode)
-    }
-
-    pub fn records_excerpts(&self) -> bool {
-        self.inner
-            .as_ref()
-            .is_some_and(|r| r.config.effective_record_excerpts(r.mode))
-    }
-
-    pub fn state_dir(&self) -> Option<&Path> {
-        self.inner.as_ref().map(|r| r.state_dir.as_path())
-    }
-
-    pub fn surface(&self) -> Option<CallerSurface> {
-        self.inner.as_ref().map(|r| r.surface)
-    }
-
-    pub fn client(&self) -> Option<&str> {
-        self.inner.as_ref().and_then(|r| r.client.as_deref())
-    }
-
-    pub fn tag(&self) -> Option<&str> {
-        self.inner.as_ref().and_then(|r| r.tag.as_deref())
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.inner.as_ref().map_or(0, |r| r.generation)
-    }
-
     /// Best-effort bounded append of a fetch observation; returns the minted receipt ID if recorded.
     pub fn record_fetch(&self, obs: &FetchObservation) -> Option<String> {
-        let active = self.inner.as_ref()?;
-        let ts_ms = storage::now_epoch_ms();
-        let ctx = active.build_ctx(ts_ms);
-        let rec = redact::build_fetch_record(&ctx, obs)?;
-        let id = rec.id.clone();
-        active.commit(&rec).then_some(id)
+        self.record(|ctx| redact::build_fetch_record(ctx, obs))
     }
 
     /// Best-effort bounded append of a search observation; returns the minted receipt ID if recorded.
     pub fn record_search(&self, obs: &SearchObservation) -> Option<String> {
-        let active = self.inner.as_ref()?;
-        let ts_ms = storage::now_epoch_ms();
-        let ctx = active.build_ctx(ts_ms);
-        let rec = redact::build_search_record(&ctx, obs)?;
-        let id = rec.id.clone();
-        active.commit(&rec).then_some(id)
+        self.record(|ctx| redact::build_search_record(ctx, obs))
     }
 
     /// Best-effort bounded append of a crawl observation.
     pub fn record_crawl(&self, obs: &CrawlObservation) -> Option<String> {
-        let active = self.inner.as_ref()?;
-        let ts_ms = storage::now_epoch_ms();
-        let ctx = active.build_ctx(ts_ms);
-        let rec = redact::build_crawl_record(&ctx, obs)?;
-        let id = rec.id.clone();
-        active.commit(&rec).then_some(id)
+        self.record(|ctx| redact::build_crawl_record(ctx, obs))
     }
 
     /// Best-effort bounded append of a map observation.
     pub fn record_map(&self, obs: &MapObservation) -> Option<String> {
-        let active = self.inner.as_ref()?;
-        let ts_ms = storage::now_epoch_ms();
-        let ctx = active.build_ctx(ts_ms);
-        let rec = redact::build_map_record(&ctx, obs)?;
-        let id = rec.id.clone();
-        active.commit(&rec).then_some(id)
+        self.record(|ctx| redact::build_map_record(ctx, obs))
     }
 
     /// Best-effort bounded append of a direct `pleb evidence capture` pointer receipt.
     pub fn record_evidence_capture(&self, obs: &EvidenceCaptureObservation) -> Option<String> {
+        self.record(|ctx| redact::build_evidence_record(ctx, obs))
+    }
+
+    fn record<F>(&self, build: F) -> Option<String>
+    where
+        F: FnOnce(&redact::RecordBuildContext<'_>) -> Option<HistoryRecord>,
+    {
         let active = self.inner.as_ref()?;
-        let ts_ms = storage::now_epoch_ms();
-        let ctx = active.build_ctx(ts_ms);
-        let rec = redact::build_evidence_record(&ctx, obs)?;
-        let id = rec.id.clone();
-        active.commit(&rec).then_some(id)
-    }
-}
-
-impl ActiveHistoryRecorder {
-    fn build_ctx(&self, ts_ms: u64) -> redact::RecordBuildContext<'_> {
-        redact::RecordBuildContext {
-            ts_ms,
-            surface: self.surface,
-            client: self.client.as_deref(),
-            tag: self.tag.as_deref(),
-            mode: self.mode,
-            config: &self.config,
-            hmac_key: &self.hmac_key,
-        }
-    }
-
-    fn commit(&self, record: &HistoryRecord) -> bool {
-        let store = SegmentedHistoryStore::new(self.state_dir.clone(), self.config.clone());
-        match store.append(record, self.generation) {
-            Ok(true) => true,
-            Ok(false) => {
-                // Either concurrent `clear` advanced generation or bounded lock timed out.
-                if let Ok(health) = store.health() {
-                    if health.generation == self.generation {
-                        storage::bump_dropped_records(&self.state_dir);
-                    }
-                }
-                false
-            }
-            Err(err) => {
-                crate::log::debug!("history write skipped: {err}");
-                storage::bump_dropped_records(&self.state_dir);
-                false
-            }
+        match storage::record_with_lock(
+            &active.state_dir,
+            active.expected_generation,
+            |config, hmac_key, ts_ms| {
+                let ctx = redact::RecordBuildContext {
+                    ts_ms,
+                    surface: active.surface,
+                    client: active.client.as_deref(),
+                    tag: active.tag.as_deref(),
+                    mode: active.mode,
+                    config,
+                    hmac_key,
+                };
+                build(&ctx)
+            },
+        ) {
+            storage::RecordAttempt::Recorded(id) => Some(id),
+            storage::RecordAttempt::Skipped
+            | storage::RecordAttempt::Dropped
+            | storage::RecordAttempt::StaleGeneration => None,
         }
     }
 }

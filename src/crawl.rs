@@ -524,25 +524,23 @@ pub async fn crawl(
     options: CrawlOptions,
 ) -> Result<CrawlResult> {
     let start = Instant::now();
+    let hist_gen = ctx.capture_history_generation();
     let hist_focus = options.focus.clone();
     let hist_depth = options.max_depth as usize;
     let hist_max_pages = options.max_pages as usize;
     let result = crawl_inner(ctx, start_url, options, start).await;
     match &result {
         Ok(res) => {
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::Crawl {
-                    surface: ctx.config.caller_surface,
-                    ok: true,
-                    pages_crawled: res.pages.len() as u64,
-                    pages_failed: res.failed_pages.len() as u64,
-                    urls_discovered: res.urls_discovered as u64,
-                    sitemaps_fetched: res.sitemaps_fetched as u64,
-                    output_bytes: res.output_bytes as u64,
-                    timing_ms: res.timing_ms,
-                },
-            );
+            ctx.record_stats(crate::stats::StatsEvent::Crawl {
+                surface: ctx.config.caller_surface,
+                ok: true,
+                pages_crawled: res.pages.len() as u64,
+                pages_failed: res.failed_pages.len() as u64,
+                urls_discovered: res.urls_discovered as u64,
+                sitemaps_fetched: res.sitemaps_fetched as u64,
+                output_bytes: res.output_bytes as u64,
+                timing_ms: res.timing_ms,
+            });
             if ctx.history_recording_allowed() {
                 let alias_hosts: Vec<String> = res
                     .pages
@@ -579,27 +577,25 @@ pub async fn crawl(
                     alias_hosts,
                     error_kind: None,
                 };
-                ctx.record_history_async(move |rec| rec.record_crawl(&obs))
-                    .await;
+                ctx.record_history_with_generation_async(hist_gen, move |rec| {
+                    rec.record_crawl(&obs)
+                })
+                .await;
             }
         }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::Crawl {
-                    surface: ctx.config.caller_surface,
-                    ok: false,
-                    pages_crawled: 0,
-                    pages_failed: 0,
-                    urls_discovered: 0,
-                    sitemaps_fetched: 0,
-                    output_bytes: 0,
-                    timing_ms,
-                },
-            );
-            crate::stats::record_traversal_failure_for_context(
-                ctx,
+            ctx.record_stats(crate::stats::StatsEvent::Crawl {
+                surface: ctx.config.caller_surface,
+                ok: false,
+                pages_crawled: 0,
+                pages_failed: 0,
+                urls_discovered: 0,
+                sitemaps_fetched: 0,
+                output_bytes: 0,
+                timing_ms,
+            });
+            ctx.record_traversal_failure(
                 crate::stats::FailureOp::Crawl,
                 start_url,
                 "crawl_error",
@@ -618,8 +614,10 @@ pub async fn crawl(
                     error_kind: Some("crawl_error".to_string()),
                     ..Default::default()
                 };
-                ctx.record_history_async(move |rec| rec.record_crawl(&obs))
-                    .await;
+                ctx.record_history_with_generation_async(hist_gen, move |rec| {
+                    rec.record_crawl(&obs)
+                })
+                .await;
             }
         }
     }
@@ -1424,21 +1422,19 @@ pub struct MapResult {
 
 pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> Result<MapResult> {
     let start = Instant::now();
+    let hist_gen = ctx.capture_history_generation();
     let hist_focus = options.focus.clone();
     let result = map_inner(ctx, start_url, options, start).await;
     match &result {
         Ok(res) => {
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::Map {
-                    surface: ctx.config.caller_surface,
-                    ok: true,
-                    urls_found: res.urls.len() as u64,
-                    from_sitemap: res.from_sitemap as u64,
-                    pages_attempted: res.pages_attempted as u64,
-                    timing_ms: res.timing_ms,
-                },
-            );
+            ctx.record_stats(crate::stats::StatsEvent::Map {
+                surface: ctx.config.caller_surface,
+                ok: true,
+                urls_found: res.urls.len() as u64,
+                from_sitemap: res.from_sitemap as u64,
+                pages_attempted: res.pages_attempted as u64,
+                timing_ms: res.timing_ms,
+            });
             if ctx.history_recording_allowed() {
                 let obs = crate::history::MapObservation {
                     seed_url: start_url.to_string(),
@@ -1455,25 +1451,21 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                     alias_hosts: Vec::new(),
                     error_kind: None,
                 };
-                ctx.record_history_async(move |rec| rec.record_map(&obs))
+                ctx.record_history_with_generation_async(hist_gen, move |rec| rec.record_map(&obs))
                     .await;
             }
         }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::Map {
-                    surface: ctx.config.caller_surface,
-                    ok: false,
-                    urls_found: 0,
-                    from_sitemap: 0,
-                    pages_attempted: 0,
-                    timing_ms,
-                },
-            );
-            crate::stats::record_traversal_failure_for_context(
-                ctx,
+            ctx.record_stats(crate::stats::StatsEvent::Map {
+                surface: ctx.config.caller_surface,
+                ok: false,
+                urls_found: 0,
+                from_sitemap: 0,
+                pages_attempted: 0,
+                timing_ms,
+            });
+            ctx.record_traversal_failure(
                 crate::stats::FailureOp::Map,
                 start_url,
                 "map_error",
@@ -1490,7 +1482,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                     error_kind: Some("map_error".to_string()),
                     ..Default::default()
                 };
-                ctx.record_history_async(move |rec| rec.record_map(&obs))
+                ctx.record_history_with_generation_async(hist_gen, move |rec| rec.record_map(&obs))
                     .await;
             }
         }

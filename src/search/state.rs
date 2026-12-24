@@ -110,14 +110,9 @@ pub(crate) fn now_epoch_ms() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
-pub(crate) fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-pub use crate::calendar::{civil_from_days, days_from_civil, format_rfc3339_utc};
+pub use crate::calendar::{
+    civil_from_days, days_from_civil, format_rfc3339_utc, now_unix_secs as now_epoch_secs,
+};
 
 pub(crate) fn utc_month_key(epoch_secs: u64) -> String {
     let (year, month, _) = civil_from_days((epoch_secs / 86_400) as i64);

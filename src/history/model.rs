@@ -203,7 +203,6 @@ pub struct EffectiveHistoryConfig {
 pub struct HistoryStorageFootprint {
     pub bytes: u64,
     pub segment_files: usize,
-    pub total_files: usize,
 }
 
 /// Top-level operation category recorded in history.
@@ -370,7 +369,7 @@ pub struct FindQuerySummary {
 }
 
 /// Fetch-specific receipt payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FetchReceipt {
     pub request_url: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -383,6 +382,8 @@ pub struct FetchReceipt {
     pub representation_url: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub representation_query_redacted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub url_truncated: bool,
     /// Locally keyed HMAC-SHA256 hex digest of the canonical unredacted final (or request) URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url_hmac: Option<String>,
@@ -609,6 +610,8 @@ pub struct EvidenceReceipt {
     pub final_url: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub final_query_redacted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub url_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url_hmac: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

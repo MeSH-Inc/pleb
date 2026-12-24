@@ -5,7 +5,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::search::state::{civil_from_days, days_from_civil};
+use crate::calendar::{civil_from_days, days_from_civil, now_unix_secs};
 use crate::search::{self, BudgetStatus};
 
 use super::model::{
@@ -15,8 +15,8 @@ use super::model::{
 };
 use super::storage::{
     compute_storage_footprint, format_utc_date, format_utc_month, last_day_of_month, load_days,
-    load_failures, now_epoch_secs, parse_date_key, parse_month_key, resolve_stats_config,
-    utc_day_number, StorageFootprint, FAILURE_LOG_ENV,
+    load_failures, parse_date_key, parse_month_key, resolve_stats_config, utc_day_number,
+    StorageFootprint, FAILURE_LOG_ENV,
 };
 
 /// Section selector for `pleb stats --section`.
@@ -269,7 +269,7 @@ fn tokens_saved(raw_bytes: u64, output_bytes: u64) -> u64 {
 
 /// Queries `<state_dir>/stats/` at the current wall-clock time.
 pub fn query_stats(state_dir: &Path, query: &StatsQuery) -> Result<StatsReport> {
-    query_stats_at(state_dir, query, now_epoch_secs())
+    query_stats_at(state_dir, query, now_unix_secs())
 }
 
 /// Deterministic variant of [`query_stats`] accepting an explicit UTC timestamp (for tests).

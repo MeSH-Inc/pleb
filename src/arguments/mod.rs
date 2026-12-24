@@ -29,8 +29,7 @@ pub use reference::{reference_table, ReferenceTable};
 
 /// Pattern accepted for HTTP(S) URL parameters before full URL parsing.
 pub const HTTP_URL_PATTERN: &str = r"^\s*[Hh][Tt][Tt][Pp][Ss]?:\s*\S";
-/// Pattern of a SHA-256 digest parameter.
-pub const SHA256_PATTERN: &str = "^[0-9a-fA-F]{64}$";
+pub use crate::surface::{Sha256Digest, SHA256_PATTERN};
 
 /// Search result count.
 pub type SearchLimit = Bounded<1, 20, 5>;
@@ -1274,59 +1273,6 @@ impl JsonSchema for HttpUrl {
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"type": "string", "minLength": 1, "pattern": HTTP_URL_PATTERN})
-    }
-}
-
-/// SHA-256 digest written as 64 hexadecimal digits, normalized to lowercase.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
-#[serde(transparent)]
-pub struct Sha256Digest(String);
-
-impl std::ops::Deref for Sha256Digest {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl FromStr for Sha256Digest {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("expected a SHA-256 digest of exactly 64 hexadecimal digits".to_owned());
-        }
-        Ok(Self(text.to_ascii_lowercase()))
-    }
-}
-
-impl fmt::Display for Sha256Digest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl<'de> Deserialize<'de> for Sha256Digest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        text.parse().map_err(de::Error::custom)
-    }
-}
-
-impl JsonSchema for Sha256Digest {
-    fn schema_name() -> Cow<'static, str> {
-        "Sha256Digest".into()
-    }
-
-    fn inline_schema() -> bool {
-        true
-    }
-
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({
-            "type": "string", "minLength": 64, "maxLength": 64, "pattern": SHA256_PATTERN
-        })
     }
 }
 

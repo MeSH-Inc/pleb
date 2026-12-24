@@ -627,3 +627,60 @@ fn retention_filters_expired_records_even_when_mode_is_off_and_low_water_cap_evi
     assert_eq!(listed.records.len(), 1);
     assert_eq!(listed.records[0].id, new_rec.id);
 }
+
+#[test]
+fn promote_refuses_truncated_url_receipt() {
+    use pleb::history::{
+        now_epoch_ms, redact::build_fetch_record, storage::append_record_blocking,
+        update_history_config, FetchObservation, HistoryConfig, HistoryConfigUpdate, HistoryMode,
+    };
+    use pleb::surface::CallerSurface;
+
+    let state = common::TempStateDir::new();
+    update_history_config(
+        state.path(),
+        HistoryConfigUpdate {
+            mode: Some(HistoryMode::Metadata),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cfg = HistoryConfig {
+        mode: HistoryMode::Metadata,
+        ..HistoryConfig::default()
+    };
+    let key = [0x22u8; 32];
+    let ctx = pleb::history::redact::RecordBuildContext {
+        ts_ms: now_epoch_ms(),
+        surface: CallerSurface::Cli,
+        client: None,
+        tag: None,
+        mode: HistoryMode::Metadata,
+        config: &cfg,
+        hmac_key: &key,
+    };
+    let long_url = format!("https://example.org/{}", "a".repeat(2000));
+    let rec = build_fetch_record(
+        &ctx,
+        &FetchObservation {
+            request_url: long_url,
+            ok: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(append_record_blocking(state.path(), &rec, 0, &cfg).unwrap());
+
+    let out = run_pleb(
+        state.path(),
+        &["--json", "history", "promote", &rec.id, "audit"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(6));
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["kind"], json!("invalid_input"));
+    assert!(
+        err["error"].as_str().unwrap_or("").contains("truncated"),
+        "expected truncated URL error, got: {err}"
+    );
+}

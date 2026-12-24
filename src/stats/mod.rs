@@ -11,8 +11,9 @@ pub mod storage;
 
 use std::path::Path;
 
-use crate::context::{CallerSurface, RuntimeContext};
+use crate::calendar::now_unix_secs;
 use crate::fetch::{ContentOutcome, FetchError};
+use crate::surface::CallerSurface;
 use crate::transport::{transport_error_kind, TransportErrorKind};
 
 pub use model::{
@@ -37,16 +38,7 @@ pub use storage::{
 /// Best-effort append of one usage event to `<state_dir>/stats/journal.jsonl`.
 /// Never panics and never returns an error to callers.
 pub fn record_event(state_dir: &Path, event: StatsEvent) {
-    record_event_at(state_dir, event, storage::now_epoch_secs());
-}
-
-/// Best-effort append using a `RuntimeContext`; skips recording for authenticated sessions
-/// so `--storage-state` / `--cookie-header` runs never touch `<state_dir>`.
-pub fn record_for_context(ctx: &RuntimeContext, event: StatsEvent) {
-    if ctx.is_authenticated() {
-        return;
-    }
-    record_event(&ctx.config.state_dir, event);
+    record_event_at(state_dir, event, now_unix_secs());
 }
 
 /// Deterministic append at `epoch_secs` (used by tests and internal helpers).
@@ -303,74 +295,78 @@ pub fn record_failure_entry(state_dir: &Path, entry: FailureEntry) {
     }
 }
 
-/// Best-effort redacted fetch failure log write; strictly skipped for authenticated contexts
-/// and when `failure_log == off`.
-pub(crate) fn record_fetch_failure_for_context(
-    ctx: &RuntimeContext,
+fn record_failure_if_enabled(
+    state_dir: &Path,
+    surface: CallerSurface,
+    op: FailureOp,
+    build: impl FnOnce(FailureLogMode) -> FailureEntry,
+) {
+    let cfg = storage::resolve_stats_config(state_dir);
+    if cfg.failure_log == FailureLogMode::Off {
+        return;
+    }
+    let mut entry = build(cfg.failure_log);
+    entry.ts = now_unix_secs();
+    entry.surface = surface;
+    entry.op = op;
+    record_failure_entry(state_dir, entry);
+}
+
+/// Best-effort redacted fetch failure log write; strictly skipped when `failure_log == off`.
+pub(crate) fn record_fetch_failure(
+    state_dir: &Path,
+    surface: CallerSurface,
     err: &FetchError,
     requested_url: Option<&str>,
     strategy: Option<&str>,
     escalated: bool,
     timing_ms: u64,
 ) {
-    if ctx.is_authenticated() {
-        return;
-    }
-    let cfg = storage::resolve_stats_config(&ctx.config.state_dir);
-    if cfg.failure_log == FailureLogMode::Off {
-        return;
-    }
-    let target = fetch_error_target_url(err, requested_url)
-        .and_then(|raw| sanitize_failure_target(raw, cfg.failure_log));
-    let entry = FailureEntry {
-        ts: storage::now_epoch_secs(),
-        surface: ctx.config.caller_surface,
+    record_failure_if_enabled(state_dir, surface, FailureOp::Fetch, |mode| FailureEntry {
+        ts: 0,
+        surface,
         op: FailureOp::Fetch,
         kind: fetch_error_kind(err).to_string(),
         status: fetch_error_status(err),
         strategy: strategy.map(str::to_string),
         escalated,
         timing_ms,
-        target,
-        detail: fetch_error_detail(err, cfg.failure_log),
-    };
-    record_failure_entry(&ctx.config.state_dir, entry);
+        target: fetch_error_target_url(err, requested_url)
+            .and_then(|raw| sanitize_failure_target(raw, mode)),
+        detail: fetch_error_detail(err, mode),
+    });
 }
 
 /// Best-effort redacted search provider failure log write; never records search queries or raw upstream bodies.
-pub(crate) fn record_search_failure_for_context(
-    ctx: &RuntimeContext,
+pub(crate) fn record_search_failure(
+    state_dir: &Path,
+    surface: CallerSurface,
     provider: &str,
     status: Option<u16>,
     timing_ms: u64,
 ) {
-    if ctx.is_authenticated() {
-        return;
-    }
-    let cfg = storage::resolve_stats_config(&ctx.config.state_dir);
-    if cfg.failure_log == FailureLogMode::Off {
-        return;
-    }
-    let kind = provider_error_kind(status);
-    let detail = match status {
-        Some(429) => Some("HTTP 429 rate limited".to_string()),
-        Some(402 | 432 | 433) => Some(format!("HTTP {} quota exhausted", status.unwrap_or(402))),
-        Some(code) => Some(format!("HTTP {code} provider error")),
-        None => Some("provider transport error".to_string()),
-    };
-    let entry = FailureEntry {
-        ts: storage::now_epoch_secs(),
-        surface: ctx.config.caller_surface,
-        op: FailureOp::Search,
-        kind: kind.to_string(),
-        status,
-        strategy: Some(provider.to_string()),
-        escalated: false,
-        timing_ms,
-        target: Some(format!("provider:{provider}")),
-        detail,
-    };
-    record_failure_entry(&ctx.config.state_dir, entry);
+    record_failure_if_enabled(state_dir, surface, FailureOp::Search, |_| {
+        let detail = match status {
+            Some(429) => Some("HTTP 429 rate limited".to_string()),
+            Some(402 | 432 | 433) => {
+                Some(format!("HTTP {} quota exhausted", status.unwrap_or(402)))
+            }
+            Some(code) => Some(format!("HTTP {code} provider error")),
+            None => Some("provider transport error".to_string()),
+        };
+        FailureEntry {
+            ts: 0,
+            surface,
+            op: FailureOp::Search,
+            kind: provider_error_kind(status).to_string(),
+            status,
+            strategy: Some(provider.to_string()),
+            escalated: false,
+            timing_ms,
+            target: Some(format!("provider:{provider}")),
+            detail,
+        }
+    });
 }
 
 /// Best-effort redacted offline extract failure log write (never logs local filesystem paths).
@@ -382,63 +378,51 @@ pub fn record_extract_failure(
     detail: &str,
     timing_ms: u64,
 ) {
-    let cfg = storage::resolve_stats_config(state_dir);
-    if cfg.failure_log == FailureLogMode::Off {
-        return;
-    }
-    let target = url.and_then(|raw| sanitize_failure_target(raw, cfg.failure_log));
-    let entry = FailureEntry {
-        ts: storage::now_epoch_secs(),
-        surface,
-        op: FailureOp::Extract,
-        kind: kind.to_string(),
-        status: None,
-        strategy: None,
-        escalated: false,
-        timing_ms,
-        target,
-        detail: sanitize_failure_detail(detail, cfg.failure_log),
-    };
-    record_failure_entry(state_dir, entry);
+    record_failure_if_enabled(state_dir, surface, FailureOp::Extract, |mode| {
+        FailureEntry {
+            ts: 0,
+            surface,
+            op: FailureOp::Extract,
+            kind: kind.to_string(),
+            status: None,
+            strategy: None,
+            escalated: false,
+            timing_ms,
+            target: url.and_then(|raw| sanitize_failure_target(raw, mode)),
+            detail: sanitize_failure_detail(detail, mode),
+        }
+    });
 }
 
 /// Best-effort redacted crawl/map run failure log write.
-pub(crate) fn record_traversal_failure_for_context(
-    ctx: &RuntimeContext,
+pub(crate) fn record_traversal_failure(
+    state_dir: &Path,
+    surface: CallerSurface,
     op: FailureOp,
     start_url: &str,
     kind: &str,
     err: &anyhow::Error,
     timing_ms: u64,
 ) {
-    if ctx.is_authenticated() {
-        return;
-    }
-    let cfg = storage::resolve_stats_config(&ctx.config.state_dir);
-    if cfg.failure_log == FailureLogMode::Off {
-        return;
-    }
-    let target = sanitize_failure_target(start_url, cfg.failure_log);
-    let entry = FailureEntry {
-        ts: storage::now_epoch_secs(),
-        surface: ctx.config.caller_surface,
+    record_failure_if_enabled(state_dir, surface, op, |mode| FailureEntry {
+        ts: 0,
+        surface,
         op,
         kind: kind.to_string(),
         status: None,
         strategy: None,
         escalated: false,
         timing_ms,
-        target,
-        detail: sanitize_failure_detail(&err.to_string(), cfg.failure_log),
-    };
-    record_failure_entry(&ctx.config.state_dir, entry);
+        target: sanitize_failure_target(start_url, mode),
+        detail: sanitize_failure_detail(&err.to_string(), mode),
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::CallerSurface;
-    use crate::search::state::days_from_civil;
+    use crate::calendar::days_from_civil;
+    use crate::surface::CallerSurface;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -452,7 +436,6 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
@@ -671,7 +654,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn storage_footprint_clamps_sparse_files_to_allocated_blocks() {
         let dir = temp_state_dir("sparse");

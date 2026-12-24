@@ -6,7 +6,26 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::context::CallerSurface;
+use crate::surface::CallerSurface;
+
+#[inline]
+fn inc(slot: &mut u64, delta: u64) {
+    *slot = slot.saturating_add(delta);
+}
+
+macro_rules! merge_fields {
+    ($self:ident, $other:ident; $($field:ident),+ $(,)?) => {
+        $(inc(&mut $self.$field, $other.$field);)+
+    };
+}
+
+macro_rules! merge_map_counts {
+    ($dst:expr, $src:expr) => {
+        for (k, v) in $src {
+            inc($dst.entry(k.clone()).or_insert(0), *v);
+        }
+    };
+}
 
 pub(crate) const LEDGER_SCHEMA_VERSION: u32 = 1;
 pub(crate) const STATS_CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -457,21 +476,11 @@ pub struct SearchQueryStats {
 
 impl SearchQueryStats {
     pub fn merge(&mut self, other: &Self) {
-        self.total = self.total.saturating_add(other.total);
-        self.succeeded = self.succeeded.saturating_add(other.succeeded);
-        self.failed = self.failed.saturating_add(other.failed);
-        self.auto = self.auto.saturating_add(other.auto);
-        self.federated = self.federated.saturating_add(other.federated);
-        self.explicit = self.explicit.saturating_add(other.explicit);
-        self.cli = self.cli.saturating_add(other.cli);
-        self.mcp = self.mcp.saturating_add(other.mcp);
-        self.collapsed_duplicates = self
-            .collapsed_duplicates
-            .saturating_add(other.collapsed_duplicates);
-        self.fallback_queries = self.fallback_queries.saturating_add(other.fallback_queries);
-        self.cached = self.cached.saturating_add(other.cached);
-        self.timing_ms = self.timing_ms.saturating_add(other.timing_ms);
-        self.paced_ms = self.paced_ms.saturating_add(other.paced_ms);
+        merge_fields!(
+            self, other;
+            total, succeeded, failed, auto, federated, explicit, cli, mcp,
+            collapsed_duplicates, fallback_queries, cached, timing_ms, paced_ms,
+        );
     }
 
     pub fn is_empty(&self) -> bool {
@@ -514,27 +523,13 @@ pub struct ProviderDayStats {
 
 impl ProviderDayStats {
     pub fn merge(&mut self, other: &Self) {
-        self.requests = self.requests.saturating_add(other.requests);
-        self.succeeded = self.succeeded.saturating_add(other.succeeded);
-        self.failed = self.failed.saturating_add(other.failed);
-        self.rate_limited = self.rate_limited.saturating_add(other.rate_limited);
-        self.quota_exhausted = self.quota_exhausted.saturating_add(other.quota_exhausted);
-        self.abandoned = self.abandoned.saturating_add(other.abandoned);
-        self.credits = self.credits.saturating_add(other.credits);
-        self.exa_lite_requests = self
-            .exa_lite_requests
-            .saturating_add(other.exa_lite_requests);
-        self.exa_auto_requests = self
-            .exa_auto_requests
-            .saturating_add(other.exa_auto_requests);
-        self.fallback_from = self.fallback_from.saturating_add(other.fallback_from);
-        self.paced_ms = self.paced_ms.saturating_add(other.paced_ms);
-        self.timing_ms = self.timing_ms.saturating_add(other.timing_ms);
+        merge_fields!(
+            self, other;
+            requests, succeeded, failed, rate_limited, quota_exhausted, abandoned,
+            credits, exa_lite_requests, exa_auto_requests, fallback_from, paced_ms, timing_ms,
+        );
         self.latency.merge(&other.latency);
-        for (kind, count) in &other.errors {
-            let entry = self.errors.entry(kind.clone()).or_insert(0);
-            *entry = entry.saturating_add(*count);
-        }
+        merge_map_counts!(self.errors, &other.errors);
     }
 
     pub fn avg_ms(&self) -> Option<u64> {
@@ -584,9 +579,7 @@ pub struct StrategyStats {
 
 impl StrategyStats {
     pub fn merge(&mut self, other: &Self) {
-        self.count = self.count.saturating_add(other.count);
-        self.failed = self.failed.saturating_add(other.failed);
-        self.timing_ms = self.timing_ms.saturating_add(other.timing_ms);
+        merge_fields!(self, other; count, failed, timing_ms);
     }
 }
 
@@ -603,11 +596,7 @@ pub struct FetchOutcomeCounts {
 
 impl FetchOutcomeCounts {
     pub fn merge(&mut self, other: &Self) {
-        self.complete = self.complete.saturating_add(other.complete);
-        self.incomplete_shell = self.incomplete_shell.saturating_add(other.incomplete_shell);
-        self.image_only_document = self
-            .image_only_document
-            .saturating_add(other.image_only_document);
+        merge_fields!(self, other; complete, incomplete_shell, image_only_document);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -635,32 +624,27 @@ pub struct SurgicalCounts {
 impl SurgicalCounts {
     pub fn record(&mut self, flags: SurgicalFlags) {
         if flags.any() {
-            self.total = self.total.saturating_add(1);
+            inc(&mut self.total, 1);
             if flags.focus {
-                self.focus = self.focus.saturating_add(1);
+                inc(&mut self.focus, 1);
             }
             if flags.sections {
-                self.sections = self.sections.saturating_add(1);
+                inc(&mut self.sections, 1);
             }
             if flags.find {
-                self.find = self.find.saturating_add(1);
+                inc(&mut self.find, 1);
             }
             if flags.outline {
-                self.outline = self.outline.saturating_add(1);
+                inc(&mut self.outline, 1);
             }
             if flags.offset {
-                self.offset = self.offset.saturating_add(1);
+                inc(&mut self.offset, 1);
             }
         }
     }
 
     pub fn merge(&mut self, other: &Self) {
-        self.total = self.total.saturating_add(other.total);
-        self.focus = self.focus.saturating_add(other.focus);
-        self.sections = self.sections.saturating_add(other.sections);
-        self.find = self.find.saturating_add(other.find);
-        self.outline = self.outline.saturating_add(other.outline);
-        self.offset = self.offset.saturating_add(other.offset);
+        merge_fields!(self, other; total, focus, sections, find, outline, offset);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -736,31 +720,17 @@ pub struct FetchDayStats {
 
 impl FetchDayStats {
     pub fn merge(&mut self, other: &Self) {
-        self.total = self.total.saturating_add(other.total);
-        self.succeeded = self.succeeded.saturating_add(other.succeeded);
-        self.failed = self.failed.saturating_add(other.failed);
-        self.cli = self.cli.saturating_add(other.cli);
-        self.mcp = self.mcp.saturating_add(other.mcp);
-        self.raw = self.raw.saturating_add(other.raw);
-        self.staged = self.staged.saturating_add(other.staged);
-        self.cache_hits = self.cache_hits.saturating_add(other.cache_hits);
-        self.cache_hit_bytes = self.cache_hit_bytes.saturating_add(other.cache_hit_bytes);
-        self.escalated = self.escalated.saturating_add(other.escalated);
-        self.escalated_succeeded = self
-            .escalated_succeeded
-            .saturating_add(other.escalated_succeeded);
-        self.raw_bytes = self.raw_bytes.saturating_add(other.raw_bytes);
-        self.output_bytes = self.output_bytes.saturating_add(other.output_bytes);
-        self.timing_ms = self.timing_ms.saturating_add(other.timing_ms);
+        merge_fields!(
+            self, other;
+            total, succeeded, failed, cli, mcp, raw, staged, cache_hits, cache_hit_bytes,
+            escalated, escalated_succeeded, raw_bytes, output_bytes, timing_ms,
+        );
         self.surgical.merge(&other.surgical);
         for (name, st) in &other.strategies {
             self.strategies.entry(name.clone()).or_default().merge(st);
         }
         self.outcomes.merge(&other.outcomes);
-        for (kind, count) in &other.errors {
-            let entry = self.errors.entry(kind.clone()).or_insert(0);
-            *entry = entry.saturating_add(*count);
-        }
+        merge_map_counts!(self.errors, &other.errors);
         self.latency_by_tier.merge(&other.latency_by_tier);
     }
 
@@ -796,19 +766,11 @@ pub struct ExtractDayStats {
 
 impl ExtractDayStats {
     pub fn merge(&mut self, other: &Self) {
-        self.total = self.total.saturating_add(other.total);
-        self.succeeded = self.succeeded.saturating_add(other.succeeded);
-        self.failed = self.failed.saturating_add(other.failed);
-        self.cli = self.cli.saturating_add(other.cli);
-        self.mcp = self.mcp.saturating_add(other.mcp);
-        self.pdf = self.pdf.saturating_add(other.pdf);
-        self.raw_bytes = self.raw_bytes.saturating_add(other.raw_bytes);
-        self.output_bytes = self.output_bytes.saturating_add(other.output_bytes);
-        self.timing_ms = self.timing_ms.saturating_add(other.timing_ms);
-        for (kind, count) in &other.errors {
-            let entry = self.errors.entry(kind.clone()).or_insert(0);
-            *entry = entry.saturating_add(*count);
-        }
+        merge_fields!(
+            self, other;
+            total, succeeded, failed, cli, mcp, pdf, raw_bytes, output_bytes, timing_ms,
+        );
+        merge_map_counts!(self.errors, &other.errors);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -845,17 +807,11 @@ pub struct CrawlDayStats {
 
 impl CrawlDayStats {
     pub fn merge(&mut self, other: &Self) {
-        self.runs = self.runs.saturating_add(other.runs);
-        self.succeeded = self.succeeded.saturating_add(other.succeeded);
-        self.failed = self.failed.saturating_add(other.failed);
-        self.cli = self.cli.saturating_add(other.cli);
-        self.mcp = self.mcp.saturating_add(other.mcp);
-        self.pages_crawled = self.pages_crawled.saturating_add(other.pages_crawled);
-        self.pages_failed = self.pages_failed.saturating_add(other.pages_failed);
-        self.urls_discovered = self.urls_discovered.saturating_add(other.urls_discovered);
-        self.sitemaps_fetched = self.sitemaps_fetched.saturating_add(other.sitemaps_fetched);
-        self.output_bytes = self.output_bytes.saturating_add(other.output_bytes);
-        self.timing_ms = self.timing_ms.saturating_add(other.timing_ms);
+        merge_fields!(
+            self, other;
+            runs, succeeded, failed, cli, mcp, pages_crawled, pages_failed,
+            urls_discovered, sitemaps_fetched, output_bytes, timing_ms,
+        );
     }
 
     pub fn is_empty(&self) -> bool {
@@ -888,15 +844,10 @@ pub struct MapDayStats {
 
 impl MapDayStats {
     pub fn merge(&mut self, other: &Self) {
-        self.runs = self.runs.saturating_add(other.runs);
-        self.succeeded = self.succeeded.saturating_add(other.succeeded);
-        self.failed = self.failed.saturating_add(other.failed);
-        self.cli = self.cli.saturating_add(other.cli);
-        self.mcp = self.mcp.saturating_add(other.mcp);
-        self.urls_found = self.urls_found.saturating_add(other.urls_found);
-        self.from_sitemap = self.from_sitemap.saturating_add(other.from_sitemap);
-        self.pages_attempted = self.pages_attempted.saturating_add(other.pages_attempted);
-        self.timing_ms = self.timing_ms.saturating_add(other.timing_ms);
+        merge_fields!(
+            self, other;
+            runs, succeeded, failed, cli, mcp, urls_found, from_sitemap, pages_attempted, timing_ms,
+        );
     }
 
     pub fn is_empty(&self) -> bool {
@@ -939,20 +890,11 @@ pub struct EvidenceDayStats {
 
 impl EvidenceDayStats {
     pub fn merge(&mut self, other: &Self) {
-        self.total = self.total.saturating_add(other.total);
-        self.failed = self.failed.saturating_add(other.failed);
-        self.cli = self.cli.saturating_add(other.cli);
-        self.mcp = self.mcp.saturating_add(other.mcp);
-        self.inits = self.inits.saturating_add(other.inits);
-        self.captures = self.captures.saturating_add(other.captures);
-        self.imports = self.imports.saturating_add(other.imports);
-        self.outlines = self.outlines.saturating_add(other.outlines);
-        self.reads = self.reads.saturating_add(other.reads);
-        self.searches = self.searches.saturating_add(other.searches);
-        self.diffs = self.diffs.saturating_add(other.diffs);
-        self.lists = self.lists.saturating_add(other.lists);
-        self.verifies = self.verifies.saturating_add(other.verifies);
-        self.deletes = self.deletes.saturating_add(other.deletes);
+        merge_fields!(
+            self, other;
+            total, failed, cli, mcp, inits, captures, imports, outlines, reads,
+            searches, diffs, lists, verifies, deletes,
+        );
     }
 
     pub fn is_empty(&self) -> bool {

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::IpAddr;
 use url::Url;
 
@@ -836,6 +837,81 @@ pub fn in_read_scope(raw: &str, site: &str) -> bool {
         return false;
     };
     parsed_in_read_scope(&url, site)
+}
+
+/// Normalize a single `site:` / `exclude_site:` host or `host/path` value.
+pub fn normalize_site(raw: &str) -> Option<String> {
+    let mut s = raw.trim().trim_matches(|c| c == '(' || c == ')');
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        s = &s[8..];
+    } else if lower.starts_with("http://") {
+        s = &s[7..];
+    }
+    let cleaned = s.trim_matches('/').trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
+/// Splits a comma-separated domain/path filter into normalized, deduplicated entries.
+pub fn normalize_sites(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for part in raw.split(',') {
+        if let Some(norm) = normalize_site(part) {
+            if seen.insert(norm.to_ascii_lowercase()) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+/// Positive site constraints: comma-separated `--site` entries, else inline `site:` tokens.
+pub fn site_constraints(query: &str, site: Option<&str>) -> Vec<String> {
+    if let Some(site) = site {
+        return normalize_sites(site);
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_token in query.split_whitespace() {
+        let token = raw_token.trim_matches(|c| c == '(' || c == ')');
+        if let Some((prefix, value)) = token.split_at_checked(5) {
+            if prefix.eq_ignore_ascii_case("site:") {
+                if let Some(norm) = normalize_site(value) {
+                    if seen.insert(norm.to_ascii_lowercase()) {
+                        out.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Negative site constraints: comma-separated `--exclude-site` entries plus inline `-site:` tokens.
+pub fn exclude_site_constraints(query: &str, exclude_site: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(raw) = exclude_site {
+        for norm in normalize_sites(raw) {
+            if seen.insert(norm.to_ascii_lowercase()) {
+                out.push(norm);
+            }
+        }
+    }
+    for raw_token in query.split_whitespace() {
+        let token = raw_token.trim_matches(|c| c == '(' || c == ')');
+        if let Some((prefix, value)) = token.split_at_checked(6) {
+            if prefix.eq_ignore_ascii_case("-site:") {
+                if let Some(norm) = normalize_site(value) {
+                    if seen.insert(norm.to_ascii_lowercase()) {
+                        out.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Whether `raw` lies in publisher read scope for any entry in `sites`.

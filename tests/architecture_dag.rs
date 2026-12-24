@@ -76,14 +76,13 @@ const ALLOWED_REVERSE_EDGES: &[(&str, &str)] = &[
     ("crawl", "context"),
     ("crawl", "stats"),
     // Evidence (Layer 8)
-    ("evidence", "arguments"),
     ("evidence", "context"),
     // Search (Layer 9)
     ("search", "arguments"),
     ("search", "context"),
     ("search", "stats"),
     // Stats (Layer 10)
-    ("stats", "context"),
+    // (Currently has zero reverse edges!)
     // Context (Layer 11)
     // (Currently has zero reverse edges!)
     // MCP (Layer 12)

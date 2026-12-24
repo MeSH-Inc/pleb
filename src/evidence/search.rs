@@ -513,14 +513,6 @@ fn is_dot_leader_toc_line(line: &str) -> bool {
     trimmed[..j].bytes().any(|b| !b.is_ascii_whitespace())
 }
 
-fn line_bounds_at(passage: &str, pos: usize) -> (usize, usize) {
-    let start = passage[..pos].rfind('\n').map_or(0, |nl| nl + 1);
-    let end = passage[pos..]
-        .find('\n')
-        .map_or(passage.len(), |rel| pos + rel);
-    (start, end)
-}
-
 /// Monotonic O(N) cursor caching dot-leader TOC classification for the line
 /// containing non-decreasing byte offsets.
 #[derive(Default)]
@@ -558,29 +550,25 @@ impl LineTocCursor {
 
 /// Find a phrase span in `passage`, preferring a non-TOC occurrence when the
 /// first match sits on a dot-leader Table of Contents line.
+/// Scans `passage` in a single fold pass instead of rescanning shrinking suffixes.
 fn preferred_phrase_span(passage: &str, phrase: Option<&str>) -> Option<(usize, usize, bool)> {
     let phrase = phrase?;
-    let first = crate::extract::focus::phrase_span(passage, Some(phrase))?;
-    let (line_start, line_end) = line_bounds_at(passage, first.0);
-    if !is_dot_leader_toc_line(&passage[line_start..line_end]) {
-        return Some((first.0, first.1, false));
+    let mut first_toc: Option<(usize, usize)> = None;
+    let mut cursor = LineTocCursor::default();
+    if let Some((start, end)) =
+        crate::extract::focus::find_phrase_span(passage, phrase, |start, end| {
+            if !cursor.is_toc_at(passage, start) {
+                return true;
+            }
+            if first_toc.is_none() {
+                first_toc = Some((start, end));
+            }
+            false
+        })
+    {
+        return Some((start, end, false));
     }
-    let mut offset = line_end.saturating_add(1);
-    while offset < passage.len() {
-        let Some((rel_start, rel_end)) =
-            crate::extract::focus::phrase_span(&passage[offset..], Some(phrase))
-        else {
-            break;
-        };
-        let abs_start = offset + rel_start;
-        let abs_end = offset + rel_end;
-        let (ls, le) = line_bounds_at(passage, abs_start);
-        if !is_dot_leader_toc_line(&passage[ls..le]) {
-            return Some((abs_start, abs_end, false));
-        }
-        offset = le.saturating_add(1);
-    }
-    Some((first.0, first.1, true))
+    first_toc.map(|(start, end)| (start, end, true))
 }
 
 fn is_toc_unit(unit: &PassageUnit, passage: &str) -> bool {

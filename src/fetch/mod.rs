@@ -1683,6 +1683,11 @@ pub async fn fetch_target(
         "unvalidated projection"
     );
     let start = Instant::now();
+    let hist_gen = if options.suppress_history {
+        None
+    } else {
+        ctx.capture_history_generation()
+    };
 
     let surgical = crate::stats::SurgicalFlags {
         focus: options.extract.focus.is_some(),
@@ -1714,28 +1719,27 @@ pub async fn fetch_target(
     match &result {
         Ok(nav) => {
             let out = &nav.output;
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::Fetch {
-                    surface: ctx.config.caller_surface,
-                    ok: true,
-                    raw: false,
-                    staged: false,
-                    strategy: Some(out.strategy.clone()),
-                    cached: out.cached,
-                    escalated: out.escalated,
-                    outcome: Some(crate::stats::content_outcome_kind(out.content_outcome)),
-                    error_kind: None,
-                    raw_bytes: nav.raw_bytes as u64,
-                    output_bytes: out.content_bytes as u64,
-                    timing_ms: out.timing_ms,
-                    surgical,
-                },
-            );
+            ctx.record_stats(crate::stats::StatsEvent::Fetch {
+                surface: ctx.config.caller_surface,
+                ok: true,
+                raw: false,
+                staged: false,
+                strategy: Some(out.strategy.clone()),
+                cached: out.cached,
+                escalated: out.escalated,
+                outcome: Some(crate::stats::content_outcome_kind(out.content_outcome)),
+                error_kind: None,
+                raw_bytes: nav.raw_bytes as u64,
+                output_bytes: out.content_bytes as u64,
+                timing_ms: out.timing_ms,
+                surgical,
+            });
             if !options.suppress_history && !is_passive_attach && ctx.history_recording_allowed() {
                 let obs = build_fetch_history_observation(out, nav.raw_bytes as u64, options);
-                ctx.record_history_async(move |rec| rec.record_fetch(&obs))
-                    .await;
+                ctx.record_history_with_generation_async(hist_gen, move |rec| {
+                    rec.record_fetch(&obs)
+                })
+                .await;
             }
         }
         Err(err) => {
@@ -1745,26 +1749,22 @@ pub async fn fetch_target(
                 FetchTarget::AttachCdp { expected_origin } => expected_origin.as_deref(),
             };
             let error_kind = crate::stats::fetch_error_kind(err).to_string();
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::Fetch {
-                    surface: ctx.config.caller_surface,
-                    ok: false,
-                    raw: false,
-                    staged: false,
-                    strategy: trace.strategy.clone(),
-                    cached: false,
-                    escalated: trace.escalated,
-                    outcome: None,
-                    error_kind: Some(error_kind.clone()),
-                    raw_bytes: 0,
-                    output_bytes: 0,
-                    timing_ms,
-                    surgical,
-                },
-            );
-            crate::stats::record_fetch_failure_for_context(
-                ctx,
+            ctx.record_stats(crate::stats::StatsEvent::Fetch {
+                surface: ctx.config.caller_surface,
+                ok: false,
+                raw: false,
+                staged: false,
+                strategy: trace.strategy.clone(),
+                cached: false,
+                escalated: trace.escalated,
+                outcome: None,
+                error_kind: Some(error_kind.clone()),
+                raw_bytes: 0,
+                output_bytes: 0,
+                timing_ms,
+                surgical,
+            });
+            ctx.record_fetch_failure(
                 err,
                 requested_url,
                 trace.strategy.as_deref(),
@@ -1784,8 +1784,10 @@ pub async fn fetch_target(
                         timing_ms,
                         options,
                     );
-                    ctx.record_history_async(move |rec| rec.record_fetch(&obs))
-                        .await;
+                    ctx.record_history_with_generation_async(hist_gen, move |rec| {
+                        rec.record_fetch(&obs)
+                    })
+                    .await;
                 }
             }
         }
@@ -2788,24 +2790,21 @@ async fn record_download_outcome(
     match outcome {
         Ok(res) => {
             let strat = transport_name.or_else(|| Some(fallback_strategy.to_string()));
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::Fetch {
-                    surface: ctx.config.caller_surface,
-                    ok: true,
-                    raw,
-                    staged,
-                    strategy: strat.clone(),
-                    cached: false,
-                    escalated: false,
-                    outcome: None,
-                    error_kind: None,
-                    raw_bytes: res.bytes,
-                    output_bytes: res.bytes,
-                    timing_ms: res.timing_ms,
-                    surgical: crate::stats::SurgicalFlags::default(),
-                },
-            );
+            ctx.record_stats(crate::stats::StatsEvent::Fetch {
+                surface: ctx.config.caller_surface,
+                ok: true,
+                raw,
+                staged,
+                strategy: strat.clone(),
+                cached: false,
+                escalated: false,
+                outcome: None,
+                error_kind: None,
+                raw_bytes: res.bytes,
+                output_bytes: res.bytes,
+                timing_ms: res.timing_ms,
+                surgical: crate::stats::SurgicalFlags::default(),
+            });
             if ctx.history_recording_allowed() {
                 let obs = crate::history::FetchObservation {
                     request_url: url.to_string(),
@@ -2832,26 +2831,22 @@ async fn record_download_outcome(
             let timing_ms = start.elapsed().as_millis() as u64;
             let strat = transport_name;
             let error_kind = crate::stats::fetch_error_kind(err).to_string();
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::Fetch {
-                    surface: ctx.config.caller_surface,
-                    ok: false,
-                    raw,
-                    staged,
-                    strategy: strat.clone(),
-                    cached: false,
-                    escalated: false,
-                    outcome: None,
-                    error_kind: Some(error_kind.clone()),
-                    raw_bytes: 0,
-                    output_bytes: 0,
-                    timing_ms,
-                    surgical: crate::stats::SurgicalFlags::default(),
-                },
-            );
-            crate::stats::record_fetch_failure_for_context(
-                ctx,
+            ctx.record_stats(crate::stats::StatsEvent::Fetch {
+                surface: ctx.config.caller_surface,
+                ok: false,
+                raw,
+                staged,
+                strategy: strat.clone(),
+                cached: false,
+                escalated: false,
+                outcome: None,
+                error_kind: Some(error_kind.clone()),
+                raw_bytes: 0,
+                output_bytes: 0,
+                timing_ms,
+                surgical: crate::stats::SurgicalFlags::default(),
+            });
+            ctx.record_fetch_failure(
                 err,
                 Some(url),
                 strat.as_deref().or(Some(fallback_strategy)),

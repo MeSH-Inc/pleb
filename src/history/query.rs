@@ -338,22 +338,37 @@ fn record_matches_terms(record: &HistoryRecord, terms: &[String]) -> bool {
         .all(|t| record_matches_term(record, t.as_bytes()))
 }
 
-/// Lists history records in reverse chronological order (newest first), filtering expired
-/// records even when recording is currently `off`.
-pub fn list_history(state_dir: &Path, filter: &HistoryQueryFilter) -> Result<HistoryListOutput> {
-    list_history_at(state_dir, filter, now_epoch_ms())
+struct ScanResult {
+    records: Vec<HistoryRecord>,
+    total_scanned_segments: usize,
+    truncated_by_limit: bool,
+    malformed_lines_skipped: usize,
+    unsupported_version_lines: usize,
 }
 
-pub fn list_history_at(
+fn scan_history_at(
     state_dir: &Path,
     filter: &HistoryQueryFilter,
     now_ms: u64,
-) -> Result<HistoryListOutput> {
+    predicate: impl Fn(&HistoryRecord) -> bool,
+) -> Result<ScanResult> {
     let Some(access) = open_readonly_access(state_dir)? else {
-        return Ok(HistoryListOutput::default());
+        return Ok(ScanResult {
+            records: Vec::new(),
+            total_scanned_segments: 0,
+            truncated_by_limit: false,
+            malformed_lines_skipped: 0,
+            unsupported_version_lines: 0,
+        });
     };
     let Some(seg_dir) = access.seg_dir.as_ref() else {
-        return Ok(HistoryListOutput::default());
+        return Ok(ScanResult {
+            records: Vec::new(),
+            total_scanned_segments: 0,
+            truncated_by_limit: false,
+            malformed_lines_skipped: 0,
+            unsupported_version_lines: 0,
+        });
     };
     let norm_domain = match filter.domain.as_deref() {
         Some(raw) => Some(
@@ -368,7 +383,13 @@ pub fn list_history_at(
         .map_or(retention_cutoff_ms, |s| s.max(retention_cutoff_ms));
     let limit = filter.effective_limit();
 
-    let mut out = HistoryListOutput::default();
+    let mut out = ScanResult {
+        records: Vec::new(),
+        total_scanned_segments: 0,
+        truncated_by_limit: false,
+        malformed_lines_skipped: 0,
+        unsupported_version_lines: 0,
+    };
     for seg in access.meta.segments.iter().rev() {
         if seg.max_ts_ms < min_ts_needed {
             continue;
@@ -381,6 +402,9 @@ pub fn list_history_at(
             if !matches_filter(&rec, filter, norm_domain.as_deref(), retention_cutoff_ms) {
                 continue;
             }
+            if !predicate(&rec) {
+                continue;
+            }
             if out.records.len() >= limit {
                 out.truncated_by_limit = true;
                 return Ok(out);
@@ -389,6 +413,27 @@ pub fn list_history_at(
         }
     }
     Ok(out)
+}
+
+/// Lists history records in reverse chronological order (newest first), filtering expired
+/// records even when recording is currently `off`.
+pub fn list_history(state_dir: &Path, filter: &HistoryQueryFilter) -> Result<HistoryListOutput> {
+    list_history_at(state_dir, filter, now_epoch_ms())
+}
+
+pub fn list_history_at(
+    state_dir: &Path,
+    filter: &HistoryQueryFilter,
+    now_ms: u64,
+) -> Result<HistoryListOutput> {
+    let scan = scan_history_at(state_dir, filter, now_ms, |_| true)?;
+    Ok(HistoryListOutput {
+        records: scan.records,
+        total_scanned_segments: scan.total_scanned_segments,
+        truncated_by_limit: scan.truncated_by_limit,
+        malformed_lines_skipped: scan.malformed_lines_skipped,
+        unsupported_version_lines: scan.unsupported_version_lines,
+    })
 }
 
 /// Offline lexical search across history records (multi-term AND + quoted phrases).
@@ -410,58 +455,17 @@ pub fn search_history_at(
     if terms.is_empty() {
         return Err(anyhow!("search query must not be empty"));
     }
-    let Some(access) = open_readonly_access(state_dir)? else {
-        return Ok(HistorySearchOutput {
-            query: query.to_string(),
-            ..Default::default()
-        });
-    };
-    let Some(seg_dir) = access.seg_dir.as_ref() else {
-        return Ok(HistorySearchOutput {
-            query: query.to_string(),
-            ..Default::default()
-        });
-    };
-    let norm_domain = match filter.domain.as_deref() {
-        Some(raw) => Some(
-            normalize_domain_pattern(raw).ok_or_else(|| anyhow!("invalid domain filter: {raw}"))?,
-        ),
-        None => None,
-    };
-    let retention_cutoff_ms =
-        now_ms.saturating_sub(u64::from(access.config.retention_days) * 86_400_000);
-    let min_ts_needed = filter
-        .since_ms
-        .map_or(retention_cutoff_ms, |s| s.max(retention_cutoff_ms));
-    let limit = filter.effective_limit();
-
-    let mut out = HistorySearchOutput {
+    let scan = scan_history_at(state_dir, filter, now_ms, |rec| {
+        record_matches_terms(rec, &terms)
+    })?;
+    Ok(HistorySearchOutput {
         query: query.to_string(),
-        ..Default::default()
-    };
-    for seg in access.meta.segments.iter().rev() {
-        if seg.max_ts_ms < min_ts_needed {
-            continue;
-        }
-        out.total_scanned_segments += 1;
-        let (recs, malformed, future) = read_segment_records(seg_dir, &seg.name)?;
-        out.malformed_lines_skipped += malformed;
-        out.unsupported_version_lines += future;
-        for rec in recs.into_iter().rev() {
-            if !matches_filter(&rec, filter, norm_domain.as_deref(), retention_cutoff_ms) {
-                continue;
-            }
-            if !record_matches_terms(&rec, &terms) {
-                continue;
-            }
-            if out.records.len() >= limit {
-                out.truncated_by_limit = true;
-                return Ok(out);
-            }
-            out.records.push(rec);
-        }
-    }
-    Ok(out)
+        records: scan.records,
+        total_scanned_segments: scan.total_scanned_segments,
+        truncated_by_limit: scan.truncated_by_limit,
+        malformed_lines_skipped: scan.malformed_lines_skipped,
+        unsupported_version_lines: scan.unsupported_version_lines,
+    })
 }
 
 /// Loads one record by ID using timestamp-indexed segment jumping, plus its parent (if any)
@@ -489,43 +493,79 @@ pub fn show_history_at(
         return Ok(None);
     }
 
-    // Jump straight to overlapping segment(s) by embedded millisecond timestamp.
-    let mut found: Option<(usize, HistoryRecord)> = None;
+    // Jump straight to overlapping segment(s) by embedded millisecond timestamp,
+    // retaining the parsed segment so we don't parse it twice when collecting relations.
+    let mut found: Option<(usize, HistoryRecord, Vec<HistoryRecord>)> = None;
     for (idx, seg) in access.meta.segments.iter().enumerate() {
         if target_ts_ms < seg.min_ts_ms || target_ts_ms > seg.max_ts_ms {
             continue;
         }
         let (recs, _, _) = read_segment_records(seg_dir, &seg.name)?;
-        if let Some(rec) = recs
-            .into_iter()
-            .find(|r| r.id == id && r.ts_ms >= retention_cutoff_ms)
+        if let Some(pos) = recs
+            .iter()
+            .position(|r| r.id == id && r.ts_ms >= retention_cutoff_ms)
         {
-            found = Some((idx, rec));
+            let mut recs = recs;
+            let rec = recs.swap_remove(pos);
+            found = Some((idx, rec, recs));
             break;
         }
     }
-    let Some((seg_idx, record)) = found else {
+    let Some((seg_idx, record, target_siblings)) = found else {
         return Ok(None);
     };
 
-    // Inspect target segment and adjacent neighbors for parent/child/sibling links.
+    // Inspect target segment (already parsed) and adjacent neighbors for parent/child/sibling links.
     let mut parent = None;
     let mut related = Vec::new();
+    let mut collect = |candidate: HistoryRecord| {
+        if candidate.id == record.id || candidate.ts_ms < retention_cutoff_ms {
+            return;
+        }
+        if record.parent_id.as_deref() == Some(candidate.id.as_str()) {
+            parent = Some(candidate);
+        } else if candidate.parent_id.as_deref() == Some(record.id.as_str())
+            || (record.group_id.is_some() && candidate.group_id == record.group_id)
+        {
+            related.push(candidate);
+        }
+    };
+    for candidate in target_siblings {
+        collect(candidate);
+    }
     let start_idx = seg_idx.saturating_sub(1);
     let end_idx = (seg_idx + 1).min(access.meta.segments.len().saturating_sub(1));
-
-    for seg in &access.meta.segments[start_idx..=end_idx] {
-        let (recs, _, _) = read_segment_records(seg_dir, &seg.name)?;
+    for idx in start_idx..=end_idx {
+        if idx == seg_idx {
+            continue;
+        }
+        let (recs, _, _) = read_segment_records(seg_dir, &access.meta.segments[idx].name)?;
         for candidate in recs {
-            if candidate.id == record.id || candidate.ts_ms < retention_cutoff_ms {
-                continue;
-            }
-            if record.parent_id.as_deref() == Some(candidate.id.as_str()) {
-                parent = Some(candidate);
-            } else if candidate.parent_id.as_deref() == Some(record.id.as_str())
-                || (record.group_id.is_some() && candidate.group_id == record.group_id)
-            {
-                related.push(candidate);
+            collect(candidate);
+        }
+    }
+    // If the parent sits outside adjacent segments, jump directly via its embedded timestamp.
+    if parent.is_none() {
+        if let Some(parent_id) = record.parent_id.as_deref() {
+            if let Some(parent_ts_ms) = parse_history_id_ts_ms(parent_id) {
+                if parent_ts_ms >= retention_cutoff_ms {
+                    for (idx, seg) in access.meta.segments.iter().enumerate() {
+                        if (start_idx..=end_idx).contains(&idx)
+                            || parent_ts_ms < seg.min_ts_ms
+                            || parent_ts_ms > seg.max_ts_ms
+                        {
+                            continue;
+                        }
+                        let (recs, _, _) = read_segment_records(seg_dir, &seg.name)?;
+                        if let Some(found_parent) = recs
+                            .into_iter()
+                            .find(|r| r.id == parent_id && r.ts_ms >= retention_cutoff_ms)
+                        {
+                            parent = Some(found_parent);
+                            break;
+                        }
+                    }
+                }
             }
         }
     }

@@ -609,79 +609,9 @@ fn build_search_provider_status_map(
     Ok(statuses)
 }
 
-pub fn normalize_site(raw: &str) -> Option<String> {
-    let mut s = raw.trim().trim_matches(|c| c == '(' || c == ')');
-    let lower = s.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        s = &s[8..];
-    } else if lower.starts_with("http://") {
-        s = &s[7..];
-    }
-    let cleaned = s.trim_matches('/').trim();
-    (!cleaned.is_empty()).then(|| cleaned.to_string())
-}
-
-/// Splits a comma-separated domain/path filter into normalized, deduplicated entries.
-pub fn normalize_sites(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for part in raw.split(',') {
-        if let Some(norm) = normalize_site(part) {
-            if seen.insert(norm.to_ascii_lowercase()) {
-                out.push(norm);
-            }
-        }
-    }
-    out
-}
-
-/// Positive site constraints: comma-separated `--site` entries, else inline `site:` tokens.
-pub(crate) fn site_constraints(query: &str, site: Option<&str>) -> Vec<String> {
-    if let Some(site) = site {
-        return normalize_sites(site);
-    }
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for raw_token in query.split_whitespace() {
-        let token = raw_token.trim_matches(|c| c == '(' || c == ')');
-        if let Some((prefix, value)) = token.split_at_checked(5) {
-            if prefix.eq_ignore_ascii_case("site:") {
-                if let Some(norm) = normalize_site(value) {
-                    if seen.insert(norm.to_ascii_lowercase()) {
-                        out.push(norm);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Negative site constraints: comma-separated `--exclude-site` entries plus inline `-site:` tokens.
-pub(crate) fn exclude_site_constraints(query: &str, exclude_site: Option<&str>) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(raw) = exclude_site {
-        for norm in normalize_sites(raw) {
-            if seen.insert(norm.to_ascii_lowercase()) {
-                out.push(norm);
-            }
-        }
-    }
-    for raw_token in query.split_whitespace() {
-        let token = raw_token.trim_matches(|c| c == '(' || c == ')');
-        if let Some((prefix, value)) = token.split_at_checked(6) {
-            if prefix.eq_ignore_ascii_case("-site:") {
-                if let Some(norm) = normalize_site(value) {
-                    if seen.insert(norm.to_ascii_lowercase()) {
-                        out.push(norm);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
+pub use crate::policy::source::{
+    exclude_site_constraints, normalize_site, normalize_sites, site_constraints,
+};
 
 /// Whether `published_date` carries a parseable ISO calendar date strictly before `after`.
 /// Undated results (`None`) and non-ISO labels return `false` so they are never dropped.
@@ -1514,23 +1444,20 @@ pub async fn search_with_endpoints(
         let now_secs = now_unix_secs();
         if let Some(mut hit) = cache::lookup_cached_search(&ctx.config.state_dir, key, now_secs) {
             hit.timing_ms = start.elapsed().as_millis() as u64;
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::SearchQuery {
-                    surface: ctx.config.caller_surface,
-                    mode,
-                    ok: true,
-                    cached: true,
-                    timing_ms: hit.timing_ms,
-                    paced_ms: 0,
-                    collapsed_duplicates: hit.collapsed_duplicates as u64,
-                    fallback_from: hit
-                        .fallback_from
-                        .iter()
-                        .map(|entry| entry.provider.clone())
-                        .collect(),
-                },
-            );
+            ctx.record_stats(crate::stats::StatsEvent::SearchQuery {
+                surface: ctx.config.caller_surface,
+                mode,
+                ok: true,
+                cached: true,
+                timing_ms: hit.timing_ms,
+                paced_ms: 0,
+                collapsed_duplicates: hit.collapsed_duplicates as u64,
+                fallback_from: hit
+                    .fallback_from
+                    .iter()
+                    .map(|entry| entry.provider.clone())
+                    .collect(),
+            });
             if ctx.history_recording_allowed() {
                 let obs = build_search_history_observation(
                     query,
@@ -1630,19 +1557,16 @@ pub async fn search_with_endpoints(
         Ok(resp) => resp,
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::SearchQuery {
-                    surface: ctx.config.caller_surface,
-                    mode,
-                    ok: false,
-                    cached: false,
-                    timing_ms,
-                    paced_ms: 0,
-                    collapsed_duplicates: 0,
-                    fallback_from: Vec::new(),
-                },
-            );
+            ctx.record_stats(crate::stats::StatsEvent::SearchQuery {
+                surface: ctx.config.caller_surface,
+                mode,
+                ok: false,
+                cached: false,
+                timing_ms,
+                paced_ms: 0,
+                collapsed_duplicates: 0,
+                fallback_from: Vec::new(),
+            });
             if ctx.history_recording_allowed() {
                 let obs = build_search_history_observation(
                     query,
@@ -1717,23 +1641,20 @@ pub async fn search_with_endpoints(
             cache::DEFAULT_SEARCH_CACHE_TTL_SECS,
         );
     }
-    crate::stats::record_for_context(
-        ctx,
-        crate::stats::StatsEvent::SearchQuery {
-            surface: ctx.config.caller_surface,
-            mode,
-            ok: true,
-            cached: false,
-            timing_ms: response.timing_ms,
-            paced_ms: response.paced_ms,
-            collapsed_duplicates: response.collapsed_duplicates as u64,
-            fallback_from: response
-                .fallback_from
-                .iter()
-                .map(|entry| entry.provider.clone())
-                .collect(),
-        },
-    );
+    ctx.record_stats(crate::stats::StatsEvent::SearchQuery {
+        surface: ctx.config.caller_surface,
+        mode,
+        ok: true,
+        cached: false,
+        timing_ms: response.timing_ms,
+        paced_ms: response.paced_ms,
+        collapsed_duplicates: response.collapsed_duplicates as u64,
+        fallback_from: response
+            .fallback_from
+            .iter()
+            .map(|entry| entry.provider.clone())
+            .collect(),
+    });
     if ctx.history_recording_allowed() {
         let obs = build_search_history_observation(
             query,
@@ -1939,18 +1860,15 @@ async fn settle_provider_call(
                 },
             )
             .await?;
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::SearchProvider {
-                    provider: provider.as_str().to_string(),
-                    outcome: crate::stats::ProviderCallOutcome::Succeeded,
-                    error_kind: None,
-                    credits: cost,
-                    exa_variant: exa_variant_for(provider),
-                    paced_ms,
-                    timing_ms,
-                },
-            );
+            ctx.record_stats(crate::stats::StatsEvent::SearchProvider {
+                provider: provider.as_str().to_string(),
+                outcome: crate::stats::ProviderCallOutcome::Succeeded,
+                error_kind: None,
+                credits: cost,
+                exa_variant: exa_variant_for(provider),
+                paced_ms,
+                timing_ms,
+            });
             attempt_log.push(crate::history::SearchAttemptRecord {
                 provider: provider.as_str().to_string(),
                 outcome: "succeeded".to_string(),
@@ -2061,19 +1979,16 @@ fn record_search_provider_failure(
     paced_ms: u64,
     timing_ms: u64,
 ) {
-    crate::stats::record_for_context(
-        ctx,
-        crate::stats::StatsEvent::SearchProvider {
-            provider: provider.as_str().to_string(),
-            outcome: crate::stats::provider_failure_outcome(status),
-            error_kind: Some(crate::stats::provider_error_kind(status).to_string()),
-            credits: 0,
-            exa_variant: None,
-            paced_ms,
-            timing_ms,
-        },
-    );
-    crate::stats::record_search_failure_for_context(ctx, provider.as_str(), status, timing_ms);
+    ctx.record_stats(crate::stats::StatsEvent::SearchProvider {
+        provider: provider.as_str().to_string(),
+        outcome: crate::stats::provider_failure_outcome(status),
+        error_kind: Some(crate::stats::provider_error_kind(status).to_string()),
+        credits: 0,
+        exa_variant: None,
+        paced_ms,
+        timing_ms,
+    });
+    ctx.record_search_failure(provider.as_str(), status, timing_ms);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2522,18 +2437,15 @@ async fn search_federated(
         // was only slower than the others, not failing.
         for provider in pending {
             let abandoned_cost = budget::estimated_cost(provider, sub_limit, options);
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::SearchProvider {
-                    provider: provider.as_str().to_string(),
-                    outcome: crate::stats::ProviderCallOutcome::Abandoned,
-                    error_kind: None,
-                    credits: abandoned_cost,
-                    exa_variant: None,
-                    paced_ms: 0,
-                    timing_ms: 0,
-                },
-            );
+            ctx.record_stats(crate::stats::StatsEvent::SearchProvider {
+                provider: provider.as_str().to_string(),
+                outcome: crate::stats::ProviderCallOutcome::Abandoned,
+                error_kind: None,
+                credits: abandoned_cost,
+                exa_variant: None,
+                paced_ms: 0,
+                timing_ms: 0,
+            });
             attempt_log.push(crate::history::SearchAttemptRecord {
                 provider: provider.as_str().to_string(),
                 outcome: "abandoned".to_string(),

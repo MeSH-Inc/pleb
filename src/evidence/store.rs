@@ -112,6 +112,30 @@ struct SchemaVersionPeek {
     schema_version: Option<u32>,
 }
 
+fn decode_versioned<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    target: &str,
+    schema_version: impl FnOnce(&T) -> u32,
+) -> Result<T, EvidenceError> {
+    match serde_json::from_slice::<T>(bytes) {
+        Ok(value) => {
+            let found = schema_version(&value);
+            if found != SCHEMA_VERSION {
+                return Err(EvidenceError::UnsupportedSchemaVersion {
+                    target: target.into(),
+                    found,
+                    supported: SCHEMA_VERSION,
+                });
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            peek_schema_version(bytes, target)?;
+            Err(integrity(&format!("{target}: {error}")))
+        }
+    }
+}
+
 fn peek_schema_version(bytes: &[u8], target: &str) -> Result<(), EvidenceError> {
     if let Ok(SchemaVersionPeek {
         schema_version: Some(found),
@@ -599,7 +623,7 @@ impl EvidenceStore {
         // A rejected first write must not leave a registry or collection lock file.
         // The provisional ID has the same encoded length as every committed ID.
         let initial_bytes =
-            record.source_bytes + record.projected_bytes + encode_record(&record)?.len() as u64;
+            record.source_bytes + record.projected_bytes + record_encoded_len(&record)? as u64;
         if initial_bytes > initial.max_total_bytes {
             let existing = Self::open_existing(state_dir)?;
             let present = match &existing {
@@ -1063,15 +1087,8 @@ impl LockedCollection {
         lock: Lock,
     ) -> Result<Self, EvidenceError> {
         let bytes = directory.read_required(MANIFEST, MAX_MANIFEST_BYTES)?;
-        peek_schema_version(&bytes, MANIFEST)?;
-        let manifest: CollectionManifest = decode_json(&bytes, MANIFEST)?;
-        if manifest.schema_version != SCHEMA_VERSION {
-            return Err(EvidenceError::UnsupportedSchemaVersion {
-                target: MANIFEST.into(),
-                found: manifest.schema_version,
-                supported: SCHEMA_VERSION,
-            });
-        }
+        let manifest: CollectionManifest =
+            decode_versioned(&bytes, MANIFEST, |m: &CollectionManifest| m.schema_version)?;
         if manifest.collection != *name
             || !(1..=MAX_TOTAL_BYTES).contains(&manifest.max_total_bytes)
             || !(1..=MAX_SNAPSHOTS).contains(&manifest.max_snapshots)
@@ -1176,15 +1193,10 @@ impl LockedCollection {
         if sha256_hex(&encoded) != entry.record_sha256 {
             return Err(integrity(&record_name));
         }
-        peek_schema_version(&encoded, &record_name)?;
-        let record: SnapshotRecord = decode_json(&encoded, &record_name)?;
-        if record.schema_version != SCHEMA_VERSION {
-            return Err(EvidenceError::UnsupportedSchemaVersion {
-                target: record_name,
-                found: record.schema_version,
-                supported: SCHEMA_VERSION,
-            });
-        }
+        let record: SnapshotRecord =
+            decode_versioned(&encoded, &record_name, |r: &SnapshotRecord| {
+                r.schema_version
+            })?;
         if record.snapshot_id != *snapshot_id
             || record.collection != self.manifest.collection
             || record.acquired_sha256 != entry.acquired_sha256
@@ -1243,22 +1255,15 @@ impl LockedCollection {
     }
 
     fn has_orphans(&self) -> Result<bool, EvidenceError> {
-        if self
-            .directory
-            .names()?
-            .iter()
-            .any(|name| name.starts_with(".tmp-"))
-        {
+        if self.directory.names()?.iter().any(|n| is_orphan_temp(n)) {
             return Ok(true);
         }
-        if self.snapshots.names()?.iter().any(|name| {
-            name.starts_with(".tmp-")
-                || [".json", ".md"].into_iter().any(|suffix| {
-                    name.strip_suffix(suffix).is_some_and(|id| {
-                        SnapshotId::parse(id).is_ok() && !self.manifest.snapshots.contains_key(id)
-                    })
-                })
-        }) {
+        if self
+            .snapshots
+            .names()?
+            .iter()
+            .any(|name| is_orphan_snapshot(name, &self.manifest))
+        {
             return Ok(true);
         }
         let live_blobs: std::collections::HashSet<&str> = self
@@ -1267,32 +1272,22 @@ impl LockedCollection {
             .values()
             .map(|entry| entry.acquired_sha256.as_str())
             .collect();
-        if self.blobs.names()?.iter().any(|name| {
-            name.starts_with(".tmp-")
-                || name
-                    .strip_suffix(".blob")
-                    .is_some_and(|digest| valid_digest(digest) && !live_blobs.contains(digest))
-        }) {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(self
+            .blobs
+            .names()?
+            .iter()
+            .any(|name| is_orphan_blob(name, |digest| live_blobs.contains(digest))))
     }
 
     pub(super) fn list_orphan_files(&self) -> Result<Vec<String>, EvidenceError> {
         let mut orphans = Vec::new();
         for name in self.directory.names()? {
-            if name.starts_with(".tmp-") {
+            if is_orphan_temp(&name) {
                 orphans.push(name);
             }
         }
         for name in self.snapshots.names()? {
-            let is_orphan = name.starts_with(".tmp-")
-                || [".json", ".md"].into_iter().any(|suffix| {
-                    name.strip_suffix(suffix).is_some_and(|id| {
-                        SnapshotId::parse(id).is_ok() && !self.manifest.snapshots.contains_key(id)
-                    })
-                });
-            if is_orphan {
+            if is_orphan_snapshot(&name, &self.manifest) {
                 orphans.push(format!("snapshots/{name}"));
             }
         }
@@ -1303,11 +1298,7 @@ impl LockedCollection {
             .map(|entry| entry.acquired_sha256.as_str())
             .collect();
         for name in self.blobs.names()? {
-            let is_orphan = name.starts_with(".tmp-")
-                || name
-                    .strip_suffix(".blob")
-                    .is_some_and(|digest| valid_digest(digest) && !live_blobs.contains(digest));
-            if is_orphan {
+            if is_orphan_blob(&name, |digest| live_blobs.contains(digest)) {
                 orphans.push(format!("blobs/{name}"));
             }
         }
@@ -1473,6 +1464,26 @@ impl LockedCollection {
     }
 }
 
+fn is_orphan_temp(name: &str) -> bool {
+    name.starts_with(".tmp-")
+}
+
+fn is_orphan_snapshot(name: &str, manifest: &CollectionManifest) -> bool {
+    is_orphan_temp(name)
+        || [".json", ".md"].into_iter().any(|suffix| {
+            name.strip_suffix(suffix).is_some_and(|id| {
+                SnapshotId::parse(id).is_ok() && !manifest.snapshots.contains_key(id)
+            })
+        })
+}
+
+fn is_orphan_blob(name: &str, is_live: impl FnOnce(&str) -> bool) -> bool {
+    is_orphan_temp(name)
+        || name
+            .strip_suffix(".blob")
+            .is_some_and(|digest| valid_digest(digest) && !is_live(digest))
+}
+
 fn collect_orphans(
     directory: &Directory,
     blobs: &Directory,
@@ -1483,21 +1494,9 @@ fn collect_orphans(
     // A previous writer may have exited between renaming the manifest and
     // syncing this directory. Persist the observed manifest before unlinking.
     directory.sync()?;
-    snapshots.remove_matching(|name| {
-        name.starts_with(".tmp-")
-            || [".json", ".md"].into_iter().any(|suffix| {
-                name.strip_suffix(suffix).is_some_and(|id| {
-                    SnapshotId::parse(id).is_ok() && !manifest.snapshots.contains_key(id)
-                })
-            })
-    })?;
-    blobs.remove_matching(|name| {
-        name.starts_with(".tmp-")
-            || name
-                .strip_suffix(".blob")
-                .is_some_and(|digest| valid_digest(digest) && !live_blobs.contains_key(digest))
-    })?;
-    directory.remove_matching(|name| name.starts_with(".tmp-"))
+    snapshots.remove_matching(|name| is_orphan_snapshot(name, manifest))?;
+    blobs.remove_matching(|name| is_orphan_blob(name, |digest| live_blobs.contains_key(digest)))?;
+    directory.remove_matching(is_orphan_temp)
 }
 
 fn record_size_error(error: serde_json::Error) -> EvidenceError {
@@ -1538,6 +1537,15 @@ fn validate_record_size(variable_fields: &impl Serialize) -> Result<(), Evidence
         bytes: None,
     };
     serde_json::to_writer(&mut writer, variable_fields).map_err(record_size_error)
+}
+
+fn record_encoded_len(record: &SnapshotRecord) -> Result<usize, EvidenceError> {
+    let mut writer = RecordWriter {
+        remaining: MAX_RECORD_JSON_BYTES,
+        bytes: None,
+    };
+    serde_json::to_writer(&mut writer, record).map_err(record_size_error)?;
+    Ok(MAX_RECORD_JSON_BYTES - writer.remaining)
 }
 
 fn encode_record(record: &SnapshotRecord) -> Result<Vec<u8>, EvidenceError> {

@@ -6,7 +6,6 @@
 
 use std::process::ExitCode;
 
-use pleb::arguments::Sha256Digest;
 use pleb::cli::{HistoryAction, HistoryExportFormat};
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::evidence::{self, McpAccess};
@@ -14,9 +13,36 @@ use pleb::history::{
     self, CustodyLevel, HistoryConfigUpdate, HistoryPayload, HistoryPromoteOutput,
     HistoryQueryFilter, DEFAULT_LIST_LIMIT,
 };
+use pleb::surface::Sha256Digest;
+use serde::Serialize;
 
 use crate::evidence_command::SyncDispatch;
 use crate::{print_json, CliError};
+
+fn parse_optional_since_ms(since: Option<&str>, now_ms: u64) -> Result<Option<u64>, CliError> {
+    match since {
+        Some(raw) => history::parse_window_cutoff_ms(raw, now_ms)
+            .map(Some)
+            .map_err(|err| CliError::invalid_input(err.to_string())),
+        None => Ok(None),
+    }
+}
+
+fn emit_history<T: Serialize>(
+    json: bool,
+    quiet: bool,
+    value: &T,
+    format_text: impl FnOnce(&T) -> String,
+) -> Result<ExitCode, CliError> {
+    if json {
+        print_json(value).map(|()| ExitCode::SUCCESS)
+    } else if !quiet {
+        print!("{}", format_text(value));
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
 
 pub fn try_run_sync(
     action: Option<HistoryAction>,
@@ -59,16 +85,9 @@ pub fn try_run_sync(
                 ))
             } else {
                 let now_ms = history::now_epoch_ms();
-                let since_ms = match since.as_deref() {
-                    Some(raw) => match history::parse_window_cutoff_ms(raw, now_ms) {
-                        Ok(ms) => Some(ms),
-                        Err(err) => {
-                            return SyncDispatch::Done(Err(CliError::invalid_input(
-                                err.to_string(),
-                            )))
-                        }
-                    },
-                    None => None,
+                let since_ms = match parse_optional_since_ms(since.as_deref(), now_ms) {
+                    Ok(ms) => ms,
+                    Err(err) => return SyncDispatch::Done(Err(err)),
                 };
                 let filter = HistoryQueryFilter {
                     since_ms,
@@ -82,13 +101,10 @@ pub fn try_run_sync(
                 };
                 match history::list_history_at(state_dir, &filter, now_ms) {
                     Ok(out) => {
-                        if json {
-                            print_json(&out).map(|()| ExitCode::SUCCESS)
-                        } else if jsonl {
+                        if jsonl {
                             emit_jsonl(&out.records)
                         } else {
-                            print!("{}", history::format_history_list(&out));
-                            Ok(ExitCode::SUCCESS)
+                            emit_history(json, false, &out, history::format_history_list)
                         }
                     }
                     Err(err) => Err(CliError::invalid_input(err.to_string())),
@@ -113,16 +129,9 @@ pub fn try_run_sync(
                 ))
             } else {
                 let now_ms = history::now_epoch_ms();
-                let since_ms = match since.as_deref() {
-                    Some(raw) => match history::parse_window_cutoff_ms(raw, now_ms) {
-                        Ok(ms) => Some(ms),
-                        Err(err) => {
-                            return SyncDispatch::Done(Err(CliError::invalid_input(
-                                err.to_string(),
-                            )))
-                        }
-                    },
-                    None => None,
+                let since_ms = match parse_optional_since_ms(since.as_deref(), now_ms) {
+                    Ok(ms) => ms,
+                    Err(err) => return SyncDispatch::Done(Err(err)),
                 };
                 let filter = HistoryQueryFilter {
                     since_ms,
@@ -136,13 +145,10 @@ pub fn try_run_sync(
                 };
                 match history::search_history_at(state_dir, &query, &filter, now_ms) {
                     Ok(out) => {
-                        if json {
-                            print_json(&out).map(|()| ExitCode::SUCCESS)
-                        } else if jsonl {
+                        if jsonl {
                             emit_jsonl(&out.records)
                         } else {
-                            print!("{}", history::format_history_search(&out));
-                            Ok(ExitCode::SUCCESS)
+                            emit_history(json, false, &out, history::format_history_search)
                         }
                     }
                     Err(err) => Err(CliError::invalid_input(err.to_string())),
@@ -150,14 +156,7 @@ pub fn try_run_sync(
             }
         }
         HistoryAction::Show { id } => match history::show_history(state_dir, &id) {
-            Ok(Some(out)) => {
-                if json {
-                    print_json(&out).map(|()| ExitCode::SUCCESS)
-                } else {
-                    print!("{}", history::format_history_show(&out));
-                    Ok(ExitCode::SUCCESS)
-                }
-            }
+            Ok(Some(out)) => emit_history(json, false, &out, history::format_history_show),
             Ok(None) => Err(CliError::runtime(
                 "not_found",
                 format!("history entry not found: {id}"),
@@ -166,14 +165,7 @@ pub fn try_run_sync(
         },
         HistoryAction::Timeline { url, limit } => {
             match history::timeline_history(state_dir, &url, limit) {
-                Ok(out) => {
-                    if json {
-                        print_json(&out).map(|()| ExitCode::SUCCESS)
-                    } else {
-                        print!("{}", history::format_history_timeline(&out));
-                        Ok(ExitCode::SUCCESS)
-                    }
-                }
+                Ok(out) => emit_history(json, false, &out, history::format_history_timeline),
                 Err(err) => Err(CliError::invalid_input(err.to_string())),
             }
         }
@@ -186,14 +178,9 @@ pub fn try_run_sync(
             format,
         } => {
             let now_ms = history::now_epoch_ms();
-            let since_ms = match since.as_deref() {
-                Some(raw) => match history::parse_window_cutoff_ms(raw, now_ms) {
-                    Ok(ms) => Some(ms),
-                    Err(err) => {
-                        return SyncDispatch::Done(Err(CliError::invalid_input(err.to_string())))
-                    }
-                },
-                None => None,
+            let since_ms = match parse_optional_since_ms(since.as_deref(), now_ms) {
+                Ok(ms) => ms,
+                Err(err) => return SyncDispatch::Done(Err(err)),
             };
             let filter = HistoryQueryFilter {
                 since_ms,
@@ -229,58 +216,27 @@ pub fn try_run_sync(
                 history::delete_by_ids(state_dir, &ids)
             };
             match outcome {
-                Ok(del) => {
-                    if json {
-                        print_json(&del).map(|()| ExitCode::SUCCESS)
-                    } else if !quiet {
-                        print!("{}", history::format_delete_outcome(&del));
-                        Ok(ExitCode::SUCCESS)
-                    } else {
-                        Ok(ExitCode::SUCCESS)
-                    }
-                }
+                Ok(del) => emit_history(json, quiet, &del, history::format_delete_outcome),
                 Err(err) => Err(CliError::invalid_input(err.to_string())),
             }
         }
         HistoryAction::Prune { before } => {
             let now_ms = history::now_epoch_ms();
-            let cutoff_ms = match before.as_deref() {
-                Some(raw) => match history::parse_window_cutoff_ms(raw, now_ms) {
-                    Ok(ms) => ms,
-                    Err(err) => {
-                        return SyncDispatch::Done(Err(CliError::invalid_input(err.to_string())))
-                    }
-                },
-                None => {
+            let cutoff_ms = match parse_optional_since_ms(before.as_deref(), now_ms) {
+                Ok(Some(ms)) => ms,
+                Ok(None) => {
                     let eff = history::resolve_history_config(state_dir);
                     now_ms.saturating_sub(u64::from(eff.retention_days) * 86_400_000)
                 }
+                Err(err) => return SyncDispatch::Done(Err(err)),
             };
             match history::prune_history_before(state_dir, cutoff_ms) {
-                Ok(outcome) => {
-                    if json {
-                        print_json(&outcome).map(|()| ExitCode::SUCCESS)
-                    } else if !quiet {
-                        print!("{}", history::format_prune_outcome(&outcome));
-                        Ok(ExitCode::SUCCESS)
-                    } else {
-                        Ok(ExitCode::SUCCESS)
-                    }
-                }
+                Ok(outcome) => emit_history(json, quiet, &outcome, history::format_prune_outcome),
                 Err(err) => Err(CliError::runtime("runtime_error", err)),
             }
         }
         HistoryAction::Clear { all } => match history::clear_history(state_dir, all) {
-            Ok(outcome) => {
-                if json {
-                    print_json(&outcome).map(|()| ExitCode::SUCCESS)
-                } else if !quiet {
-                    print!("{}", history::format_clear_outcome(&outcome));
-                    Ok(ExitCode::SUCCESS)
-                } else {
-                    Ok(ExitCode::SUCCESS)
-                }
-            }
+            Ok(outcome) => emit_history(json, quiet, &outcome, history::format_clear_outcome),
             Err(err) => Err(CliError::runtime("runtime_error", err)),
         },
         HistoryAction::Config {
@@ -330,16 +286,7 @@ pub fn try_run_sync(
                 Ok(history::resolve_history_config(state_dir))
             };
             match result {
-                Ok(cfg) => {
-                    if json {
-                        print_json(&cfg).map(|()| ExitCode::SUCCESS)
-                    } else if !quiet {
-                        print!("{}", history::format_history_config(&cfg));
-                        Ok(ExitCode::SUCCESS)
-                    } else {
-                        Ok(ExitCode::SUCCESS)
-                    }
-                }
+                Ok(cfg) => emit_history(json, quiet, &cfg, history::format_history_config),
                 Err(err) => Err(CliError::invalid_input(err.to_string())),
             }
         }
@@ -381,6 +328,11 @@ pub async fn run_async(
                 Some(u) => (u, f.final_query_redacted),
                 None => (f.request_url.as_str(), f.request_query_redacted),
             };
+            if f.url_truncated || url.len() >= history::redact::MAX_URL_BYTES {
+                return Err(CliError::invalid_input(
+                    "cannot promote a receipt whose URL was truncated; run `pleb evidence capture` with the full URL explicitly",
+                ));
+            }
             if redacted {
                 return Err(CliError::invalid_input(
                     "cannot promote a receipt whose URL had sensitive query parameters redacted",
@@ -393,6 +345,11 @@ pub async fn run_async(
                 Some(u) => (u, e.final_query_redacted),
                 None => (e.request_url.as_str(), e.request_query_redacted),
             };
+            if e.url_truncated || url.len() >= history::redact::MAX_URL_BYTES {
+                return Err(CliError::invalid_input(
+                    "cannot promote a receipt whose URL was truncated; run `pleb evidence capture` with the full URL explicitly",
+                ));
+            }
             if redacted {
                 return Err(CliError::invalid_input(
                     "cannot promote a receipt whose URL had sensitive query parameters redacted",

@@ -262,30 +262,38 @@ impl RuntimeContext {
         self.mcp_client_name.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Constructs an authorization-gated `HistoryRecorder` (zero reads/writes when
-    /// authenticated, opted out via `--no-history`, or configured `off`).
-    pub fn history_recorder(&self) -> crate::history::HistoryRecorder {
-        if self.is_authenticated() || self.config.no_history {
-            return crate::history::HistoryRecorder::disabled();
-        }
-        crate::history::HistoryRecorder::open_authorized(
-            &self.config.state_dir,
-            false,
-            false,
-            self.config.caller_surface,
-            self.mcp_client_name(),
-        )
-    }
-
     /// Cheap in-memory check before constructing history observations or cloning
     /// large payloads. The authoritative check remains inside `record_history_async`.
     pub fn history_recording_allowed(&self) -> bool {
         !self.is_authenticated() && !self.config.no_history
     }
 
+    /// Cheap read-only probe capturing the current history generation before acquisition
+    /// so a concurrent `history clear` during a slow render rejects the stale receipt.
+    pub fn capture_history_generation(&self) -> Option<u64> {
+        if !self.history_recording_allowed() {
+            return None;
+        }
+        crate::history::capture_history_generation(&self.config.state_dir)
+    }
+
     /// Executes a history recording closure off the async worker / MCP cooperative
     /// dispatcher so blocking filesystem locks can never stall concurrent requests.
     pub async fn record_history_async<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(crate::history::HistoryRecorder) -> Option<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.record_history_with_generation_async(None, f).await
+    }
+
+    /// Like `record_history_async`, but rejects the append if `expected_generation` was
+    /// invalidated by a concurrent `history clear` while acquisition was in flight.
+    pub async fn record_history_with_generation_async<F, R>(
+        &self,
+        expected_generation: Option<u64>,
+        f: F,
+    ) -> Option<R>
     where
         F: FnOnce(crate::history::HistoryRecorder) -> Option<R> + Send + 'static,
         R: Send + 'static,
@@ -297,8 +305,13 @@ impl RuntimeContext {
         let surface = self.config.caller_surface;
         let client = self.mcp_client_name();
         tokio::task::spawn_blocking(move || {
-            let recorder = crate::history::HistoryRecorder::open_authorized(
-                &state_dir, false, false, surface, client,
+            let recorder = crate::history::HistoryRecorder::open_authorized_with_generation(
+                &state_dir,
+                false,
+                false,
+                surface,
+                client,
+                expected_generation,
             );
             if !recorder.is_enabled() {
                 return None;
@@ -308,6 +321,79 @@ impl RuntimeContext {
         .await
         .ok()
         .flatten()
+    }
+
+    /// Best-effort stats event append; strictly skipped for authenticated sessions.
+    pub fn record_stats(&self, event: crate::stats::StatsEvent) {
+        if self.is_authenticated() {
+            return;
+        }
+        crate::stats::record_event(&self.config.state_dir, event);
+    }
+
+    /// Best-effort redacted fetch failure log write; strictly skipped for authenticated sessions.
+    pub(crate) fn record_fetch_failure(
+        &self,
+        err: &crate::fetch::FetchError,
+        requested_url: Option<&str>,
+        strategy: Option<&str>,
+        escalated: bool,
+        timing_ms: u64,
+    ) {
+        if self.is_authenticated() {
+            return;
+        }
+        crate::stats::record_fetch_failure(
+            &self.config.state_dir,
+            self.config.caller_surface,
+            err,
+            requested_url,
+            strategy,
+            escalated,
+            timing_ms,
+        );
+    }
+
+    /// Best-effort redacted search provider failure log write; strictly skipped for authenticated sessions.
+    pub(crate) fn record_search_failure(
+        &self,
+        provider: &str,
+        status: Option<u16>,
+        timing_ms: u64,
+    ) {
+        if self.is_authenticated() {
+            return;
+        }
+        crate::stats::record_search_failure(
+            &self.config.state_dir,
+            self.config.caller_surface,
+            provider,
+            status,
+            timing_ms,
+        );
+    }
+
+    /// Best-effort redacted crawl/map failure log write; strictly skipped for authenticated sessions.
+    pub(crate) fn record_traversal_failure(
+        &self,
+        op: crate::stats::FailureOp,
+        start_url: &str,
+        kind: &str,
+        err: &anyhow::Error,
+        timing_ms: u64,
+    ) {
+        if self.is_authenticated() {
+            return;
+        }
+        crate::stats::record_traversal_failure(
+            &self.config.state_dir,
+            self.config.caller_surface,
+            op,
+            start_url,
+            kind,
+            err,
+            timing_ms,
+        );
     }
 
     /// Lazily initialize the primary `TransportClient` on first network use so
