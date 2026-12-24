@@ -2,6 +2,7 @@ pub mod budget;
 pub mod cache;
 pub mod onboarding;
 pub mod providers;
+pub mod read;
 pub mod state;
 
 use anyhow::{bail, Context, Result};
@@ -10,19 +11,24 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 use crate::arguments::SearchLimit;
 use crate::auth::{self, CredentialProvider, CredentialSource, ResolvedCredential};
+use crate::calendar::now_unix_secs;
 use crate::context::RuntimeContext;
 use crate::extract::url::normalize_crawl_url;
 
+pub use crate::policy::result_matches_site;
 pub use onboarding::{
     decline_search_keys, search_onboarding, zero_key_search_hint, MissingSearchProvider,
     SearchCapabilityCoverage, SearchOnboarding, SearchOnboardingState, ZERO_KEY_SEARCH_HINT,
 };
 pub use providers::{clean_ddg_url, parse_brave_json, parse_ddg_html, parse_tavily_json};
+pub use read::{
+    execute_search_read_requests, prepare_search_read_requests, PreparedSearchReadRequests,
+};
 pub use state::{
     civil_from_days, clear_provider_cooldown, clear_search_state, days_from_civil,
     parse_retry_after, provider_health_summary, ProviderHealthEntry,
@@ -34,7 +40,7 @@ pub use budget::{
     BudgetStanding, BudgetStatus, UsageEndpoints, UserBudget,
 };
 
-use budget::BudgetSkip;
+use budget::BudgetPlan;
 use providers::{
     execute_json_provider, search_ddg, ProviderFailure, ProviderSuccess, SearchHttpTransport,
 };
@@ -90,6 +96,35 @@ pub enum SearchProvider {
     #[serde(rename = "duckduckgo")]
     DuckDuckGo,
     Federated,
+}
+
+impl SearchProvider {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Brave => "brave",
+            Self::Tavily => "tavily",
+            Self::Serper => "serper",
+            Self::Exa => "exa",
+            Self::Firecrawl => "firecrawl",
+            Self::Searxng => "searxng",
+            Self::DuckDuckGo => "duckduckgo",
+            Self::Federated => "federated",
+        }
+    }
+
+    pub const fn concrete(self) -> Option<ConcreteProvider> {
+        match self {
+            Self::Brave => Some(ConcreteProvider::Brave),
+            Self::Tavily => Some(ConcreteProvider::Tavily),
+            Self::Serper => Some(ConcreteProvider::Serper),
+            Self::Exa => Some(ConcreteProvider::Exa),
+            Self::Firecrawl => Some(ConcreteProvider::Firecrawl),
+            Self::Searxng => Some(ConcreteProvider::Searxng),
+            Self::DuckDuckGo => Some(ConcreteProvider::DuckDuckGo),
+            Self::Auto | Self::Federated => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, clap::ValueEnum)]
@@ -515,10 +550,7 @@ fn build_search_provider_status_map(
     for &provider in ConcreteProvider::ALL {
         budget::apply_default_budget(&mut effective_budgets, provider);
     }
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now_secs = now_unix_secs();
 
     let mut statuses = BTreeMap::new();
     for &provider in CredentialProvider::SEARCH_PROVIDERS {
@@ -651,16 +683,6 @@ pub(crate) fn exclude_site_constraints(query: &str, exclude_site: Option<&str>) 
     out
 }
 
-/// Whether `url` matches any domain/path entry in `sites`.
-pub(crate) fn result_matches_any_site(url: &str, sites: &[String]) -> bool {
-    sites.iter().any(|site| result_matches_site(url, site))
-}
-
-/// Whether `raw` lies in publisher read scope for any entry in `sites`.
-pub(crate) fn in_any_read_scope(raw: &str, sites: &[String]) -> bool {
-    sites.iter().any(|site| in_read_scope(raw, site))
-}
-
 /// Whether `published_date` carries a parseable ISO calendar date strictly before `after`.
 /// Undated results (`None`) and non-ISO labels return `false` so they are never dropped.
 pub(crate) fn published_date_before(published_date: Option<&str>, after: &str) -> bool {
@@ -672,62 +694,6 @@ pub(crate) fn published_date_before(published_date: Option<&str>, after: &str) -
         return false;
     };
     crate::calendar::is_iso_date(prefix) && prefix < after
-}
-
-/// Whether `url` lies within `site` (`host[/path]`): the host or a subdomain of it, and when
-/// `site` has a path, that path or a page beneath it. Unparseable URLs are kept.
-pub fn result_matches_site(url: &str, site: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return true;
-    };
-    let Some(host) = parsed.host_str() else {
-        return true;
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let (site_host, site_path) = site.split_once('/').unwrap_or((site, ""));
-    let site_host = site_host.to_ascii_lowercase();
-    let site_host = site_host.split(':').next().unwrap_or_default();
-    let site_host = site_host.strip_prefix("*.").unwrap_or(site_host);
-    let site_host = site_host.strip_prefix("www.").unwrap_or(site_host);
-    let host_matches = host == site_host
-        || host
-            .strip_suffix(site_host)
-            .is_some_and(|rest| rest.ends_with('.'));
-    if !host_matches {
-        return false;
-    }
-    let site_path = site_path.trim_matches('/').to_ascii_lowercase();
-    if site_path.is_empty() {
-        return true;
-    }
-    let path = parsed.path().trim_start_matches('/').to_ascii_lowercase();
-    path.strip_prefix(&site_path)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
-// The fragment is never sent to the publisher. Keep the original URL
-// on the first result for attribution and retain distinct query strings.
-fn read_destination(raw: &str) -> &str {
-    raw.split_once('#').map_or(raw, |(url, _)| url)
-}
-
-// Publisher reads fail closed on malformed targets, userinfo and a
-// different explicit port. Link-only search keeps its existing filter.
-pub(crate) fn in_read_scope(raw: &str, site: &str) -> bool {
-    let Ok(url) = url::Url::parse(raw) else {
-        return false;
-    };
-    let host = site.split('/').next().unwrap_or_default();
-    let port_matches = host.split_once(':').is_none_or(|(_, port)| {
-        port.parse::<u16>()
-            .is_ok_and(|port| Some(port) == url.port_or_known_default())
-    });
-    port_matches
-        && url.username().is_empty()
-        && url.password().is_none()
-        && matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some()
-        && result_matches_site(raw, site)
 }
 
 fn warn_site_drops(site: &str, dropped: usize) {
@@ -853,14 +819,15 @@ pub fn resolve_search_read_sites(
     Ok(sites)
 }
 
-pub fn build_brave_search_url(
+pub(crate) fn build_brave_search_url_at(
+    endpoint: &str,
     query: &str,
     num_results: usize,
     freshness: Option<Freshness>,
     extra_snippets: bool,
 ) -> String {
     let encoded = crate::extract::url::percent_encode(query);
-    let mut url = format!("{BRAVE_SEARCH_ENDPOINT}?count={num_results}&q={encoded}");
+    let mut url = format!("{endpoint}?count={num_results}&q={encoded}");
     if let Some(f) = freshness {
         url.push_str("&freshness=");
         url.push_str(f.brave_param());
@@ -871,14 +838,37 @@ pub fn build_brave_search_url(
     url
 }
 
-pub fn build_ddg_search_url(query: &str, freshness: Option<Freshness>) -> String {
+pub fn build_brave_search_url(
+    query: &str,
+    num_results: usize,
+    freshness: Option<Freshness>,
+    extra_snippets: bool,
+) -> String {
+    build_brave_search_url_at(
+        BRAVE_SEARCH_ENDPOINT,
+        query,
+        num_results,
+        freshness,
+        extra_snippets,
+    )
+}
+
+pub(crate) fn build_ddg_search_url_at(
+    endpoint: &str,
+    query: &str,
+    freshness: Option<Freshness>,
+) -> String {
     let encoded = crate::extract::url::percent_encode(query);
-    let mut url = format!("{DDG_SEARCH_ENDPOINT}?q={encoded}");
+    let mut url = format!("{endpoint}?q={encoded}");
     if let Some(f) = freshness {
         url.push_str("&df=");
         url.push_str(f.ddg_param());
     }
     url
+}
+
+pub fn build_ddg_search_url(query: &str, freshness: Option<Freshness>) -> String {
+    build_ddg_search_url_at(DDG_SEARCH_ENDPOINT, query, freshness)
 }
 
 /// Strict lexical needle detector on raw `query` (never `effective_query` with `site:`).
@@ -1360,7 +1350,8 @@ pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider)
         budget: Some(BudgetPolicy::Ignore),
         no_cache: true,
     };
-    let probe_attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut probe_attempts = Vec::new();
+    let explicit_cred = resolve_explicit_credential_pair(&ctx.config.state_dir, concrete, None)?;
     let response = search_explicit(
         ctx,
         concrete,
@@ -1368,11 +1359,77 @@ pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider)
         1,
         &options,
         &ProviderEndpoints::default(),
-        None,
-        &probe_attempts,
+        explicit_cred.resolve(concrete, None),
+        &mut probe_attempts,
     )
     .await?;
     Ok(response.results.len())
+}
+
+enum ExplicitCredential {
+    None,
+    Shared {
+        fp: Option<String>,
+    },
+    Owned {
+        cred: ResolvedCredential,
+        fp: String,
+    },
+}
+
+impl ExplicitCredential {
+    fn fingerprint(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Shared { fp } => fp.as_deref(),
+            Self::Owned { fp, .. } => Some(fp.as_str()),
+        }
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        provider: ConcreteProvider,
+        shared: Option<&'a SearchCredentials>,
+    ) -> (Option<&'a ResolvedCredential>, Option<String>) {
+        match self {
+            Self::None => (None, None),
+            Self::Shared { fp } => (
+                shared.and_then(|(creds, _)| creds.get(&provider)),
+                fp.clone(),
+            ),
+            Self::Owned { cred, fp } => (Some(cred), Some(fp.clone())),
+        }
+    }
+}
+
+fn resolve_explicit_credential_pair(
+    state_dir: &Path,
+    provider: ConcreteProvider,
+    shared: Option<&SearchCredentials>,
+) -> Result<ExplicitCredential> {
+    let Some(cp) = provider.credential_provider() else {
+        return Ok(ExplicitCredential::None);
+    };
+    if let Some((creds, fps)) = shared {
+        if creds.contains_key(&provider) {
+            let fp = fps.get(&provider).cloned().or_else(|| {
+                creds
+                    .get(&provider)
+                    .map(|found| key_fingerprint(found.value.as_str()))
+            });
+            return Ok(ExplicitCredential::Shared { fp });
+        }
+    }
+    let cred = auth::resolve_credential(state_dir, cp)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} is not configured (set {} or run `pleb auth set {}`)",
+            provider.as_str(),
+            cp.env_var(),
+            cp.as_str()
+        )
+    })?;
+    let fp = key_fingerprint(cred.value.as_str());
+    Ok(ExplicitCredential::Owned { cred, fp })
 }
 
 pub async fn search(
@@ -1405,15 +1462,24 @@ pub async fn search_with_endpoints(
 
     // One credential read (a Keychain round trip when the vault is in use) serves the dispatch
     // and the usage refresh; it blocks, so it runs off the async workers.
+    let explicit_provider = options.provider.concrete();
     let state_dir = ctx.config.state_dir.clone();
-    let resolved = tokio::task::spawn_blocking(move || cached_credentials(&state_dir))
-        .await
-        .context("search credential resolution task failed")?;
+    let (resolved, explicit_cred) = tokio::task::spawn_blocking(move || {
+        let resolved = cached_credentials(&state_dir);
+        let explicit_cred = explicit_provider.map(|concrete| {
+            let shared = resolved.as_ref().ok().map(Arc::as_ref);
+            resolve_explicit_credential_pair(&state_dir, concrete, shared)
+        });
+        (resolved, explicit_cred)
+    })
+    .await
+    .context("search credential resolution task failed")?;
     let shared: Option<Arc<SearchCredentials>> = match options.provider {
         SearchProvider::Auto | SearchProvider::Federated => Some(resolved?),
         // An explicit provider only needs its own key; a broken unrelated one must not fail it.
         _ => resolved.ok(),
     };
+    let explicit_cred: Option<Result<ExplicitCredential>> = explicit_cred;
 
     let mode = match options.provider {
         SearchProvider::Auto => crate::stats::SearchModeKind::Auto,
@@ -1428,29 +1494,9 @@ pub async fn search_with_endpoints(
             Some((_, fingerprints)) => fingerprints.clone(),
             None => BTreeMap::new(),
         };
-        if !matches!(
-            options.provider,
-            SearchProvider::Auto | SearchProvider::Federated
-        ) {
-            let explicit_concrete = match options.provider {
-                SearchProvider::Brave => Some(ConcreteProvider::Brave),
-                SearchProvider::Tavily => Some(ConcreteProvider::Tavily),
-                SearchProvider::Serper => Some(ConcreteProvider::Serper),
-                SearchProvider::Exa => Some(ConcreteProvider::Exa),
-                SearchProvider::Firecrawl => Some(ConcreteProvider::Firecrawl),
-                SearchProvider::Searxng => Some(ConcreteProvider::Searxng),
-                SearchProvider::DuckDuckGo => Some(ConcreteProvider::DuckDuckGo),
-                SearchProvider::Auto | SearchProvider::Federated => None,
-            };
-            if let Some(concrete) = explicit_concrete {
-                if let std::collections::btree_map::Entry::Vacant(entry) = fps.entry(concrete) {
-                    if let Some(cp) = concrete.credential_provider() {
-                        if let Ok(Some(cred)) = auth::resolve_credential(&ctx.config.state_dir, cp)
-                        {
-                            entry.insert(key_fingerprint(cred.value.as_str()));
-                        }
-                    }
-                }
+        if let (Some(concrete), Some(Ok(cred))) = (explicit_provider, explicit_cred.as_ref()) {
+            if let Some(fp) = cred.fingerprint() {
+                fps.entry(concrete).or_insert_with(|| fp.to_string());
             }
         }
         Some(cache::compute_cache_key(
@@ -1465,10 +1511,7 @@ pub async fn search_with_endpoints(
     };
 
     if let Some(ref key) = cache_key {
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now_secs = now_unix_secs();
         if let Some(mut hit) = cache::lookup_cached_search(&ctx.config.state_dir, key, now_secs) {
             hit.timing_ms = start.elapsed().as_millis() as u64;
             crate::stats::record_for_context(
@@ -1488,106 +1531,101 @@ pub async fn search_with_endpoints(
                         .collect(),
                 },
             );
-            let obs = build_search_history_observation(
-                query,
-                options,
-                Some(&hit),
-                Vec::new(),
-                true,
-                hit.timing_ms,
-                None,
-            );
-            hit.history_id = ctx
-                .record_history_async(move |rec| rec.record_search(&obs))
-                .await;
+            if ctx.history_recording_allowed() {
+                let obs = build_search_history_observation(
+                    query,
+                    options,
+                    Some(&hit),
+                    Vec::new(),
+                    true,
+                    hit.timing_ms,
+                    None,
+                );
+                hit.history_id = ctx
+                    .record_history_async(move |rec| rec.record_search(&obs))
+                    .await;
+            }
             return Ok(hit);
         }
     }
 
-    let attempt_log: Arc<std::sync::Mutex<Vec<crate::history::SearchAttemptRecord>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    let dispatch = async {
-        match options.provider {
-            SearchProvider::Auto => {
-                let (creds, fingerprints) = shared.as_deref().expect("resolved for auto");
-                search_auto(
-                    ctx,
-                    query,
-                    count,
-                    options,
-                    endpoints,
-                    creds,
-                    fingerprints,
-                    &attempt_log,
-                )
-                .await
+    let mut recorded_attempts: Vec<crate::history::SearchAttemptRecord> = Vec::new();
+    let dispatch_res = {
+        let dispatch = async {
+            match options.provider {
+                SearchProvider::Auto => {
+                    let (creds, fingerprints) = shared.as_deref().expect("resolved for auto");
+                    search_auto(
+                        ctx,
+                        query,
+                        count,
+                        options,
+                        endpoints,
+                        creds,
+                        fingerprints,
+                        &mut recorded_attempts,
+                    )
+                    .await
+                }
+                SearchProvider::Federated => {
+                    let (creds, fingerprints) = shared.as_deref().expect("resolved for federated");
+                    search_federated(
+                        ctx,
+                        query,
+                        count,
+                        options,
+                        endpoints,
+                        creds,
+                        fingerprints,
+                        &mut recorded_attempts,
+                    )
+                    .await
+                }
+                explicit => {
+                    let provider = explicit.concrete().expect("explicit provider is concrete");
+                    let cred_ref = explicit_cred.expect("explicit credential resolved")?;
+                    let cred_pair = cred_ref.resolve(provider, shared.as_deref());
+                    search_explicit(
+                        ctx,
+                        provider,
+                        query,
+                        count,
+                        options,
+                        endpoints,
+                        cred_pair,
+                        &mut recorded_attempts,
+                    )
+                    .await
+                }
             }
-            SearchProvider::Federated => {
-                let (creds, fingerprints) = shared.as_deref().expect("resolved for federated");
-                search_federated(
-                    ctx,
-                    query,
-                    count,
-                    options,
-                    endpoints,
-                    creds,
-                    fingerprints,
-                    &attempt_log,
-                )
-                .await
+        };
+        // Usage refreshes run beside the search and inform the next routing decision only: they may
+        // not hold the answer back for more than a short grace once the search itself is done.
+        let refresh = match (&endpoints.usage, shared.as_deref()) {
+            (Some(usage), Some((creds, fingerprints))) => {
+                BudgetRefresh::stale(ctx, usage, false, creds, fingerprints)
             }
-            explicit => {
-                let provider = match explicit {
-                    SearchProvider::Brave => ConcreteProvider::Brave,
-                    SearchProvider::Tavily => ConcreteProvider::Tavily,
-                    SearchProvider::Serper => ConcreteProvider::Serper,
-                    SearchProvider::Exa => ConcreteProvider::Exa,
-                    SearchProvider::Firecrawl => ConcreteProvider::Firecrawl,
-                    SearchProvider::Searxng => ConcreteProvider::Searxng,
-                    SearchProvider::DuckDuckGo => ConcreteProvider::DuckDuckGo,
-                    SearchProvider::Auto | SearchProvider::Federated => unreachable!(),
-                };
-                search_explicit(
-                    ctx,
-                    provider,
-                    query,
-                    count,
-                    options,
-                    endpoints,
-                    shared.as_deref(),
-                    &attempt_log,
-                )
-                .await
+            _ => BudgetRefresh::default(),
+        };
+        let refreshing = refresh.run(ctx);
+        tokio::pin!(dispatch);
+        tokio::pin!(refreshing);
+        let mut refreshed = false;
+        let response = loop {
+            tokio::select! {
+                response = &mut dispatch => break response,
+                () = &mut refreshing, if !refreshed => refreshed = true,
             }
+        };
+        if !refreshed
+            && tokio::time::timeout(REFRESH_GRACE, &mut refreshing)
+                .await
+                .is_err()
+        {
+            refresh.record_unfinished(ctx).await;
         }
+        response
     };
-    // Usage refreshes run beside the search and inform the next routing decision only: they may
-    // not hold the answer back for more than a short grace once the search itself is done.
-    let refresh = match (&endpoints.usage, shared.as_deref()) {
-        (Some(usage), Some((creds, fingerprints))) => {
-            BudgetRefresh::stale(ctx, usage, false, creds, fingerprints)
-        }
-        _ => BudgetRefresh::default(),
-    };
-    let refreshing = refresh.run(ctx);
-    tokio::pin!(dispatch);
-    tokio::pin!(refreshing);
-    let mut refreshed = false;
-    let response = loop {
-        tokio::select! {
-            response = &mut dispatch => break response,
-            () = &mut refreshing, if !refreshed => refreshed = true,
-        }
-    };
-    if !refreshed
-        && tokio::time::timeout(REFRESH_GRACE, &mut refreshing)
-            .await
-            .is_err()
-    {
-        refresh.record_unfinished(ctx).await;
-    }
-    let dispatch_res = response;
-    let recorded_attempts = attempt_log.lock().map(|g| g.clone()).unwrap_or_default();
     let mut response = match dispatch_res {
         Ok(resp) => resp,
         Err(err) => {
@@ -1605,17 +1643,19 @@ pub async fn search_with_endpoints(
                     fallback_from: Vec::new(),
                 },
             );
-            let obs = build_search_history_observation(
-                query,
-                options,
-                None,
-                recorded_attempts,
-                false,
-                timing_ms,
-                Some("search_error".to_string()),
-            );
-            ctx.record_history_async(move |rec| rec.record_search(&obs))
-                .await;
+            if ctx.history_recording_allowed() {
+                let obs = build_search_history_observation(
+                    query,
+                    options,
+                    None,
+                    recorded_attempts,
+                    false,
+                    timing_ms,
+                    Some("search_error".to_string()),
+                );
+                ctx.record_history_async(move |rec| rec.record_search(&obs))
+                    .await;
+            }
             return Err(err);
         }
     };
@@ -1624,9 +1664,9 @@ pub async fn search_with_endpoints(
         let before = response.results.len();
         response.results.retain(|result| {
             if read {
-                in_any_read_scope(&result.url, &sites)
+                crate::policy::in_any_read_scope(&result.url, &sites)
             } else {
-                result_matches_any_site(&result.url, &sites)
+                crate::policy::result_matches_any_site(&result.url, &sites)
             }
         });
         let dropped = before - response.results.len();
@@ -1638,7 +1678,7 @@ pub async fn search_with_endpoints(
         let before = response.results.len();
         response
             .results
-            .retain(|result| !result_matches_any_site(&result.url, &exclude_sites));
+            .retain(|result| !crate::policy::result_matches_any_site(&result.url, &exclude_sites));
         let dropped = before - response.results.len();
         response.site_dropped_results = response.site_dropped_results.saturating_add(dropped);
     }
@@ -1654,7 +1694,7 @@ pub async fn search_with_endpoints(
         let before = response.results.len();
         response
             .results
-            .retain(|r| seen.insert(read_destination(&r.url).to_owned()));
+            .retain(|r| seen.insert(crate::policy::read_destination(&r.url).to_owned()));
         let duplicates = before - response.results.len();
         response.results.truncate(count);
         duplicates
@@ -1694,42 +1734,21 @@ pub async fn search_with_endpoints(
                 .collect(),
         },
     );
-    let obs = build_search_history_observation(
-        query,
-        options,
-        Some(&response),
-        recorded_attempts,
-        false,
-        response.timing_ms,
-        None,
-    );
-    response.history_id = ctx
-        .record_history_async(move |rec| rec.record_search(&obs))
-        .await;
+    if ctx.history_recording_allowed() {
+        let obs = build_search_history_observation(
+            query,
+            options,
+            Some(&response),
+            recorded_attempts,
+            false,
+            response.timing_ms,
+            None,
+        );
+        response.history_id = ctx
+            .record_history_async(move |rec| rec.record_search(&obs))
+            .await;
+    }
     Ok(response)
-}
-
-fn push_search_attempt(
-    log: &Arc<std::sync::Mutex<Vec<crate::history::SearchAttemptRecord>>>,
-    record: crate::history::SearchAttemptRecord,
-) {
-    if let Ok(mut guard) = log.lock() {
-        guard.push(record);
-    }
-}
-
-fn search_provider_label(provider: SearchProvider) -> &'static str {
-    match provider {
-        SearchProvider::Auto => "auto",
-        SearchProvider::Brave => "brave",
-        SearchProvider::Tavily => "tavily",
-        SearchProvider::Serper => "serper",
-        SearchProvider::Exa => "exa",
-        SearchProvider::Firecrawl => "firecrawl",
-        SearchProvider::Searxng => "searxng",
-        SearchProvider::DuckDuckGo => "duckduckgo",
-        SearchProvider::Federated => "federated",
-    }
 }
 
 fn search_mode_label(mode: SearchMode) -> &'static str {
@@ -1791,7 +1810,7 @@ fn build_search_history_observation(
                 .collect();
             crate::history::SearchObservation {
                 query: query.to_string(),
-                requested_provider: search_provider_label(options.provider).to_string(),
+                requested_provider: options.provider.as_str().to_string(),
                 provider: Some(resp.provider.to_string()),
                 providers_used: resp
                     .providers_used
@@ -1819,7 +1838,7 @@ fn build_search_history_observation(
         }
         None => crate::history::SearchObservation {
             query: query.to_string(),
-            requested_provider: search_provider_label(options.provider).to_string(),
+            requested_provider: options.provider.as_str().to_string(),
             provider: None,
             providers_used: Vec::new(),
             filters,
@@ -1885,6 +1904,92 @@ fn snippets_normalize_whitespace_and_bound_unicode() {
     );
 }
 
+struct SettledCall {
+    provider: ConcreteProvider,
+    fingerprint: Option<String>,
+    sub_limit: usize,
+    cost: u64,
+    paced_ms: u64,
+    timing_ms: u64,
+}
+
+async fn settle_provider_call(
+    ctx: &RuntimeContext,
+    attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
+    call: SettledCall,
+    result: Result<Option<budget::BudgetSnapshot>, &ProviderFailure>,
+) -> Result<()> {
+    let SettledCall {
+        provider,
+        fingerprint,
+        sub_limit,
+        cost,
+        paced_ms,
+        timing_ms,
+    } = call;
+    match result {
+        Ok(observed_budget) => {
+            record_outcome(
+                &ctx.config.state_dir,
+                provider,
+                fingerprint,
+                DispatchOutcome::Success {
+                    cost,
+                    observed: observed_budget,
+                },
+            )
+            .await?;
+            crate::stats::record_for_context(
+                ctx,
+                crate::stats::StatsEvent::SearchProvider {
+                    provider: provider.as_str().to_string(),
+                    outcome: crate::stats::ProviderCallOutcome::Succeeded,
+                    error_kind: None,
+                    credits: cost,
+                    exa_variant: exa_variant_for(provider),
+                    paced_ms,
+                    timing_ms,
+                },
+            );
+            attempt_log.push(crate::history::SearchAttemptRecord {
+                provider: provider.as_str().to_string(),
+                outcome: "succeeded".to_string(),
+                status_code: Some(200),
+                estimated_credits: cost,
+                exa_variant: exa_variant_label(provider),
+                sub_limit: Some(sub_limit),
+                timing_ms,
+                paced_ms,
+            });
+            Ok(())
+        }
+        Err(failure) => {
+            let _ = record_outcome(
+                &ctx.config.state_dir,
+                provider,
+                fingerprint,
+                DispatchOutcome::Failure {
+                    status: failure.status,
+                    cooldown_secs: failure.cooldown_secs,
+                },
+            )
+            .await;
+            record_search_provider_failure(ctx, provider, failure.status, paced_ms, timing_ms);
+            attempt_log.push(crate::history::SearchAttemptRecord {
+                provider: provider.as_str().to_string(),
+                outcome: crate::stats::provider_error_kind(failure.status).to_string(),
+                status_code: failure.status,
+                estimated_credits: 0,
+                exa_variant: exa_variant_label(provider),
+                sub_limit: Some(sub_limit),
+                timing_ms,
+                paced_ms,
+            });
+            Ok(())
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn search_explicit(
     ctx: &RuntimeContext,
@@ -1893,30 +1998,10 @@ async fn search_explicit(
     count: usize,
     options: &SearchOptions,
     endpoints: &ProviderEndpoints,
-    shared: Option<&SearchCredentials>,
-    attempt_log: &Arc<std::sync::Mutex<Vec<crate::history::SearchAttemptRecord>>>,
+    cred_pair: (Option<&ResolvedCredential>, Option<String>),
+    attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
 ) -> Result<SearchResponse> {
-    let owned;
-    let (cred_opt, fp_opt): (Option<&ResolvedCredential>, Option<String>) = match provider
-        .credential_provider()
-    {
-        Some(cp) => match shared.and_then(|(creds, _)| creds.get(&provider)) {
-            Some(found) => (Some(found), Some(key_fingerprint(found.value.as_str()))),
-            None => {
-                owned = auth::resolve_credential(&ctx.config.state_dir, cp)?.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "{} is not configured (set {} or run `pleb auth set {}`)",
-                        provider.as_str(),
-                        cp.env_var(),
-                        cp.as_str()
-                    )
-                })?;
-                let fp = key_fingerprint(owned.value.as_str());
-                (Some(&owned), Some(fp))
-            }
-        },
-        None => (None, None),
-    };
+    let (cred_opt, fp_opt) = cred_pair;
 
     reserve_explicit(&ctx.config.state_dir, provider, fp_opt.clone()).await?;
     let cost = budget::estimated_cost(provider, count, options);
@@ -1933,6 +2018,14 @@ async fn search_explicit(
     )
     .await;
     let call_ms = call_start.elapsed().as_millis() as u64;
+    let call = SettledCall {
+        provider,
+        fingerprint: fp_opt,
+        sub_limit: count,
+        cost,
+        paced_ms: 0,
+        timing_ms: call_ms,
+    };
 
     match outcome {
         Ok(ProviderSuccess {
@@ -1940,41 +2033,7 @@ async fn search_explicit(
             observed_budget,
             site_drops,
         }) => {
-            record_outcome(
-                &ctx.config.state_dir,
-                provider,
-                fp_opt,
-                DispatchOutcome::Success {
-                    cost,
-                    observed: observed_budget,
-                },
-            )
-            .await?;
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::SearchProvider {
-                    provider: provider.as_str().to_string(),
-                    outcome: crate::stats::ProviderCallOutcome::Succeeded,
-                    error_kind: None,
-                    credits: cost,
-                    exa_variant: exa_variant_for(provider),
-                    paced_ms: 0,
-                    timing_ms: call_ms,
-                },
-            );
-            push_search_attempt(
-                attempt_log,
-                crate::history::SearchAttemptRecord {
-                    provider: provider.as_str().to_string(),
-                    outcome: "succeeded".to_string(),
-                    status_code: Some(200),
-                    estimated_credits: cost,
-                    exa_variant: exa_variant_label(provider),
-                    sub_limit: Some(count),
-                    timing_ms: call_ms,
-                    paced_ms: 0,
-                },
-            );
+            settle_provider_call(ctx, attempt_log, call, Ok(observed_budget)).await?;
             Ok(SearchResponse {
                 provider: provider.as_str(),
                 providers_used: vec![],
@@ -1989,30 +2048,7 @@ async fn search_explicit(
             })
         }
         Err(failure) => {
-            let _ = record_outcome(
-                &ctx.config.state_dir,
-                provider,
-                fp_opt,
-                DispatchOutcome::Failure {
-                    status: failure.status,
-                    cooldown_secs: failure.cooldown_secs,
-                },
-            )
-            .await;
-            record_search_provider_failure(ctx, provider, failure.status, 0, call_ms);
-            push_search_attempt(
-                attempt_log,
-                crate::history::SearchAttemptRecord {
-                    provider: provider.as_str().to_string(),
-                    outcome: crate::stats::provider_error_kind(failure.status).to_string(),
-                    status_code: failure.status,
-                    estimated_credits: 0,
-                    exa_variant: exa_variant_label(provider),
-                    sub_limit: Some(count),
-                    timing_ms: call_ms,
-                    paced_ms: 0,
-                },
-            );
+            settle_provider_call(ctx, attempt_log, call, Err(&failure)).await?;
             bail!("{}", failure.message);
         }
     }
@@ -2049,16 +2085,18 @@ async fn search_auto(
     endpoints: &ProviderEndpoints,
     creds: &BTreeMap<ConcreteProvider, ResolvedCredential>,
     fingerprints: &BTreeMap<ConcreteProvider, String>,
-    attempt_log: &Arc<std::sync::Mutex<Vec<crate::history::SearchAttemptRecord>>>,
+    attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
 ) -> Result<SearchResponse> {
     let full_order = auto_candidate_order(raw_query, options);
     let intent_order: Vec<ConcreteProvider> = full_order
         .into_iter()
         .filter(|&p| p == ConcreteProvider::DuckDuckGo || creds.contains_key(&p))
         .collect();
-    let (configured_order, budget_skips) =
-        budget_ranked(ctx, &intent_order, fingerprints, count, options).await?;
-    let conserve = budget_conserve_set(ctx, &configured_order, fingerprints, count, options)?;
+    let BudgetPlan {
+        ranked: configured_order,
+        skipped: budget_skips,
+        conserve,
+    } = evaluate_budget_plan(ctx, &intent_order, fingerprints, count, options);
     if configured_order
         .iter()
         .any(|p| *p != ConcreteProvider::DuckDuckGo)
@@ -2155,47 +2193,21 @@ async fn search_auto(
             })
         });
         let call_ms = call_start.elapsed().as_millis() as u64;
+        let call = SettledCall {
+            provider,
+            fingerprint: fp,
+            sub_limit: count,
+            cost,
+            paced_ms: wait_ms,
+            timing_ms: call_ms,
+        };
         match outcome {
             Ok(ProviderSuccess {
                 results,
                 observed_budget,
                 site_drops,
             }) => {
-                record_outcome(
-                    &ctx.config.state_dir,
-                    provider,
-                    fp,
-                    DispatchOutcome::Success {
-                        cost,
-                        observed: observed_budget,
-                    },
-                )
-                .await?;
-                crate::stats::record_for_context(
-                    ctx,
-                    crate::stats::StatsEvent::SearchProvider {
-                        provider: provider.as_str().to_string(),
-                        outcome: crate::stats::ProviderCallOutcome::Succeeded,
-                        error_kind: None,
-                        credits: cost,
-                        exa_variant: exa_variant_for(provider),
-                        paced_ms: wait_ms,
-                        timing_ms: call_ms,
-                    },
-                );
-                push_search_attempt(
-                    attempt_log,
-                    crate::history::SearchAttemptRecord {
-                        provider: provider.as_str().to_string(),
-                        outcome: "succeeded".to_string(),
-                        status_code: Some(200),
-                        estimated_credits: cost,
-                        exa_variant: exa_variant_label(provider),
-                        sub_limit: Some(count),
-                        timing_ms: call_ms,
-                        paced_ms: wait_ms,
-                    },
-                );
+                settle_provider_call(ctx, attempt_log, call, Ok(observed_budget)).await?;
                 // Applying a site filter earlier must not cause a new metered
                 // fallback when the free provider did return candidates.
                 if results.is_empty() && site_drops == 0 && continues_past_empty(provider) {
@@ -2220,30 +2232,7 @@ async fn search_auto(
                     provider.as_str(),
                     failure.message
                 );
-                let _ = record_outcome(
-                    &ctx.config.state_dir,
-                    provider,
-                    fp,
-                    DispatchOutcome::Failure {
-                        status: failure.status,
-                        cooldown_secs: failure.cooldown_secs,
-                    },
-                )
-                .await;
-                record_search_provider_failure(ctx, provider, failure.status, wait_ms, call_ms);
-                push_search_attempt(
-                    attempt_log,
-                    crate::history::SearchAttemptRecord {
-                        provider: provider.as_str().to_string(),
-                        outcome: crate::stats::provider_error_kind(failure.status).to_string(),
-                        status_code: failure.status,
-                        estimated_credits: 0,
-                        exa_variant: exa_variant_label(provider),
-                        sub_limit: Some(count),
-                        timing_ms: call_ms,
-                        paced_ms: wait_ms,
-                    },
-                );
+                settle_provider_call(ctx, attempt_log, call, Err(&failure)).await?;
                 attempts.push(ProviderAttempt::Failed {
                     provider,
                     status: failure.status,
@@ -2314,16 +2303,18 @@ async fn search_federated(
     endpoints: &ProviderEndpoints,
     creds: &BTreeMap<ConcreteProvider, ResolvedCredential>,
     fingerprints: &BTreeMap<ConcreteProvider, String>,
-    attempt_log: &Arc<std::sync::Mutex<Vec<crate::history::SearchAttemptRecord>>>,
+    attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
 ) -> Result<SearchResponse> {
     let all_configured: Vec<ConcreteProvider> = creds.keys().copied().collect();
     let timeout_ms = ctx.config.timeout.as_millis().min(u64::MAX as u128) as u64;
     let sub_limit = count.clamp(10, SearchLimit::MAX as usize);
-    let (ranked, budget_skips) =
-        budget_ranked(ctx, &all_configured, fingerprints, sub_limit, options).await?;
     // `ranked` drops budget-skipped providers; `reserve_federated` applies its own preference
     // order and moves the `conserve` providers behind the rest.
-    let conserve = budget_conserve_set(ctx, &ranked, fingerprints, sub_limit, options)?;
+    let BudgetPlan {
+        ranked,
+        skipped: budget_skips,
+        conserve,
+    } = evaluate_budget_plan(ctx, &all_configured, fingerprints, sub_limit, options);
 
     let reservation = reserve_federated(
         &ctx.config.state_dir,
@@ -2375,81 +2366,31 @@ async fn search_federated(
             options.after.as_deref(),
         );
         let call_start = Instant::now();
-        match search_ddg(
+        let ddg_res = search_ddg(
             ctx,
             &endpoints.ddg_url,
             &effective_query,
             sub_limit,
             options.freshness,
         )
-        .await
-        {
+        .await;
+        let call_ms = call_start.elapsed().as_millis() as u64;
+        let call = SettledCall {
+            provider,
+            fingerprint: None,
+            sub_limit,
+            cost: 0,
+            paced_ms: 0,
+            timing_ms: call_ms,
+        };
+        match ddg_res {
             Ok(mut results) => {
-                let call_ms = call_start.elapsed().as_millis() as u64;
                 sanitize_search_results(&mut results);
-                record_outcome(
-                    &ctx.config.state_dir,
-                    provider,
-                    None,
-                    DispatchOutcome::Success {
-                        cost: 0,
-                        observed: None,
-                    },
-                )
-                .await?;
-                crate::stats::record_for_context(
-                    ctx,
-                    crate::stats::StatsEvent::SearchProvider {
-                        provider: provider.as_str().to_string(),
-                        outcome: crate::stats::ProviderCallOutcome::Succeeded,
-                        error_kind: None,
-                        credits: 0,
-                        exa_variant: None,
-                        paced_ms: 0,
-                        timing_ms: call_ms,
-                    },
-                );
-                push_search_attempt(
-                    attempt_log,
-                    crate::history::SearchAttemptRecord {
-                        provider: provider.as_str().to_string(),
-                        outcome: "succeeded".to_string(),
-                        status_code: Some(200),
-                        estimated_credits: 0,
-                        exa_variant: None,
-                        sub_limit: Some(count),
-                        timing_ms: call_ms,
-                        paced_ms: 0,
-                    },
-                );
+                settle_provider_call(ctx, attempt_log, call, Ok(None)).await?;
                 successes.push((slot, provider, results));
             }
             Err(failure) => {
-                let call_ms = call_start.elapsed().as_millis() as u64;
-                let _ = record_outcome(
-                    &ctx.config.state_dir,
-                    provider,
-                    None,
-                    DispatchOutcome::Failure {
-                        status: failure.status,
-                        cooldown_secs: failure.cooldown_secs,
-                    },
-                )
-                .await;
-                record_search_provider_failure(ctx, provider, failure.status, 0, call_ms);
-                push_search_attempt(
-                    attempt_log,
-                    crate::history::SearchAttemptRecord {
-                        provider: provider.as_str().to_string(),
-                        outcome: crate::stats::provider_error_kind(failure.status).to_string(),
-                        status_code: failure.status,
-                        estimated_credits: 0,
-                        exa_variant: None,
-                        sub_limit: Some(count),
-                        timing_ms: call_ms,
-                        paced_ms: 0,
-                    },
-                );
+                settle_provider_call(ctx, attempt_log, call, Err(&failure)).await?;
                 attempts.push(ProviderAttempt::Failed {
                     provider,
                     status: failure.status,
@@ -2539,6 +2480,15 @@ async fn search_federated(
             };
             pending.retain(|&p| p != provider);
             let fp = fingerprints.get(&provider).cloned();
+            let cost = budget::estimated_cost(provider, sub_limit, options);
+            let call = SettledCall {
+                provider,
+                fingerprint: fp,
+                sub_limit,
+                cost,
+                paced_ms: wait_ms,
+                timing_ms: call_ms,
+            };
             match res {
                 Ok(ProviderSuccess {
                     mut results,
@@ -2546,45 +2496,10 @@ async fn search_federated(
                     site_drops,
                 }) => {
                     total_site_drops = total_site_drops.saturating_add(site_drops);
-                    let cost = budget::estimated_cost(provider, sub_limit, options);
                     sanitize_search_results(&mut results);
                     grace_deadline
                         .get_or_insert_with(|| tokio::time::Instant::now() + FEDERATED_GRACE);
-                    record_outcome(
-                        &ctx.config.state_dir,
-                        provider,
-                        fp,
-                        DispatchOutcome::Success {
-                            cost,
-                            observed: observed_budget,
-                        },
-                    )
-                    .await?;
-                    crate::stats::record_for_context(
-                        ctx,
-                        crate::stats::StatsEvent::SearchProvider {
-                            provider: provider.as_str().to_string(),
-                            outcome: crate::stats::ProviderCallOutcome::Succeeded,
-                            error_kind: None,
-                            credits: cost,
-                            exa_variant: exa_variant_for(provider),
-                            paced_ms: wait_ms,
-                            timing_ms: call_ms,
-                        },
-                    );
-                    push_search_attempt(
-                        attempt_log,
-                        crate::history::SearchAttemptRecord {
-                            provider: provider.as_str().to_string(),
-                            outcome: "succeeded".to_string(),
-                            status_code: Some(200),
-                            estimated_credits: cost,
-                            exa_variant: exa_variant_label(provider),
-                            sub_limit: Some(sub_limit),
-                            timing_ms: call_ms,
-                            paced_ms: wait_ms,
-                        },
-                    );
+                    settle_provider_call(ctx, attempt_log, call, Ok(observed_budget)).await?;
                     successes.push((slot, provider, results));
                 }
                 Err(failure) => {
@@ -2593,30 +2508,7 @@ async fn search_federated(
                         provider.as_str(),
                         failure.message
                     );
-                    let _ = record_outcome(
-                        &ctx.config.state_dir,
-                        provider,
-                        fp,
-                        DispatchOutcome::Failure {
-                            status: failure.status,
-                            cooldown_secs: failure.cooldown_secs,
-                        },
-                    )
-                    .await;
-                    record_search_provider_failure(ctx, provider, failure.status, wait_ms, call_ms);
-                    push_search_attempt(
-                        attempt_log,
-                        crate::history::SearchAttemptRecord {
-                            provider: provider.as_str().to_string(),
-                            outcome: crate::stats::provider_error_kind(failure.status).to_string(),
-                            status_code: failure.status,
-                            estimated_credits: 0,
-                            exa_variant: exa_variant_label(provider),
-                            sub_limit: Some(sub_limit),
-                            timing_ms: call_ms,
-                            paced_ms: wait_ms,
-                        },
-                    );
+                    settle_provider_call(ctx, attempt_log, call, Err(&failure)).await?;
                     attempts.push(ProviderAttempt::Failed {
                         provider,
                         status: failure.status,
@@ -2642,19 +2534,16 @@ async fn search_federated(
                     timing_ms: 0,
                 },
             );
-            push_search_attempt(
-                attempt_log,
-                crate::history::SearchAttemptRecord {
-                    provider: provider.as_str().to_string(),
-                    outcome: "abandoned".to_string(),
-                    status_code: None,
-                    estimated_credits: abandoned_cost,
-                    exa_variant: exa_variant_label(provider),
-                    sub_limit: Some(sub_limit),
-                    timing_ms: 0,
-                    paced_ms: 0,
-                },
-            );
+            attempt_log.push(crate::history::SearchAttemptRecord {
+                provider: provider.as_str().to_string(),
+                outcome: "abandoned".to_string(),
+                status_code: None,
+                estimated_credits: abandoned_cost,
+                exa_variant: exa_variant_label(provider),
+                sub_limit: Some(sub_limit),
+                timing_ms: 0,
+                paced_ms: 0,
+            });
             attempts.push(ProviderAttempt::Failed {
                 provider,
                 status: None,
@@ -3194,23 +3083,29 @@ fn push_unique_extra(extras: &mut Vec<String>, primary_snippet: &str, candidate:
     extras.push(trimmed.to_string());
 }
 
-/// Budget standings of `providers` from the current state and user declarations.
-fn budget_standings(
+/// Evaluates budget standings once and returns ranked candidates, skipped providers,
+/// and conserved providers from a single timestamp and state snapshot.
+fn evaluate_budget_plan(
     ctx: &RuntimeContext,
-    providers: &[ConcreteProvider],
+    order: &[ConcreteProvider],
     fingerprints: &BTreeMap<ConcreteProvider, String>,
     limit: usize,
     options: &SearchOptions,
-) -> (
-    BTreeMap<ConcreteProvider, (BudgetStanding, bool)>,
-    BTreeMap<ConcreteProvider, BudgetStatus>,
-) {
+) -> BudgetPlan {
+    let policy = options.budget.unwrap_or_default();
+    if policy == BudgetPolicy::Ignore {
+        return BudgetPlan {
+            ranked: order.to_vec(),
+            skipped: Vec::new(),
+            conserve: Vec::new(),
+        };
+    }
+    let now_secs = now_unix_secs();
     let entries = state::read_health_entries(&ctx.config.state_dir);
     let user_budgets = budget::effective_user_budgets(&ctx.config.state_dir);
-    let now_secs = state::now_epoch_secs();
     let mut standings = BTreeMap::new();
     let mut statuses = BTreeMap::new();
-    for &provider in providers {
+    for &provider in order {
         let user = user_budgets.get(provider.as_str());
         let (standing, status) = budget::evaluate(
             provider,
@@ -3225,44 +3120,7 @@ fn budget_standings(
             statuses.insert(provider, status);
         }
     }
-    (standings, statuses)
-}
-
-/// `order` reranked under `options.budget`, with the providers the budget removed.
-async fn budget_ranked(
-    ctx: &RuntimeContext,
-    order: &[ConcreteProvider],
-    fingerprints: &BTreeMap<ConcreteProvider, String>,
-    limit: usize,
-    options: &SearchOptions,
-) -> Result<(Vec<ConcreteProvider>, Vec<BudgetSkip>)> {
-    let (standings, statuses) = budget_standings(ctx, order, fingerprints, limit, options);
-    Ok(budget::rank(
-        order,
-        &standings,
-        options.budget.unwrap_or_default(),
-        state::now_epoch_secs(),
-        &statuses,
-    ))
-}
-
-/// Providers in `ranked` whose standing is `conserve` under a budget-aware policy.
-fn budget_conserve_set(
-    ctx: &RuntimeContext,
-    ranked: &[ConcreteProvider],
-    fingerprints: &BTreeMap<ConcreteProvider, String>,
-    limit: usize,
-    options: &SearchOptions,
-) -> Result<Vec<ConcreteProvider>> {
-    if options.budget.unwrap_or_default() == BudgetPolicy::Ignore {
-        return Ok(Vec::new());
-    }
-    let (standings, _) = budget_standings(ctx, ranked, fingerprints, limit, options);
-    Ok(standings
-        .into_iter()
-        .filter(|(_, (standing, _))| *standing == BudgetStanding::Conserve)
-        .map(|(provider, _)| provider)
-        .collect())
+    budget::rank(order, &standings, policy, now_secs, &statuses)
 }
 
 /// Refreshes usage-endpoint snapshots for configured providers whose snapshot is older than

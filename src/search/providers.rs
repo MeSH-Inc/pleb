@@ -3,7 +3,6 @@ use crate::transport::http1::header::{CONTENT_TYPE, RETRY_AFTER};
 use crate::transport::http1::{search_exchange, Http1Client, SearchExchangeError};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -73,7 +72,6 @@ impl ProviderSuccess {
 #[derive(Clone)]
 pub(crate) enum SearchHttpTransport {
     Local(Http1Client),
-    #[cfg(unix)]
     Daemon {
         state_dir: PathBuf,
         idle_timeout: Duration,
@@ -84,7 +82,6 @@ pub(crate) enum SearchHttpTransport {
 
 impl SearchHttpTransport {
     pub(crate) fn from_context(ctx: &RuntimeContext) -> Result<Self> {
-        #[cfg(unix)]
         if ctx.config.use_daemon && !ctx.config.proxy.is_active() && !ctx.is_authenticated() {
             return Ok(Self::Daemon {
                 state_dir: ctx.config.state_dir.clone(),
@@ -150,7 +147,6 @@ pub(crate) async fn execute_provider_request(
     };
 
     let (status_code, content_type, response_headers, body) = match transport {
-        #[cfg(unix)]
         SearchHttpTransport::Daemon {
             state_dir,
             idle_timeout,
@@ -552,15 +548,13 @@ async fn search_brave(
     options: &SearchOptions,
     now_secs: u64,
 ) -> Result<ProviderSuccess, ProviderFailure> {
-    let encoded = crate::extract::url::percent_encode(effective_query);
-    let mut url = format!("{endpoint}?count={limit}&q={encoded}");
-    if let Some(f) = options.freshness {
-        url.push_str("&freshness=");
-        url.push_str(f.brave_param());
-    }
-    if options.extra_snippets {
-        url.push_str("&extra_snippets=true");
-    }
+    let url = super::build_brave_search_url_at(
+        endpoint,
+        effective_query,
+        limit,
+        options.freshness,
+        options.extra_snippets,
+    );
 
     let req = SearchRequestSpec::get(url, timeout)
         .header("X-Subscription-Token", api_key)
@@ -918,12 +912,7 @@ pub(crate) async fn search_ddg(
     limit: usize,
     freshness: Option<Freshness>,
 ) -> Result<Vec<SearchResult>, ProviderFailure> {
-    let encoded = crate::extract::url::percent_encode(effective_query);
-    let mut search_url = format!("{endpoint}?q={encoded}");
-    if let Some(f) = freshness {
-        search_url.push_str("&df=");
-        search_url.push_str(f.ddg_param());
-    }
+    let search_url = super::build_ddg_search_url_at(endpoint, effective_query, freshness);
     let client = ctx.client().map_err(|err| {
         ProviderFailure::new(
             None,
@@ -1330,22 +1319,16 @@ pub(crate) fn parse_exa_json(
             } else {
                 cleaned_title
             };
-            let cleaned_highlights: Vec<String> = r
+            let mut highlights = r
                 .highlights
                 .into_iter()
                 .map(|h| clean_html_text(&h))
-                .filter(|h| !h.is_empty())
-                .collect();
-            let snippet = cleaned_highlights
-                .first()
-                .cloned()
+                .filter(|h| !h.is_empty());
+            let snippet = highlights
+                .next()
                 .unwrap_or_else(|| clean_html_text(&r.text));
-            let extras = if extra_snippets && cleaned_highlights.len() > 1 {
-                cleaned_highlights
-                    .into_iter()
-                    .skip(1)
-                    .take(super::MAX_EXTRA_SNIPPETS)
-                    .collect()
+            let extras = if extra_snippets {
+                highlights.take(super::MAX_EXTRA_SNIPPETS).collect()
             } else {
                 Vec::new()
             };
@@ -1405,15 +1388,17 @@ fn parse_searxng_json(
             }
             if !sites.is_empty()
                 && if read {
-                    !super::in_any_read_scope(&url, sites)
+                    !crate::policy::in_any_read_scope(&url, sites)
                 } else {
-                    !super::result_matches_any_site(&url, sites)
+                    !crate::policy::result_matches_any_site(&url, sites)
                 }
             {
                 dropped += 1;
                 return None;
             }
-            if !exclude_sites.is_empty() && super::result_matches_any_site(&url, exclude_sites) {
+            if !exclude_sites.is_empty()
+                && crate::policy::result_matches_any_site(&url, exclude_sites)
+            {
                 dropped += 1;
                 return None;
             }
@@ -1423,7 +1408,7 @@ fn parse_searxng_json(
                     return None;
                 }
             }
-            if read && !destinations.insert(super::read_destination(&url).to_owned()) {
+            if read && !destinations.insert(crate::policy::read_destination(&url).to_owned()) {
                 return None;
             }
             Some(SearchResult {
@@ -1447,7 +1432,37 @@ fn parse_searxng_json(
     })
 }
 
+fn is_plain_normalized_candidate(input: &str) -> bool {
+    let mut prev_space = false;
+    for b in input.bytes() {
+        match b {
+            b'<' | b'&' | b'\0' | b'\r' | 0x01..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f | 0x7f => {
+                return false;
+            }
+            b'\t' | b'\n' => return false,
+            b' ' => {
+                if prev_space {
+                    return false;
+                }
+                prev_space = true;
+            }
+            _ => prev_space = false,
+        }
+    }
+    true
+}
+
 pub(crate) fn clean_html_text(input: &str) -> String {
+    if is_plain_normalized_candidate(input) {
+        let trimmed = input.trim();
+        if !trimmed.chars().any(|c| c != ' ' && c.is_whitespace()) {
+            return trimmed.to_string();
+        }
+    }
+    clean_html_text_via_html5ever(input)
+}
+
+fn clean_html_text_via_html5ever(input: &str) -> String {
     let fragment = Html::parse_fragment(input);
     let raw: String = fragment.root_element().text().collect();
     collapse_whitespace(&raw)
@@ -1594,5 +1609,37 @@ fn dedup_destinations_before_spending_a_read_slot() {
         assert_eq!(read.results[1].url, "https://example.org/manual/a?view=2");
         let links = parse_searxng_json(&payload, 2, &[], &[], None, false).unwrap();
         assert_eq!(links.results[1].url, repeat);
+    }
+}
+
+#[test]
+fn clean_html_text_fast_path_matches_html5ever() {
+    let cases = [
+        "",
+        "   ",
+        "Plain title",
+        "  Leading and trailing  ",
+        "café latte — résumé",
+        "a > b",
+        "a < b",
+        "a &amp; b",
+        "<b>bold</b> text",
+        "two  spaces",
+        "tab\there",
+        "new\nline",
+        "cr\r\nline",
+        "nbsp\u{00a0}here",
+        "em\u{2003}space",
+        "nul\0byte",
+        "bell\x07char",
+        "del\x7fchar",
+        "form\x0cfeed",
+    ];
+    for input in cases {
+        assert_eq!(
+            clean_html_text(input),
+            clean_html_text_via_html5ever(input),
+            "mismatch for {input:?}"
+        );
     }
 }

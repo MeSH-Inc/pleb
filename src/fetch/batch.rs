@@ -170,17 +170,6 @@ pub struct SearchSnippetFallback {
     pub extra_snippets: Vec<String>,
 }
 
-impl SearchSnippetFallback {
-    pub fn from_search_result(hit: &crate::search::SearchResult) -> Self {
-        Self {
-            title: hit.title.clone(),
-            snippet: hit.snippet.clone(),
-            published_date: hit.published_date.clone(),
-            extra_snippets: hit.extra_snippets.clone(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchItemFailure {
     pub url: String,
@@ -399,7 +388,6 @@ pub fn batch_stdin_requests(
     fetch: FetchOptions,
     metadata_only: bool,
 ) -> io::Result<BatchRequestSource> {
-    #[cfg(unix)]
     let mut stdin = {
         use std::os::fd::AsFd;
         // The standard stdin wrapper treats EBADF as EOF.
@@ -410,8 +398,6 @@ pub fn batch_stdin_requests(
     std::thread::Builder::new()
         .name("batch-stdin".to_string())
         .spawn(move || {
-            #[cfg(not(unix))]
-            let mut stdin = io::stdin().lock();
             let mut line = Vec::new();
             while !sender.is_closed() {
                 match read_batch_url_line(&mut stdin, &mut line) {
@@ -501,21 +487,6 @@ where
     .await
     .expect("infallible request source and completion sink");
     collected
-}
-
-pub async fn fetch_batch_stream<F>(
-    ctx: Arc<RuntimeContext>,
-    requests: BatchRequestSource,
-    concurrency: usize,
-    mut on_complete: F,
-) -> io::Result<BatchSummary>
-where
-    F: FnMut(usize, &BatchItemResult) -> io::Result<()>,
-{
-    fetch_batch_stream_with_pending(ctx, requests, concurrency, |index, item, _| {
-        on_complete(index, item)
-    })
-    .await
 }
 
 /// The third callback argument counts other queued and in-flight requests.
@@ -624,116 +595,6 @@ fn batch_origin_key(ctx: &RuntimeContext, raw_url: &str, apply_rewrites: bool) -
     let effective = resolve_target_url(ctx, &parsed, apply_rewrites);
     crate::politeness::OriginPoliteness::origin_key_for_url(&effective)
         .unwrap_or_else(|| "__invalid__".to_string())
-}
-
-/// Prepared public fetch requests paired with their search snippet fallbacks.
-pub struct PreparedSearchReadRequests {
-    pub requests: Vec<super::PublicFetchRequest>,
-    pub snippets: Vec<SearchSnippetFallback>,
-    pub omitted: usize,
-    pub max_bytes: usize,
-}
-
-impl PreparedSearchReadRequests {
-    /// Links search-and-read child fetches to their parent search history receipt ID.
-    pub fn set_history_parent_id(&mut self, parent_id: Option<String>) {
-        if let Some(pid) = parent_id {
-            for req in &mut self.requests {
-                req.set_history_parent_id(Some(pid.clone()));
-            }
-        }
-    }
-    pub fn urls(&self) -> impl Iterator<Item = &str> {
-        self.requests.iter().map(super::PublicFetchRequest::url)
-    }
-}
-
-/// Builds bounded public fetch requests for search-and-read hits.
-///
-/// Uses `SourceMode::Auto` (enabling `raw_source`, `markdown_mirror`, and `feed_rewrite`) when no
-/// site pin is active, and forces `SourceMode::Literal` + `no_cache` + redirect host enforcement
-/// only when `sites` is non-empty.
-pub fn prepare_search_read_requests(
-    ctx: &RuntimeContext,
-    hits: &[crate::search::SearchResult],
-    query: &str,
-    sites: Vec<String>,
-    read_plan: &crate::arguments::search::SearchReadPlan,
-) -> std::result::Result<PreparedSearchReadRequests, super::PublicRequestError> {
-    let focus = if read_plan.outline {
-        None
-    } else {
-        read_plan
-            .focus
-            .clone()
-            .or_else(|| crate::search::derive_read_focus(query))
-    };
-    let scoped = !sites.is_empty();
-    let options = FetchOptions {
-        extract: crate::extract::ExtractOptions {
-            focus,
-            outline: read_plan.outline,
-            max_bytes: Some(read_plan.max_bytes),
-            include_links: !read_plan.no_links,
-            ..Default::default()
-        },
-        source: if scoped {
-            crate::policy::SourceMode::Literal
-        } else {
-            crate::policy::SourceMode::Auto
-        },
-        no_cache: scoped,
-        search_site: sites,
-        ..Default::default()
-    };
-    let mut requests = Vec::with_capacity(hits.len());
-    let mut snippets = Vec::with_capacity(hits.len());
-    for hit in hits {
-        match super::PublicFetchRequest::new(ctx, &hit.url, options.clone(), false) {
-            Ok(request) => {
-                requests.push(request);
-                snippets.push(SearchSnippetFallback::from_search_result(hit));
-            }
-            Err(
-                super::PublicRequestError::InvalidUrl { .. }
-                | super::PublicRequestError::Userinfo { .. }
-                | super::PublicRequestError::PrivateHost { .. },
-            ) => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    let omitted = hits.len().saturating_sub(requests.len());
-    Ok(PreparedSearchReadRequests {
-        requests,
-        snippets,
-        omitted,
-        max_bytes: read_plan.max_bytes,
-    })
-}
-
-/// Executes prepared search-and-read requests concurrently and attaches preserved
-/// [`SearchSnippetFallback`] metadata to any failed fetch items.
-pub async fn execute_search_read_requests(
-    ctx: Arc<RuntimeContext>,
-    prepared: PreparedSearchReadRequests,
-) -> Vec<BatchItemResult> {
-    if prepared.requests.is_empty() {
-        return Vec::new();
-    }
-    let snippets = prepared.snippets;
-    let mut results = super::fetch_public_batch(ctx, prepared.requests, 4, |_, _| {}).await;
-    results.sort_by_key(|(index, _)| *index);
-    results
-        .into_iter()
-        .map(|(index, mut item)| {
-            if let BatchItemResult::Failure(fail) = &mut item {
-                if let Some(snippet) = snippets.get(index) {
-                    fail.search_snippet = Some(snippet.clone());
-                }
-            }
-            item
-        })
-        .collect()
 }
 
 #[cfg(test)]

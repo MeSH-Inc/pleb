@@ -277,6 +277,12 @@ impl RuntimeContext {
         )
     }
 
+    /// Cheap in-memory check before constructing history observations or cloning
+    /// large payloads. The authoritative check remains inside `record_history_async`.
+    pub fn history_recording_allowed(&self) -> bool {
+        !self.is_authenticated() && !self.config.no_history
+    }
+
     /// Executes a history recording closure off the async worker / MCP cooperative
     /// dispatcher so blocking filesystem locks can never stall concurrent requests.
     pub async fn record_history_async<F, R>(&self, f: F) -> Option<R>
@@ -284,7 +290,7 @@ impl RuntimeContext {
         F: FnOnce(crate::history::HistoryRecorder) -> Option<R> + Send + 'static,
         R: Send + 'static,
     {
-        if self.is_authenticated() || self.config.no_history {
+        if !self.history_recording_allowed() {
             return None;
         }
         let state_dir = self.config.state_dir.clone();
@@ -302,27 +308,6 @@ impl RuntimeContext {
         .await
         .ok()
         .flatten()
-    }
-
-    /// Name of the primary transport that `client()` uses without triggering
-    /// lazy Cronet/HTTP/1.1 initialization.
-    pub fn primary_transport_name(&self) -> &'static str {
-        if let Ok(guard) = self.client.try_lock() {
-            if let Some(ref client) = *guard {
-                return client.transport_name();
-            }
-        }
-        #[cfg(feature = "cronet")]
-        {
-            if self.config.proxy.is_active() {
-                return "http1";
-            }
-            "cronet"
-        }
-        #[cfg(not(feature = "cronet"))]
-        {
-            "http1"
-        }
     }
 
     /// Lazily initialize the primary `TransportClient` on first network use so

@@ -34,6 +34,8 @@ pub(crate) struct DigestBufferMetadata {
     #[serde(default)]
     pub verified_public_egress: bool,
     #[serde(default)]
+    pub transport_used_cookies: bool,
+    #[serde(default)]
     pub markdown_discovery_checked: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redirect_urls: Vec<String>,

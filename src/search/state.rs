@@ -10,7 +10,7 @@ use crate::fs_private::{
     remove_private_state_entry, write_private_file_atomic_advisory,
 };
 
-use super::budget::{read_user_budgets, save_spend, BudgetSnapshot};
+use super::budget::{read_budget_config, save_spend_config, BudgetSnapshot};
 use super::{ConcreteProvider, Freshness};
 
 const STATE_FILE_NAME: &str = "search-state.json";
@@ -555,14 +555,14 @@ pub(crate) fn record_outcome_sync(
     save_state_atomic(&path, &map)?;
 
     if spent > 0 {
-        let mut budgets = read_user_budgets(state_dir);
+        let mut config = read_budget_config(state_dir);
         // A built-in default starts counting spend the first time it is used; the entry stays
         // marked `builtin` until the user declares their own budget.
-        super::budget::apply_default_budget(&mut budgets, provider);
-        if let Some(user) = budgets.get_mut(provider.as_str()) {
+        super::budget::apply_default_budget(&mut config.providers, provider);
+        if let Some(user) = config.providers.get_mut(provider.as_str()) {
             if user.allowance.is_some() {
                 user.record_spend(spent, now_secs);
-                save_spend(state_dir, &budgets)?;
+                save_spend_config(state_dir, &config)?;
             }
         }
     }
@@ -751,7 +751,7 @@ fn rotated_key_drops_the_previous_budget_at_reservation() {
 
 #[cfg(test)]
 mod refresh_tests {
-    use super::super::budget::{needs_refresh, BudgetSource};
+    use super::super::budget::{needs_refresh, read_user_budgets, BudgetSource};
     use super::*;
 
     const TAVILY: ConcreteProvider = ConcreteProvider::Tavily;

@@ -2548,7 +2548,7 @@ fn result_at(url: &str, title: &str, snippet: &str) -> SearchResult {
 
 #[test]
 fn site_constraint_matches_host_subdomains_and_path_prefix() {
-    use pleb::search::result_matches_site;
+    use pleb::policy::result_matches_site;
     assert!(result_matches_site(
         "https://docs.rs/tokio/latest",
         "docs.rs"
@@ -3408,10 +3408,9 @@ async fn multi_site_exclude_site_after_date_and_site_dropped_results_uncached() 
 async fn search_read_derives_focus_uses_auto_source_unscoped_supports_outline_and_keeps_failed_snippets(
 ) {
     use pleb::arguments::search::{SearchArguments, SearchReadPlan, DEFAULT_SEARCH_OUTLINE_BYTES};
-    use pleb::fetch::{
-        execute_search_read_requests, prepare_search_read_requests, BatchItemResult,
-    };
+    use pleb::fetch::BatchItemResult;
     use pleb::policy::SourceMode;
+    use pleb::search::{execute_search_read_requests, prepare_search_read_requests};
 
     // 1. derive_read_focus strips search operators & dangling boolean joiners.
     assert_eq!(

@@ -454,6 +454,7 @@ fn github_blob_data_uses_structured_projection_and_preserves_raw_bytes() {
                 acquired_sha256: sha256_hex(body.as_bytes()),
                 cache_evidence: Default::default(),
                 cached: false,
+                revalidated: false,
             },
         );
         assert_eq!(raw.raw_bytes, body.as_bytes());

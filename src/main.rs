@@ -219,7 +219,7 @@ struct PreparedExtract {
     output: Option<std::path::PathBuf>,
     raw_bytes: Vec<u8>,
     parsed_url: url::Url,
-    initial_content_type: String,
+    prepared: fetch::PreparedOfflineInput,
     manifest_offset: usize,
     start: std::time::Instant,
     quiet: bool,
@@ -416,10 +416,10 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
             arguments,
         } => match prepare_extract(config, command_line, arguments, quiet, json, pipes_page) {
             Ok(prepared) => {
-                if let Some(offline_res) = fetch::try_extract_offline_bytes_sync(
+                if let Some(offline_res) = fetch::try_extract_prepared_offline_bytes_sync(
                     &prepared.raw_bytes,
                     &prepared.parsed_url,
-                    prepared.initial_content_type.clone(),
+                    &prepared.prepared,
                     &prepared.plan.options,
                     prepared.plan.resource_manifest,
                 ) {
@@ -1089,7 +1089,7 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
                 };
                 let mut res = if let Some(ref collection) = save_evidence {
                     let capture_start = std::time::Instant::now();
-                    let (receipt, acquired) =
+                    let (receipt, acquired, canonical_projected) =
                         pleb::evidence::ops::capture_public_snapshot_with_acquired(
                             &ctx,
                             collection,
@@ -1109,6 +1109,7 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
                     let projected_res = fetch::project_acquired_to_fetch_output(
                         &ctx,
                         acquired,
+                        Some(canonical_projected),
                         &opts.extract,
                         capture_start,
                     )
@@ -1610,7 +1611,7 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
             })?;
             let effective_limit = opts.limit.as_usize();
             if let Some(read_plan) = read {
-                let mut prepared = fetch::prepare_search_read_requests(
+                let mut prepared = search::prepare_search_read_requests(
                     &ctx,
                     &response.results,
                     &query,
@@ -1621,7 +1622,7 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
                 prepared.set_history_parent_id(response.history_id.clone());
                 let omitted = prepared.omitted;
                 let items =
-                    fetch::execute_search_read_requests(std::sync::Arc::clone(&ctx), prepared)
+                    search::execute_search_read_requests(std::sync::Arc::clone(&ctx), prepared)
                         .await;
                 if json {
                     print_json(&crate::cli_output::SearchReadCliOutput {
@@ -1905,8 +1906,6 @@ fn prepare_extract(
         .and_then(|p| (p != Path::new("-")).then(|| p.extension().and_then(|e| e.to_str())))
         .flatten()
         .map(|s| s.to_ascii_lowercase());
-    fetch::verify_input_digest(&raw_bytes, expected_sha256.as_ref())
-        .map_err(CliError::from_fetch)?;
     let initial_content_type = plan.content_type.clone().unwrap_or_else(|| {
         fetch::infer_offline_content_type_for_bytes(
             input_ext.as_deref(),
@@ -1915,6 +1914,13 @@ fn prepare_extract(
         )
         .to_string()
     });
+    let prepared = fetch::PreparedOfflineInput::prepare(
+        &raw_bytes,
+        &parsed_url,
+        initial_content_type,
+        expected_sha256.as_ref(),
+    )
+    .map_err(CliError::from_fetch)?;
 
     let start = std::time::Instant::now();
     let manifest_offset = if plan.metadata_only && !json {
@@ -1929,7 +1935,7 @@ fn prepare_extract(
         output,
         raw_bytes,
         parsed_url,
-        initial_content_type,
+        prepared,
         manifest_offset,
         start,
         quiet,
@@ -1939,10 +1945,10 @@ fn prepare_extract(
 }
 
 async fn run_pdf_extract(prepared: PreparedExtract) -> Result<ExitCode, CliError> {
-    let offline = fetch::extract_offline_bytes(
+    let offline = fetch::extract_prepared_offline_bytes(
         &prepared.raw_bytes,
         &prepared.parsed_url,
-        prepared.initial_content_type.clone(),
+        &prepared.prepared,
         &prepared.plan.options,
         prepared.plan.resource_manifest,
         prepared.config.pdf_worker_executable.as_deref(),
@@ -1960,7 +1966,7 @@ fn finish_extract(
         plan,
         output,
         raw_bytes,
-        initial_content_type,
+        prepared: offline_input,
         manifest_offset,
         start,
         quiet,
@@ -1973,7 +1979,7 @@ fn finish_extract(
     let metadata_only = plan.metadata_only;
     let extract_opts = &plan.options;
     let raw_byte_len = raw_bytes.len() as u64;
-    let input_is_pdf = initial_content_type.to_ascii_lowercase().contains("pdf");
+    let input_is_pdf = offline_input.is_pdf;
 
     let offline = match offline {
         Ok(res) => res,

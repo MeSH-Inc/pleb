@@ -764,6 +764,89 @@ fn is_shared_public_suffix(domain: &str) -> bool {
     crate::policy::public_suffix::registrable_domain(domain).is_none()
 }
 
+/// Whether a parsed URL lies within `site` (`host[/path]`): the host or a subdomain of it, and
+/// when `site` has a path, that path or a page beneath it.
+fn url_matches_site(parsed: &Url, site: &str) -> bool {
+    let Some(host) = parsed.host_str() else {
+        return true;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let (site_host, site_path) = site.split_once('/').unwrap_or((site, ""));
+    let site_host = site_host.to_ascii_lowercase();
+    let site_host = site_host.split(':').next().unwrap_or_default();
+    let site_host = site_host.strip_prefix("*.").unwrap_or(site_host);
+    let site_host = site_host.strip_prefix("www.").unwrap_or(site_host);
+    let host_matches = host == site_host
+        || host
+            .strip_suffix(site_host)
+            .is_some_and(|rest| rest.ends_with('.'));
+    if !host_matches {
+        return false;
+    }
+    let site_path = site_path.trim_matches('/').to_ascii_lowercase();
+    if site_path.is_empty() {
+        return true;
+    }
+    let path = parsed.path().trim_start_matches('/').to_ascii_lowercase();
+    path.strip_prefix(&site_path)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether `url` lies within `site` (`host[/path]`): the host or a subdomain of it, and when
+/// `site` has a path, that path or a page beneath it. Unparseable URLs are kept.
+pub fn result_matches_site(url: &str, site: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return true;
+    };
+    url_matches_site(&parsed, site)
+}
+
+/// Whether `url` matches any domain/path entry in `sites`.
+pub fn result_matches_any_site(url: &str, sites: &[String]) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return !sites.is_empty();
+    };
+    sites.iter().any(|site| url_matches_site(&parsed, site))
+}
+
+/// Returns the fragment-free URL used for deduplicating publisher reads.
+/// The fragment is never sent to the publisher; distinct query strings remain distinct.
+pub fn read_destination(raw: &str) -> &str {
+    raw.split_once('#').map_or(raw, |(url, _)| url)
+}
+
+fn parsed_in_read_scope(url: &Url, site: &str) -> bool {
+    let host = site.split('/').next().unwrap_or_default();
+    let port_matches = host.split_once(':').is_none_or(|(_, port)| {
+        port.parse::<u16>()
+            .is_ok_and(|port| Some(port) == url.port_or_known_default())
+    });
+    port_matches
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url_matches_site(url, site)
+}
+
+/// Publisher reads fail closed on malformed targets, userinfo, non-HTTP(S) schemes, and a
+/// different explicit port. Link-only search keeps its permissive filter.
+pub fn in_read_scope(raw: &str, site: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    parsed_in_read_scope(&url, site)
+}
+
+/// Whether `raw` lies in publisher read scope for any entry in `sites`.
+/// Parses `raw` once regardless of how many entries are in `sites`.
+pub fn in_any_read_scope(raw: &str, sites: &[String]) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    sites.iter().any(|site| parsed_in_read_scope(&url, site))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

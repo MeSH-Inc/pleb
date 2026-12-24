@@ -272,6 +272,23 @@ pub enum TransportErrorKind {
     Network,
 }
 
+impl TransportErrorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::LoadError => "load_error",
+            Self::InvalidSelector => "invalid_selector",
+            Self::ResponseTooLarge => "response_too_large",
+            Self::Canceled => "canceled",
+            Self::ProtocolMismatch => "protocol_mismatch",
+            Self::RedirectBlocked => "redirect_blocked",
+            Self::PublicCaptureDisallowed => "public_capture_disallowed",
+            Self::ChallengeBlocked => "challenge",
+            Self::Network => "network",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct TransportError {

@@ -70,8 +70,6 @@ const ALLOWED_REVERSE_EDGES: &[(&str, &str)] = &[
     // Fetch (Layer 6)
     ("fetch", "arguments"),
     ("fetch", "context"),
-    ("fetch", "evidence"),
-    ("fetch", "search"),
     ("fetch", "stats"),
     // Crawl (Layer 7)
     ("crawl", "arguments"),

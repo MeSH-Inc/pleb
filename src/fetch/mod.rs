@@ -6,10 +6,9 @@ pub(crate) mod resources;
 
 pub(crate) use batch::select_feed_boundary;
 pub use batch::{
-    batch_exit_code, batch_stdin_requests, execute_search_read_requests, fetch_batch,
-    fetch_batch_requests, fetch_batch_stream, fetch_batch_stream_with_pending, parse_batch_stdin,
-    prepare_search_read_requests, BatchFetchOptions, BatchItemFailure, BatchItemResult,
-    BatchItemSuccess, BatchRequest, BatchRequestSource, BatchSummary, PreparedSearchReadRequests,
+    batch_exit_code, batch_stdin_requests, fetch_batch, fetch_batch_requests,
+    fetch_batch_stream_with_pending, parse_batch_stdin, BatchFetchOptions, BatchItemFailure,
+    BatchItemResult, BatchItemSuccess, BatchRequest, BatchRequestSource, BatchSummary,
     SearchSnippetFallback,
 };
 pub(crate) use public::validate_public_runtime;
@@ -17,12 +16,12 @@ pub use public::{
     fetch_public_batch, fetch_public_document, public_egress, PublicFetchRequest,
     PublicRequestError, PublicUrl,
 };
-pub(crate) use representation::{acquire_for_collection, document_recipe};
 pub use representation::{
     acquire_public_representation_for_evidence, project_representation,
     project_representation_offline, AcquiredRepresentation, ProjectedRepresentation,
     ProjectionRecipe, ProjectionUnitStart, ProjectionUnitsHint,
 };
+pub(crate) use representation::{acquire_public_representation_typed, document_recipe};
 pub use resources::{
     format_resource_cue, format_resource_cue_with_details, format_staged_resources_line,
     format_staged_resources_line_with_details,
@@ -480,6 +479,107 @@ pub async fn extract_offline_utf8(
     .await
 }
 
+/// Pre-validated offline input metadata carrying resolved content-type, PDF classification,
+/// and the single SHA-256 digest computed during input verification.
+#[derive(Debug, Clone)]
+pub struct PreparedOfflineInput {
+    pub content_type: String,
+    pub is_pdf: bool,
+    pub acquired_sha256: String,
+}
+
+impl PreparedOfflineInput {
+    /// Resolves effective content-type, detects verified PDFs, computes the input SHA-256 once,
+    /// and validates `expected_sha256` against it.
+    pub fn prepare(
+        raw_bytes: &[u8],
+        parsed_url: &url::Url,
+        initial_content_type: String,
+        expected_sha256: Option<&crate::arguments::Sha256Digest>,
+    ) -> Result<Self, FetchError> {
+        let acquired_sha256 = verify_input_digest(raw_bytes, expected_sha256)?;
+        let (content_type, is_pdf) =
+            classify_offline_extract(raw_bytes, parsed_url, initial_content_type);
+        Ok(Self {
+            content_type,
+            is_pdf,
+            acquired_sha256,
+        })
+    }
+}
+
+/// Run the canonical §5.1 offline extraction pipeline synchronously using a pre-validated
+/// [`PreparedOfflineInput`] so SHA-256 is never recomputed.
+///
+/// Returns `None` when the payload is a verified PDF that requires the supervised async worker.
+pub fn try_extract_prepared_offline_bytes_sync(
+    raw_bytes: &[u8],
+    parsed_url: &url::Url,
+    prepared: &PreparedOfflineInput,
+    extract_opts: &ExtractOptions,
+    include_resource_manifest: bool,
+) -> Option<std::result::Result<OfflineExtractResult, OfflineExtractError>> {
+    debug_assert!(
+        extract_opts.validate_projection().is_ok(),
+        "unvalidated projection"
+    );
+    if prepared.is_pdf {
+        return None;
+    }
+    Some(extract_offline_non_pdf_inner(
+        raw_bytes,
+        None,
+        parsed_url,
+        prepared.content_type.clone(),
+        prepared.acquired_sha256.clone(),
+        extract_opts,
+        include_resource_manifest,
+    ))
+}
+
+/// Run the canonical §5.1 offline extraction pipeline using a pre-validated
+/// [`PreparedOfflineInput`] (reusing its computed SHA-256 digest across async PDF extraction).
+pub async fn extract_prepared_offline_bytes(
+    raw_bytes: &[u8],
+    parsed_url: &url::Url,
+    prepared: &PreparedOfflineInput,
+    extract_opts: &ExtractOptions,
+    include_resource_manifest: bool,
+    pdf_worker_executable: Option<&std::path::Path>,
+) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
+    debug_assert!(
+        extract_opts.validate_projection().is_ok(),
+        "unvalidated projection"
+    );
+    if prepared.is_pdf {
+        let pdf_res =
+            extract::pdf::extract_pdf_supervised(raw_bytes, extract_opts, pdf_worker_executable)
+                .await
+                .map_err(|worker_err| {
+                    let reason = pdf_worker_error_reason(worker_err);
+                    OfflineExtractError::UnsupportedContent(format!(
+                "unsupported content ({reason}, application/pdf) in offline extract ({} bytes)",
+                raw_bytes.len()
+            ))
+                })?;
+        return Ok(finalize_offline_extract(
+            pdf_res.document,
+            prepared.content_type.clone(),
+            pdf_res.content_outcome,
+            prepared.acquired_sha256.clone(),
+        ));
+    }
+    extract_offline_non_pdf_inner(
+        raw_bytes,
+        None,
+        parsed_url,
+        prepared.content_type.clone(),
+        prepared.acquired_sha256.clone(),
+        extract_opts,
+        include_resource_manifest,
+    )
+}
+
 /// Run the canonical §5.1 offline extraction pipeline synchronously when the payload is not a PDF.
 ///
 /// Returns `None` when the payload is a verified PDF that requires the supervised async worker.
@@ -494,11 +594,12 @@ pub fn try_extract_offline_bytes_sync(
         extract_opts.validate_projection().is_ok(),
         "unvalidated projection"
     );
-    let (content_type, is_pdf, acquired_sha256) =
-        prepare_offline_extract(raw_bytes, parsed_url, initial_content_type);
+    let (content_type, is_pdf) =
+        classify_offline_extract(raw_bytes, parsed_url, initial_content_type);
     if is_pdf {
         return None;
     }
+    let acquired_sha256 = sha256_hex(raw_bytes);
     Some(extract_offline_non_pdf_inner(
         raw_bytes,
         None,
@@ -510,11 +611,11 @@ pub fn try_extract_offline_bytes_sync(
     ))
 }
 
-fn prepare_offline_extract(
+fn classify_offline_extract(
     raw_bytes: &[u8],
     parsed_url: &url::Url,
     initial_content_type: String,
-) -> (String, bool, String) {
+) -> (String, bool) {
     let mut content_type = initial_content_type;
     let declared_html = matches!(
         extract::extract_mime(Some(&content_type)).as_deref(),
@@ -527,8 +628,7 @@ fn prepare_offline_extract(
     let is_pdf = !declared_html
         && !sniffed_html
         && extract::is_verified_pdf_payload(Some(&content_type), parsed_url.path(), raw_bytes);
-    let acquired_sha256 = sha256_hex(raw_bytes);
-    (content_type, is_pdf, acquired_sha256)
+    (content_type, is_pdf)
 }
 
 fn finalize_offline_extract(
@@ -628,8 +728,9 @@ async fn extract_offline_inner(
         extract_opts.validate_projection().is_ok(),
         "unvalidated projection"
     );
-    let (content_type, is_pdf, acquired_sha256) =
-        prepare_offline_extract(raw_bytes, parsed_url, initial_content_type);
+    let (content_type, is_pdf) =
+        classify_offline_extract(raw_bytes, parsed_url, initial_content_type);
+    let acquired_sha256 = sha256_hex(raw_bytes);
 
     if is_pdf {
         let pdf_res =
@@ -661,15 +762,13 @@ async fn extract_offline_inner(
     )
 }
 
-/// Check a pinned local file or stdin buffer before projecting or storing it.
+/// Check a pinned local file or stdin buffer before projecting or storing it, returning
+/// the computed lowercase SHA-256 hex digest.
 pub fn verify_input_digest(
     bytes: &[u8],
     expected: Option<&crate::arguments::Sha256Digest>,
-) -> Result<(), FetchError> {
-    if let Some(expected) = expected {
-        acquired_digest(bytes, Some(expected))?;
-    }
-    Ok(())
+) -> Result<String, FetchError> {
+    acquired_digest(bytes, expected.map(|d| d.as_ref()))
 }
 
 fn acquired_digest(
@@ -993,8 +1092,6 @@ struct AcquiredPage {
     mirror_metadata: Option<crate::policy::page_cache::MirrorMetadata>,
     pub(super) navigational_links: NavigationLinks,
     pub(super) acquisition_source: crate::history::AcquisitionSource,
-    pub(super) verified_public_egress: bool,
-    pub(super) history_redirect_urls: Vec<String>,
 }
 
 struct AcquiredPageDetails {
@@ -1067,8 +1164,6 @@ impl AcquiredPage {
                 pending_pdf_cache: self.pending_pdf_cache,
                 cached: self.cached,
                 acquisition_source: self.acquisition_source,
-                verified_public_egress: self.verified_public_egress,
-                history_redirect_urls: self.history_redirect_urls,
             },
             AcquiredPageDetails {
                 body_is_utf8: self.body_is_utf8,
@@ -1094,19 +1189,13 @@ impl AcquiredRepresentation {
     ) -> FetchOutput {
         let is_passive_cdp = self.strategy == "cdp_attach";
         let is_navigated_cdp = self.strategy == "cdp";
-        let mut redirect_urls = self.history_redirect_urls;
-        if redirect_urls.is_empty() && !self.cache_evidence.redirect_urls.is_empty() {
-            redirect_urls = self.cache_evidence.redirect_urls.clone();
-        }
         let custody = crate::history::AcquisitionCustody {
-            verified_public_egress: self.verified_public_egress
-                || self.cache_evidence.verified_public_egress,
+            verified_public_egress: self.cache_evidence.verified_public_egress,
             acquisition_source: self.acquisition_source,
             transport_used_cookies: self.cache_evidence.transport_used_cookies,
             is_passive_cdp,
             is_navigated_cdp,
-            resolved_private_ip: false,
-            redirect_urls,
+            redirect_urls: self.cache_evidence.redirect_urls,
         };
         let mut out = FetchOutput::from_document(
             &self.requested_url,
@@ -1127,22 +1216,47 @@ impl AcquiredRepresentation {
     }
 }
 
+/// Returns true when `extract` matches the canonical unsliced PDF projection produced during
+/// evidence capture so the caller can reuse `canonical_projected` without respawning the PDF worker.
+fn matches_canonical_pdf_projection(recipe: &ProjectionRecipe, extract: &ExtractOptions) -> bool {
+    if !matches!(recipe, ProjectionRecipe::Pdf) {
+        return false;
+    }
+    let canonical = crate::extract::CanonicalExtractOptions::canonical().to_extract_options();
+    extract.format == canonical.format
+        && extract.scope == canonical.scope
+        && !extract.reveal.is_explicit()
+        && extract.include_images == canonical.include_images
+        && extract.include_links == canonical.include_links
+        && !extract.has_projection_or_slice()
+        && extract.max_entries.is_none()
+        && extract.resource_kinds.is_empty()
+}
+
 /// Projects an already-acquired public representation into a [`FetchOutput`] using the caller's
-/// extraction options without issuing a second network request.
+/// extraction options without issuing a second network request. When `canonical_projected` is
+/// supplied and matches an unsliced canonical PDF request, moves it straight into the output
+/// instead of spawning the supervised PDF worker a second time.
 pub async fn project_acquired_to_fetch_output(
     ctx: &RuntimeContext,
     acquired: AcquiredRepresentation,
+    canonical_projected: Option<ProjectedRepresentation>,
     extract: &ExtractOptions,
     start: Instant,
 ) -> Result<FetchOutput, FetchError> {
-    let projected = representation::project_representation_with_options(
-        ctx.config.pdf_worker_executable.as_deref(),
-        &acquired.raw_bytes,
-        &acquired.recipe,
-        acquired.content_type.as_deref(),
-        extract,
-    )
-    .await?;
+    let projected = match canonical_projected {
+        Some(projected) if matches_canonical_pdf_projection(&acquired.recipe, extract) => projected,
+        _ => {
+            representation::project_representation_with_options(
+                ctx.config.pdf_worker_executable.as_deref(),
+                &acquired.raw_bytes,
+                &acquired.recipe,
+                acquired.content_type.as_deref(),
+                extract,
+            )
+            .await?
+        }
+    };
     let outcome = if extract.has_projection_or_slice() {
         acquired.content_outcome
     } else {
@@ -1313,18 +1427,28 @@ pub fn diagnostic_path(raw: &str) -> String {
 /// authenticated diagnostics (stripping paths, queries, fragments, userinfo).
 pub use crate::auth::sanitize_diagnostic_origin;
 
-/// Enforces the Milestone 9 §4.3 diagnostic allowlist on `FetchError` values
-/// produced inside `AuthenticatedRuntime` (operation, normalized origin, HTTP
-/// status, typed reason / kind, and numeric backend code only).
-pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
+enum SanitizeScope {
+    Authenticated,
+    PublicCapture,
+}
+
+fn sanitize_fetch_error(err: FetchError, scope: SanitizeScope) -> FetchError {
+    let sanitize_origin = |raw: &str| match scope {
+        SanitizeScope::Authenticated => sanitize_diagnostic_origin(raw),
+        SanitizeScope::PublicCapture => sanitize_capture_origin(raw),
+    };
     match err {
         FetchError::InvalidInput(_) | FetchError::DigestMismatch { .. } => err,
-        FetchError::InvalidUrl(_) => {
-            FetchError::InvalidUrl("invalid authenticated target URL".to_string())
-        }
+        FetchError::InvalidUrl(_) => FetchError::InvalidUrl(match scope {
+            SanitizeScope::Authenticated => "invalid authenticated target URL".to_string(),
+            SanitizeScope::PublicCapture => "invalid public capture URL".to_string(),
+        }),
         FetchError::RobotsDisallowed { host, url } => FetchError::RobotsDisallowed {
             host,
-            url: sanitize_diagnostic_origin(&url),
+            url: match scope {
+                SanitizeScope::Authenticated => sanitize_diagnostic_origin(&url),
+                SanitizeScope::PublicCapture => robots_diagnostic(&url),
+            },
         },
         FetchError::Blocked {
             url,
@@ -1332,10 +1456,13 @@ pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
             reason,
             ..
         } => FetchError::Blocked {
-            url: sanitize_diagnostic_origin(&url),
+            url: sanitize_origin(&url),
             status,
             reason,
-            detail: format!("authenticated request blocked ({reason})"),
+            detail: match scope {
+                SanitizeScope::Authenticated => format!("authenticated request blocked ({reason})"),
+                SanitizeScope::PublicCapture => format!("public capture blocked ({reason})"),
+            },
         },
         FetchError::Challenge {
             url,
@@ -1343,13 +1470,13 @@ pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
             block_reason,
             reason,
         } => FetchError::Challenge {
-            url: sanitize_diagnostic_origin(&url),
+            url: sanitize_origin(&url),
             status,
             block_reason,
             reason,
         },
         FetchError::HttpError { url, status } => FetchError::HttpError {
-            url: sanitize_diagnostic_origin(&url),
+            url: sanitize_origin(&url),
             status,
         },
         FetchError::UnsupportedContentType {
@@ -1358,48 +1485,66 @@ pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
             reason,
             ..
         } => FetchError::UnsupportedContentType {
-            url: sanitize_diagnostic_origin(&url),
+            url: sanitize_origin(&url),
             content_type: None,
             byte_count,
             reason,
         },
-        FetchError::CefUnavailable(_) => {
-            FetchError::CefUnavailable("CEF renderer is disabled in authenticated mode".to_string())
-        }
-        FetchError::CdpUnavailable(_) => FetchError::CdpUnavailable(
-            "authenticated CDP session failed or is unsupported".to_string(),
-        ),
+        FetchError::CefUnavailable(_) => FetchError::CefUnavailable(match scope {
+            SanitizeScope::Authenticated => {
+                "CEF renderer is disabled in authenticated mode".to_string()
+            }
+            SanitizeScope::PublicCapture => {
+                "CEF renderer is disabled in public capture".to_string()
+            }
+        }),
+        FetchError::CdpUnavailable(_) => FetchError::CdpUnavailable(match scope {
+            SanitizeScope::Authenticated => {
+                "authenticated CDP session failed or is unsupported".to_string()
+            }
+            SanitizeScope::PublicCapture => {
+                "CDP renderer is disabled in public capture".to_string()
+            }
+        }),
         FetchError::Timeout { url, .. } => FetchError::Timeout {
-            url: sanitize_diagnostic_origin(&url),
-            detail: "authenticated request timed out".to_string(),
+            url: sanitize_origin(&url),
+            detail: match scope {
+                SanitizeScope::Authenticated => "authenticated request timed out".to_string(),
+                SanitizeScope::PublicCapture => "public capture request timed out".to_string(),
+            },
         },
         FetchError::ResponseTooLarge { url, limit_bytes } => FetchError::ResponseTooLarge {
-            url: sanitize_diagnostic_origin(&url),
+            url: sanitize_origin(&url),
             limit_bytes,
         },
-        FetchError::Transport(e) => {
-            if let Some(kind) = transport_error_kind(&e) {
-                let label = match kind {
-                    TransportErrorKind::Timeout => "timeout",
-                    TransportErrorKind::LoadError => "load_error",
-                    TransportErrorKind::InvalidSelector => "invalid_selector",
-                    TransportErrorKind::ResponseTooLarge => "response_too_large",
-                    TransportErrorKind::Canceled => "canceled",
-                    TransportErrorKind::ProtocolMismatch => "protocol_mismatch",
-                    TransportErrorKind::RedirectBlocked => "redirect_blocked",
-                    TransportErrorKind::PublicCaptureDisallowed => "public_capture_disallowed",
-                    TransportErrorKind::ChallengeBlocked => "challenge",
-                    TransportErrorKind::Network => "network",
+        FetchError::Transport(e) => match transport_error_kind(&e) {
+            Some(kind) => {
+                let label = kind.as_str();
+                let msg = match scope {
+                    SanitizeScope::Authenticated => {
+                        format!("authenticated transport error ({label})")
+                    }
+                    SanitizeScope::PublicCapture => {
+                        format!("public capture transport error ({label})")
+                    }
                 };
                 FetchError::Transport(anyhow::Error::new(crate::transport::TransportError::new(
-                    kind,
-                    format!("authenticated transport error ({label})"),
+                    kind, msg,
                 )))
-            } else {
-                FetchError::Transport(anyhow::anyhow!("authenticated transport error (transport)"))
             }
-        }
+            None => FetchError::Transport(anyhow::anyhow!(match scope {
+                SanitizeScope::Authenticated => "authenticated transport error (transport)",
+                SanitizeScope::PublicCapture => "public capture transport error",
+            })),
+        },
     }
+}
+
+/// Enforces the Milestone 9 §4.3 diagnostic allowlist on `FetchError` values
+/// produced inside `AuthenticatedRuntime` (operation, normalized origin, HTTP
+/// status, typed reason / kind, and numeric backend code only).
+pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
+    sanitize_fetch_error(err, SanitizeScope::Authenticated)
 }
 
 fn sanitize_capture_origin(raw: &str) -> String {
@@ -1421,88 +1566,7 @@ fn sanitize_capture_origin(raw: &str) -> String {
 /// and raw response headers (such as `WWW-Authenticate`) never leak into CLI or
 /// MCP diagnostics while preserving origin, HTTP status, typed reason, and exit code.
 pub(crate) fn sanitize_public_capture_error(err: FetchError) -> FetchError {
-    match err {
-        FetchError::InvalidInput(_) | FetchError::DigestMismatch { .. } => err,
-        FetchError::InvalidUrl(_) => {
-            FetchError::InvalidUrl("invalid public capture URL".to_string())
-        }
-        FetchError::RobotsDisallowed { host, url } => FetchError::RobotsDisallowed {
-            host,
-            url: robots_diagnostic(&url),
-        },
-        FetchError::Blocked {
-            url,
-            status,
-            reason,
-            ..
-        } => FetchError::Blocked {
-            url: sanitize_capture_origin(&url),
-            status,
-            reason,
-            detail: format!("public capture blocked ({reason})"),
-        },
-        FetchError::Challenge {
-            url,
-            status,
-            block_reason,
-            reason,
-        } => FetchError::Challenge {
-            url: sanitize_capture_origin(&url),
-            status,
-            block_reason,
-            reason,
-        },
-        FetchError::HttpError { url, status } => FetchError::HttpError {
-            url: sanitize_capture_origin(&url),
-            status,
-        },
-        FetchError::UnsupportedContentType {
-            url,
-            byte_count,
-            reason,
-            ..
-        } => FetchError::UnsupportedContentType {
-            url: sanitize_capture_origin(&url),
-            content_type: None,
-            byte_count,
-            reason,
-        },
-        FetchError::CefUnavailable(_) => {
-            FetchError::CefUnavailable("CEF renderer is disabled in public capture".to_string())
-        }
-        FetchError::CdpUnavailable(_) => {
-            FetchError::CdpUnavailable("CDP renderer is disabled in public capture".to_string())
-        }
-        FetchError::Timeout { url, .. } => FetchError::Timeout {
-            url: sanitize_capture_origin(&url),
-            detail: "public capture request timed out".to_string(),
-        },
-        FetchError::ResponseTooLarge { url, limit_bytes } => FetchError::ResponseTooLarge {
-            url: sanitize_capture_origin(&url),
-            limit_bytes,
-        },
-        FetchError::Transport(e) => match transport_error_kind(&e) {
-            Some(kind) => {
-                let label = match kind {
-                    TransportErrorKind::Timeout => "timeout",
-                    TransportErrorKind::LoadError => "load_error",
-                    TransportErrorKind::InvalidSelector => "invalid_selector",
-                    TransportErrorKind::ResponseTooLarge => "response_too_large",
-                    TransportErrorKind::Canceled => "canceled",
-                    TransportErrorKind::ProtocolMismatch => "protocol_mismatch",
-                    TransportErrorKind::RedirectBlocked => "redirect_blocked",
-                    TransportErrorKind::PublicCaptureDisallowed => "public_capture_disallowed",
-                    TransportErrorKind::ChallengeBlocked => "challenge",
-                    TransportErrorKind::Network => "network",
-                };
-                FetchError::Transport(anyhow::Error::new(crate::transport::TransportError::new(
-                    kind,
-                    format!("public capture transport error ({label})"),
-                )))
-            }
-            None => FetchError::Transport(anyhow::anyhow!("public capture transport error")),
-        },
-    }
+    sanitize_fetch_error(err, SanitizeScope::PublicCapture)
 }
 
 fn validate_authenticated_origin(
@@ -1668,7 +1732,7 @@ pub async fn fetch_target(
                     surgical,
                 },
             );
-            if !options.suppress_history && !is_passive_attach {
+            if !options.suppress_history && !is_passive_attach && ctx.history_recording_allowed() {
                 let obs = build_fetch_history_observation(out, nav.raw_bytes as u64, options);
                 ctx.record_history_async(move |rec| rec.record_fetch(&obs))
                     .await;
@@ -1707,7 +1771,7 @@ pub async fn fetch_target(
                 trace.escalated,
                 timing_ms,
             );
-            if !options.suppress_history && !is_passive_attach {
+            if !options.suppress_history && !is_passive_attach && ctx.history_recording_allowed() {
                 if let Some(req_url) = requested_url {
                     let obs = build_failed_fetch_history_observation(
                         req_url,
@@ -1808,7 +1872,7 @@ fn build_fetch_history_observation(
         published_date: out.published_date.clone(),
         acquired_sha256: Some(out.acquired_sha256.clone()),
         projected_text_sha256: out.history_projected_text_sha256.clone(),
-        extractor_version: Some(crate::evidence::current_extractor_version()),
+        extractor_version: Some(crate::extract::current_extractor_version()),
         source_mode: Some(source_mode_str(options.source).to_string()),
         raw_bytes,
         output_bytes: out.content_bytes as u64,
@@ -1892,6 +1956,9 @@ pub async fn record_save_evidence_fetch_history(
     ctx: &RuntimeContext,
     input: SaveEvidenceHistoryInput<'_>,
 ) {
+    if !ctx.history_recording_allowed() {
+        return;
+    }
     let obs = if let Some(projected) = input.out {
         let mut obs = build_fetch_history_observation(projected, input.raw_bytes, input.options);
         obs.evidence = Some(input.evidence);
@@ -2092,7 +2159,7 @@ async fn fetch_navigated_with_links(
     if effective_source_mode != SourceMode::Literal {
         if let Some(candidate) = resolve_raw_source_candidate(&effective) {
             let mut discovered_links_with_titles = Vec::new();
-            if let Some(output) = try_fetch_raw_source(
+            if let Some((output, raw_bytes)) = try_fetch_raw_source(
                 ctx,
                 RawSourceRequest {
                     override_client: None,
@@ -2108,7 +2175,6 @@ async fn fetch_navigated_with_links(
             )
             .await?
             {
-                let raw_bytes = output.content_bytes;
                 return Ok(FetchedNavigationDocument {
                     output,
                     discovered_links_with_titles,
@@ -2624,130 +2690,155 @@ impl DownloadChecks<'_> {
     }
 }
 
-pub async fn fetch_raw_with_checks(
+struct DownloadSuccess {
+    final_url: String,
+    status_code: u16,
+    content_type: Option<String>,
+    acquired_sha256: Option<String>,
+    bytes: u64,
+    timing_ms: u64,
+    custody: crate::history::AcquisitionCustody,
+}
+
+fn custody_from_response_evidence(
+    ev: &crate::transport::HttpCacheEvidence,
+) -> crate::history::AcquisitionCustody {
+    crate::history::AcquisitionCustody {
+        verified_public_egress: ev.verified_public_egress,
+        acquisition_source: crate::history::AcquisitionSource::Network,
+        transport_used_cookies: ev.transport_used_cookies,
+        is_passive_cdp: false,
+        is_navigated_cdp: false,
+        redirect_urls: ev.redirect_urls.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_checked(
     ctx: &RuntimeContext,
     url: &str,
     respect_robots: bool,
-    checks: Option<DownloadChecks<'_>>,
-) -> Result<FetchRawResult, FetchError> {
-    let start = Instant::now();
-    let mut transport_name: Option<String> = None;
-    let inner = async {
-        let (parsed, host) =
-            resolve_and_check_robots(ctx, url, false, respect_robots, false).await?;
-        let authorized_origin = validate_authenticated_origin(ctx, &parsed)?;
+    req_opts: &RequestHeaderOptions,
+    purpose: RequestPurpose,
+    initiating_site: Option<&SiteKey>,
+    require_200: bool,
+    transport_name: &mut Option<String>,
+) -> Result<(url::Url, HttpResponse), FetchError> {
+    let (parsed, host) = resolve_and_check_robots(ctx, url, false, respect_robots, false).await?;
+    let authorized_origin = validate_authenticated_origin(ctx, &parsed)?;
 
-        let max_bytes = ctx
-            .config
-            .max_response_bytes
-            .unwrap_or(DEFAULT_RAW_MAX_RESPONSE_BYTES);
-        let req_opts = RequestHeaderOptions::default();
-        let client = ctx.client().map_err(FetchError::Transport)?;
-        transport_name = Some(client.transport_name().to_string());
-        let resp = execute_ctx_http_get(
-            ctx,
-            &client,
-            parsed.as_str(),
-            ctx.config.timeout,
-            max_bytes,
-            &req_opts,
-            RequestPurpose::TopLevelNavigation,
-            authorized_origin.as_ref(),
-            None,
-        )
-        .await
-        .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
-        let timing_ms = start.elapsed().as_millis() as u64;
+    let max_bytes = ctx
+        .config
+        .max_response_bytes
+        .unwrap_or(DEFAULT_RAW_MAX_RESPONSE_BYTES);
+    let client = ctx.client().map_err(FetchError::Transport)?;
+    *transport_name = Some(client.transport_name().to_string());
+    let resp = execute_ctx_http_get(
+        ctx,
+        &client,
+        parsed.as_str(),
+        ctx.config.timeout,
+        max_bytes,
+        req_opts,
+        purpose,
+        authorized_origin.as_ref(),
+        initiating_site,
+    )
+    .await
+    .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
 
-        acquire::reject_download_probe_challenge(&resp)?;
+    acquire::reject_download_probe_challenge(&resp)?;
 
-        if respect_robots && resp.final_url != parsed.as_str() {
-            let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
-            if !ctx.robots.is_allowed(&robots_client, &resp.final_url).await {
-                return Err(FetchError::RobotsDisallowed {
-                    host: url::Url::parse(&resp.final_url)
-                        .ok()
-                        .and_then(|u| u.host_str().map(str::to_string))
-                        .unwrap_or(host),
-                    url: resp.final_url,
-                });
-            }
-        }
-
-        if resp.status >= 400 || resp.status == 206 || (checks.is_some() && resp.status != 200) {
-            return Err(FetchError::HttpError {
+    if respect_robots && resp.final_url != parsed.as_str() {
+        let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+        if !ctx.robots.is_allowed(&robots_client, &resp.final_url).await {
+            return Err(FetchError::RobotsDisallowed {
+                host: url::Url::parse(&resp.final_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or(host),
                 url: resp.final_url,
-                status: resp.status,
             });
         }
-
-        let acquired_sha256 = checks.map(|check| check.verify(url, &resp)).transpose()?;
-        ctx.site_cache.record(
-            &crate::policy::SiteCache::key(&parsed),
-            client.transport_name(),
-        );
-
-        Ok(FetchRawResult {
-            acquired_sha256,
-            bytes: resp.body,
-            url: url.to_string(),
-            final_url: resp.final_url,
-            status_code: resp.status,
-            content_type: resp.content_type,
-            timing_ms,
-        })
     }
-    .await;
-    match &inner {
+
+    if resp.status >= 400 || resp.status == 206 || (require_200 && resp.status != 200) {
+        return Err(FetchError::HttpError {
+            url: resp.final_url,
+            status: resp.status,
+        });
+    }
+
+    ctx.site_cache
+        .forget(&crate::policy::SiteCache::key(&parsed));
+    Ok((parsed, resp))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_download_outcome(
+    ctx: &RuntimeContext,
+    url: &str,
+    start: Instant,
+    raw: bool,
+    staged: bool,
+    fallback_strategy: &'static str,
+    transport_name: Option<String>,
+    outcome: Result<&DownloadSuccess, &FetchError>,
+) {
+    match outcome {
         Ok(res) => {
-            let strat = transport_name.or_else(|| Some("raw".to_string()));
+            let strat = transport_name.or_else(|| Some(fallback_strategy.to_string()));
             crate::stats::record_for_context(
                 ctx,
                 crate::stats::StatsEvent::Fetch {
                     surface: ctx.config.caller_surface,
                     ok: true,
-                    raw: true,
-                    staged: false,
+                    raw,
+                    staged,
                     strategy: strat.clone(),
                     cached: false,
                     escalated: false,
                     outcome: None,
                     error_kind: None,
-                    raw_bytes: res.bytes.len() as u64,
-                    output_bytes: res.bytes.len() as u64,
+                    raw_bytes: res.bytes,
+                    output_bytes: res.bytes,
                     timing_ms: res.timing_ms,
                     surgical: crate::stats::SurgicalFlags::default(),
                 },
             );
-            let obs = crate::history::FetchObservation {
-                request_url: res.url.clone(),
-                final_url: Some(res.final_url.clone()),
-                ok: true,
-                delivery: crate::history::DeliveryStatus::Returned,
-                status_code: Some(res.status_code),
-                content_type: res.content_type.clone(),
-                strategy: strat,
-                raw: true,
-                acquired_sha256: res.acquired_sha256.clone(),
-                raw_bytes: res.bytes.len() as u64,
-                output_bytes: res.bytes.len() as u64,
-                timing_ms: res.timing_ms,
-                ..Default::default()
-            };
-            ctx.record_history_async(move |rec| rec.record_fetch(&obs))
-                .await;
+            if ctx.history_recording_allowed() {
+                let obs = crate::history::FetchObservation {
+                    request_url: url.to_string(),
+                    final_url: Some(res.final_url.clone()),
+                    ok: true,
+                    delivery: crate::history::DeliveryStatus::Returned,
+                    status_code: Some(res.status_code),
+                    content_type: res.content_type.clone(),
+                    strategy: strat,
+                    raw,
+                    staged,
+                    acquired_sha256: res.acquired_sha256.clone(),
+                    raw_bytes: res.bytes,
+                    output_bytes: res.bytes,
+                    timing_ms: res.timing_ms,
+                    custody: res.custody.clone(),
+                    ..Default::default()
+                };
+                ctx.record_history_async(move |rec| rec.record_fetch(&obs))
+                    .await;
+            }
         }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
-            let strat = transport_name.clone();
+            let strat = transport_name;
             let error_kind = crate::stats::fetch_error_kind(err).to_string();
             crate::stats::record_for_context(
                 ctx,
                 crate::stats::StatsEvent::Fetch {
                     surface: ctx.config.caller_surface,
                     ok: false,
-                    raw: true,
-                    staged: false,
+                    raw,
+                    staged,
                     strategy: strat.clone(),
                     cached: false,
                     escalated: false,
@@ -2763,29 +2854,110 @@ pub async fn fetch_raw_with_checks(
                 ctx,
                 err,
                 Some(url),
-                strat.as_deref().or(Some("raw")),
+                strat.as_deref().or(Some(fallback_strategy)),
                 false,
                 timing_ms,
             );
-            let obs = crate::history::FetchObservation {
-                request_url: url.to_string(),
-                ok: false,
-                delivery: crate::history::DeliveryStatus::Failed,
-                status_code: crate::stats::fetch_error_status(err),
-                strategy: strat.or_else(|| Some("raw".to_string())),
-                raw: true,
-                timing_ms,
-                error_kind: Some(error_kind),
-                ..Default::default()
-            };
-            ctx.record_history_async(move |rec| rec.record_fetch(&obs))
-                .await;
+            if ctx.history_recording_allowed() {
+                let obs = crate::history::FetchObservation {
+                    request_url: url.to_string(),
+                    ok: false,
+                    delivery: crate::history::DeliveryStatus::Failed,
+                    status_code: crate::stats::fetch_error_status(err),
+                    strategy: strat.or_else(|| Some(fallback_strategy.to_string())),
+                    raw,
+                    staged,
+                    timing_ms,
+                    error_kind: Some(error_kind),
+                    ..Default::default()
+                };
+                ctx.record_history_async(move |rec| rec.record_fetch(&obs))
+                    .await;
+            }
         }
     }
+}
+
+pub async fn fetch_raw_with_checks(
+    ctx: &RuntimeContext,
+    url: &str,
+    respect_robots: bool,
+    checks: Option<DownloadChecks<'_>>,
+) -> Result<FetchRawResult, FetchError> {
+    let start = Instant::now();
+    let mut transport_name: Option<String> = None;
+    let inner = async {
+        let req_opts = RequestHeaderOptions::default();
+        let (_, resp) = download_checked(
+            ctx,
+            url,
+            respect_robots,
+            &req_opts,
+            RequestPurpose::TopLevelNavigation,
+            None,
+            checks.is_some(),
+            &mut transport_name,
+        )
+        .await?;
+        let timing_ms = start.elapsed().as_millis() as u64;
+        let acquired_sha256 = checks.map(|check| check.verify(url, &resp)).transpose()?;
+        let custody = custody_from_response_evidence(&resp.cache_evidence);
+        Ok((
+            FetchRawResult {
+                acquired_sha256,
+                bytes: resp.body,
+                url: url.to_string(),
+                final_url: resp.final_url,
+                status_code: resp.status,
+                content_type: resp.content_type,
+                timing_ms,
+            },
+            custody,
+        ))
+    }
+    .await;
+    match &inner {
+        Ok((res, custody)) => {
+            let summary = DownloadSuccess {
+                final_url: res.final_url.clone(),
+                status_code: res.status_code,
+                content_type: res.content_type.clone(),
+                acquired_sha256: res.acquired_sha256.clone(),
+                bytes: res.bytes.len() as u64,
+                timing_ms: res.timing_ms,
+                custody: custody.clone(),
+            };
+            record_download_outcome(
+                ctx,
+                url,
+                start,
+                true,
+                false,
+                "raw",
+                transport_name,
+                Ok(&summary),
+            )
+            .await;
+        }
+        Err(err) => {
+            record_download_outcome(
+                ctx,
+                url,
+                start,
+                true,
+                false,
+                "raw",
+                transport_name,
+                Err(err),
+            )
+            .await;
+        }
+    }
+    let result = inner.map(|(res, _)| res);
     if ctx.is_authenticated() {
-        inner.map_err(sanitize_authenticated_error)
+        result.map_err(sanitize_authenticated_error)
     } else {
-        inner
+        result
     }
 }
 
@@ -2798,10 +2970,7 @@ pub async fn fetch_staged_asset(
     let start = Instant::now();
     let mut transport_name: Option<String> = None;
     let inner = async {
-        let (parsed, host) =
-            resolve_and_check_robots(ctx, url, false, respect_robots, false).await?;
-        let authorized_origin = validate_authenticated_origin(ctx, &parsed)?;
-
+        let parsed = parse_http_url(url)?;
         let (safe_referer, initiating_site) = match referer {
             Some(raw) if !raw.trim().is_empty() => {
                 let parent = parse_http_url(raw.trim())?;
@@ -2818,49 +2987,19 @@ pub async fn fetch_staged_asset(
             subresource_dest: Some(infer_subresource_dest(&parsed)),
             ..Default::default()
         };
-
-        let max_bytes = ctx
-            .config
-            .max_response_bytes
-            .unwrap_or(DEFAULT_RAW_MAX_RESPONSE_BYTES);
-        let client = ctx.client().map_err(FetchError::Transport)?;
-        transport_name = Some(client.transport_name().to_string());
-        let resp = execute_ctx_http_get(
+        let (parsed, resp) = download_checked(
             ctx,
-            &client,
-            parsed.as_str(),
-            ctx.config.timeout,
-            max_bytes,
+            url,
+            respect_robots,
             &req_opts,
             RequestPurpose::Subresource,
-            authorized_origin.as_ref(),
             initiating_site.as_ref(),
+            false,
+            &mut transport_name,
         )
-        .await
-        .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
+        .await?;
         let timing_ms = start.elapsed().as_millis() as u64;
-
-        acquire::reject_download_probe_challenge(&resp)?;
-
-        if respect_robots && resp.final_url != parsed.as_str() {
-            let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
-            if !ctx.robots.is_allowed(&robots_client, &resp.final_url).await {
-                return Err(FetchError::RobotsDisallowed {
-                    host: url::Url::parse(&resp.final_url)
-                        .ok()
-                        .and_then(|u| u.host_str().map(str::to_string))
-                        .unwrap_or(host),
-                    url: resp.final_url,
-                });
-            }
-        }
-
-        if resp.status >= 400 || resp.status == 206 {
-            return Err(FetchError::HttpError {
-                url: resp.final_url,
-                status: resp.status,
-            });
-        }
+        let custody = custody_from_response_evidence(&resp.cache_evidence);
 
         let final_url_parsed = url::Url::parse(&resp.final_url).unwrap_or_else(|_| parsed.clone());
         let staged = stage_for_ctx(
@@ -2872,109 +3011,62 @@ pub async fn fetch_staged_asset(
         )
         .map_err(FetchError::Transport)?;
 
-        ctx.site_cache.record(
-            &crate::policy::SiteCache::key(&parsed),
-            client.transport_name(),
-        );
-
-        Ok(StagedAssetOutput {
-            url: url.to_string(),
-            final_url: resp.final_url,
-            status_code: resp.status,
-            content_type: staged.content_type,
-            byte_count: staged.byte_count,
-            staged_path: staged.path.display().to_string(),
-            timing_ms,
-        })
+        Ok((
+            StagedAssetOutput {
+                url: url.to_string(),
+                final_url: resp.final_url,
+                status_code: resp.status,
+                content_type: staged.content_type,
+                byte_count: staged.byte_count,
+                staged_path: staged.path.display().to_string(),
+                timing_ms,
+            },
+            custody,
+        ))
     }
     .await;
     match &inner {
-        Ok(res) => {
-            let strat = transport_name.or_else(|| Some("staged".to_string()));
-            crate::stats::record_for_context(
-                ctx,
-                crate::stats::StatsEvent::Fetch {
-                    surface: ctx.config.caller_surface,
-                    ok: true,
-                    raw: false,
-                    staged: true,
-                    strategy: strat.clone(),
-                    cached: false,
-                    escalated: false,
-                    outcome: None,
-                    error_kind: None,
-                    raw_bytes: res.byte_count as u64,
-                    output_bytes: res.byte_count as u64,
-                    timing_ms: res.timing_ms,
-                    surgical: crate::stats::SurgicalFlags::default(),
-                },
-            );
-            let obs = crate::history::FetchObservation {
-                request_url: res.url.clone(),
-                final_url: Some(res.final_url.clone()),
-                ok: true,
-                delivery: crate::history::DeliveryStatus::Returned,
-                status_code: Some(res.status_code),
+        Ok((res, custody)) => {
+            let summary = DownloadSuccess {
+                final_url: res.final_url.clone(),
+                status_code: res.status_code,
                 content_type: res.content_type.clone(),
-                strategy: strat,
-                staged: true,
-                raw_bytes: res.byte_count as u64,
-                output_bytes: res.byte_count as u64,
+                acquired_sha256: None,
+                bytes: res.byte_count as u64,
                 timing_ms: res.timing_ms,
-                ..Default::default()
+                custody: custody.clone(),
             };
-            ctx.record_history_async(move |rec| rec.record_fetch(&obs))
-                .await;
+            record_download_outcome(
+                ctx,
+                url,
+                start,
+                false,
+                true,
+                "staged",
+                transport_name,
+                Ok(&summary),
+            )
+            .await;
         }
         Err(err) => {
-            let timing_ms = start.elapsed().as_millis() as u64;
-            let strat = transport_name.clone();
-            let error_kind = crate::stats::fetch_error_kind(err).to_string();
-            crate::stats::record_for_context(
+            record_download_outcome(
                 ctx,
-                crate::stats::StatsEvent::Fetch {
-                    surface: ctx.config.caller_surface,
-                    ok: false,
-                    raw: false,
-                    staged: true,
-                    strategy: strat.clone(),
-                    cached: false,
-                    escalated: false,
-                    outcome: None,
-                    error_kind: Some(error_kind.clone()),
-                    raw_bytes: 0,
-                    output_bytes: 0,
-                    timing_ms,
-                    surgical: crate::stats::SurgicalFlags::default(),
-                },
-            );
-            crate::stats::record_fetch_failure_for_context(
-                ctx,
-                err,
-                Some(url),
-                strat.as_deref().or(Some("staged")),
+                url,
+                start,
                 false,
-                timing_ms,
-            );
-            let obs = crate::history::FetchObservation {
-                request_url: url.to_string(),
-                ok: false,
-                delivery: crate::history::DeliveryStatus::Failed,
-                status_code: crate::stats::fetch_error_status(err),
-                strategy: strat.or_else(|| Some("staged".to_string())),
-                staged: true,
-                timing_ms,
-                error_kind: Some(error_kind),
-                ..Default::default()
-            };
-            ctx.record_history_async(move |rec| rec.record_fetch(&obs))
-                .await;
+                true,
+                "staged",
+                transport_name,
+                Err(err),
+            )
+            .await;
         }
     }
+    let result = inner.map(|(res, _)| res);
     if ctx.is_authenticated() {
-        inner.map_err(sanitize_authenticated_error)
+        result.map_err(sanitize_authenticated_error)
     } else {
-        inner
+        result
     }
 }
 
@@ -3005,6 +3097,30 @@ mod tests {
     use crate::extract::{ResourceDescriptor, ResourceSalience};
     use crate::policy::{RawSourceCandidate, RawSourceKind};
     use crate::transport::TransportError;
+
+    #[test]
+    fn download_custody_preserves_redirect_hops_and_cookie_usage() {
+        let ev = crate::transport::HttpCacheEvidence {
+            verified_public_egress: true,
+            transport_used_cookies: true,
+            redirect_urls: vec![
+                "https://example.org/step1".to_string(),
+                "https://example.org/step2".to_string(),
+            ],
+            ..Default::default()
+        };
+        let custody = custody_from_response_evidence(&ev);
+        assert!(custody.verified_public_egress);
+        assert!(custody.transport_used_cookies);
+        assert_eq!(
+            custody.redirect_urls,
+            vec!["https://example.org/step1", "https://example.org/step2"]
+        );
+        assert_eq!(
+            custody.acquisition_source,
+            crate::history::AcquisitionSource::Network
+        );
+    }
 
     #[test]
     fn robots_reports_public_path_but_only_authenticated_origin() {
@@ -3389,13 +3505,13 @@ mod tests {
             crate::policy::page_cache::page_cache_stats(&state_dir).entries,
             0
         );
-        assert!(!fetch_digest(&right_digest).await.unwrap().unwrap().cached);
+        assert!(!fetch_digest(&right_digest).await.unwrap().unwrap().0.cached);
         assert_eq!(
             fetch_digest(&wrong_digest).await.unwrap_err().kind(),
             "digest_mismatch"
         );
         // A mismatching 304 cannot make the stale entry fresh.
-        let cached = fetch_digest(&right_digest).await.unwrap().unwrap();
+        let (cached, _) = fetch_digest(&right_digest).await.unwrap().unwrap();
         assert!(cached.cached);
         assert_eq!(
             cached.acquired_sha256,
@@ -3489,7 +3605,7 @@ mod tests {
             filename: "README.md".to_string(),
             kind: RawSourceKind::Markdown,
         };
-        let md_out = try_fetch_raw_source(
+        let (md_out, _) = try_fetch_raw_source(
             &ctx,
             RawSourceRequest {
                 override_client: None,
@@ -3521,7 +3637,7 @@ mod tests {
             },
             ..opts.clone()
         };
-        let projected = try_fetch_raw_source(
+        let (projected, _) = try_fetch_raw_source(
             &ctx,
             RawSourceRequest {
                 override_client: None,
@@ -3560,7 +3676,7 @@ mod tests {
                 language: Some("rust"),
             },
         };
-        let rs_out = try_fetch_raw_source(
+        let (rs_out, _) = try_fetch_raw_source(
             &ctx,
             RawSourceRequest {
                 override_client: None,

@@ -128,6 +128,7 @@ pub(super) async fn check_cached_robots(
     fallback_host: &str,
     respect_robots: bool,
     public_only: bool,
+    fresh_since: Option<Instant>,
 ) -> std::result::Result<(), FetchError> {
     check_cached_robots_urls(
         ctx,
@@ -140,6 +141,7 @@ pub(super) async fn check_cached_robots(
         fallback_host,
         respect_robots,
         public_only,
+        fresh_since,
     )
     .await
 }
@@ -150,6 +152,7 @@ pub(super) async fn check_cached_robots_urls(
     fallback_host: &str,
     respect_robots: bool,
     public_only: bool,
+    fresh_since: Option<Instant>,
 ) -> std::result::Result<(), FetchError> {
     if public_only {
         for candidate in [
@@ -167,27 +170,21 @@ pub(super) async fn check_cached_robots_urls(
     if !respect_robots {
         return Ok(());
     }
-    let fresh_since = Some(Instant::now());
     let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
     for candidate in std::iter::once(chain.request_url)
         .chain(chain.redirect_urls.iter().map(String::as_str))
         .chain(std::iter::once(chain.final_url))
         .chain(chain.extract_base_url)
     {
-        if !ctx
-            .robots
-            .is_allowed_since(&robots_client, candidate, public_only, fresh_since)
-            .await
-        {
-            let host = url::Url::parse(candidate)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_else(|| fallback_host.to_string());
-            return Err(FetchError::RobotsDisallowed {
-                host,
-                url: candidate.to_string(),
-            });
-        }
+        super::enforce_robots(
+            ctx,
+            &robots_client,
+            candidate,
+            fallback_host,
+            public_only,
+            fresh_since,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -201,10 +198,13 @@ pub(super) fn cached_entry_to_acquired_page(
         .extract_base_url
         .as_deref()
         .and_then(|s| url::Url::parse(s).ok());
-    let verified_public_egress = entry.verified_public_egress;
-    let history_redirect_urls = entry.redirect_urls;
+    let cache_evidence = HttpCacheEvidence {
+        verified_public_egress: entry.verified_public_egress,
+        redirect_urls: entry.redirect_urls,
+        ..Default::default()
+    };
     AcquiredPage {
-        cache_evidence: None,
+        cache_evidence: Some(cache_evidence),
         body: entry.body,
         body_is_utf8: false,
         acquired_sha256,
@@ -232,8 +232,6 @@ pub(super) fn cached_entry_to_acquired_page(
         } else {
             crate::history::AcquisitionSource::PageCache
         },
-        verified_public_egress,
-        history_redirect_urls,
     }
 }
 
@@ -333,14 +331,12 @@ pub(super) fn effective_accept_class(
     }
 }
 
-#[cfg(unix)]
 fn digest_buffer_request_url(parsed: &url::Url) -> String {
     let mut normalized = parsed.clone();
     normalized.set_fragment(None);
     normalized.into()
 }
 
-#[cfg(unix)]
 fn digest_buffer_class_key(
     accept: AcceptClass,
     reveal: crate::extract::RevealPolicy,
@@ -358,7 +354,6 @@ fn digest_buffer_class_key(
     )
 }
 
-#[cfg(unix)]
 fn digest_buffer_eligible(
     ctx: &RuntimeContext,
     req: &AcquireRequest<'_>,
@@ -384,7 +379,6 @@ fn digest_buffer_eligible(
         .is_none())
 }
 
-#[cfg(unix)]
 fn digest_buffer_meta_compatible(
     meta: &crate::daemon::protocol::DigestBufferMetadata,
     render_mode: RenderMode,
@@ -440,12 +434,12 @@ fn digest_buffer_meta_compatible(
     )
 }
 
-#[cfg(unix)]
 pub(super) async fn try_daemon_digest_lookup(
     ctx: &RuntimeContext,
     req: &AcquireRequest<'_>,
     lookup_ctx: &CacheLookupContext<'_>,
     host: &str,
+    fresh_since: Option<Instant>,
 ) -> std::result::Result<Option<AcquiredPage>, FetchError> {
     let static_probe = matches!(req.mode, super::AcquisitionMode::StaticReveal);
     let Some(expected) = req.expected_sha256.filter(|_| !static_probe) else {
@@ -501,6 +495,7 @@ pub(super) async fn try_daemon_digest_lookup(
         host,
         req.respect_robots,
         req.public_only,
+        fresh_since,
     )
     .await?;
     let entry_limit = crate::transport::effective_response_body_limit(
@@ -521,8 +516,14 @@ pub(super) async fn try_daemon_digest_lookup(
         .extract_base_url
         .as_deref()
         .and_then(|s| url::Url::parse(s).ok());
+    let cache_evidence = HttpCacheEvidence {
+        verified_public_egress: meta.verified_public_egress,
+        transport_used_cookies: meta.transport_used_cookies,
+        redirect_urls: meta.redirect_urls,
+        ..Default::default()
+    };
     Ok(Some(AcquiredPage {
-        cache_evidence: None,
+        cache_evidence: Some(cache_evidence),
         body,
         body_is_utf8: false,
         acquired_sha256: Some(expected.to_ascii_lowercase()),
@@ -546,22 +547,9 @@ pub(super) async fn try_daemon_digest_lookup(
             .filter_map(|link| Some((url::Url::parse(&link.0).ok()?, link.1, link.2)))
             .collect(),
         acquisition_source: crate::history::AcquisitionSource::DaemonBuffer,
-        verified_public_egress: meta.verified_public_egress,
-        history_redirect_urls: Vec::new(),
     }))
 }
 
-#[cfg(not(unix))]
-pub(super) async fn try_daemon_digest_lookup(
-    _ctx: &RuntimeContext,
-    _req: &AcquireRequest<'_>,
-    _lookup_ctx: &CacheLookupContext<'_>,
-    _host: &str,
-) -> std::result::Result<Option<AcquiredPage>, FetchError> {
-    Ok(None)
-}
-
-#[cfg(unix)]
 fn digest_buffer_page_evidence(page: &AcquiredPage) -> Option<&HttpCacheEvidence> {
     if page.cached
         || page.status_code != 200
@@ -587,7 +575,6 @@ fn digest_buffer_page_evidence(page: &AcquiredPage) -> Option<&HttpCacheEvidence
     Some(ev)
 }
 
-#[cfg(unix)]
 pub(super) async fn maybe_store_daemon_digest(
     ctx: &RuntimeContext,
     req: &AcquireRequest<'_>,
@@ -606,6 +593,7 @@ pub(super) async fn maybe_store_daemon_digest(
     let extract_base_str = page.extract_base_url.as_ref().map(|u| u.to_string());
     let redirect_urls = ev.redirect_urls.clone();
     let verified_public_egress = ev.verified_public_egress;
+    let transport_used_cookies = ev.transport_used_cookies;
     let markdown_discovery_checked = ev.markdown_discovery_checked;
     if !cache_urls_safe(
         &req_url,
@@ -638,6 +626,7 @@ pub(super) async fn maybe_store_daemon_digest(
         content_type: page.content_type.clone(),
         strategy: page.strategy.clone(),
         verified_public_egress,
+        transport_used_cookies,
         markdown_discovery_checked,
         redirect_urls,
         had_redirects,
@@ -665,16 +654,7 @@ pub(super) async fn maybe_store_daemon_digest(
     .await;
 }
 
-#[cfg(not(unix))]
-pub(super) async fn maybe_store_daemon_digest(
-    _ctx: &RuntimeContext,
-    _req: &AcquireRequest<'_>,
-    _lookup_ctx: &CacheLookupContext<'_>,
-    _page: &mut AcquiredPage,
-) {
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -699,8 +679,6 @@ mod tests {
             mirror_metadata: None,
             navigational_links: Vec::new(),
             acquisition_source: crate::history::AcquisitionSource::Network,
-            verified_public_egress: false,
-            history_redirect_urls: Vec::new(),
         }
     }
 
@@ -743,6 +721,7 @@ mod tests {
             content_type: Some("text/html".into()),
             strategy: "cef".into(),
             verified_public_egress: false,
+            transport_used_cookies: false,
             markdown_discovery_checked: true,
             redirect_urls: Vec::new(),
             had_redirects: false,
@@ -941,5 +920,45 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn digest_buffer_metadata_roundtrips_cookie_and_redirect_custody_without_assuming_public() {
+        let json = r#"{
+            "request_url": "https://example.org/start",
+            "final_url": "https://example.org/final",
+            "status_code": 200,
+            "strategy": "cronet",
+            "redirect_urls": ["https://example.org/mid"],
+            "had_redirects": true,
+            "transport_used_cookies": true
+        }"#;
+        let meta: crate::daemon::protocol::DigestBufferMetadata =
+            serde_json::from_str(json).unwrap();
+        assert!(
+            !meta.verified_public_egress,
+            "missing verified_public_egress must default to false"
+        );
+        assert!(meta.transport_used_cookies);
+        assert_eq!(meta.redirect_urls, vec!["https://example.org/mid"]);
+        assert!(digest_buffer_meta_compatible(
+            &meta,
+            RenderMode::Auto,
+            SourceMode::Literal,
+            false,
+            false,
+            true,
+        ));
+        assert!(
+            !digest_buffer_meta_compatible(
+                &meta,
+                RenderMode::Auto,
+                SourceMode::Literal,
+                false,
+                true,
+                true,
+            ),
+            "public-only replay must reject entry without verified_public_egress"
+        );
     }
 }

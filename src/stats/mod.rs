@@ -86,19 +86,9 @@ pub(crate) fn fetch_error_kind(err: &FetchError) -> &'static str {
         FetchError::CdpUnavailable(_) => "cdp_unavailable",
         FetchError::InvalidInput(_) | FetchError::InvalidUrl(_) => "invalid_input",
         FetchError::Timeout { .. } => "timeout",
-        FetchError::Transport(inner) => match transport_error_kind(inner) {
-            Some(TransportErrorKind::Timeout) => "timeout",
-            Some(TransportErrorKind::LoadError) => "load_error",
-            Some(TransportErrorKind::InvalidSelector) => "invalid_selector",
-            Some(TransportErrorKind::ResponseTooLarge) => "response_too_large",
-            Some(TransportErrorKind::Canceled) => "canceled",
-            Some(TransportErrorKind::ProtocolMismatch) => "protocol_mismatch",
-            Some(TransportErrorKind::RedirectBlocked) => "redirect_blocked",
-            Some(TransportErrorKind::PublicCaptureDisallowed) => "public_capture_disallowed",
-            Some(TransportErrorKind::ChallengeBlocked) => "challenge",
-            Some(TransportErrorKind::Network) => "network",
-            None => "transport",
-        },
+        FetchError::Transport(inner) => {
+            transport_error_kind(inner).map_or("transport", TransportErrorKind::as_str)
+        }
     }
 }
 

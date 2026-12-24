@@ -216,7 +216,12 @@ pub(super) async fn acquire_via_cdp(
     if let Some((block_reason, reason)) =
         detect_interstitial_challenge_with_parsed(&res.html, &mut parsed_html)
     {
-        return Err(challenge_error_from_cdp(res, block_reason, reason));
+        return Err(challenge_error_from_render(
+            res.final_url,
+            res.status_code,
+            block_reason,
+            reason,
+        ));
     }
     classify_cdp_result(ctx, site_key, url, res, parsed_html, escalated)
 }
@@ -265,56 +270,34 @@ fn classify_rendered_result_with_parsed(
             if let Some(key) = site_key.filter(|_| escalated) {
                 ctx.site_cache.record(key, strategy);
             }
-            Ok(AcquiredPage {
-                cache_evidence: None,
-                body: html.into_bytes(),
-                body_is_utf8: true,
-                acquired_sha256: None,
+            Ok(rendered_acquired_page(
+                html.into_bytes(),
                 final_url,
-                extract_base_url: None,
                 status_code,
                 content_type,
-                strategy: strategy.to_string(),
-                content_outcome: ContentOutcome::Complete,
+                strategy.to_string(),
+                ContentOutcome::Complete,
                 escalated,
-                cached: false,
-                warning: None,
-                parsed: parsed_html,
+                None,
+                parsed_html,
                 capture_meta,
-                pending_pdf_cache: None,
-                mirror_metadata: None,
-                navigational_links: Vec::new(),
-                acquisition_source: crate::history::AcquisitionSource::Network,
-                verified_public_egress: false,
-                history_redirect_urls: Vec::new(),
-            })
+            ))
         }
-        ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
-            cache_evidence: None,
-            body: html.into_bytes(),
-            body_is_utf8: true,
-            acquired_sha256: None,
+        ResponseClassification::JavaScriptShell { reason } => Ok(rendered_acquired_page(
+            html.into_bytes(),
             final_url,
-            extract_base_url: None,
             status_code,
             content_type,
-            strategy: strategy.to_string(),
-            content_outcome: ContentOutcome::IncompleteShell,
+            strategy.to_string(),
+            ContentOutcome::IncompleteShell,
             escalated,
-            cached: false,
-            warning: Some(format!(
+            Some(format!(
                 "JavaScript shell remained unhydrated after {} render ({reason}); returning partial rendered HTML",
                 strategy.to_ascii_uppercase()
             )),
-            parsed: parsed_html,
+            parsed_html,
             capture_meta,
-            pending_pdf_cache: None,
-            mirror_metadata: None,
-            navigational_links: Vec::new(),
-            acquisition_source: crate::history::AcquisitionSource::Network,
-            verified_public_egress: false,
-            history_redirect_urls: Vec::new(),
-        }),
+        )),
         ResponseClassification::Blocked { status, reason } => Err(FetchError::Blocked {
             url: final_url,
             status,
@@ -402,54 +385,32 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
         &res.diagnostics,
         &mut parsed_html,
     ) {
-        ResponseClassification::Ok => Ok(AcquiredPage {
-            cache_evidence: None,
-            body: res.html.into_bytes(),
-            body_is_utf8: true,
-            acquired_sha256: None,
-            final_url: res.final_url,
-            extract_base_url: None,
-            status_code: 0,
+        ResponseClassification::Ok => Ok(rendered_acquired_page(
+            res.html.into_bytes(),
+            res.final_url,
+            0,
             content_type,
-            strategy: "cdp_attach".to_string(),
-            content_outcome: ContentOutcome::Complete,
-            escalated: false,
-            cached: false,
-            warning: None,
-            parsed: parsed_html,
-            capture_meta: Default::default(),
-            pending_pdf_cache: None,
-            mirror_metadata: None,
-            navigational_links: Vec::new(),
-            acquisition_source: crate::history::AcquisitionSource::Network,
-            verified_public_egress: false,
-            history_redirect_urls: Vec::new(),
-        }),
-        ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
-            cache_evidence: None,
-            body: res.html.into_bytes(),
-            body_is_utf8: true,
-            acquired_sha256: None,
-            final_url: res.final_url,
-            extract_base_url: None,
-            status_code: 0,
+            "cdp_attach".to_string(),
+            ContentOutcome::Complete,
+            false,
+            None,
+            parsed_html,
+            Default::default(),
+        )),
+        ResponseClassification::JavaScriptShell { reason } => Ok(rendered_acquired_page(
+            res.html.into_bytes(),
+            res.final_url,
+            0,
             content_type,
-            strategy: "cdp_attach".to_string(),
-            content_outcome: ContentOutcome::IncompleteShell,
-            escalated: false,
-            cached: false,
-            warning: Some(format!(
+            "cdp_attach".to_string(),
+            ContentOutcome::IncompleteShell,
+            false,
+            Some(format!(
                 "JavaScript shell remained unhydrated in attached CDP page ({reason}); returning partial HTML"
             )),
-            parsed: parsed_html,
-            capture_meta: Default::default(),
-            pending_pdf_cache: None,
-            mirror_metadata: None,
-            navigational_links: Vec::new(),
-            acquisition_source: crate::history::AcquisitionSource::Network,
-            verified_public_egress: false,
-            history_redirect_urls: Vec::new(),
-        }),
+            parsed_html,
+            Default::default(),
+        )),
         ResponseClassification::Blocked { reason, .. } => Err(FetchError::Blocked {
             url: res.final_url,
             status: 0,
@@ -517,18 +478,51 @@ pub(super) fn classify_cdp_result(
     )
 }
 
-fn challenge_error_from_cdp(
-    result: CdpRenderResult,
+#[allow(clippy::too_many_arguments)]
+fn rendered_acquired_page(
+    body: Vec<u8>,
+    final_url: String,
+    status_code: u16,
+    content_type: Option<String>,
+    strategy: String,
+    content_outcome: ContentOutcome,
+    escalated: bool,
+    warning: Option<String>,
+    parsed: Option<ParsedHtml>,
+    capture_meta: crate::transport::BrowserCaptureMetadata,
+) -> AcquiredPage {
+    AcquiredPage {
+        cache_evidence: None,
+        body,
+        body_is_utf8: true,
+        acquired_sha256: None,
+        final_url,
+        extract_base_url: None,
+        status_code,
+        content_type,
+        strategy,
+        content_outcome,
+        escalated,
+        cached: false,
+        warning,
+        parsed,
+        capture_meta,
+        pending_pdf_cache: None,
+        mirror_metadata: None,
+        navigational_links: Vec::new(),
+        acquisition_source: crate::history::AcquisitionSource::Network,
+    }
+}
+
+fn challenge_error_from_render(
+    url: String,
+    status_code: u16,
     block_reason: BlockReason,
     reason: String,
 ) -> FetchError {
-    let status = if result.status_code != 0 {
-        result.status_code
-    } else {
-        403
-    };
+    let status = if status_code != 0 { status_code } else { 403 };
     FetchError::Challenge {
-        url: result.final_url,
+        url,
         status,
         block_reason,
         reason,
@@ -599,7 +593,12 @@ pub(super) async fn render_cef_checked(
             if let Some((block_reason, reason)) =
                 detect_interstitial_challenge_with_parsed(&first.html, &mut parsed_html)
             {
-                return Err(challenge_error_from_cef(first, block_reason, reason));
+                return Err(challenge_error_from_render(
+                    first.final_url,
+                    first.status_code,
+                    block_reason,
+                    reason,
+                ));
             }
             if is_acceptable_cef_render(&first) {
                 (first, true)
@@ -638,29 +637,16 @@ pub(super) async fn render_cef_checked(
         if let Some((block_reason, reason)) =
             detect_interstitial_challenge_with_parsed(&result.html, &mut parsed_html)
         {
-            return Err(challenge_error_from_cef(result, block_reason, reason));
+            return Err(challenge_error_from_render(
+                result.final_url,
+                result.status_code,
+                block_reason,
+                reason,
+            ));
         }
     }
 
     Ok((result, parsed_html))
-}
-
-fn challenge_error_from_cef(
-    result: CefRenderResult,
-    block_reason: BlockReason,
-    reason: String,
-) -> FetchError {
-    let status = if result.status_code != 0 {
-        result.status_code
-    } else {
-        403
-    };
-    FetchError::Challenge {
-        url: result.final_url,
-        status,
-        block_reason,
-        reason,
-    }
 }
 
 pub(in crate::fetch) fn is_non_retryable_cef_error(err: &anyhow::Error) -> bool {

@@ -545,8 +545,7 @@ pub fn build_fetch_record(
 
     // Check locality across request, final, representation, and all redirect hops.
     if !ctx.config.include_local
-        && (obs.custody.resolved_private_ip
-            || url_is_local_or_private(&obs.request_url)
+        && (url_is_local_or_private(&obs.request_url)
             || obs
                 .final_url
                 .as_deref()

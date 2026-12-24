@@ -543,43 +543,45 @@ pub async fn crawl(
                     timing_ms: res.timing_ms,
                 },
             );
-            let alias_hosts: Vec<String> = res
-                .pages
-                .iter()
-                .flat_map(|p| p.alias_urls.iter())
-                .filter_map(|u| url::Url::parse(u).ok()?.host_str().map(str::to_string))
-                .collect();
-            let pages: Vec<crate::history::CrawlPageReceipt> = res
-                .pages
-                .iter()
-                .map(|p| crate::history::CrawlPageReceipt {
-                    url: p.url.clone(),
-                    query_redacted: false,
-                    title: p.title.clone(),
-                    acquired_sha256: Some(p.acquired_sha256.clone()),
-                })
-                .collect();
-            let obs = crate::history::CrawlObservation {
-                seed_url: start_url.to_string(),
-                seed_final_origin: res.seed_final_origin.clone(),
-                focus: hist_focus,
-                depth: hist_depth,
-                max_pages: hist_max_pages,
-                pages_attempted: res.pages_attempted,
-                pages_succeeded: res.pages.len(),
-                pages_failed: res.failed_pages.len(),
-                urls_discovered: res.urls_discovered,
-                output_bytes: res.output_bytes as u64,
-                timing_ms: res.timing_ms,
-                ok: true,
-                delivery: crate::history::DeliveryStatus::Returned,
-                stop_reason: Some(format!("{:?}", res.stop_reason)),
-                pages,
-                alias_hosts,
-                error_kind: None,
-            };
-            ctx.record_history_async(move |rec| rec.record_crawl(&obs))
-                .await;
+            if ctx.history_recording_allowed() {
+                let alias_hosts: Vec<String> = res
+                    .pages
+                    .iter()
+                    .flat_map(|p| p.alias_urls.iter())
+                    .filter_map(|u| url::Url::parse(u).ok()?.host_str().map(str::to_string))
+                    .collect();
+                let pages: Vec<crate::history::CrawlPageReceipt> = res
+                    .pages
+                    .iter()
+                    .map(|p| crate::history::CrawlPageReceipt {
+                        url: p.url.clone(),
+                        query_redacted: false,
+                        title: p.title.clone(),
+                        acquired_sha256: Some(p.acquired_sha256.clone()),
+                    })
+                    .collect();
+                let obs = crate::history::CrawlObservation {
+                    seed_url: start_url.to_string(),
+                    seed_final_origin: res.seed_final_origin.clone(),
+                    focus: hist_focus,
+                    depth: hist_depth,
+                    max_pages: hist_max_pages,
+                    pages_attempted: res.pages_attempted,
+                    pages_succeeded: res.pages.len(),
+                    pages_failed: res.failed_pages.len(),
+                    urls_discovered: res.urls_discovered,
+                    output_bytes: res.output_bytes as u64,
+                    timing_ms: res.timing_ms,
+                    ok: true,
+                    delivery: crate::history::DeliveryStatus::Returned,
+                    stop_reason: Some(format!("{:?}", res.stop_reason)),
+                    pages,
+                    alias_hosts,
+                    error_kind: None,
+                };
+                ctx.record_history_async(move |rec| rec.record_crawl(&obs))
+                    .await;
+            }
         }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
@@ -604,19 +606,21 @@ pub async fn crawl(
                 err,
                 timing_ms,
             );
-            let obs = crate::history::CrawlObservation {
-                seed_url: start_url.to_string(),
-                focus: hist_focus,
-                depth: hist_depth,
-                max_pages: hist_max_pages,
-                timing_ms,
-                ok: false,
-                delivery: crate::history::DeliveryStatus::Failed,
-                error_kind: Some("crawl_error".to_string()),
-                ..Default::default()
-            };
-            ctx.record_history_async(move |rec| rec.record_crawl(&obs))
-                .await;
+            if ctx.history_recording_allowed() {
+                let obs = crate::history::CrawlObservation {
+                    seed_url: start_url.to_string(),
+                    focus: hist_focus,
+                    depth: hist_depth,
+                    max_pages: hist_max_pages,
+                    timing_ms,
+                    ok: false,
+                    delivery: crate::history::DeliveryStatus::Failed,
+                    error_kind: Some("crawl_error".to_string()),
+                    ..Default::default()
+                };
+                ctx.record_history_async(move |rec| rec.record_crawl(&obs))
+                    .await;
+            }
         }
     }
     result
@@ -675,7 +679,6 @@ async fn crawl_inner(
         0,
         &options,
         seed_page_max_bytes,
-        true,
         None,
         Duration::ZERO,
     )
@@ -722,7 +725,7 @@ async fn crawl_inner(
     .await;
 
     let mut output_bytes = seed_fetched.page.content_bytes;
-    let mut collected: Vec<(u32, usize, CrawlPage)> = vec![(0, 0, seed_fetched.page)];
+    let mut pages: Vec<CrawlPage> = vec![seed_fetched.page];
     let mut collected_by_final: HashMap<String, usize> = HashMap::new();
     collected_by_final.insert(seed_final_norm, 0);
     let mut failed: Vec<(u32, usize, CrawlFailure)> = Vec::new();
@@ -737,7 +740,7 @@ async fn crawl_inner(
     let mut current_wave = PendingWave::default();
     enqueue_discovered_links(
         seed_fetched.links,
-        &collected[0].2.url,
+        &pages[0].url,
         0,
         0 < options.max_depth,
         options.include_document_leaves,
@@ -759,7 +762,7 @@ async fn crawl_inner(
     let mut next_wave_remaining: usize = 0;
 
     while depth <= options.max_depth
-        && collected.len() < max_pages
+        && pages.len() < max_pages
         && !output_budget_reached
         && attempts_used < max_attempts
         && !current_wave.ordered.is_empty()
@@ -767,9 +770,9 @@ async fn crawl_inner(
         // Stable across parents. Break equal relevance by landmark, then discovery order.
         visited.extend(current_wave.positions.drain().map(|(norm, _)| norm));
         let enqueue_next_depth = depth < options.max_depth;
-        let mut reserved_slots = collected.len();
+        let mut reserved_slots = pages.len();
         let mut wave_final_urls: HashSet<String> = collected_by_final.keys().cloned().collect();
-        let mut wave_results: Vec<FetchedCrawlPage> = Vec::new();
+        let mut wave_results: Vec<(String, FetchedCrawlPage)> = Vec::new();
         let mut in_flight: Vec<Pin<Box<dyn Future<Output = CrawlAttempt> + Send + '_>>> =
             Vec::new();
 
@@ -797,7 +800,6 @@ async fn crawl_inner(
                         seq,
                         opts_ref,
                         per_page_max_bytes,
-                        true,
                         Some(policy),
                         polite_spacing,
                     )
@@ -817,11 +819,12 @@ async fn crawl_inner(
                 match outcome {
                     CrawlAttempt::Page(fetched) => {
                         let final_norm = normalize_url(&fetched.page.url);
-                        if fetched.redirected_leaf.is_some() || !wave_final_urls.insert(final_norm)
+                        if fetched.redirected_leaf.is_some()
+                            || !wave_final_urls.insert(final_norm.clone())
                         {
                             reserved_slots = reserved_slots.saturating_sub(1);
                         }
-                        wave_results.push(*fetched);
+                        wave_results.push((final_norm, *fetched));
                     }
                     CrawlAttempt::Skipped => reserved_slots = reserved_slots.saturating_sub(1),
                     CrawlAttempt::Failed {
@@ -837,11 +840,18 @@ async fn crawl_inner(
             }
         }
 
-        wave_results.sort_by_key(|item| item.discovery_sequence);
+        wave_results.sort_by_key(|(_, item)| item.discovery_sequence);
+        // Record all resolved non-leaf final URLs into `visited` before folding next-depth
+        // link admissions so redirect targets discovered in this wave cannot re-enter the next wave.
+        for (final_norm, item) in &wave_results {
+            if item.redirected_leaf.is_none() {
+                visited.insert(final_norm.clone());
+            }
+        }
 
         let mut next_wave = PendingWave::default();
         let mut unreturned = HashSet::new();
-        for mut item in wave_results {
+        for (final_norm, mut item) in wave_results {
             if let Some((url, norm, kind)) = item.redirected_leaf {
                 leaves.record(
                     norm,
@@ -855,13 +865,12 @@ async fn crawl_inner(
                 );
                 continue;
             }
-            let final_norm = normalize_url(&item.page.url);
             if let Some(&existing_idx) = collected_by_final.get(&final_norm) {
-                merge_alias_into_page(&mut collected[existing_idx].2, &item.requested_url);
+                merge_alias_into_page(&mut pages[existing_idx], &item.requested_url);
                 continue;
             }
 
-            if output_budget_reached || collected.len() >= max_pages {
+            if output_budget_reached || pages.len() >= max_pages {
                 unreturned.insert(final_norm);
                 continue;
             }
@@ -877,7 +886,6 @@ async fn crawl_inner(
                 }
             }
 
-            visited.insert(final_norm.clone());
             enqueue_discovered_links(
                 item.links,
                 &item.page.url,
@@ -893,9 +901,9 @@ async fn crawl_inner(
                 &mut hit_discovery_limit,
             );
             output_bytes = output_bytes.saturating_add(item.page.content_bytes);
-            let idx = collected.len();
+            let idx = pages.len();
             collected_by_final.insert(final_norm, idx);
-            collected.push((item.depth, item.discovery_sequence, item.page));
+            pages.push(item.page);
 
             output_budget_reached |= options
                 .max_output_bytes
@@ -903,7 +911,7 @@ async fn crawl_inner(
         }
 
         next_wave_remaining = current_wave.ordered.len() + unreturned.len();
-        if collected.len() >= max_pages || output_budget_reached || attempts_used >= max_attempts {
+        if pages.len() >= max_pages || output_budget_reached || attempts_used >= max_attempts {
             next_wave_remaining = next_wave_remaining.saturating_add(next_wave.ordered.len());
             break;
         }
@@ -912,9 +920,7 @@ async fn crawl_inner(
     }
 
     let remaining_frontier = current_wave.ordered.len().max(next_wave_remaining);
-    collected.sort_by_key(|(page_depth, seq, _)| (*page_depth, *seq));
     failed.sort_by_key(|(page_depth, seq, _)| (*page_depth, *seq));
-    let pages: Vec<CrawlPage> = collected.into_iter().map(|(_, _, page)| page).collect();
     let failed_pages: Vec<CrawlFailure> = failed.into_iter().map(|(_, _, f)| f).collect();
     let stop_reason = if output_budget_reached {
         TraversalStopReason::OutputBudgetReached
@@ -980,7 +986,6 @@ async fn fetch_and_extract_page(
     discovery_sequence: usize,
     options: &CrawlOptions,
     per_page_max_bytes: usize,
-    collect_links: bool,
     policy: Option<&DiscoveryPolicy<'_>>,
     requested_spacing: Duration,
 ) -> std::result::Result<Option<FetchedCrawlPage>, FetchError> {
@@ -1013,7 +1018,7 @@ async fn fetch_and_extract_page(
         ..Default::default()
     };
 
-    let nav = fetch::fetch_document_with_links(ctx, &url, &fetch_opts, collect_links).await?;
+    let nav = fetch::fetch_document_with_links(ctx, &url, &fetch_opts, true).await?;
     let mut out = nav.output;
     if let Some(index) = out.final_url.find('#') {
         out.final_url.truncate(index);
@@ -1434,23 +1439,25 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                     timing_ms: res.timing_ms,
                 },
             );
-            let obs = crate::history::MapObservation {
-                seed_url: start_url.to_string(),
-                seed_final_origin: res.seed_final_origin.clone(),
-                focus: hist_focus,
-                from_sitemap: res.from_sitemap,
-                pages_attempted: res.pages_attempted,
-                urls_found: res.urls.len(),
-                timing_ms: res.timing_ms,
-                ok: true,
-                delivery: crate::history::DeliveryStatus::Returned,
-                stop_reason: Some(format!("{:?}", res.stop_reason)),
-                urls: res.urls.clone(),
-                alias_hosts: Vec::new(),
-                error_kind: None,
-            };
-            ctx.record_history_async(move |rec| rec.record_map(&obs))
-                .await;
+            if ctx.history_recording_allowed() {
+                let obs = crate::history::MapObservation {
+                    seed_url: start_url.to_string(),
+                    seed_final_origin: res.seed_final_origin.clone(),
+                    focus: hist_focus,
+                    from_sitemap: res.from_sitemap,
+                    pages_attempted: res.pages_attempted,
+                    urls_found: res.urls.len(),
+                    timing_ms: res.timing_ms,
+                    ok: true,
+                    delivery: crate::history::DeliveryStatus::Returned,
+                    stop_reason: Some(format!("{:?}", res.stop_reason)),
+                    urls: res.urls.clone(),
+                    alias_hosts: Vec::new(),
+                    error_kind: None,
+                };
+                ctx.record_history_async(move |rec| rec.record_map(&obs))
+                    .await;
+            }
         }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
@@ -1473,17 +1480,19 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                 err,
                 timing_ms,
             );
-            let obs = crate::history::MapObservation {
-                seed_url: start_url.to_string(),
-                focus: hist_focus,
-                timing_ms,
-                ok: false,
-                delivery: crate::history::DeliveryStatus::Failed,
-                error_kind: Some("map_error".to_string()),
-                ..Default::default()
-            };
-            ctx.record_history_async(move |rec| rec.record_map(&obs))
-                .await;
+            if ctx.history_recording_allowed() {
+                let obs = crate::history::MapObservation {
+                    seed_url: start_url.to_string(),
+                    focus: hist_focus,
+                    timing_ms,
+                    ok: false,
+                    delivery: crate::history::DeliveryStatus::Failed,
+                    error_kind: Some("map_error".to_string()),
+                    ..Default::default()
+                };
+                ctx.record_history_async(move |rec| rec.record_map(&obs))
+                    .await;
+            }
         }
     }
     result
@@ -1561,7 +1570,14 @@ async fn map_inner(
 
     if max_attempts > 0 {
         pages_attempted += 1;
-        match fetch::fetch_document_with_links(ctx, start_url, &map_fetch_opts, true).await {
+        let _seed_guard = ctx
+            .politeness
+            .acquire_for_url_with_spacing(start_url, Duration::ZERO)
+            .await;
+        let seed_res =
+            fetch::fetch_document_with_links(ctx, start_url, &map_fetch_opts, true).await;
+        drop(_seed_guard);
+        match seed_res {
             Ok(nav)
                 if nav.output.status_code < 400
                     && (!nav.output.content.is_empty()
@@ -1653,6 +1669,7 @@ async fn map_inner(
             &listed_urls,
             &seed_links,
             &mut leaves,
+            polite_spacing,
         )
         .await;
         sitemaps_fetched = sitemap_result.sitemaps_fetched;
@@ -2279,6 +2296,7 @@ async fn fetch_sitemap(
     listed_urls: &HashSet<String>,
     seed_links: &fetch::NavigationLinks,
     leaves: &mut LeafInventory,
+    polite_spacing: Duration,
 ) -> SitemapDiscovery {
     if policy.origin == "null" || limit == 0 {
         return SitemapDiscovery::default();
@@ -2295,6 +2313,7 @@ async fn fetch_sitemap(
         }
     }
     let mut queue = VecDeque::new();
+    let mut queued_sitemaps: HashSet<String> = HashSet::new();
     let mut visited_sitemaps: HashSet<String> = HashSet::new();
     let mut result = SitemapDiscovery::default();
 
@@ -2307,9 +2326,18 @@ async fn fetch_sitemap(
         .sitemap_rules(&robots_client, base_url.as_str(), options.public_only)
         .await;
     if let Some(rules) = &rules {
-        queue.extend(rules.sitemaps.iter().cloned().map(|url| (url, 0, false)));
+        for url in &rules.sitemaps {
+            if let Ok(parsed) = Url::parse(url) {
+                queued_sitemaps.insert(normalize_crawl_url(&parsed));
+            }
+            queue.push_back((url.clone(), 0, false));
+        }
     }
-    queue.push_back((format!("{}/sitemap.xml", policy.origin), 0, false));
+    let root_sitemap = format!("{}/sitemap.xml", policy.origin);
+    if let Ok(parsed) = Url::parse(&root_sitemap) {
+        queued_sitemaps.insert(normalize_crawl_url(&parsed));
+    }
+    queue.push_back((root_sitemap, 0, false));
 
     let mut fallback = base_url
         .join("sitemap.xml")
@@ -2339,7 +2367,16 @@ async fn fetch_sitemap(
         }
         visited_sitemaps.insert(sitemap_norm);
 
-        let Some(resp) = get_sitemap(ctx, base_url, parsed_sm, policy, options, same_origin).await
+        let Some(resp) = get_sitemap(
+            ctx,
+            base_url,
+            parsed_sm,
+            policy,
+            options,
+            same_origin,
+            polite_spacing,
+        )
+        .await
         else {
             result.incomplete |= depth > 0;
             continue;
@@ -2356,6 +2393,23 @@ async fn fetch_sitemap(
             ParsedSitemap::Index(children) => {
                 if depth < MAX_SITEMAP_DEPTH {
                     for child in children {
+                        let Ok(parsed_child) = Url::parse(&child) else {
+                            result.incomplete = true;
+                            continue;
+                        };
+                        if !is_safe_sitemap_url(base_url, &parsed_child, policy, same_origin) {
+                            result.incomplete = true;
+                            continue;
+                        }
+                        let norm = normalize_crawl_url(&parsed_child);
+                        if visited_sitemaps.contains(&norm) || queued_sitemaps.contains(&norm) {
+                            continue;
+                        }
+                        if visited_sitemaps.len() + queue.len() >= MAX_SITEMAPS {
+                            result.incomplete = true;
+                            break;
+                        }
+                        queued_sitemaps.insert(norm);
                         queue.push_back((child, depth + 1, same_origin));
                     }
                 } else if !children.is_empty() {
@@ -2422,6 +2476,7 @@ async fn get_sitemap(
     policy: &DiscoveryPolicy<'_>,
     map_options: &MapOptions,
     same_origin: bool,
+    polite_spacing: Duration,
 ) -> Option<crate::transport::HttpResponse> {
     let public_only = map_options.public_only;
     let options = crate::transport::RequestHeaderOptions {
@@ -2442,6 +2497,10 @@ async fn get_sitemap(
         {
             return None;
         }
+        let origin_guard = ctx
+            .politeness
+            .acquire_for_url_with_spacing(url.as_str(), polite_spacing)
+            .await;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return None;
@@ -2455,6 +2514,7 @@ async fn get_sitemap(
             )
             .await
             .ok()?;
+        drop(origin_guard);
         if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             return Some(response);
         }

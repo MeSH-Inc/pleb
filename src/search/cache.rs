@@ -3,29 +3,27 @@ use ring::digest::{Context as Sha256Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
-use crate::context::{
-    cleanup_abandoned_atomic_temps, ensure_cache_dir_tag, ensure_private_dir, env_flag_enabled,
-    remove_private_state_entry,
+use crate::calendar::now_unix_secs;
+use crate::context::{ensure_cache_dir_tag, ensure_private_dir, env_flag_enabled};
+use crate::fs_private::{
+    acquire_private_lock, remove_private_state_entry, write_private_file_atomic_advisory,
 };
 
 use super::{
     normalize_sites, BudgetPolicy, ConcreteProvider, FallbackEntry, ProviderEndpoints, SearchMode,
-    SearchOptions, SearchProvider, SearchResponse, SearchResult,
+    SearchOptions, SearchResponse, SearchResult,
 };
 
 pub(crate) const SEARCH_CACHE_DIR_NAME: &str = "search-cache";
 pub(crate) const DEFAULT_SEARCH_CACHE_TTL_SECS: u64 = 180;
+const SEARCH_CACHE_LOCK_NAME: &str = "search-cache.lock";
 const MAX_SEARCH_CACHE_ENTRIES: usize = 256;
 const MAX_SEARCH_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SEARCH_CACHE_ENTRY_BYTES: usize = 512 * 1024;
 const CACHE_SCHEMA_VERSION: &str = "v2";
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedSearchEntry {
@@ -41,6 +39,18 @@ struct CachedSearchEntry {
     site_dropped_results: usize,
     #[serde(default)]
     fallback_from: Vec<FallbackEntry>,
+}
+
+#[derive(Serialize)]
+struct CachedSearchEntryRef<'a> {
+    cached_at_epoch_secs: u64,
+    ttl_secs: u64,
+    provider: &'a str,
+    providers_used: &'a [&'static str],
+    results: &'a [SearchResult],
+    collapsed_duplicates: usize,
+    site_dropped_results: usize,
+    fallback_from: &'a [FallbackEntry],
 }
 
 pub(crate) fn search_cache_disabled_by_env() -> bool {
@@ -84,20 +94,6 @@ fn budget_str(policy: BudgetPolicy) -> &'static str {
     }
 }
 
-fn provider_str(provider: SearchProvider) -> &'static str {
-    match provider {
-        SearchProvider::Auto => "auto",
-        SearchProvider::Brave => "brave",
-        SearchProvider::Tavily => "tavily",
-        SearchProvider::Serper => "serper",
-        SearchProvider::Exa => "exa",
-        SearchProvider::Firecrawl => "firecrawl",
-        SearchProvider::Searxng => "searxng",
-        SearchProvider::DuckDuckGo => "duckduckgo",
-        SearchProvider::Federated => "federated",
-    }
-}
-
 fn mode_str(mode: SearchMode) -> &'static str {
     match mode {
         SearchMode::Auto => "auto",
@@ -118,7 +114,7 @@ pub(crate) fn compute_cache_key(
     let mut h = Sha256Context::new(&SHA256);
     update_len_prefixed(&mut h, CACHE_SCHEMA_VERSION.as_bytes());
     update_len_prefixed(&mut h, query.trim().as_bytes());
-    update_len_prefixed(&mut h, provider_str(options.provider).as_bytes());
+    update_len_prefixed(&mut h, options.provider.as_str().as_bytes());
     update_len_prefixed(&mut h, mode_str(options.mode).as_bytes());
     update_len_prefixed(&mut h, options.limit.as_usize().to_string().as_bytes());
     update_len_prefixed(
@@ -168,13 +164,6 @@ fn entry_path(state_dir: &Path, key: &str) -> PathBuf {
     search_cache_dir(state_dir).join(format!("{key}.json"))
 }
 
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 pub(crate) fn lookup_cached_search(
     state_dir: &Path,
     key: &str,
@@ -185,7 +174,22 @@ pub(crate) fn lookup_cached_search(
     let entry: CachedSearchEntry = serde_json::from_slice(&raw).ok()?;
     let age = now_secs.saturating_sub(entry.cached_at_epoch_secs);
     if entry.ttl_secs == 0 || age >= entry.ttl_secs {
-        let _ = remove_private_state_entry(&path);
+        // Re-check under the cache lock so an expired read cannot unlink a newer entry
+        // written concurrently by another process.
+        let dir = search_cache_dir(state_dir);
+        if let Ok(_lock) = acquire_private_lock(&dir.join(SEARCH_CACHE_LOCK_NAME)) {
+            if let Some(current_raw) = read_private_cache_file(&path) {
+                let still_expired = serde_json::from_slice::<CachedSearchEntry>(&current_raw)
+                    .map(|cur| {
+                        cur.ttl_secs == 0
+                            || now_secs.saturating_sub(cur.cached_at_epoch_secs) >= cur.ttl_secs
+                    })
+                    .unwrap_or(true);
+                if still_expired {
+                    let _ = remove_private_state_entry(&path);
+                }
+            }
+        }
         return None;
     }
     let provider = known_provider_name(&entry.provider)?;
@@ -225,8 +229,7 @@ pub(crate) fn store_cached_search(
     if response.results.is_empty() || ttl_secs == 0 {
         return;
     }
-    let now_secs = now_epoch_secs();
-    store_cached_search_at(state_dir, key, response, ttl_secs, now_secs);
+    store_cached_search_at(state_dir, key, response, ttl_secs, now_unix_secs());
 }
 
 fn store_cached_search_at(
@@ -236,19 +239,15 @@ fn store_cached_search_at(
     ttl_secs: u64,
     now_secs: u64,
 ) {
-    let entry = CachedSearchEntry {
+    let entry = CachedSearchEntryRef {
         cached_at_epoch_secs: now_secs,
         ttl_secs,
-        provider: response.provider.to_string(),
-        providers_used: response
-            .providers_used
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-        results: response.results.clone(),
+        provider: response.provider,
+        providers_used: &response.providers_used,
+        results: &response.results,
         collapsed_duplicates: response.collapsed_duplicates,
         site_dropped_results: response.site_dropped_results,
-        fallback_from: response.fallback_from.clone(),
+        fallback_from: &response.fallback_from,
     };
     let Ok(bytes) = serde_json::to_vec(&entry) else {
         return;
@@ -261,8 +260,11 @@ fn store_cached_search_at(
         return;
     }
     ensure_cache_dir_tag(&dir);
+    let Ok(_lock) = acquire_private_lock(&dir.join(SEARCH_CACHE_LOCK_NAME)) else {
+        return;
+    };
     let target = entry_path(state_dir, key);
-    if write_private_atomic(&target, &bytes).is_err() {
+    if write_private_file_atomic_advisory(&target, &bytes).is_err() {
         return;
     }
     prune_cache_dir(&dir, now_secs);
@@ -270,20 +272,15 @@ fn store_cached_search_at(
 
 fn read_private_cache_file(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
 
     let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
+    opts.read(true).custom_flags(libc::O_NOFOLLOW);
     let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() as usize > MAX_SEARCH_CACHE_ENTRY_BYTES {
         return None;
     }
-    #[cfg(unix)]
     if !crate::anchored_file::owned_by_current_user(&meta) {
         return None;
     }
@@ -295,37 +292,6 @@ fn read_private_cache_file(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     Some(buf)
-}
-
-fn write_private_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("search cache target has no parent"))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("entry.json");
-    let tmp = parent.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(&tmp)?;
-    if let Err(err) = file.write_all(bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    drop(file);
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    cleanup_abandoned_atomic_temps(target);
-    Ok(())
 }
 
 fn prune_cache_dir(dir: &Path, now_secs: u64) {
@@ -390,6 +356,9 @@ fn prune_cache_dir(dir: &Path, now_secs: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn temp_dir(tag: &str) -> PathBuf {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);

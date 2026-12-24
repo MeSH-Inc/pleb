@@ -247,18 +247,26 @@ pub async fn capture_public_snapshot(
     )
     .await;
     record_evidence_capture_history(ctx, url, start.elapsed().as_millis() as u64, &res).await;
-    res.map(|(receipt, _)| receipt)
+    res.map(|(receipt, _, _)| receipt)
 }
 
 /// Captures a live public representation into an already-initialized local evidence collection
-/// and returns both the committed receipt and the in-memory acquired representation so callers
-/// (such as `pleb fetch --save-evidence <col>`) can project the same single-request response.
+/// and returns the committed receipt, acquired representation, and canonical projection so callers
+/// (such as `pleb fetch --save-evidence <col>`) can reuse the canonical projection without
+/// spawning the PDF worker twice.
 pub async fn capture_public_snapshot_with_acquired(
     ctx: &RuntimeContext,
     collection: &CollectionName,
     url: &str,
     expected_sha256: Option<Sha256Digest>,
-) -> Result<(CaptureOutput, crate::fetch::AcquiredRepresentation), EvidenceError> {
+) -> Result<
+    (
+        CaptureOutput,
+        crate::fetch::AcquiredRepresentation,
+        crate::fetch::ProjectedRepresentation,
+    ),
+    EvidenceError,
+> {
     capture_public_snapshot_checked(
         ctx,
         collection,
@@ -297,17 +305,27 @@ pub(crate) async fn capture_mcp_snapshot(
     )
     .await;
     record_evidence_capture_history(ctx, url, start.elapsed().as_millis() as u64, &res).await;
-    res.map(|(receipt, _)| receipt)
+    res.map(|(receipt, _, _)| receipt)
 }
 
 async fn record_evidence_capture_history(
     ctx: &RuntimeContext,
     url: &str,
     timing_ms: u64,
-    res: &Result<(CaptureOutput, crate::fetch::AcquiredRepresentation), EvidenceError>,
+    res: &Result<
+        (
+            CaptureOutput,
+            crate::fetch::AcquiredRepresentation,
+            crate::fetch::ProjectedRepresentation,
+        ),
+        EvidenceError,
+    >,
 ) {
+    if !ctx.history_recording_allowed() {
+        return;
+    }
     let obs = match res {
-        Ok((receipt, acquired)) => crate::history::EvidenceCaptureObservation {
+        Ok((receipt, acquired, _)) => crate::history::EvidenceCaptureObservation {
             request_url: url.to_string(),
             final_url: Some(acquired.final_url.clone()),
             title: receipt.provenance.title.clone(),
@@ -342,7 +360,14 @@ async fn capture_public_snapshot_checked(
     expected_sha256: Option<Sha256Digest>,
     max_collection_bytes: Option<u64>,
     authority: CaptureAuthority<'_>,
-) -> Result<(CaptureOutput, crate::fetch::AcquiredRepresentation), EvidenceError> {
+) -> Result<
+    (
+        CaptureOutput,
+        crate::fetch::AcquiredRepresentation,
+        crate::fetch::ProjectedRepresentation,
+    ),
+    EvidenceError,
+> {
     let state_dir = &ctx.config.state_dir;
     let check = |manifest: &CollectionManifest| {
         check_budget(manifest, max_collection_bytes)?;
@@ -386,16 +411,14 @@ async fn capture_public_snapshot_checked(
     )
     .map_err(FetchError::from)?;
     // Capture always uses the anonymous HTTP transport. CDP is never consulted.
-    let acquired = fetch::acquire_for_collection(
-        ctx,
-        &request,
-        matches!(
-            authority,
-            CaptureAuthority::Local(_) | CaptureAuthority::LocalExisting
-        )
-        .then_some(collection),
+    let hint_collection = matches!(
+        authority,
+        CaptureAuthority::Local(_) | CaptureAuthority::LocalExisting
     )
-    .await?;
+    .then_some(collection);
+    let acquired = fetch::acquire_public_representation_typed(ctx, &request)
+        .await
+        .map_err(|err| format_capture_error(err, request.url(), hint_collection))?;
     if acquired.content_outcome != ContentOutcome::Complete {
         return Err(EvidenceError::IncompleteDocument(
             acquired.content_outcome.as_str().into(),
@@ -433,7 +456,86 @@ async fn capture_public_snapshot_checked(
             )?
         }
     };
-    Ok((record.into(), acquired))
+    Ok((record.into(), acquired, projected))
+}
+
+fn format_capture_error(
+    err: FetchError,
+    requested_url: &str,
+    collection: Option<&CollectionName>,
+) -> FetchError {
+    if let FetchError::Transport(ref source) = err {
+        if let Some(refusal) =
+            source.downcast_ref::<crate::transport::PublicCaptureDisallowedError>()
+        {
+            return FetchError::InvalidInput(capture_refusal_message(
+                refusal,
+                requested_url,
+                collection,
+            ));
+        }
+    }
+    err
+}
+
+fn shell_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', r"'\''"))
+}
+
+fn capture_refusal_message(
+    error: &crate::transport::PublicCaptureDisallowedError,
+    requested_url: &str,
+    collection: Option<&CollectionName>,
+) -> String {
+    let (crate::policy::page_cache::PublicCaptureRefusal::SetCookie, Some(name)) =
+        (error.refusal, collection)
+    else {
+        return error.to_string();
+    };
+    let url = if url::Url::parse(requested_url).is_ok_and(|u| {
+        u.fragment().is_none()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && !crate::policy::page_cache::credential_query(&u)
+    }) {
+        shell_quote(requested_url)
+    } else {
+        "<url>".into()
+    };
+    let mime = error.mime.as_deref().unwrap_or("<mime>");
+    format!(
+        "public capture refused (set_cookie): response set a cookie; hint: if permitted, pin bytes offline with \
+        pleb fetch --raw {url} | pleb evidence import {name} - --url {url} --content-type '{mime}' \
+        (add --allow-mcp-exposure only if safe for MCP readers)"
+    )
+}
+
+#[test]
+fn refusal_uses_only_the_requested_url_and_validated_mime() {
+    use crate::policy::page_cache::PublicCaptureRefusal;
+    use crate::transport::PublicCaptureDisallowedError;
+    let error = PublicCaptureDisallowedError::new(
+        PublicCaptureRefusal::SetCookie,
+        Some("text/html; boundary=private"),
+    );
+    let message = capture_refusal_message(
+        &error,
+        "https://example.org/a'b?c=1&d=2",
+        Some(&"audit".parse().unwrap()),
+    );
+    assert!(message.contains(
+        r"pleb fetch --raw 'https://example.org/a'\''b?c=1&d=2' | pleb evidence import audit -"
+    ));
+    assert!(message.contains("--content-type 'text/html'") && !message.contains("private"));
+    for suffix in ["?access_token=SECRET", "#SECRET"] {
+        let hint = capture_refusal_message(
+            &error,
+            &format!("https://example.org/{suffix}"),
+            Some(&"audit".parse().unwrap()),
+        );
+        assert!(!hint.contains("SECRET") && hint.matches("<url>").count() == 2);
+    }
+    assert!(!capture_refusal_message(&error, "private", None).contains("private"));
 }
 
 #[derive(Debug, Clone)]

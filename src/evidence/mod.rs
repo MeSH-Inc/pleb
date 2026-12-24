@@ -20,14 +20,8 @@ pub use store::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::extract::{ExtractOptions, ExtractionScope, OutputFormat, RevealPolicy};
+pub use crate::extract::{current_extractor_version, CanonicalExtractOptions, EXTRACTOR_EPOCH};
 use crate::fetch::FetchError;
-
-pub const EXTRACTOR_EPOCH: u32 = 7;
-
-pub fn current_extractor_version() -> String {
-    format!("pleb-extract-e{EXTRACTOR_EPOCH}")
-}
 
 #[derive(
     Debug,
@@ -64,42 +58,6 @@ impl McpAccess {
 pub enum OriginKind {
     PublicHttp,
     LocalImport,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CanonicalExtractOptions {
-    pub format: OutputFormat,
-    pub scope: ExtractionScope,
-    pub reveal: RevealPolicy,
-    pub include_images: bool,
-    pub include_links: bool,
-    pub append_resources_manifest: bool,
-}
-
-impl CanonicalExtractOptions {
-    /// The options every new snapshot is projected with. `auto` reads only the
-    /// stored bytes, so the projection replays offline.
-    pub const fn canonical() -> Self {
-        Self {
-            format: OutputFormat::Markdown,
-            scope: ExtractionScope::Clean,
-            reveal: RevealPolicy::Auto,
-            include_images: true,
-            include_links: true,
-            append_resources_manifest: false,
-        }
-    }
-
-    pub fn to_extract_options(&self) -> ExtractOptions {
-        ExtractOptions {
-            format: self.format,
-            scope: self.scope,
-            reveal: self.reveal,
-            include_images: self.include_images,
-            include_links: self.include_links,
-            ..ExtractOptions::default()
-        }
-    }
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

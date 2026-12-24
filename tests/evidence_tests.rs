@@ -3892,12 +3892,14 @@ async fn fetch_save_evidence_captures_in_one_request_and_enforces_public_custody
     // 2. Initialize collection, then capture + project outline in ONE origin request.
     success(evidence(state, &["init", "research"]));
     let start = std::time::Instant::now();
-    let (receipt, acquired) = capture_public_snapshot_with_acquired(&ctx, &col, &article_url, None)
-        .await
-        .unwrap();
+    let (receipt, acquired, canonical_projected) =
+        capture_public_snapshot_with_acquired(&ctx, &col, &article_url, None)
+            .await
+            .unwrap();
     let out = project_acquired_to_fetch_output(
         &ctx,
         acquired,
+        Some(canonical_projected),
         &ExtractOptions {
             outline: true,
             ..Default::default()

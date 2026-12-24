@@ -689,7 +689,6 @@ pub struct AcquisitionCustody {
     pub transport_used_cookies: bool,
     pub is_passive_cdp: bool,
     pub is_navigated_cdp: bool,
-    pub resolved_private_ip: bool,
     pub redirect_urls: Vec<String>,
 }
 

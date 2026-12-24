@@ -153,7 +153,7 @@ pub(crate) fn default_budget(provider: ConcreteProvider) -> Option<UserBudget> {
 
 /// Declared budgets, with built-in defaults filled in for providers that have none.
 pub(crate) fn effective_user_budgets(state_dir: &Path) -> BTreeMap<String, UserBudget> {
-    let mut budgets = read_user_budgets(state_dir);
+    let mut budgets = read_budget_config(state_dir).providers;
     for &provider in ConcreteProvider::ALL {
         apply_default_budget(&mut budgets, provider);
     }
@@ -440,6 +440,14 @@ pub(crate) struct BudgetSkip {
     pub reason: String,
 }
 
+/// Result of ranking providers under a [`BudgetPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BudgetPlan {
+    pub ranked: Vec<ConcreteProvider>,
+    pub skipped: Vec<BudgetSkip>,
+    pub conserve: Vec<ConcreteProvider>,
+}
+
 /// Reorders `order` (intent order, DuckDuckGo last) under `policy`.
 pub(crate) fn rank(
     order: &[ConcreteProvider],
@@ -447,9 +455,13 @@ pub(crate) fn rank(
     policy: BudgetPolicy,
     now_secs: u64,
     statuses: &BTreeMap<ConcreteProvider, BudgetStatus>,
-) -> (Vec<ConcreteProvider>, Vec<BudgetSkip>) {
+) -> BudgetPlan {
     if policy == BudgetPolicy::Ignore {
-        return (order.to_vec(), Vec::new());
+        return BudgetPlan {
+            ranked: order.to_vec(),
+            skipped: Vec::new(),
+            conserve: Vec::new(),
+        };
     }
     // Providers with known headroom come first, then those whose credits cannot be seen (a
     // metered Brave plan, a key not yet refreshed, an Exa free-tier default), then those to
@@ -504,10 +516,15 @@ pub(crate) fn rank(
             _ => first.push(provider),
         }
     }
+    let conserve = later.clone();
     first.extend(unknown);
     first.extend(later);
     first.extend(last);
-    (first, skipped)
+    BudgetPlan {
+        ranked: first,
+        skipped,
+        conserve,
+    }
 }
 
 /// Brave reports `<per-second>, <per-month>` in its `X-RateLimit-*` headers.
@@ -810,12 +827,11 @@ pub fn saved_policy(state_dir: &Path) -> BudgetPolicy {
     read_budget_config(state_dir).policy.unwrap_or_default()
 }
 
-/// Saves counted spend. A power loss may forget the last searches but keeps what the user
-/// declared in the same file, so on macOS this avoids the full flush.
-pub(crate) fn save_spend(state_dir: &Path, budgets: &BTreeMap<String, UserBudget>) -> Result<()> {
-    let mut config = read_budget_config(state_dir);
-    config.providers = budgets.clone();
-    write_budget_config(state_dir, &config, write_private_file_atomic_ordered)
+/// Saves counted spend using the caller's already-loaded [`BudgetConfig`].
+/// A power loss may forget the last searches but keeps what the user declared in the same file,
+/// so on macOS this avoids the full flush.
+pub(crate) fn save_spend_config(state_dir: &Path, config: &BudgetConfig) -> Result<()> {
+    write_budget_config(state_dir, config, write_private_file_atomic_ordered)
 }
 
 fn save_budget_config(state_dir: &Path, config: &BudgetConfig) -> Result<()> {
@@ -1175,22 +1191,25 @@ mod tests {
         .into_iter()
         .collect();
         let none = BTreeMap::new();
-        let (ranked, skipped) = rank(&order, &standings, BudgetPolicy::Balanced, 0, &none);
+        let plan = rank(&order, &standings, BudgetPolicy::Balanced, 0, &none);
         // Known headroom (Firecrawl, SearXNG) before unknown credits (Brave) before conserve.
         assert_eq!(
-            ranked,
+            plan.ranked,
             vec![Firecrawl, Searxng, Brave, Exa, Serper, DuckDuckGo]
         );
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].provider, Tavily);
+        assert_eq!(plan.conserve, vec![Exa, Serper]);
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(plan.skipped[0].provider, Tavily);
 
-        let (ranked, skipped) = rank(&order, &standings, BudgetPolicy::FreeOnly, 0, &none);
-        assert_eq!(ranked, vec![Firecrawl, Searxng, Exa, DuckDuckGo]);
-        let skipped: Vec<_> = skipped.into_iter().map(|s| s.provider).collect();
+        let plan = rank(&order, &standings, BudgetPolicy::FreeOnly, 0, &none);
+        assert_eq!(plan.ranked, vec![Firecrawl, Searxng, Exa, DuckDuckGo]);
+        assert_eq!(plan.conserve, vec![Exa]);
+        let skipped: Vec<_> = plan.skipped.into_iter().map(|s| s.provider).collect();
         assert_eq!(skipped, vec![Tavily, Brave, Serper]);
 
-        let (ranked, skipped) = rank(&order, &standings, BudgetPolicy::Ignore, 0, &none);
-        assert_eq!(ranked, order.to_vec());
-        assert!(skipped.is_empty());
+        let plan = rank(&order, &standings, BudgetPolicy::Ignore, 0, &none);
+        assert_eq!(plan.ranked, order.to_vec());
+        assert!(plan.conserve.is_empty());
+        assert!(plan.skipped.is_empty());
     }
 }
