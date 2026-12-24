@@ -635,7 +635,7 @@ pub(crate) fn parse_rfc3339(raw: &str) -> Option<u64> {
     let year: i64 = date_parts.next()?.parse().ok()?;
     let month: u32 = date_parts.next()?.parse().ok()?;
     let day: u32 = date_parts.next()?.parse().ok()?;
-    if date_parts.next().is_some() || !super::providers::calendar_date(year, month, day) {
+    if date_parts.next().is_some() || !crate::calendar::calendar_date(year, month, day) {
         return None;
     }
     let zone_at = rest.find(['Z', 'z', '+', '-']).unwrap_or(rest.len());

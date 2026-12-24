@@ -367,8 +367,8 @@ pub(crate) fn percent_decode(input: &str) -> Result<Cow<'_, str>, FromUtf8Error>
     while i < bytes.len() {
         if bytes[i] == b'%' {
             if let (Some(hi), Some(lo)) = (
-                bytes.get(i + 1).copied().and_then(hex_nibble),
-                bytes.get(i + 2).copied().and_then(hex_nibble),
+                bytes.get(i + 1).copied().and_then(crate::hex_nibble),
+                bytes.get(i + 2).copied().and_then(crate::hex_nibble),
             ) {
                 out.push((hi << 4) | lo);
                 i += 3;
@@ -382,16 +382,7 @@ pub(crate) fn percent_decode(input: &str) -> Result<Cow<'_, str>, FromUtf8Error>
 }
 
 pub(super) fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
-    Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
+    Some((crate::hex_nibble(hi)? << 4) | crate::hex_nibble(lo)?)
 }
 
 #[cfg(test)]

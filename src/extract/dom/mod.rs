@@ -547,7 +547,7 @@ impl ParsedHtml {
     /// Compute bottom-up `NodeMetrics` in a single `O(N)` post-order pass over the DOM,
     /// returning `(metrics_by_node, visited_node_count)`.
     pub fn compute_node_metrics(&self) -> (HashMap<NodeId, NodeMetrics>, usize) {
-        collect_doc_metrics(&self.doc, None)
+        collect_doc_metrics(&self.doc)
     }
 
     pub fn text_metrics(&self) -> DomTextMetrics {
@@ -559,7 +559,7 @@ impl ParsedHtml {
     pub(crate) fn visible_wall_text(&self) -> String {
         let mut text = String::new();
         if let Some(body) = self.doc.tree.get(body_or_root_id(&self.doc)) {
-            walk_bounded_visible_text(body, 604, &mut text, |el| {
+            walk_bounded_visible_text(body, 604, &mut text, None, |el| {
                 matches!(
                     el.name(),
                     "nav" | "footer" | "aside" | "dialog" | "header" | "form" | "button" | "svg"
@@ -582,7 +582,7 @@ impl ParsedHtml {
             .find(|&(node, _)| !is_hidden_or_inert(node))?
             .0;
         let mut text = String::new();
-        walk_bounded_visible_text(landmark, 4096, &mut text, |el| {
+        walk_bounded_visible_text(landmark, 4096, &mut text, None, |el| {
             matches!(el.name(), "nav" | "footer" | "aside" | "form" | "button")
                 || has_role_token(el, &["navigation", "search", "banner"])
         });
@@ -658,15 +658,9 @@ impl ParsedHtml {
 
     fn compute_text_metrics(&self) -> DomTextMetrics {
         let body_id = body_or_root_id(&self.doc);
-        let mut scan = TextMetricsScan::default();
-        let (map, _) = collect_doc_metrics(&self.doc, Some(&mut scan));
-
-        let body_metrics = map.get(&body_id).copied().unwrap_or_default();
+        let scan = collect_text_metrics(&self.doc, body_id);
+        let body_metrics = scan.body_metrics;
         let visible_text_len = body_metrics.prose_bytes + body_metrics.code_bytes;
-        let has_empty_spa_root = scan.spa_root_ids.into_iter().any(|id| {
-            let m = map.get(&id).copied().unwrap_or_default();
-            m.prose_bytes + m.code_bytes < 50
-        });
 
         DomTextMetrics {
             visible_text_len,
@@ -675,7 +669,7 @@ impl ParsedHtml {
             unhidden_visible_text_len: scan.unhidden_visible_text_len,
             prose_bytes: body_metrics.prose_bytes,
             script_count: scan.script_count,
-            has_empty_spa_root,
+            has_empty_spa_root: scan.has_empty_spa_root,
             has_password_input: scan.has_password_input,
             has_visible_password_input: scan.has_visible_password_input,
             has_visible_login_form: scan.has_visible_login_form,
@@ -816,11 +810,7 @@ impl ParsedHtml {
         let metrics = prune_dom(doc, mode, &rescued_ids, &mut hints, page_url, &stylesheet);
 
         let doc_root_id = doc.root_element().id();
-        let body_id = doc
-            .elements()
-            .find(|(_, el)| el.name() == "body")
-            .map(|(node, _)| node.id())
-            .unwrap_or(doc_root_id);
+        let body_id = body_or_root_id(doc);
         let root_id = match plan.baseline_root_id.filter(|&id| {
             id == doc_root_id
                 || doc

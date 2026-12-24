@@ -671,7 +671,7 @@ pub(crate) fn published_date_before(published_date: Option<&str>, after: &str) -
     let Some(prefix) = trimmed.get(..10) else {
         return false;
     };
-    is_iso_date(prefix) && prefix < after
+    crate::calendar::is_iso_date(prefix) && prefix < after
 }
 
 /// Whether `url` lies within `site` (`host[/path]`): the host or a subdomain of it, and when
@@ -2715,28 +2715,17 @@ struct FusedEntry {
     extra_snippets: Vec<String>,
 }
 
-pub(crate) fn is_iso_date(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[8..10].iter().all(u8::is_ascii_digit)
-        && providers::calendar_date(
-            s[..4].parse().unwrap(),
-            s[5..7].parse().unwrap(),
-            s[8..].parse().unwrap(),
-        )
-}
-
 fn merge_published_date(slot: &mut Option<String>, candidate: Option<String>) {
     let Some(cand) = candidate else {
         return;
     };
     match slot.as_deref() {
         None => *slot = Some(cand),
-        Some(existing) if !is_iso_date(existing) && is_iso_date(&cand) => *slot = Some(cand),
+        Some(existing)
+            if !crate::calendar::is_iso_date(existing) && crate::calendar::is_iso_date(&cand) =>
+        {
+            *slot = Some(cand)
+        }
         _ => {}
     }
 }

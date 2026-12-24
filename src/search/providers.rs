@@ -1007,13 +1007,6 @@ struct BraveWebBlock {
     results: Vec<BraveWebResult>,
 }
 
-pub(crate) fn calendar_date(year: i64, month: u32, day: u32) -> bool {
-    (1..=9999).contains(&year)
-        && (1..=12).contains(&month)
-        && (1..=31).contains(&day)
-        && super::civil_from_days(super::days_from_civil(year, month, day)) == (year, month, day)
-}
-
 fn valid_rfc_time(time: &str, zone: &str) -> bool {
     let pair = |s: &str, limit: u8| {
         s.len() == 2
@@ -1036,27 +1029,6 @@ fn valid_rfc_time(time: &str, zone: &str) -> bool {
         && zone.starts_with(['+', '-'])
         && pair(&zone[1..3], 24)
         && pair(&zone[3..], 60))
-}
-
-pub(crate) fn english_month(month: &str) -> Option<u32> {
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    MONTHS
-        .iter()
-        .position(|m| m.eq_ignore_ascii_case(month) || m[..3].eq_ignore_ascii_case(month))
-        .map(|index| index as u32 + 1)
 }
 
 fn english_date(text: &str) -> Option<String> {
@@ -1088,10 +1060,10 @@ fn english_date(text: &str) -> Option<String> {
             return None;
         }
     }
-    let month = english_month(month)?;
+    let month = crate::calendar::english_month(month)?;
     let year = year.parse::<i64>().ok()?;
     let day = day.parse::<u32>().ok()?;
-    if !calendar_date(year, month, day) {
+    if !crate::calendar::calendar_date(year, month, day) {
         return None;
     }
     Some(format!("{year:04}-{month:02}-{day:02}"))
@@ -1103,7 +1075,7 @@ fn normalize_published_date(raw: Option<&str>) -> Option<String> {
         return None;
     }
     if let Some(day) = cleaned.get(..10) {
-        if super::is_iso_date(day)
+        if crate::calendar::is_iso_date(day)
             && matches!(cleaned.as_bytes().get(10), None | Some(b'T' | b't' | b' '))
         {
             return Some(day.to_owned());

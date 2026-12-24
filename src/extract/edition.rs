@@ -1,6 +1,6 @@
 //! Compare explicit calendar labels without interpreting publication metadata,
 //! relative dates or locale-dependent numeric dates. Preserve source bytes.
-use crate::search::providers::{calendar_date, english_month};
+use crate::calendar::{calendar_date, english_month, is_iso_date};
 use std::ops::Range;
 
 // Only explicit vN[.N...] labels. Years, dates and ordinary decimals have
@@ -90,7 +90,7 @@ pub(super) fn dates(text: &str) -> impl Iterator<Item = (Range<usize>, String)> 
             let second = look.next().unwrap_or_default();
             let third = look.next().unwrap_or_default();
             let mut last = first;
-            let normalized = if crate::search::is_iso_date(first) || iso_month(first) {
+            let normalized = if is_iso_date(first) || iso_month(first) {
                 first.to_owned()
             } else if let Some((m, day, y)) = year(third).and_then(|y| {
                 english_month(first)

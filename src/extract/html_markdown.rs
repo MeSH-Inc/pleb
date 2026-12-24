@@ -11,9 +11,9 @@ use super::dom::{
     has_class_token, has_role_token, hn_comment_depth, is_cf_email_placeholder,
     is_css_breadcrumb_container, is_display_math, is_inert_tag, is_nested_layout_table,
     is_svg_chrome_ancestor, is_valid_eqno_inner, ltx_note_body, parse_table_span_attr,
-    resolve_img_src, resolve_picture_image, should_emit_rescued_heading, subtree_has_table_content,
+    resolve_img_src, resolve_picture_image, should_emit_rescued_heading,
     try_extract_code_gutter_table, try_extract_equation_layout_table, CfEmailDecoded,
-    RescuedPanelKind, RescuedPanelMeta,
+    RescuedPanelKind, RescuedPanelMeta, TableFacts,
 };
 use super::markdown::{
     clean_alt_text, format_anchor_markdown, format_destination, format_title,
@@ -79,6 +79,7 @@ struct PrunedHooks<'a> {
     rescued: &'a HashMap<NodeId, RescuedPanelMeta>,
     hints: &'a super::dom::RenderHints,
     captions: &'a std::cell::RefCell<HashMap<NodeId, Option<String>>>,
+    table_facts: &'a TableFacts,
 }
 
 /// Render a pruned `HtmlTree` DOM subtree directly into Markdown in one pass,
@@ -91,10 +92,12 @@ pub(crate) fn render_pruned_dom_to_markdown(
     out: &mut String,
 ) {
     let mut seen_hrefs = HashSet::new();
+    let table_facts = TableFacts::from_root(root, hints);
     let hooks = PrunedHooks {
         rescued,
         hints,
         captions: &Default::default(),
+        table_facts: &table_facts,
     };
     let rendered = render_subtree(root, false, false, hooks, opts, &mut seen_hrefs);
     if out.is_empty() {
@@ -385,15 +388,7 @@ fn render_steps<'a>(
                 node,
                 in_interactive,
             } => push_layout_rows(node, in_interactive, &mut work),
-            Step::Literal(lit) => {
-                if !lit.is_empty() {
-                    let top = frames.last_mut().expect("root frame");
-                    top.flush_pending_block_break();
-                    append_normalized(&mut top.buf, lit, top.is_pre);
-                    top.write_epoch += 1;
-                    top.trim_leading_spaces = false;
-                }
-            }
+            Step::Literal(lit) => push_inline_output(&mut frames, lit),
             Step::EndBlock {
                 start_epoch,
                 prev_pending,
@@ -552,9 +547,11 @@ fn handle_element<'a>(
     {
         return;
     }
-    if let Some(tex) = tex_image_alt(el).filter(|_| tag == "img") {
-        push_inline_output(frames, &format_math_markdown(tex, false));
-        return;
+    if tag == "img" {
+        if let Some(tex) = tex_image_alt(el) {
+            push_inline_output(frames, &format_math_markdown(tex, false));
+            return;
+        }
     }
     if !opts.include_images && matches!(tag, "img" | "picture" | "source") {
         return;
@@ -738,16 +735,21 @@ fn handle_element<'a>(
         return;
     }
     if tag == "table" {
-        if !subtree_has_table_content(node, hooks.hints) {
+        if !hooks
+            .table_facts
+            .get(node.id())
+            .is_some_and(|f| f.has_content)
+        {
             return;
         }
-        if let Some((lang, mut code)) = try_extract_code_gutter_table(node) {
+        if let Some((lang, mut code)) = try_extract_code_gutter_table(node, Some(hooks.table_facts))
+        {
             opts.sanitize_in_place(&mut code);
             let fenced = format_fenced_code_block(lang.as_deref(), &code);
             push_block_output(frames, &fenced);
             return;
         }
-        if let Some(equations) = try_extract_equation_layout_table(node) {
+        if let Some(equations) = try_extract_equation_layout_table(node, Some(hooks.table_facts)) {
             for (tex, eqno) in equations {
                 let tagged = match eqno.as_deref() {
                     Some(raw_eq) if !tex.contains("\\tag") => {
@@ -765,7 +767,7 @@ fn handle_element<'a>(
             }
             return;
         }
-        if is_nested_layout_table(node) {
+        if is_nested_layout_table(node, Some(hooks.table_facts)) {
             work.push(Step::LayoutRows {
                 node,
                 in_interactive,
@@ -2958,10 +2960,24 @@ fn append_normalized(output: &mut String, content: &str, is_pre: bool) {
 fn tex_math_spans(text: &str) -> Vec<std::ops::Range<usize>> {
     let b = text.as_bytes();
     let (mut spans, mut i) = (Vec::new(), 0);
+    let mut no_paren_close = false;
+    let mut no_bracket_close = false;
     while i < b.len() {
         let close = match (b[i], b.get(i + 1)) {
-            (b'\\', Some(b'(')) => "\\)",
-            (b'\\', Some(b'[')) => "\\]",
+            (b'\\', Some(b'(')) => {
+                if no_paren_close {
+                    i += 2;
+                    continue;
+                }
+                "\\)"
+            }
+            (b'\\', Some(b'[')) => {
+                if no_bracket_close {
+                    i += 2;
+                    continue;
+                }
+                "\\]"
+            }
             (b'$', _) => &text[i..i + b[i..].iter().take_while(|c| **c == b'$').count()],
             (other, _) => {
                 i += 1 + usize::from(other == b'\\');
@@ -2976,6 +2992,13 @@ fn tex_math_spans(text: &str) -> Vec<std::ops::Range<usize>> {
                     || matches!(b.get(at + 1), Some(b'0'..=b'9' | b'$')))
         };
         let end = text[body..].find(close).map(|at| body + at);
+        if end.is_none() {
+            if close == "\\)" {
+                no_paren_close = true;
+            } else if close == "\\]" {
+                no_bracket_close = true;
+            }
+        }
         i = body;
         if let Some(at) = end.filter(|&at| at > body && inline_ok(at)) {
             i = at + close.len();

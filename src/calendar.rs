@@ -39,6 +39,52 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
+/// Whether `(year, month, day)` is a valid proleptic Gregorian calendar date in `1..=9999`.
+pub fn calendar_date(year: i64, month: u32, day: u32) -> bool {
+    (1..=9999).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && civil_from_days(days_from_civil(year, month, day)) == (year, month, day)
+}
+
+/// Whether `s` is a valid `YYYY-MM-DD` calendar date string.
+pub fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && calendar_date(
+            s[..4].parse().unwrap(),
+            s[5..7].parse().unwrap(),
+            s[8..].parse().unwrap(),
+        )
+}
+
+/// Parse an English month name or 3-letter abbreviation (ASCII case-insensitive) into `1..=12`.
+pub fn english_month(month: &str) -> Option<u32> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(month) || m[..3].eq_ignore_ascii_case(month))
+        .map(|index| index as u32 + 1)
+}
+
 /// Format Unix epoch seconds as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn format_rfc3339_utc(epoch_secs: u64) -> String {
     let days = (epoch_secs / 86_400) as i64;

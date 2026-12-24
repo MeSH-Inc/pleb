@@ -4,11 +4,11 @@ use super::html_tree::{Element, Html, Node, NodeId, NodeRef};
 use serde::{Deserialize, Serialize};
 
 use super::dom::{
-    classify_element_visibility, doc_has_content_landmark, extract_bounded_visible_text,
-    has_boilerplate_pattern_attr, has_class_token, has_h1_descendant, is_closed_block,
-    is_heading_tag, is_inert_tag, is_landmark_element, parse_html_dimension, select_root_id,
-    should_emit_rescued_heading, ElementVisibility, NodeMetrics, PanelStyle, RescuedPanelKind,
-    RescuedPanelMeta, StaticStylesheet,
+    classify_element_visibility, doc_has_content_landmark,
+    extract_bounded_visible_text_with_stylesheet, has_boilerplate_pattern_attr, has_class_token,
+    has_h1_descendant, is_closed_block, is_heading_tag, is_inert_tag, is_landmark_element,
+    parse_html_dimension, select_root_id, should_emit_rescued_heading, ElementVisibility,
+    NodeMetrics, PanelStyle, RescuedPanelKind, RescuedPanelMeta, StaticStylesheet,
 };
 use super::{floor_char_boundary, ExtractionScope, OutputFormat, RevealPolicy};
 
@@ -504,11 +504,6 @@ struct ControlCandidate {
     section_heading: Option<String>,
 }
 
-struct ModalCandidate {
-    node_id: NodeId,
-    section_heading: Option<String>,
-}
-
 struct CanvasCandidate {
     node_id: NodeId,
     section_heading: Option<String>,
@@ -517,23 +512,31 @@ struct CanvasCandidate {
 
 struct AnalyzerState<'a> {
     stylesheet: &'a StaticStylesheet,
-    id_counts: HashMap<&'a str, usize>,
-    unique_id_to_node: HashMap<&'a str, NodeId>,
+    /// Maps each element `id` to `Some(node_id)` when unique, or `None` when duplicated.
+    ids: HashMap<&'a str, Option<NodeId>>,
     aria_labelledby_panels: HashMap<&'a str, Vec<NodeId>>,
     nodes: HashMap<NodeId, NodeAnalysis>,
     baseline_metrics: HashMap<NodeId, NodeMetrics>,
+    collect_baseline_metrics: bool,
     tabs: Vec<TabCandidate>,
     tabpanels: HashSet<NodeId>,
     disclosure_buttons: Vec<DisclosureCandidate>,
     switches: Vec<ControlCandidate>,
     labels: HashMap<&'a str, NodeId>,
     pagination_buttons: Vec<ControlCandidate>,
-    open_modals: Vec<ModalCandidate>,
+    open_modals: Vec<ControlCandidate>,
     canvases: Vec<CanvasCandidate>,
     seq: u32,
     current_heading_level: u8,
     current_section_heading: Option<String>,
     parent_tab_counts: HashMap<NodeId, usize>,
+}
+
+impl<'a> AnalyzerState<'a> {
+    #[inline]
+    fn unique_id(&self, id: &str) -> Option<NodeId> {
+        self.ids.get(id).copied().flatten()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -581,11 +584,11 @@ pub(crate) fn plan_disclosures_and_gates(
 
     let mut state = AnalyzerState {
         stylesheet,
-        id_counts: HashMap::new(),
-        unique_id_to_node: HashMap::new(),
+        ids: HashMap::new(),
         aria_labelledby_panels: HashMap::new(),
         nodes: HashMap::new(),
         baseline_metrics: HashMap::new(),
+        collect_baseline_metrics: mode == ExtractionScope::Article,
         tabs: Vec::new(),
         tabpanels: HashSet::new(),
         disclosure_buttons: Vec::new(),
@@ -714,14 +717,17 @@ pub(crate) fn plan_disclosures_and_gates(
             let Some(node) = doc.tree.get(tab.node_id) else {
                 continue;
             };
-            if let Some(label) = extract_bounded_visible_text(node, MAX_UI_GATE_LABEL_BYTES)
-                .or_else(|| {
-                    node.value()
-                        .as_element()?
-                        .attr("aria-label")
-                        .and_then(sanitize_cue_label)
-                })
-            {
+            if let Some(label) = extract_bounded_visible_text_with_stylesheet(
+                node,
+                MAX_UI_GATE_LABEL_BYTES,
+                state.stylesheet,
+            )
+            .or_else(|| {
+                node.value()
+                    .as_element()?
+                    .attr("aria-label")
+                    .and_then(sanitize_cue_label)
+            }) {
                 eligible_tabs.push((tab, label));
             } else if tab.aria_selected != Some(true) {
                 unresolved_trigger |= effective_reveal.reveals_tabs();
@@ -885,6 +891,8 @@ pub(crate) fn plan_disclosures_and_gates(
         state: &state,
         baseline_root_id,
         doc_has_landmark,
+        flat_run_dirs: std::cell::RefCell::new(HashMap::new()),
+        complete_previews: std::cell::OnceCell::new(),
     };
     let mut ledger = RescueLedger {
         rescued_panels,
@@ -893,14 +901,14 @@ pub(crate) fn plan_disclosures_and_gates(
         hidden_count: rescued_hidden_count,
     };
     let (disclosure_gates, disclosure_unresolved) = if effective_reveal == RevealPolicy::Auto {
-        let pruned = resolve_disclosures(scope, false, &mut ledger);
+        let pruned = resolve_disclosures(&scope, false, &mut ledger);
         let has_in_dom_panel = pruned.0.iter().any(|gate| {
             gate.items
                 .iter()
                 .any(|item| matches!(item, PendingGateItem::InDom { .. }))
         });
         let mut trial = ledger.clone();
-        match has_in_dom_panel.then(|| resolve_disclosures(scope, true, &mut trial)) {
+        match has_in_dom_panel.then(|| resolve_disclosures(&scope, true, &mut trial)) {
             Some((gates, _))
                 if hidden_disclosures_dominate(&state, baseline_root_id, &trial.rescued_panels) =>
             {
@@ -910,7 +918,7 @@ pub(crate) fn plan_disclosures_and_gates(
             _ => pruned,
         }
     } else {
-        resolve_disclosures(scope, effective_reveal.reveals_disclosures(), &mut ledger)
+        resolve_disclosures(&scope, effective_reveal.reveals_disclosures(), &mut ledger)
     };
     pending_gates.extend(disclosure_gates);
     unresolved_trigger |= disclosure_unresolved;
@@ -942,17 +950,30 @@ pub(crate) fn plan_disclosures_and_gates(
         let label = el
             .attr("aria-label")
             .and_then(sanitize_cue_label)
-            .or_else(|| extract_bounded_visible_text(node, MAX_UI_GATE_LABEL_BYTES))
+            .or_else(|| {
+                extract_bounded_visible_text_with_stylesheet(
+                    node,
+                    MAX_UI_GATE_LABEL_BYTES,
+                    state.stylesheet,
+                )
+            })
             .or_else(|| {
                 let id = el.attr("id")?;
-                if state.unique_id_to_node.get(id) != Some(&node.id()) {
+                if state.unique_id(id) != Some(node.id()) {
                     return None;
                 }
                 let label_id = *state.labels.get(id)?;
-                if state.nodes.get(&label_id)?.enclosing_landmark != meta.enclosing_landmark {
+                let label_meta = state.nodes.get(&label_id)?;
+                if label_meta.enclosing_landmark != meta.enclosing_landmark
+                    || label_meta.ancestor_hard_excluded
+                {
                     return None;
                 }
-                extract_bounded_visible_text(doc.tree.get(label_id)?, MAX_UI_GATE_LABEL_BYTES)
+                extract_bounded_visible_text_with_stylesheet(
+                    doc.tree.get(label_id)?,
+                    MAX_UI_GATE_LABEL_BYTES,
+                    state.stylesheet,
+                )
             });
         if let Some(label) = label {
             let role = el.attr("role").map(str::trim);
@@ -1009,7 +1030,11 @@ pub(crate) fn plan_disclosures_and_gates(
         let Some(node) = doc.tree.get(pag.node_id) else {
             continue;
         };
-        let Some(label) = extract_bounded_visible_text(node, MAX_UI_GATE_LABEL_BYTES) else {
+        let Some(label) = extract_bounded_visible_text_with_stylesheet(
+            node,
+            MAX_UI_GATE_LABEL_BYTES,
+            state.stylesheet,
+        ) else {
             continue;
         };
         if is_pagination_label(&label) {
@@ -1046,7 +1071,7 @@ pub(crate) fn plan_disclosures_and_gates(
         let non_dialog_prose = root_total_visible.saturating_sub(modal_visible);
         if non_dialog_prose < 400 {
             let label = doc.tree.get(modal.node_id).and_then(|n| {
-                extract_heading_inside(n, MAX_UI_GATE_LABEL_BYTES).or_else(|| {
+                extract_heading_inside(n, MAX_UI_GATE_LABEL_BYTES, state.stylesheet).or_else(|| {
                     n.value()
                         .as_element()
                         .and_then(|el| el.attr("aria-label"))
@@ -1206,6 +1231,19 @@ struct RescueLedger {
     hidden_count: usize,
 }
 
+fn sum_outermost_spans(mut spans: Vec<(u32, u32, usize)>) -> usize {
+    spans.sort_unstable();
+    let mut covered = 0usize;
+    let mut covered_exit = None;
+    for (enter, exit, bytes) in spans {
+        if covered_exit.is_none_or(|end| enter > end) {
+            covered += bytes;
+            covered_exit = Some(exit);
+        }
+    }
+    covered
+}
+
 /// Text the page closes inside the content root that lies outside every
 /// `accounted` panel: nothing names it and no reveal reaches it. Nested panels
 /// count once, through their outermost.
@@ -1217,30 +1255,23 @@ fn unnamed_closed_text_bytes(
     let Some(root) = state.nodes.get(&baseline_root_id) else {
         return 0;
     };
-    let mut spans: Vec<(u32, u32, usize)> = accounted
+    let spans: Vec<(u32, u32, usize)> = accounted
         .filter_map(|id| state.nodes.get(&id))
         .filter(|meta| node_inside(meta, baseline_root_id, &state.nodes))
         .map(|meta| (meta.enter, meta.exit, meta.closed_text_bytes))
         .collect();
-    spans.sort_unstable();
-    let mut covered = 0usize;
-    let mut covered_exit = None;
-    for (enter, exit, bytes) in spans {
-        if covered_exit.is_none_or(|end| enter > end) {
-            covered += bytes;
-            covered_exit = Some(exit);
-        }
-    }
-    root.closed_text_bytes.saturating_sub(covered)
+    root.closed_text_bytes
+        .saturating_sub(sum_outermost_spans(spans))
 }
 
-#[derive(Clone, Copy)]
 struct DisclosureScope<'s, 'd> {
     doc: &'d Html,
     mode: ExtractionScope,
     state: &'s AnalyzerState<'d>,
     baseline_root_id: NodeId,
     doc_has_landmark: bool,
+    flat_run_dirs: std::cell::RefCell<HashMap<NodeId, Option<bool>>>,
+    complete_previews: std::cell::OnceCell<HashSet<NodeId>>,
 }
 
 /// Hidden disclosure text below this size never triggers the `auto` reveal.
@@ -1256,7 +1287,7 @@ fn hidden_disclosures_dominate(
     let Some(root) = state.nodes.get(&baseline_root_id) else {
         return false;
     };
-    let mut spans: Vec<(u32, u32, usize)> = rescued_panels
+    let spans: Vec<(u32, u32, usize)> = rescued_panels
         .iter()
         .filter(|(_, meta)| meta.kind == RescuedPanelKind::Disclosure)
         .filter_map(|(id, _)| state.nodes.get(id))
@@ -1268,15 +1299,7 @@ fn hidden_disclosures_dominate(
             )
         })
         .collect();
-    spans.sort_unstable();
-    let mut hidden = 0usize;
-    let mut covered_exit = None;
-    for (enter, exit, bytes) in spans {
-        if covered_exit.is_none_or(|covered| enter > covered) {
-            hidden += bytes;
-            covered_exit = Some(exit);
-        }
-    }
+    let hidden = sum_outermost_spans(spans);
     hidden >= AUTO_REVEAL_MIN_HIDDEN_BYTES && hidden >= root.visible_text_bytes
 }
 
@@ -1284,7 +1307,7 @@ fn hidden_disclosures_dominate(
 /// grouped by section heading. `reveal` expands eligible panels into `ledger`. The flag
 /// reports a requested control that only a browser can resolve.
 fn resolve_disclosures(
-    scope: DisclosureScope<'_, '_>,
+    scope: &DisclosureScope<'_, '_>,
     reveal: bool,
     ledger: &mut RescueLedger,
 ) -> (Vec<PendingUiGate>, bool) {
@@ -1294,7 +1317,10 @@ fn resolve_disclosures(
         state,
         baseline_root_id,
         doc_has_landmark,
+        complete_previews,
+        ..
     } = scope;
+    let (mode, baseline_root_id, doc_has_landmark) = (*mode, *baseline_root_id, *doc_has_landmark);
     let mut gates = Vec::new();
     let mut unresolved = false;
     // Explicit references win regardless of document order. Count all plausible
@@ -1310,14 +1336,11 @@ fn resolve_disclosures(
             .as_element()
             .and_then(|e| e.attr("aria-controls"))
         {
-            reserved.extend(
-                ids.split_whitespace()
-                    .filter_map(|id| state.unique_id_to_node.get(id).copied()),
-            );
+            reserved.extend(ids.split_whitespace().filter_map(|id| state.unique_id(id)));
         } else if state.nodes.get(&disc.node_id).is_some_and(|meta| {
             is_visible_in_landmark_control(meta, baseline_root_id, doc_has_landmark, &state.nodes)
         }) {
-            for panel in disclosure_neighbors(node, state, disc.implicit)
+            for panel in disclosure_neighbors(node, scope, disc.implicit)
                 .into_iter()
                 .flatten()
             {
@@ -1330,7 +1353,6 @@ fn resolve_disclosures(
             .into_iter()
             .filter_map(|(id, count)| (count > 1).then_some(id)),
     );
-    let mut complete_previews = None;
     let mut pending_disclosures: Option<PendingUiGate> = None;
     for disc in &state.disclosure_buttons {
         let Some(c_meta) = state.nodes.get(&disc.node_id) else {
@@ -1345,11 +1367,15 @@ fn resolve_disclosures(
         };
         // An ordinary button is a trigger only for a closed panel right after it.
         if disc.implicit
-            && disclosure_neighbors(c_node, state, true).is_none_or(|panels| panels.is_empty())
+            && disclosure_neighbors(c_node, scope, true).is_none_or(|panels| panels.is_empty())
         {
             continue;
         }
-        let Some(label) = extract_bounded_visible_text(c_node, MAX_UI_GATE_LABEL_BYTES) else {
+        let Some(label) = extract_bounded_visible_text_with_stylesheet(
+            c_node,
+            MAX_UI_GATE_LABEL_BYTES,
+            state.stylesheet,
+        ) else {
             unresolved |= reveal && !disc.implicit;
             continue;
         };
@@ -1398,7 +1424,7 @@ fn resolve_disclosures(
                         && pm.visibility == ElementVisibility::Visible
                         && pm.nearest_hidden_ancestor.is_none()
                         && complete_previews
-                            .get_or_insert_with(|| {
+                            .get_or_init(|| {
                                 super::dom::surviving_preview_nodes(
                                     doc,
                                     mode,
@@ -1701,11 +1727,7 @@ fn hidden_ancestors_all_rescued(
     true
 }
 
-fn analyze_tree<'a>(
-    root: NodeRef<'a>,
-    root_ctx: WalkContext,
-    state: &mut AnalyzerState<'a>,
-) -> (NodeMetrics, usize, usize) {
+fn analyze_tree<'a>(root: NodeRef<'a>, root_ctx: WalkContext, state: &mut AnalyzerState<'a>) {
     struct AccFrame {
         heading_or_landmark: bool,
         has_table: bool,
@@ -1771,7 +1793,7 @@ fn analyze_tree<'a>(
                 let exit = state.seq;
                 state.seq += 1;
 
-                if frame.child_in_visible {
+                if frame.child_in_visible && state.collect_baseline_metrics {
                     state.baseline_metrics.insert(frame.node_id, acc.metrics);
                 }
 
@@ -1846,13 +1868,11 @@ fn analyze_tree<'a>(
                     state.seq += 1;
 
                     if let Some(id) = el.attr("id").filter(|id| !id.is_empty()) {
-                        let cnt = state.id_counts.entry(id).or_insert(0);
-                        *cnt += 1;
-                        if *cnt == 1 {
-                            state.unique_id_to_node.insert(id, node.id());
-                        } else {
-                            state.unique_id_to_node.remove(id);
-                        }
+                        state
+                            .ids
+                            .entry(id)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(node.id()));
                     }
 
                     let has_bp_attr = has_boilerplate_pattern_attr(el.attr("id"), el.attr("class"));
@@ -1864,7 +1884,7 @@ fn analyze_tree<'a>(
                                 .attr("aria-modal")
                                 .is_some_and(|m| m.trim().eq_ignore_ascii_case("true")));
                     if is_open_modal {
-                        state.open_modals.push(ModalCandidate {
+                        state.open_modals.push(ControlCandidate {
                             node_id: node.id(),
                             section_heading: state.current_section_heading.clone(),
                         });
@@ -1954,9 +1974,11 @@ fn analyze_tree<'a>(
                         {
                             state.current_heading_level = h_lvl;
                         }
-                        if let Some(h_txt) =
-                            extract_bounded_visible_text(node, MAX_UI_GATE_HEADING_BYTES)
-                        {
+                        if let Some(h_txt) = extract_bounded_visible_text_with_stylesheet(
+                            node,
+                            MAX_UI_GATE_HEADING_BYTES,
+                            state.stylesheet,
+                        ) {
                             state.current_section_heading = Some(h_txt);
                         }
                     }
@@ -2203,9 +2225,6 @@ fn analyze_tree<'a>(
             },
         }
     }
-
-    let root_acc = &accs[0];
-    (root_acc.metrics, root_acc.vis_bytes, root_acc.struct_bytes)
 }
 
 fn node_inside(
@@ -2263,40 +2282,31 @@ fn resolve_tab_panel(
     let tab_el = tab_node.value().as_element()?;
     let tab_meta = state.nodes.get(&tab_id)?;
 
-    let mut forward_targets: Vec<NodeId> = Vec::new();
     let has_aria_controls = tab_el
         .attr("aria-controls")
         .is_some_and(|s| !s.trim().is_empty());
-    if let Some(raw_ctrls) = tab_el.attr("aria-controls") {
-        for tok in raw_ctrls.split_whitespace() {
-            if state.id_counts.get(tok) != Some(&1) {
-                return None;
-            }
-            let pid = *state.unique_id_to_node.get(tok)?;
-            forward_targets.push(pid);
-        }
-        if forward_targets.len() != 1 {
+    let forward_target: Option<NodeId> = if let Some(raw_ctrls) = tab_el.attr("aria-controls") {
+        let mut toks = raw_ctrls.split_whitespace();
+        let first = toks.next()?;
+        if toks.next().is_some() {
             return None;
         }
+        Some(state.unique_id(first)?)
     } else if let Some(fragment_id) = bootstrap_tab_target_id(tab_el) {
-        if state.id_counts.get(fragment_id) != Some(&1) {
-            return None;
-        }
-        let pid = *state.unique_id_to_node.get(fragment_id)?;
-        forward_targets.push(pid);
-    }
+        Some(state.unique_id(fragment_id)?)
+    } else {
+        None
+    };
 
-    let mut reverse_targets: Vec<NodeId> = Vec::new();
-    if let Some(cid) = tab_el.attr("id").filter(|s| !s.is_empty()) {
-        if state.id_counts.get(cid) == Some(&1) {
-            if let Some(list) = state.aria_labelledby_panels.get(cid) {
-                reverse_targets.extend(list.iter().copied());
-            }
-        }
-    }
+    let reverse_target: Option<NodeId> = tab_el
+        .attr("id")
+        .filter(|s| !s.is_empty())
+        .and_then(|cid| state.unique_id(cid).map(|_| cid))
+        .and_then(|cid| state.aria_labelledby_panels.get(cid))
+        .filter(|list| list.len() == 1)
+        .map(|list| list[0]);
 
-    let candidate_id = if !forward_targets.is_empty() {
-        let pid = forward_targets[0];
+    let candidate_id = if let Some(pid) = forward_target {
         if let Some(p_el) = doc.tree.get(pid).and_then(|n| n.value().as_element()) {
             if let Some(labelled) = p_el
                 .attr("aria-labelledby")
@@ -2309,10 +2319,8 @@ fn resolve_tab_panel(
             }
         }
         pid
-    } else if reverse_targets.len() == 1 && !has_aria_controls {
-        reverse_targets[0]
     } else {
-        return None;
+        reverse_target.filter(|_| !has_aria_controls)?
     };
 
     if claimed_panels.contains(&candidate_id) || !state.tabpanels.contains(&candidate_id) {
@@ -2361,12 +2369,20 @@ fn is_lone_button(node: NodeRef<'_>) -> bool {
 /// `Some(true)`: the run opens with a button and ends with a block, so each
 /// button owns the block after it. `Some(false)`: the reverse. `None`: the
 /// run does not say, as with a single block between two buttons.
+///
+/// Caches the computed direction for every element in the run inside `scope.flat_run_dirs`
+/// so long alternating runs scan in `O(n)` instead of `O(n²)`.
 fn flat_run_pairs_forward(
     anchor: NodeRef<'_>,
+    scope: &DisclosureScope<'_, '_>,
     closed: impl Fn(&NodeRef<'_>) -> bool,
 ) -> Option<bool> {
+    if let Some(&cached) = scope.flat_run_dirs.borrow().get(&anchor.id()) {
+        return cached;
+    }
+    let mut run_ids = vec![anchor.id()];
     // true = button, false = closed block; a run alternates between them.
-    let end_of_run = |siblings: &mut dyn Iterator<Item = NodeRef<'_>>| {
+    let mut end_of_run = |siblings: &mut dyn Iterator<Item = NodeRef<'_>>| {
         let mut end = true;
         for sibling in siblings.filter(|n| n.value().is_element()) {
             let kind = if closed(&sibling) {
@@ -2379,17 +2395,25 @@ fn flat_run_pairs_forward(
             if kind == end {
                 break;
             }
+            if kind {
+                run_ids.push(sibling.id());
+            }
             end = kind;
         }
         end
     };
     let first = end_of_run(&mut anchor.prev_siblings());
     let last = end_of_run(&mut anchor.next_siblings());
-    match (first, last) {
+    let dir = match (first, last) {
         (true, false) => Some(true),
         (false, true) => Some(false),
         _ => None,
+    };
+    let mut cache = scope.flat_run_dirs.borrow_mut();
+    for id in run_ids {
+        cache.insert(id, dir);
     }
+    dir
 }
 
 /// Sibling panels a disclosure button with no `aria-controls` may own. An
@@ -2397,9 +2421,10 @@ fn flat_run_pairs_forward(
 /// after it counts.
 fn disclosure_neighbors(
     ctrl_node: NodeRef<'_>,
-    state: &AnalyzerState<'_>,
+    scope: &DisclosureScope<'_, '_>,
     implicit: bool,
 ) -> Option<Vec<NodeId>> {
+    let state = scope.state;
     // Ignore one presentational wrapper whose only content is the button.
     let parent = ctrl_node.parent()?;
     let el = parent.value().as_element()?;
@@ -2430,7 +2455,7 @@ fn disclosure_neighbors(
     // Never guess between two plausible adjacent panels. A flat run of
     // button, panel, button, panel pairs one way only, so there a closed
     // block that belongs to the neighbouring button is not a candidate.
-    let pairs_forward = flat_run_pairs_forward(anchor, closed);
+    let pairs_forward = flat_run_pairs_forward(anchor, scope, closed);
     let siblings = [
         anchor
             .prev_siblings()
@@ -2489,7 +2514,7 @@ fn disclosure_neighbors(
 fn resolve_disclosure_targets(
     ctrl_node: NodeRef<'_>,
     ctrl_meta: &NodeAnalysis,
-    scope: DisclosureScope<'_, '_>,
+    scope: &DisclosureScope<'_, '_>,
     claimed_panels: &HashSet<NodeId>,
     reserved: &HashSet<NodeId>,
     implicit: bool,
@@ -2500,13 +2525,14 @@ fn resolve_disclosure_targets(
         doc_has_landmark,
         ..
     } = scope;
+    let (baseline_root_id, doc_has_landmark) = (*baseline_root_id, *doc_has_landmark);
     let ctrl_el = ctrl_node.value().as_element()?;
     let candidates = if let Some(ids) = ctrl_el.attr("aria-controls") {
         ids.split_whitespace()
-            .map(|tok| state.unique_id_to_node.get(tok).copied())
+            .map(|tok| state.unique_id(tok))
             .collect::<Option<Vec<_>>>()?
     } else {
-        let mut possible = disclosure_neighbors(ctrl_node, state, implicit)?.into_iter();
+        let mut possible = disclosure_neighbors(ctrl_node, scope, implicit)?.into_iter();
         let panel = possible.next()?;
         if possible.next().is_some() || reserved.contains(&panel) {
             return None;
@@ -2517,8 +2543,13 @@ fn resolve_disclosure_targets(
         return None;
     }
     let mut targets = Vec::new();
+    let mut seen_large = (candidates.len() > 16).then(|| HashSet::with_capacity(candidates.len()));
     for pid in candidates {
-        if claimed_panels.contains(&pid) || targets.contains(&pid) {
+        let duplicate = match seen_large.as_mut() {
+            Some(set) => !set.insert(pid),
+            None => targets.contains(&pid),
+        };
+        if claimed_panels.contains(&pid) || duplicate {
             return None;
         }
         let p_node = ctrl_node.tree().get(pid)?;
@@ -2557,11 +2588,17 @@ fn resolve_disclosure_targets(
     Some(targets)
 }
 
-fn extract_heading_inside(node: NodeRef<'_>, max_bytes: usize) -> Option<String> {
+fn extract_heading_inside(
+    node: NodeRef<'_>,
+    max_bytes: usize,
+    stylesheet: &StaticStylesheet,
+) -> Option<String> {
     for desc in node.descendants() {
         if let Some(el) = desc.value().as_element() {
             if is_heading_tag(el.name()) {
-                if let Some(txt) = extract_bounded_visible_text(desc, max_bytes) {
+                if let Some(txt) =
+                    extract_bounded_visible_text_with_stylesheet(desc, max_bytes, stylesheet)
+                {
                     return Some(txt);
                 }
             }
@@ -3511,4 +3548,38 @@ fn panels_closed_by_the_stylesheet_are_gated_and_revealed_like_any_closed_panel(
     let revealed = extract_revealing(&tabs, RevealPolicy::Tabs);
     assert!(revealed.contains("Tab: Children"));
     assert!(revealed.contains("CHILD-PANEL"));
+}
+
+#[test]
+fn stylesheet_hidden_descendant_is_excluded_from_gate_label_and_rescued_heading() {
+    let html = styled_page(
+        ".off { display: none }",
+        200,
+        "<button aria-expanded=\"false\" aria-controls=\"p\">Read<span class=\"off\">MASK</span></button>\
+         <div id=\"p\" hidden><p>PANEL-BODY-TEXT with enough detail to be extracted cleanly.</p></div>",
+    );
+    let doc = extract_default(&html);
+    let (in_dom, unmounted) = gate_labels(&doc);
+    assert_eq!(in_dom, vec!["Read"]);
+    assert!(unmounted.is_empty());
+    assert!(!in_dom.iter().chain(&unmounted).any(|l| l.contains("MASK")));
+    assert!(!doc.content.contains("MASK"));
+
+    let revealed = extract_revealing(&html, RevealPolicy::Disclosures);
+    assert!(revealed.contains("Disclosure: Read"));
+    assert!(!revealed.contains("MASK"));
+    assert!(revealed.contains("PANEL-BODY-TEXT"));
+}
+
+#[test]
+fn aria_hidden_case_and_whitespace_variants_are_pruned() {
+    let html = "<html><body><main><h1>Title</h1>\
+        <p>Visible article text.</p>\
+        <span aria-hidden=\"TRUE\">SECRET_UPPER</span>\
+        <div aria-hidden=\" true \">SECRET_SPACED</div>\
+        </main></body></html>";
+    let doc = extract_default(html);
+    assert!(doc.content.contains("Visible article text."));
+    assert!(!doc.content.contains("SECRET_UPPER"));
+    assert!(!doc.content.contains("SECRET_SPACED"));
 }

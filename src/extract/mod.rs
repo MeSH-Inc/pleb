@@ -1953,16 +1953,12 @@ fn finalize_document(
 
 fn scan_pre_slice_headings(markdown: &str, max_headings: usize) -> Vec<String> {
     let mut headings = Vec::new();
-    let mut in_fence = false;
+    let mut fence = markdown::FenceTracker::default();
     for line in markdown.lines() {
+        if fence.step(line) != markdown::FenceLine::Outside {
+            continue;
+        }
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
         if (1..=6).contains(&hashes) {
             let rest = &trimmed[hashes..];
@@ -3968,4 +3964,32 @@ fn wave4_completeness_ledger_records_exact_loss_reasons() {
     assert!(ndjson
         .completeness
         .contains(CompletenessFlags::INCOMPLETE_SHELL));
+}
+
+#[test]
+fn scan_pre_slice_headings_respects_fence_length() {
+    let md = "\
+# Real Heading
+
+````markdown
+```rust
+# not a heading inside inner fence
+```
+# still inside outer four-backtick fence
+````
+
+## After Fence
+
+~~~
+```
+# not a heading inside tilde fence
+~~~
+
+### Final Heading
+";
+    assert_eq!(
+        scan_pre_slice_headings(md, 24),
+        vec!["Real Heading", "After Fence", "Final Heading"]
+    );
+    assert_eq!(scan_pre_slice_headings(md, 2).len(), 2);
 }

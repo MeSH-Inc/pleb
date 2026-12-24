@@ -368,17 +368,209 @@ fn is_ignored_svg_segment(seg: &str) -> bool {
     char_count > 80 || (char_count == 1 && !seg.chars().next().unwrap().is_alphanumeric())
 }
 
-fn extract_svg_label(node: NodeRef<'_>, el: &Element) -> Option<String> {
+/// Whether text contains any visible character (ignoring whitespace and zero-width markers).
+#[inline]
+fn has_visible_cell_text(text: &str) -> bool {
+    text.chars()
+        .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}'))
+}
+
+/// Bottom-up facts for every `<table>` within an immutable DOM subtree.
+#[derive(Clone, Copy, Default)]
+pub(in crate::extract) struct TableNodeFacts {
+    pub(in crate::extract) has_header: bool,
+    pub(in crate::extract) has_header_or_caption: bool,
+    pub(in crate::extract) has_nested_table: bool,
+    pub(in crate::extract) has_content: bool,
+}
+
+#[derive(Default)]
+pub(in crate::extract) struct TableFacts {
+    by_table: HashMap<NodeId, TableNodeFacts>,
+}
+
+impl TableFacts {
+    pub(in crate::extract) fn from_root(root: NodeRef<'_>, hints: &RenderHints) -> Self {
+        let mut by_table = HashMap::new();
+        // (table_has_header, table_has_caption, has_nested_table, has_content, desc_has_table)
+        #[derive(Clone, Copy, Default)]
+        struct Acc {
+            has_header: bool,
+            has_header_or_caption: bool,
+            has_table: bool,
+            has_content: bool,
+        }
+        enum Step<'a> {
+            Enter {
+                node: NodeRef<'a>,
+                parent: usize,
+            },
+            Exit {
+                id: NodeId,
+                is_table: bool,
+                acc: usize,
+                parent: usize,
+            },
+        }
+        let mut accs = vec![Acc::default()];
+        let mut stack = vec![Step::Enter {
+            node: root,
+            parent: 0,
+        }];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Exit {
+                    id,
+                    is_table,
+                    acc,
+                    parent,
+                } => {
+                    let cur = accs.pop().expect("balanced table facts stack");
+                    debug_assert_eq!(accs.len(), acc);
+                    if is_table {
+                        by_table.insert(
+                            id,
+                            TableNodeFacts {
+                                has_header: cur.has_header,
+                                has_header_or_caption: cur.has_header_or_caption,
+                                has_nested_table: cur.has_table,
+                                has_content: cur.has_content,
+                            },
+                        );
+                    }
+                    let p = &mut accs[parent];
+                    p.has_header |= cur.has_header;
+                    p.has_header_or_caption |= cur.has_header_or_caption;
+                    p.has_table |= is_table || cur.has_table;
+                    p.has_content |= cur.has_content;
+                }
+                Step::Enter { node, parent } => match node.value() {
+                    Node::Text(text) => {
+                        if has_visible_cell_text(text) {
+                            accs[parent].has_content = true;
+                        }
+                    }
+                    Node::Element(el) => {
+                        let tag = el.name();
+                        if is_inert_tag(tag) {
+                            continue;
+                        }
+                        if hints.cell_icon_labels.contains_key(&node.id()) {
+                            accs[parent].has_content = true;
+                        }
+                        if tag == "svg" {
+                            if extract_svg_diagram_summary(node, el).is_some()
+                                || extract_cell_svg_label(node, el, hints).is_some()
+                            {
+                                accs[parent].has_content = true;
+                            }
+                            continue;
+                        }
+                        if tag == "table" {
+                            let acc_idx = accs.len();
+                            accs.push(Acc::default());
+                            stack.push(Step::Exit {
+                                id: node.id(),
+                                is_table: true,
+                                acc: acc_idx,
+                                parent,
+                            });
+                            for child in node.children().rev() {
+                                stack.push(Step::Enter {
+                                    node: child,
+                                    parent: acc_idx,
+                                });
+                            }
+                        } else {
+                            let p = &mut accs[parent];
+                            p.has_header |= matches!(tag, "th" | "thead");
+                            p.has_header_or_caption |= matches!(tag, "th" | "thead" | "caption");
+                            p.has_content |= matches!(tag, "img" | "picture" | "math");
+                            for child in node.children().rev() {
+                                stack.push(Step::Enter {
+                                    node: child,
+                                    parent,
+                                });
+                            }
+                        }
+                    }
+                    _ => {
+                        for child in node.children().rev() {
+                            stack.push(Step::Enter {
+                                node: child,
+                                parent,
+                            });
+                        }
+                    }
+                },
+            }
+        }
+        Self { by_table }
+    }
+
+    #[inline]
+    pub(in crate::extract) fn get(&self, id: NodeId) -> Option<TableNodeFacts> {
+        self.by_table.get(&id).copied()
+    }
+}
+
+/// Shared iterator over direct `<tr>` rows inside a table (including direct `<tbody>` wrappers).
+/// Returns `false` if a direct `<thead>`, `<caption>`, or `<tfoot>` is encountered.
+fn for_each_direct_table_row<'a>(
+    table: NodeRef<'a>,
+    mut f: impl FnMut(NodeRef<'a>) -> bool,
+) -> bool {
+    for section in table.children() {
+        let Some(tag) = section.value().as_element().map(|e| e.name()) else {
+            continue;
+        };
+        if matches!(tag, "thead" | "caption" | "tfoot") {
+            return false;
+        }
+        match tag {
+            "tbody" => {
+                for row in section.children() {
+                    if matches!(row.value(), Node::Element(e) if e.name() == "tr") && !f(row) {
+                        return false;
+                    }
+                }
+            }
+            "tr" if !f(section) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn extract_svg_title(node: NodeRef<'_>, stylesheet: Option<&StaticStylesheet>) -> Option<String> {
+    node.children()
+        .filter(|child| {
+            child.value().as_element().is_some_and(|e| {
+                e.name() == "title"
+                    && match stylesheet {
+                        Some(sheet) => !hidden_from_screen(e, sheet),
+                        None => !is_hidden_or_inert(*child),
+                    }
+            })
+        })
+        .find_map(|child| match stylesheet {
+            Some(sheet) => extract_bounded_visible_text_with_stylesheet(child, usize::MAX, sheet),
+            None => extract_bounded_visible_text(child, usize::MAX),
+        })
+}
+
+fn extract_svg_label_with_stylesheet(
+    node: NodeRef<'_>,
+    el: &Element,
+    stylesheet: Option<&StaticStylesheet>,
+) -> Option<String> {
     el.attr("aria-label")
         .and_then(collapse_non_empty)
-        .or_else(|| {
-            node.children()
-                .filter(|child| {
-                    matches!(child.value(), Node::Element(e) if e.name() == "title")
-                        && !is_hidden_or_inert(*child)
-                })
-                .find_map(collapsed_node_text)
-        })
+        .or_else(|| extract_svg_title(node, stylesheet))
+}
+
+fn extract_svg_label(node: NodeRef<'_>, el: &Element) -> Option<String> {
+    extract_svg_label_with_stylesheet(node, el, None)
 }
 
 pub(in crate::extract) fn extract_cell_svg_label(
@@ -386,11 +578,7 @@ pub(in crate::extract) fn extract_cell_svg_label(
     el: &Element,
     hints: &RenderHints,
 ) -> Option<String> {
-    if el
-        .attr("aria-hidden")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-        || has_role_token(el, &["presentation", "none", "button"])
-    {
+    if is_aria_hidden_true(el) || has_role_token(el, &["presentation", "none", "button"]) {
         return None;
     }
 
@@ -495,13 +683,7 @@ pub(super) fn lone_cell_icon_label(
     let mut stack: Vec<_> = cell.children().collect();
     while let Some(node) = stack.pop() {
         let el = match node.value() {
-            Node::Text(text)
-                if text
-                    .chars()
-                    .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}')) =>
-            {
-                return None
-            }
+            Node::Text(text) if has_visible_cell_text(text) => return None,
             Node::Element(el) => el,
             _ => continue,
         };
@@ -516,16 +698,7 @@ pub(super) fn lone_cell_icon_label(
             }
             "svg" if has_role_token(el, &["presentation", "none", "button"]) => continue,
             "svg" if !collect_svg_text_segments(node, false).is_empty() => return None,
-            "svg" => el
-                .attr("aria-label")
-                .and_then(collapse_non_empty)
-                .or_else(|| {
-                    node.children()
-                    .filter(|child| {
-                        matches!(child.value(), Node::Element(e) if e.name() == "title")
-                    })
-                    .find_map(collapsed_node_text)
-                }),
+            "svg" => extract_svg_label_with_stylesheet(node, el, Some(stylesheet)),
             _ if has_role_token(el, &["button", "link", "checkbox", "switch", "radio"]) => {
                 return None
             }
@@ -557,12 +730,7 @@ pub(super) fn cell_has_visible_text(node: NodeRef<'_>) -> bool {
     let mut stack = vec![node];
     while let Some(n) = stack.pop() {
         match n.value() {
-            Node::Text(t)
-                if t.chars()
-                    .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}')) =>
-            {
-                return true
-            }
+            Node::Text(t) if has_visible_cell_text(t) => return true,
             Node::Element(e) if is_element_hidden_or_inert(e) => continue,
             Node::Element(e) if e.name() == "svg" => {
                 if !collect_svg_text_segments(n, false).is_empty() {
@@ -576,62 +744,25 @@ pub(super) fn cell_has_visible_text(node: NodeRef<'_>) -> bool {
     false
 }
 
-pub(in crate::extract) fn subtree_has_table_content(
-    root: NodeRef<'_>,
-    hints: &RenderHints,
-) -> bool {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        match node.value() {
-            Node::Text(text) => {
-                if text
-                    .chars()
-                    .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}'))
-                {
-                    return true;
-                }
-                continue;
-            }
-            Node::Element(el) => {
-                let tag = el.name();
-                if is_inert_tag(tag) {
-                    continue;
-                }
-                if matches!(tag, "img" | "picture" | "math")
-                    || hints.cell_icon_labels.contains_key(&node.id())
-                {
-                    return true;
-                }
-                if tag == "svg" {
-                    if extract_svg_diagram_summary(node, el).is_some()
-                        || extract_cell_svg_label(node, el, hints).is_some()
-                    {
-                        return true;
-                    }
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        stack.extend(node.children().rev());
-    }
-    false
-}
-
 pub(in crate::extract) fn try_extract_code_gutter_table(
     table: NodeRef<'_>,
+    facts: Option<&TableFacts>,
 ) -> Option<(Option<String>, String)> {
-    // Never unwrap tables that contain <thead> or <th> headers.
-    if table
-        .descendants()
-        .any(|d| matches!(d.value(), Node::Element(el) if matches!(el.name(), "thead" | "th")))
-    {
-        return None;
-    }
-
+    // Reject tables without a 2-column direct row shape before scanning descendants.
     let mut rows = Vec::new();
     collect_tbody_rows(table, false, &mut rows)?;
     if rows.is_empty() || rows.iter().any(|tds| tds.len() != 2) {
+        return None;
+    }
+
+    // Never unwrap tables that contain <thead> or <th> headers.
+    let has_header = match facts.and_then(|f| f.get(table.id())) {
+        Some(f) => f.has_header,
+        None => table
+            .descendants()
+            .any(|d| matches!(d.value(), Node::Element(el) if matches!(el.name(), "thead" | "th"))),
+    };
+    if has_header {
         return None;
     }
 
@@ -740,13 +871,18 @@ pub(in crate::extract) fn find_code_lang<'a>(
 
 pub(in crate::extract) fn try_extract_equation_layout_table(
     table: NodeRef<'_>,
+    facts: Option<&TableFacts>,
 ) -> Option<Vec<(String, Option<String>)>> {
-    if table.descendants().skip(1).any(|d| {
-        matches!(
-            d.value(),
-            Node::Element(el) if matches!(el.name(), "thead" | "th" | "caption" | "table")
-        )
-    }) {
+    let disqualified = match facts.and_then(|f| f.get(table.id())) {
+        Some(f) => f.has_header_or_caption || f.has_nested_table,
+        None => table.descendants().skip(1).any(|d| {
+            matches!(
+                d.value(),
+                Node::Element(el) if matches!(el.name(), "thead" | "th" | "caption" | "table")
+            )
+        }),
+    };
+    if disqualified {
         return None;
     }
 
@@ -805,57 +941,55 @@ pub(in crate::extract) fn try_extract_equation_layout_table(
     (!equations.is_empty()).then_some(equations)
 }
 
-pub(in crate::extract) fn is_nested_layout_table(table: NodeRef<'_>) -> bool {
+pub(in crate::extract) fn is_nested_layout_table(
+    table: NodeRef<'_>,
+    facts: Option<&TableFacts>,
+) -> bool {
     if is_hn_comment_layout_table(table) {
         return true;
     }
-    let mut has_nested_table = false;
+    let mut has_nested_table = facts
+        .and_then(|f| f.get(table.id()))
+        .is_some_and(|f| f.has_nested_table);
     let mut has_pre = false;
     let mut has_actions = false;
     let mut nonempty_rows = 0usize;
     let mut active_col: Option<usize> = None;
     let mut multiple_active_cols = false;
-    for section in table.children() {
-        let Some(tag) = section.value().as_element().map(|e| e.name()) else {
-            continue;
-        };
-        if matches!(tag, "thead" | "caption" | "tfoot") {
-            return false;
-        }
-        let rows: Box<dyn Iterator<Item = NodeRef<'_>>> = match tag {
-            "tbody" => Box::new(section.children()),
-            "tr" => Box::new(std::iter::once(section)),
-            _ => continue,
-        };
-        for row in rows {
-            if !matches!(row.value(), Node::Element(e) if e.name() == "tr") {
+    let no_direct_header = for_each_direct_table_row(table, |row| {
+        let mut col = 0usize;
+        let mut row_has_content = false;
+        for cell in row.children() {
+            let Some(el) = cell.value().as_element() else {
+                continue;
+            };
+            let ctag = el.name();
+            if ctag == "th" {
+                return false;
+            }
+            if ctag != "td" {
                 continue;
             }
-            let mut col = 0usize;
-            let mut row_has_content = false;
-            for cell in row.children() {
-                let Some(el) = cell.value().as_element() else {
-                    continue;
-                };
-                let ctag = el.name();
-                if ctag == "th" {
-                    return false;
-                }
-                if ctag != "td" {
-                    continue;
-                }
-                has_actions |= has_class_token(el, "votelinks") || has_class_token(el, "actions");
-                let mut has_visual = false;
-                for d in cell.descendants().skip(1) {
-                    if let Some(de) = d.value().as_element() {
-                        match de.name() {
-                            "table" => has_nested_table = true,
-                            "pre" => has_pre = true,
-                            "img" | "svg" | "math" => has_visual = true,
-                            _ => {}
+            if has_nested_table {
+                // Only direct structural `th`/`thead`/`caption`/`tfoot` checks remain relevant.
+                continue;
+            }
+            has_actions |= has_class_token(el, "votelinks") || has_class_token(el, "actions");
+            let mut has_visual = false;
+            for d in cell.descendants().skip(1) {
+                if let Some(de) = d.value().as_element() {
+                    match de.name() {
+                        "table" => {
+                            has_nested_table = true;
+                            break;
                         }
+                        "pre" => has_pre = true,
+                        "img" | "svg" | "math" => has_visual = true,
+                        _ => {}
                     }
                 }
+            }
+            if !has_nested_table {
                 if has_visual || cell.text().any(|t| !t.trim().is_empty()) {
                     row_has_content = true;
                     match active_col {
@@ -866,10 +1000,14 @@ pub(in crate::extract) fn is_nested_layout_table(table: NodeRef<'_>) -> bool {
                 }
                 col += parse_table_span_attr(el, "colspan");
             }
-            if row_has_content {
-                nonempty_rows += 1;
-            }
         }
+        if !has_nested_table && row_has_content {
+            nonempty_rows += 1;
+        }
+        true
+    });
+    if !no_direct_header {
+        return false;
     }
     has_nested_table
         || !multiple_active_cols
@@ -1147,6 +1285,7 @@ pub(super) fn collect_plain_text(
     }
 
     let mut outer: Vec<String> = Vec::new();
+    let mut table_facts: Option<TableFacts> = None;
     let mut stack = vec![Step::Enter {
         node: root,
         in_interactive,
@@ -1272,7 +1411,12 @@ pub(super) fn collect_plain_text(
                     }
                     continue;
                 }
-                if tag == "table" && !subtree_has_table_content(node, hints) {
+                if tag == "table"
+                    && !table_facts
+                        .get_or_insert_with(|| TableFacts::from_root(root, hints))
+                        .get(node.id())
+                        .is_some_and(|f| f.has_content)
+                {
                     continue;
                 }
                 if let Some(cf) = extract_cf_email(el) {
@@ -1582,39 +1726,24 @@ fn is_hn_comment_layout_table(table: NodeRef<'_>) -> bool {
     }
     let mut has_ind = false;
     let mut has_default = false;
-    for section in table.children() {
-        let Some(tag) = section.value().as_element().map(|e| e.name()) else {
-            continue;
-        };
-        if matches!(tag, "thead" | "caption" | "tfoot") {
-            return false;
-        }
-        let rows: Box<dyn Iterator<Item = NodeRef<'_>>> = match tag {
-            "tbody" => Box::new(section.children()),
-            "tr" => Box::new(std::iter::once(section)),
-            _ => continue,
-        };
-        for row in rows {
-            if !matches!(row.value(), Node::Element(e) if e.name() == "tr") {
-                continue;
-            }
-            for cell in row.children() {
-                if let Node::Element(ce) = cell.value() {
-                    if ce.name() == "th" {
-                        return false;
-                    }
-                    if ce.name() == "td" {
-                        if has_class_token(ce, "ind") && ce.attr("indent").is_some() {
-                            has_ind = true;
-                        } else if has_class_token(ce, "default") {
-                            has_default = true;
-                        }
+    let no_direct_header = for_each_direct_table_row(table, |row| {
+        for cell in row.children() {
+            if let Node::Element(ce) = cell.value() {
+                if ce.name() == "th" {
+                    return false;
+                }
+                if ce.name() == "td" {
+                    if has_class_token(ce, "ind") && ce.attr("indent").is_some() {
+                        has_ind = true;
+                    } else if has_class_token(ce, "default") {
+                        has_default = true;
                     }
                 }
             }
         }
-    }
-    has_ind && has_default
+        true
+    });
+    no_direct_header && has_ind && has_default
 }
 
 pub(super) fn format_author_list(authors: &[String]) -> Option<String> {
@@ -1931,5 +2060,63 @@ pub(super) fn walk_json_ld_metadata(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod pass3_tests {
+    use super::*;
+    use crate::extract::html_tree::Html;
+
+    #[test]
+    fn lone_cell_icon_label_excludes_hidden_svg_title_but_keeps_aria_hidden_visible_icon() {
+        let html = "<html><body><table><tr>\
+            <td id=\"hidden-title\"><svg aria-hidden=\"true\"><title style=\"display:none\">MASK</title></svg></td>\
+            <td id=\"css-hidden\"><style>.off{display:none}</style><svg aria-hidden=\"true\"><title class=\"off\">CSSMASK</title></svg></td>\
+            <td id=\"visible-title\"><svg aria-hidden=\"true\"><title>Check</title></svg></td>\
+            </tr></table></body></html>";
+        let doc = Html::parse_document(html);
+        let sheet = StaticStylesheet::for_scope(&doc, ExtractionScope::Clean);
+        let cell = |id: &str| {
+            doc.elements()
+                .find(|(_, el)| el.attr("id") == Some(id))
+                .map(|(n, _)| n)
+                .unwrap()
+        };
+        assert_eq!(lone_cell_icon_label(cell("hidden-title"), &sheet), None);
+        assert_eq!(lone_cell_icon_label(cell("css-hidden"), &sheet), None);
+        assert_eq!(
+            lone_cell_icon_label(cell("visible-title"), &sheet).as_deref(),
+            Some("Check")
+        );
+    }
+
+    #[test]
+    fn deep_nested_headerless_tables_classify_in_linear_time() {
+        let depth = 120usize;
+        let mut html = String::from("<html><body>");
+        for _ in 0..depth {
+            html.push_str("<table><tbody><tr><td>");
+        }
+        for _ in 0..depth {
+            html.push_str("</td></tr></tbody></table>");
+        }
+        html.push_str("</body></html>");
+        let doc = Html::parse_document(&html);
+        let hints = RenderHints::default();
+        let facts = TableFacts::from_root(doc.root_element(), &hints);
+        let tables: Vec<_> = doc
+            .elements()
+            .filter(|(_, el)| el.name() == "table")
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(tables.len(), depth);
+        for (idx, table) in tables.iter().enumerate() {
+            let f = facts.get(table.id()).expect("facts for every table");
+            assert!(!f.has_header);
+            assert!(!f.has_content);
+            assert_eq!(f.has_nested_table, idx + 1 < depth);
+            assert!(is_nested_layout_table(*table, Some(&facts)));
+        }
     }
 }

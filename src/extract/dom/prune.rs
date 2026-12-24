@@ -24,29 +24,167 @@ struct PruneAncestors {
     in_form: bool,
 }
 
-fn collect_collapsed_panel_ids<'a>(root: NodeRef<'a>) -> HashSet<&'a str> {
+/// Single iterative enter/exit pass that gathers both collapsed `aria-controls` panel IDs
+/// and utility node IDs without materializing an element list or per-node summary map.
+fn collect_collapsed_and_utility_nodes<'a>(
+    root: NodeRef<'a>,
+) -> (HashSet<&'a str>, HashSet<NodeId>) {
+    enum Step<'a> {
+        Enter {
+            node: NodeRef<'a>,
+            in_chrome: bool,
+            parent_acc: usize,
+        },
+        Exit {
+            node: NodeRef<'a>,
+            acc: usize,
+            parent_acc: usize,
+        },
+    }
+
+    let base = wiki_base_url();
     let mut doc_has_landmark = false;
     let mut candidates: Vec<(&'a str, bool)> = Vec::new();
-    let mut stack = vec![(root, false)];
-    while let Some((node, in_chrome)) = stack.pop() {
-        let Node::Element(el) = node.value() else {
-            for child in node.children().rev() {
-                stack.push((child, in_chrome));
+    let mut removed = HashSet::new();
+    let mut accs = vec![UtilitySummary::default()];
+    let mut stack = vec![Step::Enter {
+        node: root,
+        in_chrome: false,
+        parent_acc: 0,
+    }];
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Exit {
+                node,
+                acc,
+                parent_acc,
+            } => {
+                let mut info = accs.pop().expect("balanced utility accumulator");
+                debug_assert_eq!(accs.len(), acc);
+                let el = node.value().as_element().expect("exit node is element");
+                let tag = el.name();
+                info.heading |= is_heading_tag(tag);
+                info.cells += usize::from(matches!(tag, "td" | "th"));
+                info.rich |= matches!(
+                    tag,
+                    "img"
+                        | "input"
+                        | "button"
+                        | "select"
+                        | "video"
+                        | "audio"
+                        | "p"
+                        | "article"
+                        | "section"
+                );
+                if tag == "a" {
+                    info.links += 1;
+                    info.outside_text = false;
+                    info.other_link |= !el
+                        .attr("href")
+                        .filter(|h| {
+                            h.contains("Help:")
+                                || h.contains("Template:")
+                                || h.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n'))
+                        })
+                        .and_then(|h| base.join(h).ok())
+                        .is_some_and(|u| {
+                            matches!(u.scheme(), "http" | "https")
+                                && (u.path().starts_with("/wiki/Help:")
+                                    || u.path().starts_with("/wiki/Template:"))
+                        });
+                }
+                if !info.heading
+                    && !info.rich
+                    && !info.outside_text
+                    && info.cells <= 1
+                    && info.links > 0
+                    && !info.other_link
+                    && matches!(tag, "div" | "span" | "aside" | "ul" | "tr")
+                    && has_class_token(el, "noprint")
+                {
+                    removed.insert(node.id());
+                }
+                if !info.heading
+                    && matches!(tag, "div" | "span" | "aside" | "section")
+                    && hidden_warning(el)
+                {
+                    removed.insert(node.id());
+                }
+                // Only direct keycaps, never arbitrary nested search results.
+                if matches!(tag, "div" | "span" | "label" | "button")
+                    && el
+                        .classes()
+                        .any(|c| matches!(c, "search" | "search-shortcut" | "searchShortcut"))
+                    && node.child_elements().next().is_some()
+                    && node.child_elements().all(|c| {
+                        c.value().as_element().unwrap().name() == "kbd"
+                            && c.child_elements().next().is_none()
+                    })
+                    && collapsed_node_text(node).is_some_and(|t| {
+                        let t = t.to_ascii_lowercase();
+                        t.len() < 96
+                            && t.starts_with("search shortcut")
+                            && (t.contains("cmd") || t.contains("ctrl") || t.contains('⌘'))
+                    })
+                {
+                    removed.insert(node.id());
+                }
+                if matches!(tag, "ul" | "div" | "aside")
+                    && !info.outside_text
+                    && !info.rich
+                    && !info.heading
+                    && (2..=3).contains(&info.links)
+                    && repo_actions(node, base)
+                {
+                    removed.insert(node.id());
+                }
+                let parent = &mut accs[parent_acc];
+                parent.heading |= info.heading;
+                parent.cells += info.cells;
+                parent.links += info.links;
+                parent.other_link |= info.other_link;
+                parent.outside_text |= info.outside_text;
+                parent.rich |= info.rich;
             }
-            continue;
-        };
-        let tag = el.name();
-        if !doc_has_landmark && is_landmark_element(el) {
-            doc_has_landmark = true;
-        }
-        if el.attr("aria-expanded") == Some("false") {
-            if let Some(controls) = el.attr("aria-controls") {
-                candidates.push((controls, in_chrome));
-            }
-        }
-        let child_chrome = in_chrome || matches!(tag, "header" | "nav" | "aside" | "footer");
-        for child in node.children().rev() {
-            stack.push((child, child_chrome));
+            Step::Enter {
+                node,
+                in_chrome,
+                parent_acc,
+            } => match node.value() {
+                Node::Text(t) => {
+                    accs[parent_acc].outside_text |= t.chars().any(char::is_alphanumeric);
+                }
+                Node::Element(el) => {
+                    let tag = el.name();
+                    if !doc_has_landmark && is_landmark_element(el) {
+                        doc_has_landmark = true;
+                    }
+                    if el.attr("aria-expanded") == Some("false") {
+                        if let Some(controls) = el.attr("aria-controls") {
+                            candidates.push((controls, in_chrome));
+                        }
+                    }
+                    let child_chrome =
+                        in_chrome || matches!(tag, "header" | "nav" | "aside" | "footer");
+                    let acc_idx = accs.len();
+                    accs.push(UtilitySummary::default());
+                    stack.push(Step::Exit {
+                        node,
+                        acc: acc_idx,
+                        parent_acc,
+                    });
+                    for child in node.children().rev() {
+                        stack.push(Step::Enter {
+                            node: child,
+                            in_chrome: child_chrome,
+                            parent_acc: acc_idx,
+                        });
+                    }
+                }
+                _ => {}
+            },
         }
     }
 
@@ -56,7 +194,7 @@ fn collect_collapsed_panel_ids<'a>(root: NodeRef<'a>) -> HashSet<&'a str> {
             collapsed_ids.extend(controls.split_whitespace());
         }
     }
-    collapsed_ids
+    (collapsed_ids, removed)
 }
 
 fn is_aria_boilerplate_element(el: &Element, tag: &str) -> bool {
@@ -72,7 +210,7 @@ fn is_aria_boilerplate_element(el: &Element, tag: &str) -> bool {
             "menubar",
             "tooltip",
         ],
-    ) || el.attr("aria-hidden") == Some("true")
+    ) || is_aria_hidden_true(el)
         || el.attr("hidden").is_some()
         || (tag == "dialog" && el.attr("open").is_none())
 }
@@ -501,7 +639,7 @@ fn counter_pair(node: NodeRef<'_>) -> Option<NodeId> {
     .into_iter()
     .flatten()
     .find(|n| {
-        matches!(n.value(),Node::Element(e) if e.attr("aria-hidden")==Some("true"))
+        matches!(n.value(), Node::Element(e) if is_aria_hidden_true(e))
             && digits(*n).as_ref() == Some(&value)
     })
     .map(|n| n.id())
@@ -511,23 +649,93 @@ fn editorial_widget(node: NodeRef<'_>, el: &Element) -> bool {
     if !matches!(el.name(), "div" | "section" | "ul" | "form" | "aside") {
         return false;
     }
-    let marker = match (el.attr("class"), el.attr("aria-label")) {
-        (Some(c), Some(a)) => format!("{c} {a}").to_ascii_lowercase(),
-        (Some(m), None) | (None, Some(m)) => m.to_ascii_lowercase(),
-        _ => return false,
-    };
-    let tokens = marker.split([' ', '-', '_']).collect::<Vec<_>>();
-    let has = |t| tokens.contains(&t);
-    let rating =
-        marker.contains("ratingwidget") || (has("rating") && (has("star") || has("article")));
-    let promo = (has("related") && has("nocontent") && has("cards"))
-        || (el.attr("data-nosnippet").is_some() && (has("notice") || has("cta")))
-        || (has("related") && has("sponsorship"))
-        || (has("sponsor") && (has("promo") || has("widget")));
-    let subscribe = has("newsletter") && (has("widget") || has("subscribe") || has("signup"));
-    let social = (has("article") && has("actions"))
-        || (has("share") && has("buttons"))
-        || (has("social") && (has("links") || has("buttons") || has("share")));
+    if el.attr("class").is_none() && el.attr("aria-label").is_none() {
+        return false;
+    }
+    const RATING: u32 = 1 << 0;
+    const STAR: u32 = 1 << 1;
+    const ARTICLE: u32 = 1 << 2;
+    const RELATED: u32 = 1 << 3;
+    const NOCONTENT: u32 = 1 << 4;
+    const CARDS: u32 = 1 << 5;
+    const NOTICE: u32 = 1 << 6;
+    const CTA: u32 = 1 << 7;
+    const SPONSORSHIP: u32 = 1 << 8;
+    const SPONSOR: u32 = 1 << 9;
+    const PROMO: u32 = 1 << 10;
+    const WIDGET: u32 = 1 << 11;
+    const NEWSLETTER: u32 = 1 << 12;
+    const SUBSCRIBE: u32 = 1 << 13;
+    const SIGNUP: u32 = 1 << 14;
+    const ACTIONS: u32 = 1 << 15;
+    const SHARE: u32 = 1 << 16;
+    const BUTTONS: u32 = 1 << 17;
+    const SOCIAL: u32 = 1 << 18;
+    const LINKS: u32 = 1 << 19;
+    const RATINGWIDGET: u32 = 1 << 20;
+
+    let mut flags = 0u32;
+    for s in [el.attr("class"), el.attr("aria-label")]
+        .into_iter()
+        .flatten()
+    {
+        if contains_ascii_ci(s.as_bytes(), b"ratingwidget") {
+            flags |= RATINGWIDGET;
+        }
+        for tok in s.split([' ', '-', '_']) {
+            if tok.eq_ignore_ascii_case("rating") {
+                flags |= RATING;
+            } else if tok.eq_ignore_ascii_case("star") {
+                flags |= STAR;
+            } else if tok.eq_ignore_ascii_case("article") {
+                flags |= ARTICLE;
+            } else if tok.eq_ignore_ascii_case("related") {
+                flags |= RELATED;
+            } else if tok.eq_ignore_ascii_case("nocontent") {
+                flags |= NOCONTENT;
+            } else if tok.eq_ignore_ascii_case("cards") {
+                flags |= CARDS;
+            } else if tok.eq_ignore_ascii_case("notice") {
+                flags |= NOTICE;
+            } else if tok.eq_ignore_ascii_case("cta") {
+                flags |= CTA;
+            } else if tok.eq_ignore_ascii_case("sponsorship") {
+                flags |= SPONSORSHIP;
+            } else if tok.eq_ignore_ascii_case("sponsor") {
+                flags |= SPONSOR;
+            } else if tok.eq_ignore_ascii_case("promo") {
+                flags |= PROMO;
+            } else if tok.eq_ignore_ascii_case("widget") {
+                flags |= WIDGET;
+            } else if tok.eq_ignore_ascii_case("newsletter") {
+                flags |= NEWSLETTER;
+            } else if tok.eq_ignore_ascii_case("subscribe") {
+                flags |= SUBSCRIBE;
+            } else if tok.eq_ignore_ascii_case("signup") {
+                flags |= SIGNUP;
+            } else if tok.eq_ignore_ascii_case("actions") {
+                flags |= ACTIONS;
+            } else if tok.eq_ignore_ascii_case("share") {
+                flags |= SHARE;
+            } else if tok.eq_ignore_ascii_case("buttons") {
+                flags |= BUTTONS;
+            } else if tok.eq_ignore_ascii_case("social") {
+                flags |= SOCIAL;
+            } else if tok.eq_ignore_ascii_case("links") {
+                flags |= LINKS;
+            }
+        }
+    }
+    let has = |m: u32| flags & m != 0;
+    let rating = has(RATINGWIDGET) || (has(RATING) && (has(STAR) || has(ARTICLE)));
+    let promo = (has(RELATED) && has(NOCONTENT) && has(CARDS))
+        || (el.attr("data-nosnippet").is_some() && (has(NOTICE) || has(CTA)))
+        || (has(RELATED) && has(SPONSORSHIP))
+        || (has(SPONSOR) && (has(PROMO) || has(WIDGET)));
+    let subscribe = has(NEWSLETTER) && (has(WIDGET) || has(SUBSCRIBE) || has(SIGNUP));
+    let social = (has(ARTICLE) && has(ACTIONS))
+        || (has(SHARE) && has(BUTTONS))
+        || (has(SOCIAL) && (has(LINKS) || has(BUTTONS) || has(SHARE)));
     if !(rating || promo || subscribe || social) {
         return false;
     }
@@ -710,101 +918,6 @@ struct UtilitySummary {
 fn wiki_base_url() -> &'static Url {
     static BASE: OnceLock<Url> = OnceLock::new();
     BASE.get_or_init(|| Url::parse("https://example.invalid/wiki/").unwrap())
-}
-
-fn utility_nodes(root: NodeRef<'_>) -> HashSet<NodeId> {
-    let mut removed = HashSet::new();
-    let mut summaries = HashMap::<NodeId, UtilitySummary>::new();
-    let base = wiki_base_url();
-    for (node, el) in root.elements().collect::<Vec<_>>().into_iter().rev() {
-        let mut info = UtilitySummary::default();
-        for child in node.children() {
-            match child.value() {
-                Node::Text(t) => info.outside_text |= t.chars().any(char::is_alphanumeric),
-                Node::Element(_) => {
-                    let c = summaries.remove(&child.id()).unwrap();
-                    info.heading |= c.heading;
-                    info.cells += c.cells;
-                    info.links += c.links;
-                    info.other_link |= c.other_link;
-                    info.outside_text |= c.outside_text;
-                    info.rich |= c.rich;
-                }
-                _ => (),
-            }
-        }
-        let tag = el.name();
-        info.heading |= is_heading_tag(tag);
-        info.cells += usize::from(matches!(tag, "td" | "th"));
-        info.rich |= matches!(
-            tag,
-            "img" | "input" | "button" | "select" | "video" | "audio" | "p" | "article" | "section"
-        );
-        if tag == "a" {
-            info.links += 1;
-            info.outside_text = false;
-            info.other_link |= !el
-                .attr("href")
-                .filter(|h| {
-                    h.contains("Help:")
-                        || h.contains("Template:")
-                        || h.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n'))
-                })
-                .and_then(|h| base.join(h).ok())
-                .is_some_and(|u| {
-                    matches!(u.scheme(), "http" | "https")
-                        && (u.path().starts_with("/wiki/Help:")
-                            || u.path().starts_with("/wiki/Template:"))
-                });
-        }
-        if !info.heading
-            && !info.rich
-            && !info.outside_text
-            && info.cells <= 1
-            && info.links > 0
-            && !info.other_link
-            && matches!(tag, "div" | "span" | "aside" | "ul" | "tr")
-            && has_class_token(el, "noprint")
-        {
-            removed.insert(node.id());
-        }
-        if !info.heading
-            && matches!(tag, "div" | "span" | "aside" | "section")
-            && hidden_warning(el)
-        {
-            removed.insert(node.id());
-        }
-        // Only direct keycaps, never arbitrary nested search results.
-        if matches!(tag, "div" | "span" | "label" | "button")
-            && el
-                .classes()
-                .any(|c| matches!(c, "search" | "search-shortcut" | "searchShortcut"))
-            && node.child_elements().next().is_some()
-            && node.child_elements().all(|c| {
-                c.value().as_element().unwrap().name() == "kbd"
-                    && c.child_elements().next().is_none()
-            })
-            && collapsed_node_text(node).is_some_and(|t| {
-                let t = t.to_ascii_lowercase();
-                t.len() < 96
-                    && t.starts_with("search shortcut")
-                    && (t.contains("cmd") || t.contains("ctrl") || t.contains('⌘'))
-            })
-        {
-            removed.insert(node.id());
-        }
-        if matches!(tag, "ul" | "div" | "aside")
-            && !info.outside_text
-            && !info.rich
-            && !info.heading
-            && (2..=3).contains(&info.links)
-            && repo_actions(node, base)
-        {
-            removed.insert(node.id());
-        }
-        summaries.insert(node.id(), info);
-    }
-    removed
 }
 
 pub(super) fn warning_class(el: &Element) -> bool {
@@ -1815,17 +1928,12 @@ pub(super) fn prune_dom(
     let doc_root_id = doc.root_element().id();
 
     if let Some(root) = doc.tree.get(doc.root_element().id()) {
-        let collapsed_ids = if clean_or_article {
-            collect_collapsed_panel_ids(root)
+        let (collapsed_ids, utilities) = if clean_or_article {
+            collect_collapsed_and_utility_nodes(root)
         } else {
-            HashSet::new()
+            (HashSet::new(), HashSet::new())
         };
-
-        let utilities = if clean_or_article {
-            utility_nodes(root)
-        } else {
-            HashSet::new()
-        };
+        let mut table_facts: Option<TableFacts> = None;
         let mut stack = vec![(root, PruneAncestors::default())];
         while let Some((node, ctx)) = stack.pop() {
             if ctx.in_layout
@@ -2099,10 +2207,7 @@ pub(super) fn prune_dom(
                 }
 
                 if detach_self {
-                    if el
-                        .attr("aria-hidden")
-                        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-                    {
+                    if is_aria_hidden_true(el) {
                         if let Some(parent) = node.parent().filter(|p| {
                             p.value()
                                 .as_element()
@@ -2153,12 +2258,19 @@ pub(super) fn prune_dom(
                 }
             }
 
-            let headered = tag == "table"
-                && node.descendants().any(|d| {
-                    d.value()
-                        .as_element()
-                        .is_some_and(|e| matches!(e.name(), "th" | "thead" | "caption"))
-                });
+            let (headered, is_layout_table) = if tag == "table" && clean_or_article {
+                let facts = table_facts.get_or_insert_with(|| TableFacts::from_root(root, hints));
+                let h = facts.get(id).is_some_and(|f| f.has_header_or_caption);
+                (h, is_nested_layout_table(node, Some(facts)))
+            } else if tag == "table" {
+                let facts = table_facts.get_or_insert_with(|| TableFacts::from_root(root, hints));
+                (
+                    facts.get(id).is_some_and(|f| f.has_header_or_caption),
+                    false,
+                )
+            } else {
+                (false, false)
+            };
             let child_ctx = PruneAncestors {
                 cell,
                 in_foreign_object: ctx.in_foreign_object
@@ -2166,7 +2278,7 @@ pub(super) fn prune_dom(
                 in_table: ctx.in_table || is_table_root(el),
                 in_headered_table: ctx.in_headered_table || headered,
                 in_layout: if clean_or_article && tag == "table" {
-                    is_nested_layout_table(node) || (ctx.in_layout && !headered)
+                    is_layout_table || (ctx.in_layout && !headered)
                 } else {
                     ctx.in_layout
                 },
@@ -2262,7 +2374,7 @@ pub(super) fn prune_dom(
     detach_nodes(doc, selectors);
 
     // Single-pass O(N) metrics for landmark-protected link-density pruning & root selection.
-    let (mut metrics, _) = collect_doc_metrics(doc, None);
+    let (mut metrics, _) = collect_doc_metrics(doc);
 
     let mut density_detach = Vec::new();
     if let Some(root) = doc.tree.get(doc.root_element().id()) {
@@ -2276,7 +2388,7 @@ pub(super) fn prune_dom(
         detach_nodes(doc, density_detach);
         // Article mode narrows its root on post-prune metrics.
         if mode == ExtractionScope::Article {
-            metrics = collect_doc_metrics(doc, None).0;
+            metrics = collect_doc_metrics(doc).0;
         }
     }
 
@@ -2408,9 +2520,6 @@ fn collect_link_density_prune_ids(
             continue;
         }
         if matches!(tag, "div" | "section" | "ul" | "ol")
-            // Editorial sections such as "related-work" can contain
-            // citations. Inside content, expand matching only on lists.
-            && is_link_chrome(el, !content || matches!(tag,"ul"|"ol") || has_class_token(el,"columns"))
             && metrics.get(&node.id()).is_some_and(|m| {
                 !m.has_landmark
                     && !m.has_h1
@@ -2422,6 +2531,12 @@ fn collect_link_density_prune_ids(
                                 && (m.link_count > 0 || m.prose_bytes < 100))))
                         || (m.link_count >= 5 && m.link_text_bytes * 100 >= m.prose_bytes * 65))
             })
+            // Editorial sections such as "related-work" can contain
+            // citations. Inside content, expand matching only on lists.
+            && is_link_chrome(
+                el,
+                !content || matches!(tag, "ul" | "ol") || has_class_token(el, "columns"),
+            )
         {
             out.push(node.id());
             continue;
@@ -2595,45 +2710,97 @@ fn is_recirculation_heading_text(raw: &str) -> bool {
     ) || (lower.starts_with("more from ") && lower.len() <= 40)
 }
 
-fn leading_recirculation_heading(node: NodeRef<'_>) -> bool {
-    for desc in node.descendants().skip(1) {
-        match desc.value() {
-            Node::Text(t) => {
-                let trimmed = t.trim();
-                if !trimmed.is_empty() {
-                    return is_recirculation_heading_text(trimmed);
-                }
-            }
-            Node::Element(el) => {
-                if matches!(el.name(), "h2" | "h3" | "h4") {
-                    return collapsed_node_text(desc)
-                        .is_some_and(|text| is_recirculation_heading_text(&text));
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+#[derive(Clone, Copy, Default)]
+struct RecircSummary {
+    first_event: Option<bool>,
+    article_cards: u8,
+    linked_headings: u8,
+    has_link: bool,
 }
 
-fn count_recirculation_cards(node: NodeRef<'_>) -> (usize, usize) {
-    let mut article_cards = 0usize;
-    let mut linked_headings = 0usize;
-    for desc in node.descendants().skip(1) {
-        let Node::Element(el) = desc.value() else {
-            continue;
-        };
-        if el.name() == "article" {
-            article_cards += 1;
-        } else if matches!(el.name(), "h2" | "h3" | "h4")
-            && desc
-                .descendants()
-                .any(|d| matches!(d.value(), Node::Element(a) if a.name() == "a" && a.attr("href").is_some()))
-        {
-            linked_headings += 1;
+fn collect_recirc_summaries(root: NodeRef<'_>) -> HashMap<NodeId, RecircSummary> {
+    enum Step<'a> {
+        Enter {
+            node: NodeRef<'a>,
+            parent: usize,
+        },
+        Exit {
+            node: NodeRef<'a>,
+            acc: usize,
+            parent: usize,
+        },
+    }
+
+    let mut out = HashMap::new();
+    let mut accs = vec![RecircSummary::default()];
+    let mut stack = vec![Step::Enter {
+        node: root,
+        parent: 0,
+    }];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Exit { node, acc, parent } => {
+                let info = accs.pop().expect("balanced recirc accumulator");
+                debug_assert_eq!(accs.len(), acc);
+                let el = node.value().as_element().expect("exit node is element");
+                let tag = el.name();
+                let is_recirc_container = matches!(tag, "div" | "section" | "aside" | "ul");
+                if is_recirc_container {
+                    out.insert(node.id(), info);
+                }
+                let is_link_here = tag == "a" && el.attr("href").is_some();
+                let self_has_link = is_link_here || info.has_link;
+                let p = &mut accs[parent];
+                p.has_link |= self_has_link;
+                p.article_cards = p
+                    .article_cards
+                    .saturating_add(info.article_cards)
+                    .saturating_add(u8::from(tag == "article"))
+                    .min(2);
+                let is_recirc_heading = matches!(tag, "h2" | "h3" | "h4");
+                p.linked_headings = p
+                    .linked_headings
+                    .saturating_add(info.linked_headings)
+                    .saturating_add(u8::from(is_recirc_heading && self_has_link))
+                    .min(2);
+                if p.first_event.is_none() {
+                    if is_recirc_heading {
+                        p.first_event = Some(
+                            collapsed_node_text(node)
+                                .is_some_and(|text| is_recirculation_heading_text(&text)),
+                        );
+                    } else {
+                        p.first_event = info.first_event;
+                    }
+                }
+            }
+            Step::Enter { node, parent } => match node.value() {
+                Node::Text(t) => {
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() && accs[parent].first_event.is_none() {
+                        accs[parent].first_event = Some(is_recirculation_heading_text(trimmed));
+                    }
+                }
+                Node::Element(_) => {
+                    let acc_idx = accs.len();
+                    accs.push(RecircSummary::default());
+                    stack.push(Step::Exit {
+                        node,
+                        acc: acc_idx,
+                        parent,
+                    });
+                    for child in node.children().rev() {
+                        stack.push(Step::Enter {
+                            node: child,
+                            parent: acc_idx,
+                        });
+                    }
+                }
+                _ => {}
+            },
         }
     }
-    (article_cards, linked_headings)
+    out
 }
 
 fn collect_article_recirculation_prune_ids(
@@ -2641,6 +2808,7 @@ fn collect_article_recirculation_prune_ids(
     metrics: &HashMap<NodeId, NodeMetrics>,
     out: &mut Vec<NodeId>,
 ) {
+    let mut summaries: Option<HashMap<NodeId, RecircSummary>> = None;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let Node::Element(el) = node.value() else {
@@ -2653,20 +2821,35 @@ fn collect_article_recirculation_prune_ids(
         let tag = el.name();
         if matches!(tag, "div" | "section" | "aside" | "ul") {
             if let Some(m) = metrics.get(&node.id()) {
-                if !m.has_h1
-                    && m.code_bytes == 0
-                    && (has_recirculation_attr(el.attr("id"), el.attr("class"))
-                        || leading_recirculation_heading(node))
-                {
+                if !m.has_h1 && m.code_bytes == 0 {
                     let non_link_prose = m.prose_bytes.saturating_sub(m.link_text_bytes);
                     let link_heavy = m.link_count >= 1
                         && m.prose_bytes > 0
                         && m.link_text_bytes * 100 >= m.prose_bytes * 40;
-                    let (article_cards, linked_headings) = count_recirculation_cards(node);
-                    let card_grid = article_cards >= 2 || linked_headings >= 2;
-                    if non_link_prose <= 80 || link_heavy || card_grid {
-                        out.push(node.id());
-                        continue;
+                    let attr_match = has_recirculation_attr(el.attr("id"), el.attr("class"));
+                    let mut info = || {
+                        summaries
+                            .get_or_insert_with(|| collect_recirc_summaries(root))
+                            .get(&node.id())
+                            .copied()
+                            .unwrap_or_default()
+                    };
+                    let heading_match = if attr_match {
+                        true
+                    } else {
+                        info().first_event == Some(true)
+                    };
+                    if heading_match {
+                        let card_grid = if non_link_prose <= 80 || link_heavy {
+                            false
+                        } else {
+                            let s = info();
+                            s.article_cards >= 2 || s.linked_headings >= 2
+                        };
+                        if non_link_prose <= 80 || link_heavy || card_grid {
+                            out.push(node.id());
+                            continue;
+                        }
                     }
                 }
             }

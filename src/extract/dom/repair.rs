@@ -88,7 +88,7 @@ fn visible_main_landmark(node: NodeRef<'_>) -> Option<NodeRef<'_>> {
 
 fn visible_text_len(node: NodeRef<'_>, max_bytes: usize) -> usize {
     let mut text = String::new();
-    walk_bounded_visible_text(node, max_bytes, &mut text, |_| false);
+    walk_bounded_visible_text(node, max_bytes, &mut text, None, |_| false);
     text.len()
 }
 

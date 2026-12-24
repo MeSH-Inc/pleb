@@ -71,16 +71,24 @@ pub struct Element {
 
 impl Element {
     fn new(name: &str, attrs: Vec<Attribute>) -> Self {
-        let mut pairs = Vec::with_capacity(attrs.len());
-        for attr in attrs {
-            let key = intern_attr_name(attr.name.local.as_ref());
-            if !pairs
-                .iter()
-                .any(|(existing, _): &(Cow<'static, str>, String)| {
-                    existing.as_ref() == key.as_ref()
-                })
-            {
-                pairs.push((key, attr.value.to_string()));
+        let mut pairs: Vec<(Cow<'static, str>, String)> = Vec::with_capacity(attrs.len());
+        if attrs.len() <= 16 {
+            for attr in &attrs {
+                let key = intern_attr_name(attr.name.local.as_ref());
+                if !pairs
+                    .iter()
+                    .any(|(existing, _)| existing.as_ref() == key.as_ref())
+                {
+                    pairs.push((key, attr.value.to_string()));
+                }
+            }
+        } else {
+            let mut seen = std::collections::HashSet::with_capacity(attrs.len());
+            for attr in &attrs {
+                let raw = attr.name.local.as_ref();
+                if seen.insert(raw) {
+                    pairs.push((intern_attr_name(raw), attr.value.to_string()));
+                }
             }
         }
         Self {
@@ -135,6 +143,26 @@ impl Element {
             .any(|(existing, _)| existing.as_ref() == name)
         {
             self.attrs.push((intern_attr_name(name), value.to_owned()));
+        }
+    }
+
+    fn add_attrs_if_missing(&mut self, attrs: Vec<Attribute>) {
+        if self.attrs.len().saturating_add(attrs.len()) <= 16 {
+            for attr in &attrs {
+                self.add_attr_if_missing(attr.name.local.as_ref(), &attr.value);
+            }
+            return;
+        }
+        let mut seen: std::collections::HashSet<Cow<'static, str>> =
+            std::collections::HashSet::with_capacity(self.attrs.len() + attrs.len());
+        for (existing, _) in &self.attrs {
+            seen.insert(existing.clone());
+        }
+        for attr in &attrs {
+            let key = intern_attr_name(attr.name.local.as_ref());
+            if seen.insert(key.clone()) {
+                self.attrs.push((key, attr.value.to_string()));
+            }
         }
     }
 }
@@ -951,9 +979,7 @@ impl TreeSink for HtmlTreeSink {
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
         let mut state = self.0.borrow_mut();
         if let Node::Element(ref mut el) = state.html.tree.nodes[target.index()].value {
-            for attr in attrs {
-                el.add_attr_if_missing(attr.name.local.as_ref(), &attr.value);
-            }
+            el.add_attrs_if_missing(attrs);
         }
     }
 

@@ -1169,7 +1169,7 @@ pub struct IsoDate(String);
 impl IsoDate {
     pub fn new(text: &str) -> Result<Self, &'static str> {
         let trimmed = text.trim();
-        if crate::search::is_iso_date(trimmed) {
+        if crate::calendar::is_iso_date(trimmed) {
             Ok(Self(trimmed.to_owned()))
         } else {
             Err("expected a valid YYYY-MM-DD date")
