@@ -64,6 +64,7 @@ use pleb::fetch::{self, BatchFetchOptions, BatchItemResult, FetchError, FetchMet
 use pleb::policy::{RenderMode, ResourcePolicy};
 use pleb::search;
 use pleb::setup;
+use pleb::surface::CliRuntimeErrorKind;
 use pleb::transport::cef::{self, RendererProbe};
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
@@ -183,7 +184,7 @@ fn main() -> ExitCode {
     let runtime = match runtime_builder.enable_all().build() {
         Ok(rt) => rt,
         Err(err) => {
-            return fail(&CliError::runtime("runtime_error", err));
+            return fail(&CliError::runtime(CliRuntimeErrorKind::RuntimeError, err));
         }
     };
 
@@ -344,9 +345,9 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
         } => MainDispatch::Done((|| {
             if print_mcp_json {
                 let snippet = setup::render_mcp_json_snippet(None, profile, public_only)
-                    .map_err(|e| CliError::runtime("setup_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SetupError, e))?;
                 let rendered = serde_json::to_string_pretty(&snippet)
-                    .map_err(|e| CliError::runtime("serialization_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
                 println!("{rendered}");
                 return Ok(ExitCode::SUCCESS);
             }
@@ -360,8 +361,8 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
                 dry_run,
                 pleb_binary: None,
             };
-            let mut report =
-                setup::run_setup(&opts).map_err(|e| CliError::runtime("setup_error", e))?;
+            let mut report = setup::run_setup(&opts)
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SetupError, e))?;
             if !skip_skill && !remove && !dry_run {
                 let targets = resolve_setup_skill_targets(target)?;
                 let installed = install_bundled_skill_targets(targets, force)?;
@@ -395,7 +396,7 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
                 let mut stderr = std::io::stderr().lock();
                 let code =
                     setup::run_claude_webfetch_hook(mode, &mut stdin, &mut stdout, &mut stderr)
-                        .map_err(|e| CliError::runtime("hook_error", e))?;
+                        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::HookError, e))?;
                 Ok(ExitCode::from(code))
             }
             HookAction::ClaudeWebsearch { mode } => {
@@ -404,7 +405,7 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
                 let mut stderr = std::io::stderr().lock();
                 let code =
                     setup::run_claude_websearch_hook(mode, &mut stdin, &mut stdout, &mut stderr)
-                        .map_err(|e| CliError::runtime("hook_error", e))?;
+                        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::HookError, e))?;
                 Ok(ExitCode::from(code))
             }
         })()),
@@ -512,7 +513,7 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                 }
                 daemon::run_daemon(config.state_dir, config.daemon_idle_timeout, config.verbose)
                     .await
-                    .map_err(|e| CliError::runtime("daemon_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::DaemonError, e))?;
                 Ok(ExitCode::SUCCESS)
             }
             DaemonAction::Status => {
@@ -527,7 +528,7 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
             DaemonAction::Stop => {
                 let stopped = daemon::daemon_stop(&config.state_dir)
                     .await
-                    .map_err(|e| CliError::runtime("daemon_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::DaemonError, e))?;
                 if json {
                     println!("{}", serde_json::json!({ "stopped": stopped }));
                 } else if !quiet {
@@ -544,20 +545,20 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
             SessionAction::Clear { include_history } => {
                 daemon::daemon_stop(&config.state_dir)
                     .await
-                    .map_err(|e| CliError::runtime("session_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SessionError, e))?;
                 if daemon::is_daemon_running(&config.state_dir) {
                     return Err(CliError::runtime(
-                        "session_error",
+                        CliRuntimeErrorKind::SessionError,
                         "daemon is still running after stop; cannot clear state directory",
                     ));
                 }
                 clear_state_dir(&config.state_dir)
-                    .map_err(|e| CliError::runtime("session_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SessionError, e))?;
                 let mut history_cleared = false;
                 let mut history_preserved = false;
                 if include_history {
                     pleb::history::clear_history(&config.state_dir, false)
-                        .map_err(|e| CliError::runtime("session_error", e))?;
+                        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SessionError, e))?;
                     history_cleared = true;
                 } else if pleb::history::has_stored_history(&config.state_dir) {
                     history_preserved = true;
@@ -587,8 +588,8 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
         },
         Command::Status { .. } => {
             let daemon_json = daemon_status_json(&config.state_dir).await;
-            let status_probe =
-                probe_runtime_status(&config).map_err(|e| CliError::runtime("status_error", e))?;
+            let status_probe = probe_runtime_status(&config)
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::StatusError, e))?;
             let probe = status_probe.cef_probe;
             let renderer_json = probe.to_status();
             let search_providers = status_probe.search_providers;
@@ -741,8 +742,8 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                 unreachable!("non-refresh stats commands are dispatched before runtime startup")
             }
             let query = build_stats_query(since, month, daily, section, provider, failures, limit)?;
-            let ctx =
-                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
+            let ctx = RuntimeContext::new(config)
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?;
             search::refresh_stale_budgets(&ctx, &search::UsageEndpoints::default(), true).await;
             emit_stats_query(&ctx.config.state_dir, &query, json)
         }
@@ -753,11 +754,12 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                 ));
             }
             let ctx = Arc::new(
-                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?,
+                RuntimeContext::new(config)
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?,
             );
             pleb::mcp::serve_stdio(ctx)
                 .await
-                .map_err(|e| CliError::runtime("mcp_error", e))?;
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::McpError, e))?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Fetch {
@@ -969,7 +971,8 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                     output_dir,
                 )?
             } else {
-                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?
+                RuntimeContext::new(config)
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?
             };
 
             if stage {
@@ -1161,8 +1164,9 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                 if jsonl {
                     let item = BatchItemResult::from_result(&display_url, Ok(res), metadata_only);
                     if let Some(ref path) = output {
-                        let encoded = serde_json::to_string(&item)
-                            .map_err(|e| CliError::runtime("serialization_error", e))?;
+                        let encoded = serde_json::to_string(&item).map_err(|e| {
+                            CliError::runtime(CliRuntimeErrorKind::SerializationError, e)
+                        })?;
                         write_cli_output_file(
                             path,
                             format!("{encoded}\n").as_bytes(),
@@ -1182,7 +1186,7 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                     } else {
                         serde_json::to_string(&res)
                     }
-                    .map_err(|e| CliError::runtime("serialization_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
 
                     if let Some(ref path) = output {
                         write_cli_output_file(
@@ -1287,7 +1291,7 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                     streaming.extract.max_bytes = Some(BATCH_BYTES / 4 - 512);
                 }
                 let source = fetch::batch_stdin_requests(streaming, metadata_only)
-                    .map_err(|e| CliError::runtime("io_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
                 let (source, size) = if default_budget {
                     match source.preview_stdin().await {
                         Ok(result) => result,
@@ -1402,7 +1406,7 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
 
             if json {
                 let encoded = serde_json::to_string(&ordered)
-                    .map_err(|e| CliError::runtime("serialization_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
                 println!("{encoded}");
             } else {
                 let total = ordered.len();
@@ -1580,7 +1584,8 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                 .validate()
                 .map_err(|e| CliError::invalid_argument(e, Surface::CliSearch))?;
             let ctx = std::sync::Arc::new(
-                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?,
+                RuntimeContext::new(config)
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?,
             );
             let sites = if read.is_some() {
                 fetch::public_egress(&ctx).map_err(|e| CliError::invalid_input(e.to_string()))?;
@@ -1590,7 +1595,7 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                 Vec::new()
             };
             let response = search::search(&ctx, &query, &opts).await.map_err(|e| {
-                CliError::runtime("search_error", e)
+                CliError::runtime(CliRuntimeErrorKind::SearchError, e)
                     .with_hint(search::zero_key_search_hint(&ctx.config.state_dir))
             })?;
             let effective_limit = opts.limit.as_usize();
@@ -1773,7 +1778,8 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                     None,
                 )?
             } else {
-                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?
+                RuntimeContext::new(config)
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?
             };
             let result = crawl::crawl(&ctx, &url, options).await.map_err(|e| {
                 match e.downcast::<FetchError>() {
@@ -1783,11 +1789,11 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                     Err(other) => {
                         if ctx.is_authenticated() {
                             CliError::runtime(
-                                "crawl_error",
+                                CliRuntimeErrorKind::CrawlError,
                                 anyhow::anyhow!("authenticated crawl failed"),
                             )
                         } else {
-                            CliError::runtime("crawl_error", other)
+                            CliError::runtime(CliRuntimeErrorKind::CrawlError, other)
                         }
                     }
                 }
@@ -1809,12 +1815,12 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
         }
         Command::Map { arguments, .. } => {
             let MapPlan { url, options } = arguments.plan();
-            let ctx =
-                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
+            let ctx = RuntimeContext::new(config)
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?;
             let result = crawl::map(&ctx, &url, options).await.map_err(|e| {
                 match e.downcast::<FetchError>() {
                     Ok(fetch_err) => CliError::from_fetch(fetch_err),
-                    Err(other) => CliError::runtime("map_error", other),
+                    Err(other) => CliError::runtime(CliRuntimeErrorKind::MapError, other),
                 }
             })?;
             if json {
@@ -1871,11 +1877,12 @@ fn prepare_extract(
         None => read_bounded_stdin(read_limit)?,
         Some(p) if p == std::path::Path::new("-") => read_bounded_stdin(read_limit)?,
         Some(path) => {
-            let file = std::fs::File::open(path).map_err(|e| CliError::runtime("io_error", e))?;
+            let file = std::fs::File::open(path)
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
             let mut buf = Vec::new();
             file.take(read_limit as u64)
                 .read_to_end(&mut buf)
-                .map_err(|e| CliError::runtime("io_error", e))?;
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
             buf
         }
     };
@@ -2010,7 +2017,9 @@ fn finish_extract(
                     block_reason: None,
                     exit_code: 5,
                 },
-                fetch::OfflineExtractError::Extract(e) => CliError::runtime("extract_error", e),
+                fetch::OfflineExtractError::Extract(e) => {
+                    CliError::runtime(CliRuntimeErrorKind::ExtractError, e)
+                }
             });
         }
     };
@@ -2069,10 +2078,10 @@ fn finish_extract(
             ui_gates: &doc.ui_gates,
         };
         let encoded = serde_json::to_string(&payload)
-            .map_err(|e| CliError::runtime("serialization_error", e))?;
+            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
         if let Some(ref path) = output {
             write_file_atomic(path, format!("{encoded}\n").as_bytes())
-                .map_err(|e| CliError::runtime("io_error", e))?;
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
         } else {
             println!("{encoded}");
         }
@@ -2138,7 +2147,7 @@ fn finish_extract(
         }
         if let Some(ref path) = output {
             write_file_atomic(path, doc.content.as_bytes())
-                .map_err(|e| CliError::runtime("io_error", e))?;
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
         } else {
             if *pipes_page {
                 if let Some(line) = cut_line(
@@ -2225,7 +2234,7 @@ fn emit_stats_query(
     json: bool,
 ) -> Result<ExitCode, CliError> {
     let report = pleb::stats::query_stats(state_dir, query)
-        .map_err(|e| CliError::runtime("stats_error", e))?;
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::StatsError, e))?;
     if json {
         print_json(&report)?;
     } else {
@@ -2277,7 +2286,7 @@ fn run_sync_stats(
                 };
                 let outcome =
                     pleb::stats::reset_stats(state_dir, validated_before.as_deref(), failures_only)
-                        .map_err(|e| CliError::runtime("stats_error", e))?;
+                        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::StatsError, e))?;
                 if json {
                     print_json(&outcome)?;
                 } else if !quiet {
@@ -2326,7 +2335,7 @@ fn run_sync_stats(
                 }
                 let effective = match failure_log {
                     Some(mode) => pleb::stats::set_failure_log_mode(state_dir, mode)
-                        .map_err(|e| CliError::runtime("stats_error", e))?,
+                        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::StatsError, e))?,
                     None => pleb::stats::resolve_stats_config(state_dir),
                 };
                 if json {

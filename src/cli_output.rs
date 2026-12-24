@@ -14,6 +14,7 @@ use pleb::fetch::{self, BatchItemResult, FetchError, FetchOptions};
 use pleb::policy::ResourcePolicy;
 use pleb::schema::{contract_catalog, SchemaOperation};
 use pleb::search::SearchProviderStatus;
+use pleb::surface::CliRuntimeErrorKind;
 use pleb::transport::{cdp, cef};
 use serde::Serialize;
 
@@ -62,10 +63,10 @@ impl CliError {
         }
     }
 
-    pub(crate) fn runtime(kind: &'static str, err: impl std::fmt::Display) -> Self {
+    pub(crate) fn runtime(kind: CliRuntimeErrorKind, err: impl std::fmt::Display) -> Self {
         Self {
             message: err.to_string(),
-            kind,
+            kind: kind.as_str(),
             hint: None,
             block_reason: None,
             exit_code: 1,
@@ -187,26 +188,26 @@ pub(crate) fn write_contract_catalog(
     operation: SchemaOperation,
 ) -> Result<(), CliError> {
     serde_json::to_writer_pretty(&mut writer, &contract_catalog(operation))
-        .map_err(|err| CliError::runtime("io_error", err))?;
+        .map_err(|err| CliError::runtime(CliRuntimeErrorKind::IoError, err))?;
     writer
         .write_all(b"\n")
         .and_then(|()| writer.flush())
-        .map_err(|err| CliError::runtime("io_error", err))
+        .map_err(|err| CliError::runtime(CliRuntimeErrorKind::IoError, err))
 }
 
 /// Reports a failed stdout write, unless the reader just stopped early.
 pub(crate) fn stdout_result(written: std::io::Result<()>) -> Result<(), CliError> {
     match written {
         Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => {
-            Err(CliError::runtime("io_error", err))
+            Err(CliError::runtime(CliRuntimeErrorKind::IoError, err))
         }
         _ => Ok(()),
     }
 }
 
 pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
-    let encoded =
-        serde_json::to_string(value).map_err(|e| CliError::runtime("serialization_error", e))?;
+    let encoded = serde_json::to_string(value)
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
     println!("{encoded}");
     Ok(())
 }
@@ -291,7 +292,7 @@ pub(crate) fn read_bounded_stdin(read_limit: usize) -> Result<Vec<u8>, CliError>
         .lock()
         .take(read_limit as u64)
         .read_to_end(&mut buf)
-        .map_err(|e| CliError::runtime("io_error", e))?;
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
     Ok(buf)
 }
 
@@ -331,7 +332,7 @@ pub(crate) fn read_bounded_batch_stdin() -> Result<Vec<String>, CliError> {
     std::io::stdin()
         .take(MAX_BATCH_STDIN_BYTES as u64 + 1)
         .read_to_end(&mut raw)
-        .map_err(|e| CliError::runtime("io_error", e))?;
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
     if raw.len() > MAX_BATCH_STDIN_BYTES {
         return Err(CliError::invalid_input(format!(
             "batch stdin exceeds {MAX_BATCH_STDIN_BYTES} byte limit"
@@ -352,7 +353,7 @@ pub(crate) fn read_bounded_auth_batch_stdin() -> Result<Vec<String>, CliError> {
     std::io::stdin()
         .take(MAX_AUTH_BATCH_BYTES as u64 + 1)
         .read_to_end(&mut raw)
-        .map_err(|e| CliError::runtime("io_error", e))?;
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
     if raw.len() > MAX_AUTH_BATCH_BYTES {
         return Err(CliError::invalid_input(format!(
             "authenticated batch stdin exceeds {MAX_AUTH_BATCH_BYTES} byte limit"
@@ -427,7 +428,7 @@ pub(crate) fn preflight_authenticated_context(
     }
 
     RuntimeContext::new_authenticated(config, jar, output_dir)
-        .map_err(|e| CliError::runtime("context_error", e))
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))
 }
 
 pub(crate) fn batch_jsonl_stdout() -> std::io::Result<impl Write> {
@@ -681,7 +682,7 @@ pub(crate) fn batch_jsonl_io_error(error: std::io::Error) -> Result<ExitCode, Cl
     if error.kind() == std::io::ErrorKind::BrokenPipe {
         Ok(ExitCode::SUCCESS)
     } else {
-        Err(CliError::runtime("io_error", error))
+        Err(CliError::runtime(CliRuntimeErrorKind::IoError, error))
     }
 }
 
@@ -692,9 +693,9 @@ pub(crate) fn write_cli_output_file(
 ) -> Result<(), CliError> {
     if private_atomic {
         pleb::context::write_private_file_atomic(path, bytes)
-            .map_err(|e| CliError::runtime("io_error", e))
+            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))
     } else {
-        std::fs::write(path, bytes).map_err(|e| CliError::runtime("io_error", e))
+        std::fs::write(path, bytes).map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))
     }
 }
 

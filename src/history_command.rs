@@ -13,7 +13,7 @@ use pleb::history::{
     self, CustodyLevel, HistoryConfigUpdate, HistoryPayload, HistoryPromoteOutput,
     HistoryQueryFilter, DEFAULT_LIST_LIMIT,
 };
-use pleb::surface::Sha256Digest;
+use pleb::surface::{CliRuntimeErrorKind, Sha256Digest};
 use serde::Serialize;
 
 use crate::evidence_command::SyncDispatch;
@@ -159,7 +159,7 @@ pub fn try_run_sync(
         HistoryAction::Show { id } => match history::show_history(state_dir, &id) {
             Ok(Some(out)) => emit_history(json, false, &out, history::format_history_show),
             Ok(None) => Err(CliError::runtime(
-                "not_found",
+                CliRuntimeErrorKind::NotFound,
                 format!("history entry not found: {id}"),
             )),
             Err(err) => Err(CliError::invalid_input(err.to_string())),
@@ -233,12 +233,12 @@ pub fn try_run_sync(
             };
             match history::prune_history_before(state_dir, cutoff_ms) {
                 Ok(outcome) => emit_history(json, quiet, &outcome, history::format_prune_outcome),
-                Err(err) => Err(CliError::runtime("runtime_error", err)),
+                Err(err) => Err(CliError::runtime(CliRuntimeErrorKind::RuntimeError, err)),
             }
         }
         HistoryAction::Clear { all } => match history::clear_history(state_dir, all) {
             Ok(outcome) => emit_history(json, quiet, &outcome, history::format_clear_outcome),
-            Err(err) => Err(CliError::runtime("runtime_error", err)),
+            Err(err) => Err(CliError::runtime(CliRuntimeErrorKind::RuntimeError, err)),
         },
         HistoryAction::Config {
             mode,
@@ -314,7 +314,12 @@ pub async fn run_async(
 
     let shown = history::show_history(&config.state_dir, &id)
         .map_err(|err| CliError::invalid_input(err.to_string()))?
-        .ok_or_else(|| CliError::runtime("not_found", format!("history entry not found: {id}")))?;
+        .ok_or_else(|| {
+            CliError::runtime(
+                CliRuntimeErrorKind::NotFound,
+                format!("history entry not found: {id}"),
+            )
+        })?;
 
     let rec = &shown.record;
     if rec.custody == CustodyLevel::OriginOnly {
@@ -380,7 +385,8 @@ pub async fn run_async(
         None
     };
 
-    let ctx = RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
+    let ctx = RuntimeContext::new(config)
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?;
     let captured = evidence::ops::capture_public_snapshot(
         &ctx,
         &collection,
@@ -434,8 +440,8 @@ pub async fn run_async(
 
 fn emit_jsonl(records: &[history::HistoryRecord]) -> Result<ExitCode, CliError> {
     for rec in records {
-        let encoded =
-            serde_json::to_string(rec).map_err(|e| CliError::runtime("serialization_error", e))?;
+        let encoded = serde_json::to_string(rec)
+            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
         println!("{encoded}");
     }
     Ok(ExitCode::SUCCESS)

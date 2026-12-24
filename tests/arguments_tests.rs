@@ -90,27 +90,39 @@ fn projection_cases(formats: &[&str]) -> Vec<Vec<(&'static str, Option<Value>)>>
         .chain([None, Some(Value::Null)]);
     for format in formats {
         for focus in [None, Some(Value::Null), Some(json!("rate limits"))] {
-            for sections in [
+            for find in [
                 None,
                 Some(Value::Null),
                 Some(json!([])),
-                Some(json!(["Intro"])),
-                Some(json!(["Intro", "Usage"])),
+                Some(json!(["rate limits"])),
             ] {
-                for outline in [
+                for sections in [
                     None,
                     Some(Value::Null),
-                    Some(json!(false)),
-                    Some(json!(true)),
+                    Some(json!([])),
+                    Some(json!(["Intro"])),
+                    Some(json!(["Intro", "Usage"])),
                 ] {
-                    for offset in [None, Some(Value::Null), Some(json!(0)), Some(json!(1))] {
-                        cases.push(vec![
-                            ("format", format.clone()),
-                            ("focus", focus.clone()),
-                            ("sections", sections.clone()),
-                            ("outline", outline.clone()),
-                            ("offset", offset.clone()),
-                        ]);
+                    for outline in [
+                        None,
+                        Some(Value::Null),
+                        Some(json!(false)),
+                        Some(json!(true)),
+                    ] {
+                        for metadata_only in [None, Some(json!(false)), Some(json!(true))] {
+                            for offset in [None, Some(Value::Null), Some(json!(0)), Some(json!(1))]
+                            {
+                                cases.push(vec![
+                                    ("format", format.clone()),
+                                    ("focus", focus.clone()),
+                                    ("find", find.clone()),
+                                    ("sections", sections.clone()),
+                                    ("outline", outline.clone()),
+                                    ("metadata_only", metadata_only.clone()),
+                                    ("offset", offset.clone()),
+                                ]);
+                            }
+                        }
                     }
                 }
             }
@@ -119,8 +131,9 @@ fn projection_cases(formats: &[&str]) -> Vec<Vec<(&'static str, Option<Value>)>>
     cases
 }
 
-/// Gate 3, projection family: `format` × `focus` × `sections` × `outline` × `offset` on a
-/// single fetch, an offline extraction, and a `requests` item under a shared `format`.
+/// Gate 3, projection family: `format` × `focus` × `find` × `sections` × `outline` ×
+/// `metadata_only` × `offset` on a single fetch, an offline extraction, and a `requests`
+/// item under a shared `format`.
 #[test]
 fn projection_schema_agrees_with_validation() {
     let fetch: Vec<_> = projection_cases(&["markdown", "html", "text"])
@@ -170,7 +183,7 @@ fn projection_schema_agrees_with_validation() {
         .collect();
     assert_eq!(
         fetch.len() + extract.len() + requests.len(),
-        5 * 240 + 3 * 5 * 240 + 4 * 60
+        5 * 2880 + 3 * 5 * 2880 + 4 * 720
     );
     let mut problems = Vec::new();
     let fetch_schema = &contract_catalog(SchemaOperation::Fetch)["mcp_input"];

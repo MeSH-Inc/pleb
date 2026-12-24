@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use pleb::fetch;
 use pleb::search::SearchOnboardingState;
 use pleb::setup;
+use pleb::surface::CliRuntimeErrorKind;
 use pleb::transport::cef::{self, RendererProbe};
 use serde::Serialize;
 
@@ -33,7 +34,7 @@ fn resolve_home_dir() -> Result<PathBuf, CliError> {
     let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
     home.map(PathBuf::from).ok_or_else(|| {
         CliError::runtime(
-            "skill_error",
+            CliRuntimeErrorKind::SkillError,
             "cannot determine home directory (HOME is unset); pass --dir <PATH>",
         )
     })
@@ -266,18 +267,19 @@ pub(crate) fn install_bundled_skill_targets(
                         }
                     }
                     return Err(CliError::runtime(
-                        "skill_error",
+                        CliRuntimeErrorKind::SkillError,
                         format!(
                             "refusing to overwrite symlink at {}; pass --force to replace",
                             dest.display()
                         ),
                     ));
                 }
-                std::fs::remove_file(&dest).map_err(|e| CliError::runtime("skill_error", e))?;
+                std::fs::remove_file(&dest)
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SkillError, e))?;
             }
             Ok(meta) if !meta.is_dir() => {
                 return Err(CliError::runtime(
-                    "skill_error",
+                    CliRuntimeErrorKind::SkillError,
                     format!(
                         "skill target exists and is not a directory: {}",
                         dest.display()
@@ -286,17 +288,18 @@ pub(crate) fn install_bundled_skill_targets(
             }
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(CliError::runtime("skill_error", err)),
+            Err(err) => return Err(CliError::runtime(CliRuntimeErrorKind::SkillError, err)),
         }
 
-        std::fs::create_dir_all(&dest).map_err(|e| CliError::runtime("skill_error", e))?;
+        std::fs::create_dir_all(&dest)
+            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SkillError, e))?;
 
         let mut was_managed_upgrade = false;
         match std::fs::symlink_metadata(&skill_path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 if !force {
                     return Err(CliError::runtime(
-                        "skill_error",
+                        CliRuntimeErrorKind::SkillError,
                         format!(
                             "refusing to overwrite symlink {}; pass --force to replace",
                             skill_path.display()
@@ -304,11 +307,11 @@ pub(crate) fn install_bundled_skill_targets(
                     ));
                 }
                 std::fs::remove_file(&skill_path)
-                    .map_err(|e| CliError::runtime("skill_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SkillError, e))?;
             }
             Ok(meta) if !meta.is_file() => {
                 return Err(CliError::runtime(
-                    "skill_error",
+                    CliRuntimeErrorKind::SkillError,
                     format!(
                         "refusing to overwrite non-file path {}",
                         skill_path.display()
@@ -317,10 +320,10 @@ pub(crate) fn install_bundled_skill_targets(
             }
             Ok(_) => {
                 let existing = read_skill_text(&skill_path, MAX_SKILL_BYTES)
-                    .map_err(|e| CliError::runtime("skill_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SkillError, e))?;
                 if existing == BUNDLED_SKILL_MD {
                     write_managed_skill_checksum_hex(&dest, &bundled_digest)
-                        .map_err(|e| CliError::runtime("skill_error", e))?;
+                        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SkillError, e))?;
                     entries.push(SkillInstallEntry {
                         path: skill_path.display().to_string(),
                         status: "up_to_date",
@@ -332,7 +335,7 @@ pub(crate) fn install_bundled_skill_targets(
                     was_managed_upgrade = true;
                 } else if !force {
                     return Err(CliError::runtime(
-                        "skill_error",
+                        CliRuntimeErrorKind::SkillError,
                         format!(
                             "refusing to overwrite modified {}; pass --force to overwrite",
                             skill_path.display()
@@ -341,13 +344,13 @@ pub(crate) fn install_bundled_skill_targets(
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(CliError::runtime("skill_error", err)),
+            Err(err) => return Err(CliError::runtime(CliRuntimeErrorKind::SkillError, err)),
         }
 
         write_skill_file_atomic(&skill_path, BUNDLED_SKILL_MD)
-            .map_err(|e| CliError::runtime("skill_error", e))?;
+            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SkillError, e))?;
         write_managed_skill_checksum_hex(&dest, &bundled_digest)
-            .map_err(|e| CliError::runtime("skill_error", e))?;
+            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SkillError, e))?;
         entries.push(SkillInstallEntry {
             path: skill_path.display().to_string(),
             status: if was_managed_upgrade {

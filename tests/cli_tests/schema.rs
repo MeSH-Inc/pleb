@@ -56,6 +56,37 @@ fn fetch_schema_accepts_wire_limit_and_interrupted_errors() {
         schema_accepts(schema, schema, &interrupted),
         "{interrupted}"
     );
+    let stats_error = json!({"kind": "stats_error", "error": "stats failed", "exit_code": 1});
+    assert!(
+        schema_accepts(schema, schema, &stats_error),
+        "{stats_error}"
+    );
+    for kind in pleb::surface::CliRuntimeErrorKind::ERROR_KINDS {
+        let envelope = json!({"kind": kind, "error": "runtime failure", "exit_code": 1});
+        assert!(schema_accepts(schema, schema, &envelope), "{envelope}");
+    }
+}
+
+#[test]
+fn status_schema_accepts_every_credential_source_variant() {
+    let catalog = success(
+        pleb(UNWRITABLE)
+            .args(["schema", "status"])
+            .output()
+            .unwrap(),
+    );
+    let root = &catalog["outputs"]["cli_json"];
+    let source_schema = &root["$defs"]["CredentialSource"];
+    for source in pleb::auth::CredentialSource::ALL {
+        let serialized = serde_json::to_value(source).unwrap();
+        assert!(
+            schema_accepts(root, source_schema, &serialized),
+            "CredentialSource schema rejected {serialized}: {source_schema}"
+        );
+    }
+    let enum_values = source_schema["enum"].as_array().unwrap();
+    assert_eq!(enum_values.len(), pleb::auth::CredentialSource::ALL.len());
+    assert!(enum_values.contains(&json!("bundle")));
 }
 
 #[test]

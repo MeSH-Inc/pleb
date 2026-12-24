@@ -87,6 +87,50 @@ impl CallerSurface {
     }
 }
 
+macro_rules! cli_runtime_error_kinds {
+    ($($variant:ident => $kind:literal,)+) => {
+        /// Typed error kind for CLI and wire runtime errors outside `FetchError` and `EvidenceError`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum CliRuntimeErrorKind {
+            $($variant,)+
+        }
+
+        impl CliRuntimeErrorKind {
+            pub const ERROR_KINDS: &'static [&'static str] = &[$($kind),+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $kind,)+
+                }
+            }
+        }
+    };
+}
+
+cli_runtime_error_kinds! {
+    AuthError => "auth_error",
+    ContextError => "context_error",
+    CrawlError => "crawl_error",
+    DaemonError => "daemon_error",
+    DialogUnavailable => "dialog_unavailable",
+    ExtractError => "extract_error",
+    HookError => "hook_error",
+    Interrupted => "interrupted",
+    IoError => "io_error",
+    MapError => "map_error",
+    McpError => "mcp_error",
+    NotFound => "not_found",
+    RuntimeError => "runtime_error",
+    SearchError => "search_error",
+    SerializationError => "serialization_error",
+    SessionError => "session_error",
+    SetupError => "setup_error",
+    SkillError => "skill_error",
+    StatsError => "stats_error",
+    StatusError => "status_error",
+    WireLimit => "wire_limit",
+}
+
 /// Parses one boolean flag value from the shared `PLEB_*` vocabulary: `1`, `true`, `yes`,
 /// or `on` enable; `0`, `false`, `no`, `off`, or empty disable (trimmed, ASCII
 /// case-insensitive). Returns `None` for anything else.

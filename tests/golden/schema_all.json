@@ -52,6 +52,7 @@
                 "session_error",
                 "setup_error",
                 "skill_error",
+                "stats_error",
                 "status_error",
                 "timeout",
                 "transport",
@@ -185,6 +186,7 @@
                 "session_error",
                 "setup_error",
                 "skill_error",
+                "stats_error",
                 "status_error",
                 "timeout",
                 "transport",
@@ -266,6 +268,7 @@
                 "session_error",
                 "setup_error",
                 "skill_error",
+                "stats_error",
                 "status_error",
                 "timeout",
                 "transport",
@@ -5215,6 +5218,170 @@
           {
             "if": {
               "properties": {
+                "find": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "find"
+              ]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "focus": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "pattern": "\\S"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "focus"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "outline": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "const": true
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "outline"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "sections": {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "sections"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "offset": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "minimum": 1
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "offset"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "metadata_only": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "const": true
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "metadata_only"
+                    ]
+                  }
+                ]
+              },
+              "properties": {
+                "format": {
+                  "enum": [
+                    "markdown",
+                    "text"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
                 "outline": {
                   "allOf": [
                     {
@@ -6443,6 +6610,170 @@
           {
             "if": {
               "properties": {
+                "find": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "maxItems": 0,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "find"
+              ]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "focus": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "pattern": "\\S"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "focus"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "outline": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "const": true
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "outline"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "sections": {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "sections"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "offset": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "minimum": 1
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "offset"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "metadata_only": {
+                        "allOf": [
+                          {
+                            "not": {
+                              "anyOf": [
+                                {
+                                  "type": "null"
+                                },
+                                {
+                                  "maxItems": 0,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "const": true
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "metadata_only"
+                    ]
+                  }
+                ]
+              },
+              "properties": {
+                "format": {
+                  "enum": [
+                    "markdown",
+                    "text"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
                 "outline": {
                   "allOf": [
                     {
@@ -6680,10 +7011,37 @@
                 "requests": {
                   "items": {
                     "not": {
-                      "properties": {
-                        "focus": {
-                          "allOf": [
-                            {
+                      "anyOf": [
+                        {
+                          "properties": {
+                            "focus": {
+                              "allOf": [
+                                {
+                                  "not": {
+                                    "anyOf": [
+                                      {
+                                        "type": "null"
+                                      },
+                                      {
+                                        "maxItems": 0,
+                                        "type": "array"
+                                      }
+                                    ]
+                                  }
+                                },
+                                {
+                                  "pattern": "\\S"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "focus"
+                          ]
+                        },
+                        {
+                          "properties": {
+                            "find": {
                               "not": {
                                 "anyOf": [
                                   {
@@ -6695,15 +7053,12 @@
                                   }
                                 ]
                               }
-                            },
-                            {
-                              "pattern": "\\S"
                             }
+                          },
+                          "required": [
+                            "find"
                           ]
                         }
-                      },
-                      "required": [
-                        "focus"
                       ]
                     }
                   }
@@ -7674,6 +8029,170 @@
                 {
                   "if": {
                     "properties": {
+                      "find": {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "maxItems": 0,
+                              "type": "array"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "find"
+                    ]
+                  },
+                  "then": {
+                    "not": {
+                      "anyOf": [
+                        {
+                          "properties": {
+                            "focus": {
+                              "allOf": [
+                                {
+                                  "not": {
+                                    "anyOf": [
+                                      {
+                                        "type": "null"
+                                      },
+                                      {
+                                        "maxItems": 0,
+                                        "type": "array"
+                                      }
+                                    ]
+                                  }
+                                },
+                                {
+                                  "pattern": "\\S"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "focus"
+                          ]
+                        },
+                        {
+                          "properties": {
+                            "outline": {
+                              "allOf": [
+                                {
+                                  "not": {
+                                    "anyOf": [
+                                      {
+                                        "type": "null"
+                                      },
+                                      {
+                                        "maxItems": 0,
+                                        "type": "array"
+                                      }
+                                    ]
+                                  }
+                                },
+                                {
+                                  "const": true
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "outline"
+                          ]
+                        },
+                        {
+                          "properties": {
+                            "sections": {
+                              "not": {
+                                "anyOf": [
+                                  {
+                                    "type": "null"
+                                  },
+                                  {
+                                    "maxItems": 0,
+                                    "type": "array"
+                                  }
+                                ]
+                              }
+                            }
+                          },
+                          "required": [
+                            "sections"
+                          ]
+                        },
+                        {
+                          "properties": {
+                            "offset": {
+                              "allOf": [
+                                {
+                                  "not": {
+                                    "anyOf": [
+                                      {
+                                        "type": "null"
+                                      },
+                                      {
+                                        "maxItems": 0,
+                                        "type": "array"
+                                      }
+                                    ]
+                                  }
+                                },
+                                {
+                                  "minimum": 1
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "offset"
+                          ]
+                        },
+                        {
+                          "properties": {
+                            "metadata_only": {
+                              "allOf": [
+                                {
+                                  "not": {
+                                    "anyOf": [
+                                      {
+                                        "type": "null"
+                                      },
+                                      {
+                                        "maxItems": 0,
+                                        "type": "array"
+                                      }
+                                    ]
+                                  }
+                                },
+                                {
+                                  "const": true
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "metadata_only"
+                          ]
+                        }
+                      ]
+                    },
+                    "properties": {
+                      "format": {
+                        "enum": [
+                          "markdown",
+                          "text"
+                        ]
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
                       "outline": {
                         "allOf": [
                           {
@@ -8089,6 +8608,7 @@
                     "session_error",
                     "setup_error",
                     "skill_error",
+                    "stats_error",
                     "status_error",
                     "timeout",
                     "transport",
@@ -9010,6 +9530,7 @@
                     "session_error",
                     "setup_error",
                     "skill_error",
+                    "stats_error",
                     "status_error",
                     "timeout",
                     "transport",
@@ -10252,6 +10773,7 @@
                     "session_error",
                     "setup_error",
                     "skill_error",
+                    "stats_error",
                     "status_error",
                     "timeout",
                     "transport",
@@ -11579,6 +12101,7 @@
                     "session_error",
                     "setup_error",
                     "skill_error",
+                    "stats_error",
                     "status_error",
                     "timeout",
                     "transport",
@@ -12299,6 +12822,7 @@
                     "session_error",
                     "setup_error",
                     "skill_error",
+                    "stats_error",
                     "status_error",
                     "timeout",
                     "transport",
@@ -13047,9 +13571,11 @@
             "CredentialSource": {
               "enum": [
                 "environment",
+                "bundle",
                 "keychain",
                 "file"
-              ]
+              ],
+              "type": "string"
             },
             "DaemonStatus": {
               "properties": {
@@ -13568,9 +14094,11 @@
             "CredentialSource": {
               "enum": [
                 "environment",
+                "bundle",
                 "keychain",
                 "file"
-              ]
+              ],
+              "type": "string"
             },
             "DaemonStatus": {
               "properties": {
@@ -14063,9 +14591,11 @@
             "CredentialSource": {
               "enum": [
                 "environment",
+                "bundle",
                 "keychain",
                 "file"
-              ]
+              ],
+              "type": "string"
             },
             "DaemonStatus": {
               "properties": {

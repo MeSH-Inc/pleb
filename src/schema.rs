@@ -327,7 +327,10 @@ fn canonical_input(operation: SchemaOperation) -> Value {
                 }),
                 json!({
                     "if": when("format", json!({"const": "html"})),
-                    "then": {"properties": {"requests": {"items": {"not": when("focus", json!({"pattern": r"\S"}))}}}}
+                    "then": {"properties": {"requests": {"items": {"not": {"anyOf": [
+                        when("focus", json!({"pattern": r"\S"})),
+                        given("find")
+                    ]}}}}}
                 }),
                 json!({
                     "if": when("render", json!({"const": "cronet"})),
@@ -470,19 +473,28 @@ fn nonblank_string() -> Value {
 
 fn projection_constraints() -> Vec<Value> {
     let focus = when("focus", json!({"pattern": r"\S"}));
+    let find = given("find");
     let section = given("sections");
     let outline = when("outline", json!({"const": true}));
     let offset = when("offset", json!({"minimum": 1}));
+    let metadata_only = when("metadata_only", json!({"const": true}));
     vec![
         json!({
             "if": when("sections", json!({"minItems": 2})),
             "then": {"not": offset}
         }),
         json!({
-            "if": focus,
+            "if": focus.clone(),
             "then": {
                 "properties": {"format": {"enum": ["markdown", "text"]}},
-                "not": {"anyOf": [outline, section, offset]}
+                "not": {"anyOf": [outline.clone(), section.clone(), offset.clone()]}
+            }
+        }),
+        json!({
+            "if": find,
+            "then": {
+                "properties": {"format": {"enum": ["markdown", "text"]}},
+                "not": {"anyOf": [focus, outline.clone(), section.clone(), offset.clone(), metadata_only]}
             }
         }),
         json!({
@@ -545,28 +557,8 @@ fn output_definitions_for(operation: SchemaOperation) -> Value {
     let error_kinds = crate::fetch::FetchError::ERROR_KINDS
         .iter()
         .chain(crate::evidence::EvidenceError::ERROR_KINDS)
+        .chain(crate::surface::CliRuntimeErrorKind::ERROR_KINDS)
         .copied()
-        .chain([
-            "auth_error",
-            "context_error",
-            "crawl_error",
-            "daemon_error",
-            "dialog_unavailable",
-            "extract_error",
-            "hook_error",
-            "interrupted",
-            "io_error",
-            "map_error",
-            "mcp_error",
-            "runtime_error",
-            "search_error",
-            "serialization_error",
-            "session_error",
-            "setup_error",
-            "skill_error",
-            "status_error",
-            "wire_limit",
-        ])
         .collect::<std::collections::BTreeSet<_>>();
     let error_required = json!({
         "error": string, "kind": {"type": "string", "enum": error_kinds},
@@ -1183,7 +1175,7 @@ fn output_definitions_for(operation: SchemaOperation) -> Value {
         );
         definitions.insert(
             "CredentialSource".into(),
-            json!({"enum": ["environment", "keychain", "file"]}),
+            evidence_output_schema::<crate::auth::CredentialSource>(),
         );
         definitions.insert(
             "SkillStatusEntry".into(),

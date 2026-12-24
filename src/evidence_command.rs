@@ -12,6 +12,7 @@ use pleb::evidence::ops::{
 };
 use pleb::evidence::search::{search_evidence_collection, MatchOutcome};
 use pleb::evidence::{EvidenceError, McpAccess};
+use pleb::surface::CliRuntimeErrorKind;
 use serde::Serialize;
 
 use crate::cli_output::{eprintln_terminal_line, format_terminal_stdout, println_terminal};
@@ -354,7 +355,7 @@ async fn run_async_evidence(
                 use_daemon: true,
                 ..config
             })
-            .map_err(|error| CliError::runtime("runtime_error", error))?;
+            .map_err(|error| CliError::runtime(CliRuntimeErrorKind::RuntimeError, error))?;
             let result = capture_public_snapshot(
                 &context,
                 &args.collection,

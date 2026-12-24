@@ -8,6 +8,7 @@ use pleb::auth::{self, CredentialProvider, CredentialSource, SecretString};
 use pleb::cli::AuthAction;
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::search::{self, SearchProviderStatus};
+use pleb::surface::CliRuntimeErrorKind;
 use serde::Serialize;
 
 use crate::cli_output::{print_json, CliError};
@@ -42,11 +43,11 @@ pub(crate) fn run_sync_auth(
             };
             let source =
                 auth::set_credential(&config.state_dir, provider, secret.as_str(), storage)
-                    .map_err(|e| CliError::runtime("auth_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
             drop(secret);
             if provider.is_search_provider() {
                 search::clear_provider_cooldown(&config.state_dir, provider)
-                    .map_err(|e| CliError::runtime("auth_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
             }
             if json {
                 print_json(&serde_json::json!({
@@ -65,13 +66,13 @@ pub(crate) fn run_sync_auth(
         }
         AuthAction::Remove { provider, storage } => {
             let removed = auth::remove_credential(&config.state_dir, provider, storage)
-                .map_err(|e| CliError::runtime("auth_error", e))?;
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
             if provider.is_search_provider() {
                 search::clear_provider_cooldown(&config.state_dir, provider)
-                    .map_err(|e| CliError::runtime("auth_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
             }
             let environment_override = auth::environment_override(provider)
-                .map_err(|e| CliError::runtime("auth_error", e))?;
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
             let env_var_still_set = environment_override.is_some();
             if let Some(variable) = environment_override {
                 eprintln!(
@@ -112,7 +113,7 @@ pub(crate) fn run_sync_auth(
                 value: &'a str,
             }
             let exported = auth::export_credential_bundle(&config.state_dir, &include)
-                .map_err(|e| CliError::runtime("auth_error", e))?;
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
             let providers: Vec<&str> = exported.providers.iter().map(|p| p.as_str()).collect();
             if json {
                 print_json(&ExportBundleJson {
@@ -139,7 +140,7 @@ pub(crate) fn run_sync_auth(
         } => {
             let report =
                 auth::import_search_env_credentials(&config.state_dir, storage, force, dry_run)
-                    .map_err(|e| CliError::runtime("auth_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
             if !dry_run {
                 for entry in &report.imported {
                     if let Some(provider) = CredentialProvider::from_name(entry.provider) {
@@ -175,10 +176,10 @@ pub(crate) fn run_sync_auth(
         }
         AuthAction::Status { signing } => {
             let all_creds = auth::resolve_all_provider_results(&config.state_dir)
-                .map_err(|e| CliError::runtime("auth_error", e))?;
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
             let search_providers =
                 search::search_provider_statuses_from_results(&config.state_dir, &all_creds)
-                    .map_err(|e| CliError::runtime("auth_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
             let agent_identity =
                 auth::agent_identity_status_from_results(&all_creds, signing.no_web_bot_auth);
             let cdp_access = auth::cdp_access_status_from_results(&all_creds);
@@ -200,13 +201,13 @@ pub(crate) fn run_sync_auth(
             force,
         } => {
             let res = auth::init_web_bot_auth(&config.state_dir, &agent, storage, force)
-                .map_err(|e| CliError::runtime("auth_error", e))?;
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
             for provider in [
                 CredentialProvider::WebBotAuthJwk,
                 CredentialProvider::WebBotAuthAgent,
             ] {
                 if let Some(variable) = auth::environment_override(provider)
-                    .map_err(|e| CliError::runtime("auth_error", e))?
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?
                 {
                     eprintln!(
                         "warning: {variable} supplies {} and will take precedence over the stored credential",
@@ -229,7 +230,7 @@ pub(crate) fn run_sync_auth(
                 );
                 println!("  Publish this JSON at {}:", res.directory_url);
                 let pretty = serde_json::to_string_pretty(&res.directory_json)
-                    .map_err(|e| CliError::runtime("serialization_error", e))?;
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
                 println!("{pretty}");
             }
             Ok(ExitCode::SUCCESS)
@@ -286,7 +287,7 @@ fn read_secret_from_stdin(provider: CredentialProvider) -> Result<SecretString, 
     let mut limited = std::io::stdin().take((MAX_SECRET_INPUT_BYTES + 1) as u64);
     if let Err(err) = limited.read_to_end(&mut buf) {
         auth::zeroize_bytes(&mut buf);
-        return Err(CliError::runtime("io_error", err));
+        return Err(CliError::runtime(CliRuntimeErrorKind::IoError, err));
     }
     validate_secret_input(provider, &mut buf)
 }
@@ -343,13 +344,13 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
         .write(true)
         .custom_flags(libc::O_NOCTTY)
         .open("/dev/tty")
-        .map_err(|e| CliError::runtime("io_error", e))?;
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
     let fd = tty.as_raw_fd();
 
     let mut orig_termios: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(fd, &mut orig_termios) } != 0 {
         return Err(CliError::runtime(
-            "io_error",
+            CliRuntimeErrorKind::IoError,
             std::io::Error::last_os_error(),
         ));
     }
@@ -366,7 +367,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
     let mut prev_sigint: libc::sigaction = unsafe { std::mem::zeroed() };
     if unsafe { libc::sigaction(libc::SIGINT, &sa, &mut prev_sigint) } != 0 {
         return Err(CliError::runtime(
-            "io_error",
+            CliRuntimeErrorKind::IoError,
             std::io::Error::last_os_error(),
         ));
     }
@@ -377,7 +378,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
         unsafe {
             libc::sigaction(libc::SIGINT, &prev_sigint, std::ptr::null_mut());
         }
-        return Err(CliError::runtime("io_error", err));
+        return Err(CliError::runtime(CliRuntimeErrorKind::IoError, err));
     }
 
     let mut noecho = orig_termios;
@@ -388,7 +389,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
             libc::sigaction(libc::SIGINT, &prev_sigint, std::ptr::null_mut());
             libc::sigaction(libc::SIGTERM, &prev_sigterm, std::ptr::null_mut());
         }
-        return Err(CliError::runtime("io_error", err));
+        return Err(CliError::runtime(CliRuntimeErrorKind::IoError, err));
     }
 
     let guard = EchoGuard {
@@ -412,7 +413,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
                 drop(guard);
                 return Err(CliError {
                     message: "interrupted".to_string(),
-                    kind: "interrupted",
+                    kind: CliRuntimeErrorKind::Interrupted.as_str(),
                     hint: None,
                     block_reason: None,
                     exit_code: 130,
@@ -420,7 +421,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
             }
             auth::zeroize_bytes(&mut buf);
             drop(guard);
-            return Err(CliError::runtime("io_error", err));
+            return Err(CliError::runtime(CliRuntimeErrorKind::IoError, err));
         }
         if n == 0 || byte == b'\n' {
             break;
@@ -436,7 +437,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
         auth::zeroize_bytes(&mut buf);
         return Err(CliError {
             message: "interrupted".to_string(),
-            kind: "interrupted",
+            kind: CliRuntimeErrorKind::Interrupted.as_str(),
             hint: None,
             block_reason: None,
             exit_code: 130,
@@ -474,7 +475,7 @@ fn dialog_unavailable(reason: impl std::fmt::Display) -> CliError {
         message: format!(
             "no secure dialog is available ({reason}); the user must run the same command without --dialog in their own terminal, or set {ASKPASS_ENV} to a program that prompts for the key"
         ),
-        kind: "dialog_unavailable",
+        kind: CliRuntimeErrorKind::DialogUnavailable.as_str(),
         hint: Some(
             "Ask the user to run `pleb auth setup --providers <names>` in their own terminal. Never ask for the key in chat or build a command containing it. In containers and cloud sandboxes, set PLEB_CREDENTIALS from `pleb auth export` on a machine that has the keys.",
         ),
@@ -651,7 +652,8 @@ pub(crate) async fn run_auth_setup(
 ) -> Result<ExitCode, CliError> {
     let state_dir = config.state_dir.clone();
     if options.decline {
-        search::decline_search_keys(&state_dir).map_err(|e| CliError::runtime("auth_error", e))?;
+        search::decline_search_keys(&state_dir)
+            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
         if json {
             print_json(&serde_json::json!({ "declined": true }))?;
         } else {
@@ -681,8 +683,9 @@ pub(crate) async fn run_auth_setup(
         options.providers.is_empty() || options.providers.contains(provider)
     };
     let configured = auth::resolve_credentials(&state_dir, CredentialProvider::SEARCH_PROVIDERS)
-        .map_err(|e| CliError::runtime("auth_error", e))?;
-    let ctx = RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+    let ctx = RuntimeContext::new(config)
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?;
     eprintln!(
         "Search provider setup. Without any key, pleb searches DuckDuckGo. Keys are read without echo; press Enter to skip a provider."
     );
@@ -739,10 +742,10 @@ pub(crate) async fn run_auth_setup(
             secret.as_str(),
             auth::CredentialStorage::Auto,
         )
-        .map_err(|e| CliError::runtime("auth_error", e))?;
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
         drop(secret);
         search::clear_provider_cooldown(&state_dir, provider)
-            .map_err(|e| CliError::runtime("auth_error", e))?;
+            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
         stored.push(provider.as_str());
         eprintln!(
             "  Stored ({}). Verifying with one query...",
@@ -778,7 +781,7 @@ pub(crate) async fn run_auth_setup(
         Ok(ExitCode::SUCCESS)
     } else {
         Err(CliError::runtime(
-            "auth_error",
+            CliRuntimeErrorKind::AuthError,
             format!("verification failed for: {}", failed.join(", ")),
         ))
     }
@@ -872,7 +875,7 @@ pub(crate) async fn run_auth_budget(
             ));
         }
         let entry = search::declare_user_budgets(&state_dir, provider.as_str(), &declarations)
-            .map_err(|e| CliError::runtime("auth_error", e))?;
+            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
         if json {
             print_json(&serde_json::json!({
                 "provider": provider.as_str(),
@@ -889,12 +892,13 @@ pub(crate) async fn run_auth_budget(
 
     if let Some(policy) = request.policy {
         search::set_saved_policy(&state_dir, policy)
-            .map_err(|e| CliError::runtime("auth_error", e))?;
+            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
     }
     let policy = search::saved_policy(&state_dir);
-    let ctx = RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
+    let ctx = RuntimeContext::new(config)
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?;
     let resolved = auth::resolve_credentials(&state_dir, CredentialProvider::SEARCH_PROVIDERS)
-        .map_err(|e| CliError::runtime("auth_error", e))?;
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
     search::refresh_stale_budgets_for_resolved(
         &ctx,
         &search::UsageEndpoints::default(),
@@ -903,7 +907,7 @@ pub(crate) async fn run_auth_budget(
     )
     .await;
     let statuses = search::search_provider_statuses_from_resolved(&state_dir, &resolved)
-        .map_err(|e| CliError::runtime("auth_error", e))?;
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
     let budgets: BTreeMap<String, Option<search::BudgetStatus>> = statuses
         .into_iter()
         .filter(|(name, status)| {

@@ -723,7 +723,9 @@ pub(super) fn format_mcp_batch_with_envelope(
         *item = BatchItemResult::Failure(BatchItemFailure {
             url: fetch::failure_url(&success.url),
             ok: false,
-            kind: "wire_limit".into(),
+            kind: crate::surface::CliRuntimeErrorKind::WireLimit
+                .as_str()
+                .into(),
             exit_code: 1,
             error: "final redirect URL exceeded MCP wire envelope budget".into(),
             block_reason: None,

@@ -245,13 +245,17 @@ pub struct CdpAccessStatus {
     pub status_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialSource {
     Environment,
     Bundle,
     Keychain,
     File,
+}
+
+impl CredentialSource {
+    pub const ALL: [Self; 4] = [Self::Environment, Self::Bundle, Self::Keychain, Self::File];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
