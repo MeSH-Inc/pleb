@@ -32,6 +32,8 @@ pub enum SchemaOperation {
     Map,
     Status,
     Evidence,
+    /// CLI-only opt-in acquisition history contracts (not exposed as an MCP tool)
+    History,
 }
 
 impl SchemaOperation {
@@ -82,6 +84,10 @@ pub fn contract_catalog(operation: SchemaOperation) -> Value {
                 .map(|operation| (operation.name(), operation_entry(operation, &definitions)))
                 .collect(),
         );
+    } else if operation == SchemaOperation::History {
+        catalog["operation"] = json!("history");
+        catalog["cli_only"] = json!(true);
+        catalog["outputs"] = Value::Object(history_cli_output_schemas());
     } else {
         catalog["operation"] = json!(operation.name());
         let Value::Object(entry) = operation_entry(operation, &definitions) else {
@@ -90,6 +96,58 @@ pub fn contract_catalog(operation: SchemaOperation) -> Value {
         catalog.as_object_mut().unwrap().extend(entry);
     }
     catalog
+}
+
+fn history_cli_output_schemas() -> Map<String, Value> {
+    fn gen<T: JsonSchema>() -> Value {
+        let generator = SchemaSettings::draft2020_12()
+            .with(|s| s.contract = Contract::Serialize)
+            .into_generator();
+        serde_json::to_value(generator.into_root_schema_for::<T>())
+            .expect("history schema serializes")
+    }
+    let mut map = Map::new();
+    map.insert(
+        "cli_config_json".into(),
+        gen::<crate::history::EffectiveHistoryConfig>(),
+    );
+    map.insert(
+        "cli_list_json".into(),
+        gen::<crate::history::HistoryListOutput>(),
+    );
+    map.insert(
+        "cli_search_json".into(),
+        gen::<crate::history::HistorySearchOutput>(),
+    );
+    map.insert(
+        "cli_show_json".into(),
+        gen::<crate::history::HistoryShowOutput>(),
+    );
+    map.insert(
+        "cli_timeline_json".into(),
+        gen::<crate::history::HistoryTimelineOutput>(),
+    );
+    map.insert(
+        "cli_promote_json".into(),
+        gen::<crate::history::HistoryPromoteOutput>(),
+    );
+    map.insert(
+        "cli_delete_json".into(),
+        gen::<crate::history::DeleteOutcome>(),
+    );
+    map.insert(
+        "cli_prune_json".into(),
+        gen::<crate::history::PruneOutcome>(),
+    );
+    map.insert(
+        "cli_clear_json".into(),
+        gen::<crate::history::ClearOutcome>(),
+    );
+    map.insert(
+        "cli_jsonl_item".into(),
+        gen::<crate::history::HistoryRecord>(),
+    );
+    map
 }
 
 fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
@@ -139,7 +197,7 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
                 ("cli_delete_json", reference("DeleteOutput")),
             ],
         ),
-        All => unreachable!("all is a catalog selector"),
+        All | History => unreachable!("all and history are handled outside MCP operations"),
     };
     let structured = match operation {
         Fetch => json!({"oneOf": [reference("McpFetch"), reference("McpFetchBatch")]}),
@@ -155,7 +213,7 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
             reference("McpEvidenceOutline"),reference("McpEvidenceSearch"), reference("McpEvidenceDiff"),
             reference("McpEvidenceList"), reference("McpEvidenceDelete"),
         ]}),
-        All => unreachable!("all is a catalog selector"),
+        All | History => unreachable!("all and history are handled outside MCP operations"),
     };
     outputs.insert(
         "mcp_structured".into(),
@@ -425,7 +483,7 @@ fn typed_input(operation: SchemaOperation) -> &'static Value {
                 "type": "object",
                 "properties": {}
             }),
-            All => unreachable!("all is a catalog selector"),
+            All | History => unreachable!("all and history are handled outside MCP operations"),
         })
     })[operation_index(operation)]
 }

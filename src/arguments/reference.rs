@@ -63,23 +63,24 @@ impl ReferenceTable {
 
 /// Renders `table` as a Markdown table ending in a newline.
 pub fn reference_table(table: ReferenceTable) -> String {
+    let history = catalog_input_schema::<crate::cli::HistoryCommandLine>();
     match table {
         ReferenceTable::Fetch => operation_table::<FetchArguments, FetchToolArguments>(
             table,
-            &[catalog_input_schema::<FetchCommandLine>()],
+            &[catalog_input_schema::<FetchCommandLine>(), history],
         ),
         ReferenceTable::Extract => operation_table::<ExtractArguments, ExtractToolArguments>(
             table,
             &[catalog_input_schema::<ExtractCommandLine>()],
         ),
         ReferenceTable::Search => {
-            operation_table::<SearchArguments, SearchToolArguments>(table, &[])
+            operation_table::<SearchArguments, SearchToolArguments>(table, &[history])
         }
         ReferenceTable::Crawl => operation_table::<CrawlArguments, CrawlToolArguments>(
             table,
-            &[catalog_input_schema::<StorageStateArguments>()],
+            &[catalog_input_schema::<StorageStateArguments>(), history],
         ),
-        ReferenceTable::Map => operation_table::<MapArguments, MapToolArguments>(table, &[]),
+        ReferenceTable::Map => operation_table::<MapArguments, MapToolArguments>(table, &[history]),
         ReferenceTable::Network => {
             flag_table::<NetworkArguments>(&network_command().get_arguments().collect::<Vec<_>>())
         }

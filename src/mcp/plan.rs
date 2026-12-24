@@ -128,7 +128,9 @@ pub fn plan_tool_call_for_profile(
             Crawl => ToolCall::Crawl(parse_group::<CrawlArguments>(arguments)?.plan()),
             Map => ToolCall::Map(parse_group::<MapArguments>(arguments)?.plan()),
             Status => ToolCall::Status,
-            All | Evidence => unreachable!("evidence is planned before the shared rules"),
+            All | Evidence | History => {
+                unreachable!("evidence is planned before shared rules; history is CLI-only")
+            }
         };
         Ok(call)
     };

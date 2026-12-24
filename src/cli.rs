@@ -415,8 +415,21 @@ impl Command {
             | Self::Doctor { network, .. }
             | Self::Daemon {
                 action: DaemonAction::Run { network },
+            }
+            | Self::History {
+                action: Some(HistoryAction::Promote { network, .. }),
             } => Some(network),
             _ => None,
+        }
+    }
+
+    pub fn no_history(&self) -> bool {
+        match self {
+            Self::Fetch { history, .. }
+            | Self::Search { history, .. }
+            | Self::Crawl { history, .. }
+            | Self::Map { history, .. } => history.no_history,
+            _ => false,
         }
     }
 }
@@ -446,6 +459,8 @@ pub enum Command {
         #[command(flatten)]
         arguments: FetchArguments,
         #[command(flatten)]
+        history: HistoryCommandLine,
+        #[command(flatten)]
         network: NetworkArguments,
     },
     /// Extract clean Markdown, text, or HTML offline from stdin or a local file
@@ -459,6 +474,8 @@ pub enum Command {
     Search {
         #[command(flatten)]
         arguments: SearchArguments,
+        #[command(flatten)]
+        history: HistoryCommandLine,
         #[command(flatten)]
         network: NetworkArguments,
     },
@@ -474,12 +491,16 @@ pub enum Command {
         #[command(flatten)]
         storage: StorageStateArguments,
         #[command(flatten)]
+        history: HistoryCommandLine,
+        #[command(flatten)]
         network: NetworkArguments,
     },
     /// Discover URLs on a website via sitemap.xml and bounded HTML traversal
     Map {
         #[command(flatten)]
         arguments: MapArguments,
+        #[command(flatten)]
+        history: HistoryCommandLine,
         #[command(flatten)]
         network: NetworkArguments,
     },
@@ -505,6 +526,11 @@ pub enum Command {
         live: bool,
         #[command(flatten)]
         network: NetworkArguments,
+    },
+    /// Inspect, search, export, promote, and manage opt-in local acquisition history (`off` by default)
+    History {
+        #[command(subcommand)]
+        action: Option<HistoryAction>,
     },
     /// Show local usage ledger stats (search credits, fetch efficiency, errors, and disk footprint)
     Stats {
@@ -692,6 +718,14 @@ fn parse_media_type(value: &str) -> Result<String, String> {
         Some((ty, subtype)) if token(ty) && token(subtype) => Ok(value.to_ascii_lowercase()),
         _ => Err("expected a media type such as application/pdf without parameters".into()),
     }
+}
+
+/// Command-line-only opt-out flag for local history recording (never exposed in MCP schemas).
+#[derive(clap::Args, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryCommandLine {
+    /// Suppress local opt-in acquisition history recording for this invocation.
+    #[arg(long, hide_short_help = true)]
+    pub no_history: bool,
 }
 
 /// Command-line-only arguments of `pleb fetch`.
@@ -994,8 +1028,189 @@ pub enum DaemonAction {
 
 #[derive(Subcommand)]
 pub enum SessionAction {
-    /// Stop daemon and clear caches, artifacts, failure log, and site/search state (preserves credentials, budgets, usage rollups, stats config, and site-rules.json)
-    Clear,
+    /// Stop daemon and clear caches, artifacts, failure log, and site/search state (preserves credentials, budgets, usage rollups, stats config, opt-in history, and site-rules.json)
+    Clear {
+        /// Also clear opt-in acquisition history segments (preserves history config and HMAC key)
+        #[arg(long)]
+        include_history: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum HistoryExportFormat {
+    /// Inert Markdown bibliography with explicit untrusted-content framing
+    #[default]
+    Md,
+    /// Streaming JSON Lines (`HistoryRecord` per line)
+    Jsonl,
+}
+
+#[derive(Subcommand)]
+pub enum HistoryAction {
+    /// List recorded acquisitions in reverse chronological order (default when bare `pleb history` is run)
+    List {
+        /// Time window (`today`, `<N>h`, `<N>d`, `month`, `all`, `YYYY-MM`, `YYYY-MM-DD`)
+        #[arg(long, value_name = "WINDOW")]
+        since: Option<String>,
+        /// Filter to one operation kind
+        #[arg(long, value_enum)]
+        op: Option<crate::history::HistoryOp>,
+        /// Filter to entries touching a domain (exact or subdomain match)
+        #[arg(long, value_name = "HOST")]
+        domain: Option<String>,
+        /// Filter by caller surface (`cli` or `mcp`)
+        #[arg(long, value_name = "SURFACE", value_parser = parse_surface_argument)]
+        surface: Option<crate::surface::CallerSurface>,
+        /// Filter by MCP client name (case-insensitive)
+        #[arg(long, value_name = "NAME")]
+        client: Option<String>,
+        /// Filter by history tag (`PLEB_HISTORY_TAG`)
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+        /// Show only failed acquisitions
+        #[arg(long)]
+        failed: bool,
+        /// Maximum entries to return (default 25, max 500)
+        #[arg(long, short = 'n', default_value_t = crate::history::DEFAULT_LIST_LIMIT)]
+        limit: usize,
+        /// Emit one JSON record per line (conflicts with `--json`)
+        #[arg(long)]
+        jsonl: bool,
+    },
+    /// Offline lexical search across recorded queries, URLs, titles, headings, and snippets (multi-term AND + quoted phrases)
+    Search {
+        /// Search query (supports quoted phrases like `"rate limit" retry`)
+        query: String,
+        /// Time window (`today`, `<N>h`, `<N>d`, `month`, `all`, `YYYY-MM`, `YYYY-MM-DD`)
+        #[arg(long, value_name = "WINDOW")]
+        since: Option<String>,
+        /// Filter to one operation kind
+        #[arg(long, value_enum)]
+        op: Option<crate::history::HistoryOp>,
+        /// Filter to entries touching a domain
+        #[arg(long, value_name = "HOST")]
+        domain: Option<String>,
+        /// Filter by caller surface (`cli` or `mcp`)
+        #[arg(long, value_name = "SURFACE", value_parser = parse_surface_argument)]
+        surface: Option<crate::surface::CallerSurface>,
+        /// Filter by MCP client name
+        #[arg(long, value_name = "NAME")]
+        client: Option<String>,
+        /// Filter by history tag
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+        /// Show only failed acquisitions
+        #[arg(long)]
+        failed: bool,
+        /// Maximum matches to return (default 25, max 500)
+        #[arg(long, short = 'n', default_value_t = crate::history::DEFAULT_LIST_LIMIT)]
+        limit: usize,
+        /// Emit one JSON record per line (conflicts with `--json`)
+        #[arg(long)]
+        jsonl: bool,
+    },
+    /// Inspect one receipt by ID along with linked parent/child/batch records
+    Show {
+        /// History receipt ID (`h_...`)
+        id: String,
+    },
+    /// Show chronological digest and change-observation timeline for one URL
+    Timeline {
+        /// Target HTTP(S) URL
+        url: String,
+        /// Maximum timeline observations to return (default 25, max 500)
+        #[arg(long, short = 'n', default_value_t = crate::history::DEFAULT_LIST_LIMIT)]
+        limit: usize,
+    },
+    /// Promote a recorded fetch/evidence receipt into a durable `pleb evidence` collection via fresh public capture
+    Promote {
+        /// History receipt ID (`h_...`)
+        id: String,
+        /// Target evidence collection name
+        collection: crate::evidence::CollectionName,
+        /// Fail with exit code 8 if the live captured SHA-256 differs from the recorded receipt digest
+        #[arg(long)]
+        require_exact: bool,
+        #[command(flatten)]
+        network: NetworkArguments,
+    },
+    /// Export matching history receipts as inert Markdown or JSONL
+    Export {
+        /// Time window (`today`, `<N>h`, `<N>d`, `month`, `all`, `YYYY-MM`, `YYYY-MM-DD`)
+        #[arg(long, value_name = "WINDOW")]
+        since: Option<String>,
+        /// Filter to one operation kind
+        #[arg(long, value_enum)]
+        op: Option<crate::history::HistoryOp>,
+        /// Filter to entries touching a domain
+        #[arg(long, value_name = "HOST")]
+        domain: Option<String>,
+        /// Filter by history tag
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+        /// Maximum entries to export (default 100, max 500)
+        #[arg(long, short = 'n', default_value_t = 100)]
+        limit: usize,
+        /// Export format (`md` or `jsonl`)
+        #[arg(long, value_enum, default_value_t = HistoryExportFormat::Md)]
+        format: HistoryExportFormat,
+    },
+    /// Surgically delete history receipts by ID or purge structured references to a domain
+    Delete {
+        /// One or more history receipt IDs (`h_...`)
+        #[arg(conflicts_with = "domain")]
+        ids: Vec<String>,
+        /// Purge all receipts and nested references matching this domain (exact or subdomain)
+        #[arg(long, value_name = "HOST", conflicts_with = "ids")]
+        domain: Option<String>,
+    },
+    /// Prune history records strictly older than a cutoff window or date
+    Prune {
+        /// Cutoff window (`<N>h`, `<N>d`, `YYYY-MM`, `YYYY-MM-DD`; defaults to configured `retention_days`)
+        #[arg(long, value_name = "WINDOW")]
+        before: Option<String>,
+    },
+    /// Clear all stored history segments (preserves config and HMAC key unless `--all` is passed)
+    Clear {
+        /// Also reset persisted history configuration and rotate/remove the local HMAC key
+        #[arg(long)]
+        all: bool,
+    },
+    /// View or update opt-in local acquisition history configuration (`off` by default)
+    Config {
+        /// Recording mode (`off` = disabled [default], `metadata` = receipts/digests/titles/queries, `rich` = adds snippets & headings)
+        #[arg(long, value_enum)]
+        mode: Option<crate::history::HistoryMode>,
+        /// Independently toggle recording user-authored queries and selectors (`true`/`false`)
+        #[arg(long, value_parser = parse_flag_argument)]
+        record_queries: Option<bool>,
+        /// Independently toggle recording downloaded snippets and headings (`true`/`false`)
+        #[arg(long, value_parser = parse_flag_argument)]
+        record_excerpts: Option<bool>,
+        /// Allow recording loopback/private-host HTTP(S) targets (`true`/`false`; never relaxes auth/passive-CDP exclusions)
+        #[arg(long, value_parser = parse_flag_argument)]
+        include_local: Option<bool>,
+        /// Rolling UTC retention horizon in days (`1..=3650`, default `90`)
+        #[arg(long, value_name = "DAYS")]
+        retention_days: Option<u32>,
+        /// Maximum aggregate history storage budget in MiB (`1..=512`, default `64`)
+        #[arg(long, value_name = "MIB")]
+        max_mb: Option<u64>,
+        /// Exclude a domain (exact or `*.suffix`) from recording (repeatable)
+        #[arg(long = "exclude-domain", value_name = "HOST")]
+        exclude_domains: Vec<String>,
+        /// Clear all configured `exclude_domains`
+        #[arg(long)]
+        clear_excluded_domains: bool,
+    },
+}
+
+fn parse_surface_argument(value: &str) -> Result<crate::surface::CallerSurface, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "cli" => Ok(crate::surface::CallerSurface::Cli),
+        "mcp" => Ok(crate::surface::CallerSurface::Mcp),
+        _ => Err("expected cli or mcp".to_string()),
+    }
 }
 
 #[derive(Subcommand)]

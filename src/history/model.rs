@@ -813,6 +813,22 @@ pub struct EvidenceCaptureObservation {
     pub redirect_urls: Vec<String>,
 }
 
+/// Output returned by `pleb history promote <ID> <COLLECTION>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryPromoteOutput {
+    pub history_id: String,
+    pub target_url: String,
+    pub collection: String,
+    pub snapshot_id: String,
+    pub citation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_acquired_sha256: Option<String>,
+    pub captured_acquired_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_matched: Option<bool>,
+    pub status: String,
+}
+
 /// Timeline row returned by `pleb history timeline <URL>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TimelineEntry {

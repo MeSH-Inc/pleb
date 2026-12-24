@@ -16,6 +16,7 @@ Commands:
   session   Manage local browser/network session state
   status    Show binary, Cronet, CEF, CDP, agent identity, and search configuration status
   doctor    Run unified setup, credential, transport, skill, and search diagnostics
+  history   Inspect, search, export, promote, and manage opt-in local acquisition history (`off` by default)
   stats     Show local usage ledger stats (search credits, fetch efficiency, errors, and disk footprint)
   skill     Print or install the canonical version-locked pleb agent skill
   mcp       Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, pleb_evidence, and pleb_status
@@ -52,8 +53,18 @@ Usage: pleb schema [OPTIONS] [OPERATION]
 
 Arguments:
   [OPERATION]
+          Possible values:
+          - all
+          - fetch
+          - extract
+          - search
+          - crawl
+          - map
+          - status
+          - evidence
+          - history:  CLI-only opt-in acquisition history contracts (not exposed as an MCP tool)
+          
           [default: all]
-          [possible values: all, fetch, extract, search, crawl, map, status, evidence]
 
 Options:
   -h, --help
@@ -275,6 +286,9 @@ Options:
 
       --wait-for-selector <SELECTOR>
           CSS selector to await
+
+      --no-history
+          Suppress local opt-in acquisition history recording for this invocation
 
   -h, --help
           Print help (see a summary with '-h')
@@ -546,6 +560,9 @@ Options:
       --no-links
           Omit links when reading
 
+      --no-history
+          Suppress local opt-in acquisition history recording for this invocation
+
   -h, --help
           Print help (see a summary with '-h')
 
@@ -715,6 +732,9 @@ Options:
       --cookie-domain <HOST>
           Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`
 
+      --no-history
+          Suppress local opt-in acquisition history recording for this invocation
+
   -h, --help
           Print help (see a summary with '-h')
 
@@ -822,6 +842,9 @@ Options:
           [default: respect]
           [possible values: respect, ignore]
 
+      --no-history
+          Suppress local opt-in acquisition history recording for this invocation
+
   -h, --help
           Print help (see a summary with '-h')
 
@@ -927,7 +950,7 @@ Manage local browser/network session state
 Usage: pleb session [OPTIONS] <COMMAND>
 
 Commands:
-  clear  Stop daemon and clear caches, artifacts, failure log, and site/search state (preserves credentials, budgets, usage rollups, stats config, and site-rules.json)
+  clear  Stop daemon and clear caches, artifacts, failure log, and site/search state (preserves credentials, budgets, usage rollups, stats config, opt-in history, and site-rules.json)
   help   Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1086,6 +1109,43 @@ Network Options:
           
           [env: PLEB_DAEMON_IDLE_SECONDS]
           [default: 300]
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr and `[pleb: ...]` lines on a piped stdout
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb history --help ===
+Inspect, search, export, promote, and manage opt-in local acquisition history (`off` by default)
+
+Usage: pleb history [OPTIONS] [COMMAND]
+
+Commands:
+  list      List recorded acquisitions in reverse chronological order (default when bare `pleb history` is run)
+  search    Offline lexical search across recorded queries, URLs, titles, headings, and snippets (multi-term AND + quoted phrases)
+  show      Inspect one receipt by ID along with linked parent/child/batch records
+  timeline  Show chronological digest and change-observation timeline for one URL
+  promote   Promote a recorded fetch/evidence receipt into a durable `pleb evidence` collection via fresh public capture
+  export    Export matching history receipts as inert Markdown or JSONL
+  delete    Surgically delete history receipts by ID or purge structured references to a domain
+  prune     Prune history records strictly older than a cutoff window or date
+  clear     Clear all stored history segments (preserves config and HMAC key unless `--all` is passed)
+  config    View or update opt-in local acquisition history configuration (`off` by default)
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
 
 Global Options:
       --state-dir <STATE_DIR>
@@ -1394,6 +1454,7 @@ Commands:
   session   Manage local browser/network session state
   status    Show binary, Cronet, CEF, CDP, agent identity, and search configuration status
   doctor    Run unified setup, credential, transport, skill, and search diagnostics
+  history   Inspect, search, export, promote, and manage opt-in local acquisition history (`off` by default)
   stats     Show local usage ledger stats (search credits, fetch efficiency, errors, and disk footprint)
   skill     Print or install the canonical version-locked pleb agent skill
   mcp       Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, pleb_evidence, and pleb_status

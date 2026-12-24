@@ -18,6 +18,7 @@ mod auth_command;
 mod cli_output;
 mod doctor_command;
 mod evidence_command;
+mod history_command;
 mod skill_setup_command;
 mod stdout_target;
 
@@ -251,6 +252,7 @@ fn build_runtime_config(command: &Command, global: &GlobalArguments) -> RuntimeC
             ..RuntimeConfig::default()
         },
     };
+    config.no_history = command.no_history();
     if let Command::Mcp {
         public_only,
         profile,
@@ -281,6 +283,17 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
                 command: Command::Evidence { action: *action },
             })),
         },
+        Command::History { action } => {
+            match history_command::try_run_sync(action, &config, quiet, json) {
+                SyncDispatch::Done(res) => MainDispatch::Done(res),
+                SyncDispatch::Async(action) => MainDispatch::Async(Box::new(Cli {
+                    global: cli.global,
+                    command: Command::History {
+                        action: Some(*action),
+                    },
+                })),
+            }
+        }
         Command::Skill { action } => MainDispatch::Done((|| match action {
             SkillAction::Print => {
                 if json {
@@ -474,6 +487,10 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
     match cli.command {
         Command::Schema { .. } => unreachable!("schema is dispatched before runtime startup"),
         Command::Evidence { action } => evidence_command::run(action, config, json).await,
+        Command::History {
+            action: Some(action),
+        } => history_command::run_async(action, config, quiet, json).await,
+        Command::History { action: None } => unreachable!("bare history dispatches sync"),
         Command::Daemon { action } => match action {
             DaemonAction::Run { .. } => {
                 #[cfg(unix)]
@@ -534,7 +551,7 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
             }
         },
         Command::Session { action } => match action {
-            SessionAction::Clear => {
+            SessionAction::Clear { include_history } => {
                 #[cfg(unix)]
                 {
                     daemon::daemon_stop(&config.state_dir)
@@ -549,16 +566,34 @@ async fn run(cli: Cli, pipes_page: bool) -> Result<ExitCode, CliError> {
                 }
                 clear_state_dir(&config.state_dir)
                     .map_err(|e| CliError::runtime("session_error", e))?;
+                let mut history_cleared = false;
+                let mut history_preserved = false;
+                if include_history {
+                    pleb::history::clear_history(&config.state_dir, false)
+                        .map_err(|e| CliError::runtime("session_error", e))?;
+                    history_cleared = true;
+                } else if pleb::history::has_stored_history(&config.state_dir) {
+                    history_preserved = true;
+                }
                 if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "cleared": true,
-                            "state_dir": config.state_dir.display().to_string(),
-                        })
-                    );
+                    let mut payload = serde_json::json!({
+                        "cleared": true,
+                        "state_dir": config.state_dir.display().to_string(),
+                    });
+                    if history_cleared {
+                        payload["history_cleared"] = serde_json::json!(true);
+                    }
+                    if history_preserved {
+                        payload["history_preserved"] = serde_json::json!(true);
+                    }
+                    println!("{payload}");
                 } else if !quiet {
                     eprintln!("Cleared session state at {}", config.state_dir.display());
+                    if history_cleared {
+                        eprintln!("Cleared opt-in history segments.");
+                    } else if history_preserved {
+                        eprintln!("Preserved opt-in history (pass `--include-history` or run `pleb history clear` to wipe).");
+                    }
                 }
                 Ok(ExitCode::SUCCESS)
             }
