@@ -120,7 +120,27 @@ pub(super) async fn call_fetch(
     };
 
     match fetch::fetch_target(ctx, target, &opts).await {
-        Ok(res) => {
+        Ok(mut res) => {
+            if ctx.config.mcp_profile == crate::context::McpProfile::Core {
+                if let Some(ref find) = res.find_result {
+                    if let (Some(before), Some(after)) = (
+                        find.absence_message_with_raw_hint(true),
+                        find.absence_message_with_raw_hint(false),
+                    ) {
+                        if before != after {
+                            if let Some(rest) = res.content.strip_prefix(before.as_str()) {
+                                res.content = format!("{after}{rest}");
+                                res.content_bytes = res.content.len();
+                            } else if before.starts_with(res.content.as_str()) {
+                                let cut =
+                                    after.floor_char_boundary(res.content.len().min(after.len()));
+                                res.content = after[..cut].to_string();
+                                res.content_bytes = res.content.len();
+                            }
+                        }
+                    }
+                }
+            }
             let next_offset = visible_offset(res.next_offset, res.slice_origin, metadata_only);
             let sections_cue = opts.extract.sections_cue(
                 res.pre_slice_sections.as_ref(),

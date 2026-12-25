@@ -134,6 +134,12 @@ impl FindResult {
 
     /// States which terms have no match, and what that does and does not establish.
     pub(super) fn absence_message(&self) -> Option<String> {
+        self.absence_message_with_raw_hint(true)
+    }
+
+    /// Same as `absence_message`, omitting advice to read raw source when the
+    /// calling surface (e.g. `pleb mcp --profile core`) exposes `scope` without `format="raw"`.
+    pub(crate) fn absence_message_with_raw_hint(&self, allow_raw_format: bool) -> Option<String> {
         let quoted = |term: &FindTerm| format!("\"{}\"", term.query);
         let absent = || self.terms.iter().filter(|term| term.total_matches == 0);
         let is_pattern = |term: &&FindTerm| term.caution == Some(FindCaution::PatternSyntax);
@@ -158,14 +164,22 @@ impl FindResult {
                 .collect(),
         );
         if !elsewhere.is_empty() {
-            let advice = if self.checked_scope == super::ExtractionScope::Full.as_str() {
-                "Check the raw page."
-            } else {
-                "Check the full scope or the raw page."
+            let is_full = self.checked_scope == super::ExtractionScope::Full.as_str();
+            let line = match (is_full, allow_raw_format) {
+                (true, true) => format!(
+                    "The page source does contain {elsewhere} outside that text (hidden, navigation or metadata). Check the raw page."
+                ),
+                (false, true) => format!(
+                    "The page source does contain {elsewhere} outside that text (hidden, navigation or metadata). Check the full scope or the raw page."
+                ),
+                (false, false) => format!(
+                    "The page source does contain {elsewhere} outside that text (hidden, navigation or metadata). Check the full scope."
+                ),
+                (true, false) => format!(
+                    "The page source does contain {elsewhere} outside rendered text (hidden markup, scripts or metadata)."
+                ),
             };
-            lines.push(format!(
-                "The page source does contain {elsewhere} outside that text (hidden, navigation or metadata). {advice}"
-            ));
+            lines.push(line);
         }
         for term in absent().filter(is_pattern) {
             let reading = read_as_pattern(&term.query);
@@ -859,6 +873,32 @@ mod tests {
             let doc = find(SHOP, &[query], None);
             assert_eq!(outcomes(&doc), [(0, true, None)], "{query}");
         }
+
+        // Core-profile wording advises checking `full` scope on clean reads without
+        // referencing an unavailable `raw` format parameter.
+        let clean_find = find(SHOP, &["1849"], None).find_result.unwrap();
+        let clean_core = clean_find.absence_message_with_raw_hint(false).unwrap();
+        assert!(clean_core.contains("Check the full scope."), "{clean_core}");
+        assert!(!clean_core.contains("raw page"), "{clean_core}");
+
+        let full_opts = ExtractOptions {
+            scope: super::super::ExtractionScope::Full,
+            find: FindTerms::new(["1849".to_string()]),
+            ..Default::default()
+        };
+        let url = "https://shop.example.com/kit".parse().unwrap();
+        let full_find = extract_document(SHOP, &url, Some("text/html"), &full_opts)
+            .unwrap()
+            .find_result
+            .unwrap();
+        let full_default = full_find.absence_message_with_raw_hint(true).unwrap();
+        let full_core = full_find.absence_message_with_raw_hint(false).unwrap();
+        assert!(
+            full_default.contains("Check the raw page."),
+            "{full_default}"
+        );
+        assert!(!full_core.contains("Check the raw page"), "{full_core}");
+        assert!(full_core.contains("outside rendered text"), "{full_core}");
     }
 
     #[test]

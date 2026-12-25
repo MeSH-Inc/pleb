@@ -956,4 +956,109 @@ mod meta_refresh_tests {
             "repeated buttons outside tables/grids should still be suppressed"
         );
     }
+
+    #[test]
+    fn clean_scope_preserves_substantial_non_link_sibling_beside_link_dense_toolbar_and_prunes_short_chrome(
+    ) {
+        let base = Url::parse("https://legal.example.com/storage/sla").unwrap();
+        let html = r#"<!doctype html><html><head><title>Storage SLA</title></head><body>
+            <div class="page">
+                <section>
+                    <h1>Storage SLA</h1>
+                    <p>Standard storage provides 99.95% monthly uptime across multi-region locations.</p>
+                </section>
+                <section data-module="version-history">
+                    <div id="module-6"><div class="wrap"><div class="inner">
+                        <div><strong>Previous versions </strong><em>(Last modified December 20, 2026)</em></div>
+                        <div role="toolbar">
+                            <span><a href="/archive/sla-20261014">October 14, 2026</a></span>
+                            <span><a href="/archive/sla-20260401">April 1, 2026</a></span>
+                            <span><a href="/archive/sla-20250304">March 4, 2025</a></span>
+                            <span><a href="/archive/sla-20241118">November 18, 2024</a></span>
+                            <span><a href="/archive/sla-20211119">November 19, 2021</a></span>
+                            <span><a href="/archive/sla-20210624">June 24, 2021</a></span>
+                            <span><a href="/archive/sla-20200109">January 9, 2020</a></span>
+                            <span><a href="/archive/sla-20190819">August 19, 2019</a></span>
+                            <span><a href="/archive/sla-20181011">October 11, 2018</a></span>
+                            <span><a href="/archive/sla-20161020">October 20, 2016</a></span>
+                            <span><a href="/archive/sla-20161004">October 4, 2016</a></span>
+                        </div>
+                    </div></div></div>
+                </section>
+                <div class="short-nav">
+                    <div>Quick links</div>
+                    <div role="toolbar">
+                        <a href="/docs">Docs</a>
+                        <a href="/pricing">Pricing</a>
+                        <a href="/status">Status</a>
+                        <a href="/blog">Blog</a>
+                    </div>
+                </div>
+                <div class="bare-links">
+                    <span>Long navigation header exceeding thirty two bytes here</span>
+                    <a href="/one">Alpha One</a>
+                    <a href="/two">Beta Two</a>
+                    <a href="/three">Gamma Three</a>
+                    <a href="/four">Delta Four</a>
+                    <a href="/five">Epsilon Five</a>
+                    <a href="/six">Zeta Six</a>
+                    <a href="/seven">Eta Seven</a>
+                    <a href="/eight">Theta Eight</a>
+                    <a href="/nine">Iota Nine</a>
+                    <a href="/ten">Kappa Ten</a>
+                    <a href="/eleven">Lambda Eleven</a>
+                </div>
+                <div class="newsletter">
+                    <p>Subscribe to our weekly engineering newsletter for releases and events.</p>
+                    <ul>
+                        <li><a href="/rss">RSS Feed</a></li>
+                        <li><a href="/x">Social X</a></li>
+                        <li><a href="/gh">GitHub Repo</a></li>
+                    </ul>
+                </div>
+            </div>
+        </body></html>"#;
+
+        let doc = crate::extract::extract_document(
+            html,
+            &base,
+            Some("text/html"),
+            &crate::extract::ExtractOptions::default(),
+        )
+        .unwrap();
+        // Substantial non-link metadata sibling survives while its archive link toolbar is pruned.
+        assert!(doc.content.contains("Previous versions"), "{}", doc.content);
+        assert!(
+            doc.content.contains("(Last modified December 20, 2026)"),
+            "{}",
+            doc.content
+        );
+        assert!(
+            !doc.content.contains("October 14, 2026") && !doc.content.contains("April 1, 2026"),
+            "link-dense archive toolbar must still be pruned:\n{}",
+            doc.content
+        );
+        // Inverse 1: short (<32 B) menu label beside a link toolbar stays pruned with its box.
+        assert!(
+            !doc.content.contains("Quick links") && !doc.content.contains("Pricing"),
+            "short nav label and toolbar must stay pruned:\n{}",
+            doc.content
+        );
+        // Inverse 2: bare direct `<a>` chips beside a long label are not separately prunable -> whole box pruned.
+        assert!(
+            !doc.content
+                .contains("Long navigation header exceeding thirty two bytes here")
+                && !doc.content.contains("Alpha One"),
+            "bare link strip beside label must stay pruned:\n{}",
+            doc.content
+        );
+        // Inverse 3: explicit link-chrome class (`newsletter`) still prunes its blurb and links.
+        assert!(
+            !doc.content
+                .contains("Subscribe to our weekly engineering newsletter")
+                && !doc.content.contains("RSS Feed"),
+            "newsletter chrome must stay pruned:\n{}",
+            doc.content
+        );
+    }
 }

@@ -41,6 +41,15 @@ pub(super) async fn spawn_mcp_test_origin() -> String {
                         )
                         .into_bytes()
                     }
+                    "/footer-doc" => {
+                        let body = "<html><head><title>Terms</title><meta name=\"description\" content=\"meta-secret-token\"></head><body><main><h1>Terms</h1><p>Standard service terms apply.</p></main><footer><p>footer-edition-2026</p></footer></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .into_bytes()
+                    }
                     "/diagram-page" => {
                         let body = "<html><head><title>Architecture</title></head><body><main><h1>Architecture</h1><p>System pipeline overview.</p><img src=\"/diagram.png\" width=\"640\" height=\"480\" alt=\"Architecture diagram\"></main></body></html>";
                         format!(
@@ -2921,6 +2930,90 @@ async fn mcp_core_profile_tool_scoping_and_find_budget_support() {
     assert_eq!(
         page_meta(&absent["result"])["find_result"]["certified_absent"],
         true
+    );
+
+    // Core pleb_fetch exposes `scope` and keeps OutsideScope advice aligned with core inputs.
+    let outside_clean = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 141,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {"url": format!("{base}/footer-doc"), "find": "footer-edition-2026"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(outside_clean["result"]["isError"], false, "{outside_clean}");
+    let outside_clean_text = page_text(&outside_clean["result"]);
+    assert!(
+        outside_clean_text.contains("Check the full scope."),
+        "{outside_clean_text}"
+    );
+    assert!(
+        !outside_clean_text.contains("raw page"),
+        "{outside_clean_text}"
+    );
+
+    let full_hit = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 142,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {
+                    "url": format!("{base}/footer-doc"),
+                    "scope": "full",
+                    "find": "footer-edition-2026"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(full_hit["result"]["isError"], false, "{full_hit}");
+    assert_eq!(
+        page_meta(&full_hit["result"])["find_result"]["total_matches"],
+        1
+    );
+    assert!(
+        page_text(&full_hit["result"]).contains("footer-edition-2026"),
+        "{}",
+        page_text(&full_hit["result"])
+    );
+
+    let outside_full = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 143,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {
+                    "url": format!("{base}/footer-doc"),
+                    "scope": "full",
+                    "find": "meta-secret-token"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(outside_full["result"]["isError"], false, "{outside_full}");
+    let outside_full_text = page_text(&outside_full["result"]);
+    assert!(
+        outside_full_text.contains("outside rendered text"),
+        "{outside_full_text}"
+    );
+    assert!(
+        !outside_full_text.contains("Check the raw page"),
+        "{outside_full_text}"
     );
 
     // Core pleb_search validates budget enum cleanly.

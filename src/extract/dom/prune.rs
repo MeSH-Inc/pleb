@@ -2437,6 +2437,91 @@ fn is_link_chrome(el: &Element, compounds: bool) -> bool {
         })
 }
 
+/// Minimum non-link prose bytes required for a sibling block to survive beside a
+/// link-dense child container (short menu titles like "Quick links" or "Resources"
+/// remain below this floor and stay pruned with their box).
+const NON_LINK_SIBLING_MIN_BYTES: usize = 32;
+
+fn is_generic_link_dense(m: &NodeMetrics, min_links: usize, allow_headings: bool) -> bool {
+    !m.has_landmark
+        && (m.heading_count == 0 || allow_headings)
+        && m.code_bytes == 0
+        && m.link_count >= min_links
+        && m.prose_bytes > 0
+        && m.link_text_bytes * 100 > m.prose_bytes * 65
+        && m.link_text_chars <= 32 * m.link_count
+}
+
+/// Returns `true` when a generic wrapper (`div`/`section`) only trips link-density
+/// because of one or more independently prunable link-dense sub-containers sitting
+/// beside substantial non-link prose (such as a version/effective-date notice beside
+/// an archive chip toolbar). Descending prunes the link-dense child(ren) while
+/// preserving the non-link sibling.
+fn has_separable_prose_sibling(
+    mut node: NodeRef<'_>,
+    metrics: &HashMap<NodeId, NodeMetrics>,
+    min_links: usize,
+) -> bool {
+    let branch = loop {
+        let Some(el) = node.value().as_element() else {
+            return false;
+        };
+        if !matches!(el.name(), "div" | "section") || is_link_chrome(el, true) {
+            return false;
+        }
+        let mut child_els = node.child_elements().filter(|child| {
+            metrics
+                .get(&child.id())
+                .is_some_and(|m| m.prose_bytes > 0 || m.link_count > 0)
+        });
+        let Some(first) = child_els.next() else {
+            return false;
+        };
+        if child_els.next().is_none() {
+            let parent_bytes = metrics.get(&node.id()).map_or(0, |m| m.prose_bytes);
+            let first_bytes = metrics.get(&first.id()).map_or(0, |m| m.prose_bytes);
+            if parent_bytes == first_bytes {
+                node = first;
+                continue;
+            }
+        }
+        break node;
+    };
+
+    let mut has_prose_sibling = false;
+    let mut has_prunable_link_child = false;
+    let mut child_prose_sum = 0usize;
+    for child in branch.child_elements() {
+        let Some(cm) = metrics.get(&child.id()) else {
+            continue;
+        };
+        child_prose_sum += cm.prose_bytes;
+        if cm.prose_bytes == 0 && cm.link_count == 0 {
+            continue;
+        }
+        let Some(child_el) = child.value().as_element() else {
+            return false;
+        };
+        if cm.link_count == 0 {
+            if !is_link_chrome(child_el, true) && cm.prose_bytes >= NON_LINK_SIBLING_MIN_BYTES {
+                has_prose_sibling = true;
+            }
+        } else if !matches!(child_el.name(), "html" | "body" | "head" | "header")
+            && child_el.attr("id") != Some("side-menu")
+            && is_generic_link_dense(cm, min_links, false)
+        {
+            has_prunable_link_child = true;
+        } else {
+            return false;
+        }
+    }
+    let branch_prose = metrics.get(&branch.id()).map_or(0, |m| m.prose_bytes);
+    if branch_prose.saturating_sub(child_prose_sum) >= NON_LINK_SIBLING_MIN_BYTES {
+        has_prose_sibling = true;
+    }
+    has_prose_sibling && has_prunable_link_child
+}
+
 fn collect_link_density_prune_ids(
     root: NodeRef<'_>,
     metrics: &HashMap<NodeId, NodeMetrics>,
@@ -2562,13 +2647,11 @@ fn collect_link_density_prune_ids(
         {
             if let Some(m) = metrics.get(&node.id()) {
                 let min_links = if in_header { 2 } else { 3 };
-                if !m.has_landmark
-                    && (m.heading_count == 0 || el.attr("id") == Some("side-menu"))
-                    && m.code_bytes == 0
-                    && m.link_count >= min_links
-                    && m.prose_bytes > 0
-                    && m.link_text_bytes * 100 > m.prose_bytes * 65
-                    && m.link_text_chars <= 32 * m.link_count
+                let is_side_menu = el.attr("id") == Some("side-menu");
+                if is_generic_link_dense(m, min_links, is_side_menu)
+                    && (in_header
+                        || is_side_menu
+                        || !has_separable_prose_sibling(node, metrics, min_links))
                 {
                     out.push(node.id());
                     continue;

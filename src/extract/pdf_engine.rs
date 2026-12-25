@@ -3693,6 +3693,15 @@ fn partition_band(mut spans: Vec<Span>, body_size: f32, page_width: f32, out: &m
         out.push(spans);
         return;
     }
+    // If the whole band already has an uninterrupted vertical column gutter,
+    // split directly so internal table gaps inside one column cannot outvote
+    // the real column gutter in `baseline_gutter`.
+    if let Some(split_x) = find_vertical_column_gutter(&spans, body_size, page_width) {
+        let (left, right) = spans.into_iter().partition(|sp| sp.x1 <= split_x);
+        xy_cut_partition(left, body_size, page_width, 2, out);
+        xy_cut_partition(right, body_size, page_width, 2, out);
+        return;
+    }
     let Some(center) = baseline_gutter(&spans, body_size, page_width) else {
         xy_cut_partition(spans, body_size, page_width, 1, out);
         return;
@@ -3928,6 +3937,7 @@ fn group_region_into_lines(mut spans: Vec<Span>) -> Vec<TextLine> {
         let mut column_starts = vec![band[0].x0];
         let mut prev_x1: Option<f32> = None;
         let mut max_fs = 0.0f32;
+        let mut text_max_fs = 0.0f32;
         let mut bold_chars = 0usize;
         let mut total_chars = 0usize;
 
@@ -3938,6 +3948,9 @@ fn group_region_into_lines(mut spans: Vec<Span>) -> Vec<TextLine> {
                 bold_chars += trimmed_len;
             }
             max_fs = max_fs.max(sp.font_size);
+            if sp.text.chars().any(char::is_alphanumeric) {
+                text_max_fs = text_max_fs.max(sp.font_size);
+            }
 
             if let Some(px1) = prev_x1 {
                 let space_gap = (sp.font_size * 0.16).max(1.2);
@@ -3957,11 +3970,16 @@ fn group_region_into_lines(mut spans: Vec<Span>) -> Vec<TextLine> {
 
         let clean = text.trim().to_string();
         if !clean.is_empty() {
+            let line_fs = if text_max_fs > 0.0 {
+                text_max_fs
+            } else {
+                max_fs
+            };
             lines.push(TextLine {
                 x1: prev_x1.unwrap_or_default(),
                 column_starts,
                 y,
-                font_size: max_fs.max(1.0),
+                font_size: line_fs.max(1.0),
                 is_bold: total_chars > 0 && bold_chars * 2 >= total_chars,
                 text: clean,
             });
@@ -4383,7 +4401,7 @@ fn classify_heading_level(line: &TextLine, body_size: f32) -> Option<usize> {
     if line.y < 48.
         || trimmed.is_empty()
         || trimmed.len() > 100
-        || trimmed.starts_with('#')
+        || trimmed.starts_with(['#', '•', '◦', '▪', '▫', '‣', '⁃'])
         || trimmed.ends_with([',', ';', '.', '-'])
         || trimmed.contains(['≤', '≥', '∑', '∈', '∫'])
     {
@@ -6017,6 +6035,193 @@ mod tests {
                 &[0x80, 0x81, 0x8D, 0x8F, 0x90, 0x9D, 0x99, 0xA0]
             ),
             "€™ "
+        );
+    }
+
+    #[test]
+    fn two_column_page_with_embedded_tables_keeps_column_order_over_internal_table_gap() {
+        // Left column (x = 42..285): Table 2 (3-column internal table with wide cell gap at x~215)
+        // followed by a footnote and Table 3 title.
+        // Right column (x = 315..560): Table 4 (3-column table) followed by prose and bullets.
+        // The uninterrupted central gutter (285..315) must split left/right columns instead of
+        // letting internal table-cell gaps at x~215 outvote it in `baseline_gutter`.
+        let mut spans = Vec::new();
+        let mut push = |x0: f32, x1: f32, y: f32, font_size: f32, is_bold: bool, text: &str| {
+            spans.push(Span {
+                x0,
+                x1,
+                y,
+                font_size,
+                is_bold,
+                text: text.to_string(),
+            });
+        };
+        // Left column: Table 2 title + 12 tabular rows (each creating an internal gap at x=190..240)
+        push(
+            42.,
+            260.,
+            755.,
+            10.,
+            true,
+            "Table 2 Limits for Passenger Automobiles",
+        );
+        push(
+            42.,
+            250.,
+            742.,
+            10.,
+            true,
+            "Acquired After September 27, 2017",
+        );
+        for i in 0..12 {
+            let y = 710. - i as f32 * 14.;
+            push(
+                46.,
+                112.,
+                y,
+                9.,
+                false,
+                &format!("Jan. 1-Dec. 31, {}", 2014 + i),
+            );
+            push(175., 190., y, 9., false, "3");
+            push(242., 272., y, 9., false, &format!("${},600", 8 + i));
+        }
+        push(
+            46.,
+            278.,
+            530.,
+            8.5,
+            false,
+            "* If you take the special depreciation allowance",
+        );
+        push(
+            46.,
+            282.,
+            519.,
+            8.5,
+            false,
+            "placed in service in 2025, the limit is $20,200.",
+        );
+        push(
+            42.,
+            258.,
+            498.,
+            10.,
+            true,
+            "Table 3 Limits for Earlier Automobiles",
+        );
+        for i in 0..5 {
+            let y = 478. - i as f32 * 14.;
+            push(46., 112., y, 9., false, &format!("Prior Period {i}"));
+            push(175., 190., y, 9., false, "4");
+            push(242., 272., y, 9., false, "$1,875");
+        }
+
+        // Right column: Table 4 + Column (i) prose + bullet list
+        push(
+            315.,
+            545.,
+            755.,
+            10.,
+            true,
+            "Table 4 Limits for Trucks and Vans",
+        );
+        for i in 0..6 {
+            let y = 710. - i as f32 * 14.;
+            push(318., 385., y, 9., false, &format!("Truck Row {i}"));
+            push(450., 465., y, 9., false, "4");
+            push(510., 542., y, 9., false, "$1,975");
+        }
+        push(
+            315.,
+            555.,
+            605.,
+            9.,
+            false,
+            "Column (i) Elected section 179 cost.",
+        );
+        push(
+            315.,
+            558.,
+            592.,
+            9.,
+            false,
+            "You cannot elect to expense more than $31,300 of the",
+        );
+        push(
+            315.,
+            552.,
+            579.,
+            9.,
+            false,
+            "cost of any SUVs placed in service during the year.",
+        );
+        push(
+            315.,
+            550.,
+            566.,
+            9.,
+            false,
+            "However, the $31,300 limit does not apply to:",
+        );
+        // Oversized bullet glyph (12 pt) beside 9 pt body text (IRS Antenna House pattern)
+        push(316., 321., 530., 12., false, "•");
+        push(
+            325.,
+            545.,
+            530.,
+            9.,
+            false,
+            "Designed to seat more than nine persons behind the",
+        );
+        push(315., 375., 519., 9., false, "driver's seat;");
+        push(316., 321., 504., 12., false, "•");
+        push(
+            325.,
+            555.,
+            504.,
+            9.,
+            false,
+            "Equipped with a cargo area of at least 6 feet",
+        );
+        push(315., 395., 493., 9., false, "in interior length.");
+        // Genuine bold larger section heading (inverse control for bullet-heading suppression)
+        push(315., 395., 460., 12., true, "Section B");
+        push(
+            315.,
+            552.,
+            446.,
+            9.,
+            false,
+            "Complete lines 30 through 36 for each vehicle.",
+        );
+
+        let (md, _) = format_lines(
+            layout_lines(spans, 612.),
+            612.,
+            true,
+            false,
+            &HashSet::new(),
+            None,
+        );
+        // Entire left column (Table 2, footnote, Table 3) must precede right column (Table 4, Column (i)).
+        let t3_end = md.find("Prior Period 4").unwrap();
+        let t4_start = md.find("Table 4 Limits").unwrap();
+        let footnote = md.find("the limit is $20,200.").unwrap();
+        let bullet1 = md.find("• Designed to seat").unwrap();
+        assert!(
+            footnote < t3_end && t3_end < t4_start && t4_start < bullet1,
+            "left column must finish before right column starts:\n{md}"
+        );
+        // Oversized bullet glyphs must never promote list items to Markdown headings.
+        assert!(
+            !md.contains("# • Designed") && !md.contains("# • Equipped"),
+            "bullet list items must not become headings:\n{md}"
+        );
+        // Inverse control: real larger bold section heading still renders as a heading.
+        assert!(
+            md.contains("### Section B") || md.contains("## Section B"),
+            "real section heading must remain a heading:\n{md}"
         );
     }
 }

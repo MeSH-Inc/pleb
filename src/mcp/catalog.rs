@@ -65,6 +65,7 @@ const CORE_OPERATIONS: [ToolOperation; 3] = [
 
 const CORE_FETCH_PROPERTIES: &[&str] = &[
     "url",
+    "scope",
     "focus",
     "find",
     "outline",

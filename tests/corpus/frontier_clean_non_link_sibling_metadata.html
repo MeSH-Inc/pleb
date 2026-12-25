@@ -1,0 +1,54 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://legal.example.com/storage/sla","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Cloud Storage Service Level Agreement","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["During the Term of the Agreement","SLA Exclusions","The SLA does not apply to any features designated pre-general availability","Previous versions","(Last modified December 20, 2026)"],"forbidden_substrings":["October 14, 2026","April 1, 2026","Quick links","Pricing"],"minimum_output_bytes":220,"maximum_output_bytes":1600},{"name":"clean_find_last_modified","format":"markdown","scope":"clean","find":["Last modified December 20, 2026"],"expected_find":[{"total_matches":1,"certified_absent":false}],"expected_substrings":["Last modified December 20, 2026"]}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Cloud Storage Service Level Agreement</title></head>
+<body>
+<div class="page-shell">
+  <div class="legal-body">
+    <section class="legal-section">
+      <div id="module-1">
+        <h1>Cloud Storage Service Level Agreement</h1>
+        <p>During the Term of the Agreement, the Covered Service will provide a Monthly Uptime Percentage to Customer according to the applicable storage class tier.</p>
+      </div>
+    </section>
+    <section class="legal-section">
+      <div id="module-5">
+        <h2>SLA Exclusions</h2>
+        <p>The SLA does not apply to any features designated pre-general availability, errors caused by factors outside reasonable control, or quotas listed in the Admin Console.</p>
+      </div>
+    </section>
+    <section class="legal-section" data-module="version-history">
+      <div id="module-6">
+        <div class="module-wrap">
+          <div class="module-inner">
+            <div><strong class="heading-inline">Previous versions </strong><em class="meta-date">(Last modified December 20, 2026)</em></div>
+            <div class="chip-bar" role="toolbar">
+              <span><a href="/archive/storage/sla-20261014">October 14, 2026</a></span>
+              <span><a href="/archive/storage/sla-20260401">April 1, 2026</a></span>
+              <span><a href="/archive/storage/sla-20250304">March 4, 2025</a></span>
+              <span><a href="/archive/storage/sla-20241118">November 18, 2024</a></span>
+              <span><a href="/archive/storage/sla-20211119">November 19, 2021</a></span>
+              <span><a href="/archive/storage/sla-20210624">June 24, 2021</a></span>
+              <span><a href="/archive/storage/sla-20200109">January 9, 2020</a></span>
+              <span><a href="/archive/storage/sla-20190819">August 19, 2019</a></span>
+              <span><a href="/archive/storage/sla-20181011">October 11, 2018</a></span>
+              <span><a href="/archive/storage/sla-20161020">October 20, 2016</a></span>
+              <span><a href="/archive/storage/sla-20161004">October 4, 2016</a></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <div class="nav-strip">
+      <div>Quick links</div>
+      <div role="toolbar">
+        <a href="/docs">Docs</a>
+        <a href="/pricing">Pricing</a>
+        <a href="/status">Status</a>
+        <a href="/blog">Blog</a>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>
