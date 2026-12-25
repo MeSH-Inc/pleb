@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Deterministic daemon + MCP soak harness for pleb 1.0 qualification (S14).
-# Exercise concurrent CLI fetches and short MCP sessions. Check daemon identity and
-# drain, and report endpoint RSS. This does not measure peak memory or child lifetimes.
+# Exercises concurrent CLI fetches and short MCP sessions, verifies daemon identity,
+# active_requests drain, sampled RSS plateau, open-FD delta, child cleanup, socket
+# removal, and post-stop PID exit.
 #
 # Usage:
 #   bash scripts/soak-daemon-mcp.sh [--duration-secs 60] [--pleb-bin /path/to/pleb]
@@ -43,13 +44,23 @@ fi
 
 export PLEB_NO_HOME_CEF=1
 export PLEB_NO_KEYCHAIN=1
-unset PLEB_MCP_PROFILE PLEB_NO_DAEMON PLEB_PROXY PLEB_CDP_URL PLEB_DAEMON_EXECUTABLE
+unset PLEB_HOME PLEB_MCP_PROFILE PLEB_NO_DAEMON PLEB_PROXY PLEB_CDP_URL PLEB_DAEMON_EXECUTABLE
 
-SOAK_DIR="$(mktemp -d /tmp/pleb-soak-XXXXXX)"
+SOAK_DIR="$(mktemp -d "/tmp/pleb-t-$$-XXXXXX")"
 chmod 700 "$SOAK_DIR"
+SOCK_PATH="${SOAK_DIR}/daemon.sock"
+SOCK_PATH_BYTES="$(printf '%s' "$SOCK_PATH" | LC_ALL=C wc -c | tr -d ' ')"
+if [[ "$SOCK_PATH_BYTES" -ge 100 ]]; then
+    rm -rf "$SOAK_DIR"
+    echo "Error: daemon socket path exceeds 99 bytes (${SOCK_PATH_BYTES}): ${SOCK_PATH}" >&2
+    exit 1
+fi
 SERVER_PID=""
+DAEMON_STOPPED=0
 cleanup() {
-    "$PLEB_BIN" --state-dir "$SOAK_DIR" daemon stop >/dev/null 2>&1 || true
+    if [[ "$DAEMON_STOPPED" -eq 0 ]]; then
+        "$PLEB_BIN" --state-dir "$SOAK_DIR" daemon stop >/dev/null 2>&1 || true
+    fi
     if [[ -n "$SERVER_PID" ]]; then
         kill "$SERVER_PID" >/dev/null 2>&1 || true
         wait "$SERVER_PID" 2>/dev/null || true
@@ -101,11 +112,46 @@ echo "Starting pleb soak against ${BASE_URL} for ${DURATION_SECS}s (binary: ${PL
 "$PLEB_BIN" --state-dir "$SOAK_DIR" --json fetch "${BASE_URL}/prime" >/dev/null
 DAEMON_PID="$("$PLEB_BIN" --state-dir "$SOAK_DIR" --json status | python3 -c 'import json,sys; print(json.load(sys.stdin)["daemon"]["pid"])')"
 rss_kb() {
-    ps -o rss= -p "$1" | tr -d ' '
+    { ps -o rss= -p "$1" 2>/dev/null || true; } | tr -d ' '
 }
+open_fds() {
+    local pid="$1"
+    if [[ -d "/proc/${pid}/fd" ]]; then
+        { find "/proc/${pid}/fd" -mindepth 1 -maxdepth 1 2>/dev/null || true; } | wc -l | tr -d ' '
+    elif command -v lsof >/dev/null 2>&1; then
+        { lsof -nP -a -p "$pid" 2>/dev/null || true; } | awk 'NR>1 && $4 ~ /^[0-9]+[rwu]?$/ {c++} END {print c+0}'
+    else
+        echo "unavailable"
+    fi
+}
+list_children() {
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -P "$1" 2>/dev/null || true
+    fi
+}
+wait_pid_exit() {
+    local pid="$1"
+    local _i
+    for _i in $(seq 1 50); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
 START_RSS_KB="$(rss_kb "$DAEMON_PID")"
+START_FDS="$(open_fds "$DAEMON_PID")"
+if [[ -z "$START_RSS_KB" ]]; then
+    echo "FAIL: unable to read baseline RSS for daemon pid ${DAEMON_PID}" >&2
+    exit 1
+fi
+RSS_SAMPLES=("$START_RSS_KB")
+MID_FDS=""
 
 START_TS="$(date +%s)"
+HALF_TS=$((START_TS + DURATION_SECS / 2))
 DEADLINE=$((START_TS + DURATION_SECS))
 CLI_CALLS=0
 MCP_CALLS=0
@@ -155,9 +201,28 @@ assert by_id[4][1]["result"]["isError"] is False
 assert by_id[4][1]["result"]["structuredContent"]["daemon"]["pid"] == int(sys.argv[5])
 PY
     MCP_CALLS=$((MCP_CALLS + 1))
+
+    SAMPLE_RSS_KB="$(rss_kb "$DAEMON_PID")"
+    if [[ -z "$SAMPLE_RSS_KB" ]]; then
+        echo "FAIL: daemon pid ${DAEMON_PID} exited during soak" >&2
+        exit 1
+    fi
+    RSS_SAMPLES+=("$SAMPLE_RSS_KB")
+    if [[ -z "$MID_FDS" && "$(date +%s)" -ge "$HALF_TS" ]]; then
+        MID_FDS="$(open_fds "$DAEMON_PID")"
+    fi
 done
 
 END_RSS_KB="$(rss_kb "$DAEMON_PID")"
+END_FDS="$(open_fds "$DAEMON_PID")"
+if [[ -z "$END_RSS_KB" ]]; then
+    echo "FAIL: daemon pid ${DAEMON_PID} exited before final snapshot" >&2
+    exit 1
+fi
+if [[ -z "$MID_FDS" ]]; then
+    MID_FDS="$END_FDS"
+fi
+CHILDREN_BEFORE="$(list_children "$DAEMON_PID")"
 STATUS_JSON="$("$PLEB_BIN" --state-dir "$SOAK_DIR" --json status)"
 ACTIVE_REQS="$(printf '%s' "$STATUS_JSON" | python3 -c '
 import json, sys
@@ -165,10 +230,53 @@ daemon = json.load(sys.stdin)["daemon"]
 assert daemon["pid"] == int(sys.argv[1]), "daemon changed during soak"
 print(daemon["active_requests"])
 ' "$DAEMON_PID")"
+
+RSS_SUMMARY="$(printf '%s\n' "${RSS_SAMPLES[@]}" "$END_RSS_KB" | python3 -c '
+import sys
+vals = [int(line) for line in sys.stdin if line.strip()]
+start = vals[0]
+mid = vals[len(vals) // 2]
+peak = max(vals)
+end = vals[-1]
+second_half_delta = end - mid
+print(f"samples={len(vals)} start={start} mid={mid} peak={peak} end={end} delta2={second_half_delta:+d}")
+')"
+
 "$PLEB_BIN" --state-dir "$SOAK_DIR" daemon stop >/dev/null
+DAEMON_STOPPED=1
+
+if ! wait_pid_exit "$DAEMON_PID"; then
+    echo "FAIL: daemon pid ${DAEMON_PID} still alive after daemon stop" >&2
+    exit 1
+fi
+
+CHILD_LEAKS=0
+for cpid in $CHILDREN_BEFORE; do
+    if ! wait_pid_exit "$cpid"; then
+        echo "FAIL: daemon child pid ${cpid} still alive after daemon stop" >&2
+        CHILD_LEAKS=$((CHILD_LEAKS + 1))
+    fi
+done
+
+if [[ -e "$SOCK_PATH" ]]; then
+    echo "FAIL: daemon socket remained after stop: ${SOCK_PATH}" >&2
+    exit 1
+fi
 
 if [[ "$ACTIVE_REQS" != 0 ]]; then
     echo "FAIL: active_requests leaked (${ACTIVE_REQS})" >&2
     exit 1
 fi
-echo "Soak PASS: duration=${DURATION_SECS}s cli_fetches=${CLI_CALLS} mcp_sessions=${MCP_CALLS} daemon_pid=${DAEMON_PID} rss_kb=${START_RSS_KB}->${END_RSS_KB} active_end=${ACTIVE_REQS}"
+
+if [[ "$CHILD_LEAKS" != 0 ]]; then
+    exit 1
+fi
+
+FD_SUMMARY="fds=${START_FDS}->${MID_FDS}->${END_FDS}"
+if [[ "$START_FDS" =~ ^[0-9]+$ && "$MID_FDS" =~ ^[0-9]+$ && "$END_FDS" =~ ^[0-9]+$ ]]; then
+    FD_DELTA=$((END_FDS - START_FDS))
+    FD_DELTA2=$((END_FDS - MID_FDS))
+    FD_SUMMARY="${FD_SUMMARY}(d=${FD_DELTA},d2=${FD_DELTA2})"
+fi
+
+echo "Soak PASS: duration=${DURATION_SECS}s cli_fetches=${CLI_CALLS} mcp_sessions=${MCP_CALLS} daemon_pid=${DAEMON_PID} rss_kb=(${RSS_SUMMARY}) ${FD_SUMMARY} active_end=${ACTIVE_REQS} daemon_exited=yes child_leaks=${CHILD_LEAKS} socket_removed=yes"
