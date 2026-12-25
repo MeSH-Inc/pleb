@@ -5,6 +5,8 @@ use brotli_decompressor::{
     BrotliResult, BrotliState, HuffmanCode, SliceWrapper, StandardAlloc,
 };
 use flate2::write::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -21,17 +23,22 @@ const MAX_BROTLI_SINGLE_ALLOC_BYTES: usize = 16 * 1024 * 1024 + 4096;
 // an 8 MiB -> 16 MiB resize briefly holds ~24 MiB plus small Huffman/block-tree tables.
 const MAX_BROTLI_TOTAL_LIVE_BYTES: usize = 26 * 1024 * 1024;
 const BROTLI_OUTPUT_SCRATCH_BYTES: usize = 8 * 1024;
+// RFC 9659 §3 caps HTTP `zstd` frame windows at 8 MiB (overriding `ruzstd`'s 128 MiB default).
+const MAX_ZSTD_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ZSTD_FRAMES: usize = 64;
+const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContentEncoding {
     Gzip,
     Deflate,
     Brotli,
+    Zstd,
 }
 
 impl ContentEncoding {
     const fn is_heavy_window(self) -> bool {
-        matches!(self, Self::Brotli)
+        matches!(self, Self::Brotli | Self::Zstd)
     }
 }
 
@@ -81,9 +88,10 @@ impl Write for BoundedVecWriter {
 /// and `Err(BodyReadError::UnsupportedEncoding(_))` for unknown or non-ASCII encodings so
 /// raw compressed bytes are never passed unmodified to downstream extractors.
 ///
-/// Note on `zstd`: intentionally kept fail-closed until a patched `ruzstd >= 0.9.1` (fixing
-/// `RUSTSEC-2026-0344` OOM bomb advisory affecting cached `0.8.3`) is evaluated with strict
-/// pre-allocation `<= 8 MiB` RFC 9659 §3 window enforcement and measured binary-size delta.
+/// Note on `zstd`: decodes unsolicited `Content-Encoding: zstd` via `ruzstd >= 0.9.1` (fixing
+/// `RUSTSEC-2026-0344`) with an explicit RFC 9659 §3 `<= 8 MiB` pre-allocation window cap,
+/// per-block draining, and `MAX_HEAVY_CONTENT_ENCODING_LAYERS = 1`. Negotiated `Accept-Encoding`
+/// stays `gzip, deflate, br` until `1.1.0` per `docs/60-structural-hardening-roadmap.md` §W4b.
 pub(crate) fn parse_content_encodings(
     headers: &HeaderMap,
 ) -> Result<Option<Vec<ContentEncoding>>, BodyReadError> {
@@ -108,9 +116,11 @@ pub(crate) fn parse_content_encodings(
                 ContentEncoding::Deflate
             } else if trimmed.eq_ignore_ascii_case("br") {
                 ContentEncoding::Brotli
+            } else if trimmed.eq_ignore_ascii_case("zstd") {
+                ContentEncoding::Zstd
             } else {
                 return Err(BodyReadError::UnsupportedEncoding(format!(
-                    "unsupported Content-Encoding '{trimmed}' (supported: gzip, deflate, br, identity)"
+                    "unsupported Content-Encoding '{trimmed}' (supported: gzip, deflate, br, zstd, identity)"
                 )));
             };
             if enc.is_heavy_window() {
@@ -389,6 +399,200 @@ impl BrotliStreamDecoder {
     }
 }
 
+fn check_zstd_frame_header_window(input: &[u8]) -> Result<(), BodyReadError> {
+    if input.len() < 5 {
+        return Ok(());
+    }
+    let magic = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+    if magic != ZSTD_MAGIC {
+        return Ok(());
+    }
+    let desc = input[4];
+    let single_segment = ((desc >> 5) & 0x1) != 0;
+    let fcs_flag = desc >> 6;
+    let fcs_len = match (fcs_flag, single_segment) {
+        (0, false) => 0usize,
+        (0, true) => 1,
+        (1, _) => 2,
+        (2, _) => 4,
+        (3, _) => 8,
+        _ => unreachable!(),
+    };
+    let dict_id_len = match desc & 0x3 {
+        0 => 0usize,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        _ => unreachable!(),
+    };
+    let window_size = if single_segment {
+        let fcs_offset = 5 + dict_id_len;
+        if input.len() < fcs_offset + fcs_len {
+            return Ok(());
+        }
+        let mut fcs = 0u64;
+        for (i, &b) in input[fcs_offset..fcs_offset + fcs_len].iter().enumerate() {
+            fcs |= u64::from(b) << (8 * i);
+        }
+        if fcs_len == 2 {
+            fcs = fcs.saturating_add(256);
+        }
+        fcs
+    } else {
+        if input.len() < 6 {
+            return Ok(());
+        }
+        let wd = input[5];
+        let exp = u64::from(wd >> 3);
+        let mantissa = u64::from(wd & 0x7);
+        let window_base = 1u64 << (10 + exp);
+        window_base.saturating_add((window_base / 8).saturating_mul(mantissa))
+    };
+    if window_size > MAX_ZSTD_WINDOW_BYTES {
+        return Err(BodyReadError::Decode(
+            "zstd response stream window size exceeded 8 MiB limit".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+struct ZstdStreamDecoder {
+    pending: Vec<u8>,
+    limit: usize,
+    wire_cap: usize,
+    header_checked: bool,
+}
+
+impl ZstdStreamDecoder {
+    fn new(limit: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            limit,
+            wire_cap: wire_size_cap(limit),
+            header_checked: false,
+        }
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8], limit: usize) -> Result<(), BodyReadError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if chunk.len() > self.wire_cap.saturating_sub(self.pending.len()) {
+            return Err(BodyReadError::TooLarge { limit_bytes: limit });
+        }
+        self.pending.extend_from_slice(chunk);
+        if !self.header_checked && self.pending.len() >= 6 {
+            check_zstd_frame_header_window(&self.pending)?;
+            if self.pending.len() >= 18 {
+                self.header_checked = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Vec<u8>, BodyReadError> {
+        if self.pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Reject oversized windows before touching `FrameDecoder` allocation paths.
+        check_zstd_frame_header_window(&self.pending)?;
+
+        let mut decoder = FrameDecoder::new();
+        decoder.set_max_window_size(MAX_ZSTD_WINDOW_BYTES);
+        let mut writer = BoundedVecWriter::new(self.limit);
+        let mut cursor = io::Cursor::new(self.pending.as_slice());
+        let total_len = self.pending.len() as u64;
+        let mut frames = 0usize;
+
+        while cursor.position() < total_len {
+            frames += 1;
+            if frames > MAX_ZSTD_FRAMES {
+                return Err(BodyReadError::Decode(format!(
+                    "zstd response stream exceeded {MAX_ZSTD_FRAMES} concatenated frames"
+                )));
+            }
+            match decoder.init(&mut cursor) {
+                Ok(()) => {}
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                    length,
+                    ..
+                })) => {
+                    let next_pos = cursor.position().saturating_add(u64::from(length));
+                    if next_pos > total_len {
+                        return Err(BodyReadError::Decode(
+                            "truncated skippable zstd frame".to_string(),
+                        ));
+                    }
+                    cursor.set_position(next_pos);
+                    continue;
+                }
+                Err(FrameDecoderError::WindowSizeTooBig { .. }) => {
+                    return Err(BodyReadError::Decode(
+                        "zstd response stream window size exceeded 8 MiB limit".to_string(),
+                    ));
+                }
+                Err(FrameDecoderError::DictNotProvided { dict_id }) => {
+                    return Err(BodyReadError::Decode(format!(
+                        "zstd response stream requires unsupported dictionary id {dict_id}"
+                    )));
+                }
+                Err(err) => {
+                    return Err(BodyReadError::Decode(format!(
+                        "failed to decode zstd frame header: {err}"
+                    )));
+                }
+            }
+
+            // Decode one block (<= 128 KiB) at a time and drain immediately so `RingBuffer`
+            // never grows beyond `window_size + SLACK` (8 MiB + 256 KiB + 1 B) and bombs abort
+            // on the first block crossing `self.limit`.
+            while !decoder.is_finished() {
+                decoder
+                    .decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBlocks(1))
+                    .map_err(|err| {
+                        BodyReadError::Decode(format!(
+                            "failed to decompress zstd response body: {err}"
+                        ))
+                    })?;
+                if decoder.collect_to_writer(&mut writer).is_err() {
+                    if writer.exceeded {
+                        return Err(BodyReadError::TooLarge {
+                            limit_bytes: self.limit,
+                        });
+                    }
+                    return Err(BodyReadError::Decode(
+                        "failed to drain zstd response body".to_string(),
+                    ));
+                }
+            }
+            if decoder.collect_to_writer(&mut writer).is_err() {
+                if writer.exceeded {
+                    return Err(BodyReadError::TooLarge {
+                        limit_bytes: self.limit,
+                    });
+                }
+                return Err(BodyReadError::Decode(
+                    "failed to finalize zstd response body".to_string(),
+                ));
+            }
+            if let Some(expected) = decoder.get_checksum_from_data() {
+                if decoder.get_calculated_checksum() != Some(expected) {
+                    return Err(BodyReadError::Decode(
+                        "zstd response body checksum mismatch".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(writer.buf)
+    }
+}
+
+fn wire_size_cap(limit: usize) -> usize {
+    limit
+        .saturating_add(limit / 16)
+        .max(limit.saturating_add(64 * 1024))
+}
+
 fn looks_like_zlib_header(b0: u8, b1: u8) -> bool {
     (b0 & 0x0F) == 8 && (b0 >> 4) <= 7 && (((u16::from(b0) << 8) | u16::from(b1)) % 31 == 0)
 }
@@ -399,6 +603,7 @@ enum StreamingDecoder {
     Zlib(ZlibDecoder<BoundedVecWriter>),
     RawDeflate(DeflateDecoder<BoundedVecWriter>),
     Brotli(Box<BrotliStreamDecoder>),
+    Zstd(Box<ZstdStreamDecoder>),
 }
 
 impl StreamingDecoder {
@@ -410,6 +615,7 @@ impl StreamingDecoder {
                 limit,
             },
             ContentEncoding::Brotli => Self::Brotli(Box::new(BrotliStreamDecoder::new(limit))),
+            ContentEncoding::Zstd => Self::Zstd(Box::new(ZstdStreamDecoder::new(limit))),
         }
     }
 
@@ -418,6 +624,9 @@ impl StreamingDecoder {
             return Ok(());
         }
         if let Self::Brotli(d) = self {
+            return d.write_chunk(chunk, limit);
+        }
+        if let Self::Zstd(d) = self {
             return d.write_chunk(chunk, limit);
         }
         if let Self::DeflatePending {
@@ -447,7 +656,7 @@ impl StreamingDecoder {
             Self::Gzip(d) => d.write_all(chunk),
             Self::Zlib(d) => d.write_all(chunk),
             Self::RawDeflate(d) => d.write_all(chunk),
-            Self::DeflatePending { .. } | Self::Brotli(_) => unreachable!(),
+            Self::DeflatePending { .. } | Self::Brotli(_) | Self::Zstd(_) => unreachable!(),
         };
         if let Err(err) = res {
             if self.inner_exceeded() {
@@ -466,7 +675,7 @@ impl StreamingDecoder {
             Self::Zlib(d) => d.get_ref().exceeded,
             Self::RawDeflate(d) => d.get_ref().exceeded,
             Self::Brotli(d) => d.writer.exceeded,
-            Self::DeflatePending { .. } => false,
+            Self::Zstd(_) | Self::DeflatePending { .. } => false,
         }
     }
 
@@ -491,6 +700,7 @@ impl StreamingDecoder {
     fn finish(self) -> Result<Vec<u8>, BodyReadError> {
         match self {
             Self::Brotli(d) => d.finish(),
+            Self::Zstd(d) => d.finish(),
             Self::Gzip(mut d) => {
                 let limit = d.get_ref().limit;
                 Self::finish_stream_decoder(
@@ -601,9 +811,7 @@ pub(crate) async fn read_http1_body_bounded(
     // Stream wire chunks directly through the outermost decoder so decompression bombs abort
     // immediately without buffering the compressed payload or allocating past `limit`.
     let outermost = layers.pop().expect("non-empty encoding layers");
-    let wire_cap = limit
-        .saturating_add(limit / 16)
-        .max(limit.saturating_add(64 * 1024));
+    let wire_cap = wire_size_cap(limit);
     let mut wire_bytes = 0usize;
     let mut decoder = StreamingDecoder::new(outermost, limit);
 
@@ -750,7 +958,7 @@ pub fn fuzz_decode_encoding(data: &[u8]) {
             }
         }
     }
-    for unsupported in ["zstd", "gzip, zstd", "br, zstd"] {
+    for unsupported in ["lzma", "gzip, lzma", "br, compress-x"] {
         let mut headers = HeaderMap::new();
         headers.append(CONTENT_ENCODING, HeaderValue::from_static(unsupported));
         assert!(
@@ -761,7 +969,13 @@ pub fn fuzz_decode_encoding(data: &[u8]) {
             "unsupported encoding {unsupported:?} must fail closed"
         );
     }
-    for too_heavy in ["br, br", "br, gzip, br"] {
+    for too_heavy in [
+        "br, br",
+        "br, gzip, br",
+        "br, zstd",
+        "zstd, br",
+        "zstd, zstd",
+    ] {
         let mut headers = HeaderMap::new();
         headers.append(CONTENT_ENCODING, HeaderValue::from_static(too_heavy));
         assert!(
@@ -785,12 +999,14 @@ pub fn fuzz_decode_encoding(data: &[u8]) {
         "more than {MAX_CONTENT_ENCODING_LAYERS} stacked encoding layers must fail closed"
     );
 
-    // 2. Fuzz raw untrusted bytes through gzip, deflate, brotli, and stacked decoders.
+    // 2. Fuzz raw untrusted bytes through gzip, deflate, brotli, zstd, and stacked decoders.
     fuzz_decode_layers(&[ContentEncoding::Gzip], bounded);
     fuzz_decode_layers(&[ContentEncoding::Deflate], bounded);
     fuzz_decode_layers(&[ContentEncoding::Brotli], bounded);
+    fuzz_decode_layers(&[ContentEncoding::Zstd], bounded);
     fuzz_decode_layers(&[ContentEncoding::Gzip, ContentEncoding::Deflate], bounded);
     fuzz_decode_layers(&[ContentEncoding::Gzip, ContentEncoding::Brotli], bounded);
+    fuzz_decode_layers(&[ContentEncoding::Gzip, ContentEncoding::Zstd], bounded);
 
     // 3. Round-trip and exact limit-minus-one bomb enforcement on a bounded slice of `data`.
     let sample = &bounded[..bounded.len().min(4096)];
@@ -846,6 +1062,63 @@ pub fn fuzz_decode_encoding(data: &[u8]) {
             }
         }
     }
+
+    // 4. Deterministic zstd bomb & oversized-window regression checks inside fuzz harness.
+    let zstd_valid = encode_zstd_raw_frame(sample);
+    let zstd_decoded = decode_streaming_chunked(&zstd_valid, ContentEncoding::Zstd, sample.len())
+        .expect("valid zstd raw frame must round-trip at exact limit");
+    assert_eq!(zstd_decoded.as_slice(), sample);
+    if !sample.is_empty() {
+        let err = decode_streaming_chunked(&zstd_valid, ContentEncoding::Zstd, sample.len() - 1)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BodyReadError::TooLarge { limit_bytes } if limit_bytes == sample.len() - 1
+        ));
+    }
+    let zstd_bomb = encode_zstd_rle_bomb(16, 0x40); // 16 * 128 KiB = 2 MiB from ~70 bytes
+    assert!(matches!(
+        decode_streaming_chunked(&zstd_bomb, ContentEncoding::Zstd, 4096),
+        Err(BodyReadError::TooLarge { limit_bytes: 4096 })
+    ));
+    let zstd_16m_window = encode_zstd_rle_bomb(1, 0x70); // 16 MiB window > 8 MiB RFC 9659 §3 cap
+    assert!(matches!(
+        decode_streaming_chunked(&zstd_16m_window, ContentEncoding::Zstd, 1024 * 1024),
+        Err(BodyReadError::Decode(_))
+    ));
+}
+
+fn encode_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 16);
+    out.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
+    out.push(0x00); // not single-segment, no checksum, no dict, no FCS
+    out.push(0x00); // window descriptor: 1 KiB
+    if payload.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00]); // last=1, raw=0, size=0
+        return out;
+    }
+    let chunks: Vec<&[u8]> = payload.chunks(128 * 1024).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let last = u32::from(idx + 1 == chunks.len());
+        let hdr = ((chunk.len() as u32) << 3) | last; // block_type = 0 (raw)
+        out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+        out.extend_from_slice(chunk);
+    }
+    out
+}
+
+fn encode_zstd_rle_bomb(blocks_128k: usize, window_descriptor: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + blocks_128k * 4);
+    out.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
+    out.push(0x00); // not single-segment, no checksum, no dict, no FCS
+    out.push(window_descriptor);
+    for idx in 0..blocks_128k {
+        let last = u32::from(idx + 1 == blocks_128k);
+        let hdr = ((128u32 * 1024) << 3) | (1 << 1) | last; // block_type = 1 (RLE)
+        out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+        out.push(b'A');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -918,8 +1191,15 @@ mod tests {
             Some(vec![ContentEncoding::Gzip, ContentEncoding::Deflate])
         );
 
+        let mut zstd_enc = HeaderMap::new();
+        zstd_enc.append(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+        assert_eq!(
+            parse_content_encodings(&zstd_enc).unwrap(),
+            Some(vec![ContentEncoding::Zstd])
+        );
+
         let mut unknown = HeaderMap::new();
-        unknown.append(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+        unknown.append(CONTENT_ENCODING, HeaderValue::from_static("lzma"));
         assert!(matches!(
             parse_content_encodings(&unknown),
             Err(BodyReadError::UnsupportedEncoding(_))
@@ -939,12 +1219,21 @@ mod tests {
             Some(vec![ContentEncoding::Gzip, ContentEncoding::Brotli])
         );
 
-        let mut double_br = HeaderMap::new();
-        double_br.append(CONTENT_ENCODING, HeaderValue::from_static("br, br"));
-        assert!(matches!(
-            parse_content_encodings(&double_br),
-            Err(BodyReadError::Decode(_))
-        ));
+        let mut stacked_zstd_ok = HeaderMap::new();
+        stacked_zstd_ok.append(CONTENT_ENCODING, HeaderValue::from_static("gzip, zstd"));
+        assert_eq!(
+            parse_content_encodings(&stacked_zstd_ok).unwrap(),
+            Some(vec![ContentEncoding::Gzip, ContentEncoding::Zstd])
+        );
+
+        for heavy_stack in ["br, br", "br, zstd", "zstd, br", "zstd, zstd"] {
+            let mut stacked_heavy = HeaderMap::new();
+            stacked_heavy.append(CONTENT_ENCODING, HeaderValue::from_static(heavy_stack));
+            assert!(matches!(
+                parse_content_encodings(&stacked_heavy),
+                Err(BodyReadError::Decode(_))
+            ));
+        }
 
         let mut too_deep = HeaderMap::new();
         too_deep.append(
@@ -1059,5 +1348,128 @@ mod tests {
             matches!(cap_err, BodyReadError::Decode(msg) if msg.contains("memory limit")),
             "expected allocator ceiling rejection"
         );
+    }
+
+    #[test]
+    fn decodes_zstd_streaming_and_enforces_8mib_window_bomb_dict_and_checksum_caps() {
+        // 1. Valid zstd frame round-trips identically single-shot and chunked (and concatenated).
+        let payload = b"pleb synthetic zstd regression payload";
+        let valid_zst = encode_zstd_raw_frame(payload);
+        assert_eq!(
+            decode_single_layer(&valid_zst, ContentEncoding::Zstd, 1024).unwrap(),
+            payload
+        );
+        assert_eq!(
+            decode_streaming_chunked(&valid_zst, ContentEncoding::Zstd, 1024).unwrap(),
+            payload
+        );
+        let mut concat = valid_zst.clone();
+        concat.extend_from_slice(&encode_zstd_raw_frame(b" + second frame"));
+        assert_eq!(
+            decode_streaming_chunked(&concat, ContentEncoding::Zstd, 1024).unwrap(),
+            b"pleb synthetic zstd regression payload + second frame"
+        );
+
+        // 2. Skippable frame followed by valid frame decodes cleanly; truncated skip fails closed.
+        let mut with_skip = Vec::new();
+        with_skip.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        with_skip.extend_from_slice(&4u32.to_le_bytes());
+        with_skip.extend_from_slice(b"meta");
+        with_skip.extend_from_slice(&valid_zst);
+        assert_eq!(
+            decode_single_layer(&with_skip, ContentEncoding::Zstd, 1024).unwrap(),
+            payload
+        );
+        let mut trunc_skip = Vec::new();
+        trunc_skip.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        trunc_skip.extend_from_slice(&64u32.to_le_bytes());
+        trunc_skip.extend_from_slice(b"short");
+        assert!(matches!(
+            decode_single_layer(&trunc_skip, ContentEncoding::Zstd, 1024),
+            Err(BodyReadError::Decode(msg)) if msg.contains("skippable")
+        ));
+
+        // 3. Exact 8 MiB window (wd=0x68: 2^(10+13) = 8 MiB) is accepted per RFC 9659 §3.
+        let win_8m = encode_zstd_rle_bomb(1, 0x68);
+        assert_eq!(
+            decode_single_layer(&win_8m, ContentEncoding::Zstd, 256 * 1024)
+                .unwrap()
+                .len(),
+            128 * 1024
+        );
+
+        // 4. Oversized windows (> 8 MiB, e.g. wd=0x69 = 9 MiB, wd=0x70 = 16 MiB, wd=0xFF) are
+        //    rejected pre-allocation even during chunked streaming before finish().
+        for wd in [0x69u8, 0x70, 0xFF] {
+            let oversized = encode_zstd_rle_bomb(1, wd);
+            let mut dec = ZstdStreamDecoder::new(1024 * 1024);
+            let early_err = dec.write_chunk(&oversized[..6], 1024 * 1024).unwrap_err();
+            assert!(
+                matches!(early_err, BodyReadError::Decode(ref msg) if msg.contains("8 MiB")),
+                "wd=0x{wd:02x} must be rejected pre-allocation on header chunk, got {early_err:?}"
+            );
+            let single_err =
+                decode_single_layer(&oversized, ContentEncoding::Zstd, 1024 * 1024).unwrap_err();
+            assert!(
+                matches!(single_err, BodyReadError::Decode(ref msg) if msg.contains("8 MiB")),
+                "wd=0x{wd:02x} must be rejected single-shot, got {single_err:?}"
+            );
+        }
+
+        // 5. Single-segment frame declaring frame_content_size > 8 MiB is rejected pre-allocation.
+        let mut single_seg_huge = Vec::new();
+        single_seg_huge.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
+        single_seg_huge.push(0b1010_0000); // fcs_flag=2 (4 B), single_segment=1
+        single_seg_huge.extend_from_slice(&((8u32 * 1024 * 1024) + 1).to_le_bytes());
+        single_seg_huge.extend_from_slice(&[0x01, 0x00, 0x00]); // empty last raw block
+        assert!(matches!(
+            decode_single_layer(&single_seg_huge, ContentEncoding::Zstd, 16 * 1024 * 1024),
+            Err(BodyReadError::Decode(msg)) if msg.contains("8 MiB")
+        ));
+
+        // 6. 16 MiB RLE zstd bomb (518 B on wire) aborts strictly at output limit.
+        let bomb_16m = encode_zstd_rle_bomb(128, 0x40);
+        assert!(bomb_16m.len() < 1024);
+        assert!(matches!(
+            decode_streaming_chunked(&bomb_16m, ContentEncoding::Zstd, 4096),
+            Err(BodyReadError::TooLarge { limit_bytes: 4096 })
+        ));
+
+        // 7. Missing dictionary fails closed cleanly.
+        let mut needs_dict = Vec::new();
+        needs_dict.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
+        needs_dict.push(0x01); // dict_id_flag=1 (1-byte dict id)
+        needs_dict.push(0x00); // 1 KiB window
+        needs_dict.push(0x2A); // dict id = 42
+        needs_dict.extend_from_slice(&[0x01, 0x00, 0x00]);
+        assert!(matches!(
+            decode_single_layer(&needs_dict, ContentEncoding::Zstd, 1024),
+            Err(BodyReadError::Decode(msg)) if msg.contains("dictionary id 42")
+        ));
+
+        // 8. Bad content checksum, trailing garbage, and truncated frames fail closed.
+        let mut bad_cksum = Vec::new();
+        bad_cksum.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
+        bad_cksum.push(0x04); // content_checksum_flag=1
+        bad_cksum.push(0x00); // 1 KiB window
+        bad_cksum.extend_from_slice(&[0x01, 0x00, 0x00]); // empty last raw block
+        bad_cksum.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert!(matches!(
+            decode_single_layer(&bad_cksum, ContentEncoding::Zstd, 1024),
+            Err(BodyReadError::Decode(msg)) if msg.contains("checksum mismatch")
+        ));
+
+        let mut trailing = valid_zst.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(matches!(
+            decode_single_layer(&trailing, ContentEncoding::Zstd, 1024),
+            Err(BodyReadError::Decode(_))
+        ));
+
+        let truncated = &valid_zst[..valid_zst.len() - 4];
+        assert!(matches!(
+            decode_single_layer(truncated, ContentEncoding::Zstd, 1024),
+            Err(BodyReadError::Decode(_))
+        ));
     }
 }

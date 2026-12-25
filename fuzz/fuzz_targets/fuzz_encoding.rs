@@ -7,6 +7,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     // Directly exercises `StreamingDecoder`, `decode_single_layer`, and `parse_content_encodings`
-    // across `gzip`, `deflate`, `br`, stacked layers, and fail-closed `zstd`/layer caps.
+    // across `gzip`, `deflate`, `br`, `zstd` (including RFC 9659 §3 8 MiB window & RLE bomb caps),
+    // stacked heavy-layer limits, and unsupported encodings.
     pleb::transport::fuzz_decode_encoding(data);
 });

@@ -190,7 +190,7 @@ async fn http1_reuses_pooled_keepalive_and_recovers_from_stale_idle_socket() {
 }
 
 #[tokio::test]
-async fn http1_decodes_brotli_advertises_br_and_rejects_unsupported_zstd() {
+async fn http1_decodes_brotli_and_unsolicited_zstd_while_rejecting_unknown_encoding() {
     let valid_br = std::fs::read(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/fuzz_regressions/fuzz_encoding/valid_brotli_hello.bin"),
@@ -201,6 +201,17 @@ async fn http1_decodes_brotli_advertises_br_and_rejects_unsupported_zstd() {
             .join("tests/fixtures/fuzz_regressions/fuzz_encoding/brotli_large_window_25.bin"),
     )
     .unwrap();
+    let zstd_payload = b"pleb synthetic zstd regression payload";
+    let mut valid_zstd = Vec::with_capacity(zstd_payload.len() + 9);
+    valid_zstd.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    valid_zstd.extend_from_slice(&[0x00, 0x00]); // non-single-segment, 1 KiB window
+    let blk_hdr = ((zstd_payload.len() as u32) << 3) | 1; // last=1, raw=0
+    valid_zstd.extend_from_slice(&blk_hdr.to_le_bytes()[..3]);
+    valid_zstd.extend_from_slice(zstd_payload);
+    let mut oversized_zstd = Vec::with_capacity(10);
+    oversized_zstd.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    oversized_zstd.extend_from_slice(&[0x00, 0x70]); // 16 MiB window > 8 MiB cap
+    oversized_zstd.extend_from_slice(&[0x01, 0x00, 0x00]); // empty last raw block
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -209,6 +220,8 @@ async fn http1_decodes_brotli_advertises_br_and_rejects_unsupported_zstd() {
         while let Ok((mut sock, _)) = listener.accept().await {
             let valid_br = valid_br.clone();
             let lw_br = lw_br.clone();
+            let valid_zstd = valid_zstd.clone();
+            let oversized_zstd = oversized_zstd.clone();
             tokio::spawn(async move {
                 let req = read_request_head(&mut sock).await;
                 let path = req
@@ -259,11 +272,35 @@ async fn http1_decodes_brotli_advertises_br_and_rejects_unsupported_zstd() {
                         let _ = sock.write_all(head.as_bytes()).await;
                         let _ = sock.write_all(bad).await;
                     }
-                    _ => {
-                        let fake_compressed =
-                            b"\x28\xb5\x2f\xfd\x00\x58\x19\x00\x00binary-compressed";
+                    "/zstd-ok" => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            valid_zstd.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&valid_zstd).await;
+                    }
+                    "/zstd-large-window" => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            oversized_zstd.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&oversized_zstd).await;
+                    }
+                    "/zstd-corrupt" => {
+                        let bad = b"\x28\xb5\x2f\xfd\x00\x58\x19\x00\x00binary-compressed";
                         let head = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bad.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(bad).await;
+                    }
+                    _ => {
+                        let fake_compressed = b"binary-compressed";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: lzma\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             fake_compressed.len()
                         );
                         let _ = sock.write_all(head.as_bytes()).await;
@@ -276,7 +313,7 @@ async fn http1_decodes_brotli_advertises_br_and_rejects_unsupported_zstd() {
 
     let client = TransportClient::new_http1(None, Duration::from_secs(5)).unwrap();
 
-    // 1. Negotiated Accept-Encoding advertises gzip, deflate, br (not zstd).
+    // 1. Negotiated Accept-Encoding stays gzip, deflate, br (unsolicited-only zstd until 1.1.0).
     let ae = client.get(&format!("http://{addr}/echo-ae")).await.unwrap();
     assert_eq!(ae.text(), "gzip, deflate, br");
 
@@ -303,19 +340,42 @@ async fn http1_decodes_brotli_advertises_br_and_rejects_unsupported_zstd() {
         Some(TransportErrorKind::Network)
     );
 
-    // 4. Unsupported zstd still fails closed with typed ProtocolMismatch.
+    // 4. Unsolicited valid zstd response decodes cleanly.
+    let zstd_ok = client.get(&format!("http://{addr}/zstd-ok")).await.unwrap();
+    assert_eq!(zstd_ok.status, 200);
+    assert_eq!(zstd_ok.text(), "pleb synthetic zstd regression payload");
+
+    // 5. Oversized-window (>8 MiB) and corrupt zstd responses fail closed (Decode -> Network).
+    let zstd_lw = client
+        .get(&format!("http://{addr}/zstd-large-window"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&zstd_lw),
+        Some(TransportErrorKind::Network)
+    );
+    let zstd_bad = client
+        .get(&format!("http://{addr}/zstd-corrupt"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&zstd_bad),
+        Some(TransportErrorKind::Network)
+    );
+
+    // 6. Unknown encoding still fails closed with typed ProtocolMismatch.
     let err = client
-        .get(&format!("http://{addr}/zstd"))
+        .get(&format!("http://{addr}/lzma"))
         .await
         .unwrap_err();
     assert_eq!(
         transport_error_kind(&err),
         Some(TransportErrorKind::ProtocolMismatch),
-        "expected typed ProtocolMismatch for Content-Encoding: zstd, got: {err:#}"
+        "expected typed ProtocolMismatch for Content-Encoding: lzma, got: {err:#}"
     );
     assert!(
         err.to_string().contains("unsupported Content-Encoding")
-            && err.to_string().contains("zstd"),
+            && err.to_string().contains("lzma"),
         "unexpected error message: {err:#}"
     );
 

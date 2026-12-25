@@ -46,7 +46,7 @@ The library contains these components. Their full license texts are in [Appendix
 
 ## 3. Rust Crate Dependencies (Pinned in `Cargo.lock`)
 
-All 142 direct and transitive Rust crates pinned in `Cargo.lock` are distributed under permissive licenses audited by `deny.toml` (`cargo-deny`). Their license texts are in [Appendix B](#appendix-b-license-texts-for-rust-crates). Some are used only for tests or on other platforms.
+All 144 direct and transitive Rust crates pinned in `Cargo.lock` are distributed under permissive licenses audited by `deny.toml` (`cargo-deny`). Their license texts are in [Appendix B](#appendix-b-license-texts-for-rust-crates). Some are used only for tests or on other platforms.
 
 | Crate | Version | License | Source |
 | :--- | :--- | :--- | :--- |
@@ -129,6 +129,7 @@ All 142 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `rustls-native-certs` | `0.8.3` | `Apache-2.0 OR ISC OR MIT` | https://github.com/rustls/rustls-native-certs |
 | `rustls-pki-types` | `1.14.0` | `MIT OR Apache-2.0` | https://github.com/rustls/pki-types |
 | `rustls-webpki` | `0.103.17` | `ISC` | https://github.com/rustls/webpki |
+| `ruzstd` | `0.9.1` | `MIT` | https://github.com/KillingSpark/zstd-rs |
 | `schannel` | `0.1.29` | `MIT` | https://github.com/steffengy/schannel-rs |
 | `schemars` | `1.2.3` | `MIT` | https://github.com/GREsau/schemars |
 | `schemars_derive` | `1.2.3` | `MIT` | https://github.com/GREsau/schemars |
@@ -160,6 +161,7 @@ All 142 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `tokio` | `1.54.2` | `MIT` | https://github.com/tokio-rs/tokio |
 | `tokio-macros` | `2.7.2` | `MIT` | https://github.com/tokio-rs/tokio |
 | `tokio-rustls` | `0.26.4` | `MIT OR Apache-2.0` | https://github.com/rustls/tokio-rustls |
+| `twox-hash` | `2.1.5` | `MIT` | https://github.com/shepmaster/twox-hash |
 | `unicase` | `2.10.0` | `MIT OR Apache-2.0` | https://github.com/seanmonstar/unicase |
 | `unicode-ident` | `1.0.24` | `(MIT OR Apache-2.0) AND Unicode-3.0` | https://github.com/dtolnay/unicode-ident |
 | `untrusted` | `0.9.0` | `ISC` | https://github.com/briansmith/untrusted |
@@ -5103,6 +5105,34 @@ third-party/chromium/LICENSE.
 
 ### Text 54
 
+Applies to `ruzstd 0.9.1`.
+
+```text
+MIT License
+
+Copyright (c) 2019 Moritz Borcherding
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Text 55
+
 Applies to `schannel 0.1.29`.
 
 ```text
@@ -5115,7 +5145,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Text 55
+### Text 56
 
 Applies to `schemars 1.2.3`, `schemars_derive 1.2.3`.
 
@@ -5143,7 +5173,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Text 56
+### Text 57
 
 Applies to `scopeguard 1.2.0`.
 
@@ -5175,7 +5205,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Text 57
+### Text 58
 
 Applies to `security-framework 3.7.0`, `security-framework-sys 2.17.0`.
 
@@ -5202,7 +5232,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Text 58
+### Text 59
 
 Applies to `shlex 1.3.0`.
 
@@ -5222,7 +5252,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Text 59
+### Text 60
 
 Applies to `shlex 1.3.0`.
 
@@ -5250,7 +5280,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Text 60
+### Text 61
 
 Applies to `signal-hook-registry 1.4.8`.
 
@@ -5282,7 +5312,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Text 61
+### Text 62
 
 Applies to `simd-adler32 0.3.8`.
 
@@ -5310,7 +5340,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Text 62
+### Text 63
 
 Applies to `siphasher 1.0.2`.
 
@@ -5324,7 +5354,7 @@ http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 option.
 ```
 
-### Text 63
+### Text 64
 
 Applies to `smallvec 1.15.1`.
 
@@ -5356,7 +5386,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Text 64
+### Text 65
 
 Applies to `stable_deref_trait 1.2.1`.
 
@@ -5388,7 +5418,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Text 65
+### Text 66
 
 Applies to `subtle 2.6.1`.
 
@@ -5424,7 +5454,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Text 66
+### Text 67
 
 Applies to `synstructure 0.13.2`.
 
@@ -5438,7 +5468,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Text 67
+### Text 68
 
 Applies to `tendril 0.5.0`.
 
@@ -5470,7 +5500,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Text 68
+### Text 69
 
 Applies to `tokio 1.54.2`.
 
@@ -5498,7 +5528,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Text 69
+### Text 70
 
 Applies to `tokio-macros 2.7.2`.
 
@@ -5527,7 +5557,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Text 70
+### Text 71
 
 Applies to `tokio-rustls 0.26.4`.
 
@@ -5735,7 +5765,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Text 71
+### Text 72
 
 Applies to `tokio-rustls 0.26.4`.
 
@@ -5767,7 +5797,35 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Text 72
+### Text 73
+
+Applies to `twox-hash 2.1.5`.
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2015 Jake Goulding
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Text 74
 
 Applies to `unicase 2.10.0`.
 
@@ -5793,7 +5851,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Text 73
+### Text 75
 
 Applies to `unicode-ident 1.0.24`.
 
@@ -5839,7 +5897,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 ```
 
-### Text 74
+### Text 76
 
 Applies to `untrusted 0.9.0`.
 
@@ -5859,7 +5917,7 @@ Applies to `untrusted 0.9.0`.
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
-### Text 75
+### Text 77
 
 Applies to `utf8_iter 1.0.4`.
 
@@ -5908,7 +5966,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 ```
 
-### Text 76
+### Text 78
 
 Applies to `utf8_iter 1.0.4`.
 
@@ -5940,7 +5998,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Text 77
+### Text 79
 
 Applies to `wasi 0.11.1+wasi-snapshot-preview1`.
 
@@ -6165,7 +6223,7 @@ the License, but only in their entirety and only with respect to the Combined
 Software.
 ```
 
-### Text 78
+### Text 80
 
 Applies to `windows-link 0.2.1`, `windows-sys 0.52.0`, `windows-sys 0.61.2`, `windows-targets 0.52.6`, `windows_aarch64_gnullvm 0.52.6`, `windows_aarch64_msvc 0.52.6`, `windows_i686_gnu 0.52.6`, `windows_i686_gnullvm 0.52.6`, `windows_i686_msvc 0.52.6`, `windows_x86_64_gnu 0.52.6`, `windows_x86_64_gnullvm 0.52.6`, `windows_x86_64_msvc 0.52.6`.
 
@@ -6373,7 +6431,7 @@ Applies to `windows-link 0.2.1`, `windows-sys 0.52.0`, `windows-sys 0.61.2`, `wi
    limitations under the License.
 ```
 
-### Text 79
+### Text 81
 
 Applies to `windows-link 0.2.1`, `windows-sys 0.52.0`, `windows-sys 0.61.2`, `windows-targets 0.52.6`, `windows_aarch64_gnullvm 0.52.6`, `windows_aarch64_msvc 0.52.6`, `windows_i686_gnu 0.52.6`, `windows_i686_gnullvm 0.52.6`, `windows_i686_msvc 0.52.6`, `windows_x86_64_gnu 0.52.6`, `windows_x86_64_gnullvm 0.52.6`, `windows_x86_64_msvc 0.52.6`.
 
@@ -6401,7 +6459,7 @@ Applies to `windows-link 0.2.1`, `windows-sys 0.52.0`, `windows-sys 0.61.2`, `wi
     SOFTWARE
 ```
 
-### Text 80
+### Text 82
 
 Applies to `zeroize 1.8.2`.
 
@@ -6429,7 +6487,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Text 81
+### Text 83
 
 Applies to `zune-core 0.5.3`, `zune-jpeg 0.5.15`.
 
@@ -6457,7 +6515,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Text 82
+### Text 84
 
 Applies to `zune-core 0.5.3`, `zune-jpeg 0.5.15`.
 
