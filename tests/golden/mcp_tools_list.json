@@ -6,18 +6,16 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Fetch URLs. Use focus, find, or outline then sections.",
+    "description": "Fetch URLs. Use focus, find, or outline then sections",
     "inputSchema": {
       "properties": {
         "expected_sha256": {
-          "description": "Expected SHA-256.",
-          "maxLength": 64,
-          "minLength": 64,
+          "description": "Expected SHA-256",
           "pattern": "^[0-9a-fA-F]{64}$",
           "type": "string"
         },
         "find": {
-          "description": "Whole-doc literal phrases.",
+          "description": "Whole-doc literal phrases",
           "items": {
             "pattern": "\\S",
             "type": "string"
@@ -26,13 +24,13 @@
           "type": "array"
         },
         "focus": {
-          "description": "Known term.",
+          "description": "Known term",
           "pattern": "\\S",
           "type": "string"
         },
         "format": {
           "default": "markdown",
-          "description": "Format.",
+          "description": "Format",
           "enum": [
             "markdown",
             "html",
@@ -41,43 +39,41 @@
           "type": "string"
         },
         "max_bytes": {
-          "description": "Byte cap.",
+          "description": "Byte cap",
           "minimum": 1,
           "type": "integer"
         },
         "metadata_only": {
-          "description": "Omit body.",
+          "description": "Omit body",
           "type": "boolean"
         },
         "no_cache": {
-          "description": "Skip the page cache.",
+          "description": "Skip the page cache",
           "type": "boolean"
         },
         "no_images": {
-          "description": "Drop images.",
+          "description": "Drop images",
           "type": "boolean"
         },
         "no_links": {
-          "description": "Unwrap links.",
+          "description": "Unwrap links",
           "type": "boolean"
         },
         "no_navigate": {
-          "description": "Read the CDP tab in place.",
+          "description": "Read the CDP tab in place",
           "type": "boolean"
         },
         "offset": {
-          "default": 0,
-          "description": "Resume byte.",
+          "description": "Resume byte",
           "minimum": 0,
           "type": "integer"
         },
         "outline": {
-          "description": "Inspect before sections.",
+          "description": "Inspect before sections",
           "type": "boolean"
         },
         "render": {
-          "default": "auto",
-          "description": "Transport.",
+          "description": "Transport",
           "enum": [
             "auto",
             "cef",
@@ -87,13 +83,11 @@
           "type": "string"
         },
         "requests": {
-          "description": "Per-URL public batch.",
+          "description": "Per-URL public batch",
           "items": {
             "additionalProperties": false,
             "properties": {
               "expected_sha256": {
-                "maxLength": 64,
-                "minLength": 64,
                 "pattern": "^[0-9a-fA-F]{64}$",
                 "type": "string"
               },
@@ -157,7 +151,7 @@
           "type": "array"
         },
         "resource_kinds": {
-          "description": "Resource kinds to keep.",
+          "description": "Resource kinds to keep",
           "items": {
             "enum": [
               "diagram",
@@ -173,8 +167,7 @@
           "type": "array"
         },
         "resources": {
-          "default": "none",
-          "description": "Assets.",
+          "description": "Assets",
           "enum": [
             "none",
             "manifest",
@@ -185,8 +178,7 @@
           "type": "string"
         },
         "reveal": {
-          "default": "auto",
-          "description": "Panels to reveal.",
+          "description": "Panels to reveal",
           "enum": [
             "auto",
             "none",
@@ -198,7 +190,7 @@
         },
         "robots": {
           "default": "ignore",
-          "description": "robots.txt policy.",
+          "description": "robots.txt policy",
           "enum": [
             "respect",
             "ignore"
@@ -207,7 +199,7 @@
         },
         "scope": {
           "default": "clean",
-          "description": "Scope.",
+          "description": "Scope",
           "enum": [
             "clean",
             "article",
@@ -216,14 +208,13 @@
           "type": "string"
         },
         "scroll": {
-          "default": 0,
-          "description": "Scroll steps.",
+          "description": "Scroll steps",
           "maximum": 20,
           "minimum": 0,
           "type": "integer"
         },
         "sections": {
-          "description": "Heading or #index.",
+          "description": "Heading or #index",
           "items": {
             "pattern": "\\S",
             "type": "string"
@@ -232,8 +223,7 @@
           "type": "array"
         },
         "source": {
-          "default": "auto",
-          "description": "Source.",
+          "description": "Source",
           "enum": [
             "auto",
             "negotiate",
@@ -242,7 +232,7 @@
           "type": "string"
         },
         "stage_resources": {
-          "description": "Stage assets.",
+          "description": "Stage assets",
           "items": {
             "pattern": "\\S",
             "type": "string"
@@ -250,12 +240,12 @@
           "type": "array"
         },
         "url": {
-          "description": "HTTP(S) URL.",
+          "description": "HTTP(S) URL",
           "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
           "type": "string"
         },
         "urls": {
-          "description": "Public URL batch.",
+          "description": "Public URL batch",
           "items": {
             "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
             "type": "string"
@@ -265,7 +255,7 @@
           "type": "array"
         },
         "wait_for_selector": {
-          "description": "CSS selector to await.",
+          "description": "CSS selector to await",
           "pattern": "\\S",
           "type": "string"
         }
@@ -281,16 +271,16 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Web search. Use read_bytes or outline to read top public hits.",
+    "description": "Web search. Use read_bytes or outline to read top public hits",
     "inputSchema": {
       "properties": {
         "after": {
-          "description": "Min date (YYYY-MM-DD).",
+          "description": "Min date (YYYY-MM-DD)",
           "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
           "type": "string"
         },
         "budget": {
-          "description": "Credit budget policy.",
+          "description": "Credit budget policy",
           "enum": [
             "balanced",
             "free-only",
@@ -299,21 +289,21 @@
           "type": "string"
         },
         "exclude_site": {
-          "description": "Exclude domains.",
+          "description": "Exclude domains",
           "pattern": "\\S",
           "type": "string"
         },
         "extra_snippets": {
-          "description": "Extra snippets.",
+          "description": "Extra snippets",
           "type": "boolean"
         },
         "focus": {
-          "description": "Read focus topic.",
+          "description": "Read focus topic",
           "pattern": "\\S",
           "type": "string"
         },
         "freshness": {
-          "description": "Recency filter.",
+          "description": "Recency filter",
           "enum": [
             "day",
             "week",
@@ -324,14 +314,13 @@
         },
         "limit": {
           "default": 5,
-          "description": "Result count.",
+          "description": "Result count",
           "maximum": 20,
           "minimum": 1,
           "type": "integer"
         },
         "mode": {
-          "default": "auto",
-          "description": "Routing intent.",
+          "description": "Routing intent",
           "enum": [
             "auto",
             "exact",
@@ -340,20 +329,19 @@
           "type": "string"
         },
         "no_cache": {
-          "description": "Skip the search cache.",
+          "description": "Skip the search cache",
           "type": "boolean"
         },
         "no_links": {
-          "description": "Omit links when reading.",
+          "description": "Omit links when reading",
           "type": "boolean"
         },
         "outline": {
-          "description": "Read hit outlines (2000 B).",
+          "description": "Read hit outlines (2000 B)",
           "type": "boolean"
         },
         "provider": {
-          "default": "auto",
-          "description": "Search provider.",
+          "description": "Search provider",
           "enum": [
             "auto",
             "brave",
@@ -368,23 +356,23 @@
           "type": "string"
         },
         "query": {
-          "description": "Search query.",
+          "description": "Search query",
           "pattern": "\\S",
           "type": "string"
         },
         "read_bytes": {
-          "description": "Read bytes per hit.",
+          "description": "Read bytes per hit",
           "maximum": 12000,
           "minimum": 1,
           "type": "integer"
         },
         "site": {
-          "description": "Domain filter.",
+          "description": "Domain filter",
           "pattern": "\\S",
           "type": "string"
         },
         "urls_only": {
-          "description": "Bare URLs only.",
+          "description": "Bare URLs only",
           "type": "boolean"
         }
       },
@@ -402,55 +390,55 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Crawl same-origin pages from a seed URL.",
+    "description": "Crawl same-origin pages from a seed URL",
     "inputSchema": {
       "properties": {
         "depth": {
           "default": 2,
-          "description": "Link depth.",
+          "description": "Link depth",
           "maximum": 5,
           "minimum": 0,
           "type": "integer"
         },
         "focus": {
-          "description": "Rank links and passages.",
+          "description": "Rank links and passages",
           "pattern": "\\S",
           "type": "string"
         },
         "include_leaves": {
-          "description": "Fetch document leaves.",
+          "description": "Fetch document leaves",
           "type": "boolean"
         },
         "max_attempts": {
-          "description": "Page attempts.",
+          "description": "Page attempts",
           "maximum": 200,
           "minimum": 1,
           "type": "integer"
         },
         "max_output_bytes": {
-          "description": "Total body bytes.",
+          "description": "Total body bytes",
           "minimum": 1,
           "type": "integer"
         },
         "max_pages": {
           "default": 10,
-          "description": "Page count.",
+          "description": "Page count",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"
         },
         "no_cache": {
-          "description": "Skip the page cache.",
+          "description": "Skip the page cache",
           "type": "boolean"
         },
         "path_filter": {
-          "description": "Path prefix.",
+          "description": "Path prefix",
           "pattern": "\\S",
           "type": "string"
         },
         "robots": {
           "default": "respect",
-          "description": "robots.txt policy.",
+          "description": "robots.txt policy",
           "enum": [
             "respect",
             "ignore"
@@ -459,7 +447,7 @@
         },
         "scope": {
           "default": "clean",
-          "description": "Extraction scope.",
+          "description": "Extraction scope",
           "enum": [
             "clean",
             "article",
@@ -468,7 +456,7 @@
           "type": "string"
         },
         "url": {
-          "description": "Seed URL.",
+          "description": "Seed URL",
           "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
           "type": "string"
         }
@@ -487,44 +475,44 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Discover same-origin URLs via sitemaps and links.",
+    "description": "Discover same-origin URLs via sitemaps and links",
     "inputSchema": {
       "properties": {
         "focus": {
-          "description": "Rank by label and path.",
+          "description": "Rank by label and path",
           "pattern": "\\S",
           "type": "string"
         },
         "limit": {
           "default": 100,
-          "description": "URL count.",
+          "description": "URL count",
           "maximum": 5000,
           "minimum": 1,
           "type": "integer"
         },
         "max_attempts": {
           "default": 20,
-          "description": "Page attempts.",
+          "description": "Page attempts",
           "maximum": 200,
           "minimum": 1,
           "type": "integer"
         },
         "no_cache": {
-          "description": "Skip the page cache.",
+          "description": "Skip the page cache",
           "type": "boolean"
         },
         "no_sitemap": {
-          "description": "Skip sitemap.xml.",
+          "description": "Skip sitemap.xml",
           "type": "boolean"
         },
         "path_filter": {
-          "description": "Path prefix.",
+          "description": "Path prefix",
           "pattern": "\\S",
           "type": "string"
         },
         "robots": {
           "default": "respect",
-          "description": "robots.txt policy.",
+          "description": "robots.txt policy",
           "enum": [
             "respect",
             "ignore"
@@ -532,7 +520,7 @@
           "type": "string"
         },
         "url": {
-          "description": "Seed URL.",
+          "description": "Seed URL",
           "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
           "type": "string"
         }
@@ -551,25 +539,25 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Extract text, outline, or sections from local HTML, PDF, JSON, CSV, or feeds.",
+    "description": "Extract text, outline, or sections from local HTML, PDF, JSON, CSV, or feeds",
     "inputSchema": {
       "properties": {
         "artifact_path": {
-          "description": "Staged file.",
+          "description": "Staged file",
           "pattern": "\\S",
           "type": "string"
         },
         "content": {
-          "description": "Inline text, at most 1.5 MiB.",
+          "description": "Inline text, at most 1.5 MiB",
           "type": "string"
         },
         "content_type": {
-          "description": "Input MIME type.",
+          "description": "Input MIME type",
           "pattern": "\\S",
           "type": "string"
         },
         "find": {
-          "description": "Whole-doc literal phrases.",
+          "description": "Whole-doc literal phrases",
           "items": {
             "pattern": "\\S",
             "type": "string"
@@ -578,13 +566,13 @@
           "type": "array"
         },
         "focus": {
-          "description": "Known term.",
+          "description": "Known term",
           "pattern": "\\S",
           "type": "string"
         },
         "format": {
           "default": "markdown",
-          "description": "Delivered format.",
+          "description": "Delivered format",
           "enum": [
             "markdown",
             "html",
@@ -593,34 +581,33 @@
           "type": "string"
         },
         "max_bytes": {
-          "description": "Byte cap.",
+          "description": "Byte cap",
           "minimum": 1,
           "type": "integer"
         },
         "metadata_only": {
-          "description": "Omit body.",
+          "description": "Omit body",
           "type": "boolean"
         },
         "no_images": {
-          "description": "Drop images.",
+          "description": "Drop images",
           "type": "boolean"
         },
         "no_links": {
-          "description": "Unwrap links.",
+          "description": "Unwrap links",
           "type": "boolean"
         },
         "offset": {
-          "default": 0,
-          "description": "Start byte from `Next-Offset`.",
+          "description": "Start byte from `Next-Offset`",
           "minimum": 0,
           "type": "integer"
         },
         "outline": {
-          "description": "Inspect before sections.",
+          "description": "Inspect before sections",
           "type": "boolean"
         },
         "resource_kinds": {
-          "description": "Resource kinds to keep.",
+          "description": "Resource kinds to keep",
           "items": {
             "enum": [
               "diagram",
@@ -636,8 +623,7 @@
           "type": "array"
         },
         "resources": {
-          "default": "none",
-          "description": "Resource listing.",
+          "description": "Resource listing",
           "enum": [
             "none",
             "manifest"
@@ -645,8 +631,7 @@
           "type": "string"
         },
         "reveal": {
-          "default": "auto",
-          "description": "Panels to reveal.",
+          "description": "Panels to reveal",
           "enum": [
             "auto",
             "none",
@@ -658,7 +643,7 @@
         },
         "scope": {
           "default": "clean",
-          "description": "Scope.",
+          "description": "Scope",
           "enum": [
             "clean",
             "article",
@@ -667,7 +652,7 @@
           "type": "string"
         },
         "sections": {
-          "description": "Heading or #index.",
+          "description": "Heading or #index",
           "items": {
             "pattern": "\\S",
             "type": "string"
@@ -676,7 +661,7 @@
           "type": "array"
         },
         "url": {
-          "description": "Base URL; never fetched.",
+          "description": "Base URL; never fetched",
           "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
           "type": "string"
         }
@@ -692,11 +677,11 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Capture, read, search, or diff snapshots; see pleb_status for exposed collections.",
+    "description": "Capture, read, search, or diff snapshots; see pleb_status for exposed collections",
     "inputSchema": {
       "properties": {
         "action": {
-          "description": "Action.",
+          "description": "Action",
           "enum": [
             "capture",
             "outline",
@@ -713,70 +698,67 @@
           "type": "string"
         },
         "collection": {
-          "description": "Needs --mcp-access.",
+          "description": "Needs --mcp-access",
           "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
           "type": "string"
         },
         "expected_sha256": {
-          "description": "SHA-256.",
-          "maxLength": 64,
-          "minLength": 64,
+          "description": "SHA-256",
           "pattern": "^[0-9a-fA-F]{64}$",
           "type": "string"
         },
         "left": {
-          "description": "cite: or col/id.",
+          "description": "cite: or col/id",
           "type": "string"
         },
         "limit": {
           "default": 8,
-          "description": "Limit.",
+          "description": "Limit",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"
         },
         "max_bytes": {
-          "description": "Cap.",
+          "description": "Cap",
           "minimum": 1,
           "type": "integer"
         },
         "max_collection_bytes": {
-          "description": "Quota.",
+          "description": "Quota",
           "maximum": 1073741824,
           "minimum": 1,
           "type": "integer"
         },
         "offset": {
-          "default": 0,
-          "description": "Offset.",
+          "description": "Offset",
           "minimum": 0,
           "type": "integer"
         },
         "query": {
-          "description": "Local passages.",
+          "description": "Local passages",
           "pattern": "\\S",
           "type": "string"
         },
         "reextract": {
-          "description": "Re-extract.",
+          "description": "Re-extract",
           "type": "boolean"
         },
         "right": {
-          "description": "Like left.",
+          "description": "Like left",
           "type": "string"
         },
         "snapshot_id": {
-          "description": "Snapshot.",
+          "description": "Snapshot",
           "pattern": "^ev_[0-9a-f]{16}$",
           "type": "string"
         },
         "url": {
-          "description": "URL.",
+          "description": "URL",
           "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
           "type": "string"
         },
         "verify_blob": {
-          "description": "Verify.",
+          "description": "Verify",
           "type": "boolean"
         }
       },
@@ -794,7 +776,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Runtime status, search onboarding, and exposed evidence.",
+    "description": "Runtime status, search onboarding, and exposed evidence",
     "inputSchema": {
       "properties": {},
       "type": "object"

@@ -6,8 +6,8 @@ use super::{
     fetch_batch_requests, fetch_document, BatchItemResult, BatchRequest, FetchError, FetchOptions,
     FetchOutput,
 };
-use crate::context::RuntimeContext;
 use crate::policy::{is_local_or_private_host, RenderMode, ResourcePolicy};
+use crate::runtime::RuntimeContext;
 
 #[derive(Debug, Error)]
 pub enum PublicRequestError {
@@ -236,9 +236,10 @@ where
 mod tests {
     use super::*;
     use crate::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
-    use crate::context::{ensure_private_dir, RuntimeConfig};
     use crate::crawl::{self, CrawlOptions, MapOptions, PublicCrawlRequest, PublicMapRequest};
     use crate::extract::ExtractOptions;
+    use crate::fs_private::ensure_private_dir;
+    use crate::runtime::RuntimeConfig;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

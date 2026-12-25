@@ -1,15 +1,23 @@
 use std::sync::Arc;
 
-use crate::arguments::search::SearchReadPlan;
-use crate::context::RuntimeContext;
 use crate::extract::ExtractOptions;
 use crate::fetch::{
     fetch_public_batch, BatchItemResult, FetchOptions, PublicFetchRequest, PublicRequestError,
     SearchSnippetFallback,
 };
 use crate::policy::SourceMode;
+use crate::runtime::RuntimeContext;
 
 use super::{derive_read_focus, SearchResult};
+
+/// Validated search-and-read projection settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchReadPlan {
+    pub max_bytes: usize,
+    pub focus: Option<String>,
+    pub outline: bool,
+    pub no_links: bool,
+}
 
 /// Prepared public fetch requests paired with their search snippet fallbacks.
 pub struct PreparedSearchReadRequests {

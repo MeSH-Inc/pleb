@@ -26,8 +26,8 @@ fn module_layer(module: &str) -> Option<(u8, &'static str)> {
         "extract" | "artifacts" => (3, "extract"),
         // Layer 4: transport + history (pure Layer 4; zero new reverse edges)
         "transport" | "history" => (4, "transport"),
-        // Layer 5: daemon
-        "daemon" => (5, "daemon"),
+        // Layer 5: daemon + core runtime handle
+        "daemon" | "runtime" => (5, "daemon"),
         // Layer 6: fetch
         "fetch" => (6, "fetch"),
         // Layer 7: crawl
@@ -36,14 +36,14 @@ fn module_layer(module: &str) -> Option<(u8, &'static str)> {
         "evidence" => (8, "evidence"),
         // Layer 9: search
         "search" => (9, "search"),
-        // Layer 10: stats
-        "stats" => (10, "stats"),
+        // Layer 10: stats + shared option contract
+        "arguments" | "stats" => (10, "stats"),
         // Layer 11: context
         "context" => (11, "context"),
         // Layer 12: mcp
         "mcp" => (12, "mcp"),
-        // Layer 13: cli / surface contracts (+ setup)
-        "arguments" | "cli" | "schema" | "setup" => (13, "cli"),
+        // Layer 13: cli / surface contracts (+ reference, setup)
+        "cli" | "reference" | "schema" | "setup" => (13, "cli"),
         _ => return None,
     })
 }
@@ -68,25 +68,19 @@ const ALLOWED_REVERSE_EDGES: &[(&str, &str)] = &[
     // Daemon (Layer 5)
     // (Currently has zero reverse edges!)
     // Fetch (Layer 6)
-    ("fetch", "arguments"),
-    ("fetch", "context"),
     ("fetch", "stats"),
     // Crawl (Layer 7)
-    ("crawl", "arguments"),
-    ("crawl", "context"),
     ("crawl", "stats"),
     // Evidence (Layer 8)
-    ("evidence", "context"),
+    // (Currently has zero reverse edges!)
     // Search (Layer 9)
-    ("search", "arguments"),
-    ("search", "context"),
     ("search", "stats"),
-    // Stats (Layer 10)
+    // Stats / Arguments (Layer 10)
     // (Currently has zero reverse edges!)
     // Context (Layer 11)
     // (Currently has zero reverse edges!)
     // MCP (Layer 12)
-    ("mcp", "arguments"),
+    // (Currently has zero reverse edges!)
 ];
 
 fn consume_cfg_meta(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
@@ -535,13 +529,11 @@ fn architecture_module_dag_blocks_new_reverse_edges() {
         .filter(|&&(src, dst)| !edges.get(src).is_some_and(|targets| targets.contains(dst)))
         .map(|(src, dst)| format!("{src} -> {dst}"))
         .collect();
-    if !stale.is_empty() {
-        eprintln!(
-            "architecture_dag note: {} allowlisted reverse edge(s) can be removed: {}",
-            stale.len(),
-            stale.join(", ")
-        );
-    }
+    assert!(
+        stale.is_empty(),
+        "stale allowlisted reverse edge(s) must be removed from ALLOWED_REVERSE_EDGES: {}",
+        stale.join(", ")
+    );
     assert!(
         violations.is_empty(),
         "new reverse module dependency edge(s) violate tests/architecture_dag.rs:\n{}\n(Observed allowlisted count: {})",

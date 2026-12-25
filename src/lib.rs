@@ -162,6 +162,10 @@ pub mod mcp;
 pub mod policy;
 pub(crate) mod politeness;
 #[doc(hidden)]
+pub mod reference;
+#[doc(hidden)]
+pub mod runtime;
+#[doc(hidden)]
 pub mod schema;
 #[doc(hidden)]
 pub mod search;

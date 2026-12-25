@@ -11,13 +11,13 @@ use super::{
     EvidenceError, EvidenceStore, IntegrityReport, McpAccess, OriginKind, PassageUnit, SnapshotId,
     SnapshotRecord, UnitKind, DEFAULT_MAX_SNAPSHOTS, DEFAULT_MAX_TOTAL_BYTES,
 };
-use crate::context::RuntimeContext;
 use crate::extract;
 use crate::fetch::{
     self, sha256_hex, ContentOutcome, FetchError, FetchOptions, ProjectionRecipe,
     PublicFetchRequest, UnsupportedContentReason,
 };
 use crate::policy::RenderMode;
+use crate::runtime::RuntimeContext;
 use crate::surface::Sha256Digest;
 use crate::transport::{DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES, DEFAULT_PDF_MAX_RESPONSE_BYTES};
 

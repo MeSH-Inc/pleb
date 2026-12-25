@@ -12,11 +12,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::context::{
+use crate::fs_private::{
     acquire_private_lock, cleanup_abandoned_atomic_temps, ensure_private_dir,
-    write_private_file_atomic, RuntimeContext,
+    write_private_file_atomic, write_private_file_atomic_ordered,
 };
-use crate::fs_private::write_private_file_atomic_ordered;
+use crate::runtime::RuntimeContext;
 use crate::transport::http1::header::CONTENT_TYPE;
 
 use super::state::{

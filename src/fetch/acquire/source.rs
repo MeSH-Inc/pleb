@@ -11,7 +11,6 @@ use super::{
 };
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::calendar::now_unix_secs;
-use crate::context::RuntimeContext;
 use crate::extract;
 use crate::fetch::representation::{raw_forge_draft, raw_forge_markdown_draft_decoded};
 use crate::fetch::{
@@ -24,6 +23,7 @@ use crate::policy::{
     is_markdown_content_type, is_mirror_acceptable_content_type, FeedRewriteCandidate,
     PageCacheKey, RawSourceCandidate, RawSourceKind, RenderMode, SiteCache, SourceMode,
 };
+use crate::runtime::RuntimeContext;
 use crate::transport::{
     transport_error_kind, RequestHeaderOptions, TransportClient, TransportErrorKind,
     DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
@@ -1121,8 +1121,9 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::{ensure_private_dir, RuntimeConfig};
+    use crate::fs_private::ensure_private_dir;
     use crate::policy::BlockReason;
+    use crate::runtime::RuntimeConfig;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

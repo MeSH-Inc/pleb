@@ -9,8 +9,8 @@ use super::{
     failure_url, fetch_document, parse_http_url, resolve_target_url, sanitize_diagnostic_origin,
     ContentOutcome, FetchError, FetchOptions, FetchOutput,
 };
-use crate::context::RuntimeContext;
 use crate::policy::BlockReason;
+use crate::runtime::RuntimeContext;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchItemSuccess {

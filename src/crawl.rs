@@ -10,9 +10,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 use url::Url;
 
-use crate::arguments::{CrawlDepth, CrawlPageCount, MapAttempts, MapUrlCount};
 use crate::auth::storage_state::CanonicalOrigin;
-use crate::context::RuntimeContext;
 use crate::extract::{
     self, dom::LinkPriority, url::normalize_crawl_url, ExtractOptions, ExtractionScope,
     OutputFormat,
@@ -22,6 +20,43 @@ use crate::fetch::{
     FetchError, FetchOptions, PublicRequestError, PublicUrl,
 };
 use crate::policy::{RenderMode, SourceMode};
+use crate::runtime::RuntimeContext;
+use crate::surface::{CrawlDepth, CrawlPageCount, MapAttempts, MapUrlCount};
+
+async fn record_stats_async(ctx: &RuntimeContext, event: crate::stats::StatsEvent) {
+    if ctx.is_authenticated() {
+        return;
+    }
+    let state_dir = ctx.config.state_dir.clone();
+    let ts = crate::calendar::now_unix_secs();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::stats::record_event_at(&state_dir, event, ts);
+    })
+    .await;
+}
+
+async fn record_traversal_failure_async(
+    ctx: &RuntimeContext,
+    op: crate::stats::FailureOp,
+    start_url: &str,
+    kind: &str,
+    err: &anyhow::Error,
+    timing_ms: u64,
+) {
+    if ctx.is_authenticated() {
+        return;
+    }
+    let pending = crate::stats::PendingFailure::from_traversal_failure(
+        ctx.config.caller_surface,
+        op,
+        start_url,
+        kind,
+        err,
+        timing_ms,
+    );
+    let state_dir = ctx.config.state_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || pending.record(&state_dir)).await;
+}
 
 const DEFAULT_CRAWL_CONCURRENCY: usize = 4;
 const DEFAULT_POLITE_SPACING: Duration = Duration::from_millis(100);
@@ -531,16 +566,19 @@ pub async fn crawl(
     let result = crawl_inner(ctx, start_url, options, start).await;
     match &result {
         Ok(res) => {
-            ctx.record_stats_async(crate::stats::StatsEvent::Crawl {
-                surface: ctx.config.caller_surface,
-                ok: true,
-                pages_crawled: res.pages.len() as u64,
-                pages_failed: res.failed_pages.len() as u64,
-                urls_discovered: res.urls_discovered as u64,
-                sitemaps_fetched: res.sitemaps_fetched as u64,
-                output_bytes: res.output_bytes as u64,
-                timing_ms: res.timing_ms,
-            })
+            record_stats_async(
+                ctx,
+                crate::stats::StatsEvent::Crawl {
+                    surface: ctx.config.caller_surface,
+                    ok: true,
+                    pages_crawled: res.pages.len() as u64,
+                    pages_failed: res.failed_pages.len() as u64,
+                    urls_discovered: res.urls_discovered as u64,
+                    sitemaps_fetched: res.sitemaps_fetched as u64,
+                    output_bytes: res.output_bytes as u64,
+                    timing_ms: res.timing_ms,
+                },
+            )
             .await;
             if hist_ticket.is_enabled() {
                 let alias_hosts: Vec<String> = res
@@ -586,18 +624,22 @@ pub async fn crawl(
         }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
-            ctx.record_stats_async(crate::stats::StatsEvent::Crawl {
-                surface: ctx.config.caller_surface,
-                ok: false,
-                pages_crawled: 0,
-                pages_failed: 0,
-                urls_discovered: 0,
-                sitemaps_fetched: 0,
-                output_bytes: 0,
-                timing_ms,
-            })
+            record_stats_async(
+                ctx,
+                crate::stats::StatsEvent::Crawl {
+                    surface: ctx.config.caller_surface,
+                    ok: false,
+                    pages_crawled: 0,
+                    pages_failed: 0,
+                    urls_discovered: 0,
+                    sitemaps_fetched: 0,
+                    output_bytes: 0,
+                    timing_ms,
+                },
+            )
             .await;
-            ctx.record_traversal_failure_async(
+            record_traversal_failure_async(
+                ctx,
                 crate::stats::FailureOp::Crawl,
                 start_url,
                 "crawl_error",
@@ -1430,14 +1472,17 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     let result = map_inner(ctx, start_url, options, start).await;
     match &result {
         Ok(res) => {
-            ctx.record_stats_async(crate::stats::StatsEvent::Map {
-                surface: ctx.config.caller_surface,
-                ok: true,
-                urls_found: res.urls.len() as u64,
-                from_sitemap: res.from_sitemap as u64,
-                pages_attempted: res.pages_attempted as u64,
-                timing_ms: res.timing_ms,
-            })
+            record_stats_async(
+                ctx,
+                crate::stats::StatsEvent::Map {
+                    surface: ctx.config.caller_surface,
+                    ok: true,
+                    urls_found: res.urls.len() as u64,
+                    from_sitemap: res.from_sitemap as u64,
+                    pages_attempted: res.pages_attempted as u64,
+                    timing_ms: res.timing_ms,
+                },
+            )
             .await;
             if hist_ticket.is_enabled() {
                 let obs = crate::history::MapObservation {
@@ -1461,16 +1506,20 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         }
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
-            ctx.record_stats_async(crate::stats::StatsEvent::Map {
-                surface: ctx.config.caller_surface,
-                ok: false,
-                urls_found: 0,
-                from_sitemap: 0,
-                pages_attempted: 0,
-                timing_ms,
-            })
+            record_stats_async(
+                ctx,
+                crate::stats::StatsEvent::Map {
+                    surface: ctx.config.caller_surface,
+                    ok: false,
+                    urls_found: 0,
+                    from_sitemap: 0,
+                    pages_attempted: 0,
+                    timing_ms,
+                },
+            )
             .await;
-            ctx.record_traversal_failure_async(
+            record_traversal_failure_async(
+                ctx,
                 crate::stats::FailureOp::Map,
                 start_url,
                 "map_error",

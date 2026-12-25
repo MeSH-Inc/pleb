@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::auth::CredentialProvider;
-use crate::context::{ensure_private_dir, write_private_file_atomic};
+use crate::fs_private::{ensure_private_dir, write_private_file_atomic};
 
 use super::{provider_guide, SearchProviderStatus};
 

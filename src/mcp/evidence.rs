@@ -47,11 +47,14 @@ pub(super) async fn call_evidence(
         EvidenceActionKind::Delete => crate::stats::EvidenceOpKind::Delete,
     };
     let result = call_evidence_inner(ctx, budget, args, commit_boundary).await;
-    ctx.record_stats_async(crate::stats::StatsEvent::Evidence {
-        surface: crate::surface::CallerSurface::Mcp,
-        op,
-        ok: result.is_ok(),
-    })
+    crate::context::record_stats_async(
+        ctx,
+        crate::stats::StatsEvent::Evidence {
+            surface: crate::surface::CallerSurface::Mcp,
+            op,
+            ok: result.is_ok(),
+        },
+    )
     .await;
     result
 }

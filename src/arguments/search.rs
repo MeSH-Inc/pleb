@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{ArgumentError, Bounded, IsoDate, NonblankString, Parameter, SearchLimit};
+pub use crate::search::SearchReadPlan;
 use crate::search::{Freshness, SearchMode, SearchOptions, SearchProvider};
 
 /// Maximum candidate hits fetched in one search-and-read call.
@@ -102,15 +103,6 @@ pub struct SearchArguments {
     /// Omit links when reading.
     #[arg(long, hide_short_help = true)]
     #[serde(default)]
-    pub no_links: bool,
-}
-
-/// Validated search-and-read projection settings.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchReadPlan {
-    pub max_bytes: usize,
-    pub focus: Option<String>,
-    pub outline: bool,
     pub no_links: bool,
 }
 

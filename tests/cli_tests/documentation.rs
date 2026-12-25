@@ -1,6 +1,6 @@
 //! Docs/16 gate 10: generated reference blocks and documented invocations stay current.
 
-use pleb::arguments::{reference_table, ReferenceTable};
+use pleb::reference::{reference_table, ReferenceTable};
 use std::path::Path;
 
 const REFERENCE_DOCUMENTS: [&str; 2] = ["README-FULL.md", "llms-full.txt"];

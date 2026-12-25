@@ -36,7 +36,6 @@ use super::{
 };
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
 use crate::calendar::now_unix_secs;
-use crate::context::RuntimeContext;
 use crate::extract::{self, ParsedHtml};
 use crate::http_evidence::{HttpCacheEvidence, PublicCaptureRefusal};
 use crate::policy::page_cache::{AcceptClass, CachedPageEntry, MirrorMetadata, PageCacheLookup};
@@ -45,6 +44,7 @@ use crate::policy::{
     parse_retry_after_secs, plan_strategy, BlockReason, EscalationBackend, PageCacheKey,
     PrimaryTransport, RenderMode, ResponseClassification, SiteCache, SourceMode, StrategyPlan,
 };
+use crate::runtime::RuntimeContext;
 use crate::transport::cdp::CdpRenderer;
 use crate::transport::{
     is_retryable_network_error, transport_error_kind, DiagnosticHeaders, HttpResponse,

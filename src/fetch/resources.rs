@@ -7,14 +7,14 @@ use super::{
     execute_ctx_http_get, sanitize_diagnostic_origin, stage_for_ctx, FetchError, FetchOptions,
     MAX_STAGED_ARTIFACTS, MAX_SUBRESOURCE_BYTES, MAX_TRANSCRIPT_FETCHES,
 };
-use crate::arguments::Surface;
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
-use crate::context::RuntimeContext;
 use crate::extract::{
     self, ExtractOptions, ExtractionScope, OutputFormat, ResourceDescriptor, ResourceKind,
     ResourceSalience,
 };
 use crate::policy::{compute_safe_referer, is_safe_subresource_url, ResourcePolicy};
+use crate::runtime::RuntimeContext;
+use crate::surface::Surface;
 use crate::transport::{transport_error_kind, HttpResponse, RequestHeaderOptions, SubresourceDest};
 
 /// Formats the one-line `Resources:` summary with an action spelled for `surface`.

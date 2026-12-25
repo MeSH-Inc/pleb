@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::calendar::now_unix_secs;
-use crate::context::{ensure_cache_dir_tag, ensure_private_dir, env_flag_enabled};
 use crate::fs_private::{
-    acquire_private_lock, remove_private_state_entry, write_private_file_atomic_advisory,
+    acquire_private_lock, ensure_cache_dir_tag, ensure_private_dir, remove_private_state_entry,
+    write_private_file_atomic_advisory,
 };
+use crate::surface::env_flag_enabled;
 
 use super::{
     normalize_sites, BudgetPolicy, ConcreteProvider, FallbackEntry, ProviderEndpoints, SearchMode,

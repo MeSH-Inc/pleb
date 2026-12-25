@@ -1317,17 +1317,21 @@ pub(super) async fn call_extract(
         Err(fetch::OfflineExtractError::UnsupportedContent(error)) => {
             let timing_ms = start.elapsed().as_millis() as u64;
             let kind = "unsupported_content";
-            ctx.record_stats_async(crate::stats::StatsEvent::Extract {
-                surface: crate::surface::CallerSurface::Mcp,
-                ok: false,
-                pdf: input_is_pdf,
-                error_kind: Some(kind.to_string()),
-                raw_bytes: raw_byte_len,
-                output_bytes: 0,
-                timing_ms,
-            })
+            crate::context::record_stats_async(
+                ctx,
+                crate::stats::StatsEvent::Extract {
+                    surface: crate::surface::CallerSurface::Mcp,
+                    ok: false,
+                    pdf: input_is_pdf,
+                    error_kind: Some(kind.to_string()),
+                    raw_bytes: raw_byte_len,
+                    output_bytes: 0,
+                    timing_ms,
+                },
+            )
             .await;
-            ctx.record_extract_failure_async(
+            crate::context::record_extract_failure_async(
+                ctx,
                 kind,
                 plan.url.as_ref().map(url::Url::as_str),
                 &error,
@@ -1350,17 +1354,21 @@ pub(super) async fn call_extract(
             } else {
                 "extract_error"
             };
-            ctx.record_stats_async(crate::stats::StatsEvent::Extract {
-                surface: crate::surface::CallerSurface::Mcp,
-                ok: false,
-                pdf: input_is_pdf,
-                error_kind: Some(kind.to_string()),
-                raw_bytes: raw_byte_len,
-                output_bytes: 0,
-                timing_ms,
-            })
+            crate::context::record_stats_async(
+                ctx,
+                crate::stats::StatsEvent::Extract {
+                    surface: crate::surface::CallerSurface::Mcp,
+                    ok: false,
+                    pdf: input_is_pdf,
+                    error_kind: Some(kind.to_string()),
+                    raw_bytes: raw_byte_len,
+                    output_bytes: 0,
+                    timing_ms,
+                },
+            )
             .await;
-            ctx.record_extract_failure_async(
+            crate::context::record_extract_failure_async(
+                ctx,
                 kind,
                 plan.url.as_ref().map(url::Url::as_str),
                 &err.to_string(),
@@ -1383,15 +1391,18 @@ pub(super) async fn call_extract(
         content_outcome,
         acquired_sha256,
     } = offline;
-    ctx.record_stats_async(crate::stats::StatsEvent::Extract {
-        surface: crate::surface::CallerSurface::Mcp,
-        ok: true,
-        pdf: input_is_pdf || content_type.to_ascii_lowercase().contains("pdf"),
-        error_kind: None,
-        raw_bytes: raw_byte_len,
-        output_bytes: doc.content.len() as u64,
-        timing_ms: start.elapsed().as_millis() as u64,
-    })
+    crate::context::record_stats_async(
+        ctx,
+        crate::stats::StatsEvent::Extract {
+            surface: crate::surface::CallerSurface::Mcp,
+            ok: true,
+            pdf: input_is_pdf || content_type.to_ascii_lowercase().contains("pdf"),
+            error_kind: None,
+            raw_bytes: raw_byte_len,
+            output_bytes: doc.content.len() as u64,
+            timing_ms: start.elapsed().as_millis() as u64,
+        },
+    )
     .await;
 
     let next_offset = visible_offset(doc.next_offset, doc.slice_origin, metadata_only);

@@ -2,7 +2,6 @@ use std::time::Instant;
 
 use super::{ensure_public_only_url, AcquireRequest};
 use crate::calendar::now_unix_secs;
-use crate::context::RuntimeContext;
 use crate::fetch::{
     parse_http_url, sha256_hex, verify_acquired_digest, AcquiredPage, ContentOutcome, FetchError,
 };
@@ -11,6 +10,7 @@ use crate::policy::page_cache::{
     cache_urls_safe, AcceptClass, CachedPageEntry, PageCacheKey, Refresh304Outcome,
 };
 use crate::policy::{RenderMode, SourceMode};
+use crate::runtime::RuntimeContext;
 use crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES;
 
 /// Compact derived per-attempt cache/digest context paired with `&AcquireRequest`
@@ -818,8 +818,9 @@ mod tests {
 
     #[tokio::test]
     async fn live_markdown_mirror_refuses_digest_buffer_when_html_had_no_store_and_set_cookie() {
-        use crate::context::{ensure_private_dir, RuntimeConfig};
         use crate::fetch::acquire::{acquire_page, AcquisitionMode};
+        use crate::fs_private::ensure_private_dir;
+        use crate::runtime::RuntimeConfig;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;

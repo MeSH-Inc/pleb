@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::context::RuntimeContext;
 use crate::extract::{self, ParsedHtml};
 use crate::fetch::{AcquiredPage, ContentOutcome, FetchError};
 use crate::policy::classify::{classify_rendered_html, detect_interstitial_challenge_with_parsed};
 use crate::policy::{BlockReason, EscalationBackend, ResponseClassification};
+use crate::runtime::RuntimeContext;
 use crate::transport::cdp::{CdpRenderOptions, CdpRenderResult, CdpRenderer};
 use crate::transport::cef::{CefRenderOptions, CefRenderResult, CefRenderer};
 use crate::transport::{
@@ -754,7 +754,7 @@ pub(super) fn is_acceptable_cef_render(res: &CefRenderResult) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::RuntimeConfig;
+    use crate::runtime::RuntimeConfig;
 
     #[test]
     fn navigated_cdp_preserves_diagnostic_headers_for_waf_403_and_retry_after_429() {

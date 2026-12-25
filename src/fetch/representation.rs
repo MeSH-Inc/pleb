@@ -6,12 +6,12 @@ use super::{
     },
     validate_public_runtime, ContentOutcome, FetchError, PublicFetchRequest,
 };
-use crate::context::RuntimeContext;
 use crate::extract::{
     self, CanonicalExtractOptions, ExtractOptions, ExtractedDocument, RevealPolicy,
 };
 use crate::policy::page_cache::classify_hop_evidence_refusal;
 use crate::policy::{RenderMode, ResourcePolicy};
+use crate::runtime::RuntimeContext;
 use crate::transport::{HttpCacheEvidence, PublicCaptureDisallowedError};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -570,12 +570,12 @@ pub(crate) fn document_recipe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::RuntimeConfig;
     use crate::evidence::tests::StateDirectory;
     use crate::evidence::{
         index_projection, CollectionName, CommitSnapshot, EvidenceStore, McpAccess, OriginKind,
         UnitKind, DEFAULT_MAX_TOTAL_BYTES,
     };
+    use crate::runtime::RuntimeConfig;
 
     #[tokio::test]
     async fn negotiated_and_mirrored_markdown_share_json_ld_cleanup() {

@@ -1191,7 +1191,7 @@ fn assert_compacted(listed: &Value, catalog: &Value, top_level: bool, path: &str
                         let full = catalog[key].as_str().unwrap();
                         assert_eq!(
                             value.as_str().unwrap(),
-                            full.split("\n\n").next().unwrap(),
+                            full.split("\n\n").next().unwrap().trim_end_matches('.'),
                             "{path}"
                         );
                     }
@@ -1225,13 +1225,26 @@ fn assert_compacted(listed: &Value, catalog: &Value, top_level: bool, path: &str
                 }
                 let removable = match key.as_str() {
                     "description" => true,
-                    "default" => value.is_null() || *value == json!(false) || *value == json!([]),
+                    "default" => {
+                        value.is_null()
+                            || *value == json!(false)
+                            || *value == json!(0)
+                            || *value == json!([])
+                            || *value == json!("auto")
+                            || *value == json!("none")
+                    }
                     "format" => value.as_str().is_some_and(|format| format.contains("int")),
                     "oneOf" => listed.contains_key("enum"),
                     "minLength" => {
-                        *value == json!(1)
+                        (*value == json!(1)
                             && [json!(r"\S"), json!(r"^\s*[Hh][Tt][Tt][Pp][Ss]?:\s*\S")]
-                                .contains(&catalog["pattern"])
+                                .contains(&catalog["pattern"]))
+                            || (*value == json!(64)
+                                && catalog["pattern"] == json!(pleb::surface::SHA256_PATTERN))
+                    }
+                    "maxLength" => {
+                        *value == json!(64)
+                            && catalog["pattern"] == json!(pleb::surface::SHA256_PATTERN)
                     }
                     "allOf" => true,
                     _ => false,
@@ -1369,7 +1382,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             assert!(properties["content"].get("maxLength").is_none());
             assert_eq!(
                 properties["content"]["description"],
-                "Inline text, at most 1.5 MiB."
+                "Inline text, at most 1.5 MiB"
             );
         }
         for (key, property) in properties.as_object().unwrap() {

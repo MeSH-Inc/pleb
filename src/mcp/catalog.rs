@@ -172,10 +172,10 @@ fn mcp_core_tool_definitions() -> &'static [Value] {
             }
             let description = match operation {
                 ToolOperation::Fetch => {
-                    "Fetch a URL as clean Markdown. Use focus, find, or outline then sections."
+                    "Fetch a URL as clean Markdown. Use focus, find, or outline then sections"
                 }
                 ToolOperation::Search => {
-                    "Web search. Use read_bytes or outline to read top public hits."
+                    "Web search. Use read_bytes or outline to read top public hits"
                 }
                 ToolOperation::Status => description_summary(schema),
                 _ => unreachable!(),
@@ -197,6 +197,7 @@ fn description_summary(schema: &Value) -> &str {
     description
         .split_once("\n\n")
         .map_or(description, |(summary, _)| summary)
+        .trim_end_matches('.')
 }
 
 pub(crate) fn mcp_input_property_keys_for_profile(

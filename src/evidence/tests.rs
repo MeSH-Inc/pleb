@@ -492,7 +492,7 @@ fn writable_state_bootstrap_creates_multiple_missing_ancestors() {
         Err(EvidenceError::IntegrityMismatch(_))
     ));
     assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o755);
-    crate::context::ensure_private_dir(&root).unwrap();
+    crate::fs_private::ensure_private_dir(&root).unwrap();
     assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o700);
 }
 
@@ -505,7 +505,7 @@ fn state_open_rejects_leaf_symlinks_with_directory_suffixes() {
     symlink(&root, &alias).unwrap();
     for suffix in ["", "/.", "/"] {
         let alias = PathBuf::from(format!("{}{suffix}", alias.display()));
-        assert!(crate::context::ensure_private_dir(&alias).is_err());
+        assert!(crate::fs_private::ensure_private_dir(&alias).is_err());
         assert!(matches!(
             EvidenceStore::new(&alias),
             Err(EvidenceError::IntegrityMismatch(_))

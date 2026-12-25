@@ -8,11 +8,11 @@ use clap::{ArgAction, CommandFactory};
 use schemars::JsonSchema;
 use serde_json::{Map, Value};
 
-use super::extract::ExtractArguments;
-use super::fetch::FetchArguments;
-use super::search::SearchArguments;
-use super::traversal::{CrawlArguments, MapArguments};
-use super::{catalog_input_schema, HTTP_URL_PATTERN, SHA256_PATTERN};
+use crate::arguments::extract::ExtractArguments;
+use crate::arguments::fetch::FetchArguments;
+use crate::arguments::search::SearchArguments;
+use crate::arguments::traversal::{CrawlArguments, MapArguments};
+use crate::arguments::{catalog_input_schema, HTTP_URL_PATTERN};
 use crate::cli::{
     Cli, ExtractCommandLine, FetchCommandLine, GlobalArguments, NetworkArguments,
     StorageStateArguments,
@@ -21,6 +21,7 @@ use crate::mcp::{
     CrawlToolArguments, ExtractToolArguments, FetchToolArguments, MapToolArguments,
     SearchToolArguments,
 };
+use crate::surface::SHA256_PATTERN;
 
 /// A generated reference table, placed between `<!-- pleb:reference <name> -->` markers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
