@@ -1118,6 +1118,7 @@ fn output_definitions_for(operation: SchemaOperation) -> Value {
                 mcp_status_required,
                 json!({
                     "evidence_collections": nonempty_array(reference("ExposedEvidenceCollection")),
+                    "client_hint": string,
                 }),
             ),
         );

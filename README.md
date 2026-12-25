@@ -28,15 +28,15 @@ For verified release archives, source builds with Cronet, or the optional sandbo
 
 ## Agent Setup
 
-`pleb` works directly from the CLI with zero setup. To connect it to Claude Code, Codex, OpenCode, Gemini CLI, Cursor, or Claude Desktop:
+`pleb` works directly from the CLI with zero setup. To connect it to Claude Code, Codex, Antigravity, OpenCode, Gemini CLI, Cursor, or Claude Desktop:
 
 ```bash
-pleb setup          # register MCP server, skill, and Claude Code WebFetch/WebSearch redirect hooks
+pleb setup          # register MCP server, skill, and web-tool redirect hooks (Claude Code & Antigravity)
 pleb auth setup     # optional: add search API keys (or run pleb auth import-env)
-pleb doctor         # verify transport, sandbox, MCP registration, skills, and search (--live probes search)
+pleb doctor         # verify transport, sandbox, MCP configs/approvals, skills, and search (--live probes search)
 ```
 
-Keys stay in macOS Keychain / `0o600` local storage — skip `pleb auth setup` for keyless DuckDuckGo, pass `--dialog` to enter keys via a native password prompt so agents never see them, or use `pleb auth export` for containers and cloud sandboxes. `pleb setup` redirects Claude Code `WebFetch` and `WebSearch` by default; pass `--hooks fallback` to intercept only on errors, `--hooks none` to skip hooks, `--profile core` for a compact 3-tool MCP surface (`pleb_fetch`, `pleb_search`, `pleb_status`), `--public-only` to pin MCP egress to public IPs, or `pleb setup --remove` to undo registration.
+Keys stay in macOS Keychain / `0o600` local storage — skip `pleb auth setup` for keyless DuckDuckGo, pass `--dialog` to enter keys via a native password prompt so agents never see them, or use `pleb auth export` for containers and cloud sandboxes. `pleb setup` redirects Claude Code `WebFetch`/`WebSearch` and Antigravity `search_web` by default; pass `--hooks fallback` to intercept only on errors, `--hooks none` to skip hooks, `--allow-read-tools` to opt into narrow per-tool allow rules for read-only `pleb_*` tools (never `pleb_evidence`), `--profile core` for a compact 3-tool MCP surface (`pleb_fetch`, `pleb_search`, `pleb_status`), `--public-only` to pin MCP egress to public IPs, or `pleb setup --remove` to undo registration.
 
 ## Quick Start
 

@@ -3647,3 +3647,575 @@ async fn doctor_reports_healthy_warnings_and_hard_errors() {
         .iter()
         .any(|c| c["name"] == "evidence"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_antigravity_hooks_allow_read_tools_and_reverse_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let work = TempStateDir::new();
+    let fake_home = work.path().join("home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let state_dir = work.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+
+    // 1. Official `agy` CLI path via mock binary + hooks.json + narrow permissions.
+    let agy_log = work.path().join("agy.log");
+    let mock_agy = work.path().join("mock-agy.sh");
+    std::fs::write(
+        &mock_agy,
+        format!(
+            "#!/bin/sh\necho \"agy:$*\" >> \"{}\"\nexit 0\n",
+            agy_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let agy_hooks = work.path().join("agy/hooks.json");
+    let agy_settings = work.path().join("agy/settings.json");
+    std::fs::create_dir_all(agy_hooks.parent().unwrap()).unwrap();
+    std::fs::write(
+        &agy_hooks,
+        serde_json::to_string_pretty(&json!({
+            "user-lint": {
+                "PostToolUse": [{ "matcher": "run_command", "hooks": [{ "type": "command", "command": "./lint.sh" }] }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &agy_settings,
+        serde_json::to_string_pretty(&json!({
+            "permissions": {
+                "allow": ["command(git)"],
+                "deny": ["command(sudo)"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let out = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_AGY_BIN", &mock_agy)
+        .env("PLEB_ANTIGRAVITY_HOOKS", &agy_hooks)
+        .env("PLEB_ANTIGRAVITY_SETTINGS", &agy_settings)
+        .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args([
+            "--json",
+            "setup",
+            "--target",
+            "antigravity",
+            "--profile",
+            "core",
+            "--allow-read-tools",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "antigravity setup failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["results"][0]["target"], "antigravity");
+    assert_eq!(report["results"][0]["status"], "configured");
+    assert_eq!(
+        std::fs::read_to_string(&agy_log).unwrap().trim(),
+        "agy:mcp add pleb -- /fake/bin/pleb mcp --profile core"
+    );
+    assert_eq!(report["antigravity_hook"]["status"], "configured");
+    assert_eq!(report["antigravity_hook"]["mode"], "redirect");
+    assert!(report["antigravity_hook"]["effect"]
+        .as_str()
+        .unwrap()
+        .contains("search_web"));
+    assert!(report["antigravity_hook"]["undo"]
+        .as_str()
+        .unwrap()
+        .contains("--hooks fallback"));
+    assert_eq!(report["permissions"][0]["target"], "antigravity");
+    assert_eq!(report["permissions"][0]["status"], "configured");
+    assert!(fake_home
+        .join(".gemini/config/skills/pleb/SKILL.md")
+        .is_file());
+
+    let hooks_disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(&agy_hooks).unwrap()).unwrap();
+    assert!(
+        hooks_disk.get("user-lint").is_some(),
+        "must preserve sibling hooks"
+    );
+    assert_eq!(
+        hooks_disk["pleb-websearch"]["PreToolUse"][0]["matcher"],
+        "search_web"
+    );
+    assert_eq!(
+        hooks_disk["pleb-websearch"]["PreToolUse"][0]["hooks"][0]["command"],
+        "/fake/bin/pleb hook antigravity-websearch --mode redirect"
+    );
+
+    let settings_disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(&agy_settings).unwrap()).unwrap();
+    let allow = settings_disk["permissions"]["allow"].as_array().unwrap();
+    assert!(allow.contains(&json!("command(git)")));
+    assert!(allow.contains(&json!("mcp(pleb/pleb_fetch)")));
+    assert!(allow.contains(&json!("mcp(pleb/pleb_search)")));
+    assert!(allow.contains(&json!("mcp(pleb/pleb_status)")));
+    assert!(!allow.contains(&json!("mcp(pleb/pleb_evidence)")));
+    assert!(!allow.contains(&json!("mcp(pleb/*)")));
+    assert_eq!(
+        settings_disk["permissions"]["deny"],
+        json!(["command(sudo)"])
+    );
+
+    // 2. End-to-end binary execution of `pleb hook antigravity-websearch` (redirect & fallback).
+    let mut child = Command::new(pleb_bin)
+        .args(["hook", "antigravity-websearch", "--mode", "redirect"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"toolCall":{"id":"c1","name":"search_web","args":{"query":"cronet http3","domain":"chromium.org"}},"hookEventName":"PreToolUse"}"#,
+        )
+        .await
+        .unwrap();
+    let hook_out = child.wait_with_output().await.unwrap();
+    assert_eq!(
+        hook_out.status.code(),
+        Some(0),
+        "Antigravity PreToolUse deny must exit 0 so Antigravity does not fail open"
+    );
+    let hook_json: Value = serde_json::from_slice(&hook_out.stdout).unwrap();
+    assert_eq!(hook_json["decision"], "deny");
+    assert!(hook_json["reason"]
+        .as_str()
+        .unwrap()
+        .contains("pleb_search"));
+    assert!(hook_json["reason"]
+        .as_str()
+        .unwrap()
+        .contains("chromium.org"));
+
+    // 3. `--remove` unregisters via `agy mcp remove`, strips pleb-websearch hook, and strips narrow rules.
+    let rem = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_AGY_BIN", &mock_agy)
+        .env("PLEB_ANTIGRAVITY_HOOKS", &agy_hooks)
+        .env("PLEB_ANTIGRAVITY_SETTINGS", &agy_settings)
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args(["--json", "setup", "--target", "antigravity", "--remove"])
+        .output()
+        .await
+        .unwrap();
+    assert!(rem.status.success());
+    let rem_json: Value = serde_json::from_slice(&rem.stdout).unwrap();
+    assert_eq!(rem_json["results"][0]["status"], "removed");
+    assert_eq!(rem_json["antigravity_hook"]["status"], "removed");
+    assert_eq!(rem_json["permissions"][0]["status"], "removed");
+    let hooks_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&agy_hooks).unwrap()).unwrap();
+    assert!(hooks_after.get("pleb-websearch").is_none());
+    assert!(hooks_after.get("user-lint").is_some());
+    let settings_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&agy_settings).unwrap()).unwrap();
+    assert_eq!(
+        settings_after["permissions"]["allow"],
+        json!(["command(git)"])
+    );
+    assert_eq!(
+        settings_after["permissions"]["deny"],
+        json!(["command(sudo)"])
+    );
+
+    // 4. Direct JSON fallback when `PLEB_ANTIGRAVITY_MCP_CONFIG` is set and Claude/Codex `--allow-read-tools`.
+    let agy_mcp_cfg = work.path().join("agy/mcp_config.json");
+    std::fs::write(
+        &agy_mcp_cfg,
+        serde_json::to_string_pretty(&json!({"mcpServers": {"other": {"command": "other"}}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let json_fallback = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PATH", "")
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_ANTIGRAVITY_MCP_CONFIG", &agy_mcp_cfg)
+        .env("PLEB_SETUP_BINARY", "/opt/homebrew/bin/pleb")
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args([
+            "--json",
+            "setup",
+            "--target",
+            "antigravity",
+            "--hooks",
+            "none",
+            "--skip-skill",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(json_fallback.status.success());
+    let agy_mcp_disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(&agy_mcp_cfg).unwrap()).unwrap();
+    assert_eq!(agy_mcp_disk["mcpServers"]["other"]["command"], "other");
+    assert_eq!(
+        agy_mcp_disk["mcpServers"]["pleb"]["command"],
+        "/opt/homebrew/bin/pleb"
+    );
+
+    // Claude Code `--allow-read-tools` adds only the 6 read-only tools (never pleb_evidence) and reverses cleanly.
+    let claude_settings = work.path().join("claude/settings.json");
+    std::fs::create_dir_all(claude_settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &claude_settings,
+        serde_json::to_string_pretty(&json!({"permissions": {"allow": ["Bash(git status)"]}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let mock_claude = work.path().join("mock-claude.sh");
+    std::fs::write(&mock_claude, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&mock_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let claude_allow = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_CLAUDE_BIN", &mock_claude)
+        .env("PLEB_CLAUDE_SETTINGS", &claude_settings)
+        .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args([
+            "--json",
+            "setup",
+            "--target",
+            "claude",
+            "--hooks",
+            "none",
+            "--allow-read-tools",
+            "--skip-skill",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(claude_allow.status.success());
+    let claude_disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(&claude_settings).unwrap()).unwrap();
+    let claude_rules = claude_disk["permissions"]["allow"].as_array().unwrap();
+    assert!(claude_rules.contains(&json!("Bash(git status)")));
+    for tool in [
+        "pleb_fetch",
+        "pleb_search",
+        "pleb_crawl",
+        "pleb_map",
+        "pleb_extract",
+        "pleb_status",
+    ] {
+        assert!(claude_rules.contains(&json!(format!("mcp__pleb__{tool}"))));
+    }
+    assert!(!claude_rules.contains(&json!("mcp__pleb__pleb_evidence")));
+
+    // Codex `--allow-read-tools` emits a non-mutating `not_needed` advisory instead of risky TOML surgery.
+    let mock_codex = work.path().join("mock-codex.sh");
+    std::fs::write(&mock_codex, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&mock_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let codex_cfg = work.path().join("codex/config.toml");
+    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&codex_cfg, "# untouched user config\n").unwrap();
+    let codex_allow = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_CODEX_BIN", &mock_codex)
+        .env("PLEB_CODEX_CONFIG", &codex_cfg)
+        .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args([
+            "--json",
+            "setup",
+            "--target",
+            "codex",
+            "--allow-read-tools",
+            "--skip-skill",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(codex_allow.status.success());
+    let codex_json: Value = serde_json::from_slice(&codex_allow.stdout).unwrap();
+    assert_eq!(codex_json["permissions"][0]["target"], "codex");
+    assert_eq!(codex_json["permissions"][0]["status"], "not_needed");
+    assert_eq!(
+        std::fs::read_to_string(&codex_cfg).unwrap(),
+        "# untouched user config\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_inspects_codex_claude_and_antigravity_configs_readonly() {
+    let work = TempStateDir::new();
+    let fake_home = work.path().join("home");
+    let state_dir = work.path().join("state");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+
+    // Create an MCP-exposed evidence collection so Codex evidence approval guidance triggers.
+    let init_ev = Command::new(pleb_bin)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args(["evidence", "init", "audit", "--mcp-access", "read-write"])
+        .output()
+        .await
+        .unwrap();
+    assert!(init_ev.status.success());
+
+    // Codex config with stale binary path and `default_tools_approval_mode = "prompt"`.
+    let codex_cfg = work.path().join("codex/config.toml");
+    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    let codex_before = r#"[mcp_servers.pleb]
+command = "/nonexistent/old/pleb"
+args = ["mcp"]
+default_tools_approval_mode = "prompt"
+"#;
+    std::fs::write(&codex_cfg, codex_before).unwrap();
+
+    // Claude config registered with stale binary, without hooks.
+    let claude_cfg = work.path().join("claude.json");
+    std::fs::write(
+        &claude_cfg,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "pleb": { "command": "/nonexistent/claude/pleb", "args": ["mcp"] }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let claude_settings = work.path().join("claude-settings.json");
+    std::fs::write(&claude_settings, "{}").unwrap();
+
+    // Antigravity MCP disabled + stale hook binary.
+    let agy_mcp = work.path().join("agy-mcp.json");
+    std::fs::write(
+        &agy_mcp,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "pleb": { "command": pleb_bin, "args": ["mcp"], "disabled": true }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let agy_hooks = work.path().join("agy-hooks.json");
+    std::fs::write(
+        &agy_hooks,
+        serde_json::to_string_pretty(&json!({
+            "pleb-websearch": {
+                "PreToolUse": [{
+                    "matcher": "search_web",
+                    "hooks": [{ "type": "command", "command": "/nonexistent/agy/pleb hook antigravity-websearch --mode redirect" }]
+                }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let out = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PATH", "")
+        .env_remove("CODEX_HOME")
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_CODEX_CONFIG", &codex_cfg)
+        .env("PLEB_CLAUDE_CONFIG", &claude_cfg)
+        .env("PLEB_CLAUDE_SETTINGS", &claude_settings)
+        .env("PLEB_ANTIGRAVITY_MCP_CONFIG", &agy_mcp)
+        .env("PLEB_ANTIGRAVITY_HOOKS", &agy_hooks)
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args(["doctor", "--json", "--no-daemon"])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let diags = report["harness_diagnostics"].as_array().unwrap();
+    let codes: Vec<(&str, &str)> = diags
+        .iter()
+        .map(|d| (d["target"].as_str().unwrap(), d["code"].as_str().unwrap()))
+        .collect();
+    assert!(codes.contains(&("codex", "stale_binary")), "{codes:?}");
+    assert!(
+        codes.contains(&("codex", "codex_prompt_blocks_read_tools")),
+        "{codes:?}"
+    );
+    assert!(
+        codes.contains(&("codex", "codex_evidence_requires_approval")),
+        "{codes:?}"
+    );
+    assert!(codes.contains(&("claude", "stale_binary")), "{codes:?}");
+    assert!(
+        codes.contains(&("antigravity", "mcp_disabled")),
+        "{codes:?}"
+    );
+    assert!(
+        codes.contains(&("antigravity", "stale_hook_binary")),
+        "{codes:?}"
+    );
+    assert_eq!(report["antigravity_hook"]["status"], "configured");
+    // Claude MCP configured without hooks warns via claude_hooks check.
+    let claude_hook_check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "claude_hooks")
+        .unwrap();
+    assert_eq!(claude_hook_check["status"], "warn");
+
+    // Verify doctor never mutates config files.
+    assert_eq!(std::fs::read_to_string(&codex_cfg).unwrap(), codex_before);
+
+    // Also test blanket approval warning in Codex config.toml.
+    std::fs::write(
+        &codex_cfg,
+        format!(
+            "[mcp_servers.pleb]\ncommand = \"{pleb_bin}\"\nargs = [\"mcp\"]\ndefault_tools_approval_mode = \"approve\"\n"
+        ),
+    )
+    .unwrap();
+    let blanket_out = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PATH", "")
+        .env_remove("CODEX_HOME")
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_CODEX_CONFIG", &codex_cfg)
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args(["doctor", "--json", "--no-daemon"])
+        .output()
+        .await
+        .unwrap();
+    assert!(blanket_out.status.success());
+    let blanket_report: Value = serde_json::from_slice(&blanket_out.stdout).unwrap();
+    let blanket_codes: Vec<&str> = blanket_report["harness_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert!(
+        blanket_codes.contains(&"codex_blanket_approval_includes_evidence"),
+        "{blanket_codes:?}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_status_emits_client_specific_hints_only_for_known_harnesses() {
+    use crate::common::schema_accepts_strict;
+    use pleb::schema::{contract_catalog, SchemaOperation};
+
+    let state_dir = TempStateDir::new();
+    let catalog = contract_catalog(SchemaOperation::Status);
+    let schema = &catalog["outputs"]["mcp_status_json"];
+
+    for (client_name, expected_substring) in [
+        ("codex-cli", Some("readOnlyHint=true")),
+        ("claude-code", Some("ToolSearch")),
+        ("antigravity", Some("--target antigravity")),
+        ("unknown-test-client", None),
+    ] {
+        let ctx = Arc::new(
+            RuntimeContext::new(RuntimeConfig {
+                state_dir: state_dir.path().to_path_buf(),
+                use_daemon: false,
+                no_web_bot_auth: true,
+                cef_renderer_executable: Some(state_dir.path().join("missing-cef")),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let (mut writer, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            serve_io(ctx, BufReader::new(server_in), server_out)
+                .await
+                .unwrap();
+        });
+        let mut reader = BufReader::new(client_in);
+
+        let _ = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": client_name, "version": "1.0.0" }
+                }
+            }),
+        )
+        .await;
+        let status_resp = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "pleb_status", "arguments": {} }
+            }),
+        )
+        .await;
+        assert_eq!(status_resp["result"]["isError"], false);
+        let structured = &status_resp["result"]["structuredContent"];
+        assert!(
+            schema_accepts_strict(schema, schema, structured),
+            "McpStatusJson schema must accept structuredContent for {client_name}: {structured}"
+        );
+        match expected_substring {
+            Some(substr) => assert!(
+                structured["client_hint"]
+                    .as_str()
+                    .is_some_and(|h| h.contains(substr)),
+                "expected client_hint containing {substr:?} for {client_name}, got {structured}"
+            ),
+            None => assert!(
+                structured.get("client_hint").is_none(),
+                "unexpected client_hint for {client_name}: {structured}"
+            ),
+        }
+        drop(writer);
+        server_task.await.unwrap();
+    }
+}

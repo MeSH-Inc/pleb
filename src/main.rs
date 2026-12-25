@@ -337,6 +337,7 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
             hooks,
             profile,
             public_only,
+            allow_read_tools,
             print_mcp_json,
             skip_skill,
             force,
@@ -357,6 +358,7 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
                 hooks,
                 profile,
                 public_only,
+                allow_read_tools,
                 remove,
                 dry_run,
                 pleb_binary: None,
@@ -406,6 +408,13 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
                 let code =
                     setup::run_claude_websearch_hook(mode, &mut stdin, &mut stdout, &mut stderr)
                         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::HookError, e))?;
+                Ok(ExitCode::from(code))
+            }
+            HookAction::AntigravityWebsearch { mode } => {
+                let mut stdin = std::io::stdin().lock();
+                let mut stdout = std::io::stdout().lock();
+                let code = setup::run_antigravity_websearch_hook(mode, &mut stdin, &mut stdout)
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::HookError, e))?;
                 Ok(ExitCode::from(code))
             }
         })()),

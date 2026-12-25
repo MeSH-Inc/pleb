@@ -14197,6 +14197,9 @@
                 "cef_renderer": {
                   "$ref": "#/$defs/RendererStatus"
                 },
+                "client_hint": {
+                  "type": "string"
+                },
                 "cronet_enabled": {
                   "type": "boolean"
                 },
@@ -14693,6 +14696,9 @@
                 },
                 "cef_renderer": {
                   "$ref": "#/$defs/RendererStatus"
+                },
+                "client_hint": {
+                  "type": "string"
                 },
                 "cronet_enabled": {
                   "type": "boolean"

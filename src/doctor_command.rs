@@ -12,7 +12,8 @@ use pleb::search::{
     SearchProviderStatus,
 };
 use pleb::setup::{
-    inspect_claude_hooks, inspect_harness_registrations, resolve_pleb_binary, ClaudeScope,
+    inspect_antigravity_hooks, inspect_claude_hooks, inspect_harness_diagnostics,
+    inspect_harness_registrations, resolve_pleb_binary, ClaudeScope, HarnessDiagnostic,
     HarnessSetupResult, HookSetupResult,
 };
 use pleb::transport::cef::{self, RendererProbe, RendererStatus};
@@ -59,6 +60,10 @@ pub(crate) struct DoctorReport {
     pub(crate) harnesses: Vec<HarnessSetupResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) claude_hook: Option<HookSetupResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_hook: Option<HookSetupResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) harness_diagnostics: Vec<HarnessDiagnostic>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) skills: Vec<SkillStatusEntry>,
     pub(crate) cronet_enabled: bool,
@@ -109,7 +114,8 @@ pub(crate) async fn run_doctor(
         remediation: None,
     });
 
-    // 2. Harnesses & Claude Code hooks.
+    // 2. Harnesses, hooks, and read-only harness config diagnostics.
+    let evidence_collections = list_exposed_collections_readonly(&config.state_dir);
     let harnesses = inspect_harness_registrations();
     let configured_harnesses: Vec<&str> = harnesses
         .iter()
@@ -118,7 +124,7 @@ pub(crate) async fn run_doctor(
         .collect();
     let unconfigured_harnesses: Vec<&str> = harnesses
         .iter()
-        .filter(|h| h.status == "not_configured")
+        .filter(|h| matches!(h.status, "not_configured" | "disabled"))
         .map(|h| h.target)
         .collect();
     if unconfigured_harnesses.is_empty() {
@@ -133,13 +139,20 @@ pub(crate) async fn run_doctor(
             remediation: None,
         });
     } else {
+        let mut summary = format!(
+            "installed but not registered/enabled for MCP: {}",
+            unconfigured_harnesses.join(", ")
+        );
+        if !configured_harnesses.is_empty() {
+            summary.push_str(&format!(
+                " (configured: {})",
+                configured_harnesses.join(", ")
+            ));
+        }
         checks.push(DoctorCheck {
             name: "harnesses",
             status: CheckStatus::Warn,
-            summary: format!(
-                "installed but not registered for MCP: {}",
-                unconfigured_harnesses.join(", ")
-            ),
+            summary,
             remediation: Some(
                 "Run `pleb setup` to register pleb MCP in detected harnesses.".into(),
             ),
@@ -147,6 +160,9 @@ pub(crate) async fn run_doctor(
     }
 
     let claude_hook = inspect_claude_hooks(ClaudeScope::User);
+    let claude_mcp_configured = harnesses
+        .iter()
+        .any(|h| h.target == "claude" && h.status == "configured");
     if let Some(ref hook) = claude_hook {
         match hook.status {
             "configured" => checks.push(DoctorCheck {
@@ -171,6 +187,16 @@ pub(crate) async fn run_doctor(
                         .into(),
                 ),
             }),
+            "not_configured" if claude_mcp_configured => checks.push(DoctorCheck {
+                name: "claude_hooks",
+                status: CheckStatus::Warn,
+                summary: "pleb MCP registered in Claude Code without WebFetch/WebSearch hooks"
+                    .to_string(),
+                remediation: Some(
+                    "Run `pleb setup --target claude` (or `--hooks fallback`) to wire Claude Code hooks."
+                        .into(),
+                ),
+            }),
             _ => checks.push(DoctorCheck {
                 name: "claude_hooks",
                 status: CheckStatus::Ok,
@@ -178,6 +204,59 @@ pub(crate) async fn run_doctor(
                 remediation: None,
             }),
         }
+    } else if claude_mcp_configured {
+        checks.push(DoctorCheck {
+            name: "claude_hooks",
+            status: CheckStatus::Warn,
+            summary: "pleb MCP registered in Claude Code without WebFetch/WebSearch hooks"
+                .to_string(),
+            remediation: Some(
+                "Run `pleb setup --target claude` (or `--hooks fallback`) to wire Claude Code hooks."
+                    .into(),
+            ),
+        });
+    }
+
+    let antigravity_hook = inspect_antigravity_hooks();
+    if let Some(ref hook) = antigravity_hook {
+        match hook.status {
+            "configured" => checks.push(DoctorCheck {
+                name: "antigravity_hooks",
+                status: CheckStatus::Ok,
+                summary: format!(
+                    "mode={} ({})",
+                    hook.mode,
+                    hook.detail.as_deref().unwrap_or("active")
+                ),
+                remediation: None,
+            }),
+            "disabled" => checks.push(DoctorCheck {
+                name: "antigravity_hooks",
+                status: CheckStatus::Warn,
+                summary: format!(
+                    "disabled ({})",
+                    hook.detail.as_deref().unwrap_or("pleb-websearch disabled")
+                ),
+                remediation: Some(
+                    "Run `pleb setup --target antigravity` to re-enable or `--hooks none` to skip hooks."
+                        .into(),
+                ),
+            }),
+            _ => {}
+        }
+    }
+
+    let harness_diagnostics = inspect_harness_diagnostics(
+        std::path::Path::new(&resolved_bin),
+        !evidence_collections.is_empty(),
+    );
+    for diag in &harness_diagnostics {
+        checks.push(DoctorCheck {
+            name: "harness_config",
+            status: CheckStatus::Warn,
+            summary: format!("{}: {}", diag.target, diag.summary),
+            remediation: Some(diag.remediation.clone()),
+        });
     }
 
     // 3. Installed bundled skills drift.
@@ -406,8 +485,7 @@ pub(crate) async fn run_doctor(
             }
         };
 
-    // 6. Exposed MCP evidence collections (side-effect-free).
-    let evidence_collections = list_exposed_collections_readonly(&config.state_dir);
+    // 6. Exposed MCP evidence collections (side-effect-free; probed earlier for harness checks).
     checks.push(DoctorCheck {
         name: "evidence",
         status: CheckStatus::Ok,
@@ -509,6 +587,8 @@ pub(crate) async fn run_doctor(
         checks,
         harnesses,
         claude_hook,
+        antigravity_hook,
+        harness_diagnostics,
         skills,
         cronet_enabled,
         cef_renderer,

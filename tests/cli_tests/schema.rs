@@ -1307,7 +1307,21 @@ fn checked_tools_list(profile: &str, cap: usize) -> Value {
 #[test]
 fn core_catalog_fits_the_wire_budget_and_recovers_after_an_oversize_id() {
     let tools = checked_tools_list("core", 4096);
-    assert_eq!(tools.as_array().unwrap().len(), 3);
+    let tools = tools.as_array().unwrap();
+    assert_eq!(tools.len(), 3);
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        assert_eq!(
+            tool["annotations"],
+            json!({
+                "readOnlyHint": true,
+                "idempotentHint": true,
+                "destructiveHint": false,
+                "openWorldHint": name != "pleb_status",
+            }),
+            "every core profile tool ({name}) must advertise readOnlyHint=true"
+        );
+    }
 }
 
 #[test]
@@ -1358,7 +1372,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
         assert_eq!(
             tool["annotations"],
             json!({
-                "readOnlyHint": !matches!(name,"fetch"|"evidence"), "idempotentHint": !matches!(name,"fetch"|"evidence"),
+                "readOnlyHint": name != "evidence", "idempotentHint": name != "evidence",
                 "destructiveHint": name == "evidence", "openWorldHint": !matches!(name,"status"|"extract")
             })
         );

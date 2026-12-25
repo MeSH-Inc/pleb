@@ -583,7 +583,7 @@ pub enum Command {
         )]
         profile: McpProfile,
     },
-    /// Register `pleb mcp`, bundled skill, and Claude Code hooks across supported agent harnesses
+    /// Register `pleb mcp`, bundled skill, and harness hooks across supported agent harnesses
     Setup {
         /// Target agent harness to configure
         #[arg(long, value_enum, default_value_t = setup::SetupTarget::All)]
@@ -591,7 +591,7 @@ pub enum Command {
         /// Claude Code MCP scope (user, local, or project)
         #[arg(long, value_enum, default_value_t = setup::ClaudeScope::User)]
         scope: setup::ClaudeScope,
-        /// Claude Code WebFetch + WebSearch hook mode (redirect, fallback, or none)
+        /// Harness web-tool hook mode (redirect, fallback, or none; Claude Code WebFetch/WebSearch and Antigravity search_web)
         #[arg(
             long,
             value_enum,
@@ -606,6 +606,9 @@ pub enum Command {
         /// Register the MCP server with --public-only enabled
         #[arg(long)]
         public_only: bool,
+        /// Opt in to narrow per-tool allow rules for read-only pleb_* MCP tools (never pleb_evidence)
+        #[arg(long, conflicts_with = "print_mcp_json")]
+        allow_read_tools: bool,
         /// Print a portable mcpServers JSON config snippet without modifying any host config
         #[arg(long, conflicts_with_all = ["remove", "dry_run"])]
         print_mcp_json: bool,
@@ -622,7 +625,7 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Run harness hook adapters invoked by Claude Code
+    /// Run harness hook adapters invoked by Claude Code and Antigravity
     Hook {
         #[command(subcommand)]
         action: HookAction,
@@ -892,6 +895,12 @@ pub enum HookAction {
     /// Claude Code WebSearch hook adapter (PreToolUse redirect or PostToolUseFailure fallback)
     ClaudeWebsearch {
         /// Hook mode configured in Claude Code settings
+        #[arg(long, value_enum, default_value_t = setup::HookMode::Redirect)]
+        mode: setup::HookMode,
+    },
+    /// Antigravity search_web hook adapter (PreToolUse redirect or PostToolUse fallback)
+    AntigravityWebsearch {
+        /// Hook mode configured in Antigravity hooks.json
         #[arg(long, value_enum, default_value_t = setup::HookMode::Redirect)]
         mode: setup::HookMode,
     },

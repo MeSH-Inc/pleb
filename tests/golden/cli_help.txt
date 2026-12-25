@@ -20,8 +20,8 @@ Commands:
   stats     Show local usage ledger stats (search credits, fetch efficiency, errors, and disk footprint)
   skill     Print or install the canonical version-locked pleb agent skill
   mcp       Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, pleb_evidence, and pleb_status
-  setup     Register `pleb mcp`, bundled skill, and Claude Code hooks across supported agent harnesses
-  hook      Run harness hook adapters invoked by Claude Code
+  setup     Register `pleb mcp`, bundled skill, and harness hooks across supported agent harnesses
+  hook      Run harness hook adapters invoked by Claude Code and Antigravity
   help      Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1339,7 +1339,7 @@ Global Options:
           Emit JSON output on stdout and JSON error envelopes on stderr
 
 === pleb setup --help ===
-Register `pleb mcp`, bundled skill, and Claude Code hooks across supported agent harnesses
+Register `pleb mcp`, bundled skill, and harness hooks across supported agent harnesses
 
 Usage: pleb setup [OPTIONS]
 
@@ -1348,7 +1348,7 @@ Options:
           Target agent harness to configure
           
           [default: all]
-          [possible values: all, claude, codex, opencode, gemini, cursor, claude-desktop]
+          [possible values: all, claude, codex, antigravity, opencode, gemini, cursor, claude-desktop]
 
       --scope <SCOPE>
           Claude Code MCP scope (user, local, or project)
@@ -1357,7 +1357,7 @@ Options:
           [possible values: user, local, project]
 
       --hooks [<HOOKS>]
-          Claude Code WebFetch + WebSearch hook mode (redirect, fallback, or none)
+          Harness web-tool hook mode (redirect, fallback, or none; Claude Code WebFetch/WebSearch and Antigravity search_web)
           
           [default: redirect]
           [possible values: fallback, redirect, none]
@@ -1373,6 +1373,9 @@ Options:
 
       --public-only
           Register the MCP server with --public-only enabled
+
+      --allow-read-tools
+          Opt in to narrow per-tool allow rules for read-only pleb_* MCP tools (never pleb_evidence)
 
       --print-mcp-json
           Print a portable mcpServers JSON config snippet without modifying any host config
@@ -1408,14 +1411,15 @@ Global Options:
           Emit JSON output on stdout and JSON error envelopes on stderr
 
 === pleb hook --help ===
-Run harness hook adapters invoked by Claude Code
+Run harness hook adapters invoked by Claude Code and Antigravity
 
 Usage: pleb hook [OPTIONS] <COMMAND>
 
 Commands:
-  claude-webfetch   Claude Code WebFetch hook adapter (PreToolUse redirect or PostToolUseFailure fallback)
-  claude-websearch  Claude Code WebSearch hook adapter (PreToolUse redirect or PostToolUseFailure fallback)
-  help              Print this message or the help of the given subcommand(s)
+  claude-webfetch        Claude Code WebFetch hook adapter (PreToolUse redirect or PostToolUseFailure fallback)
+  claude-websearch       Claude Code WebSearch hook adapter (PreToolUse redirect or PostToolUseFailure fallback)
+  antigravity-websearch  Antigravity search_web hook adapter (PreToolUse redirect or PostToolUse fallback)
+  help                   Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help
@@ -1458,7 +1462,7 @@ Commands:
   stats     Show local usage ledger stats (search credits, fetch efficiency, errors, and disk footprint)
   skill     Print or install the canonical version-locked pleb agent skill
   mcp       Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, pleb_evidence, and pleb_status
-  setup     Register `pleb mcp`, bundled skill, and Claude Code hooks across supported agent harnesses
-  hook      Run harness hook adapters invoked by Claude Code
+  setup     Register `pleb mcp`, bundled skill, and harness hooks across supported agent harnesses
+  hook      Run harness hook adapters invoked by Claude Code and Antigravity
   help      Print this message or the help of the given subcommand(s)
 

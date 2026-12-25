@@ -539,9 +539,51 @@ fn format_mcp_status(budget: WireBudget<'_>, status: Value) -> Result<Value, Rpc
     budget.require_fit(budget.success(summary, || status))
 }
 
+fn mcp_client_hint(
+    client_name: Option<&str>,
+    profile: McpProfile,
+    has_exposed_evidence: bool,
+) -> Option<&'static str> {
+    let name = client_name?.trim().to_ascii_lowercase();
+    if name.contains("claude") {
+        Some(match profile {
+            McpProfile::Full => {
+                "Claude Code defers MCP tools behind ToolSearch; run `pleb setup --target claude` for WebFetch/WebSearch hooks, `--allow-read-tools` to pre-allow read-only pleb_* tools (never pleb_evidence), or `--profile core` for a compact 3-tool catalog."
+            }
+            McpProfile::Core => {
+                "Claude Code defers MCP tools behind ToolSearch; run `pleb setup --target claude --profile core --allow-read-tools` to pre-allow all 3 read-only core tools."
+            }
+        })
+    } else if name.contains("codex") {
+        Some(match (profile, has_exposed_evidence) {
+            (McpProfile::Full, true) => {
+                "Read-only pleb_* tools (including pleb_fetch) advertise readOnlyHint=true for Codex; for non-interactive pleb_evidence calls add `[mcp_servers.pleb.tools.pleb_evidence]` `approval_mode = \"approve\"` in config.toml (avoid blanket server approval), or use `--profile core` when evidence is unneeded."
+            }
+            (McpProfile::Full, false) => {
+                "All read-only pleb_* tools (including pleb_fetch) advertise readOnlyHint=true for Codex; use `--profile core` for a compact 3-tool catalog (<4 KiB) without pleb_evidence."
+            }
+            (McpProfile::Core, _) => {
+                "Running `--profile core`: all 3 exposed tools (pleb_fetch, pleb_search, pleb_status) advertise readOnlyHint=true for Codex."
+            }
+        })
+    } else if name.contains("antigravity") || name == "agy" {
+        Some(
+            "Antigravity supports `pleb setup --target antigravity` (MCP, skill, and search_web hook) and opt-in `--allow-read-tools` for narrow `mcp(pleb/pleb_*)` allow rules (never pleb_evidence).",
+        )
+    } else if name.contains("cursor") && profile == McpProfile::Full {
+        Some(
+            "All read-only pleb_* tools advertise readOnlyHint=true; pass `pleb setup --target cursor --profile core` for a compact 3-tool catalog.",
+        )
+    } else {
+        None
+    }
+}
+
 async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
     let config = ctx.config.clone();
     let state_dir = config.state_dir.clone();
+    let profile = config.mcp_profile;
+    let client_name = ctx.mcp_client_name();
     let cdp_url = ctx
         .configured_cdp_url()
         .map(|u| crate::transport::cdp::sanitize_cdp_url_for_display(&u));
@@ -572,8 +614,12 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
         "search_onboarding": probe.search_onboarding,
         "agent_identity": probe.agent_identity,
     });
-    if !probe.evidence_collections.is_empty() {
+    let has_exposed_evidence = !probe.evidence_collections.is_empty();
+    if has_exposed_evidence {
         payload["evidence_collections"] = json!(probe.evidence_collections);
+    }
+    if let Some(hint) = mcp_client_hint(client_name.as_deref(), profile, has_exposed_evidence) {
+        payload["client_hint"] = json!(hint);
     }
     Ok(payload)
 }

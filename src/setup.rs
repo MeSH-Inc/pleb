@@ -1,10 +1,13 @@
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::context::McpProfile;
 
 static SETTINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -15,6 +18,7 @@ pub enum SetupTarget {
     All,
     Claude,
     Codex,
+    Antigravity,
     Opencode,
     Gemini,
     Cursor,
@@ -68,8 +72,9 @@ pub struct SetupOptions {
     pub target: SetupTarget,
     pub claude_scope: ClaudeScope,
     pub hooks: HookMode,
-    pub profile: crate::context::McpProfile,
+    pub profile: McpProfile,
     pub public_only: bool,
+    pub allow_read_tools: bool,
     pub remove: bool,
     pub dry_run: bool,
     pub pleb_binary: Option<PathBuf>,
@@ -81,8 +86,9 @@ impl Default for SetupOptions {
             target: SetupTarget::All,
             claude_scope: ClaudeScope::User,
             hooks: HookMode::Redirect,
-            profile: crate::context::McpProfile::Full,
+            profile: McpProfile::Full,
             public_only: false,
+            allow_read_tools: false,
             remove: false,
             dry_run: false,
             pleb_binary: None,
@@ -123,6 +129,33 @@ pub struct HookSetupResult {
     pub undo: Option<&'static str>,
 }
 
+/// Outcome of configuring or removing opt-in narrow read-only MCP tool allow rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PermissionSetupResult {
+    pub target: &'static str,
+    pub status: &'static str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<&'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<&'static str>,
+}
+
+/// Read-only runtime trap or drift diagnostic discovered in a local harness configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HarnessDiagnostic {
+    pub target: &'static str,
+    pub code: &'static str,
+    pub severity: &'static str,
+    pub summary: String,
+    pub remediation: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SetupReport {
     pub pleb_binary: String,
@@ -131,6 +164,10 @@ pub struct SetupReport {
     pub results: Vec<HarnessSetupResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook: Option<HookSetupResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_hook: Option<HookSetupResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<PermissionSetupResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SkillInstallStatus>,
     /// Set when this run registered or would register the MCP server: its tools appear only in
@@ -252,6 +289,18 @@ pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
         )?);
     }
 
+    if matches!(options.target, SetupTarget::All | SetupTarget::Antigravity) {
+        if let Some(res) = configure_antigravity_mcp(
+            &pleb_str,
+            &mcp_args,
+            options.remove,
+            options.dry_run,
+            explicit_single,
+        )? {
+            results.push(res);
+        }
+    }
+
     for json_target in [
         SetupTarget::Opencode,
         SetupTarget::Gemini,
@@ -272,12 +321,19 @@ pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
         }
     }
 
+    let claude_detected = results
+        .iter()
+        .any(|r| r.target == "claude" && r.status != "not_found");
+    let codex_detected = results
+        .iter()
+        .any(|r| r.target == "codex" && r.status != "not_found");
+    let antigravity_detected = results
+        .iter()
+        .any(|r| r.target == "antigravity" && r.status != "not_found");
+
     let hook = if matches!(options.target, SetupTarget::All | SetupTarget::Claude)
         && options.hooks != HookMode::None
     {
-        let claude_detected = results
-            .iter()
-            .any(|r| r.target == "claude" && r.status != "not_found");
         configure_claude_hooks(
             options.claude_scope,
             options.hooks,
@@ -298,12 +354,72 @@ pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
         None
     };
 
+    let antigravity_hook = if matches!(options.target, SetupTarget::All | SetupTarget::Antigravity)
+        && options.hooks != HookMode::None
+    {
+        configure_antigravity_hooks(
+            options.hooks,
+            &pleb_str,
+            options.remove,
+            options.dry_run,
+            options.target == SetupTarget::Antigravity || antigravity_detected,
+        )?
+        .map(|mut hook| {
+            if !options.remove && matches!(hook.status, "configured" | "planned" | "up_to_date") {
+                let (effect, undo) = antigravity_hook_effect_and_undo(options.hooks);
+                hook.effect = effect;
+                hook.undo = undo;
+            }
+            hook
+        })
+    } else {
+        None
+    };
+
+    let mut permissions = Vec::new();
+    if options.allow_read_tools || options.remove {
+        if matches!(options.target, SetupTarget::All | SetupTarget::Claude)
+            && (options.target == SetupTarget::Claude || claude_detected)
+        {
+            if let Some(res) = configure_claude_read_permissions(
+                options.claude_scope,
+                options.profile,
+                options.allow_read_tools,
+                options.remove,
+                options.dry_run,
+            )? {
+                permissions.push(res);
+            }
+        }
+        if matches!(options.target, SetupTarget::All | SetupTarget::Antigravity)
+            && (options.target == SetupTarget::Antigravity || antigravity_detected)
+        {
+            if let Some(res) = configure_antigravity_read_permissions(
+                options.profile,
+                options.allow_read_tools,
+                options.remove,
+                options.dry_run,
+            )? {
+                permissions.push(res);
+            }
+        }
+        if options.allow_read_tools
+            && !options.remove
+            && matches!(options.target, SetupTarget::All | SetupTarget::Codex)
+            && (options.target == SetupTarget::Codex || codex_detected)
+        {
+            permissions.push(codex_read_permissions_advisory(options.profile));
+        }
+    }
+
     Ok(SetupReport {
         pleb_binary: pleb_str,
         dry_run: options.dry_run,
         remove: options.remove,
         results,
         hook,
+        antigravity_hook,
+        permissions,
         skills: Vec::new(),
         restart_hint: (!options.remove).then_some(RESTART_HINT),
         search_onboarding: None,
@@ -476,6 +592,638 @@ pub fn run_claude_websearch_hook(
     stderr: &mut impl Write,
 ) -> Result<u8> {
     run_claude_hook(&WEBSEARCH_HOOK_SPEC, mode, stdin, stdout, stderr)
+}
+
+const ANTIGRAVITY_HOOK_KEY: &str = "pleb-websearch";
+
+fn antigravity_hook_effect_and_undo(
+    mode: HookMode,
+) -> (Option<&'static str>, Option<&'static str>) {
+    match mode {
+        HookMode::Redirect => (
+            Some("Antigravity search_web calls are redirected to pleb before they run."),
+            Some("pleb setup --target antigravity --hooks fallback (pleb only after search_web fails) or pleb setup --target antigravity --remove"),
+        ),
+        HookMode::Fallback => (
+            Some("When Antigravity search_web fails, Antigravity is told to retry with pleb."),
+            Some("pleb setup --target antigravity --remove (also unregisters the pleb MCP server)"),
+        ),
+        HookMode::None => (None, None),
+    }
+}
+
+fn sanitize_hook_value(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    (!cleaned.trim().is_empty()).then_some(cleaned)
+}
+
+/// Executes the Antigravity `search_web` hook protocol using strict camelCase protojson on stdout.
+///
+/// Always exits with status `0` because Antigravity treats non-zero exit codes in user hooks
+/// as fail-open execution failures; `redirect` returns `{"decision":"deny","reason":...}` for
+/// `PreToolUse`, while `fallback` returns `{}` on success or `{"overwriteResult":...}` when
+/// `PostToolUse` reports a non-empty `error`.
+pub fn run_antigravity_websearch_hook(
+    mode: HookMode,
+    stdin: &mut impl Read,
+    stdout: &mut impl Write,
+) -> Result<u8> {
+    let mut buf = Vec::new();
+    stdin.take(MAX_HOOK_STDIN_BYTES).read_to_end(&mut buf)?;
+    if mode == HookMode::None {
+        writeln!(stdout, "{{}}")?;
+        stdout.flush()?;
+        return Ok(0);
+    }
+
+    let parsed = (!buf.is_empty())
+        .then(|| serde_json::from_slice::<Value>(&buf).ok())
+        .flatten();
+    let tool_args = parsed
+        .as_ref()
+        .and_then(|v| v.get("toolCall"))
+        .and_then(|tc| {
+            tc.get("args")
+                .or_else(|| tc.get("arguments"))
+                .and_then(Value::as_object)
+        });
+    let query = tool_args
+        .and_then(|a| a.get("query"))
+        .and_then(Value::as_str)
+        .and_then(|s| sanitize_hook_value(s, 512));
+    let domain = tool_args
+        .and_then(|a| a.get("domain"))
+        .and_then(Value::as_str)
+        .and_then(|s| sanitize_hook_value(s, 256));
+
+    let (mcp_hint, cli_hint) = match (query.as_deref(), domain.as_deref()) {
+        (Some(q), Some(d)) => (
+            format!("`pleb_search` (query={q:?}, site={d:?})"),
+            format!("`pleb search --site {d:?} {q:?}`"),
+        ),
+        (Some(q), None) => (
+            format!("`pleb_search` (query={q:?})"),
+            format!("`pleb search {q:?}`"),
+        ),
+        (None, Some(d)) => (
+            format!("`pleb_search` (site={d:?})"),
+            format!("`pleb search --site {d:?} <query>`"),
+        ),
+        (None, None) => (
+            "`pleb_search`".to_string(),
+            "`pleb search <query>`".to_string(),
+        ),
+    };
+
+    match mode {
+        HookMode::Redirect => {
+            let reason = format!(
+                "Use {mcp_hint} or {cli_hint} instead of built-in search_web ({}). {}",
+                WEBSEARCH_HOOK_SPEC.reason_clause, WEBSEARCH_HOOK_SPEC.guidance
+            );
+            let payload = json!({
+                "decision": "deny",
+                "reason": reason,
+            });
+            writeln!(stdout, "{payload}")?;
+            stdout.flush()?;
+            Ok(0)
+        }
+        HookMode::Fallback => {
+            let err_text = parsed
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(Value::as_str)
+                .and_then(|s| sanitize_hook_value(s, 512));
+            let payload = match err_text {
+                Some(err) => {
+                    let retry = format!(
+                        "{err}\n\nsearch_web failed. Retry with {mcp_hint} or {cli_hint} ({}). {}",
+                        WEBSEARCH_HOOK_SPEC.reason_clause, WEBSEARCH_HOOK_SPEC.guidance
+                    );
+                    json!({ "overwriteResult": retry })
+                }
+                None => json!({}),
+            };
+            writeln!(stdout, "{payload}")?;
+            stdout.flush()?;
+            Ok(0)
+        }
+        HookMode::None => Ok(0),
+    }
+}
+
+fn env_path_or_home(env_var: &str, rel_path: &str) -> Result<PathBuf> {
+    if let Some(override_path) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(override_path));
+    }
+    Ok(resolve_home_dir()?.join(rel_path))
+}
+
+fn resolve_antigravity_mcp_config_path() -> Result<PathBuf> {
+    env_path_or_home(
+        "PLEB_ANTIGRAVITY_MCP_CONFIG",
+        ".gemini/config/mcp_config.json",
+    )
+}
+
+fn resolve_antigravity_hooks_path() -> Result<PathBuf> {
+    env_path_or_home("PLEB_ANTIGRAVITY_HOOKS", ".gemini/config/hooks.json")
+}
+
+fn resolve_antigravity_settings_path() -> Result<PathBuf> {
+    env_path_or_home(
+        "PLEB_ANTIGRAVITY_SETTINGS",
+        ".gemini/antigravity-cli/settings.json",
+    )
+}
+
+fn resolve_claude_config_path() -> Result<PathBuf> {
+    env_path_or_home("PLEB_CLAUDE_CONFIG", ".claude.json")
+}
+
+fn resolve_codex_config_path() -> Result<PathBuf> {
+    if let Some(override_path) = std::env::var_os("PLEB_CODEX_CONFIG").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(override_path));
+    }
+    let base = match std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => resolve_home_dir()?.join(".codex"),
+    };
+    Ok(base.join("config.toml"))
+}
+
+fn detect_antigravity_markers() -> bool {
+    if std::env::var_os("PLEB_ANTIGRAVITY_MCP_CONFIG").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("PLEB_ANTIGRAVITY_HOOKS").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("PLEB_ANTIGRAVITY_SETTINGS").is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    if resolve_harness_binary("PLEB_AGY_BIN", "agy").is_some() {
+        return true;
+    }
+    let Ok(home) = resolve_home_dir() else {
+        return false;
+    };
+    // Do NOT treat `~/.gemini/config/` alone as proof Antigravity is installed, because
+    // `pleb skill install` creates `~/.gemini/config/skills/pleb/` on all machines.
+    home.join(".gemini/config/mcp_config.json").exists()
+        || home.join(".gemini/config/config.json").exists()
+        || home.join(".gemini/antigravity").exists()
+        || home.join(".gemini/antigravity-cli").exists()
+}
+
+fn configure_antigravity_mcp(
+    pleb_bin: &str,
+    mcp_args: &[&str],
+    remove: bool,
+    dry_run: bool,
+    explicit: bool,
+) -> Result<Option<HarnessSetupResult>> {
+    let config_override =
+        std::env::var_os("PLEB_ANTIGRAVITY_MCP_CONFIG").is_some_and(|v| !v.is_empty());
+    let agy_bin = resolve_harness_binary("PLEB_AGY_BIN", "agy");
+    let detected = detect_antigravity_markers();
+
+    if !explicit && !detected {
+        return Ok(None);
+    }
+
+    // Prefer the official `agy mcp` CLI whenever available and no custom config file override is set.
+    if !config_override && agy_bin.is_some() {
+        let remove_args = ["mcp", "remove", "pleb"];
+        let mut add_args: Vec<&str> = vec!["mcp", "add", "pleb", "--", pleb_bin];
+        add_args.extend(mcp_args.iter().copied());
+        return setup_harness(
+            HarnessSpec {
+                target: "antigravity",
+                display_name: "Antigravity",
+                env_var: "PLEB_AGY_BIN",
+                cli_name: "agy",
+                install_hint: "Antigravity CLI",
+                remove_args: &remove_args,
+                add_args: &add_args,
+                detail: None,
+            },
+            remove,
+            dry_run,
+            explicit,
+        )
+        .map(Some);
+    }
+
+    let config_path = resolve_antigravity_mcp_config_path()?;
+    let path_str = config_path.display().to_string();
+    let action_cmd = if remove {
+        format!("remove mcpServers.pleb from {path_str}")
+    } else {
+        format!("update mcpServers.pleb in {path_str}")
+    };
+
+    if dry_run {
+        return Ok(Some(HarnessSetupResult {
+            target: "antigravity",
+            status: "planned",
+            binary: agy_bin.map(|p| p.display().to_string()),
+            command: action_cmd,
+            detail: Some(path_str),
+        }));
+    }
+
+    if remove && !config_path.exists() {
+        return Ok(Some(HarnessSetupResult {
+            target: "antigravity",
+            status: "not_present",
+            binary: agy_bin.map(|p| p.display().to_string()),
+            command: action_cmd,
+            detail: Some(path_str),
+        }));
+    }
+
+    let status = update_settings_json(&config_path, remove, |root, original| {
+        if remove {
+            let removed = root
+                .as_object_mut()
+                .and_then(|o| o.get_mut("mcpServers"))
+                .and_then(Value::as_object_mut)
+                .is_some_and(|servers| servers.remove("pleb").is_some());
+            Ok(if removed { "removed" } else { "not_present" })
+        } else {
+            let root_obj = root.as_object_mut().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "expected top-level JSON object in {}",
+                    config_path.display()
+                )
+            })?;
+            let servers = root_obj
+                .entry("mcpServers")
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "expected \"mcpServers\" to be a JSON object in {}",
+                        config_path.display()
+                    )
+                })?;
+            servers.insert(
+                "pleb".to_string(),
+                json!({
+                    "command": pleb_bin,
+                    "args": mcp_args,
+                }),
+            );
+            Ok(if root == original {
+                "up_to_date"
+            } else {
+                "configured"
+            })
+        }
+    })?;
+
+    Ok(Some(HarnessSetupResult {
+        target: "antigravity",
+        status,
+        binary: agy_bin.map(|p| p.display().to_string()),
+        command: action_cmd,
+        detail: Some(path_str),
+    }))
+}
+
+fn antigravity_hook_event_name(mode: HookMode) -> &'static str {
+    match mode {
+        HookMode::Redirect => "PreToolUse",
+        HookMode::Fallback => "PostToolUse",
+        HookMode::None => "",
+    }
+}
+
+fn configure_antigravity_hooks(
+    mode: HookMode,
+    pleb_bin: &str,
+    remove: bool,
+    dry_run: bool,
+    antigravity_explicit_or_present: bool,
+) -> Result<Option<HookSetupResult>> {
+    let hooks_override = std::env::var_os("PLEB_ANTIGRAVITY_HOOKS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let hooks_path = match &hooks_override {
+        Some(p) => p.clone(),
+        None => resolve_antigravity_hooks_path()?,
+    };
+    let path_str = hooks_path.display().to_string();
+    let exists = hooks_path.exists();
+    if !antigravity_explicit_or_present && hooks_override.is_none() && !exists {
+        return Ok(None);
+    }
+
+    let websearch_cmd = format_hook_command(pleb_bin, "antigravity-websearch", mode);
+    let event = antigravity_hook_event_name(mode);
+    if dry_run {
+        return Ok(Some(HookSetupResult {
+            target: "antigravity",
+            mode: mode.as_str(),
+            status: "planned",
+            settings_path: path_str,
+            detail: Some(if remove {
+                "remove pleb search_web hook".to_string()
+            } else {
+                format!("{event} -> {websearch_cmd}")
+            }),
+            effect: None,
+            undo: None,
+        }));
+    }
+
+    if !exists && remove {
+        return Ok(Some(HookSetupResult {
+            target: "antigravity",
+            mode: mode.as_str(),
+            status: "not_present",
+            settings_path: path_str,
+            detail: None,
+            effect: None,
+            undo: None,
+        }));
+    }
+
+    let status = update_settings_json(&hooks_path, remove, |root, original| {
+        let root_obj = root.as_object_mut().ok_or_else(|| {
+            anyhow::anyhow!("expected top-level JSON object in {}", hooks_path.display())
+        })?;
+        let removed_any = root_obj.remove(ANTIGRAVITY_HOOK_KEY).is_some();
+        if remove {
+            Ok(if removed_any {
+                "removed"
+            } else {
+                "not_present"
+            })
+        } else {
+            root_obj.insert(
+                ANTIGRAVITY_HOOK_KEY.to_string(),
+                json!({
+                    event: [{
+                        "matcher": "search_web",
+                        "hooks": [{
+                            "type": "command",
+                            "command": websearch_cmd,
+                        }],
+                    }],
+                }),
+            );
+            Ok(if root == original {
+                "up_to_date"
+            } else {
+                "configured"
+            })
+        }
+    })?;
+
+    Ok(Some(HookSetupResult {
+        target: "antigravity",
+        mode: mode.as_str(),
+        status,
+        settings_path: path_str,
+        detail: (!remove).then(|| format!("event={event}")),
+        effect: None,
+        undo: None,
+    }))
+}
+
+/// Read-only MCP tool names eligible for opt-in `--allow-read-tools`.
+/// `pleb_evidence` is strictly excluded because it carries `destructiveHint: true`.
+const CORE_READ_ONLY_TOOLS: &[&str] = &["pleb_fetch", "pleb_search", "pleb_status"];
+const FULL_READ_ONLY_TOOLS: &[&str] = &[
+    "pleb_fetch",
+    "pleb_search",
+    "pleb_crawl",
+    "pleb_map",
+    "pleb_extract",
+    "pleb_status",
+];
+
+fn read_only_tools_for_profile(profile: McpProfile) -> &'static [&'static str] {
+    match profile {
+        McpProfile::Core => CORE_READ_ONLY_TOOLS,
+        McpProfile::Full => FULL_READ_ONLY_TOOLS,
+    }
+}
+
+fn claude_allow_rule(tool: &str) -> String {
+    format!("mcp__pleb__{tool}")
+}
+
+fn antigravity_allow_rule(tool: &str) -> String {
+    format!("mcp(pleb/{tool})")
+}
+
+fn update_allow_rules_json(
+    path: &Path,
+    desired_rules: &[String],
+    all_managed_rules: &[String],
+    remove: bool,
+) -> Result<&'static str> {
+    update_settings_json(path, remove, |root, original| {
+        let root_obj = root.as_object_mut().ok_or_else(|| {
+            anyhow::anyhow!("expected top-level JSON object in {}", path.display())
+        })?;
+        if remove {
+            let Some(perms_obj) = root_obj
+                .get_mut("permissions")
+                .and_then(Value::as_object_mut)
+            else {
+                return Ok("not_present");
+            };
+            let Some(allow_arr) = perms_obj.get_mut("allow").and_then(Value::as_array_mut) else {
+                return Ok("not_present");
+            };
+            let before = allow_arr.len();
+            allow_arr.retain(|entry| {
+                !entry
+                    .as_str()
+                    .is_some_and(|rule| all_managed_rules.iter().any(|m| m == rule))
+            });
+            let removed = allow_arr.len() != before;
+            if removed && allow_arr.is_empty() {
+                perms_obj.remove("allow");
+                if perms_obj.is_empty() {
+                    root_obj.remove("permissions");
+                }
+            }
+            return Ok(if removed { "removed" } else { "not_present" });
+        }
+
+        let perms_obj = root_obj
+            .entry("permissions")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "expected \"permissions\" to be a JSON object in {}",
+                    path.display()
+                )
+            })?;
+        let allow_arr = perms_obj
+            .entry("allow")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "expected permissions.allow to be a JSON array in {}",
+                    path.display()
+                )
+            })?;
+        for rule in desired_rules {
+            if !allow_arr.iter().any(|v| v.as_str() == Some(rule.as_str())) {
+                allow_arr.push(Value::String(rule.clone()));
+            }
+        }
+        Ok(if root == original {
+            "up_to_date"
+        } else {
+            "configured"
+        })
+    })
+}
+
+struct ReadPermissionHostSpec {
+    target: &'static str,
+    settings_path: PathBuf,
+    format_rule: fn(&str) -> String,
+    effect: &'static str,
+    undo: &'static str,
+}
+
+fn configure_json_read_permissions(
+    spec: ReadPermissionHostSpec,
+    profile: McpProfile,
+    explicit_allow_flag: bool,
+    remove: bool,
+    dry_run: bool,
+) -> Result<Option<PermissionSetupResult>> {
+    let path_str = spec.settings_path.display().to_string();
+    let tools = read_only_tools_for_profile(profile);
+    let desired: Vec<String> = tools.iter().map(|t| (spec.format_rule)(t)).collect();
+    let all_managed: Vec<String> = FULL_READ_ONLY_TOOLS
+        .iter()
+        .map(|t| (spec.format_rule)(t))
+        .collect();
+
+    if dry_run {
+        if remove && !explicit_allow_flag {
+            return Ok(None);
+        }
+        return Ok(Some(PermissionSetupResult {
+            target: spec.target,
+            status: "planned",
+            settings_path: Some(path_str),
+            tools: tools.to_vec(),
+            detail: Some(if remove {
+                "remove narrow pleb read-only tool allow rules from permissions.allow".to_string()
+            } else {
+                format!("add {} to permissions.allow", desired.join(", "))
+            }),
+            effect: (!remove).then_some(spec.effect),
+            undo: (!remove).then_some(spec.undo),
+        }));
+    }
+
+    if remove && !spec.settings_path.exists() {
+        return Ok(explicit_allow_flag.then_some(PermissionSetupResult {
+            target: spec.target,
+            status: "not_present",
+            settings_path: Some(path_str),
+            tools: Vec::new(),
+            detail: None,
+            effect: None,
+            undo: None,
+        }));
+    }
+
+    let status = update_allow_rules_json(&spec.settings_path, &desired, &all_managed, remove)?;
+    if remove && status == "not_present" && !explicit_allow_flag {
+        return Ok(None);
+    }
+
+    Ok(Some(PermissionSetupResult {
+        target: spec.target,
+        status,
+        settings_path: Some(path_str),
+        tools: if remove { Vec::new() } else { tools.to_vec() },
+        detail: (!remove).then(|| format!("{} read-only tool rule(s)", desired.len())),
+        effect: (!remove).then_some(spec.effect),
+        undo: (!remove).then_some(spec.undo),
+    }))
+}
+
+fn configure_claude_read_permissions(
+    scope: ClaudeScope,
+    profile: McpProfile,
+    explicit_allow_flag: bool,
+    remove: bool,
+    dry_run: bool,
+) -> Result<Option<PermissionSetupResult>> {
+    let settings_path = match std::env::var_os("PLEB_CLAUDE_SETTINGS").filter(|v| !v.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => resolve_claude_settings_path(scope)?,
+    };
+    configure_json_read_permissions(
+        ReadPermissionHostSpec {
+            target: "claude",
+            settings_path,
+            format_rule: claude_allow_rule,
+            effect: "Pre-allows narrow read-only pleb_* MCP tools in Claude Code permissions.allow (pleb_evidence remains gated).",
+            undo: "pleb setup --target claude --allow-read-tools --remove (also unregisters pleb MCP and hooks)",
+        },
+        profile,
+        explicit_allow_flag,
+        remove,
+        dry_run,
+    )
+}
+
+fn configure_antigravity_read_permissions(
+    profile: McpProfile,
+    explicit_allow_flag: bool,
+    remove: bool,
+    dry_run: bool,
+) -> Result<Option<PermissionSetupResult>> {
+    configure_json_read_permissions(
+        ReadPermissionHostSpec {
+            target: "antigravity",
+            settings_path: resolve_antigravity_settings_path()?,
+            format_rule: antigravity_allow_rule,
+            effect: "Pre-allows narrow read-only mcp(pleb/pleb_*) tools in Antigravity CLI permissions.allow (pleb_evidence remains gated).",
+            undo: "pleb setup --target antigravity --allow-read-tools --remove (also unregisters pleb MCP and hooks)",
+        },
+        profile,
+        explicit_allow_flag,
+        remove,
+        dry_run,
+    )
+}
+
+fn codex_read_permissions_advisory(profile: McpProfile) -> PermissionSetupResult {
+    let config_path = resolve_codex_config_path()
+        .ok()
+        .map(|p| p.display().to_string());
+    PermissionSetupResult {
+        target: "codex",
+        status: "not_needed",
+        settings_path: config_path,
+        tools: read_only_tools_for_profile(profile).to_vec(),
+        detail: Some(
+            "Read-only pleb_* tools (including pleb_fetch) already advertise readOnlyHint=true and are auto-allowed under Codex's default policy; if config.toml sets default_tools_approval_mode = \"prompt\", add per-tool [mcp_servers.pleb.tools.<tool>] approval_mode = \"approve\" entries instead of blanket-approving pleb_evidence."
+                .to_string(),
+        ),
+        effect: None,
+        undo: None,
+    }
 }
 
 fn configure_claude_hooks(
@@ -879,26 +1627,503 @@ fn configure_json_mcp_host(
     }))
 }
 
-/// Inspects configured harness registrations and Claude hooks (read-only) for `pleb doctor`.
+/// Parsed subset of Codex `config.toml` relevant to `[mcp_servers.pleb]`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CodexPlebConfig {
+    present: bool,
+    enabled: bool,
+    command: Option<String>,
+    args: Vec<String>,
+    profile: McpProfile,
+    default_tools_approval_mode: Option<String>,
+    tool_approval_modes: BTreeMap<String, String>,
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn split_toml_dotted_keys(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '.' => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    parts
+}
+
+fn parse_toml_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return Some(inner.to_string());
+    }
+    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            cur.push(ch);
+            if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            ',' => {
+                if let Some(val) = parse_toml_string(&cur) {
+                    items.push(val);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        if let Some(val) = parse_toml_string(&cur) {
+            items.push(val);
+        }
+    }
+    Some(items)
+}
+
+fn split_toml_key_value(line: &str) -> Option<(&str, &str)> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '=' => return Some((line[..idx].trim(), line[idx + 1..].trim())),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn toml_brackets_balanced(text: &str) -> bool {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth <= 0
+}
+
+fn profile_from_mcp_args(args: &[String]) -> McpProfile {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--profile=core" {
+            return McpProfile::Core;
+        }
+        if arg == "--profile" && iter.next().is_some_and(|v| v == "core") {
+            return McpProfile::Core;
+        }
+    }
+    McpProfile::Full
+}
+
+fn parse_codex_pleb_config(raw: &str) -> CodexPlebConfig {
+    let mut cfg = CodexPlebConfig {
+        enabled: true,
+        ..CodexPlebConfig::default()
+    };
+    let mut section: Vec<String> = Vec::new();
+    let mut lines = raw.lines().peekable();
+
+    while let Some(raw_line) = lines.next() {
+        let stripped = strip_toml_comment(raw_line).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if stripped.starts_with('[') && stripped.ends_with(']') {
+            let inner = if let Some(arr) = stripped
+                .strip_prefix("[[")
+                .and_then(|s| s.strip_suffix("]]"))
+            {
+                // Array of tables resets section outside mcp_servers.pleb
+                let _ = arr;
+                section = vec!["__array__".to_string()];
+                continue;
+            } else {
+                &stripped[1..stripped.len() - 1]
+            };
+            section = split_toml_dotted_keys(inner);
+            if section.len() >= 2 && section[0] == "mcp_servers" && section[1] == "pleb" {
+                cfg.present = true;
+            }
+            continue;
+        }
+
+        let Some((key_raw, val_start)) = split_toml_key_value(stripped) else {
+            continue;
+        };
+        let mut value = val_start.to_string();
+        if value.starts_with('[') && !toml_brackets_balanced(&value) {
+            for next_line in lines.by_ref() {
+                let next_clean = strip_toml_comment(next_line).trim();
+                if !next_clean.is_empty() {
+                    value.push(' ');
+                    value.push_str(next_clean);
+                }
+                if toml_brackets_balanced(&value) {
+                    break;
+                }
+            }
+        }
+
+        let mut full_path = section.clone();
+        full_path.extend(split_toml_dotted_keys(key_raw));
+        if full_path.len() < 3 || full_path[0] != "mcp_servers" || full_path[1] != "pleb" {
+            continue;
+        }
+        cfg.present = true;
+        match full_path.as_slice() {
+            [_, _, key] if key == "command" => {
+                if let Some(cmd) = parse_toml_string(&value) {
+                    cfg.command = Some(cmd);
+                }
+            }
+            [_, _, key] if key == "args" => {
+                if let Some(args) = parse_toml_string_array(&value) {
+                    cfg.profile = profile_from_mcp_args(&args);
+                    cfg.args = args;
+                }
+            }
+            [_, _, key] if key == "enabled" => match value.trim() {
+                "true" => cfg.enabled = true,
+                "false" => cfg.enabled = false,
+                _ => {}
+            },
+            [_, _, key] if key == "default_tools_approval_mode" => {
+                if let Some(mode) = parse_toml_string(&value) {
+                    cfg.default_tools_approval_mode = Some(mode);
+                }
+            }
+            [_, _, tools_key, tool_name, field]
+                if tools_key == "tools" && field == "approval_mode" =>
+            {
+                if let Some(mode) = parse_toml_string(&value) {
+                    cfg.tool_approval_modes.insert(tool_name.clone(), mode);
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+fn inspect_claude_mcp_entry() -> Option<(PathBuf, Value)> {
+    let path = resolve_claude_config_path().ok()?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    if let Some(entry) = parsed.get("mcpServers").and_then(|s| s.get("pleb")) {
+        return Some((path, entry.clone()));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_str = cwd.to_string_lossy();
+        if let Some(entry) = parsed
+            .get("projects")
+            .and_then(|p| p.get(cwd_str.as_ref()))
+            .and_then(|p| p.get("mcpServers"))
+            .and_then(|s| s.get("pleb"))
+        {
+            return Some((path, entry.clone()));
+        }
+    }
+    None
+}
+
+fn extract_shell_executable(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(mut rest) = trimmed.strip_prefix('\'') {
+        let mut out = String::new();
+        loop {
+            match rest.find('\'') {
+                Some(idx) => {
+                    out.push_str(&rest[..idx]);
+                    let after = &rest[idx + 1..];
+                    if let Some(next) = after.strip_prefix("\\''") {
+                        out.push('\'');
+                        rest = next;
+                        continue;
+                    }
+                    break;
+                }
+                None => {
+                    out.push_str(rest);
+                    break;
+                }
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if ch == '"' {
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    let token: String = trimmed.chars().take_while(|c| !c.is_whitespace()).collect();
+    (!token.is_empty()).then_some(token)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BinaryDrift {
+    Missing(String),
+    Mismatched { configured: String, current: String },
+}
+
+fn check_registered_binary(configured: &str, current: &Path) -> Option<BinaryDrift> {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let configured_path = if trimmed.contains('/') {
+        let p = PathBuf::from(trimmed);
+        if !p.exists() {
+            return Some(BinaryDrift::Missing(trimmed.to_string()));
+        }
+        p
+    } else {
+        find_in_path(trimmed)?
+    };
+    let Ok(canon_cfg) = std::fs::canonicalize(&configured_path) else {
+        return None;
+    };
+    let Ok(canon_cur) = std::fs::canonicalize(current) else {
+        return None;
+    };
+    if canon_cfg != canon_cur {
+        Some(BinaryDrift::Mismatched {
+            configured: configured_path.display().to_string(),
+            current: current.display().to_string(),
+        })
+    } else {
+        None
+    }
+}
+
+/// Inspects configured harness registrations (read-only) for `pleb doctor`.
 pub fn inspect_harness_registrations() -> Vec<HarnessSetupResult> {
     let mut out = Vec::new();
-    for (target, env_var, cli_name) in [
-        ("claude", "PLEB_CLAUDE_BIN", "claude"),
-        ("codex", "PLEB_CODEX_BIN", "codex"),
-    ] {
-        let bin = resolve_harness_binary(env_var, cli_name);
-        out.push(HarnessSetupResult {
-            target,
-            status: if bin.is_some() {
-                "present"
-            } else {
-                "not_found"
-            },
-            binary: bin.map(|p| p.display().to_string()),
-            command: format!("pleb setup --target {target}"),
-            detail: None,
-        });
+
+    // 1. Claude Code (`~/.claude.json` + `claude` binary).
+    let claude_bin = resolve_harness_binary("PLEB_CLAUDE_BIN", "claude");
+    let claude_entry = inspect_claude_mcp_entry();
+    let (claude_status, claude_detail) = match (&claude_entry, &claude_bin) {
+        (Some((path, _)), _) => ("configured", Some(path.display().to_string())),
+        (None, Some(_)) => (
+            "not_configured",
+            resolve_claude_config_path()
+                .ok()
+                .map(|p| p.display().to_string()),
+        ),
+        (None, None) => ("not_found", None),
+    };
+    out.push(HarnessSetupResult {
+        target: "claude",
+        status: claude_status,
+        binary: claude_bin.map(|p| p.display().to_string()),
+        command: "pleb setup --target claude".to_string(),
+        detail: claude_detail,
+    });
+
+    // 2. Codex (`$CODEX_HOME/config.toml` / `~/.codex/config.toml` + `codex` binary).
+    let codex_bin = resolve_harness_binary("PLEB_CODEX_BIN", "codex");
+    let codex_path = resolve_codex_config_path().ok();
+    let codex_cfg = codex_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|raw| parse_codex_pleb_config(&raw));
+    let (codex_status, codex_detail) = match (&codex_cfg, &codex_path, &codex_bin) {
+        (Some(cfg), Some(path), _) if cfg.present && !cfg.enabled => (
+            "disabled",
+            Some(format!("{} (enabled=false)", path.display())),
+        ),
+        (Some(cfg), Some(path), _) if cfg.present => {
+            let profile_name = match cfg.profile {
+                McpProfile::Core => "core",
+                McpProfile::Full => "full",
+            };
+            (
+                "configured",
+                Some(format!("{} (profile={profile_name})", path.display())),
+            )
+        }
+        (_, Some(path), Some(_)) => ("not_configured", Some(path.display().to_string())),
+        (_, Some(path), None) if path.exists() => {
+            ("not_configured", Some(path.display().to_string()))
+        }
+        _ => ("not_found", None),
+    };
+    out.push(HarnessSetupResult {
+        target: "codex",
+        status: codex_status,
+        binary: codex_bin.map(|p| p.display().to_string()),
+        command: "pleb setup --target codex".to_string(),
+        detail: codex_detail,
+    });
+
+    // 3. Antigravity (`~/.gemini/config/mcp_config.json` + `agy` binary).
+    let agy_bin = resolve_harness_binary("PLEB_AGY_BIN", "agy");
+    if let Ok(agy_path) = resolve_antigravity_mcp_config_path() {
+        let registered = std::fs::read_to_string(&agy_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.get("mcpServers")?.get("pleb").cloned());
+        let entry = match registered {
+            Some(ref val) if val.get("disabled").and_then(Value::as_bool) == Some(true) => Some((
+                "disabled",
+                Some(format!("{} (disabled=true)", agy_path.display())),
+            )),
+            Some(_) => Some(("configured", Some(agy_path.display().to_string()))),
+            None if detect_antigravity_markers() => {
+                Some(("not_configured", Some(agy_path.display().to_string())))
+            }
+            None => None,
+        };
+        if let Some((status, detail)) = entry {
+            out.push(HarnessSetupResult {
+                target: "antigravity",
+                status,
+                binary: agy_bin.map(|p| p.display().to_string()),
+                command: "pleb setup --target antigravity".to_string(),
+                detail,
+            });
+        }
     }
+
+    // 4. OpenCode, Gemini CLI, Cursor, Claude Desktop JSON configs.
     for target in [
         SetupTarget::Opencode,
         SetupTarget::Gemini,
@@ -914,6 +2139,15 @@ pub fn inspect_harness_registrations() -> Vec<HarnessSetupResult> {
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .and_then(|v| v.get(spec.top_key)?.get("pleb").cloned());
         let (status, detail) = match registered {
+            Some(ref val)
+                if spec.opencode_format
+                    && val.get("enabled").and_then(Value::as_bool) == Some(false) =>
+            {
+                (
+                    "disabled",
+                    Some(format!("{} (enabled=false)", spec.config_path.display())),
+                )
+            }
             Some(_) => ("configured", Some(spec.config_path.display().to_string())),
             None if spec.config_path.exists()
                 || spec.config_path.parent().is_some_and(Path::exists)
@@ -934,6 +2168,321 @@ pub fn inspect_harness_registrations() -> Vec<HarnessSetupResult> {
             detail,
         });
     }
+    out
+}
+
+/// Inspects Antigravity `hooks.json` installation state (read-only) for `pleb doctor`.
+pub fn inspect_antigravity_hooks() -> Option<HookSetupResult> {
+    let path = resolve_antigravity_hooks_path().ok()?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    let hook_obj = parsed.get(ANTIGRAVITY_HOOK_KEY)?.as_object()?;
+    let enabled = hook_obj
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut found_mode = None;
+    for (event, mode) in [("PreToolUse", "redirect"), ("PostToolUse", "fallback")] {
+        let Some(entries) = hook_obj.get(event).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            let Some(inner) = entry.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            if inner.iter().any(|h| {
+                h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains("hook antigravity-websearch") && c.contains("pleb"))
+            }) {
+                found_mode = Some(mode);
+            }
+        }
+    }
+    let (status, mode, detail) = match (found_mode, enabled) {
+        (Some(m), true) => ("configured", m, Some("search_web hook active".to_string())),
+        (Some(m), false) => (
+            "disabled",
+            m,
+            Some("pleb-websearch hook has enabled=false".to_string()),
+        ),
+        (None, _) => ("not_configured", "none", None),
+    };
+    Some(HookSetupResult {
+        target: "antigravity",
+        mode,
+        status,
+        settings_path: path.display().to_string(),
+        detail,
+        effect: None,
+        undo: None,
+    })
+}
+
+/// Inspects detected harness configs read-only for stale binary paths, disabled MCP entries,
+/// and Codex approval-policy traps without modifying any config file.
+pub fn inspect_harness_diagnostics(
+    current_binary: &Path,
+    has_exposed_evidence: bool,
+) -> Vec<HarnessDiagnostic> {
+    let mut out = Vec::new();
+    let push_binary_drift = |out: &mut Vec<HarnessDiagnostic>,
+                             target: &'static str,
+                             kind_label: &str,
+                             code: &'static str,
+                             cmd: &str| {
+        if let Some(drift) = check_registered_binary(cmd, current_binary) {
+            let summary = match drift {
+                BinaryDrift::Missing(path) => {
+                    format!("{kind_label} points to missing binary `{path}`")
+                }
+                BinaryDrift::Mismatched {
+                    configured,
+                    current,
+                } => format!("{kind_label} points to `{configured}` instead of `{current}`"),
+            };
+            out.push(HarnessDiagnostic {
+                target,
+                code,
+                severity: "warn",
+                summary,
+                remediation: format!(
+                    "Run `pleb setup --target {target}` to refresh the registered path."
+                ),
+            });
+        }
+    };
+
+    // 1. Codex config.toml diagnostics.
+    if let Ok(codex_path) = resolve_codex_config_path() {
+        if let Ok(raw) = std::fs::read_to_string(&codex_path) {
+            let cfg = parse_codex_pleb_config(&raw);
+            if cfg.present {
+                if !cfg.enabled {
+                    out.push(HarnessDiagnostic {
+                        target: "codex",
+                        code: "mcp_disabled",
+                        severity: "warn",
+                        summary: format!(
+                            "[mcp_servers.pleb] has enabled = false in {}",
+                            codex_path.display()
+                        ),
+                        remediation: format!(
+                            "Set `enabled = true` under [mcp_servers.pleb] in {} or re-run `pleb setup --target codex`.",
+                            codex_path.display()
+                        ),
+                    });
+                }
+                if let Some(ref cmd) = cfg.command {
+                    push_binary_drift(&mut out, "codex", "MCP server", "stale_binary", cmd);
+                }
+                let default_mode = cfg.default_tools_approval_mode.as_deref();
+                let evidence_mode = cfg
+                    .tool_approval_modes
+                    .get("pleb_evidence")
+                    .map(String::as_str);
+                let fetch_mode = cfg
+                    .tool_approval_modes
+                    .get("pleb_fetch")
+                    .map(String::as_str);
+
+                if default_mode == Some("prompt") && !matches!(fetch_mode, Some("approve" | "auto"))
+                {
+                    out.push(HarnessDiagnostic {
+                        target: "codex",
+                        code: "codex_prompt_blocks_read_tools",
+                        severity: "warn",
+                        summary: format!(
+                            "default_tools_approval_mode = \"prompt\" in {} blocks read-only pleb_* tools in non-interactive `codex exec` runs",
+                            codex_path.display()
+                        ),
+                        remediation: "Remove `default_tools_approval_mode = \"prompt\"` (or set `\"writes\"`); read-only pleb_* tools including pleb_fetch advertise readOnlyHint=true.".to_string(),
+                    });
+                }
+
+                if cfg.profile == McpProfile::Full
+                    && matches!(default_mode, Some("approve" | "auto"))
+                    && evidence_mode != Some("prompt")
+                {
+                    out.push(HarnessDiagnostic {
+                        target: "codex",
+                        code: "codex_blanket_approval_includes_evidence",
+                        severity: "warn",
+                        summary: format!(
+                            "default_tools_approval_mode = {:?} in {} blanket-approves destructive pleb_evidence calls too",
+                            default_mode.unwrap_or_default(),
+                            codex_path.display()
+                        ),
+                        remediation: "Prefer `default_tools_approval_mode = \"writes\"` (all read-only pleb_* tools run without prompts) or add `[mcp_servers.pleb.tools.pleb_evidence]` `approval_mode = \"prompt\"`.".to_string(),
+                    });
+                }
+
+                if cfg.profile == McpProfile::Full
+                    && has_exposed_evidence
+                    && !matches!(default_mode, Some("approve" | "auto"))
+                    && !matches!(evidence_mode, Some("approve" | "auto"))
+                {
+                    out.push(HarnessDiagnostic {
+                        target: "codex",
+                        code: "codex_evidence_requires_approval",
+                        severity: "warn",
+                        summary: "MCP-exposed evidence collections exist, but pleb_evidence (destructiveHint=true) has no per-tool approval rule for non-interactive `codex exec`".to_string(),
+                        remediation: format!(
+                            "If Codex runs `pleb_evidence` non-interactively, add `[mcp_servers.pleb.tools.pleb_evidence]` with `approval_mode = \"approve\"` to {}; otherwise run `pleb setup --target codex --profile core` for a 3-tool read-only surface.",
+                            codex_path.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let check_hooks_binary_drift =
+        |out: &mut Vec<HarnessDiagnostic>,
+         target: &'static str,
+         hooks_obj: &Map<String, Value>,
+         events: &[&str],
+         matches_cmd: fn(&str) -> bool| {
+            for event in events {
+                let Some(entries) = hooks_obj.get(*event).and_then(Value::as_array) else {
+                    continue;
+                };
+                for entry in entries {
+                    let Some(inner) = entry.get("hooks").and_then(Value::as_array) else {
+                        continue;
+                    };
+                    for h in inner {
+                        let Some(cmd) = h.get("command").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if matches_cmd(cmd) {
+                            if let Some(exe) = extract_shell_executable(cmd) {
+                                let before = out.len();
+                                push_binary_drift(
+                                    out,
+                                    target,
+                                    "hook command",
+                                    "stale_hook_binary",
+                                    &exe,
+                                );
+                                if out.len() > before {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+    // 2. Claude Code MCP & hook binary drift.
+    if let Some((_, entry)) = inspect_claude_mcp_entry() {
+        if let Some(cmd) = entry.get("command").and_then(Value::as_str) {
+            push_binary_drift(&mut out, "claude", "MCP server", "stale_binary", cmd);
+        }
+    }
+    if let Some(path) = std::env::var_os("PLEB_CLAUDE_SETTINGS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| resolve_claude_settings_path(ClaudeScope::User).ok())
+    {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if let Some(hooks_obj) = parsed.get("hooks").and_then(Value::as_object) {
+                    check_hooks_binary_drift(
+                        &mut out,
+                        "claude",
+                        hooks_obj,
+                        &HOOK_EVENTS,
+                        is_pleb_hook_command,
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Antigravity MCP & hook binary drift.
+    if let Ok(agy_path) = resolve_antigravity_mcp_config_path() {
+        if let Ok(raw) = std::fs::read_to_string(&agy_path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if let Some(entry) = parsed.get("mcpServers").and_then(|s| s.get("pleb")) {
+                    if entry.get("disabled").and_then(Value::as_bool) == Some(true) {
+                        out.push(HarnessDiagnostic {
+                            target: "antigravity",
+                            code: "mcp_disabled",
+                            severity: "warn",
+                            summary: format!(
+                                "mcpServers.pleb has disabled = true in {}",
+                                agy_path.display()
+                            ),
+                            remediation:
+                                "Run `agy mcp enable pleb` or `pleb setup --target antigravity`."
+                                    .to_string(),
+                        });
+                    }
+                    if let Some(cmd) = entry.get("command").and_then(Value::as_str) {
+                        push_binary_drift(
+                            &mut out,
+                            "antigravity",
+                            "MCP server",
+                            "stale_binary",
+                            cmd,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(hooks_path) = resolve_antigravity_hooks_path() {
+        if let Ok(raw) = std::fs::read_to_string(&hooks_path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if let Some(hook_obj) = parsed.get(ANTIGRAVITY_HOOK_KEY).and_then(Value::as_object)
+                {
+                    check_hooks_binary_drift(
+                        &mut out,
+                        "antigravity",
+                        hook_obj,
+                        &["PreToolUse", "PostToolUse"],
+                        |cmd| cmd.contains("hook antigravity-websearch"),
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. JSON MCP hosts (OpenCode, Gemini CLI, Cursor, Claude Desktop) binary drift.
+    for target in [
+        SetupTarget::Opencode,
+        SetupTarget::Gemini,
+        SetupTarget::Cursor,
+        SetupTarget::ClaudeDesktop,
+    ] {
+        let Ok(spec) = json_mcp_host_spec(target) else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(&spec.config_path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(entry) = parsed.get(spec.top_key).and_then(|s| s.get("pleb")) else {
+            continue;
+        };
+        let cmd = if spec.opencode_format {
+            entry
+                .get("command")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+        } else {
+            entry.get("command").and_then(Value::as_str)
+        };
+        if let Some(cmd) = cmd {
+            push_binary_drift(&mut out, spec.target, "MCP server", "stale_binary", cmd);
+        }
+    }
+
     out
 }
 
@@ -1314,4 +2863,163 @@ fn is_executable_file(path: &Path) -> bool {
         return false;
     };
     meta.is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_tool_allow_lists_never_include_evidence_or_wildcards() {
+        for profile in [McpProfile::Core, McpProfile::Full] {
+            let tools = read_only_tools_for_profile(profile);
+            assert!(tools.contains(&"pleb_fetch"));
+            assert!(tools.contains(&"pleb_search"));
+            assert!(tools.contains(&"pleb_status"));
+            assert!(!tools.contains(&"pleb_evidence"));
+            for tool in tools {
+                let claude = claude_allow_rule(tool);
+                let agy = antigravity_allow_rule(tool);
+                assert!(!claude.contains('*') && !claude.contains("evidence"));
+                assert!(!agy.contains('*') && !agy.contains("evidence"));
+            }
+        }
+    }
+
+    #[test]
+    fn codex_toml_parser_extracts_pleb_section_multiline_args_and_tool_approvals() {
+        let toml = r#"
+# Top-level comment
+model = "gpt-5"
+
+[mcp_servers.other]
+command = "/usr/bin/other"
+default_tools_approval_mode = "prompt"
+
+[mcp_servers.pleb]
+command = "/opt/homebrew/bin/pleb" # inline comment
+args = [
+  "mcp",
+  "--profile", # comment inside array
+  "core",
+]
+enabled = true
+default_tools_approval_mode = "writes"
+
+[mcp_servers.pleb.tools.pleb_evidence]
+approval_mode = "approve"
+
+[mcp_servers.pleb.tools."pleb_fetch"]
+approval_mode = 'auto'
+
+[[projects]]
+name = "unrelated"
+"#;
+        let parsed = parse_codex_pleb_config(toml);
+        assert!(parsed.present);
+        assert!(parsed.enabled);
+        assert_eq!(parsed.command.as_deref(), Some("/opt/homebrew/bin/pleb"));
+        assert_eq!(parsed.args, vec!["mcp", "--profile", "core"]);
+        assert_eq!(parsed.profile, McpProfile::Core);
+        assert_eq!(
+            parsed.default_tools_approval_mode.as_deref(),
+            Some("writes")
+        );
+        assert_eq!(
+            parsed
+                .tool_approval_modes
+                .get("pleb_evidence")
+                .map(String::as_str),
+            Some("approve")
+        );
+        assert_eq!(
+            parsed
+                .tool_approval_modes
+                .get("pleb_fetch")
+                .map(String::as_str),
+            Some("auto")
+        );
+    }
+
+    #[test]
+    fn codex_toml_parser_handles_dotted_keys_and_disabled_server() {
+        let toml = r#"
+[mcp_servers]
+pleb.command = '/usr/local/bin/pleb'
+pleb.args = ["mcp"]
+pleb.enabled = false
+pleb.tools.pleb_evidence.approval_mode = "prompt"
+"#;
+        let parsed = parse_codex_pleb_config(toml);
+        assert!(parsed.present);
+        assert!(!parsed.enabled);
+        assert_eq!(parsed.command.as_deref(), Some("/usr/local/bin/pleb"));
+        assert_eq!(parsed.profile, McpProfile::Full);
+        assert_eq!(
+            parsed
+                .tool_approval_modes
+                .get("pleb_evidence")
+                .map(String::as_str),
+            Some("prompt")
+        );
+    }
+
+    #[test]
+    fn extract_shell_executable_handles_bare_and_quoted_paths() {
+        assert_eq!(
+            extract_shell_executable("/opt/homebrew/bin/pleb hook claude-webfetch --mode redirect"),
+            Some("/opt/homebrew/bin/pleb".to_string())
+        );
+        assert_eq!(
+            extract_shell_executable(
+                "'/Users/a b/c'\\''d/pleb' hook claude-webfetch --mode redirect"
+            ),
+            Some("/Users/a b/c'd/pleb".to_string())
+        );
+        assert_eq!(
+            extract_shell_executable("\"/tmp/日本語/pleb\" hook antigravity-websearch"),
+            Some("/tmp/日本語/pleb".to_string())
+        );
+    }
+
+    #[test]
+    fn antigravity_websearch_hook_emits_strict_camel_case_protojson() {
+        let mut stdout = Vec::new();
+        let input = br#"{"toolCall":{"id":"t1","name":"search_web","args":{"query":"rust async","domain":"docs.rs"}},"hookEventName":"PreToolUse"}"#;
+        let code = run_antigravity_websearch_hook(HookMode::Redirect, &mut &input[..], &mut stdout)
+            .unwrap();
+        assert_eq!(code, 0);
+        let out: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(out["decision"], "deny");
+        let reason = out["reason"].as_str().unwrap();
+        assert!(reason.contains("pleb_search"), "{reason}");
+        assert!(reason.contains("rust async"), "{reason}");
+        assert!(reason.contains("docs.rs"), "{reason}");
+        assert_eq!(out.as_object().unwrap().len(), 2);
+
+        // Fallback mode: success leaves output untouched ({}); failure overwrites with retry hint.
+        let mut ok_out = Vec::new();
+        let ok_in = br#"{"toolCall":{"name":"search_web","args":{"query":"rust"}},"hookEventName":"PostToolUse"}"#;
+        assert_eq!(
+            run_antigravity_websearch_hook(HookMode::Fallback, &mut &ok_in[..], &mut ok_out)
+                .unwrap(),
+            0
+        );
+        assert_eq!(serde_json::from_slice::<Value>(&ok_out).unwrap(), json!({}));
+
+        let mut fail_out = Vec::new();
+        let fail_in = br#"{"toolCall":{"name":"search_web","args":{"query":"rust"}},"error":"search backend 503","hookEventName":"PostToolUse"}"#;
+        assert_eq!(
+            run_antigravity_websearch_hook(HookMode::Fallback, &mut &fail_in[..], &mut fail_out)
+                .unwrap(),
+            0
+        );
+        let fail_val: Value = serde_json::from_slice(&fail_out).unwrap();
+        assert_eq!(fail_val.as_object().unwrap().len(), 1);
+        let msg = fail_val["overwriteResult"].as_str().unwrap();
+        assert!(
+            msg.contains("search backend 503") && msg.contains("pleb_search"),
+            "{msg}"
+        );
+    }
 }

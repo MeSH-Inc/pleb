@@ -55,6 +55,9 @@ pub(crate) fn resolve_setup_skill_targets(
         setup::SetupTarget::All => resolve_skill_install_targets(None),
         setup::SetupTarget::Claude => Ok(vec![resolve_home_dir()?.join(".claude/skills/pleb")]),
         setup::SetupTarget::Codex => Ok(vec![resolve_codex_skill_target()?]),
+        setup::SetupTarget::Antigravity => {
+            Ok(vec![resolve_home_dir()?.join(".gemini/config/skills/pleb")])
+        }
         setup::SetupTarget::Opencode => Ok(vec![
             resolve_home_dir()?.join(".config/opencode/skills/pleb")
         ]),
@@ -94,6 +97,43 @@ pub(crate) fn print_setup_report(report: &setup::SetupReport, cef_probe: &Render
         if hook.mode == "redirect" && matches!(hook.status, "configured" | "planned") {
             println!("    effect: PreToolUse redirects Claude Code WebFetch and WebSearch calls to pleb.");
             println!("    undo: switch to fallback-only with `pleb setup --target claude --hooks fallback` or remove with `pleb setup --target claude --hooks redirect --remove`.");
+        }
+    }
+    if let Some(ref hook) = report.antigravity_hook {
+        let mut line = format!(
+            "  antigravity hook ({}, mode={}): {}",
+            hook.status, hook.mode, hook.settings_path
+        );
+        if let Some(ref detail) = hook.detail {
+            line.push_str(&format!(" ({detail})"));
+        }
+        println!("{line}");
+        if let Some(effect) = hook.effect {
+            println!("    effect: {effect}");
+        }
+        if let Some(undo) = hook.undo {
+            println!("    undo: {undo}");
+        }
+    }
+    for perm in &report.permissions {
+        let path_part = perm
+            .settings_path
+            .as_deref()
+            .map(|p| format!(": {p}"))
+            .unwrap_or_default();
+        let mut line = format!(
+            "  {} permissions ({}){}",
+            perm.target, perm.status, path_part
+        );
+        if let Some(ref detail) = perm.detail {
+            line.push_str(&format!(" ({detail})"));
+        }
+        println!("{line}");
+        if let Some(effect) = perm.effect {
+            println!("    effect: {effect}");
+        }
+        if let Some(undo) = perm.undo {
+            println!("    undo: {undo}");
         }
     }
     if report

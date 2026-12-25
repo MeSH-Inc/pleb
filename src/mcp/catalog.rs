@@ -92,11 +92,15 @@ const CORE_SEARCH_PROPERTIES: &[&str] = &[
 ];
 
 fn build_tool_annotations(operation: ToolOperation) -> Value {
-    // Fetch staging can evict artifacts. Extract only reads inputs and lists resources.
-    let writes = matches!(operation, ToolOperation::Fetch | ToolOperation::Evidence);
+    // Only `pleb_evidence` creates, modifies, or deletes durable user archives
+    // (`<state_dir>/evidence/`). All other tools (including `pleb_fetch` in both
+    // `full` and `core` profiles) only update disposable internal caches
+    // (`page-cache/`, `search-cache/`, `artifacts/` with `CACHEDIR.TAG`, `stats/`,
+    // and opt-in `history/`) and never mutate user workspace or durable state.
+    let writes = operation == ToolOperation::Evidence;
     json!({
         "readOnlyHint": !writes,
-        "destructiveHint": operation == ToolOperation::Evidence,
+        "destructiveHint": writes,
         "idempotentHint": !writes,
         "openWorldHint": !matches!(operation, ToolOperation::Status | ToolOperation::Extract),
     })

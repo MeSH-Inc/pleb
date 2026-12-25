@@ -2,9 +2,9 @@
   {
     "annotations": {
       "destructiveHint": false,
-      "idempotentHint": false,
+      "idempotentHint": true,
       "openWorldHint": true,
-      "readOnlyHint": false
+      "readOnlyHint": true
     },
     "description": "Fetch URLs. Use focus, find, or outline then sections",
     "inputSchema": {
