@@ -177,10 +177,10 @@ fn mcp_core_tool_definitions() -> &'static [Value] {
             }
             let description = match operation {
                 ToolOperation::Fetch => {
-                    "Fetch a URL as clean Markdown. Use focus, find, or outline then sections"
+                    "Fetch a URL as clean Markdown (24 KiB default; max_bytes up to 256 KiB). Prefer find, focus, or outline then sections on long docs"
                 }
                 ToolOperation::Search => {
-                    "Web search. Use read_bytes or outline to read top public hits"
+                    "Web search. Pass read_bytes (e.g. 2000) or outline to read top public hits in one call"
                 }
                 ToolOperation::Status => description_summary(schema),
                 _ => unreachable!(),

@@ -729,14 +729,18 @@ async fn mcp_single_fetch_defaults_to_document_byte_budget() {
     let mut writer = client_out;
     let mut reader = BufReader::new(client_in);
 
-    for (id, arguments) in [
+    for (id, arguments, max_len, min_len) in [
         (
             1,
             json!({ "url": format!("{base}/large"), "render": "cronet" }),
+            pleb::mcp::DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES,
+            16 * 1024,
         ),
         (
             2,
             json!({ "url": format!("{base}/large"), "render": "cronet", "max_bytes": 10_000_000 }),
+            pleb::mcp::MAX_MCP_DOCUMENT_OUTPUT_BYTES,
+            pleb::mcp::DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES + 1,
         ),
     ] {
         let resp = send_rpc(
@@ -753,8 +757,8 @@ async fn mcp_single_fetch_defaults_to_document_byte_budget() {
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         let (header, body) = text.split_once("\n\n").unwrap();
         assert!(
-            body.len() <= pleb::mcp::MAX_MCP_DOCUMENT_OUTPUT_BYTES,
-            "id={id} body={}",
+            body.len() <= max_len && body.len() >= min_len,
+            "id={id} body={} expected in [{min_len}, {max_len}]",
             body.len()
         );
         assert!(header.contains("Next-Offset: "), "id={id} header={header}");

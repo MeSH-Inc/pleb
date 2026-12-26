@@ -9,8 +9,9 @@ use super::plan::{ExtractInputArguments, FetchToolPlan};
 use super::{
     clamp_meta_field, counted_json_len, json_line_len, labeled_page, lean_document_metadata,
     serialized_envelope_len_ref, tool_error, tool_error_from_fetch, tool_pages, tool_success,
-    wire_url, RpcError, WireBudget, MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_DOCUMENT_OUTPUT_BYTES,
-    MAX_MCP_INLINE_EXTRACT_BYTES, MAX_MCP_SINGLE_STRUCTURED_BYTES,
+    wire_url, RpcError, WireBudget, DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES,
+    MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_DOCUMENT_OUTPUT_BYTES, MAX_MCP_INLINE_EXTRACT_BYTES,
+    MAX_MCP_SINGLE_STRUCTURED_BYTES,
 };
 use crate::arguments::extract::ExtractPlan;
 use crate::arguments::fetch::FetchPlan;
@@ -88,6 +89,7 @@ pub(super) async fn call_fetch(
     opts.extract.max_bytes = document_max_bytes(
         opts.extract.max_bytes,
         opts.extract.focus.is_some() || opts.extract.find.is_some(),
+        opts.extract.outline || !opts.extract.sections.is_empty(),
     );
 
     let (target, opts) = if ctx.config.mcp_public_only {
@@ -1160,6 +1162,7 @@ pub(super) async fn call_extract(
     extract_opts.max_bytes = document_max_bytes(
         extract_opts.max_bytes,
         extract_opts.focus.is_some() || extract_opts.find.is_some(),
+        extract_opts.outline || !extract_opts.sections.is_empty(),
     );
     enum PreparedExtractJob {
         Ready {
@@ -1515,16 +1518,20 @@ pub(super) async fn call_extract(
 }
 
 /// Resolves the content byte budget of one MCP document (`pleb_fetch` single URL or
-/// `pleb_extract`): explicit values are capped at the document budget, `focus` and `find`
-/// keep their own default projection budgets, and every other request gets the full document budget.
+/// `pleb_extract`): explicit `max_bytes` values are capped at `MAX_MCP_DOCUMENT_OUTPUT_BYTES`
+/// (256 KiB), `focus` and `find` keep their own bounded projection budgets, explicit `outline`
+/// or `sections` selections allow up to 256 KiB, and unprojected requests default to
+/// `DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES` (24 KiB) with `next_offset` and `sections_cue`.
 pub(super) fn document_max_bytes(
     requested: Option<usize>,
     has_bounded_projection: bool,
+    has_explicit_projection: bool,
 ) -> Option<usize> {
     match requested {
         Some(bytes) => Some(bytes.min(MAX_MCP_DOCUMENT_OUTPUT_BYTES)),
         None if has_bounded_projection => None,
-        None => Some(MAX_MCP_DOCUMENT_OUTPUT_BYTES),
+        None if has_explicit_projection => Some(MAX_MCP_DOCUMENT_OUTPUT_BYTES),
+        None => Some(DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES),
     }
 }
 
@@ -2245,5 +2252,23 @@ mod tests {
         // descriptor instead of overshooting it or stopping early.
         let slack = super::super::MAX_MCP_BATCH_RESPONSE_BYTES - budget.response_len(&batch_out);
         assert!(slack < 400, "{slack} bytes unused");
+    }
+
+    #[test]
+    fn document_max_bytes_guards_unprojected_reads_while_preserving_explicit_ceilings() {
+        assert_eq!(
+            document_max_bytes(None, false, false),
+            Some(DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES)
+        );
+        assert_eq!(document_max_bytes(None, true, false), None);
+        assert_eq!(
+            document_max_bytes(None, false, true),
+            Some(MAX_MCP_DOCUMENT_OUTPUT_BYTES)
+        );
+        assert_eq!(document_max_bytes(Some(60_000), false, false), Some(60_000));
+        assert_eq!(
+            document_max_bytes(Some(10_000_000), false, false),
+            Some(MAX_MCP_DOCUMENT_OUTPUT_BYTES)
+        );
     }
 }

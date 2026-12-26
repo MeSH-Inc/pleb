@@ -93,9 +93,19 @@ const MAX_ALTERNATE_URLS: usize = 3;
 /// flattened ranks until agreement alone decided order (two providers' 20th result beat one
 /// provider's 1st); k=10 keeps a top hit above a pair of tail hits (1/11 > 2/30).
 const RRF_K: f64 = 10.0;
-/// Upper bound on one provider request. Search APIs answer in about a second; the fetch-sized
-/// `--timeout` (30 s by default) still caps the whole `auto` chain.
+/// Upper bound on one provider request. Most search APIs answer in about a second; the
+/// fetch-sized `--timeout` (30 s by default) still caps the whole `auto` chain.
 const SEARCH_HOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Firecrawl `/v2/search` routinely takes 8–14 s on `site:` queries; give it a slightly wider
+/// hop ceiling while still leaving room for fallback within the default 30 s chain timeout.
+const FIRECRAWL_SEARCH_HOP_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn provider_hop_timeout(provider: ConcreteProvider) -> Duration {
+    match provider {
+        ConcreteProvider::Firecrawl => FIRECRAWL_SEARCH_HOP_TIMEOUT,
+        _ => SEARCH_HOP_TIMEOUT,
+    }
+}
 /// How long `federated` waits for the other providers once the first one has answered.
 const FEDERATED_GRACE: Duration = Duration::from_millis(1_500);
 /// How long a search waits for an unfinished usage refresh after its own answer is ready.
@@ -2155,7 +2165,8 @@ async fn search_auto(
         let secret = creds.get(&provider).map(|c| c.value.as_str());
         let fp = fingerprints.get(&provider).cloned();
         let cost = budget::estimated_cost(provider, count, options);
-        let hop = SEARCH_HOP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+        let hop =
+            provider_hop_timeout(provider).min(deadline.saturating_duration_since(Instant::now()));
         let call_start = Instant::now();
         let outcome = tokio::time::timeout(
             hop,
@@ -2386,12 +2397,12 @@ async fn search_federated(
             res: Result<ProviderSuccess, ProviderFailure>,
         }
         let transport = SearchHttpTransport::from_context(ctx)?;
-        let timeout = ctx.config.timeout.min(SEARCH_HOP_TIMEOUT);
         let mut join_set: JoinSet<FederatedCallResult> = JoinSet::new();
 
         let reservation_selected = reservation.selected;
         for &(slot, provider, wait_ms) in &reservation_selected {
             let transport = transport.clone();
+            let timeout = ctx.config.timeout.min(provider_hop_timeout(provider));
             let secret = creds
                 .get(&provider)
                 .map(|c| c.value.as_str().to_string())
@@ -3547,4 +3558,27 @@ fn search_result_sanitization_strips_terminal_escapes_and_controls() {
     assert!(rendered.contains("   > Bold"));
     assert!(rendered.contains("   Also at: https://alt.example.org/"));
     assert_eq!(format_urls_only(&synthetic), "https://example.org/path");
+}
+
+#[test]
+fn firecrawl_gets_wider_search_hop_timeout_than_fast_providers() {
+    assert_eq!(
+        provider_hop_timeout(ConcreteProvider::Firecrawl),
+        Duration::from_secs(15)
+    );
+    for provider in [
+        ConcreteProvider::Brave,
+        ConcreteProvider::Tavily,
+        ConcreteProvider::Serper,
+        ConcreteProvider::Exa,
+        ConcreteProvider::Searxng,
+        ConcreteProvider::DuckDuckGo,
+    ] {
+        assert_eq!(
+            provider_hop_timeout(provider),
+            Duration::from_secs(10),
+            "unexpected hop timeout for {}",
+            provider.as_str()
+        );
+    }
 }

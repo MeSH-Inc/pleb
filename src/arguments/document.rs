@@ -76,8 +76,9 @@ pub struct SelectionArguments {
     pub outline: bool,
     /// Byte cap.
     ///
-    /// MCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP
-    /// batch items default to 12000 bytes and share at most 120000 bytes.
+    /// MCP single documents default to 24576 bytes (ceiling 262144), or 8000 with `focus`, and
+    /// `outline`/`sections` allow up to 262144 bytes. MCP batch items default to 12000 bytes and
+    /// share at most 120000 bytes.
     #[arg(
         long,
         long_help = "Limit output bytes per URL. Plain single-URL fetch defaults to 32 KiB on stdout without a projection. Continue with --offset or disable this default with --scope full. Multi-URL plain and JSONL batches default to 32 KiB total on stdout. Plain pages saved with > or piped to another command are not cut by default."

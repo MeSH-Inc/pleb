@@ -48,6 +48,11 @@ pub(super) const MAX_MCP_BATCH_CONTENT_BYTES: usize = 120_000;
 pub const MAX_MCP_BATCH_URLS: usize = 10;
 /// Bytes of inline `pleb_extract` `content`.
 pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
+/// Default content byte budget of an unprojected single-document MCP `pleb_fetch` or
+/// `pleb_extract` call when `max_bytes` is omitted (keeps typical docs whole while guarding
+/// LLM prompt caches on giant pages; explicit `max_bytes` overrides up to
+/// `MAX_MCP_DOCUMENT_OUTPUT_BYTES`).
+pub const DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES: usize = 24 * 1024;
 pub const MAX_MCP_DOCUMENT_OUTPUT_BYTES: usize = 256 * 1024;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub const MAX_MCP_SINGLE_STRUCTURED_BYTES: usize = 64 * 1024;

@@ -5601,7 +5601,7 @@
           },
           "max_bytes": {
             "default": null,
-            "description": "Byte cap.\n\nMCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP\nbatch items default to 12000 bytes and share at most 120000 bytes.",
+            "description": "Byte cap.\n\nMCP single documents default to 24576 bytes (ceiling 262144), or 8000 with `focus`, and\n`outline`/`sections` allow up to 262144 bytes. MCP batch items default to 12000 bytes and\nshare at most 120000 bytes.",
             "minimum": 1,
             "type": [
               "integer",
@@ -7791,7 +7791,7 @@
           },
           "max_bytes": {
             "default": null,
-            "description": "Byte cap.\n\nMCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP\nbatch items default to 12000 bytes and share at most 120000 bytes.",
+            "description": "Byte cap.\n\nMCP single documents default to 24576 bytes (ceiling 262144), or 8000 with `focus`, and\n`outline`/`sections` allow up to 262144 bytes. MCP batch items default to 12000 bytes and\nshare at most 120000 bytes.",
             "minimum": 1,
             "type": [
               "integer",
@@ -8343,7 +8343,7 @@
                 },
                 "max_bytes": {
                   "default": null,
-                  "description": "Byte cap.\n\nMCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP\nbatch items default to 12000 bytes and share at most 120000 bytes.",
+                  "description": "Byte cap.\n\nMCP single documents default to 24576 bytes (ceiling 262144), or 8000 with `focus`, and\n`outline`/`sections` allow up to 262144 bytes. MCP batch items default to 12000 bytes and\nshare at most 120000 bytes.",
                   "minimum": 1,
                   "type": [
                     "integer",
