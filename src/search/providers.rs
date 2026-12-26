@@ -171,12 +171,8 @@ pub(crate) async fn execute_provider_request(
                 if kind == Some(crate::transport::TransportErrorKind::ResponseTooLarge) {
                     oversized(None)
                 } else {
-                    ProviderFailure::new(
-                        None,
-                        60,
-                        format!("{} search request failed: {err}", provider.as_str()),
-                    )
-                    .with_timed_out(kind == Some(crate::transport::TransportErrorKind::Timeout))
+                    req_failed(provider, None, err)
+                        .with_timed_out(kind == Some(crate::transport::TransportErrorKind::Timeout))
                 }
             })?;
             (resp.status_code, resp.content_type, resp.headers, resp.body)
@@ -194,22 +190,11 @@ pub(crate) async fn execute_provider_request(
             .await
             .map_err(|err| match err {
                 SearchExchangeError::TooLarge { status_code, .. } => oversized(Some(status_code)),
-                SearchExchangeError::Timeout(msg) => ProviderFailure::new(
-                    None,
-                    60,
-                    format!("{} search request failed: {msg}", provider.as_str()),
-                )
-                .with_timed_out(true),
-                SearchExchangeError::Redirect(redir) => ProviderFailure::new(
-                    None,
-                    60,
-                    format!("{} search request failed: {redir}", provider.as_str()),
-                ),
-                SearchExchangeError::Transport(msg) => ProviderFailure::new(
-                    None,
-                    60,
-                    format!("{} search request failed: {msg}", provider.as_str()),
-                ),
+                SearchExchangeError::Timeout(msg) => {
+                    req_failed(provider, None, msg).with_timed_out(true)
+                }
+                SearchExchangeError::Redirect(redir) => req_failed(provider, None, redir),
+                SearchExchangeError::Transport(msg) => req_failed(provider, None, msg),
             })?;
             (
                 resp.status_code,
@@ -227,16 +212,16 @@ pub(crate) async fn execute_provider_request(
             .map(|(_, v)| v.as_str())
     };
     if (200..300).contains(&status_code) {
-        let observed_budget = if provider == ConcreteProvider::Brave {
-            parse_brave_rate_headers(
-                header("x-ratelimit-limit"),
-                header("x-ratelimit-remaining"),
-                header("x-ratelimit-reset"),
-                now_secs,
-            )
-        } else {
-            None
-        };
+        let observed_budget = (provider == ConcreteProvider::Brave)
+            .then(|| {
+                parse_brave_rate_headers(
+                    header("x-ratelimit-limit"),
+                    header("x-ratelimit-remaining"),
+                    header("x-ratelimit-reset"),
+                    now_secs,
+                )
+            })
+            .flatten();
         let body = String::from_utf8(body)
             .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
         return Ok((body, observed_budget));
@@ -289,63 +274,47 @@ fn classify_http_failure(
     content_type: Option<&str>,
     now_secs: u64,
 ) -> ProviderFailure {
-    match status_code {
-        429 => {
-            let cooldown_secs = retry_after
+    let name = provider.as_str();
+    let (cooldown, message, timed_out) = match status_code {
+        429 => (
+            retry_after
                 .and_then(|raw| parse_retry_after(raw, now_secs))
-                .unwrap_or(15);
-            ProviderFailure::new(
-                Some(429),
-                cooldown_secs,
-                format!("{} search rate-limited (HTTP 429)", provider.as_str()),
-            )
-        }
-        401 | 402 | 403 | 432 | 433 => {
-            if provider == ConcreteProvider::Searxng {
-                ProviderFailure::new(
-                    Some(status_code),
-                    300,
-                    format!(
-                        "searxng search rejected (HTTP {status_code}; verify format=json is enabled)"
-                    ),
-                )
-            } else if status_code == 403 && content_type.is_some_and(|ct| !ct.contains("json")) {
-                ProviderFailure::new(
-                    Some(403),
-                    300,
-                    format!("{} search blocked by WAF (HTTP 403)", provider.as_str()),
-                )
-            } else {
-                ProviderFailure::new(
-                    Some(status_code),
-                    86_400,
-                    format!(
-                        "{} search authentication/quota failed (HTTP {status_code})",
-                        provider.as_str()
-                    ),
-                )
-            }
-        }
-        500..=599 | 408 => ProviderFailure::new(
-            Some(status_code),
+                .unwrap_or(15),
+            format!("{name} search rate-limited (HTTP 429)"),
+            false,
+        ),
+        401 | 402 | 403 | 432 | 433 if provider == ConcreteProvider::Searxng => (
+            300,
+            format!("searxng search rejected (HTTP {status_code}; verify format=json is enabled)"),
+            false,
+        ),
+        403 if content_type.is_some_and(|ct| !ct.contains("json")) => (
+            300,
+            format!("{name} search blocked by WAF (HTTP 403)"),
+            false,
+        ),
+        401 | 402 | 403 | 432 | 433 => (
+            86_400,
+            format!("{name} search authentication/quota failed (HTTP {status_code})"),
+            false,
+        ),
+        500..=599 | 408 => (
             60,
-            format!("{} search failed (HTTP {status_code})", provider.as_str()),
-        )
-        .with_timed_out(matches!(status_code, 408 | 504)),
-        400 | 404 | 422 => ProviderFailure::new(
-            Some(status_code),
-            0,
-            format!(
-                "{} search rejected query (HTTP {status_code})",
-                provider.as_str()
-            ),
+            format!("{name} search failed (HTTP {status_code})"),
+            matches!(status_code, 408 | 504),
         ),
-        _ => ProviderFailure::new(
-            Some(status_code),
+        400 | 404 | 422 => (
             0,
-            format!("{} search failed (HTTP {status_code})", provider.as_str()),
+            format!("{name} search rejected query (HTTP {status_code})"),
+            false,
         ),
-    }
+        _ => (
+            0,
+            format!("{name} search failed (HTTP {status_code})"),
+            false,
+        ),
+    };
+    ProviderFailure::new(Some(status_code), cooldown, message).with_timed_out(timed_out)
 }
 
 /// Splits normalized `--site` and `--exclude-site` into `(query_text, include_domains, exclude_domains)`
@@ -360,34 +329,33 @@ fn site_query_and_domains(
         .map(normalize_sites)
         .unwrap_or_default();
     let has_path = sites.iter().any(|s| s.contains('/'));
-    let include_domains = if sites.is_empty() {
-        None
-    } else {
-        let mut hosts = Vec::new();
-        for site in &sites {
-            let host = site.split('/').next().unwrap_or_default();
-            if !host.is_empty() && !hosts.iter().any(|h: &String| h.eq_ignore_ascii_case(host)) {
-                hosts.push(host.to_string());
-            }
+    let mut hosts: Vec<String> = Vec::new();
+    for host in sites
+        .iter()
+        .filter_map(|s| s.split('/').next())
+        .filter(|h| !h.is_empty())
+    {
+        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+            hosts.push(host.to_string());
         }
-        (!hosts.is_empty()).then_some(hosts)
-    };
+    }
     let query_text = if has_path {
         build_effective_query(raw_query, options.site.as_deref())
     } else {
         raw_query.trim().to_string()
     };
-
     // Only pass host-only exclusions to provider APIs; path-scoped exclusions stay in the
     // exact post-filter so sibling paths on the same host are never over-dropped.
-    let excludes = exclude_site_constraints(raw_query, options.exclude_site.as_deref());
-    let exclude_hosts: Vec<String> = excludes
-        .into_iter()
-        .filter(|entry| !entry.contains('/'))
-        .collect();
-    let exclude_domains = (!exclude_hosts.is_empty()).then_some(exclude_hosts);
-
-    (query_text, include_domains, exclude_domains)
+    let exclude_hosts: Vec<String> =
+        exclude_site_constraints(raw_query, options.exclude_site.as_deref())
+            .into_iter()
+            .filter(|entry| !entry.contains('/'))
+            .collect();
+    (
+        query_text,
+        (!hosts.is_empty()).then_some(hosts),
+        (!exclude_hosts.is_empty()).then_some(exclude_hosts),
+    )
 }
 
 fn effective_after_date(
@@ -395,15 +363,12 @@ fn effective_after_date(
     after: Option<&str>,
     now_secs: u64,
 ) -> Option<String> {
-    match (freshness, after) {
-        (None, None) => None,
-        (None, Some(date)) => Some(date.to_string()),
-        (Some(f), Some(date)) => {
-            let freshness_day = &exa_start_published_date(f, now_secs)[..10];
-            Some(date.max(freshness_day).to_string())
-        }
-        (Some(_), None) => None,
-    }
+    let date = after?;
+    let Some(f) = freshness else {
+        return Some(date.to_string());
+    };
+    let freshness_day = exa_start_published_date(f, now_secs);
+    Some(date.max(&freshness_day[..10]).to_string())
 }
 
 fn effective_exa_start_published_date(
@@ -411,14 +376,25 @@ fn effective_exa_start_published_date(
     after: Option<&str>,
     now_secs: u64,
 ) -> Option<String> {
-    let from_freshness = freshness.map(|f| exa_start_published_date(f, now_secs));
-    let from_after = after.map(|date| format!("{date}T00:00:00.000Z"));
-    match (from_freshness, from_after) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    [
+        freshness.map(|f| exa_start_published_date(f, now_secs)),
+        after.map(|date| format!("{date}T00:00:00.000Z")),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+}
+
+fn req_failed(
+    provider: ConcreteProvider,
+    status: Option<u16>,
+    err: impl std::fmt::Display,
+) -> ProviderFailure {
+    ProviderFailure::new(
+        status,
+        60,
+        format!("{} search request failed: {err}", provider.as_str()),
+    )
 }
 
 fn parse_failure(provider: ConcreteProvider, err: anyhow::Error) -> ProviderFailure {
@@ -429,140 +405,132 @@ fn parse_failure(provider: ConcreteProvider, err: anyhow::Error) -> ProviderFail
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_json_provider(
-    transport: &SearchHttpTransport,
-    timeout: Duration,
-    provider: ConcreteProvider,
-    secret: &str,
-    raw_query: &str,
-    limit: usize,
-    options: &SearchOptions,
-    endpoints: &ProviderEndpoints,
-) -> Result<ProviderSuccess, ProviderFailure> {
-    let now_secs = now_epoch_secs();
-    let effective_query = build_filtered_query(
-        raw_query,
-        options.site.as_deref(),
-        options.exclude_site.as_deref(),
-        options.after.as_deref(),
-    );
-
-    if provider == ConcreteProvider::Brave {
-        return search_brave(
-            transport,
-            timeout,
-            &endpoints.brave_url,
-            &effective_query,
-            limit,
-            secret,
-            options,
-            now_secs,
-        )
-        .await;
+fn take_clean_extras<'a>(enabled: bool, items: impl Iterator<Item = &'a str>) -> Vec<String> {
+    if !enabled {
+        return Vec::new();
     }
-    let results = match provider {
-        ConcreteProvider::Brave => unreachable!("brave is dispatched above"),
-        ConcreteProvider::Tavily => {
-            search_tavily(
-                transport,
-                timeout,
-                &endpoints.tavily_url,
-                raw_query,
-                limit,
-                secret,
-                options,
-                now_secs,
-            )
-            .await
-        }
-        ConcreteProvider::Serper => {
-            search_serper(
-                transport,
-                timeout,
-                &endpoints.serper_url,
-                &effective_query,
-                limit,
-                secret,
-                options,
-                now_secs,
-            )
-            .await
-        }
-        ConcreteProvider::Exa => {
-            search_exa(
-                transport,
-                timeout,
-                &endpoints.exa_url,
-                raw_query,
-                limit,
-                secret,
-                options,
-                now_secs,
-            )
-            .await
-        }
-        ConcreteProvider::Searxng => {
-            return search_searxng(
-                transport,
-                timeout,
-                secret,
-                raw_query,
-                &effective_query,
-                limit,
-                options,
-                now_secs,
-            )
-            .await
-        }
-        ConcreteProvider::Firecrawl => {
-            search_firecrawl(
-                transport,
-                timeout,
-                &endpoints.firecrawl_url,
-                &effective_query,
-                limit,
-                secret,
-                options,
-                now_secs,
-            )
-            .await
-        }
-        ConcreteProvider::DuckDuckGo => Err(ProviderFailure::new(
-            None,
-            0,
-            "duckduckgo must be dispatched via TransportClient".to_string(),
-        )),
-    }?;
-    Ok(ProviderSuccess::new(results))
+    items
+        .map(clean_html_text)
+        .filter(|s| !s.is_empty())
+        .take(super::MAX_EXTRA_SNIPPETS)
+        .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn search_brave(
-    transport: &SearchHttpTransport,
-    timeout: Duration,
-    endpoint: &str,
-    effective_query: &str,
-    limit: usize,
-    api_key: &str,
-    options: &SearchOptions,
-    now_secs: u64,
-) -> Result<ProviderSuccess, ProviderFailure> {
-    let url = super::build_brave_search_url_at(
-        endpoint,
-        effective_query,
-        limit,
-        options.freshness,
-        options.extra_snippets,
-    );
+pub(crate) struct JsonProviderRequest<'a> {
+    pub transport: &'a SearchHttpTransport,
+    pub timeout: Duration,
+    pub provider: ConcreteProvider,
+    pub secret: &'a str,
+    pub raw_query: &'a str,
+    pub limit: usize,
+    pub options: &'a SearchOptions,
+    pub endpoints: &'a ProviderEndpoints,
+}
 
-    let req = SearchRequestSpec::get(url, timeout)
-        .header("X-Subscription-Token", api_key)
-        .header("Accept", "application/json");
-    let (body, observed_budget) =
-        execute_provider_request(transport, ConcreteProvider::Brave, req, now_secs).await?;
-    let results = parse_brave_json(&body, limit, options.extra_snippets)
-        .map_err(|err| parse_failure(ConcreteProvider::Brave, err))?;
+struct ProviderCall<'a> {
+    transport: &'a SearchHttpTransport,
+    timeout: Duration,
+    provider: ConcreteProvider,
+    endpoint: &'a str,
+    secret: &'a str,
+    raw_query: &'a str,
+    effective_query: &'a str,
+    limit: usize,
+    options: &'a SearchOptions,
+    now_secs: u64,
+}
+
+impl ProviderCall<'_> {
+    async fn send_and_parse<T>(
+        &self,
+        req: SearchRequestSpec,
+        parse: impl FnOnce(&str) -> Result<T>,
+    ) -> Result<(T, Option<BudgetSnapshot>), ProviderFailure> {
+        let req = req.header("Accept", "application/json");
+        let (body, observed_budget) =
+            execute_provider_request(self.transport, self.provider, req, self.now_secs).await?;
+        let parsed = parse(&body).map_err(|err| parse_failure(self.provider, err))?;
+        Ok((parsed, observed_budget))
+    }
+
+    async fn post_json<Req: Serialize>(
+        &self,
+        auth_name: &str,
+        auth_value: impl Into<String>,
+        payload: &Req,
+        parse: impl FnOnce(&str) -> Result<Vec<SearchResult>>,
+    ) -> Result<ProviderSuccess, ProviderFailure> {
+        let body =
+            serde_json::to_vec(payload).map_err(|err| parse_failure(self.provider, err.into()))?;
+        let req = SearchRequestSpec::post(self.endpoint, self.timeout, body)
+            .header(auth_name, auth_value)
+            .header(CONTENT_TYPE, "application/json");
+        let (results, _) = self.send_and_parse(req, parse).await?;
+        Ok(ProviderSuccess::new(results))
+    }
+}
+
+pub(crate) async fn execute_json_provider(
+    req: &JsonProviderRequest<'_>,
+) -> Result<ProviderSuccess, ProviderFailure> {
+    let endpoint = match req.provider {
+        ConcreteProvider::Brave => req.endpoints.brave_url.as_str(),
+        ConcreteProvider::Tavily => req.endpoints.tavily_url.as_str(),
+        ConcreteProvider::Serper => req.endpoints.serper_url.as_str(),
+        ConcreteProvider::Exa => req.endpoints.exa_url.as_str(),
+        ConcreteProvider::Searxng => req.secret,
+        ConcreteProvider::Firecrawl => req.endpoints.firecrawl_url.as_str(),
+        ConcreteProvider::DuckDuckGo => {
+            return Err(ProviderFailure::new(
+                None,
+                0,
+                "duckduckgo must be dispatched via TransportClient".to_string(),
+            ));
+        }
+    };
+    let effective_query = build_filtered_query(
+        req.raw_query,
+        req.options.site.as_deref(),
+        req.options.exclude_site.as_deref(),
+        req.options.after.as_deref(),
+    );
+    let call = ProviderCall {
+        transport: req.transport,
+        timeout: req.timeout,
+        provider: req.provider,
+        endpoint,
+        secret: req.secret,
+        raw_query: req.raw_query,
+        effective_query: &effective_query,
+        limit: req.limit,
+        options: req.options,
+        now_secs: now_epoch_secs(),
+    };
+    match req.provider {
+        ConcreteProvider::Brave => search_brave(&call).await,
+        ConcreteProvider::Tavily => search_tavily(&call).await,
+        ConcreteProvider::Serper => search_serper(&call).await,
+        ConcreteProvider::Exa => search_exa(&call).await,
+        ConcreteProvider::Searxng => search_searxng(&call).await,
+        ConcreteProvider::Firecrawl => search_firecrawl(&call).await,
+        ConcreteProvider::DuckDuckGo => unreachable!("handled above"),
+    }
+}
+
+async fn search_brave(call: &ProviderCall<'_>) -> Result<ProviderSuccess, ProviderFailure> {
+    let url = super::build_brave_search_url_at(
+        call.endpoint,
+        call.effective_query,
+        call.limit,
+        call.options.freshness,
+        call.options.extra_snippets,
+    );
+    let req = SearchRequestSpec::get(url, call.timeout).header("X-Subscription-Token", call.secret);
+    let (results, observed_budget) = call
+        .send_and_parse(req, |body| {
+            parse_brave_json(body, call.limit, call.options.extra_snippets)
+        })
+        .await?;
     Ok(ProviderSuccess {
         results,
         site_drops: 0,
@@ -570,131 +538,61 @@ async fn search_brave(
     })
 }
 
-#[derive(Serialize)]
-struct TavilyRequest<'a> {
-    query: &'a str,
-    max_results: usize,
-    search_depth: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    chunks_per_source: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    time_range: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    start_date: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    include_domains: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    exclude_domains: Option<Vec<String>>,
+fn insert_opt<T: Serialize>(payload: &mut serde_json::Value, key: &str, val: Option<T>) {
+    if let Some(v) = val {
+        payload.as_object_mut().expect("object payload").insert(
+            key.to_string(),
+            serde_json::to_value(v).expect("serializable field"),
+        );
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn search_tavily(
-    transport: &SearchHttpTransport,
-    timeout: Duration,
-    endpoint: &str,
-    raw_query: &str,
-    limit: usize,
-    api_key: &str,
-    options: &SearchOptions,
-    now_secs: u64,
-) -> Result<Vec<SearchResult>, ProviderFailure> {
-    let (query_text, include_domains, exclude_domains) = site_query_and_domains(raw_query, options);
-    let start_date = effective_after_date(options.freshness, options.after.as_deref(), now_secs);
-    let time_range = if start_date.is_some() {
-        None
-    } else {
-        options.freshness.map(Freshness::time_range_param)
-    };
-
-    let payload = TavilyRequest {
-        query: &query_text,
-        max_results: limit,
-        search_depth: if options.extra_snippets {
-            "advanced"
-        } else {
-            "basic"
-        },
-        chunks_per_source: options.extra_snippets.then_some(3),
-        time_range,
-        start_date,
-        include_domains,
-        exclude_domains,
-    };
-
-    let body_bytes = serde_json::to_vec(&payload)
-        .map_err(|err| parse_failure(ConcreteProvider::Tavily, err.into()))?;
-    let req = SearchRequestSpec::post(endpoint, timeout, body_bytes)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Accept", "application/json")
-        .header(CONTENT_TYPE, "application/json");
-    let (body, _) =
-        execute_provider_request(transport, ConcreteProvider::Tavily, req, now_secs).await?;
-    parse_tavily_json(&body, limit, options.extra_snippets)
-        .map_err(|err| parse_failure(ConcreteProvider::Tavily, err))
+async fn search_tavily(call: &ProviderCall<'_>) -> Result<ProviderSuccess, ProviderFailure> {
+    let (query_text, include_domains, exclude_domains) =
+        site_query_and_domains(call.raw_query, call.options);
+    let start_date = effective_after_date(
+        call.options.freshness,
+        call.options.after.as_deref(),
+        call.now_secs,
+    );
+    let time_range = start_date
+        .is_none()
+        .then(|| call.options.freshness.map(Freshness::time_range_param))
+        .flatten();
+    let mut payload = serde_json::json!({
+        "query": query_text,
+        "max_results": call.limit,
+        "search_depth": if call.options.extra_snippets { "advanced" } else { "basic" },
+    });
+    insert_opt(
+        &mut payload,
+        "chunks_per_source",
+        call.options.extra_snippets.then_some(3u32),
+    );
+    insert_opt(&mut payload, "time_range", time_range);
+    insert_opt(&mut payload, "start_date", start_date);
+    insert_opt(&mut payload, "include_domains", include_domains);
+    insert_opt(&mut payload, "exclude_domains", exclude_domains);
+    call.post_json(
+        "Authorization",
+        format!("Bearer {}", call.secret),
+        &payload,
+        |body| parse_tavily_json(body, call.limit, call.options.extra_snippets),
+    )
+    .await
 }
 
-#[derive(Serialize)]
-struct SerperRequest<'a> {
-    q: &'a str,
-    num: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tbs: Option<&'static str>,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn search_serper(
-    transport: &SearchHttpTransport,
-    timeout: Duration,
-    endpoint: &str,
-    effective_query: &str,
-    limit: usize,
-    api_key: &str,
-    options: &SearchOptions,
-    now_secs: u64,
-) -> Result<Vec<SearchResult>, ProviderFailure> {
-    let payload = SerperRequest {
-        q: effective_query,
-        num: limit,
-        tbs: options.freshness.map(Freshness::serper_tbs),
-    };
-
-    let body_bytes = serde_json::to_vec(&payload)
-        .map_err(|err| parse_failure(ConcreteProvider::Serper, err.into()))?;
-    let req = SearchRequestSpec::post(endpoint, timeout, body_bytes)
-        .header("X-API-KEY", api_key)
-        .header("Accept", "application/json")
-        .header(CONTENT_TYPE, "application/json");
-    let (body, _) =
-        execute_provider_request(transport, ConcreteProvider::Serper, req, now_secs).await?;
-    parse_serper_json(&body, limit, options.extra_snippets)
-        .map_err(|err| parse_failure(ConcreteProvider::Serper, err))
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExaHighlightsConfig {
-    max_characters: usize,
-}
-
-#[derive(Serialize)]
-struct ExaContentsConfig {
-    highlights: ExaHighlightsConfig,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExaRequest<'a> {
-    query: &'a str,
-    #[serde(rename = "type")]
-    search_type: &'static str,
-    num_results: usize,
-    contents: ExaContentsConfig,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    start_published_date: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    include_domains: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    exclude_domains: Option<Vec<String>>,
+async fn search_serper(call: &ProviderCall<'_>) -> Result<ProviderSuccess, ProviderFailure> {
+    let mut payload = serde_json::json!({ "q": call.effective_query, "num": call.limit });
+    insert_opt(
+        &mut payload,
+        "tbs",
+        call.options.freshness.map(Freshness::serper_tbs),
+    );
+    call.post_json("X-API-KEY", call.secret, &payload, |body| {
+        parse_serper_json(body, call.limit, call.options.extra_snippets)
+    })
+    .await
 }
 
 /// Exa search type: `lite` unless `PLEB_EXA_SEARCH_TYPE=auto`. A paired pilot (docs/39) found
@@ -714,102 +612,69 @@ pub(crate) fn exa_search_type() -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn search_exa(
-    transport: &SearchHttpTransport,
-    timeout: Duration,
-    endpoint: &str,
-    raw_query: &str,
-    limit: usize,
-    api_key: &str,
-    options: &SearchOptions,
-    now_secs: u64,
-) -> Result<Vec<SearchResult>, ProviderFailure> {
-    let (query_text, include_domains, exclude_domains) = site_query_and_domains(raw_query, options);
-
-    let payload = ExaRequest {
-        query: &query_text,
-        search_type: exa_search_type(),
-        num_results: limit,
-        contents: ExaContentsConfig {
-            highlights: ExaHighlightsConfig {
-                max_characters: if options.extra_snippets { 1200 } else { 400 },
-            },
+async fn search_exa(call: &ProviderCall<'_>) -> Result<ProviderSuccess, ProviderFailure> {
+    let (query_text, include_domains, exclude_domains) =
+        site_query_and_domains(call.raw_query, call.options);
+    let mut payload = serde_json::json!({
+        "query": query_text,
+        "type": exa_search_type(),
+        "numResults": call.limit,
+        "contents": {
+            "highlights": {
+                "maxCharacters": if call.options.extra_snippets { 1200 } else { 400 },
+            }
         },
-        start_published_date: effective_exa_start_published_date(
-            options.freshness,
-            options.after.as_deref(),
-            now_secs,
+    });
+    insert_opt(
+        &mut payload,
+        "startPublishedDate",
+        effective_exa_start_published_date(
+            call.options.freshness,
+            call.options.after.as_deref(),
+            call.now_secs,
         ),
-        include_domains,
-        exclude_domains,
-    };
-
-    let body_bytes = serde_json::to_vec(&payload)
-        .map_err(|err| parse_failure(ConcreteProvider::Exa, err.into()))?;
-    let req = SearchRequestSpec::post(endpoint, timeout, body_bytes)
-        .header("x-api-key", api_key)
-        .header("Accept", "application/json")
-        .header(CONTENT_TYPE, "application/json");
-    let (body, _) =
-        execute_provider_request(transport, ConcreteProvider::Exa, req, now_secs).await?;
-    parse_exa_json(&body, limit, options.extra_snippets)
-        .map_err(|err| parse_failure(ConcreteProvider::Exa, err))
-}
-
-#[derive(Serialize)]
-struct FirecrawlSource {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tbs: Option<&'static str>,
-}
-
-#[derive(Serialize)]
-struct FirecrawlRequest<'a> {
-    query: &'a str,
-    limit: usize,
-    sources: [FirecrawlSource; 1],
-    enrichment: bool,
+    );
+    insert_opt(&mut payload, "includeDomains", include_domains);
+    insert_opt(&mut payload, "excludeDomains", exclude_domains);
+    call.post_json("x-api-key", call.secret, &payload, |body| {
+        parse_exa_json(body, call.limit, call.options.extra_snippets)
+    })
+    .await
 }
 
 /// Firecrawl search without `scrapeOptions`: pleb fetches pages itself, so a search costs only
 /// the base search credits (docs/34).
-#[allow(clippy::too_many_arguments)]
-async fn search_firecrawl(
-    transport: &SearchHttpTransport,
-    timeout: Duration,
-    endpoint: &str,
-    effective_query: &str,
-    limit: usize,
-    api_key: &str,
-    options: &SearchOptions,
-    now_secs: u64,
-) -> Result<Vec<SearchResult>, ProviderFailure> {
-    let payload = FirecrawlRequest {
-        query: effective_query,
-        limit,
-        sources: [FirecrawlSource {
-            kind: "web",
-            tbs: options.freshness.map(Freshness::serper_tbs),
-        }],
-        enrichment: false,
-    };
-    let body_bytes = serde_json::to_vec(&payload)
-        .map_err(|err| parse_failure(ConcreteProvider::Firecrawl, err.into()))?;
-    let req = SearchRequestSpec::post(endpoint, timeout, body_bytes)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Accept", "application/json")
-        .header(CONTENT_TYPE, "application/json");
-    let (body, _) =
-        execute_provider_request(transport, ConcreteProvider::Firecrawl, req, now_secs).await?;
-    parse_firecrawl_json(&body, limit)
-        .map_err(|err| parse_failure(ConcreteProvider::Firecrawl, err))
+async fn search_firecrawl(call: &ProviderCall<'_>) -> Result<ProviderSuccess, ProviderFailure> {
+    let mut source = serde_json::json!({ "type": "web" });
+    insert_opt(
+        &mut source,
+        "tbs",
+        call.options.freshness.map(Freshness::serper_tbs),
+    );
+    let payload = serde_json::json!({
+        "query": call.effective_query,
+        "limit": call.limit,
+        "sources": [source],
+        "enrichment": false,
+    });
+    call.post_json(
+        "Authorization",
+        format!("Bearer {}", call.secret),
+        &payload,
+        |body| parse_firecrawl_json(body, call.limit),
+    )
+    .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ResultsPayload<T> {
+    results: Vec<T>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct FirecrawlPayload {
-    #[serde(default)]
     data: Option<FirecrawlData>,
 }
 
@@ -823,14 +688,44 @@ enum FirecrawlData {
     Legacy(Vec<FirecrawlResult>),
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct FirecrawlResult {
-    #[serde(default)]
     url: String,
-    #[serde(default)]
     title: Option<String>,
-    #[serde(default)]
     description: Option<String>,
+}
+
+fn build_search_result(
+    raw_title: &str,
+    raw_url: &str,
+    snippet: String,
+    published_date: Option<String>,
+    extra_snippets: Vec<String>,
+    url_as_title_fallback: bool,
+) -> Option<SearchResult> {
+    let url = raw_url.trim().to_string();
+    if url.is_empty() {
+        return None;
+    }
+    let cleaned_title = clean_html_text(raw_title);
+    let title = if cleaned_title.is_empty() {
+        if url_as_title_fallback {
+            url.clone()
+        } else {
+            return None;
+        }
+    } else {
+        cleaned_title
+    };
+    Some(SearchResult {
+        title,
+        url,
+        snippet,
+        published_date,
+        extra_snippets,
+        alternate_urls: Vec::new(),
+    })
 }
 
 /// Parses Firecrawl `/v2/search` (`data.web[]`) and the legacy `/v1/search` (`data[]`) shapes.
@@ -843,19 +738,14 @@ pub(crate) fn parse_firecrawl_json(json_str: &str, max: usize) -> Result<Vec<Sea
     Ok(web
         .into_iter()
         .filter_map(|r| {
-            let url = r.url.trim().to_string();
-            if url.is_empty() {
-                return None;
-            }
-            let title = clean_html_text(r.title.as_deref().unwrap_or_default());
-            Some(SearchResult {
-                title: if title.is_empty() { url.clone() } else { title },
-                url,
-                snippet: clean_html_text(r.description.as_deref().unwrap_or_default()),
-                published_date: None,
-                extra_snippets: Vec::new(),
-                alternate_urls: Vec::new(),
-            })
+            build_search_result(
+                r.title.as_deref().unwrap_or_default(),
+                &r.url,
+                clean_html_text(r.description.as_deref().unwrap_or_default()),
+                None,
+                Vec::new(),
+                true,
+            )
         })
         .take(max)
         .collect())
@@ -877,32 +767,25 @@ pub(crate) fn build_searxng_search_url(
     url
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn search_searxng(
-    transport: &SearchHttpTransport,
-    timeout: Duration,
-    base_url: &str,
-    raw_query: &str,
-    effective_query: &str,
-    limit: usize,
-    options: &SearchOptions,
-    now_secs: u64,
-) -> Result<ProviderSuccess, ProviderFailure> {
-    let url = build_searxng_search_url(base_url, effective_query, options.freshness);
-    let req = SearchRequestSpec::get(url, timeout).header("Accept", "application/json");
-    let (body, _) =
-        execute_provider_request(transport, ConcreteProvider::Searxng, req, now_secs).await?;
-    let sites = site_constraints(raw_query, options.site.as_deref());
-    let exclude_sites = exclude_site_constraints(raw_query, options.exclude_site.as_deref());
-    parse_searxng_json(
-        &body,
-        limit,
-        &sites,
-        &exclude_sites,
-        options.after.as_deref(),
-        options.read_results,
-    )
-    .map_err(|err| parse_failure(ConcreteProvider::Searxng, err))
+async fn search_searxng(call: &ProviderCall<'_>) -> Result<ProviderSuccess, ProviderFailure> {
+    let url = build_searxng_search_url(call.endpoint, call.effective_query, call.options.freshness);
+    let req = SearchRequestSpec::get(url, call.timeout);
+    let sites = site_constraints(call.raw_query, call.options.site.as_deref());
+    let exclude_sites =
+        exclude_site_constraints(call.raw_query, call.options.exclude_site.as_deref());
+    let (success, _) = call
+        .send_and_parse(req, |body| {
+            parse_searxng_json(
+                body,
+                call.limit,
+                &sites,
+                &exclude_sites,
+                call.options.after.as_deref(),
+                call.options.read_results,
+            )
+        })
+        .await?;
+    Ok(success)
 }
 
 pub(crate) async fn search_ddg(
@@ -931,11 +814,10 @@ pub(crate) async fn search_ddg(
         .map_err(|err| {
             let timed_out = crate::transport::transport_error_kind(&err)
                 == Some(crate::transport::TransportErrorKind::Timeout);
-            ProviderFailure::new(None, 60, format!("duckduckgo search request failed: {err}"))
-                .with_timed_out(timed_out)
+            req_failed(ConcreteProvider::DuckDuckGo, None, err).with_timed_out(timed_out)
         })?;
 
-    if resp.status == 202 || resp.status == 429 {
+    if matches!(resp.status, 202 | 429) {
         return Err(ProviderFailure::new(
             Some(resp.status),
             15,
@@ -943,36 +825,34 @@ pub(crate) async fn search_ddg(
         ));
     }
     if resp.status >= 400 {
-        let cooldown_secs = if matches!(resp.status, 400 | 404 | 422) {
+        let cooldown = if matches!(resp.status, 400 | 404 | 422) {
             0
         } else {
             60
         };
         return Err(ProviderFailure::new(
             Some(resp.status),
-            cooldown_secs,
+            cooldown,
             format!("duckduckgo search failed (HTTP {})", resp.status),
         )
         .with_timed_out(matches!(resp.status, 408 | 504)));
     }
 
-    let body = resp.text();
+    let (body, status) = (resp.text(), resp.status);
     let results = parse_ddg_html(&body, limit).map_err(|err| {
         ProviderFailure::new(
-            Some(resp.status),
+            Some(status),
             60,
             format!("duckduckgo search parse failed: {err}"),
         )
     })?;
-
     if results.is_empty() && is_ddg_challenge_body(&body) {
         return Err(ProviderFailure::new(
-            Some(resp.status),
+            Some(status),
             15,
             "duckduckgo search blocked by anomaly challenge".to_string(),
         ));
     }
-
     Ok(results)
 }
 
@@ -987,25 +867,21 @@ fn is_ddg_challenge_body(body: &str) -> bool {
 
 #[derive(Deserialize)]
 struct BraveApiPayload {
-    web: Option<BraveWebBlock>,
-}
-
-#[derive(Deserialize)]
-struct BraveWebBlock {
-    #[serde(default)]
-    results: Vec<BraveWebResult>,
+    web: Option<ResultsPayload<BraveWebResult>>,
 }
 
 fn valid_rfc_time(time: &str, zone: &str) -> bool {
-    let pair = |s: &str, limit: u8| {
-        s.len() == 2
-            && s.bytes().all(|b| b.is_ascii_digit())
-            && s.parse::<u8>().is_ok_and(|n| n < limit)
-    };
-    let mut parts = time.split(':');
-    if !parts.next().is_some_and(|h| pair(h, 24))
-        || !parts.next().is_some_and(|m| pair(m, 60))
-        || parts.next().is_some_and(|s| !pair(s, 60))
+    let (pair_ok, mut parts) = (
+        |s: &str, limit: u8| {
+            s.len() == 2
+                && s.parse::<u8>().is_ok_and(|n| n < limit)
+                && s.bytes().all(|b| b.is_ascii_digit())
+        },
+        time.split(':'),
+    );
+    if !parts.next().is_some_and(|h| pair_ok(h, 24))
+        || !parts.next().is_some_and(|m| pair_ok(m, 60))
+        || parts.next().is_some_and(|s| !pair_ok(s, 60))
         || parts.next().is_some()
     {
         return false;
@@ -1016,8 +892,8 @@ fn valid_rfc_time(time: &str, zone: &str) -> bool {
     ) || (zone.len() == 5
         && zone.is_ascii()
         && zone.starts_with(['+', '-'])
-        && pair(&zone[1..3], 24)
-        && pair(&zone[3..], 60))
+        && pair_ok(&zone[1..3], 24)
+        && pair_ok(&zone[3..], 60))
 }
 
 fn english_date(text: &str) -> Option<String> {
@@ -1049,13 +925,13 @@ fn english_date(text: &str) -> Option<String> {
             return None;
         }
     }
-    let month = crate::calendar::english_month(month)?;
-    let year = year.parse::<i64>().ok()?;
-    let day = day.parse::<u32>().ok()?;
-    if !crate::calendar::calendar_date(year, month, day) {
-        return None;
-    }
-    Some(format!("{year:04}-{month:02}-{day:02}"))
+    let (month, year, day) = (
+        crate::calendar::english_month(month)?,
+        year.parse::<i64>().ok()?,
+        day.parse::<u32>().ok()?,
+    );
+    crate::calendar::calendar_date(year, month, day)
+        .then(|| format!("{year:04}-{month:02}-{day:02}"))
 }
 
 fn normalize_published_date(raw: Option<&str>) -> Option<String> {
@@ -1080,19 +956,14 @@ fn normalize_published_date(raw: Option<&str>) -> Option<String> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct BraveWebResult {
-    #[serde(default)]
     title: String,
-    #[serde(default)]
     url: String,
-    #[serde(default)]
     description: String,
-    #[serde(default)]
     page_age: Option<String>,
-    #[serde(default)]
     age: Option<String>,
-    #[serde(default)]
     extra_snippets: Vec<String>,
 }
 
@@ -1102,58 +973,35 @@ pub fn parse_brave_json(
     extra_snippets: bool,
 ) -> Result<Vec<SearchResult>> {
     let payload: BraveApiPayload = serde_json::from_str(json_str)?;
-    let raw_results = payload.web.map(|w| w.results).unwrap_or_default();
-
-    let results = raw_results
+    Ok(payload
+        .web
+        .map(|w| w.results)
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|r| {
-            let title = clean_html_text(&r.title);
-            let url = r.url.trim().to_string();
-            if title.is_empty() || url.is_empty() {
-                return None;
-            }
-            let extra_snippets = if extra_snippets {
-                r.extra_snippets
-                    .into_iter()
-                    .map(|s| clean_html_text(&s))
-                    .filter(|s| !s.is_empty())
-                    .take(super::MAX_EXTRA_SNIPPETS)
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let extras =
+                take_clean_extras(extra_snippets, r.extra_snippets.iter().map(String::as_str));
             let published_date = normalize_published_date(r.page_age.as_deref())
                 .or_else(|| normalize_published_date(r.age.as_deref()));
-            Some(SearchResult {
-                title,
-                url,
-                snippet: clean_html_text(&r.description),
+            build_search_result(
+                &r.title,
+                &r.url,
+                clean_html_text(&r.description),
                 published_date,
-                extra_snippets,
-                alternate_urls: Vec::new(),
-            })
+                extras,
+                false,
+            )
         })
         .take(max)
-        .collect();
-
-    Ok(results)
+        .collect())
 }
 
-#[derive(Deserialize)]
-struct TavilyPayload {
-    #[serde(default)]
-    results: Vec<TavilyResult>,
-}
-
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct TavilyResult {
-    #[serde(default)]
     title: String,
-    #[serde(default)]
     url: String,
-    #[serde(default)]
     content: String,
-    #[serde(default)]
     published_date: Option<String>,
 }
 
@@ -1162,68 +1010,51 @@ pub fn parse_tavily_json(
     max: usize,
     extra_snippets: bool,
 ) -> Result<Vec<SearchResult>> {
-    let payload: TavilyPayload = serde_json::from_str(json_str)?;
-    let results = payload
+    let payload: ResultsPayload<TavilyResult> = serde_json::from_str(json_str)?;
+    Ok(payload
         .results
         .into_iter()
         .filter_map(|r| {
-            let title = clean_html_text(&r.title);
-            let url = r.url.trim().to_string();
-            if title.is_empty() || url.is_empty() {
-                return None;
-            }
-            let mut chunks = r
-                .content
-                .split(" [...] ")
+            let mut chunks = r.content.split(" [...] ");
+            let snippet = chunks
+                .by_ref()
                 .map(clean_html_text)
-                .filter(|chunk| !chunk.is_empty());
-            let snippet = chunks.next().unwrap_or_default();
-            let extras = if extra_snippets {
-                chunks.take(super::MAX_EXTRA_SNIPPETS).collect()
-            } else {
-                Vec::new()
-            };
-            Some(SearchResult {
-                title,
-                url,
+                .find(|c| !c.is_empty())
+                .unwrap_or_default();
+            build_search_result(
+                &r.title,
+                &r.url,
                 snippet,
-                published_date: normalize_published_date(r.published_date.as_deref()),
-                extra_snippets: extras,
-                alternate_urls: Vec::new(),
-            })
+                normalize_published_date(r.published_date.as_deref()),
+                take_clean_extras(extra_snippets, chunks),
+                false,
+            )
         })
         .take(max)
-        .collect();
-    Ok(results)
+        .collect())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct SerperPayload {
-    #[serde(default)]
     organic: Vec<SerperOrganicResult>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct SerperOrganicResult {
-    #[serde(default)]
     title: String,
-    #[serde(default)]
     link: String,
-    #[serde(default)]
     snippet: String,
-    #[serde(default)]
     date: Option<String>,
-    #[serde(default)]
     sitelinks: Vec<SerperSitelink>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct SerperSitelink {
-    #[serde(default)]
     title: String,
-    #[serde(default)]
     link: String,
-    #[serde(default)]
     snippet: String,
 }
 
@@ -1233,69 +1064,54 @@ pub(crate) fn parse_serper_json(
     extra_snippets: bool,
 ) -> Result<Vec<SearchResult>> {
     let payload: SerperPayload = serde_json::from_str(json_str)?;
-    let results = payload
+    Ok(payload
         .organic
         .into_iter()
         .filter_map(|r| {
-            let title = clean_html_text(&r.title);
-            let url = r.link.trim().to_string();
-            if title.is_empty() || url.is_empty() {
-                return None;
-            }
-            let extras = if extra_snippets {
+            let extras = if !extra_snippets {
+                Vec::new()
+            } else {
                 r.sitelinks
                     .into_iter()
                     .filter_map(|sl| {
-                        let sl_title = clean_html_text(&sl.title);
-                        if sl_title.is_empty() {
+                        let t = clean_html_text(&sl.title);
+                        if t.is_empty() {
                             return None;
                         }
-                        let sl_snippet = clean_html_text(&sl.snippet);
-                        let sl_link = sl.link.trim();
-                        if !sl_snippet.is_empty() {
-                            Some(format!("{sl_title}: {sl_snippet}"))
-                        } else if !sl_link.is_empty() {
-                            Some(format!("{sl_title} ({sl_link})"))
+                        let s = clean_html_text(&sl.snippet);
+                        let l = sl.link.trim();
+                        Some(if !s.is_empty() {
+                            format!("{t}: {s}")
+                        } else if !l.is_empty() {
+                            format!("{t} ({l})")
                         } else {
-                            Some(sl_title)
-                        }
+                            t
+                        })
                     })
                     .take(super::MAX_EXTRA_SNIPPETS)
                     .collect()
-            } else {
-                Vec::new()
             };
-            Some(SearchResult {
-                title,
-                url,
-                snippet: clean_html_text(&r.snippet),
-                published_date: normalize_published_date(r.date.as_deref()),
-                extra_snippets: extras,
-                alternate_urls: Vec::new(),
-            })
+            build_search_result(
+                &r.title,
+                &r.link,
+                clean_html_text(&r.snippet),
+                normalize_published_date(r.date.as_deref()),
+                extras,
+                false,
+            )
         })
         .take(max)
-        .collect();
-    Ok(results)
+        .collect())
 }
 
-#[derive(Deserialize)]
-struct ExaPayload {
-    #[serde(default)]
-    results: Vec<ExaResult>,
-}
-
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct ExaResult {
-    #[serde(default)]
     title: String,
-    #[serde(default)]
     url: String,
-    #[serde(default, rename = "publishedDate")]
+    #[serde(rename = "publishedDate")]
     published_date: Option<String>,
-    #[serde(default)]
     highlights: Vec<String>,
-    #[serde(default)]
     text: String,
 }
 
@@ -1304,63 +1120,37 @@ pub(crate) fn parse_exa_json(
     max: usize,
     extra_snippets: bool,
 ) -> Result<Vec<SearchResult>> {
-    let payload: ExaPayload = serde_json::from_str(json_str)?;
-    let results = payload
+    let payload: ResultsPayload<ExaResult> = serde_json::from_str(json_str)?;
+    Ok(payload
         .results
         .into_iter()
         .filter_map(|r| {
-            let url = r.url.trim().to_string();
-            if url.is_empty() {
-                return None;
-            }
-            let cleaned_title = clean_html_text(&r.title);
-            let title = if cleaned_title.is_empty() {
-                url.clone()
-            } else {
-                cleaned_title
-            };
-            let mut highlights = r
-                .highlights
-                .into_iter()
-                .map(|h| clean_html_text(&h))
-                .filter(|h| !h.is_empty());
+            let mut highlights = r.highlights.iter().map(String::as_str);
             let snippet = highlights
-                .next()
+                .by_ref()
+                .map(clean_html_text)
+                .find(|h| !h.is_empty())
                 .unwrap_or_else(|| clean_html_text(&r.text));
-            let extras = if extra_snippets {
-                highlights.take(super::MAX_EXTRA_SNIPPETS).collect()
-            } else {
-                Vec::new()
-            };
-            Some(SearchResult {
-                title,
-                url,
+            build_search_result(
+                &r.title,
+                &r.url,
                 snippet,
-                published_date: normalize_published_date(r.published_date.as_deref()),
-                extra_snippets: extras,
-                alternate_urls: Vec::new(),
-            })
+                normalize_published_date(r.published_date.as_deref()),
+                take_clean_extras(extra_snippets, highlights),
+                true,
+            )
         })
         .take(max)
-        .collect();
-    Ok(results)
+        .collect())
 }
 
-#[derive(Deserialize)]
-struct SearxngPayload {
-    #[serde(default)]
-    results: Vec<SearxngResult>,
-}
-
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct SearxngResult {
-    #[serde(default)]
     title: String,
-    #[serde(default)]
     url: String,
-    #[serde(default)]
     content: String,
-    #[serde(default, rename = "publishedDate")]
+    #[serde(rename = "publishedDate")]
     published_date: Option<String>,
 }
 
@@ -1372,7 +1162,7 @@ fn parse_searxng_json(
     after: Option<&str>,
     read: bool,
 ) -> Result<ProviderSuccess> {
-    let payload: SearxngPayload = serde_json::from_str(json_str)?;
+    let payload: ResultsPayload<SearxngResult> = serde_json::from_str(json_str)?;
     // SearXNG returns a whole page regardless of the requested result count.
     // Spend the local cap on in-scope hits without issuing another request.
     let mut dropped = 0;
@@ -1381,44 +1171,30 @@ fn parse_searxng_json(
         .results
         .into_iter()
         .filter_map(|r| {
-            let title = clean_html_text(&r.title);
-            let url = r.url.trim().to_string();
-            if title.is_empty() || url.is_empty() {
-                return None;
-            }
-            if !sites.is_empty()
+            let mut result =
+                build_search_result(&r.title, &r.url, String::new(), None, Vec::new(), false)?;
+            let url = &result.url;
+            let out_of_scope = (!sites.is_empty()
                 && if read {
-                    !crate::policy::in_any_read_scope(&url, sites)
+                    !crate::policy::in_any_read_scope(url, sites)
                 } else {
-                    !crate::policy::result_matches_any_site(&url, sites)
-                }
-            {
-                dropped += 1;
-                return None;
-            }
-            if !exclude_sites.is_empty()
-                && crate::policy::result_matches_any_site(&url, exclude_sites)
-            {
+                    !crate::policy::result_matches_any_site(url, sites)
+                })
+                || (!exclude_sites.is_empty()
+                    && crate::policy::result_matches_any_site(url, exclude_sites));
+            if out_of_scope {
                 dropped += 1;
                 return None;
             }
             let published_date = normalize_published_date(r.published_date.as_deref());
-            if let Some(after) = after {
-                if super::published_date_before(published_date.as_deref(), after) {
-                    return None;
-                }
-            }
-            if read && !destinations.insert(crate::policy::read_destination(&url).to_owned()) {
+            if after.is_some_and(|a| super::published_date_before(published_date.as_deref(), a))
+                || (read && !destinations.insert(crate::policy::read_destination(url).to_owned()))
+            {
                 return None;
             }
-            Some(SearchResult {
-                title,
-                url,
-                snippet: clean_html_text(&r.content),
-                published_date,
-                extra_snippets: Vec::new(),
-                alternate_urls: Vec::new(),
-            })
+            result.snippet = clean_html_text(&r.content);
+            result.published_date = published_date;
+            Some(result)
         })
         .take(max)
         .collect();
@@ -1434,22 +1210,16 @@ fn parse_searxng_json(
 
 fn is_plain_normalized_candidate(input: &str) -> bool {
     let mut prev_space = false;
-    for b in input.bytes() {
-        match b {
-            b'<' | b'&' | b'\0' | b'\r' | 0x01..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f | 0x7f => {
-                return false;
-            }
-            b'\t' | b'\n' => return false,
-            b' ' => {
-                if prev_space {
-                    return false;
-                }
-                prev_space = true;
-            }
-            _ => prev_space = false,
+    input.bytes().all(|b| match b {
+        b'<' | b'&' | b'\t' | b'\n' | b'\r' | 0x00..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f | 0x7f => {
+            false
         }
-    }
-    true
+        b' ' => !std::mem::replace(&mut prev_space, true),
+        _ => {
+            prev_space = false;
+            true
+        }
+    })
 }
 
 pub(crate) fn clean_html_text(input: &str) -> String {
@@ -1463,9 +1233,12 @@ pub(crate) fn clean_html_text(input: &str) -> String {
 }
 
 fn clean_html_text_via_html5ever(input: &str) -> String {
-    let fragment = Html::parse_fragment(input);
-    let raw: String = fragment.root_element().text().collect();
-    collapse_whitespace(&raw)
+    collapse_whitespace(
+        &Html::parse_fragment(input)
+            .root_element()
+            .text()
+            .collect::<String>(),
+    )
 }
 
 pub(crate) fn collapse_whitespace(input: &str) -> String {
@@ -1474,9 +1247,7 @@ pub(crate) fn collapse_whitespace(input: &str) -> String {
 
 pub fn parse_ddg_html(html: &str, max: usize) -> Result<Vec<SearchResult>> {
     let doc = Html::parse_document(html);
-
     let mut results = Vec::new();
-
     for (element, _) in doc
         .elements()
         .filter(|(_, el)| el.has_class("result__body") || el.has_class("web-result__body"))
@@ -1484,7 +1255,6 @@ pub fn parse_ddg_html(html: &str, max: usize) -> Result<Vec<SearchResult>> {
         if results.len() >= max {
             break;
         }
-
         let Some((title_node, title_el)) = element.elements().find(|&(n, el)| {
             el.has_class("result__a")
                 || (el.name() == "a" && has_ancestor_class(n, "result__title"))
@@ -1492,19 +1262,15 @@ pub fn parse_ddg_html(html: &str, max: usize) -> Result<Vec<SearchResult>> {
             continue;
         };
         let title = collapse_whitespace(&title_node.text().collect::<String>());
-        let raw_href = title_el.attr("href").unwrap_or("").trim();
-        let url = clean_ddg_url(raw_href);
-
+        let url = clean_ddg_url(title_el.attr("href").unwrap_or("").trim());
         if title.is_empty() || url.is_empty() || is_internal_ddg_url(&url) {
             continue;
         }
-
         let snippet = element
             .elements()
             .find(|(_, el)| el.has_class("result__snippet"))
             .map(|(node, _)| collapse_whitespace(&node.text().collect::<String>()))
             .unwrap_or_default();
-
         results.push(SearchResult {
             title,
             url,
@@ -1514,7 +1280,6 @@ pub fn parse_ddg_html(html: &str, max: usize) -> Result<Vec<SearchResult>> {
             alternate_urls: Vec::new(),
         });
     }
-
     Ok(results)
 }
 
@@ -1533,13 +1298,13 @@ fn is_internal_ddg_url(url: &str) -> bool {
     if url.starts_with('/') {
         return true;
     }
-    let Ok(parsed) = url::Url::parse(url) else {
-        return true;
-    };
-    let Some(host) = parsed.host_str() else {
-        return true;
-    };
-    host.eq_ignore_ascii_case("duckduckgo.com") || host.ends_with(".duckduckgo.com")
+    url::Url::parse(url)
+        .ok()
+        .and_then(|p| {
+            p.host_str()
+                .map(|h| h.eq_ignore_ascii_case("duckduckgo.com") || h.ends_with(".duckduckgo.com"))
+        })
+        .unwrap_or(true)
 }
 
 #[test]

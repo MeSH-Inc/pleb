@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 use crate::auth::{self, CredentialProvider, CredentialSource, ResolvedCredential};
 use crate::calendar::now_unix_secs;
 use crate::extract::url::normalize_crawl_url;
+use crate::fs_private::{is_zero_u64, is_zero_usize};
 use crate::runtime::RuntimeContext;
 use crate::stats::record_stats_async;
 use crate::surface::SearchLimit;
@@ -44,7 +45,8 @@ pub use budget::{
 
 use budget::BudgetPlan;
 use providers::{
-    execute_json_provider, search_ddg, ProviderFailure, ProviderSuccess, SearchHttpTransport,
+    execute_json_provider, search_ddg, JsonProviderRequest, ProviderFailure, ProviderSuccess,
+    SearchHttpTransport,
 };
 use state::{
     is_cooldown_active, key_fingerprint, now_epoch_ms, now_epoch_secs,
@@ -186,6 +188,18 @@ impl ConcreteProvider {
             Self::DuckDuckGo => None,
         }
     }
+
+    pub(crate) const fn from_credential(cp: CredentialProvider) -> Option<Self> {
+        match cp {
+            CredentialProvider::Brave => Some(Self::Brave),
+            CredentialProvider::Tavily => Some(Self::Tavily),
+            CredentialProvider::Serper => Some(Self::Serper),
+            CredentialProvider::Exa => Some(Self::Exa),
+            CredentialProvider::Firecrawl => Some(Self::Firecrawl),
+            CredentialProvider::Searxng => Some(Self::Searxng),
+            _ => None,
+        }
+    }
 }
 
 /// Search routing intent.
@@ -207,6 +221,16 @@ pub enum SearchMode {
     Auto,
     Exact,
     Semantic,
+}
+
+impl SearchMode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Exact => "exact",
+            Self::Semantic => "semantic",
+        }
+    }
 }
 
 /// Search result recency filter.
@@ -298,14 +322,6 @@ pub struct SearchResult {
     pub alternate_urls: Vec<String>,
 }
 
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
-
 /// Structured reason a provider was skipped or failed before falling back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -368,6 +384,30 @@ pub struct SearchResponse {
     /// Minted history receipt ID (populated when opt-in history recorded this search; never serialized).
     #[serde(skip)]
     pub history_id: Option<String>,
+}
+
+impl SearchResponse {
+    fn from_dispatch(
+        provider: &'static str,
+        providers_used: Vec<&'static str>,
+        results: Vec<SearchResult>,
+        paced_ms: u64,
+        site_dropped_results: usize,
+        fallback_from: Vec<FallbackEntry>,
+    ) -> Self {
+        Self {
+            provider,
+            providers_used,
+            results,
+            timing_ms: 0,
+            paced_ms,
+            collapsed_duplicates: 0,
+            site_dropped_results,
+            fallback_from,
+            cached: false,
+            history_id: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -479,36 +519,29 @@ impl ProviderAttempt {
 
 impl ProviderAttempt {
     fn format_summary(&self) -> String {
+        let name = self.provider().as_str();
         match self {
             Self::Skipped {
-                provider,
                 cooldown_remaining_secs,
                 last_error_status,
-            } => match last_error_status {
-                Some(code) => format!(
-                    "{}: skipped (cooldown {}s remaining, last HTTP {code})",
-                    provider.as_str(),
-                    cooldown_remaining_secs
-                ),
-                None => format!(
-                    "{}: skipped (cooldown {}s remaining)",
-                    provider.as_str(),
-                    cooldown_remaining_secs
-                ),
-            },
-            Self::BudgetSkipped { provider, reason } => {
-                format!("{}: skipped ({reason})", provider.as_str())
+                ..
+            } => {
+                let last =
+                    last_error_status.map_or_else(String::new, |c| format!(", last HTTP {c}"));
+                format!("{name}: skipped (cooldown {cooldown_remaining_secs}s remaining{last})")
             }
+            Self::BudgetSkipped { reason, .. } => format!("{name}: skipped ({reason})"),
             Self::Failed {
-                provider,
-                status,
+                status: Some(code),
                 message,
                 ..
-            } => match status {
-                Some(code) => format!("{}: failed (HTTP {code}: {message})", provider.as_str()),
-                None => format!("{}: failed ({message})", provider.as_str()),
-            },
-            Self::Empty { provider } => format!("{}: returned no results", provider.as_str()),
+            } => format!("{name}: failed (HTTP {code}: {message})"),
+            Self::Failed {
+                status: None,
+                message,
+                ..
+            } => format!("{name}: failed ({message})"),
+            Self::Empty { .. } => format!("{name}: returned no results"),
         }
     }
 }
@@ -524,12 +557,10 @@ pub fn search_provider_statuses_from_resolved(
     state_dir: &Path,
     resolved: &BTreeMap<CredentialProvider, ResolvedCredential>,
 ) -> Result<BTreeMap<String, SearchProviderStatus>> {
-    let by_provider: HashMap<CredentialProvider, Option<&ResolvedCredential>> =
-        CredentialProvider::SEARCH_PROVIDERS
-            .iter()
-            .copied()
-            .map(|p| (p, resolved.get(&p)))
-            .collect();
+    let by_provider = CredentialProvider::SEARCH_PROVIDERS
+        .iter()
+        .map(|&p| (p, resolved.get(&p)))
+        .collect();
     build_search_provider_status_map(state_dir, &by_provider)
 }
 
@@ -537,16 +568,13 @@ pub fn search_provider_statuses_from_results(
     state_dir: &Path,
     results: &[(CredentialProvider, Result<Option<ResolvedCredential>>)],
 ) -> Result<BTreeMap<String, SearchProviderStatus>> {
-    let mut by_provider: HashMap<CredentialProvider, Option<&ResolvedCredential>> = HashMap::new();
+    let mut by_provider = HashMap::new();
     for (provider, res) in results {
-        if !provider.is_search_provider() {
-            continue;
-        }
-        match res {
-            Ok(opt) => {
-                by_provider.insert(*provider, opt.as_ref());
-            }
-            Err(err) => bail!("{err}"),
+        if provider.is_search_provider() {
+            by_provider.insert(
+                *provider,
+                res.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?.as_ref(),
+            );
         }
     }
     build_search_provider_status_map(state_dir, &by_provider)
@@ -563,57 +591,43 @@ fn build_search_provider_status_map(
     for &provider in ConcreteProvider::ALL {
         budget::apply_default_budget(&mut effective_budgets, provider);
     }
-    let now_secs = now_unix_secs();
-
+    let (now_secs, default_opts) = (now_unix_secs(), SearchOptions::default());
     let mut statuses = BTreeMap::new();
     for &provider in CredentialProvider::SEARCH_PROVIDERS {
         let cred = by_provider.get(&provider).copied().flatten();
         let name = provider.as_str();
         let entry = health.get(name);
-        let cooldown_remaining_secs = match entry {
-            Some(e) if e.cooldown_until_epoch_secs > now_secs => {
-                let current_fp = cred.map(|r| key_fingerprint(r.value.as_str()));
-                if is_cooldown_active(e, current_fp.as_deref(), now_secs) {
-                    e.cooldown_until_epoch_secs.saturating_sub(now_secs)
-                } else {
-                    0
-                }
-            }
-            _ => 0,
-        };
-        let (configured, source) = match cred {
-            Some(r) => (true, Some(r.source)),
-            None => (false, None),
-        };
-        let budget = ConcreteProvider::ALL
-            .iter()
-            .copied()
-            .find(|c| c.credential_provider() == Some(provider))
-            .and_then(|concrete| {
-                let current_fp = cred.map(|r| key_fingerprint(r.value.as_str()));
-                let cost = budget::estimated_cost(concrete, 10, &SearchOptions::default());
-                let user_budgets = if cred.is_some() {
-                    &effective_budgets
-                } else {
-                    &declared_budgets
-                };
-                budget::evaluate(
-                    concrete,
-                    entry,
-                    user_budgets.get(name),
-                    current_fp.as_deref(),
-                    cost,
-                    now_secs,
-                )
-                .1
-            });
+        let current_fp = cred.map(|r| key_fingerprint(r.value.as_str()));
+        let cooldown_remaining_secs = entry
+            .filter(|e| {
+                e.cooldown_until_epoch_secs > now_secs
+                    && is_cooldown_active(e, current_fp.as_deref(), now_secs)
+            })
+            .map_or(0, |e| e.cooldown_until_epoch_secs.saturating_sub(now_secs));
+        let budget = ConcreteProvider::from_credential(provider).and_then(|c| {
+            let cost = budget::estimated_cost(c, 10, &default_opts);
+            let ub = if cred.is_some() {
+                &effective_budgets
+            } else {
+                &declared_budgets
+            };
+            budget::evaluate(
+                c,
+                entry,
+                ub.get(name),
+                current_fp.as_deref(),
+                cost,
+                now_secs,
+            )
+            .1
+        });
         statuses.insert(
             name.to_string(),
             SearchProviderStatus {
-                configured,
-                source,
+                configured: cred.is_some(),
+                source: cred.map(|r| r.source),
                 cooldown_remaining_secs,
-                month_requests: entry.map(|e| e.month_requests).unwrap_or(0),
+                month_requests: entry.map_or(0, |e| e.month_requests),
                 last_error_status: entry.and_then(|e| e.last_error_status),
                 budget,
             },
@@ -629,14 +643,9 @@ pub use crate::policy::source::{
 /// Whether `published_date` carries a parseable ISO calendar date strictly before `after`.
 /// Undated results (`None`) and non-ISO labels return `false` so they are never dropped.
 pub(crate) fn published_date_before(published_date: Option<&str>, after: &str) -> bool {
-    let Some(raw) = published_date else {
-        return false;
-    };
-    let trimmed = raw.trim();
-    let Some(prefix) = trimmed.get(..10) else {
-        return false;
-    };
-    crate::calendar::is_iso_date(prefix) && prefix < after
+    published_date
+        .and_then(|raw| raw.trim().get(..10))
+        .is_some_and(|prefix| crate::calendar::is_iso_date(prefix) && prefix < after)
 }
 
 fn warn_site_drops(site: &str, dropped: usize) {
@@ -648,12 +657,11 @@ fn warn_site_drops(site: &str, dropped: usize) {
 }
 
 pub fn build_effective_query(query: &str, site: Option<&str>) -> String {
-    let sites = site.map(normalize_sites).unwrap_or_default();
-    match sites.as_slice() {
+    match site.map(normalize_sites).unwrap_or_default().as_slice() {
         [] => query.to_string(),
         [single] => format!("site:{single} {}", query.trim()),
         many => {
-            let clauses: Vec<String> = many.iter().map(|s| format!("site:{s}")).collect();
+            let clauses: Vec<_> = many.iter().map(|s| format!("site:{s}")).collect();
             format!("({}) {}", clauses.join(" OR "), query.trim())
         }
     }
@@ -669,24 +677,23 @@ pub(crate) fn build_filtered_query(
 ) -> String {
     let mut out = build_effective_query(query, site);
     if let Some(raw_ex) = exclude_site {
-        let lower_existing = out.to_ascii_lowercase();
-        for ex in normalize_sites(raw_ex) {
-            let op = format!("-site:{ex}");
-            if !lower_existing.contains(&op.to_ascii_lowercase()) {
+        let lower = out.to_ascii_lowercase();
+        for op in normalize_sites(raw_ex)
+            .into_iter()
+            .map(|ex| format!("-site:{ex}"))
+        {
+            if !lower.contains(&op.to_ascii_lowercase()) {
                 out.push(' ');
                 out.push_str(&op);
             }
         }
     }
-    if let Some(date) = after {
-        let has_after = out.split_whitespace().any(|tok| {
-            tok.get(..6)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("after:"))
-        });
-        if !has_after {
-            out.push_str(" after:");
-            out.push_str(date);
-        }
+    if let Some(date) = after.filter(|_| {
+        !out.split_whitespace()
+            .any(|t| t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("after:")))
+    }) {
+        out.push_str(" after:");
+        out.push_str(date);
     }
     out
 }
@@ -705,39 +712,25 @@ pub fn derive_read_focus(query: &str) -> Option<String> {
         "inurl:",
         "intitle:",
     ];
-    let mut tokens: Vec<String> = Vec::new();
+    let mut tokens = Vec::new();
     let mut stripped_any = false;
     for raw in query.split_whitespace() {
-        let core = raw.trim_matches(|c| c == '(' || c == ')');
+        let core = raw.trim_matches(|c| matches!(c, '(' | ')'));
         if core.is_empty() {
             continue;
         }
         let lower = core.to_ascii_lowercase();
         if OPERATORS.iter().any(|op| lower.starts_with(op)) {
             stripped_any = true;
-            continue;
+        } else if !(stripped_any && matches!(core, "OR" | "AND")) {
+            tokens.push(core);
         }
-        if stripped_any && matches!(core, "OR" | "AND") {
-            continue;
-        }
-        tokens.push(core.to_string());
     }
     // Drop leading/trailing dangling boolean operators if an operator preceded or followed them.
-    while tokens
-        .first()
-        .is_some_and(|t| matches!(t.as_str(), "OR" | "AND"))
-    {
-        tokens.remove(0);
-    }
-    while tokens
-        .last()
-        .is_some_and(|t| matches!(t.as_str(), "OR" | "AND"))
-    {
-        tokens.pop();
-    }
-    let joined = tokens.join(" ");
-    let trimmed = joined.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    let is_joiner = |t: &&str| matches!(*t, "OR" | "AND");
+    let start = tokens.iter().position(|t| !is_joiner(t))?;
+    let end = tokens.iter().rposition(|t| !is_joiner(t))?;
+    Some(tokens[start..=end].join(" "))
 }
 
 /// Resolves positive site constraints for search-and-read, rejecting contradictory or empty
@@ -747,16 +740,12 @@ pub fn resolve_search_read_sites(
     site: Option<&str>,
 ) -> std::result::Result<Vec<String>, &'static str> {
     let sites = site_constraints(query, site);
-    let inline = query
-        .split_whitespace()
-        .filter(|raw| {
-            let token = raw.trim_matches(|c| c == '(' || c == ')');
-            token
-                .get(..5)
-                .is_some_and(|s| s.eq_ignore_ascii_case("site:"))
-        })
-        .count();
-    if (inline > 0 && site.is_some()) || ((inline > 0 || site.is_some()) && sites.is_empty()) {
+    let inline = query.split_whitespace().any(|raw| {
+        raw.trim_matches(|c| matches!(c, '(' | ')'))
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("site:"))
+    });
+    if (inline && site.is_some()) || ((inline || site.is_some()) && sites.is_empty()) {
         return Err("read_bytes/outline needs an unambiguous site constraint");
     }
     Ok(sites)
@@ -769,8 +758,10 @@ pub(crate) fn build_brave_search_url_at(
     freshness: Option<Freshness>,
     extra_snippets: bool,
 ) -> String {
-    let encoded = crate::extract::url::percent_encode(query);
-    let mut url = format!("{endpoint}?count={num_results}&q={encoded}");
+    let mut url = format!(
+        "{endpoint}?count={num_results}&q={}",
+        crate::extract::url::percent_encode(query)
+    );
     if let Some(f) = freshness {
         url.push_str("&freshness=");
         url.push_str(f.brave_param());
@@ -801,8 +792,10 @@ pub(crate) fn build_ddg_search_url_at(
     query: &str,
     freshness: Option<Freshness>,
 ) -> String {
-    let encoded = crate::extract::url::percent_encode(query);
-    let mut url = format!("{endpoint}?q={encoded}");
+    let mut url = format!(
+        "{endpoint}?q={}",
+        crate::extract::url::percent_encode(query)
+    );
     if let Some(f) = freshness {
         url.push_str("&df=");
         url.push_str(f.ddg_param());
@@ -867,12 +860,7 @@ const ERRNO_NAMES: &[&str] = &[
 /// type names (`TypeError`, `java.lang.NullPointerException`), and `file.ext:line`.
 fn has_diagnostic_token(query: &str) -> bool {
     query.split_whitespace().any(|raw| {
-        let token = raw.trim_matches(|c: char| {
-            matches!(
-                c,
-                '(' | ')' | ',' | ';' | '\'' | '"' | '[' | ']' | '?' | '!' | '`'
-            )
-        });
+        let token = raw.trim_matches(|c: char| "(),;'\"[]?!`".contains(c));
         let bare = token.trim_end_matches(':');
         ERRNO_NAMES.contains(&bare)
             || is_cve_id(bare)
@@ -885,16 +873,13 @@ fn has_diagnostic_token(query: &str) -> bool {
 fn is_cve_id(token: &str) -> bool {
     let Some(rest) = token
         .get(..4)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("cve-"))
+        .filter(|p| p.eq_ignore_ascii_case("cve-"))
         .and(token.get(4..))
     else {
         return false;
     };
-    rest.split_once('-').is_some_and(|(year, id)| {
-        year.len() == 4
-            && year.bytes().all(|b| b.is_ascii_digit())
-            && id.len() >= 4
-            && id.bytes().all(|b| b.is_ascii_digit())
+    rest.split_once('-').is_some_and(|(y, id)| {
+        y.len() == 4 && id.len() >= 4 && y.bytes().chain(id.bytes()).all(|b| b.is_ascii_digit())
     })
 }
 
@@ -911,46 +896,36 @@ fn is_diagnostic_code(token: &str) -> bool {
 fn is_exception_name(token: &str) -> bool {
     let name = token.rsplit('.').next().unwrap_or(token);
     ["Error", "Exception", "Warning"].iter().any(|suffix| {
-        name.strip_suffix(suffix).is_some_and(|stem| {
-            stem.starts_with(|c: char| c.is_ascii_uppercase())
-                && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        name.strip_suffix(suffix).is_some_and(|s| {
+            s.starts_with(|c: char| c.is_ascii_uppercase())
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         })
     })
 }
 
 /// `main.rs:42`, `src/lib.rs:10:5`: a file name with a lettered extension, then a line number.
 fn is_file_line(token: &str) -> bool {
-    let Some((file, line)) = token.split_once(':') else {
-        return false;
-    };
-    let Some((stem, ext)) = file.rsplit_once('.') else {
-        return false;
-    };
-    !stem.is_empty()
-        && (1..=5).contains(&ext.len())
-        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-        && ext.bytes().any(|b| b.is_ascii_alphabetic())
-        && line.starts_with(|c: char| c.is_ascii_digit())
+    token.split_once(':').is_some_and(|(file, line)| {
+        file.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && (1..=5).contains(&ext.len())
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                && ext.bytes().any(|b| b.is_ascii_alphabetic())
+                && line.starts_with(|c: char| c.is_ascii_digit())
+        })
+    })
 }
 
 fn has_non_empty_quoted_phrase(query: &str) -> bool {
-    let bytes = query.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'"') {
-                let inner = &query[i + 1..i + 1 + rel_end];
-                if let Some(first) = inner.chars().next() {
-                    if !first.is_whitespace() {
-                        return true;
-                    }
-                }
-                i = i + 1 + rel_end + 1;
-                continue;
-            }
+    let mut rest = query;
+    while let Some((_, after)) = rest.split_once('"') {
+        let Some((inner, tail)) = after.split_once('"') else {
             break;
+        };
+        if inner.chars().next().is_some_and(|c| !c.is_whitespace()) {
+            return true;
         }
-        i += 1;
+        rest = tail;
     }
     false
 }
@@ -960,56 +935,26 @@ fn is_ascii_word(b: u8) -> bool {
 }
 
 fn has_scope_operator(query: &str) -> bool {
-    let bytes = query.as_bytes();
-    for i in 1..bytes.len().saturating_sub(2) {
-        if bytes[i] == b':'
-            && bytes[i + 1] == b':'
-            && is_ascii_word(bytes[i - 1])
-            && is_ascii_word(bytes[i + 2])
-        {
-            return true;
-        }
-    }
-    false
+    let b = query.as_bytes();
+    b.windows(4)
+        .any(|w| w[1] == b':' && w[2] == b':' && is_ascii_word(w[0]) && is_ascii_word(w[3]))
 }
 
 fn has_error_or_hex_token(query: &str) -> bool {
-    let bytes = query.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if !is_ascii_word(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && is_ascii_word(bytes[i]) {
-            i += 1;
-        }
-        let token = &bytes[start..i];
-
-        // \bE[0-9]{4}\b
-        if token.len() == 5 && token[0] == b'E' && token[1..].iter().all(u8::is_ascii_digit) {
-            return true;
-        }
-        // \bERR_[A-Z0-9_]{2,}\b
-        if token.len() >= 6
-            && token.starts_with(b"ERR_")
-            && token[4..]
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
-        {
-            return true;
-        }
-        // \b0x[0-9a-fA-F]{2,}\b (rejects 20x20 because whole word is "20x20")
-        if token.len() >= 4
-            && token[0] == b'0'
-            && token[1] == b'x'
-            && token[2..].iter().all(u8::is_ascii_hexdigit)
-        {
-            return true;
-        }
-    }
-    false
+    query
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| {
+            let b = tok.as_bytes();
+            (b.len() == 5 && b[0] == b'E' && b[1..].iter().all(u8::is_ascii_digit))
+                || (b.len() >= 6
+                    && b.starts_with(b"ERR_")
+                    && b[4..]
+                        .iter()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_'))
+                || (b.len() >= 4
+                    && b.starts_with(b"0x")
+                    && b[2..].iter().all(u8::is_ascii_hexdigit))
+        })
 }
 
 const PROSE_SLASH_PAIRS: &[&str] = &[
@@ -1045,89 +990,51 @@ const PROSE_SLASH_PAIRS: &[&str] = &[
 ];
 
 fn has_path_or_namespace_token(query: &str) -> bool {
-    for raw_word in query.split_whitespace() {
-        let token = raw_word.trim_matches(|c: char| {
-            matches!(
-                c,
-                '(' | ')' | ',' | ';' | '\'' | '"' | '[' | ']' | '?' | '!' | ':'
-            )
-        });
+    query.split_whitespace().any(|raw_word| {
+        let token = raw_word.trim_matches(|c: char| "(),;'\"[]?!:".contains(c));
         if !token.contains('/') {
-            continue;
+            return false;
         }
         let lower = token.to_ascii_lowercase();
         // Protocol versions (`HTTP/2`, `HTTP/1.1`) read as prose, not a path.
         if PROSE_SLASH_PAIRS.contains(&lower.as_str()) || lower.starts_with("http/") {
-            continue;
+            return false;
         }
-        let segments: Vec<&str> = token.split('/').filter(|s| !s.is_empty()).collect();
-        if segments.len() < 2 {
-            continue;
-        }
+        let mut segs = token.split('/').filter(|s| !s.is_empty());
+        let (Some(first), Some(second)) = (segs.next(), segs.next()) else {
+            return false;
+        };
         // Exclude pure numeric dates (2026/11, 2026/11/26) and ratios (50/50, 24/7).
-        if segments
-            .iter()
+        !std::iter::once(first)
+            .chain(std::iter::once(second))
+            .chain(segs)
             .all(|seg| seg.bytes().all(|b| b.is_ascii_digit()))
-        {
-            continue;
-        }
-        return true;
-    }
-    false
+    })
 }
 
 fn auto_candidate_order(raw_query: &str, options: &SearchOptions) -> [ConcreteProvider; 7] {
+    use ConcreteProvider::*;
     match (
         options.mode,
         is_lexical_needle(raw_query),
         options.extra_snippets,
     ) {
-        (SearchMode::Semantic, _, _) => [
-            ConcreteProvider::Exa,
-            ConcreteProvider::Tavily,
-            ConcreteProvider::Firecrawl,
-            ConcreteProvider::Brave,
-            ConcreteProvider::Serper,
-            ConcreteProvider::Searxng,
-            ConcreteProvider::DuckDuckGo,
-        ],
+        (SearchMode::Semantic, _, _) => {
+            [Exa, Tavily, Firecrawl, Brave, Serper, Searxng, DuckDuckGo]
+        }
         // An exact query that also wants extra snippets: providers that return none go last.
-        (SearchMode::Exact, _, true) | (SearchMode::Auto, true, true) => [
-            ConcreteProvider::Serper,
-            ConcreteProvider::Brave,
-            ConcreteProvider::Tavily,
-            ConcreteProvider::Exa,
-            ConcreteProvider::Searxng,
-            ConcreteProvider::Firecrawl,
-            ConcreteProvider::DuckDuckGo,
-        ],
-        (SearchMode::Exact, _, false) | (SearchMode::Auto, true, false) => [
-            ConcreteProvider::Searxng,
-            ConcreteProvider::Serper,
-            ConcreteProvider::Brave,
-            ConcreteProvider::Firecrawl,
-            ConcreteProvider::Tavily,
-            ConcreteProvider::Exa,
-            ConcreteProvider::DuckDuckGo,
-        ],
-        (SearchMode::Auto, false, true) => [
-            ConcreteProvider::Brave,
-            ConcreteProvider::Tavily,
-            ConcreteProvider::Exa,
-            ConcreteProvider::Serper,
-            ConcreteProvider::Firecrawl,
-            ConcreteProvider::Searxng,
-            ConcreteProvider::DuckDuckGo,
-        ],
-        (SearchMode::Auto, false, false) => [
-            ConcreteProvider::Searxng,
-            ConcreteProvider::Brave,
-            ConcreteProvider::Serper,
-            ConcreteProvider::Firecrawl,
-            ConcreteProvider::Tavily,
-            ConcreteProvider::Exa,
-            ConcreteProvider::DuckDuckGo,
-        ],
+        (SearchMode::Exact, _, true) | (SearchMode::Auto, true, true) => {
+            [Serper, Brave, Tavily, Exa, Searxng, Firecrawl, DuckDuckGo]
+        }
+        (SearchMode::Exact, _, false) | (SearchMode::Auto, true, false) => {
+            [Searxng, Serper, Brave, Firecrawl, Tavily, Exa, DuckDuckGo]
+        }
+        (SearchMode::Auto, false, true) => {
+            [Brave, Tavily, Exa, Serper, Firecrawl, Searxng, DuckDuckGo]
+        }
+        (SearchMode::Auto, false, false) => {
+            [Searxng, Brave, Serper, Firecrawl, Tavily, Exa, DuckDuckGo]
+        }
     }
 }
 
@@ -1153,21 +1060,21 @@ static CREDENTIAL_CACHE: Mutex<Option<CachedCredentials>> = Mutex::new(None);
 /// size and mtime, and the provider and bundle variables. Values are hashed, never kept.
 fn credential_inputs_fingerprint(state_dir: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    state_dir.hash(&mut hasher);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    state_dir.hash(&mut h);
     for name in ["credentials.enc", "credentials.json"] {
         std::fs::metadata(state_dir.join(name))
             .ok()
-            .map(|meta| (meta.len(), meta.modified().ok()))
-            .hash(&mut hasher);
+            .map(|m| (m.len(), m.modified().ok()))
+            .hash(&mut h);
     }
-    for provider in CredentialProvider::SEARCH_PROVIDERS {
-        std::env::var_os(provider.env_var()).hash(&mut hasher);
+    for p in CredentialProvider::SEARCH_PROVIDERS {
+        std::env::var_os(p.env_var()).hash(&mut h);
     }
-    for name in [auth::bundle::BUNDLE_ENV, "PLEB_NO_KEYCHAIN"] {
-        std::env::var_os(name).hash(&mut hasher);
-    }
-    hasher.finish()
+    [auth::bundle::BUNDLE_ENV, "PLEB_NO_KEYCHAIN"]
+        .into_iter()
+        .for_each(|n| std::env::var_os(n).hash(&mut h));
+    h.finish()
 }
 
 /// [`resolve_all_credentials`], reused for a few minutes while its inputs are unchanged, so
@@ -1177,10 +1084,11 @@ fn cached_credentials(state_dir: &Path) -> Result<Arc<SearchCredentials>> {
     let mut cache = CREDENTIAL_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cached) = cache.as_ref() {
-        if cached.fingerprint == fingerprint && cached.at.elapsed() < CREDENTIAL_CACHE_TTL {
-            return Ok(Arc::clone(&cached.value));
-        }
+    if let Some(cached) = cache
+        .as_ref()
+        .filter(|c| c.fingerprint == fingerprint && c.at.elapsed() < CREDENTIAL_CACHE_TTL)
+    {
+        return Ok(Arc::clone(&cached.value));
     }
     let value = Arc::new(resolve_all_credentials(state_dir)?);
     *cache = Some(CachedCredentials {
@@ -1199,17 +1107,10 @@ fn resolve_all_credentials(state_dir: &Path) -> Result<SearchCredentials> {
 fn map_search_credentials(
     resolved: &BTreeMap<CredentialProvider, ResolvedCredential>,
 ) -> SearchCredentials {
-    let mut creds = BTreeMap::new();
-    let mut fingerprints = BTreeMap::new();
-    for (cp, cred) in resolved {
-        let provider = match cp {
-            CredentialProvider::Brave => ConcreteProvider::Brave,
-            CredentialProvider::Tavily => ConcreteProvider::Tavily,
-            CredentialProvider::Serper => ConcreteProvider::Serper,
-            CredentialProvider::Exa => ConcreteProvider::Exa,
-            CredentialProvider::Firecrawl => ConcreteProvider::Firecrawl,
-            CredentialProvider::Searxng => ConcreteProvider::Searxng,
-            _ => continue,
+    let (mut creds, mut fingerprints) = (BTreeMap::new(), BTreeMap::new());
+    for (&cp, cred) in resolved {
+        let Some(provider) = ConcreteProvider::from_credential(cp) else {
+            continue;
         };
         fingerprints.insert(provider, key_fingerprint(cred.value.as_str()));
         creds.insert(
@@ -1275,57 +1176,45 @@ pub const fn provider_guide(provider: CredentialProvider) -> Option<ProviderGuid
 /// Sends one single-result query through `provider` with its resolved credential and returns
 /// the result count; failures carry the provider's own error and enter the usual cooldown.
 pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider) -> Result<usize> {
-    let concrete = ConcreteProvider::ALL
-        .iter()
-        .copied()
-        .find(|concrete| concrete.credential_provider() == Some(provider))
+    let concrete = ConcreteProvider::from_credential(provider)
         .with_context(|| format!("{} is not a search provider", provider.as_str()))?;
     let options = SearchOptions {
         limit: "1".parse().expect("1 is within the search limit"),
-        provider: SearchProvider::Auto,
-        mode: SearchMode::Auto,
-        freshness: None,
-        site: None,
-        exclude_site: None,
-        after: None,
-        extra_snippets: false,
-        read_results: false,
         budget: Some(BudgetPolicy::Ignore),
         no_cache: true,
+        ..Default::default()
     };
-    let mut probe_attempts = Vec::new();
+    let endpoints = ProviderEndpoints::default();
+    let call = SearchCall {
+        runtime: ctx,
+        query: "rust programming language",
+        count: 1,
+        options: &options,
+        endpoints: &endpoints,
+    };
     let explicit_cred = resolve_explicit_credential_pair(&ctx.config.state_dir, concrete, None)?;
-    let response = search_explicit(
-        ctx,
+    let resp = search_explicit(
+        &call,
         concrete,
-        "rust programming language",
-        1,
-        &options,
-        &ProviderEndpoints::default(),
         explicit_cred.resolve(concrete, None),
-        &mut probe_attempts,
+        &mut Vec::new(),
     )
     .await?;
-    Ok(response.results.len())
+    Ok(resp.results.len())
 }
 
 enum ExplicitCredential {
     None,
-    Shared {
-        fp: Option<String>,
-    },
-    Owned {
-        cred: ResolvedCredential,
-        fp: String,
-    },
+    Shared(Option<String>),
+    Owned(ResolvedCredential, String),
 }
 
 impl ExplicitCredential {
     fn fingerprint(&self) -> Option<&str> {
         match self {
             Self::None => None,
-            Self::Shared { fp } => fp.as_deref(),
-            Self::Owned { fp, .. } => Some(fp.as_str()),
+            Self::Shared(fp) => fp.as_deref(),
+            Self::Owned(_, fp) => Some(fp.as_str()),
         }
     }
 
@@ -1336,11 +1225,11 @@ impl ExplicitCredential {
     ) -> (Option<&'a ResolvedCredential>, Option<String>) {
         match self {
             Self::None => (None, None),
-            Self::Shared { fp } => (
+            Self::Shared(fp) => (
                 shared.and_then(|(creds, _)| creds.get(&provider)),
                 fp.clone(),
             ),
-            Self::Owned { cred, fp } => (Some(cred), Some(fp.clone())),
+            Self::Owned(cred, fp) => (Some(cred), Some(fp.clone())),
         }
     }
 }
@@ -1354,13 +1243,12 @@ fn resolve_explicit_credential_pair(
         return Ok(ExplicitCredential::None);
     };
     if let Some((creds, fps)) = shared {
-        if creds.contains_key(&provider) {
-            let fp = fps.get(&provider).cloned().or_else(|| {
-                creds
-                    .get(&provider)
-                    .map(|found| key_fingerprint(found.value.as_str()))
-            });
-            return Ok(ExplicitCredential::Shared { fp });
+        if let Some(found) = creds.get(&provider) {
+            let fp = fps
+                .get(&provider)
+                .cloned()
+                .or_else(|| Some(key_fingerprint(found.value.as_str())));
+            return Ok(ExplicitCredential::Shared(fp));
         }
     }
     let cred = auth::resolve_credential(state_dir, cp)?.ok_or_else(|| {
@@ -1372,7 +1260,125 @@ fn resolve_explicit_credential_pair(
         )
     })?;
     let fp = key_fingerprint(cred.value.as_str());
-    Ok(ExplicitCredential::Owned { cred, fp })
+    Ok(ExplicitCredential::Owned(cred, fp))
+}
+
+struct SearchCall<'a> {
+    runtime: &'a RuntimeContext,
+    query: &'a str,
+    count: usize,
+    options: &'a SearchOptions,
+    endpoints: &'a ProviderEndpoints,
+}
+
+struct ProviderAuth<'a> {
+    creds: &'a BTreeMap<ConcreteProvider, ResolvedCredential>,
+    fingerprints: &'a BTreeMap<ConcreteProvider, String>,
+}
+
+struct SearchTelemetry<'a> {
+    mode: crate::stats::SearchModeKind,
+    query: &'a str,
+    options: &'a SearchOptions,
+    response: Option<&'a SearchResponse>,
+    attempts: Vec<crate::history::SearchAttemptRecord>,
+    cached: bool,
+    timing_ms: u64,
+    error_kind: Option<String>,
+}
+
+async fn record_search_telemetry(
+    ctx: &RuntimeContext,
+    hist_ticket: crate::history::HistoryTicket,
+    t: SearchTelemetry<'_>,
+) -> Option<String> {
+    record_stats_async(
+        ctx,
+        crate::stats::StatsEvent::SearchQuery {
+            surface: ctx.config.caller_surface,
+            mode: t.mode,
+            ok: t.response.is_some(),
+            cached: t.cached,
+            timing_ms: t.timing_ms,
+            paced_ms: t.response.map_or(0, |r| r.paced_ms),
+            collapsed_duplicates: t.response.map_or(0, |r| r.collapsed_duplicates as u64),
+            fallback_from: t
+                .response
+                .map(|r| r.fallback_from.iter().map(|e| e.provider.clone()).collect())
+                .unwrap_or_default(),
+        },
+    )
+    .await;
+    if !hist_ticket.is_enabled() {
+        return None;
+    }
+    let obs = build_search_history_observation(t);
+    ctx.record_history_with_ticket_async(hist_ticket, move |rec| rec.record_search(&obs))
+        .await
+}
+
+fn retain_filtered_count(
+    results: &mut Vec<SearchResult>,
+    keep: impl FnMut(&SearchResult) -> bool,
+) -> usize {
+    let before = results.len();
+    results.retain(keep);
+    before - results.len()
+}
+
+fn apply_post_filters_and_dedup(
+    query: &str,
+    options: &SearchOptions,
+    count: usize,
+    response: &mut SearchResponse,
+) {
+    let read = options.read_results;
+    let sites = site_constraints(query, options.site.as_deref());
+    if !sites.is_empty() {
+        let dropped = retain_filtered_count(&mut response.results, |r| {
+            if read {
+                crate::policy::in_any_read_scope(&r.url, &sites)
+            } else {
+                crate::policy::result_matches_any_site(&r.url, &sites)
+            }
+        });
+        response.site_dropped_results = response.site_dropped_results.saturating_add(dropped);
+        warn_site_drops(&sites.join(","), dropped);
+    }
+    let exclude_sites = exclude_site_constraints(query, options.exclude_site.as_deref());
+    if !exclude_sites.is_empty() {
+        let dropped = retain_filtered_count(&mut response.results, |r| {
+            !crate::policy::result_matches_any_site(&r.url, &exclude_sites)
+        });
+        response.site_dropped_results = response.site_dropped_results.saturating_add(dropped);
+    }
+    if let Some(after) = options.after.as_deref() {
+        response
+            .results
+            .retain(|r| !published_date_before(r.published_date.as_deref(), after));
+    }
+    let collapsed = if read {
+        // Similar provider snippets can conceal a disagreement. Only collapse
+        // the same URL, preserving the first occurrence and provider order.
+        let mut seen = HashSet::new();
+        let duplicates = retain_filtered_count(&mut response.results, |r| {
+            seen.insert(crate::policy::read_destination(&r.url).to_owned())
+        });
+        response.results.truncate(count);
+        duplicates
+    } else {
+        let (deduped, duplicates) = deduplicate_sanitized_search_results(
+            std::mem::take(&mut response.results),
+            count,
+            options.extra_snippets,
+        );
+        response.results = deduped;
+        duplicates
+    };
+    for result in &mut response.results {
+        result.snippet = bounded_snippet(&result.snippet);
+    }
+    response.collapsed_duplicates = collapsed;
 }
 
 pub async fn search(
@@ -1389,7 +1395,6 @@ pub async fn search_with_endpoints(
     options: &SearchOptions,
     endpoints: &ProviderEndpoints,
 ) -> Result<SearchResponse> {
-    let read = options.read_results;
     let start = Instant::now();
     let count = options.limit.as_usize();
     // One blocking batch serves the saved budget policy, credential resolution (a Keychain
@@ -1431,8 +1436,6 @@ pub async fn search_with_endpoints(
         // An explicit provider only needs its own key; a broken unrelated one must not fail it.
         _ => resolved.ok(),
     };
-    let explicit_cred: Option<Result<ExplicitCredential>> = explicit_cred;
-
     let mode = match options.provider {
         SearchProvider::Auto => crate::stats::SearchModeKind::Auto,
         SearchProvider::Federated => crate::stats::SearchModeKind::Federated,
@@ -1441,122 +1444,83 @@ pub async fn search_with_endpoints(
 
     let cache_enabled =
         !options.no_cache && !cache::search_cache_disabled_by_env() && !ctx.is_authenticated();
-    let cache_key = if cache_enabled {
-        let mut fps: BTreeMap<ConcreteProvider, String> = match shared.as_deref() {
-            Some((_, fingerprints)) => fingerprints.clone(),
-            None => BTreeMap::new(),
-        };
+    let cache_key = cache_enabled.then(|| {
+        let mut fps: BTreeMap<ConcreteProvider, String> = shared
+            .as_deref()
+            .map(|(_, fingerprints)| fingerprints.clone())
+            .unwrap_or_default();
         if let (Some(concrete), Some(Ok(cred))) = (explicit_provider, explicit_cred.as_ref()) {
             if let Some(fp) = cred.fingerprint() {
                 fps.entry(concrete).or_insert_with(|| fp.to_string());
             }
         }
-        Some(cache::compute_cache_key(
+        cache::compute_cache_key(
             query,
             options,
             endpoints,
             &fps,
             providers::exa_search_type(),
-        ))
-    } else {
-        None
-    };
+        )
+    });
 
     if let Some(ref key) = cache_key {
-        let now_secs = now_unix_secs();
-        let state_dir_c = ctx.config.state_dir.clone();
-        let key_c = key.clone();
+        let (dir, key_c, now_secs) = (ctx.config.state_dir.clone(), key.clone(), now_unix_secs());
         if let Some(mut hit) = ctx
-            .spawn_blocking_tracked(move || {
-                cache::lookup_cached_search(&state_dir_c, &key_c, now_secs)
-            })
+            .spawn_blocking_tracked(move || cache::lookup_cached_search(&dir, &key_c, now_secs))
             .await
             .ok()
             .flatten()
         {
             hit.timing_ms = start.elapsed().as_millis() as u64;
-            record_stats_async(
+            hit.history_id = record_search_telemetry(
                 ctx,
-                crate::stats::StatsEvent::SearchQuery {
-                    surface: ctx.config.caller_surface,
+                hist_ticket,
+                SearchTelemetry {
                     mode,
-                    ok: true,
+                    query,
+                    options,
+                    response: Some(&hit),
+                    attempts: Vec::new(),
                     cached: true,
                     timing_ms: hit.timing_ms,
-                    paced_ms: 0,
-                    collapsed_duplicates: hit.collapsed_duplicates as u64,
-                    fallback_from: hit
-                        .fallback_from
-                        .iter()
-                        .map(|entry| entry.provider.clone())
-                        .collect(),
+                    error_kind: None,
                 },
             )
             .await;
-            if hist_ticket.is_enabled() {
-                let obs = build_search_history_observation(
-                    query,
-                    options,
-                    Some(&hit),
-                    Vec::new(),
-                    true,
-                    hit.timing_ms,
-                    None,
-                );
-                hit.history_id = ctx
-                    .record_history_with_ticket_async(hist_ticket, move |rec| {
-                        rec.record_search(&obs)
-                    })
-                    .await;
-            }
             return Ok(hit);
         }
     }
 
+    let call = SearchCall {
+        runtime: ctx,
+        query,
+        count,
+        options,
+        endpoints,
+    };
     let mut recorded_attempts: Vec<crate::history::SearchAttemptRecord> = Vec::new();
     let dispatch_res = {
         let dispatch = async {
             match options.provider {
-                SearchProvider::Auto => {
-                    let (creds, fingerprints) = shared.as_deref().expect("resolved for auto");
-                    search_auto(
-                        ctx,
-                        query,
-                        count,
-                        options,
-                        endpoints,
+                SearchProvider::Auto | SearchProvider::Federated => {
+                    let (creds, fingerprints) = shared.as_deref().expect("resolved for routing");
+                    let auth = ProviderAuth {
                         creds,
                         fingerprints,
-                        &mut recorded_attempts,
-                    )
-                    .await
-                }
-                SearchProvider::Federated => {
-                    let (creds, fingerprints) = shared.as_deref().expect("resolved for federated");
-                    search_federated(
-                        ctx,
-                        query,
-                        count,
-                        options,
-                        endpoints,
-                        creds,
-                        fingerprints,
-                        &mut recorded_attempts,
-                    )
-                    .await
+                    };
+                    if options.provider == SearchProvider::Auto {
+                        search_auto(&call, &auth, &mut recorded_attempts).await
+                    } else {
+                        search_federated(&call, &auth, &mut recorded_attempts).await
+                    }
                 }
                 explicit => {
                     let provider = explicit.concrete().expect("explicit provider is concrete");
                     let cred_ref = explicit_cred.expect("explicit credential resolved")?;
-                    let cred_pair = cred_ref.resolve(provider, shared.as_deref());
                     search_explicit(
-                        ctx,
+                        &call,
                         provider,
-                        query,
-                        count,
-                        options,
-                        endpoints,
-                        cred_pair,
+                        cred_ref.resolve(provider, shared.as_deref()),
                         &mut recorded_attempts,
                     )
                     .await
@@ -1566,8 +1530,8 @@ pub async fn search_with_endpoints(
         // Usage refreshes run beside the search and inform the next routing decision only: they may
         // not hold the answer back for more than a short grace once the search itself is done.
         let refresh = match (&endpoints.usage, shared.as_deref()) {
-            (Some(usage), Some((creds, fingerprints))) => {
-                BudgetRefresh::stale(ctx, usage, false, creds, fingerprints)
+            (Some(usage), Some((creds, fps))) => {
+                BudgetRefresh::stale(ctx, usage, false, creds, fps)
             }
             _ => BudgetRefresh::default(),
         };
@@ -1594,97 +1558,37 @@ pub async fn search_with_endpoints(
         Ok(resp) => resp,
         Err(err) => {
             let timing_ms = start.elapsed().as_millis() as u64;
-            record_stats_async(
+            record_search_telemetry(
                 ctx,
-                crate::stats::StatsEvent::SearchQuery {
-                    surface: ctx.config.caller_surface,
+                hist_ticket,
+                SearchTelemetry {
                     mode,
-                    ok: false,
+                    query,
+                    options,
+                    response: None,
+                    attempts: recorded_attempts,
                     cached: false,
                     timing_ms,
-                    paced_ms: 0,
-                    collapsed_duplicates: 0,
-                    fallback_from: Vec::new(),
+                    error_kind: Some("search_error".to_string()),
                 },
             )
             .await;
-            if hist_ticket.is_enabled() {
-                let obs = build_search_history_observation(
-                    query,
-                    options,
-                    None,
-                    recorded_attempts,
-                    false,
-                    timing_ms,
-                    Some("search_error".to_string()),
-                );
-                ctx.record_history_with_ticket_async(hist_ticket, move |rec| {
-                    rec.record_search(&obs)
-                })
-                .await;
-            }
             return Err(err);
         }
     };
-    let sites = site_constraints(query, options.site.as_deref());
-    if !sites.is_empty() {
-        let before = response.results.len();
-        response.results.retain(|result| {
-            if read {
-                crate::policy::in_any_read_scope(&result.url, &sites)
-            } else {
-                crate::policy::result_matches_any_site(&result.url, &sites)
-            }
-        });
-        let dropped = before - response.results.len();
-        response.site_dropped_results = response.site_dropped_results.saturating_add(dropped);
-        warn_site_drops(&sites.join(","), dropped);
-    }
-    let exclude_sites = exclude_site_constraints(query, options.exclude_site.as_deref());
-    if !exclude_sites.is_empty() {
-        let before = response.results.len();
-        response
-            .results
-            .retain(|result| !crate::policy::result_matches_any_site(&result.url, &exclude_sites));
-        let dropped = before - response.results.len();
-        response.site_dropped_results = response.site_dropped_results.saturating_add(dropped);
-    }
-    if let Some(after) = options.after.as_deref() {
-        response
-            .results
-            .retain(|result| !published_date_before(result.published_date.as_deref(), after));
-    }
-    let collapsed = if read {
-        // Similar provider snippets can conceal a disagreement. Only collapse
-        // the same URL, preserving the first occurrence and provider order.
-        let mut seen = std::collections::HashSet::new();
-        let before = response.results.len();
-        response
-            .results
-            .retain(|r| seen.insert(crate::policy::read_destination(&r.url).to_owned()));
-        let duplicates = before - response.results.len();
-        response.results.truncate(count);
-        duplicates
-    } else {
-        let (deduped, duplicates) =
-            deduplicate_sanitized_search_results(response.results, count, options.extra_snippets);
-        response.results = deduped;
-        duplicates
-    };
-    for result in &mut response.results {
-        result.snippet = bounded_snippet(&result.snippet);
-    }
-    response.collapsed_duplicates = collapsed;
+    apply_post_filters_and_dedup(query, options, count, &mut response);
     response.timing_ms = start.elapsed().as_millis() as u64;
     let mut response = if let Some(ref key) = cache_key {
-        let state_dir_c = ctx.config.state_dir.clone();
-        let key_c = key.clone();
-        let shared = Arc::new(response);
+        let (dir, key_c, shared) = (
+            ctx.config.state_dir.clone(),
+            key.clone(),
+            Arc::new(response),
+        );
         let resp_c = Arc::clone(&shared);
         let _ = ctx
             .spawn_blocking_tracked(move || {
                 cache::store_cached_search(
-                    &state_dir_c,
+                    &dir,
                     &key_c,
                     &resp_c,
                     cache::DEFAULT_SEARCH_CACHE_TTL_SECS,
@@ -1695,69 +1599,31 @@ pub async fn search_with_endpoints(
     } else {
         response
     };
-    record_stats_async(
+    response.history_id = record_search_telemetry(
         ctx,
-        crate::stats::StatsEvent::SearchQuery {
-            surface: ctx.config.caller_surface,
+        hist_ticket,
+        SearchTelemetry {
             mode,
-            ok: true,
+            query,
+            options,
+            response: Some(&response),
+            attempts: recorded_attempts,
             cached: false,
             timing_ms: response.timing_ms,
-            paced_ms: response.paced_ms,
-            collapsed_duplicates: response.collapsed_duplicates as u64,
-            fallback_from: response
-                .fallback_from
-                .iter()
-                .map(|entry| entry.provider.clone())
-                .collect(),
+            error_kind: None,
         },
     )
     .await;
-    if hist_ticket.is_enabled() {
-        let obs = build_search_history_observation(
-            query,
-            options,
-            Some(&response),
-            recorded_attempts,
-            false,
-            response.timing_ms,
-            None,
-        );
-        response.history_id = ctx
-            .record_history_with_ticket_async(hist_ticket, move |rec| rec.record_search(&obs))
-            .await;
-    }
     Ok(response)
 }
 
-fn search_mode_label(mode: SearchMode) -> &'static str {
-    match mode {
-        SearchMode::Auto => "auto",
-        SearchMode::Exact => "exact",
-        SearchMode::Semantic => "semantic",
-    }
-}
-
-fn exa_variant_label(provider: ConcreteProvider) -> Option<String> {
-    exa_variant_for(provider).map(|v| match v {
-        crate::stats::ExaVariant::Lite => "lite".to_string(),
-        crate::stats::ExaVariant::Auto => "auto".to_string(),
-    })
-}
-
-fn build_search_history_observation(
-    query: &str,
-    options: &SearchOptions,
-    response: Option<&SearchResponse>,
-    attempts: Vec<crate::history::SearchAttemptRecord>,
-    cached: bool,
-    timing_ms: u64,
-    error_kind: Option<String>,
-) -> crate::history::SearchObservation {
-    let estimated_credits: u64 = if cached {
+fn build_search_history_observation(t: SearchTelemetry<'_>) -> crate::history::SearchObservation {
+    let (query, options, response, cached, timing_ms) =
+        (t.query, t.options, t.response, t.cached, t.timing_ms);
+    let estimated_credits = if cached {
         0
     } else {
-        attempts
+        t.attempts
             .iter()
             .fold(0u64, |acc, a| acc.saturating_add(a.estimated_credits))
     };
@@ -1766,74 +1632,62 @@ fn build_search_history_observation(
         exclude_site: options.exclude_site.clone(),
         after: options.after.clone(),
         freshness: options.freshness.map(|f| f.time_range_param().to_string()),
-        mode: Some(search_mode_label(options.mode).to_string()),
+        mode: Some(options.mode.as_str().to_string()),
         limit: options.limit.as_usize(),
         read_results: options.read_results,
     };
-    match response {
-        Some(resp) => {
-            let results = resp
-                .results
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| crate::history::SearchResultReceipt {
-                    rank: idx + 1,
-                    url: r.url.clone(),
-                    query_redacted: false,
-                    title: r.title.clone(),
-                    published_date: r.published_date.clone(),
-                    snippet: (!r.snippet.is_empty()).then(|| r.snippet.clone()),
-                    extra_snippet_count: r.extra_snippets.len(),
-                    alternate_urls: r.alternate_urls.clone(),
-                })
-                .collect();
-            crate::history::SearchObservation {
-                query: query.to_string(),
-                requested_provider: options.provider.as_str().to_string(),
-                provider: Some(resp.provider.to_string()),
-                providers_used: resp
-                    .providers_used
+    let (provider, providers_used, fallback_from, results) = response.map_or_else(
+        || (None, Vec::new(), Vec::new(), Vec::new()),
+        |resp| {
+            (
+                Some(resp.provider.to_string()),
+                resp.providers_used
                     .iter()
                     .map(|p| (*p).to_string())
                     .collect(),
-                filters,
-                ok: true,
-                delivery: crate::history::DeliveryStatus::Returned,
-                cached,
-                timing_ms,
-                estimated_credits,
-                attempts,
-                fallback_from: resp
-                    .fallback_from
+                resp.fallback_from
                     .iter()
                     .map(|e| format!("{}:{}", e.provider, e.reason.as_str()))
                     .collect(),
-                total_results: resp.results.len(),
-                collapsed_duplicates: resp.collapsed_duplicates,
-                results,
-                error_kind: None,
-                explicit_id: None,
-            }
-        }
-        None => crate::history::SearchObservation {
-            query: query.to_string(),
-            requested_provider: options.provider.as_str().to_string(),
-            provider: None,
-            providers_used: Vec::new(),
-            filters,
-            ok: false,
-            delivery: crate::history::DeliveryStatus::Failed,
-            cached: false,
-            timing_ms,
-            estimated_credits,
-            attempts,
-            fallback_from: Vec::new(),
-            total_results: 0,
-            collapsed_duplicates: 0,
-            results: Vec::new(),
-            error_kind,
-            explicit_id: None,
+                resp.results
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| crate::history::SearchResultReceipt {
+                        rank: i + 1,
+                        url: r.url.clone(),
+                        query_redacted: false,
+                        title: r.title.clone(),
+                        published_date: r.published_date.clone(),
+                        snippet: (!r.snippet.is_empty()).then(|| r.snippet.clone()),
+                        extra_snippet_count: r.extra_snippets.len(),
+                        alternate_urls: r.alternate_urls.clone(),
+                    })
+                    .collect(),
+            )
         },
+    );
+    crate::history::SearchObservation {
+        query: query.to_string(),
+        requested_provider: options.provider.as_str().to_string(),
+        provider,
+        providers_used,
+        filters,
+        ok: response.is_some(),
+        delivery: if response.is_some() {
+            crate::history::DeliveryStatus::Returned
+        } else {
+            crate::history::DeliveryStatus::Failed
+        },
+        cached,
+        timing_ms,
+        estimated_credits,
+        attempts: t.attempts,
+        fallback_from,
+        total_results: results.len(),
+        collapsed_duplicates: response.map_or(0, |r| r.collapsed_duplicates),
+        results,
+        error_kind: response.is_none().then_some(t.error_kind).flatten(),
+        explicit_id: None,
     }
 }
 
@@ -1846,9 +1700,7 @@ fn exa_variant_for(provider: ConcreteProvider) -> Option<crate::stats::ExaVarian
 
 fn bounded_snippet(text: &str) -> String {
     const LIMIT: usize = 500;
-    let mut snippet = String::new();
-    let mut space = false;
-    let mut count = 0;
+    let (mut snippet, mut space, mut count) = (String::new(), false, 0);
     for ch in text.chars() {
         if ch.is_whitespace() {
             space = !snippet.is_empty();
@@ -1893,6 +1745,60 @@ struct SettledCall {
     timing_ms: u64,
 }
 
+async fn run_state_task<T: Send + 'static>(
+    ctx: &RuntimeContext,
+    f: impl FnOnce(&Path) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let dir = ctx.config.state_dir.clone();
+    ctx.spawn_blocking_tracked(move || f(&dir))
+        .await
+        .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))?
+}
+
+struct AttemptTelemetry<'a> {
+    provider: ConcreteProvider,
+    outcome: crate::stats::ProviderCallOutcome,
+    history_outcome: &'a str,
+    status_code: Option<u16>,
+    error_kind: Option<String>,
+    credits: u64,
+    exa_variant: Option<crate::stats::ExaVariant>,
+    sub_limit: usize,
+    paced_ms: u64,
+    timing_ms: u64,
+}
+
+async fn record_attempt(
+    ctx: &RuntimeContext,
+    attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
+    t: AttemptTelemetry<'_>,
+) {
+    let provider_name = t.provider.as_str().to_string();
+    record_stats_async(
+        ctx,
+        crate::stats::StatsEvent::SearchProvider {
+            provider: provider_name.clone(),
+            outcome: t.outcome,
+            error_kind: t.error_kind,
+            credits: t.credits,
+            exa_variant: t.exa_variant,
+            paced_ms: t.paced_ms,
+            timing_ms: t.timing_ms,
+        },
+    )
+    .await;
+    attempt_log.push(crate::history::SearchAttemptRecord {
+        provider: provider_name,
+        outcome: t.history_outcome.to_string(),
+        status_code: t.status_code,
+        estimated_credits: t.credits,
+        exa_variant: exa_variant_label(t.provider),
+        sub_limit: Some(t.sub_limit),
+        timing_ms: t.timing_ms,
+        paced_ms: t.paced_ms,
+    });
+}
+
 async fn settle_provider_call(
     ctx: &RuntimeContext,
     attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
@@ -1908,210 +1814,214 @@ async fn settle_provider_call(
         paced_ms,
         timing_ms,
     } = call;
-    match result {
-        Ok(observed_budget) => {
-            let dir = ctx.config.state_dir.clone();
-            ctx.spawn_blocking_tracked(move || {
-                record_outcome_with_seq_sync(
-                    &dir,
-                    provider,
-                    fingerprint.as_deref(),
-                    Some(reservation_seq),
-                    DispatchOutcome::Success {
-                        cost,
-                        observed: observed_budget,
-                    },
-                    now_epoch_secs(),
-                )
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))??;
-            record_stats_async(
-                ctx,
-                crate::stats::StatsEvent::SearchProvider {
-                    provider: provider.as_str().to_string(),
-                    outcome: crate::stats::ProviderCallOutcome::Succeeded,
-                    error_kind: None,
-                    credits: cost,
-                    exa_variant: exa_variant_for(provider),
-                    paced_ms,
-                    timing_ms,
-                },
-            )
-            .await;
-            attempt_log.push(crate::history::SearchAttemptRecord {
-                provider: provider.as_str().to_string(),
-                outcome: "succeeded".to_string(),
-                status_code: Some(200),
-                estimated_credits: cost,
-                exa_variant: exa_variant_label(provider),
-                sub_limit: Some(sub_limit),
-                timing_ms,
-                paced_ms,
-            });
-            Ok(())
-        }
-        Err(failure) => {
-            let dir = ctx.config.state_dir.clone();
-            let status = failure.status;
-            let cooldown_secs = failure.cooldown_secs;
-            let _ = ctx
-                .spawn_blocking_tracked(move || {
-                    record_outcome_with_seq_sync(
-                        &dir,
-                        provider,
-                        fingerprint.as_deref(),
-                        Some(reservation_seq),
-                        DispatchOutcome::Failure {
-                            status,
-                            cooldown_secs,
-                        },
-                        now_epoch_secs(),
-                    )
-                })
-                .await;
-            record_search_provider_failure(ctx, provider, failure.status, paced_ms, timing_ms)
-                .await;
-            attempt_log.push(crate::history::SearchAttemptRecord {
-                provider: provider.as_str().to_string(),
-                outcome: crate::stats::provider_error_kind(failure.status).to_string(),
-                status_code: failure.status,
-                estimated_credits: 0,
-                exa_variant: exa_variant_label(provider),
-                sub_limit: Some(sub_limit),
-                timing_ms,
-                paced_ms,
-            });
-            Ok(())
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn search_explicit(
-    ctx: &RuntimeContext,
-    provider: ConcreteProvider,
-    raw_query: &str,
-    count: usize,
-    options: &SearchOptions,
-    endpoints: &ProviderEndpoints,
-    cred_pair: (Option<&ResolvedCredential>, Option<String>),
-    attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
-) -> Result<SearchResponse> {
-    let (cred_opt, fp_opt) = cred_pair;
-
-    let reservation_seq = {
-        let dir = ctx.config.state_dir.clone();
-        let fp_c = fp_opt.clone();
-        ctx.spawn_blocking_tracked(move || {
-            reserve_explicit_sync(&dir, provider, fp_c.as_deref(), now_epoch_ms())
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))??
+    let dispatch_outcome = match &result {
+        Ok(observed) => DispatchOutcome::Success {
+            cost,
+            observed: observed.clone(),
+        },
+        Err(failure) => DispatchOutcome::Failure {
+            status: failure.status,
+            cooldown_secs: failure.cooldown_secs,
+        },
     };
-    let cost = budget::estimated_cost(provider, count, options);
-
-    let call_start = Instant::now();
-    let outcome = execute_concrete_provider(
-        ctx,
-        provider,
-        cred_opt.map(|c| c.value.as_str()),
-        raw_query,
-        count,
-        options,
-        endpoints,
-    )
+    let persisted = run_state_task(ctx, move |dir| {
+        record_outcome_with_seq_sync(
+            dir,
+            provider,
+            fingerprint.as_deref(),
+            Some(reservation_seq),
+            dispatch_outcome,
+            now_epoch_secs(),
+        )
+    })
     .await;
-    let call_ms = call_start.elapsed().as_millis() as u64;
-    let call = SettledCall {
-        provider,
-        fingerprint: fp_opt,
-        reservation_seq,
-        sub_limit: count,
-        cost,
-        paced_ms: 0,
-        timing_ms: call_ms,
-    };
-
-    match outcome {
-        Ok(ProviderSuccess {
-            results,
-            observed_budget,
-            site_drops,
-        }) => {
-            settle_provider_call(ctx, attempt_log, call, Ok(observed_budget)).await?;
-            Ok(SearchResponse {
-                provider: provider.as_str(),
-                providers_used: vec![],
-                results,
-                timing_ms: 0,
-                paced_ms: 0,
-                collapsed_duplicates: 0,
-                site_dropped_results: site_drops,
-                fallback_from: vec![],
-                cached: false,
-                history_id: None,
-            })
-        }
+    let status_code = result.as_ref().map_or_else(|f| f.status, |_| Some(200));
+    let (outcome, history_outcome, error_kind, credits, exa_variant) = match &result {
+        Ok(_) => (
+            crate::stats::ProviderCallOutcome::Succeeded,
+            "succeeded",
+            None,
+            cost,
+            exa_variant_for(provider),
+        ),
         Err(failure) => {
-            settle_provider_call(ctx, attempt_log, call, Err(&failure)).await?;
-            bail!("{}", failure.message);
+            let err_kind = crate::stats::provider_error_kind(failure.status);
+            (
+                crate::stats::provider_failure_outcome(failure.status),
+                err_kind,
+                Some(err_kind.to_string()),
+                0,
+                None,
+            )
         }
+    };
+    if result.is_ok() {
+        persisted?;
     }
-}
-
-async fn record_search_provider_failure(
-    ctx: &RuntimeContext,
-    provider: ConcreteProvider,
-    status: Option<u16>,
-    paced_ms: u64,
-    timing_ms: u64,
-) {
-    record_stats_async(
+    record_attempt(
         ctx,
-        crate::stats::StatsEvent::SearchProvider {
-            provider: provider.as_str().to_string(),
-            outcome: crate::stats::provider_failure_outcome(status),
-            error_kind: Some(crate::stats::provider_error_kind(status).to_string()),
-            credits: 0,
-            exa_variant: None,
+        attempt_log,
+        AttemptTelemetry {
+            provider,
+            outcome,
+            history_outcome,
+            status_code,
+            error_kind,
+            credits,
+            exa_variant,
+            sub_limit,
             paced_ms,
             timing_ms,
         },
     )
     .await;
-    crate::stats::record_failure_async(ctx, |surface| {
-        crate::stats::PendingFailure::from_search_failure(
-            surface,
-            provider.as_str(),
-            status,
-            timing_ms,
-        )
-    })
-    .await;
+    if result.is_err() {
+        crate::stats::record_failure_async(ctx, |surface| {
+            crate::stats::PendingFailure::from_search_failure(
+                surface,
+                provider.as_str(),
+                status_code,
+                timing_ms,
+            )
+        })
+        .await;
+    }
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn search_auto(
+fn exa_variant_label(provider: ConcreteProvider) -> Option<String> {
+    exa_variant_for(provider).map(|v| match v {
+        crate::stats::ExaVariant::Lite => "lite".to_string(),
+        crate::stats::ExaVariant::Auto => "auto".to_string(),
+    })
+}
+
+fn budget_skip_attempts(skips: Vec<budget::BudgetSkip>) -> Vec<ProviderAttempt> {
+    skips
+        .into_iter()
+        .map(|s| ProviderAttempt::BudgetSkipped {
+            provider: s.provider,
+            reason: s.reason,
+        })
+        .collect()
+}
+
+fn collect_fallbacks(
+    attempts: &[ProviderAttempt],
+    exclude: impl Fn(&str) -> bool,
+) -> Vec<FallbackEntry> {
+    let mut fallback_from: Vec<FallbackEntry> = Vec::new();
+    for attempt in attempts {
+        let name = attempt.provider().as_str();
+        if !exclude(name) && !fallback_from.iter().any(|entry| entry.provider == name) {
+            fallback_from.push(FallbackEntry::new(name, attempt.fallback_reason()));
+        }
+    }
+    fallback_from
+}
+
+async fn finish_provider_outcome(
     ctx: &RuntimeContext,
-    raw_query: &str,
-    count: usize,
-    options: &SearchOptions,
-    endpoints: &ProviderEndpoints,
-    creds: &BTreeMap<ConcreteProvider, ResolvedCredential>,
-    fingerprints: &BTreeMap<ConcreteProvider, String>,
+    attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
+    settled: SettledCall,
+    attempts: Option<&mut Vec<ProviderAttempt>>,
+    outcome: Result<ProviderSuccess, ProviderFailure>,
+    warn_ctx: Option<&str>,
+) -> Result<Result<ProviderSuccess, String>> {
+    let provider = settled.provider;
+    match outcome {
+        Ok(success) => {
+            settle_provider_call(
+                ctx,
+                attempt_log,
+                settled,
+                Ok(success.observed_budget.clone()),
+            )
+            .await?;
+            Ok(Ok(success))
+        }
+        Err(failure) => {
+            if let Some(prefix) = warn_ctx {
+                crate::log::warn!("{prefix} {} failed: {}", provider.as_str(), failure.message);
+            }
+            settle_provider_call(ctx, attempt_log, settled, Err(&failure)).await?;
+            let msg = failure.message.clone();
+            if let Some(list) = attempts {
+                list.push(ProviderAttempt::Failed {
+                    provider,
+                    status: failure.status,
+                    message: failure.message,
+                    timed_out: failure.timed_out,
+                });
+            }
+            Ok(Err(msg))
+        }
+    }
+}
+
+async fn search_explicit(
+    call: &SearchCall<'_>,
+    provider: ConcreteProvider,
+    cred_pair: (Option<&ResolvedCredential>, Option<String>),
     attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
 ) -> Result<SearchResponse> {
-    let full_order = auto_candidate_order(raw_query, options);
-    let intent_order: Vec<ConcreteProvider> = full_order
+    let (cred_opt, fp_opt) = cred_pair;
+    let fp_c = fp_opt.clone();
+    let reservation_seq = run_state_task(call.runtime, move |dir| {
+        reserve_explicit_sync(dir, provider, fp_c.as_deref(), now_epoch_ms())
+    })
+    .await?;
+    let call_start = Instant::now();
+    let outcome = execute_concrete_provider(
+        call,
+        provider,
+        cred_opt.map(|c| c.value.as_str()),
+        call.count,
+    )
+    .await;
+    let settled = SettledCall {
+        provider,
+        fingerprint: fp_opt,
+        reservation_seq,
+        sub_limit: call.count,
+        cost: budget::estimated_cost(provider, call.count, call.options),
+        paced_ms: 0,
+        timing_ms: call_start.elapsed().as_millis() as u64,
+    };
+    match finish_provider_outcome(call.runtime, attempt_log, settled, None, outcome, None).await? {
+        Ok(s) => Ok(SearchResponse::from_dispatch(
+            provider.as_str(),
+            Vec::new(),
+            s.results,
+            0,
+            s.site_drops,
+            Vec::new(),
+        )),
+        Err(msg) => bail!("{msg}"),
+    }
+}
+
+async fn search_auto(
+    call: &SearchCall<'_>,
+    auth: &ProviderAuth<'_>,
+    attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
+) -> Result<SearchResponse> {
+    let ctx = call.runtime;
+    let intent_order: Vec<ConcreteProvider> = auto_candidate_order(call.query, call.options)
         .into_iter()
-        .filter(|&p| p == ConcreteProvider::DuckDuckGo || creds.contains_key(&p))
+        .filter(|&p| p == ConcreteProvider::DuckDuckGo || auth.creds.contains_key(&p))
         .collect();
     let BudgetPlan {
         ranked: configured_order,
         skipped: budget_skips,
         conserve,
-    } = evaluate_budget_plan(ctx, &intent_order, fingerprints, count, options);
+    } = evaluate_budget_plan(
+        ctx,
+        &intent_order,
+        auth.fingerprints,
+        call.count,
+        call.options,
+    );
     if configured_order
         .iter()
         .any(|p| *p != ConcreteProvider::DuckDuckGo)
@@ -2125,13 +2035,7 @@ async fn search_auto(
     // SEARCH_HOP_TIMEOUT, so one hung provider cannot use up every later candidate's time.
     let deadline = Instant::now() + ctx.config.timeout;
     let mut tried = Vec::new();
-    let mut attempts: Vec<ProviderAttempt> = budget_skips
-        .into_iter()
-        .map(|s| ProviderAttempt::BudgetSkipped {
-            provider: s.provider,
-            reason: s.reason,
-        })
-        .collect();
+    let mut attempts = budget_skip_attempts(budget_skips);
     let mut skipped_recorded: HashSet<ConcreteProvider> = HashSet::new();
     let mut total_paced_ms = 0u64;
     let mut answered_empty: Option<ConcreteProvider> = None;
@@ -2161,23 +2065,19 @@ async fn search_auto(
             break;
         }
 
-        let decision = {
-            let dir = ctx.config.state_dir.clone();
-            let conserve_c = conserve.clone();
-            let fps_c = fingerprints.clone();
-            ctx.spawn_blocking_tracked(move || {
-                reserve_dispatch_with_seq_sync(
-                    &dir,
-                    &remaining,
-                    &conserve_c,
-                    &fps_c,
-                    now_epoch_ms(),
-                    timeout_ms,
-                )
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))??
-        };
+        let conserve_c = conserve.clone();
+        let fps_c = auth.fingerprints.clone();
+        let decision = run_state_task(ctx, move |dir| {
+            reserve_dispatch_with_seq_sync(
+                dir,
+                &remaining,
+                &conserve_c,
+                &fps_c,
+                now_epoch_ms(),
+                timeout_ms,
+            )
+        })
+        .await?;
 
         let (provider, wait_ms, reservation_seq, skipped) = match decision {
             DispatchDecision::Selected {
@@ -2199,15 +2099,14 @@ async fn search_auto(
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         }
 
-        let secret = creds.get(&provider).map(|c| c.value.as_str());
-        let fp = fingerprints.get(&provider).cloned();
-        let cost = budget::estimated_cost(provider, count, options);
+        let secret = auth.creds.get(&provider).map(|c| c.value.as_str());
+        let cost = budget::estimated_cost(provider, call.count, call.options);
         let hop =
             provider_hop_timeout(provider).min(deadline.saturating_duration_since(Instant::now()));
         let call_start = Instant::now();
         let outcome = tokio::time::timeout(
             hop,
-            execute_concrete_provider(ctx, provider, secret, raw_query, count, options, endpoints),
+            execute_concrete_provider(call, provider, secret, call.count),
         )
         .await
         .unwrap_or_else(|_| {
@@ -2218,57 +2117,44 @@ async fn search_auto(
                 timed_out: true,
             })
         });
-        let call_ms = call_start.elapsed().as_millis() as u64;
-        let call = SettledCall {
+        let settled = SettledCall {
             provider,
-            fingerprint: fp,
+            fingerprint: auth.fingerprints.get(&provider).cloned(),
             reservation_seq,
-            sub_limit: count,
+            sub_limit: call.count,
             cost,
             paced_ms: wait_ms,
-            timing_ms: call_ms,
+            timing_ms: call_start.elapsed().as_millis() as u64,
         };
-        match outcome {
-            Ok(ProviderSuccess {
-                results,
-                observed_budget,
-                site_drops,
-            }) => {
-                settle_provider_call(ctx, attempt_log, call, Ok(observed_budget)).await?;
-                // Applying a site filter earlier must not cause a new metered
-                // fallback when the free provider did return candidates.
-                if results.is_empty() && site_drops == 0 && continues_past_empty(provider) {
-                    // A self-hosted or scraped index can answer 200 with nothing when its
-                    // upstream engines are blocked; a keyed provider may still find results.
-                    attempts.push(ProviderAttempt::Empty { provider });
-                    answered_empty.get_or_insert(provider);
-                    tried.push(provider);
-                    continue;
-                }
-                return Ok(auto_response(
-                    provider,
-                    results,
-                    total_paced_ms,
-                    site_drops,
-                    &attempts,
-                ));
-            }
-            Err(failure) => {
-                crate::log::warn!(
-                    "search provider {} failed ({}); trying next candidate",
-                    provider.as_str(),
-                    failure.message
-                );
-                settle_provider_call(ctx, attempt_log, call, Err(&failure)).await?;
-                attempts.push(ProviderAttempt::Failed {
-                    provider,
-                    status: failure.status,
-                    message: failure.message,
-                    timed_out: failure.timed_out,
-                });
+        if let Ok(s) = finish_provider_outcome(
+            ctx,
+            attempt_log,
+            settled,
+            Some(&mut attempts),
+            outcome,
+            Some("search provider"),
+        )
+        .await?
+        {
+            // Applying a site filter earlier must not cause a new metered
+            // fallback when the free provider did return candidates.
+            if s.results.is_empty() && s.site_drops == 0 && continues_past_empty(provider) {
+                // A self-hosted or scraped index can answer 200 with nothing when its
+                // upstream engines are blocked; a keyed provider may still find results.
+                attempts.push(ProviderAttempt::Empty { provider });
+                answered_empty.get_or_insert(provider);
                 tried.push(provider);
+                continue;
             }
+            return Ok(auto_response(
+                provider,
+                s.results,
+                total_paced_ms,
+                s.site_drops,
+                &attempts,
+            ));
         }
+        tried.push(provider);
     }
 
     if let Some(provider) = answered_empty {
@@ -2300,66 +2186,47 @@ fn auto_response(
     site_dropped_results: usize,
     attempts: &[ProviderAttempt],
 ) -> SearchResponse {
-    let mut fallback_from: Vec<FallbackEntry> = Vec::new();
-    for attempt in attempts {
-        let name = attempt.provider().as_str();
-        if name != provider.as_str() && !fallback_from.iter().any(|entry| entry.provider == name) {
-            fallback_from.push(FallbackEntry::new(name, attempt.fallback_reason()));
-        }
-    }
-    SearchResponse {
-        provider: provider.as_str(),
-        providers_used: vec![],
+    let fallback_from = collect_fallbacks(attempts, |name| name == provider.as_str());
+    SearchResponse::from_dispatch(
+        provider.as_str(),
+        Vec::new(),
         results,
-        timing_ms: 0,
         paced_ms,
-        collapsed_duplicates: 0,
         site_dropped_results,
         fallback_from,
-        cached: false,
-        history_id: None,
-    }
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn search_federated(
-    ctx: &RuntimeContext,
-    raw_query: &str,
-    count: usize,
-    options: &SearchOptions,
-    endpoints: &ProviderEndpoints,
-    creds: &BTreeMap<ConcreteProvider, ResolvedCredential>,
-    fingerprints: &BTreeMap<ConcreteProvider, String>,
+    call: &SearchCall<'_>,
+    auth: &ProviderAuth<'_>,
     attempt_log: &mut Vec<crate::history::SearchAttemptRecord>,
 ) -> Result<SearchResponse> {
-    let all_configured: Vec<ConcreteProvider> = creds.keys().copied().collect();
+    let ctx = call.runtime;
+    let all_configured: Vec<ConcreteProvider> = auth.creds.keys().copied().collect();
     let timeout_ms = ctx.config.timeout.as_millis().min(u64::MAX as u128) as u64;
-    let sub_limit = count.clamp(10, SearchLimit::MAX as usize);
+    let sub_limit = call.count.clamp(10, SearchLimit::MAX as usize);
     // `ranked` drops budget-skipped providers; `reserve_federated` applies its own preference
     // order and moves the `conserve` providers behind the rest.
     let BudgetPlan {
         ranked,
         skipped: budget_skips,
         conserve,
-    } = evaluate_budget_plan(ctx, &all_configured, fingerprints, sub_limit, options);
+    } = evaluate_budget_plan(
+        ctx,
+        &all_configured,
+        auth.fingerprints,
+        sub_limit,
+        call.options,
+    );
 
-    let reservation = {
-        let dir = ctx.config.state_dir.clone();
-        let fps_c = fingerprints.clone();
-        ctx.spawn_blocking_tracked(move || {
-            reserve_federated_sync(&dir, &ranked, &conserve, &fps_c, now_epoch_ms(), timeout_ms)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))??
-    };
+    let fps_c = auth.fingerprints.clone();
+    let reservation = run_state_task(ctx, move |dir| {
+        reserve_federated_sync(dir, &ranked, &conserve, &fps_c, now_epoch_ms(), timeout_ms)
+    })
+    .await?;
 
-    let mut attempts: Vec<ProviderAttempt> = budget_skips
-        .into_iter()
-        .map(|s| ProviderAttempt::BudgetSkipped {
-            provider: s.provider,
-            reason: s.reason,
-        })
-        .collect();
+    let mut attempts = budget_skip_attempts(budget_skips);
     attempts.extend(
         reservation
             .skipped
@@ -2387,46 +2254,28 @@ async fn search_federated(
     if reservation.selected.len() == 1 && reservation.selected[0].1 == ConcreteProvider::DuckDuckGo
     {
         let (slot, provider, _wait_ms, reservation_seq) = reservation.selected[0];
-        let effective_query = build_filtered_query(
-            raw_query,
-            options.site.as_deref(),
-            options.exclude_site.as_deref(),
-            options.after.as_deref(),
-        );
         let call_start = Instant::now();
-        let ddg_res = search_ddg(
-            ctx,
-            &endpoints.ddg_url,
-            &effective_query,
-            sub_limit,
-            options.freshness,
-        )
-        .await;
-        let call_ms = call_start.elapsed().as_millis() as u64;
-        let call = SettledCall {
+        let outcome = execute_concrete_provider(call, provider, None, sub_limit).await;
+        let settled = SettledCall {
             provider,
             fingerprint: None,
             reservation_seq,
             sub_limit,
             cost: 0,
             paced_ms: 0,
-            timing_ms: call_ms,
+            timing_ms: call_start.elapsed().as_millis() as u64,
         };
-        match ddg_res {
-            Ok(mut results) => {
-                sanitize_search_results(&mut results);
-                settle_provider_call(ctx, attempt_log, call, Ok(None)).await?;
-                successes.push((slot, provider, results));
-            }
-            Err(failure) => {
-                settle_provider_call(ctx, attempt_log, call, Err(&failure)).await?;
-                attempts.push(ProviderAttempt::Failed {
-                    provider,
-                    status: failure.status,
-                    message: failure.message,
-                    timed_out: failure.timed_out,
-                });
-            }
+        if let Ok(s) = finish_provider_outcome(
+            ctx,
+            attempt_log,
+            settled,
+            Some(&mut attempts),
+            outcome,
+            None,
+        )
+        .await?
+        {
+            successes.push((slot, provider, s.results));
         }
     } else {
         struct FederatedCallResult {
@@ -2439,35 +2288,42 @@ async fn search_federated(
         }
         let transport = SearchHttpTransport::from_context(ctx)?;
         let mut join_set: JoinSet<FederatedCallResult> = JoinSet::new();
+        let mut pending: Vec<ConcreteProvider> =
+            reservation.selected.iter().map(|(_, p, _, _)| *p).collect();
 
-        let reservation_selected = reservation.selected;
-        for &(slot, provider, wait_ms, reservation_seq) in &reservation_selected {
+        for &(slot, provider, wait_ms, reservation_seq) in &reservation.selected {
             let transport = transport.clone();
             let timeout = ctx.config.timeout.min(provider_hop_timeout(provider));
-            let secret = creds
+            let secret = auth
+                .creds
                 .get(&provider)
                 .map(|c| c.value.as_str().to_string())
                 .unwrap_or_default();
-            let raw_query = raw_query.to_string();
-            let options = options.clone();
-            let endpoints = endpoints.clone();
+            let raw_query = call.query.to_string();
+            let options = call.options.clone();
+            let endpoints = call.endpoints.clone();
             join_set.spawn(async move {
                 if wait_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 }
                 let call_start = Instant::now();
-                let res = execute_json_provider(
-                    &transport, timeout, provider, &secret, &raw_query, sub_limit, &options,
-                    &endpoints,
-                )
+                let res = execute_json_provider(&JsonProviderRequest {
+                    transport: &transport,
+                    timeout,
+                    provider,
+                    secret: &secret,
+                    raw_query: &raw_query,
+                    limit: sub_limit,
+                    options: &options,
+                    endpoints: &endpoints,
+                })
                 .await;
-                let call_ms = call_start.elapsed().as_millis() as u64;
                 FederatedCallResult {
                     slot,
                     provider,
                     wait_ms,
                     reservation_seq,
-                    call_ms,
+                    call_ms: call_start.elapsed().as_millis() as u64,
                     res,
                 }
             });
@@ -2475,10 +2331,6 @@ async fn search_federated(
 
         // Once one provider has answered, the rest get FEDERATED_GRACE to join the fusion;
         // a slow provider must not hold back an answer the others already gave.
-        let mut pending: Vec<ConcreteProvider> = Vec::new();
-        for (_, provider, _, _) in &reservation_selected {
-            pending.push(*provider);
-        }
         let mut grace_deadline: Option<tokio::time::Instant> = None;
         loop {
             let next = match grace_deadline {
@@ -2511,73 +2363,52 @@ async fn search_federated(
                 }
             };
             pending.retain(|&p| p != provider);
-            let fp = fingerprints.get(&provider).cloned();
-            let cost = budget::estimated_cost(provider, sub_limit, options);
-            let call = SettledCall {
+            let settled = SettledCall {
                 provider,
-                fingerprint: fp,
+                fingerprint: auth.fingerprints.get(&provider).cloned(),
                 reservation_seq,
                 sub_limit,
-                cost,
+                cost: budget::estimated_cost(provider, sub_limit, call.options),
                 paced_ms: wait_ms,
                 timing_ms: call_ms,
             };
-            match res {
-                Ok(ProviderSuccess {
-                    mut results,
-                    observed_budget,
-                    site_drops,
-                }) => {
-                    total_site_drops = total_site_drops.saturating_add(site_drops);
-                    sanitize_search_results(&mut results);
-                    grace_deadline
-                        .get_or_insert_with(|| tokio::time::Instant::now() + FEDERATED_GRACE);
-                    settle_provider_call(ctx, attempt_log, call, Ok(observed_budget)).await?;
-                    successes.push((slot, provider, results));
-                }
-                Err(failure) => {
-                    crate::log::warn!(
-                        "federated search provider {} failed: {}",
-                        provider.as_str(),
-                        failure.message
-                    );
-                    settle_provider_call(ctx, attempt_log, call, Err(&failure)).await?;
-                    attempts.push(ProviderAttempt::Failed {
-                        provider,
-                        status: failure.status,
-                        message: failure.message,
-                        timed_out: failure.timed_out,
-                    });
-                }
+            if let Ok(mut s) = finish_provider_outcome(
+                ctx,
+                attempt_log,
+                settled,
+                Some(&mut attempts),
+                res,
+                Some("federated search provider"),
+            )
+            .await?
+            {
+                total_site_drops = total_site_drops.saturating_add(s.site_drops);
+                sanitize_search_results(&mut s.results);
+                grace_deadline.get_or_insert_with(|| tokio::time::Instant::now() + FEDERATED_GRACE);
+                successes.push((slot, provider, s.results));
             }
         }
         // Abandoned requests may still be billed; they set no cooldown, since the provider
         // was only slower than the others, not failing.
         for provider in pending {
-            let abandoned_cost = budget::estimated_cost(provider, sub_limit, options);
-            record_stats_async(
+            let abandoned_cost = budget::estimated_cost(provider, sub_limit, call.options);
+            record_attempt(
                 ctx,
-                crate::stats::StatsEvent::SearchProvider {
-                    provider: provider.as_str().to_string(),
+                attempt_log,
+                AttemptTelemetry {
+                    provider,
                     outcome: crate::stats::ProviderCallOutcome::Abandoned,
+                    history_outcome: "abandoned",
+                    status_code: None,
                     error_kind: None,
                     credits: abandoned_cost,
                     exa_variant: None,
+                    sub_limit,
                     paced_ms: 0,
                     timing_ms: 0,
                 },
             )
             .await;
-            attempt_log.push(crate::history::SearchAttemptRecord {
-                provider: provider.as_str().to_string(),
-                outcome: "abandoned".to_string(),
-                status_code: None,
-                estimated_credits: abandoned_cost,
-                exa_variant: exa_variant_label(provider),
-                sub_limit: Some(sub_limit),
-                timing_ms: 0,
-                paced_ms: 0,
-            });
             attempts.push(ProviderAttempt::Failed {
                 provider,
                 status: None,
@@ -2596,33 +2427,20 @@ async fn search_federated(
 
     successes.sort_by_key(|(slot, _, _)| *slot);
     let providers_used: Vec<&'static str> = successes.iter().map(|(_, p, _)| p.as_str()).collect();
-    let results = fuse_rrf(successes, options.extra_snippets, |provider| {
-        fusion_weight(provider, raw_query, options.mode)
+    let results = fuse_rrf(successes, call.options.extra_snippets, |provider| {
+        fusion_weight(provider, call.query, call.options.mode)
     });
     // Providers skipped for budget or cooldown, failed, or dropped, so none is a silent
     // omission (docs/34).
-    let mut fallback_from: Vec<FallbackEntry> = Vec::new();
-    for attempt in &attempts {
-        let name = attempt.provider().as_str();
-        if !providers_used.contains(&name)
-            && !fallback_from.iter().any(|entry| entry.provider == name)
-        {
-            fallback_from.push(FallbackEntry::new(name, attempt.fallback_reason()));
-        }
-    }
-
-    Ok(SearchResponse {
-        provider: "federated",
+    let fallback_from = collect_fallbacks(&attempts, |name| providers_used.contains(&name));
+    Ok(SearchResponse::from_dispatch(
+        "federated",
         providers_used,
         results,
-        timing_ms: 0,
-        paced_ms: max_paced_ms,
-        collapsed_duplicates: 0,
-        site_dropped_results: total_site_drops,
+        max_paced_ms,
+        total_site_drops,
         fallback_from,
-        cached: false,
-        history_id: None,
-    })
+    ))
 }
 
 struct FusedEntry {
@@ -2638,18 +2456,29 @@ struct FusedEntry {
     extra_snippets: Vec<String>,
 }
 
-fn merge_published_date(slot: &mut Option<String>, candidate: Option<String>) {
-    let Some(cand) = candidate else {
-        return;
-    };
-    match slot.as_deref() {
-        None => *slot = Some(cand),
-        Some(existing)
-            if !crate::calendar::is_iso_date(existing) && crate::calendar::is_iso_date(&cand) =>
-        {
-            *slot = Some(cand)
+fn merge_snippets(
+    primary: &mut String,
+    extras: &mut Vec<String>,
+    incoming: String,
+    incoming_extras: Vec<String>,
+    include_extra: bool,
+    on_replace: impl FnOnce(&str),
+) {
+    if !incoming.is_empty() {
+        if incoming.len() > primary.len() {
+            on_replace(&incoming);
+            let displaced = std::mem::replace(primary, incoming);
+            if include_extra && !displaced.is_empty() {
+                push_unique_extra(extras, primary, displaced);
+            }
+        } else if include_extra {
+            push_unique_extra(extras, primary, incoming);
         }
-        _ => {}
+    }
+    if include_extra {
+        for extra in incoming_extras {
+            push_unique_extra(extras, primary, extra);
+        }
     }
 }
 
@@ -2669,6 +2498,19 @@ fn fusion_weight(provider: ConcreteProvider, raw_query: &str, mode: SearchMode) 
     }
 }
 
+fn canonical_url_and_host(raw: &str) -> (String, String) {
+    match url::Url::parse(raw) {
+        Ok(parsed) => {
+            let host = parsed
+                .host_str()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            (search_url_key(parsed), host)
+        }
+        Err(_) => (raw.to_string(), String::new()),
+    }
+}
+
 fn fuse_rrf(
     provider_results: Vec<(usize, ConcreteProvider, Vec<SearchResult>)>,
     include_extra_snippets: bool,
@@ -2680,11 +2522,7 @@ fn fuse_rrf(
         let provider_weight = weight(provider);
         let mut seen_in_provider: HashSet<String> = HashSet::new();
         for item in results {
-            let canonical = url::Url::parse(&item.url)
-                .ok()
-                .map(search_url_key)
-                .unwrap_or_else(|| item.url.clone());
-
+            let (canonical, _) = canonical_url_and_host(&item.url);
             if !seen_in_provider.insert(canonical.clone()) {
                 continue;
             }
@@ -2692,64 +2530,45 @@ fn fuse_rrf(
             let rank = seen_in_provider.len();
             let contribution = provider_weight / (RRF_K + rank as f64);
 
-            match fused.get_mut(&canonical) {
-                Some(entry) => {
-                    entry.score += contribution;
-                    entry.provider_hit_count += 1;
-                    entry.min_rank = entry.min_rank.min(rank);
-                    entry.first_provider_slot = entry.first_provider_slot.min(slot);
-
-                    if entry.title.is_empty() && !item.title.is_empty() {
-                        entry.title = item.title;
-                    }
-                    merge_published_date(&mut entry.published_date, item.published_date);
-                    if !item.snippet.is_empty() {
-                        if item.snippet.len() > entry.snippet.len() {
-                            let displaced = std::mem::replace(&mut entry.snippet, item.snippet);
-                            if include_extra_snippets && !displaced.is_empty() {
-                                push_unique_extra(
-                                    &mut entry.extra_snippets,
-                                    &entry.snippet,
-                                    displaced,
-                                );
-                            }
-                        } else if include_extra_snippets {
-                            push_unique_extra(
-                                &mut entry.extra_snippets,
-                                &entry.snippet,
-                                item.snippet,
-                            );
-                        }
-                    }
-                    if include_extra_snippets {
-                        for extra in item.extra_snippets {
-                            push_unique_extra(&mut entry.extra_snippets, &entry.snippet, extra);
-                        }
+            if let Some(entry) = fused.get_mut(&canonical) {
+                entry.score += contribution;
+                entry.provider_hit_count += 1;
+                entry.min_rank = entry.min_rank.min(rank);
+                entry.first_provider_slot = entry.first_provider_slot.min(slot);
+                if entry.title.is_empty() && !item.title.is_empty() {
+                    entry.title = item.title;
+                }
+                merge_published_date(&mut entry.published_date, item.published_date);
+                merge_snippets(
+                    &mut entry.snippet,
+                    &mut entry.extra_snippets,
+                    item.snippet,
+                    item.extra_snippets,
+                    include_extra_snippets,
+                    |_| {},
+                );
+            } else {
+                let mut extras = Vec::new();
+                if include_extra_snippets {
+                    for extra in item.extra_snippets {
+                        push_unique_extra(&mut extras, &item.snippet, extra);
                     }
                 }
-                None => {
-                    let mut extras = Vec::new();
-                    if include_extra_snippets {
-                        for extra in item.extra_snippets {
-                            push_unique_extra(&mut extras, &item.snippet, extra);
-                        }
-                    }
-                    fused.insert(
-                        canonical.clone(),
-                        FusedEntry {
-                            canonical_url: canonical,
-                            score: contribution,
-                            provider_hit_count: 1,
-                            min_rank: rank,
-                            first_provider_slot: slot,
-                            title: item.title,
-                            url: item.url,
-                            snippet: item.snippet,
-                            published_date: item.published_date,
-                            extra_snippets: extras,
-                        },
-                    );
-                }
+                fused.insert(
+                    canonical.clone(),
+                    FusedEntry {
+                        canonical_url: canonical,
+                        score: contribution,
+                        provider_hit_count: 1,
+                        min_rank: rank,
+                        first_provider_slot: slot,
+                        title: item.title,
+                        url: item.url,
+                        snippet: item.snippet,
+                        published_date: item.published_date,
+                        extra_snippets: extras,
+                    },
+                );
             }
         }
     }
@@ -2784,7 +2603,7 @@ fn fuse_rrf(
 fn search_url_key(mut url: url::Url) -> String {
     let route = url
         .fragment()
-        .filter(|fragment| fragment.starts_with('/') || fragment.starts_with("!/"))
+        .filter(|f| f.starts_with('/') || f.starts_with("!/"))
         .map(str::to_owned);
     if url.path().ends_with("/index.md") {
         if let Ok(mut path) = url.path_segments_mut() {
@@ -2863,19 +2682,29 @@ fn markdown_index_keys_and_provider_fusion() {
     assert!(results[0].url.contains("/foo/"));
 }
 
+fn merge_published_date(slot: &mut Option<String>, candidate: Option<String>) {
+    if let Some(cand) = candidate {
+        if slot
+            .as_deref()
+            .is_none_or(|e| !crate::calendar::is_iso_date(e) && crate::calendar::is_iso_date(&cand))
+        {
+            *slot = Some(cand);
+        }
+    }
+}
+
+fn sanitize_line_in_place(s: &mut String) {
+    if let std::borrow::Cow::Owned(cleaned) = crate::extract::sanitize_terminal_line(s) {
+        *s = cleaned;
+    }
+}
+
 fn sanitize_search_result(result: &mut SearchResult) {
-    if let std::borrow::Cow::Owned(cleaned) = crate::extract::sanitize_terminal_line(&result.title)
-    {
-        result.title = cleaned;
-    }
-    if let std::borrow::Cow::Owned(cleaned) = crate::extract::sanitize_terminal_line(&result.url) {
-        result.url = cleaned;
-    }
+    sanitize_line_in_place(&mut result.title);
+    sanitize_line_in_place(&mut result.url);
     crate::extract::strip_terminal_escapes_and_controls(&mut result.snippet);
     if let Some(date) = &mut result.published_date {
-        if let std::borrow::Cow::Owned(cleaned) = crate::extract::sanitize_terminal_line(date) {
-            *date = cleaned;
-        }
+        sanitize_line_in_place(date);
         if date.trim().is_empty() {
             result.published_date = None;
         }
@@ -2887,9 +2716,7 @@ fn sanitize_search_result(result: &mut SearchResult) {
         .extra_snippets
         .retain(|extra| !extra.trim().is_empty());
     for alt in &mut result.alternate_urls {
-        if let std::borrow::Cow::Owned(cleaned) = crate::extract::sanitize_terminal_line(alt) {
-            *alt = cleaned;
-        }
+        sanitize_line_in_place(alt);
     }
     result.alternate_urls.retain(|alt| !alt.trim().is_empty());
 }
@@ -2929,16 +2756,7 @@ fn deduplicate_sanitized_search_results(
     let mut collapsed = 0usize;
 
     for item in results {
-        let (canonical_url, host) = match url::Url::parse(&item.url) {
-            Ok(parsed) => {
-                let host = parsed
-                    .host_str()
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_default();
-                (search_url_key(parsed), host)
-            }
-            Err(_) => (item.url.clone(), String::new()),
-        };
+        let (canonical_url, host) = canonical_url_and_host(&item.url);
         let exact_idx = kept
             .iter()
             .position(|entry| entry.canonical_url == canonical_url);
@@ -2946,27 +2764,14 @@ fn deduplicate_sanitized_search_results(
             collapsed += 1;
             let entry = &mut kept[idx];
             merge_published_date(&mut entry.result.published_date, item.published_date);
-            if entry.result.snippet.len() < item.snippet.len() {
-                let norm_snippet = normalize_dedup_text(&item.snippet);
-                let displaced = std::mem::replace(&mut entry.result.snippet, item.snippet);
-                entry.norm_snippet = norm_snippet;
-                if include_extra_snippets && !displaced.is_empty() {
-                    push_unique_extra(
-                        &mut entry.result.extra_snippets,
-                        &entry.result.snippet,
-                        displaced,
-                    );
-                }
-            }
-            if include_extra_snippets {
-                for extra in item.extra_snippets {
-                    push_unique_extra(
-                        &mut entry.result.extra_snippets,
-                        &entry.result.snippet,
-                        extra,
-                    );
-                }
-            }
+            merge_snippets(
+                &mut entry.result.snippet,
+                &mut entry.result.extra_snippets,
+                item.snippet,
+                item.extra_snippets,
+                include_extra_snippets,
+                |new_snip| entry.norm_snippet = normalize_dedup_text(new_snip),
+            );
             continue;
         }
 
@@ -3015,22 +2820,18 @@ fn deduplicate_sanitized_search_results(
 
 fn strip_title_brand_suffix(raw: &str) -> &str {
     let trimmed = raw.trim();
-    let trailing_split = [" | ", " — ", " – ", " :: ", " · ", " - "]
+    [" | ", " — ", " – ", " :: ", " · ", " - "]
         .into_iter()
-        .filter_map(|separator| trimmed.rsplit_once(separator))
-        .max_by_key(|(head, _)| head.len());
-    if let Some((head, suffix)) = trailing_split {
-        let head = head.trim_end();
-        let suffix = suffix.trim();
-        if head.chars().count() >= 12
-            && !suffix.is_empty()
-            && suffix.chars().count() <= 32
-            && suffix.split_whitespace().count() <= 4
-        {
-            return head;
-        }
-    }
-    trimmed
+        .filter_map(|sep| trimmed.rsplit_once(sep))
+        .max_by_key(|(head, _)| head.len())
+        .map(|(head, suffix)| (head.trim_end(), suffix.trim()))
+        .filter(|(head, suffix)| {
+            head.chars().count() >= 12
+                && !suffix.is_empty()
+                && suffix.chars().count() <= 32
+                && suffix.split_whitespace().count() <= 4
+        })
+        .map_or(trimmed, |(head, _)| head)
 }
 
 fn normalize_dedup_text(raw: &str) -> String {
@@ -3038,9 +2839,7 @@ fn normalize_dedup_text(raw: &str) -> String {
     let mut prev_space = true;
     for ch in raw.chars() {
         if ch.is_alphanumeric() {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
-            }
+            out.extend(ch.to_lowercase());
             prev_space = false;
         } else if !prev_space {
             out.push(' ');
@@ -3082,48 +2881,40 @@ fn is_near_duplicate_result(
         return false;
     }
     let prefix = shared_prefix_chars(a_snippet, b_snippet);
-
     if a_title == b_title && a_title.chars().count() >= 12 {
-        if prefix >= 80 {
-            return true;
-        }
         let min_snip = a_snippet.chars().count().min(b_snippet.chars().count());
-        if (prefix >= 48 && prefix * 5 >= min_snip * 3)
+        if prefix >= 80
+            || (prefix >= 48 && prefix * 5 >= min_snip * 3)
             || (min_snip >= 24 && a_snippet == b_snippet)
         {
             return true;
         }
     }
-
     // Case 2: the same text under a slightly tweaked title, with 96+ chars of verbatim shared
     // snippet prefix. Across hosts (a cross-post), >= 60% containment on significant title
     // tokens suffices. Pages on one host often share a boilerplate description, so there the
     // smaller title's tokens must all appear in the other (an alias URL, not a sibling page).
-    if prefix >= 96 && !a_tokens.is_empty() && !b_tokens.is_empty() {
-        let overlap = a_tokens.intersection(b_tokens).count();
-        let smaller = a_tokens.len().min(b_tokens.len());
-        let contained = if same_host {
-            overlap == smaller
-        } else {
-            overlap * 5 >= smaller * 3
-        };
-        if contained {
-            return true;
-        }
+    if prefix < 96 || a_tokens.is_empty() || b_tokens.is_empty() {
+        return false;
     }
-
-    false
+    let overlap = a_tokens.intersection(b_tokens).count();
+    let smaller = a_tokens.len().min(b_tokens.len());
+    if same_host {
+        overlap == smaller
+    } else {
+        overlap * 5 >= smaller * 3
+    }
 }
 
 fn push_unique_extra(extras: &mut Vec<String>, primary_snippet: &str, candidate: String) {
-    if extras.len() >= MAX_EXTRA_SNIPPETS {
-        return;
-    }
     let trimmed = candidate.trim();
-    if trimmed.is_empty() || trimmed == primary_snippet || extras.iter().any(|e| e == trimmed) {
-        return;
+    if extras.len() < MAX_EXTRA_SNIPPETS
+        && !trimmed.is_empty()
+        && trimmed != primary_snippet
+        && !extras.iter().any(|e| e == trimmed)
+    {
+        extras.push(trimmed.to_string());
     }
-    extras.push(trimmed.to_string());
 }
 
 /// Evaluates budget standings once and returns ranked candidates, skipped providers,
@@ -3137,30 +2928,25 @@ fn evaluate_budget_plan(
 ) -> BudgetPlan {
     let policy = options.budget.unwrap_or_default();
     if policy == BudgetPolicy::Ignore {
-        return BudgetPlan {
-            ranked: order.to_vec(),
-            skipped: Vec::new(),
-            conserve: Vec::new(),
-        };
+        return BudgetPlan::passthrough(order);
     }
     let now_secs = now_unix_secs();
     let entries = state::read_health_entries(&ctx.config.state_dir);
     let user_budgets = budget::effective_user_budgets(&ctx.config.state_dir);
-    let mut standings = BTreeMap::new();
-    let mut statuses = BTreeMap::new();
-    for &provider in order {
-        let user = user_budgets.get(provider.as_str());
+    let (mut standings, mut statuses) = (BTreeMap::new(), BTreeMap::new());
+    for &p in order {
+        let user = user_budgets.get(p.as_str());
         let (standing, status) = budget::evaluate(
-            provider,
-            entries.get(provider.as_str()),
+            p,
+            entries.get(p.as_str()),
             user,
-            fingerprints.get(&provider).map(String::as_str),
-            budget::estimated_cost(provider, limit, options),
+            fingerprints.get(&p).map(String::as_str),
+            budget::estimated_cost(p, limit, options),
             now_secs,
         );
-        standings.insert(provider, (standing, user.is_some_and(|u| u.paid)));
-        if let Some(status) = status {
-            statuses.insert(provider, status);
+        standings.insert(p, (standing, user.is_some_and(|u| u.paid)));
+        if let Some(s) = status {
+            statuses.insert(p, s);
         }
     }
     budget::rank(order, &standings, policy, now_secs, &statuses)
@@ -3194,7 +2980,6 @@ struct BudgetRefreshJob<'a> {
     provider: ConcreteProvider,
     key: &'a str,
     secret: &'a str,
-    usage: &'a UsageEndpoints,
     recorded: AtomicBool,
 }
 
@@ -3202,6 +2987,7 @@ struct BudgetRefreshJob<'a> {
 /// endpoint cannot discard another's snapshot.
 #[derive(Default)]
 struct BudgetRefresh<'a> {
+    usage: Option<&'a UsageEndpoints>,
     jobs: Vec<BudgetRefreshJob<'a>>,
     started_ms: u64,
 }
@@ -3227,21 +3013,27 @@ impl<'a> BudgetRefresh<'a> {
                         provider,
                         key,
                         secret: cred.value.as_str(),
-                        usage,
                         recorded: AtomicBool::new(false),
                     }
                 })
             })
             .collect();
-        Self { jobs, started_ms }
+        Self {
+            usage: Some(usage),
+            jobs,
+            started_ms,
+        }
     }
 
     async fn run(&self, ctx: &RuntimeContext) {
+        let Some(usage) = self.usage else {
+            return;
+        };
         let refreshes = self
             .jobs
             .iter()
             .map(|job| async move {
-                let outcome = budget::fetch_usage(ctx, job.provider, job.secret, job.usage).await;
+                let outcome = budget::fetch_usage(ctx, job.provider, job.secret, usage).await;
                 self.record(ctx, job, outcome).await;
             })
             .collect();
@@ -3277,27 +3069,25 @@ impl<'a> BudgetRefresh<'a> {
 }
 
 async fn execute_concrete_provider(
-    ctx: &RuntimeContext,
+    call: &SearchCall<'_>,
     provider: ConcreteProvider,
     secret: Option<&str>,
-    raw_query: &str,
     limit: usize,
-    options: &SearchOptions,
-    endpoints: &ProviderEndpoints,
 ) -> Result<ProviderSuccess, ProviderFailure> {
+    let ctx = call.runtime;
     let mut success = if provider == ConcreteProvider::DuckDuckGo {
         let effective_query = build_filtered_query(
-            raw_query,
-            options.site.as_deref(),
-            options.exclude_site.as_deref(),
-            options.after.as_deref(),
+            call.query,
+            call.options.site.as_deref(),
+            call.options.exclude_site.as_deref(),
+            call.options.after.as_deref(),
         );
         search_ddg(
             ctx,
-            &endpoints.ddg_url,
+            &call.endpoints.ddg_url,
             &effective_query,
             limit,
-            options.freshness,
+            call.options.freshness,
         )
         .await
         .map(ProviderSuccess::new)?
@@ -3308,17 +3098,16 @@ async fn execute_concrete_provider(
             message: format!("failed to initialize HTTP client: {err}"),
             timed_out: false,
         })?;
-        let secret = secret.unwrap_or_default();
-        execute_json_provider(
-            &transport,
-            ctx.config.timeout,
+        execute_json_provider(&JsonProviderRequest {
+            transport: &transport,
+            timeout: ctx.config.timeout,
             provider,
-            secret,
-            raw_query,
+            secret: secret.unwrap_or_default(),
+            raw_query: call.query,
             limit,
-            options,
-            endpoints,
-        )
+            options: call.options,
+            endpoints: call.endpoints,
+        })
         .await?
     };
     sanitize_search_results(&mut success.results);
@@ -3330,15 +3119,16 @@ fn record_skipped_attempts(
     recorded: &mut HashSet<ConcreteProvider>,
     skipped: Vec<SkippedProvider>,
 ) {
-    for s in skipped {
-        if recorded.insert(s.provider) {
-            attempts.push(ProviderAttempt::Skipped {
+    attempts.extend(
+        skipped
+            .into_iter()
+            .filter(|s| recorded.insert(s.provider))
+            .map(|s| ProviderAttempt::Skipped {
                 provider: s.provider,
                 cooldown_remaining_secs: s.cooldown_remaining_secs,
                 last_error_status: s.last_error_status,
-            });
-        }
-    }
+            }),
+    );
 }
 
 fn format_all_attempts_failed(attempts: &[ProviderAttempt]) -> String {
@@ -3383,7 +3173,7 @@ pub fn format_search_status_line_with_count(
         let entries: Vec<String> = response
             .fallback_from
             .iter()
-            .map(|entry| format!("{} ({})", entry.provider, entry.reason.as_str()))
+            .map(|e| format!("{} ({})", e.provider, e.reason.as_str()))
             .collect();
         format!(
             "{} (fallback from {})",
@@ -3393,42 +3183,35 @@ pub fn format_search_status_line_with_count(
     } else {
         response.provider.to_string()
     };
-
-    let results_part = if response.collapsed_duplicates > 0 {
+    let mut line = format!("Provider: {provider_part} | Results: {result_count}/{requested_limit}");
+    if response.collapsed_duplicates > 0 {
         let noun = if response.collapsed_duplicates == 1 {
             "duplicate"
         } else {
             "duplicates"
         };
-        format!(
-            "{result_count}/{requested_limit} ({} {noun} collapsed)",
+        line.push_str(&format!(
+            " ({} {noun} collapsed)",
             response.collapsed_duplicates
-        )
-    } else {
-        format!("{result_count}/{requested_limit}")
-    };
-
-    let dropped_part = if response.site_dropped_results > 0 {
-        format!(" | Filtered: {} by site", response.site_dropped_results)
-    } else {
-        String::new()
-    };
-    let cached_part = if response.cached {
-        " | Cached: true"
-    } else {
-        ""
-    };
-    if response.paced_ms > 0 {
-        format!(
-            "Provider: {provider_part} | Results: {results_part}{dropped_part}{cached_part} | Paced: {}ms | Time: {}ms",
-            response.paced_ms, response.timing_ms
-        )
-    } else {
-        format!(
-            "Provider: {provider_part} | Results: {results_part}{dropped_part}{cached_part} | Time: {}ms",
-            response.timing_ms
-        )
+        ));
     }
+    for (cond, text) in [
+        (
+            response.site_dropped_results > 0,
+            format!(" | Filtered: {} by site", response.site_dropped_results),
+        ),
+        (response.cached, " | Cached: true".to_string()),
+        (
+            response.paced_ms > 0,
+            format!(" | Paced: {}ms", response.paced_ms),
+        ),
+    ] {
+        if cond {
+            line.push_str(&text);
+        }
+    }
+    line.push_str(&format!(" | Time: {}ms", response.timing_ms));
+    line
 }
 
 pub fn format_results(response: &SearchResponse) -> String {
@@ -3439,7 +3222,6 @@ pub fn format_result_slice(results: &[SearchResult]) -> String {
     if results.is_empty() {
         return "No results found.".to_string();
     }
-
     let mut out = String::new();
     for (i, r) in results.iter().enumerate() {
         let title = crate::extract::sanitize_terminal_line(&r.title);
@@ -3448,35 +3230,26 @@ pub fn format_result_slice(results: &[SearchResult]) -> String {
             .published_date
             .as_deref()
             .map(crate::extract::sanitize_terminal_line)
-            .filter(|d| !d.is_empty());
-        match date {
-            Some(date) => {
-                out.push_str(&format!("{}. [{}]({}) ({})\n", i + 1, title, url, date));
-            }
-            None => {
-                out.push_str(&format!("{}. [{}]({})\n", i + 1, title, url));
-            }
-        }
+            .filter(|d| !d.is_empty())
+            .map_or_else(String::new, |d| format!(" ({d})"));
+        out.push_str(&format!("{}. [{title}]({url}){date}\n", i + 1));
         let snippet = crate::extract::sanitize_terminal_text(&r.snippet);
         if !snippet.is_empty() {
             out.push_str(&format!("   {snippet}\n"));
         }
-        for extra in &r.extra_snippets {
-            let extra = crate::extract::sanitize_terminal_text(extra);
-            if !extra.is_empty() {
-                out.push_str(&format!("   > {extra}\n"));
-            }
-        }
-        if !r.alternate_urls.is_empty() {
-            let alts: Vec<_> = r
-                .alternate_urls
-                .iter()
-                .map(|u| crate::extract::sanitize_terminal_line(u))
-                .filter(|u| !u.is_empty())
-                .collect();
-            if !alts.is_empty() {
-                out.push_str(&format!("   Also at: {}\n", alts.join(", ")));
-            }
+        r.extra_snippets
+            .iter()
+            .map(|e| crate::extract::sanitize_terminal_text(e))
+            .filter(|e| !e.is_empty())
+            .for_each(|e| out.push_str(&format!("   > {e}\n")));
+        let alts: Vec<_> = r
+            .alternate_urls
+            .iter()
+            .map(|u| crate::extract::sanitize_terminal_line(u))
+            .filter(|u| !u.is_empty())
+            .collect();
+        if !alts.is_empty() {
+            out.push_str(&format!("   Also at: {}\n", alts.join(", ")));
         }
         out.push('\n');
     }

@@ -14,7 +14,7 @@ use crate::fs_private::{
 use crate::surface::env_flag_enabled;
 
 use super::{
-    normalize_sites, BudgetPolicy, ConcreteProvider, FallbackEntry, ProviderEndpoints, SearchMode,
+    normalize_sites, BudgetPolicy, ConcreteProvider, FallbackEntry, ProviderEndpoints,
     SearchOptions, SearchResponse, SearchResult,
 };
 
@@ -69,38 +69,18 @@ pub(crate) fn clear_search_cache(state_dir: &Path) -> Result<()> {
 }
 
 fn known_provider_name(raw: &str) -> Option<&'static str> {
-    match raw {
-        "brave" => Some("brave"),
-        "tavily" => Some("tavily"),
-        "serper" => Some("serper"),
-        "exa" => Some("exa"),
-        "firecrawl" => Some("firecrawl"),
-        "searxng" => Some("searxng"),
-        "duckduckgo" => Some("duckduckgo"),
-        "federated" => Some("federated"),
-        _ => None,
+    if raw == "federated" {
+        return Some("federated");
     }
+    ConcreteProvider::ALL
+        .iter()
+        .find(|p| p.as_str() == raw)
+        .map(|p| p.as_str())
 }
 
 fn update_len_prefixed(hasher: &mut Sha256Context, field: &[u8]) {
     hasher.update(&(field.len() as u64).to_be_bytes());
     hasher.update(field);
-}
-
-fn budget_str(policy: BudgetPolicy) -> &'static str {
-    match policy {
-        BudgetPolicy::Balanced => "balanced",
-        BudgetPolicy::FreeOnly => "free-only",
-        BudgetPolicy::Ignore => "ignore",
-    }
-}
-
-fn mode_str(mode: SearchMode) -> &'static str {
-    match mode {
-        SearchMode::Auto => "auto",
-        SearchMode::Exact => "exact",
-        SearchMode::Semantic => "semantic",
-    }
 }
 
 /// Computes a deterministic SHA-256 hex cache key covering query, options,
@@ -113,56 +93,56 @@ pub(crate) fn compute_cache_key(
     exa_variant: &str,
 ) -> String {
     let mut h = Sha256Context::new(&SHA256);
-    update_len_prefixed(&mut h, CACHE_SCHEMA_VERSION.as_bytes());
-    update_len_prefixed(&mut h, query.trim().as_bytes());
-    update_len_prefixed(&mut h, options.provider.as_str().as_bytes());
-    update_len_prefixed(&mut h, mode_str(options.mode).as_bytes());
-    update_len_prefixed(&mut h, options.limit.as_usize().to_string().as_bytes());
-    update_len_prefixed(
-        &mut h,
-        options
-            .freshness
-            .map(|f| f.time_range_param())
-            .unwrap_or("")
-            .as_bytes(),
-    );
+    let mut push = |field: &[u8]| update_len_prefixed(&mut h, field);
+    let limit = options.limit.as_usize().to_string();
     let norm_sites = options
         .site
         .as_deref()
         .map(normalize_sites)
         .unwrap_or_default()
         .join(",");
-    update_len_prefixed(&mut h, norm_sites.as_bytes());
     let norm_excludes = options
         .exclude_site
         .as_deref()
         .map(normalize_sites)
         .unwrap_or_default()
         .join(",");
-    update_len_prefixed(&mut h, norm_excludes.as_bytes());
-    update_len_prefixed(&mut h, options.after.as_deref().unwrap_or("").as_bytes());
-    update_len_prefixed(&mut h, if options.extra_snippets { b"1" } else { b"0" });
-    update_len_prefixed(&mut h, if options.read_results { b"1" } else { b"0" });
-    update_len_prefixed(
-        &mut h,
-        options.budget.map(budget_str).unwrap_or("").as_bytes(),
-    );
-    update_len_prefixed(&mut h, endpoints.brave_url.as_bytes());
-    update_len_prefixed(&mut h, endpoints.tavily_url.as_bytes());
-    update_len_prefixed(&mut h, endpoints.serper_url.as_bytes());
-    update_len_prefixed(&mut h, endpoints.exa_url.as_bytes());
-    update_len_prefixed(&mut h, endpoints.firecrawl_url.as_bytes());
-    update_len_prefixed(&mut h, endpoints.ddg_url.as_bytes());
-    update_len_prefixed(&mut h, exa_variant.as_bytes());
+    for field in [
+        CACHE_SCHEMA_VERSION,
+        query.trim(),
+        options.provider.as_str(),
+        options.mode.as_str(),
+        &limit,
+        options.freshness.map_or("", |f| f.time_range_param()),
+        &norm_sites,
+        &norm_excludes,
+        options.after.as_deref().unwrap_or(""),
+        if options.extra_snippets { "1" } else { "0" },
+        if options.read_results { "1" } else { "0" },
+        options.budget.map_or("", BudgetPolicy::as_str),
+        &endpoints.brave_url,
+        &endpoints.tavily_url,
+        &endpoints.serper_url,
+        &endpoints.exa_url,
+        &endpoints.firecrawl_url,
+        &endpoints.ddg_url,
+        exa_variant,
+    ] {
+        push(field.as_bytes());
+    }
     for (provider, fp) in cred_fingerprints {
-        update_len_prefixed(&mut h, provider.as_str().as_bytes());
-        update_len_prefixed(&mut h, fp.as_bytes());
+        push(provider.as_str().as_bytes());
+        push(fp.as_bytes());
     }
     crate::sha256_digest_hex(h.finish())
 }
 
 fn entry_path(state_dir: &Path, key: &str) -> PathBuf {
     search_cache_dir(state_dir).join(format!("{key}.json"))
+}
+
+fn is_entry_expired(entry: &CachedSearchEntry, now_secs: u64) -> bool {
+    entry.ttl_secs == 0 || now_secs.saturating_sub(entry.cached_at_epoch_secs) >= entry.ttl_secs
 }
 
 pub(crate) fn lookup_cached_search(
@@ -173,18 +153,14 @@ pub(crate) fn lookup_cached_search(
     let path = entry_path(state_dir, key);
     let raw = read_private_cache_file(&path)?;
     let entry: CachedSearchEntry = serde_json::from_slice(&raw).ok()?;
-    let age = now_secs.saturating_sub(entry.cached_at_epoch_secs);
-    if entry.ttl_secs == 0 || age >= entry.ttl_secs {
+    if is_entry_expired(&entry, now_secs) {
         // Re-check under the cache lock so an expired read cannot unlink a newer entry
         // written concurrently by another process.
         let dir = search_cache_dir(state_dir);
         if let Ok(_lock) = acquire_private_lock(&dir.join(SEARCH_CACHE_LOCK_NAME)) {
             if let Some(current_raw) = read_private_cache_file(&path) {
                 let still_expired = serde_json::from_slice::<CachedSearchEntry>(&current_raw)
-                    .map(|cur| {
-                        cur.ttl_secs == 0
-                            || now_secs.saturating_sub(cur.cached_at_epoch_secs) >= cur.ttl_secs
-                    })
+                    .map(|cur| is_entry_expired(&cur, now_secs))
                     .unwrap_or(true);
                 if still_expired {
                     let _ = remove_private_state_entry(&path);
@@ -299,22 +275,15 @@ fn prune_cache_dir(dir: &Path, now_secs: u64) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    struct EntryMeta {
-        path: PathBuf,
-        bytes: u64,
-        mtime_secs: u64,
-    }
-    let mut live = Vec::new();
+    let mut live: Vec<(PathBuf, u64, u64)> = Vec::new();
     let mut total_bytes = 0u64;
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_symlink() || !file_type.is_file() {
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        if !entry
+            .file_type()
+            .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+            || path.extension().and_then(|e| e.to_str()) != Some("json")
+        {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -324,32 +293,26 @@ fn prune_cache_dir(dir: &Path, now_secs: u64) {
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_secs());
         if now_secs.saturating_sub(mtime_secs) >= DEFAULT_SEARCH_CACHE_TTL_SECS {
             let _ = remove_private_state_entry(&path);
             continue;
         }
-        let bytes = meta.len();
-        total_bytes = total_bytes.saturating_add(bytes);
-        live.push(EntryMeta {
-            path,
-            bytes,
-            mtime_secs,
-        });
+        total_bytes = total_bytes.saturating_add(meta.len());
+        live.push((path, meta.len(), mtime_secs));
     }
     if live.len() <= MAX_SEARCH_CACHE_ENTRIES && total_bytes <= MAX_SEARCH_CACHE_BYTES {
         return;
     }
-    live.sort_by_key(|e| e.mtime_secs);
+    live.sort_by_key(|(_, _, mtime)| *mtime);
     let mut count = live.len();
-    for item in live {
+    for (path, bytes, _) in live {
         if count <= MAX_SEARCH_CACHE_ENTRIES && total_bytes <= MAX_SEARCH_CACHE_BYTES {
             break;
         }
-        if remove_private_state_entry(&item.path).is_ok() {
+        if remove_private_state_entry(&path).is_ok() {
             count = count.saturating_sub(1);
-            total_bytes = total_bytes.saturating_sub(item.bytes);
+            total_bytes = total_bytes.saturating_sub(bytes);
         }
     }
 }

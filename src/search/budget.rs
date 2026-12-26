@@ -60,6 +60,16 @@ pub enum BudgetPolicy {
     Ignore,
 }
 
+impl BudgetPolicy {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::FreeOnly => "free-only",
+            Self::Ignore => "ignore",
+        }
+    }
+}
+
 /// Where a budget figure came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -189,13 +199,12 @@ impl UserBudget {
     }
 
     fn remaining(&self, now_secs: u64) -> Option<u64> {
-        let allowance = self.allowance?;
         let spent = if self.spent_period_key == self.period_key(now_secs) {
             self.spent
         } else {
             0
         };
-        Some(allowance.saturating_sub(spent))
+        Some(self.allowance?.saturating_sub(spent))
     }
 
     pub(crate) fn record_spend(&mut self, credits: u64, now_secs: u64) {
@@ -245,24 +254,11 @@ pub(crate) fn estimated_cost(
     limit: usize,
     options: &SearchOptions,
 ) -> u64 {
-    let limit = limit.max(1) as u64;
     match provider {
         ConcreteProvider::Brave | ConcreteProvider::Exa => 1,
-        ConcreteProvider::Tavily => {
-            if options.extra_snippets {
-                2
-            } else {
-                1
-            }
-        }
-        ConcreteProvider::Serper => {
-            if limit > 10 {
-                2
-            } else {
-                1
-            }
-        }
-        ConcreteProvider::Firecrawl => 2 * limit.div_ceil(10),
+        ConcreteProvider::Tavily => 1 + u64::from(options.extra_snippets),
+        ConcreteProvider::Serper => 1 + u64::from(limit > 10),
+        ConcreteProvider::Firecrawl => 2 * (limit.max(1) as u64).div_ceil(10),
         ConcreteProvider::Searxng | ConcreteProvider::DuckDuckGo => 0,
     }
 }
@@ -308,14 +304,15 @@ pub(crate) fn current_snapshot<'a>(
 
 fn utc_month_bounds(now_secs: u64) -> (u64, u64) {
     let (year, month, _) = super::state::civil_from_days((now_secs / 86_400) as i64);
-    let start = days_from_civil(year, month, 1) as u64 * 86_400;
     let (next_year, next_month) = if month == 12 {
         (year + 1, 1)
     } else {
         (year, month + 1)
     };
-    let end = days_from_civil(next_year, next_month, 1) as u64 * 86_400;
-    (start, end)
+    (
+        days_from_civil(year, month, 1) as u64 * 86_400,
+        days_from_civil(next_year, next_month, 1) as u64 * 86_400,
+    )
 }
 
 /// True when `remaining/limit` trails the time left in the cycle by more than the slack.
@@ -340,9 +337,17 @@ pub(crate) fn evaluate(
     if !is_metered(provider) {
         return (BudgetStanding::Unmetered, None);
     }
-    let paid = user.is_some_and(|u| u.paid);
-    let snapshot = entry.and_then(|e| current_snapshot(e, fingerprint, now_secs));
-
+    let (paid, snapshot) = (
+        user.is_some_and(|u| u.paid),
+        entry.and_then(|e| current_snapshot(e, fingerprint, now_secs)),
+    );
+    let user_source = |u: &UserBudget| {
+        if u.builtin {
+            BudgetSource::Default
+        } else {
+            BudgetSource::User
+        }
+    };
     let (remaining, limit, bounds, source, observed, one_time) = if let Some(s) = snapshot {
         let bounds = match (s.cycle_start_epoch_secs, s.cycle_end_epoch_secs) {
             (Some(start), Some(end)) => Some((start, end)),
@@ -365,38 +370,30 @@ pub(crate) fn evaluate(
             u.remaining(now_secs),
             u.allowance,
             (!once).then(|| utc_month_bounds(now_secs)),
-            Some(if u.builtin {
-                BudgetSource::Default
-            } else {
-                BudgetSource::User
-            }),
+            Some(user_source(u)),
             None,
             once,
         )
     } else {
         // A one-time pool of unknown size cannot be refilled, so it is conserved like a paid one.
-        let one_time_pool = user.is_some_and(|u| u.period == Some(AllowancePeriod::Once));
-        let standing = if paid || one_time_pool {
+        let conserve = paid || user.is_some_and(|u| u.period == Some(AllowancePeriod::Once));
+        let standing = if conserve {
             BudgetStanding::Conserve
         } else {
             BudgetStanding::Unknown
         };
-        let status = (paid || one_time_pool).then_some(BudgetStatus {
+        return (
             standing,
-            remaining: None,
-            limit: None,
-            cycle_end_epoch_secs: None,
-            source: user.map(|u| {
-                if u.builtin {
-                    BudgetSource::Default
-                } else {
-                    BudgetSource::User
-                }
+            conserve.then_some(BudgetStatus {
+                standing,
+                remaining: None,
+                limit: None,
+                cycle_end_epoch_secs: None,
+                source: user.map(user_source),
+                observed_at_epoch_secs: None,
+                paid,
             }),
-            observed_at_epoch_secs: None,
-            paid,
-        });
-        return (standing, status);
+        );
     };
 
     let remaining_value = remaining.unwrap_or(0);
@@ -421,11 +418,7 @@ pub(crate) fn evaluate(
         standing,
         remaining,
         limit,
-        cycle_end_epoch_secs: if one_time {
-            None
-        } else {
-            bounds.map(|(_, end)| end)
-        },
+        cycle_end_epoch_secs: (!one_time).then(|| bounds.map(|(_, end)| end)).flatten(),
         source,
         observed_at_epoch_secs: observed,
         paid,
@@ -448,6 +441,16 @@ pub(crate) struct BudgetPlan {
     pub conserve: Vec<ConcreteProvider>,
 }
 
+impl BudgetPlan {
+    pub(crate) fn passthrough(order: &[ConcreteProvider]) -> Self {
+        Self {
+            ranked: order.to_vec(),
+            skipped: Vec::new(),
+            conserve: Vec::new(),
+        }
+    }
+}
+
 /// Reorders `order` (intent order, DuckDuckGo last) under `policy`.
 pub(crate) fn rank(
     order: &[ConcreteProvider],
@@ -457,20 +460,13 @@ pub(crate) fn rank(
     statuses: &BTreeMap<ConcreteProvider, BudgetStatus>,
 ) -> BudgetPlan {
     if policy == BudgetPolicy::Ignore {
-        return BudgetPlan {
-            ranked: order.to_vec(),
-            skipped: Vec::new(),
-            conserve: Vec::new(),
-        };
+        return BudgetPlan::passthrough(order);
     }
     // Providers with known headroom come first, then those whose credits cannot be seen (a
     // metered Brave plan, a key not yet refreshed, an Exa free-tier default), then those to
     // conserve (including Serper's one-time signup pool). Within a tier the intent order holds.
-    let mut first = Vec::new();
-    let mut unknown = Vec::new();
-    let mut later = Vec::new();
-    let mut last = Vec::new();
-    let mut skipped = Vec::new();
+    let (mut first, mut unknown, mut later, mut last, mut skipped) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for &provider in order {
         if provider == ConcreteProvider::DuckDuckGo {
             last.push(provider);
@@ -480,40 +476,39 @@ pub(crate) fn rank(
             .get(&provider)
             .copied()
             .unwrap_or((BudgetStanding::Unknown, false));
-        match standing {
-            BudgetStanding::Exhausted => {
-                let reset = statuses
+        let skip_reason = match standing {
+            BudgetStanding::Exhausted => Some(format!(
+                "budget exhausted{}",
+                statuses
                     .get(&provider)
                     .and_then(|s| s.cycle_end_epoch_secs)
                     .map(|end| format!(", resets in {}s", end.saturating_sub(now_secs)))
-                    .unwrap_or_default();
-                skipped.push(BudgetSkip {
-                    provider,
-                    reason: format!("budget exhausted{reset}"),
-                });
-            }
+                    .unwrap_or_default()
+            )),
             // Free-only needs a known balance: an unseen one may already be billing.
-            BudgetStanding::Unmetered => first.push(provider),
+            BudgetStanding::Unmetered => None,
             _ if policy == BudgetPolicy::FreeOnly
-                && match statuses.get(&provider) {
-                    Some(status) => status.remaining.is_none(),
-                    None => standing == BudgetStanding::Unknown,
-                } =>
+                && statuses
+                    .get(&provider)
+                    .map_or(standing == BudgetStanding::Unknown, |status| {
+                        status.remaining.is_none()
+                    }) =>
             {
-                skipped.push(BudgetSkip {
-                    provider,
-                    reason: "budget policy free-only: remaining credits unknown".to_string(),
-                });
+                Some("budget policy free-only: remaining credits unknown".to_string())
             }
             _ if paid && policy == BudgetPolicy::FreeOnly => {
-                skipped.push(BudgetSkip {
-                    provider,
-                    reason: "budget policy free-only: credits are paid".to_string(),
-                });
+                Some("budget policy free-only: credits are paid".to_string())
             }
-            BudgetStanding::Conserve => later.push(provider),
-            BudgetStanding::Unknown => unknown.push(provider),
-            _ => first.push(provider),
+            _ => None,
+        };
+        if let Some(reason) = skip_reason {
+            skipped.push(BudgetSkip { provider, reason });
+        } else {
+            match standing {
+                BudgetStanding::Conserve => later.push(provider),
+                BudgetStanding::Unknown => unknown.push(provider),
+                _ => first.push(provider),
+            }
         }
     }
     let conserve = later.clone();
@@ -535,11 +530,9 @@ pub(crate) fn parse_brave_rate_headers(
     now_secs: u64,
 ) -> Option<BudgetSnapshot> {
     fn month_value(raw: Option<&str>) -> Option<u64> {
-        let values: Vec<&str> = raw?.split(',').map(str::trim).collect();
-        if values.len() < 2 {
-            return None;
-        }
-        values.last()?.parse().ok()
+        let mut parts = raw?.split(',').map(str::trim);
+        let _per_sec = parts.next()?;
+        parts.next_back()?.parse().ok()
     }
     let remaining = month_value(remaining)?;
     let limit = month_value(limit);
@@ -557,39 +550,33 @@ pub(crate) fn parse_brave_rate_headers(
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct TavilyUsage {
-    #[serde(default)]
     key: Option<TavilyUsageCounts>,
-    #[serde(default)]
     account: Option<TavilyAccountUsage>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct TavilyUsageCounts {
-    #[serde(default)]
     usage: Option<u64>,
-    #[serde(default)]
     limit: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct TavilyAccountUsage {
-    #[serde(default)]
     plan_usage: Option<u64>,
-    #[serde(default)]
     plan_limit: Option<u64>,
 }
 
 /// Remaining plan credits from Tavily `/usage`, capped by the key's own limit.
 pub(crate) fn parse_tavily_usage(body: &str, now_secs: u64) -> Result<Option<BudgetSnapshot>> {
     let usage: TavilyUsage = serde_json::from_str(body).context("tavily usage is not JSON")?;
-    let plan = usage
-        .account
-        .and_then(|a| Some((a.plan_limit?, a.plan_usage.unwrap_or(0))));
-    let key = usage
-        .key
-        .and_then(|k| Some((k.limit?, k.usage.unwrap_or(0))));
+    let pair = |limit: Option<u64>, usage: Option<u64>| Some((limit?, usage.unwrap_or(0)));
+    let plan = usage.account.and_then(|a| pair(a.plan_limit, a.plan_usage));
+    let key = usage.key.and_then(|k| pair(k.limit, k.usage));
     let (limit, remaining) = match (plan, key) {
         (Some((pl, pu)), Some((kl, ku))) => (pl, pl.saturating_sub(pu).min(kl.saturating_sub(ku))),
         (Some((l, u)), None) | (None, Some((l, u))) => (l, l.saturating_sub(u)),
@@ -610,15 +597,12 @@ struct FirecrawlUsage {
     data: FirecrawlUsageData,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
 struct FirecrawlUsageData {
     remaining_credits: f64,
-    #[serde(default)]
     plan_credits: Option<f64>,
-    #[serde(default)]
     billing_period_start: Option<String>,
-    #[serde(default)]
     billing_period_end: Option<String>,
 }
 
@@ -646,22 +630,23 @@ pub(crate) fn parse_firecrawl_usage(body: &str, now_secs: u64) -> Result<Option<
 
 /// Parses `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM)` to epoch seconds.
 pub(crate) fn parse_rfc3339(raw: &str) -> Option<u64> {
-    let raw = raw.trim();
-    let (date, rest) = raw.split_once(['T', 't', ' '])?;
-    let mut date_parts = date.split('-');
-    let year: i64 = date_parts.next()?.parse().ok()?;
-    let month: u32 = date_parts.next()?.parse().ok()?;
-    let day: u32 = date_parts.next()?.parse().ok()?;
-    if date_parts.next().is_some() || !crate::calendar::calendar_date(year, month, day) {
+    let (date, rest) = raw.trim().split_once(['T', 't', ' '])?;
+    let mut dp = date.split('-');
+    let (year, month, day): (i64, u32, u32) = (
+        dp.next()?.parse().ok()?,
+        dp.next()?.parse().ok()?,
+        dp.next()?.parse().ok()?,
+    );
+    if dp.next().is_some() || !crate::calendar::calendar_date(year, month, day) {
         return None;
     }
-    let zone_at = rest.find(['Z', 'z', '+', '-']).unwrap_or(rest.len());
-    let (time, zone) = rest.split_at(zone_at);
-    let time = time.split('.').next()?;
-    let mut time_parts = time.split(':');
-    let hour: i64 = time_parts.next()?.parse().ok()?;
-    let minute: i64 = time_parts.next()?.parse().ok()?;
-    let second: i64 = time_parts.next().unwrap_or("0").parse().ok()?;
+    let (time, zone) = rest.split_at(rest.find(['Z', 'z', '+', '-']).unwrap_or(rest.len()));
+    let mut tp = time.split('.').next()?.split(':');
+    let (hour, minute, second): (i64, i64, i64) = (
+        tp.next()?.parse().ok()?,
+        tp.next()?.parse().ok()?,
+        tp.next().unwrap_or("0").parse().ok()?,
+    );
     if hour > 23 || minute > 59 || second > 60 {
         return None;
     }
@@ -673,9 +658,10 @@ pub(crate) fn parse_rfc3339(raw: &str) -> Option<u64> {
             sign * (h.parse::<i64>().ok()? * 3_600 + m.parse::<i64>().ok()? * 60)
         }
     };
-    let secs =
-        days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - offset;
-    u64::try_from(secs).ok()
+    u64::try_from(
+        days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - offset,
+    )
+    .ok()
 }
 
 /// Usage endpoints queried by [`super::refresh_stale_budgets`].
@@ -775,12 +761,12 @@ async fn request_usage(
             provider.as_str()
         );
     }
-    let is_json = resp
+    if !resp
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_none_or(|ct| ct.to_ascii_lowercase().contains("json"));
-    if !is_json {
+        .is_none_or(|ct| ct.to_ascii_lowercase().contains("json"))
+    {
         bail!("{} usage endpoint did not return JSON", provider.as_str());
     }
     let body =
@@ -788,10 +774,9 @@ async fn request_usage(
             .await
             .map_err(|_| anyhow::anyhow!("{} usage body read failed", provider.as_str()))?;
     let body = String::from_utf8_lossy(&body);
-    let now_secs = now_epoch_secs();
     match provider {
-        ConcreteProvider::Tavily => parse_tavily_usage(&body, now_secs),
-        _ => parse_firecrawl_usage(&body, now_secs),
+        ConcreteProvider::Tavily => parse_tavily_usage(&body, now_epoch_secs()),
+        _ => parse_firecrawl_usage(&body, now_epoch_secs()),
     }
 }
 
@@ -836,8 +821,7 @@ pub(crate) fn save_spend_config(state_dir: &Path, config: &BudgetConfig) -> Resu
 
 fn save_budget_config(state_dir: &Path, config: &BudgetConfig) -> Result<()> {
     write_budget_config(state_dir, config, write_private_file_atomic)?;
-    crate::fs_private::sync_private_dir(state_dir)?;
-    Ok(())
+    crate::fs_private::sync_private_dir(state_dir).map_err(Into::into)
 }
 
 fn write_budget_config(
@@ -897,10 +881,12 @@ pub fn declare_user_budgets(
             }
             BudgetDeclaration::Allowance { credits, period } => {
                 let entry = config.providers.entry(provider.to_string()).or_default();
-                entry.allowance = Some(credits);
-                entry.period = Some(period);
-                entry.declared_at_epoch_secs = now_secs;
-                entry.spent = 0;
+                (
+                    entry.allowance,
+                    entry.period,
+                    entry.declared_at_epoch_secs,
+                    entry.spent,
+                ) = (Some(credits), Some(period), now_secs, 0);
                 entry.spent_period_key = entry.period_key(now_secs);
             }
         }
