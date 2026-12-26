@@ -862,7 +862,8 @@ fn chromium_cronet_cef_version_and_keyring_parity() {
     );
     let cef_rs = fs::read_to_string(root.join("src/transport/cef.rs")).unwrap();
     assert!(
-        !cef_rs.contains("Command::new(\"Xvfb\")") && !cef_rs.contains("cmd.env(\"DISPLAY\", \":99\")"),
+        !cef_rs.contains("Command::new(\"Xvfb\")")
+            && !cef_rs.contains("cmd.env(\"DISPLAY\", \":99\")"),
         "src/transport/cef.rs must not unconditionally inject DISPLAY=:99 / Xvfb and break Ozone headless"
     );
 
@@ -2312,6 +2313,20 @@ async fn cef_renderer_rejects_escaped_or_symlinked_cache_dir_without_launching_c
 }
 
 #[cfg(unix)]
+const UBSAN_OPTIONS_VAL: &str = "halt_on_error=1:print_stacktrace=1";
+
+#[cfg(unix)]
+fn sanitizers_required() -> bool {
+    if std::env::var("PLEB_REQUIRE_SANITIZERS").as_deref() == Ok("1") {
+        return true;
+    }
+    if std::env::var("PLEB_ALLOW_UNSANITIZED_C_TESTS").as_deref() == Ok("1") {
+        return false;
+    }
+    cfg!(any(target_os = "macos", target_os = "linux"))
+}
+
+#[cfg(unix)]
 fn cc_supports_asan_ubsan(scratch_dir: &Path) -> bool {
     let probe_src = scratch_dir.join("asan_probe.c");
     let probe_bin = scratch_dir.join("asan_probe");
@@ -2325,6 +2340,7 @@ fn cc_supports_asan_ubsan(scratch_dir: &Path) -> bool {
             "-Wextra",
             "-Werror",
             "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
             "-fno-omit-frame-pointer",
         ])
         .arg(&probe_src)
@@ -2338,10 +2354,49 @@ fn cc_supports_asan_ubsan(scratch_dir: &Path) -> bool {
         return false;
     }
     let mut run = std::process::Command::new(&probe_bin);
+    run.env("UBSAN_OPTIONS", UBSAN_OPTIONS_VAL);
     if cfg!(target_os = "macos") {
         run.env("ASAN_OPTIONS", "detect_leaks=0");
     }
     run.output().is_ok_and(|o| o.status.success())
+}
+
+#[cfg(unix)]
+fn cc_supports_tsan(scratch_dir: &Path) -> bool {
+    let probe_src = scratch_dir.join("tsan_probe.c");
+    let probe_bin = scratch_dir.join("tsan_probe");
+    if fs::write(
+        &probe_src,
+        "#include <pthread.h>\nstatic void* f(void* p){return p;}\nint main(void){pthread_t t; if(pthread_create(&t,0,f,0)!=0)return 1; pthread_join(t,0); return 0;}\n",
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let compiled = std::process::Command::new("cc")
+        .args([
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            "-fsanitize=thread",
+            "-fno-omit-frame-pointer",
+        ])
+        .arg(&probe_src)
+        .arg("-o")
+        .arg(&probe_bin)
+        .output();
+    let Ok(out) = compiled else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    std::process::Command::new(&probe_bin)
+        .env("TSAN_OPTIONS", "halt_on_error=1:second_deadlock_stack=1")
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 /// The address this computer would use to reach a public IPv6 site, if it can. Nothing is sent.
@@ -2521,10 +2576,10 @@ int main(void) {
     fs::write(&src, c_harness).unwrap();
 
     let use_sanitizers = cc_supports_asan_ubsan(dir.path());
-    if cfg!(target_os = "macos") {
+    if sanitizers_required() {
         assert!(
             use_sanitizers,
-            "ASan/UBSan toolchain must be available on macOS"
+            "ASan/UBSan toolchain must be available (install libasan/libubsan or set PLEB_ALLOW_UNSANITIZED_C_TESTS=1)"
         );
     }
 
@@ -2532,7 +2587,11 @@ int main(void) {
     let mut cc = std::process::Command::new("cc");
     cc.args(["-std=c99", "-Wall", "-Wextra", "-Werror"]);
     if use_sanitizers {
-        cc.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+        cc.args([
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-fno-omit-frame-pointer",
+        ]);
     }
     let compile = cc
         .arg("-I")
@@ -2698,8 +2757,11 @@ int main(void) {
     cases.extend(near.iter().map(|host| (host.as_str(), None)));
 
     let mut child = std::process::Command::new(&bin);
-    if use_sanitizers && cfg!(target_os = "macos") {
-        child.env("ASAN_OPTIONS", "detect_leaks=0");
+    if use_sanitizers {
+        child.env("UBSAN_OPTIONS", UBSAN_OPTIONS_VAL);
+        if cfg!(target_os = "macos") {
+            child.env("ASAN_OPTIONS", "detect_leaks=0");
+        }
     }
     let mut spawned = child
         .stdin(std::process::Stdio::piped())
@@ -2888,10 +2950,10 @@ int main(void) {
     generate_reveal_header(dir.path());
 
     let use_sanitizers = cc_supports_asan_ubsan(dir.path());
-    if cfg!(target_os = "macos") {
+    if sanitizers_required() {
         assert!(
             use_sanitizers,
-            "ASan/UBSan toolchain must be available on macOS"
+            "ASan/UBSan toolchain must be available (install libasan/libubsan or set PLEB_ALLOW_UNSANITIZED_C_TESTS=1)"
         );
     }
 
@@ -2899,7 +2961,11 @@ int main(void) {
     let mut cc = std::process::Command::new("cc");
     cc.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-pthread"]);
     if use_sanitizers {
-        cc.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+        cc.args([
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-fno-omit-frame-pointer",
+        ]);
     }
     let compile = cc
         .arg("-I")
@@ -2918,8 +2984,11 @@ int main(void) {
     );
 
     let mut run = std::process::Command::new(&bin);
-    if use_sanitizers && cfg!(target_os = "macos") {
-        run.env("ASAN_OPTIONS", "detect_leaks=0");
+    if use_sanitizers {
+        run.env("UBSAN_OPTIONS", UBSAN_OPTIONS_VAL);
+        if cfg!(target_os = "macos") {
+            run.env("ASAN_OPTIONS", "detect_leaks=0");
+        }
     }
     let out = run.output().expect("failed to run C ASan/UBSan harness");
     assert!(
@@ -3405,7 +3474,7 @@ time.sleep(60)
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires staged v6-meta/lifecycle-v1 CEF renderer; run explicitly via --ignored"]
 async fn live_cef_renderer_owner_sigkill_leaves_zero_orphans() {
     use tokio::net::TcpListener;
@@ -3413,10 +3482,12 @@ async fn live_cef_renderer_owner_sigkill_leaves_zero_orphans() {
     let renderer_path = require_live_cef_renderer_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     // Hold accepted sockets open without replying so mid-render stays inside render_url_v6.
     let server = tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((stream, _)) = listener.accept().await {
+            let _ = accepted_tx.send(());
             held.push(stream);
         }
     });
@@ -3452,7 +3523,6 @@ elif mode == "midrender":
     req = json.dumps({"url": f"http://127.0.0.1:{port}/stall", "timeout_ms": 20000, "reveal": "none", "scroll": 0}) + "\n"
     p.stdin.write(req.encode())
     p.stdin.flush()
-    time.sleep(0.5)
 
 print(json.dumps({
     "child_pid": p.pid,
@@ -3482,9 +3552,15 @@ time.sleep(60)
             .spawn()
             .expect("python3 must be available");
 
-        let mut reader = std::io::BufReader::new(owner.stdout.take().unwrap());
-        let mut line = String::new();
-        std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        let owner_stdout = owner.stdout.take().unwrap();
+        let line = tokio::task::spawn_blocking(move || {
+            let mut reader = std::io::BufReader::new(owner_stdout);
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+            line
+        })
+        .await
+        .unwrap();
         let info: serde_json::Value =
             serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("{mode}: {e} ({line:?})"));
         assert_eq!(info["banner"]["ready"].as_bool(), Some(true), "{mode}");
@@ -3498,6 +3574,16 @@ time.sleep(60)
             Some(true),
             "{mode}: live pleb-renderer must close inherited FDs > 2"
         );
+
+        if mode == "midrender" {
+            let accepted = tokio::time::timeout(Duration::from_secs(10), accepted_rx.recv())
+                .await
+                .expect("timed out waiting for live renderer to connect to stall server");
+            assert!(
+                accepted.is_some(),
+                "stall server channel closed before accepting midrender request"
+            );
+        }
 
         let child_pid = info["child_pid"].as_i64().unwrap() as i32;
         let holder_pid = info["holder_pid"].as_i64().map(|p| p as i32);
@@ -3642,63 +3728,90 @@ async fn live_cef_renderer_egress_v1_netlog_has_zero_unexpected_egress() {
     let raw_netlog = fs::read_to_string(&netlog_path).expect("NetLog file must exist");
     let netlog: serde_json::Value =
         serde_json::from_str(&raw_netlog).expect("NetLog must be valid JSON after clean shutdown");
+    let probe_url = format!("http://{addr}/netlog");
+    verify_netlog_zero_unexpected_egress(&netlog, addr, &probe_url)
+        .unwrap_or_else(|msg| panic!("{msg}"));
+}
+
+#[cfg(unix)]
+fn verify_netlog_zero_unexpected_egress(
+    netlog: &serde_json::Value,
+    addr: std::net::SocketAddr,
+    expected_probe_url: &str,
+) -> Result<(), String> {
     let event_types = netlog["constants"]["logEventTypes"]
         .as_object()
-        .expect("NetLog constants.logEventTypes");
+        .ok_or_else(|| "NetLog missing constants.logEventTypes".to_string())?;
     let type_names: std::collections::HashMap<u64, &str> = event_types
         .iter()
         .filter_map(|(name, id)| Some((id.as_u64()?, name.as_str())))
         .collect();
 
+    let events = netlog["events"]
+        .as_array()
+        .ok_or_else(|| "NetLog missing 'events' array".to_string())?;
+    if events.is_empty() {
+        return Err("NetLog 'events' array is empty (fail closed)".to_string());
+    }
+
     let mut unexpected = Vec::new();
-    if let Some(events) = netlog["events"].as_array() {
-        for ev in events {
-            let Some(ty_id) = ev.get("type").and_then(|v| v.as_u64()) else {
-                continue;
-            };
-            let Some(name) = type_names.get(&ty_id).copied() else {
-                continue;
-            };
-            if matches!(
-                name,
-                "HOST_RESOLVER_MANAGER_REQUEST"
-                    | "HOST_RESOLVER_IMPL_JOB"
-                    | "TCP_CONNECT"
-                    | "QUIC_SESSION"
-                    | "URL_REQUEST_START_JOB"
-            ) {
-                let params = &ev["params"];
-                if let Some(host) = params.get("host").and_then(|v| v.as_str()) {
-                    let is_allowed_host = host == "http://127.0.0.1:0"
-                        || host == "127.0.0.1"
-                        || host.starts_with("127.0.0.1:")
-                        || host == "[::1]"
-                        || host.starts_with("[::1]:")
-                        || host == "localhost"
-                        || host.starts_with("localhost:");
-                    if !is_allowed_host {
-                        unexpected.push(format!("{name}: host={host}"));
-                    }
+    let mut saw_probe_url = false;
+    for ev in events {
+        let Some(ty_id) = ev.get("type").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(name) = type_names.get(&ty_id).copied() else {
+            continue;
+        };
+        if matches!(
+            name,
+            "HOST_RESOLVER_MANAGER_REQUEST"
+                | "HOST_RESOLVER_IMPL_JOB"
+                | "TCP_CONNECT"
+                | "QUIC_SESSION"
+                | "URL_REQUEST_START_JOB"
+        ) {
+            let params = &ev["params"];
+            if let Some(host) = params.get("host").and_then(|v| v.as_str()) {
+                let is_allowed_host = host == "http://127.0.0.1:0"
+                    || host == "127.0.0.1"
+                    || host.starts_with("127.0.0.1:")
+                    || host == "[::1]"
+                    || host.starts_with("[::1]:")
+                    || host == "localhost"
+                    || host.starts_with("localhost:");
+                if !is_allowed_host {
+                    unexpected.push(format!("{name}: host={host}"));
                 }
-                if let Some(url) = params.get("url").and_then(|v| v.as_str()) {
-                    let allowed_origin = format!("http://{addr}");
-                    let allowed_origin_slash = format!("http://{addr}/");
-                    if (url.starts_with("http://") || url.starts_with("https://"))
-                        && url != allowed_origin
-                        && !url.starts_with(&allowed_origin_slash)
-                        && url != "http://127.0.0.1:0"
-                        && !url.starts_with("http://127.0.0.1:0/")
-                    {
-                        unexpected.push(format!("{name}: url={url}"));
-                    }
+            }
+            if let Some(url) = params.get("url").and_then(|v| v.as_str()) {
+                if url == expected_probe_url {
+                    saw_probe_url = true;
+                }
+                let allowed_origin = format!("http://{addr}");
+                let allowed_origin_slash = format!("http://{addr}/");
+                if (url.starts_with("http://") || url.starts_with("https://"))
+                    && url != allowed_origin
+                    && !url.starts_with(&allowed_origin_slash)
+                    && url != "http://127.0.0.1:0"
+                    && !url.starts_with("http://127.0.0.1:0/")
+                {
+                    unexpected.push(format!("{name}: url={url}"));
                 }
             }
         }
     }
-    assert!(
-        unexpected.is_empty(),
-        "egress-v1 NetLog observed unexpected external network activity: {unexpected:?}"
-    );
+    if !unexpected.is_empty() {
+        return Err(format!(
+            "egress-v1 NetLog observed unexpected external network activity: {unexpected:?}"
+        ));
+    }
+    if !saw_probe_url {
+        return Err(format!(
+            "egress-v1 NetLog did not contain expected probe URL event {expected_probe_url}"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -3827,4 +3940,865 @@ for raw in sys.stdin:
     drop(r2);
     drop(r3);
     drop(r4);
+}
+
+#[cfg(unix)]
+#[test]
+fn netlog_verifier_fails_closed_on_missing_empty_or_unobserved_probe() {
+    let addr: std::net::SocketAddr = "127.0.0.1:45678".parse().unwrap();
+    let probe = "http://127.0.0.1:45678/netlog";
+
+    let missing_events = serde_json::json!({
+        "constants": { "logEventTypes": { "URL_REQUEST_START_JOB": 1 } }
+    });
+    assert!(verify_netlog_zero_unexpected_egress(&missing_events, addr, probe).is_err());
+
+    let empty_events = serde_json::json!({
+        "constants": { "logEventTypes": { "URL_REQUEST_START_JOB": 1 } },
+        "events": []
+    });
+    assert!(verify_netlog_zero_unexpected_egress(&empty_events, addr, probe).is_err());
+
+    let missing_probe = serde_json::json!({
+        "constants": { "logEventTypes": { "URL_REQUEST_START_JOB": 1 } },
+        "events": [{ "type": 1, "params": { "url": "http://127.0.0.1:0/" } }]
+    });
+    assert!(verify_netlog_zero_unexpected_egress(&missing_probe, addr, probe).is_err());
+
+    let unexpected_host = serde_json::json!({
+        "constants": { "logEventTypes": { "URL_REQUEST_START_JOB": 1, "HOST_RESOLVER_MANAGER_REQUEST": 2 } },
+        "events": [
+            { "type": 1, "params": { "url": probe } },
+            { "type": 2, "params": { "host": "telemetry.evil.example:443" } }
+        ]
+    });
+    assert!(verify_netlog_zero_unexpected_egress(&unexpected_host, addr, probe).is_err());
+
+    let valid = serde_json::json!({
+        "constants": { "logEventTypes": { "URL_REQUEST_START_JOB": 1 } },
+        "events": [{ "type": 1, "params": { "url": probe } }]
+    });
+    assert!(verify_netlog_zero_unexpected_egress(&valid, addr, probe).is_ok());
+}
+
+#[test]
+fn egress_check_python_parsers_fail_closed_on_zero_tests_and_empty_nft() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / "bench/eval_e6"))
+import egress_check
+
+zero_res = egress_check.evaluate_cargo_test_result(
+    0,
+    "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+    target="transport_tests",
+    test_name="missing",
+    stratum="cdp",
+    case_id="zero_case",
+)
+assert zero_res["status"] == "fail", zero_res
+
+empty_res = egress_check.evaluate_cargo_test_result(
+    0,
+    "",
+    target="transport_tests",
+    test_name="empty",
+    stratum="cdp",
+    case_id="empty_case",
+)
+assert empty_res["status"] == "fail", empty_res
+
+ignored_expected = egress_check.evaluate_cargo_test_result(
+    0,
+    "running 1 test\ntest live ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
+    expect_ignored=True,
+    target="cef_protocol_tests",
+    test_name="live",
+    stratum="cef",
+    case_id="ignored_case",
+)
+assert ignored_expected["status"] == "fail", ignored_expected
+
+ignored_unrequested = egress_check.evaluate_cargo_test_result(
+    0,
+    "running 1 test\ntest live ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
+    expect_ignored=False,
+    target="cef_protocol_tests",
+    test_name="live",
+    stratum="cef",
+    case_id="ignored_unknown",
+)
+assert ignored_unrequested["status"] == "unknown", ignored_unrequested
+
+pass_res = egress_check.evaluate_cargo_test_result(
+    0,
+    "running 1 test\ntest cdp::ok ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+    target="transport_tests",
+    test_name="cdp::ok",
+    stratum="cdp",
+    case_id="pass_case",
+)
+assert pass_res["status"] == "pass", pass_res
+
+for bad_nft in ["", "table inet pleb_egress { chain out { oif lo accept } }"]:
+    try:
+        egress_check.parse_nft_counters(bad_nft)
+        raise AssertionError(f"expected ValueError for {bad_nft!r}")
+    except ValueError:
+        pass
+
+assert egress_check.parse_nft_counters("oif != lo counter packets 0 bytes 0 drop") == 0
+assert egress_check.parse_nft_counters("oif != lo counter packets 3 bytes 180 drop") == 3
+
+src = (Path(sys.argv[1]) / "bench/eval_e6/egress_check.py").read_text(encoding="utf-8")
+assert '"cdp::passive_attach_enforces_outbound_rpc_allowlist_and_ignores_fetch_pause_events"' in src
+assert '"cdp::cdp_fetch_interception_blocks_ssrf_and_self_ssrf_and_wss_local_targets"' in src
+print("ok")
+"#;
+    let out = std::process::Command::new("python3")
+        .args(["-c", script, repo_root.to_str().unwrap()])
+        .output()
+        .expect("python3 must be available");
+    assert!(
+        out.status.success(),
+        "egress_check.py parser unit test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sanitizer_negative_probe_aborts_on_ub_and_oob() {
+    let dir = TempStateDir::new();
+    let use_sanitizers = cc_supports_asan_ubsan(dir.path());
+    if sanitizers_required() {
+        assert!(
+            use_sanitizers,
+            "ASan/UBSan toolchain must be available for negative sanitizer probe"
+        );
+    }
+    if !use_sanitizers {
+        return;
+    }
+
+    let cases = [
+        (
+            "ub_probe",
+            "#include <limits.h>\nint main(void){ volatile int x = INT_MAX; return (x + 1) == 0; }\n",
+        ),
+        (
+            "oob_probe",
+            "#include <stdlib.h>\nint main(void){ char* p = (char*)malloc(4); p[4] = 'x'; int r = p[4]; free(p); return r; }\n",
+        ),
+    ];
+    for (name, src_code) in cases {
+        let src = dir.path().join(format!("{name}.c"));
+        let bin = dir.path().join(name);
+        fs::write(&src, src_code).unwrap();
+        let compile = std::process::Command::new("cc")
+            .args([
+                "-std=c99",
+                "-O1",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-fno-omit-frame-pointer",
+            ])
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "{name} compile failed:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let mut run = std::process::Command::new(&bin);
+        run.env("UBSAN_OPTIONS", UBSAN_OPTIONS_VAL);
+        if cfg!(target_os = "macos") {
+            run.env("ASAN_OPTIONS", "detect_leaks=0");
+        }
+        let out = run.output().unwrap();
+        assert!(
+            !out.status.success(),
+            "{name} unexpectedly succeeded under ASan/UBSan (-fno-sanitize-recover=all)"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn renderer_core_concurrency_bounds_and_headers_pass_asan_ubsan_and_tsan() {
+    let dir = TempStateDir::new();
+    generate_reveal_header(dir.path());
+
+    // Minimal CEF C API stubs so tests exercise the real cef/renderer_core.h directly.
+    let inc_dir = dir.path().join("include/capi");
+    fs::create_dir_all(&inc_dir).unwrap();
+    let stub_defs = r#"
+#ifndef PLEB_CEF_STUB_DEFS_H
+#define PLEB_CEF_STUB_DEFS_H
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CEF_CALLBACK
+
+typedef struct {
+    unsigned short* str;
+    size_t length;
+    void (*dtor)(unsigned short*);
+} cef_string_t;
+typedef cef_string_t* cef_string_userfree_t;
+typedef struct {
+    char* str;
+    size_t length;
+    void (*dtor)(char*);
+} cef_string_utf8_t;
+
+typedef struct _cef_base_ref_counted_t {
+    size_t size;
+    void (CEF_CALLBACK* add_ref)(struct _cef_base_ref_counted_t* self);
+    int (CEF_CALLBACK* release)(struct _cef_base_ref_counted_t* self);
+    int (CEF_CALLBACK* has_one_ref)(struct _cef_base_ref_counted_t* self);
+    int (CEF_CALLBACK* has_at_least_one_ref)(struct _cef_base_ref_counted_t* self);
+} cef_base_ref_counted_t;
+
+typedef int cef_log_severity_t;
+typedef int cef_transition_type_t;
+typedef int cef_errorcode_t;
+typedef int cef_paint_element_type_t;
+typedef enum { RT_MAIN_FRAME = 0, RT_SCRIPT = 2, RT_SUB_RESOURCE = 6, RT_XHR = 13 } cef_resource_type_t;
+typedef enum { RV_CANCEL = 0, RV_CONTINUE = 1, RV_CONTINUE_ASYNC = 2 } cef_return_value_t;
+typedef enum { UR_SUCCESS = 1 } cef_urlrequest_status_t;
+typedef int cef_termination_status_t;
+typedef enum { PID_RENDERER = 1 } cef_process_id_t;
+
+typedef struct { int x, y, width, height; } cef_rect_t;
+typedef struct { int dummy; } cef_screen_info_t;
+
+static int g_stub_utf8_conv_calls = 0;
+
+static inline int cef_string_utf8_to_utf16(const char* src, size_t len, cef_string_t* out) {
+    if (!out) return 0;
+    unsigned short* buf = (unsigned short*)malloc((len + 1) * sizeof(unsigned short));
+    if (!buf) return 0;
+    for (size_t i = 0; i < len; i++) buf[i] = (unsigned char)src[i];
+    buf[len] = 0;
+    out->str = buf;
+    out->length = len;
+    out->dtor = NULL;
+    return 1;
+}
+static inline int cef_string_utf16_to_utf8(const unsigned short* src, size_t len, cef_string_utf8_t* out) {
+    g_stub_utf8_conv_calls++;
+    if (!out) return 0;
+    char* buf = (char*)malloc(len + 1);
+    if (!buf) return 0;
+    for (size_t i = 0; i < len; i++) buf[i] = (char)(src[i] & 0x7f);
+    buf[len] = '\0';
+    out->str = buf;
+    out->length = len;
+    out->dtor = NULL;
+    return 1;
+}
+static inline void cef_string_clear(cef_string_t* s) {
+    if (s && s->str) free(s->str);
+    if (s) { s->str = NULL; s->length = 0; }
+}
+static inline void cef_string_utf8_clear(cef_string_utf8_t* s) {
+    if (s && s->str) free(s->str);
+    if (s) { s->str = NULL; s->length = 0; }
+}
+static inline int cef_string_from_utf8(const char* src, size_t len, cef_string_t* out) {
+    cef_string_clear(out);
+    return cef_string_utf8_to_utf16(src, len, out);
+}
+static inline void cef_string_userfree_free(cef_string_userfree_t s) {
+    if (!s) return;
+    cef_string_clear(s);
+    free(s);
+}
+
+typedef struct _cef_callback_t {
+    cef_base_ref_counted_t base;
+    void (CEF_CALLBACK* cont)(struct _cef_callback_t* self);
+    void (CEF_CALLBACK* cancel)(struct _cef_callback_t* self);
+} cef_callback_t;
+
+typedef struct _cef_request_t {
+    cef_base_ref_counted_t base;
+    uint64_t (CEF_CALLBACK* get_identifier)(struct _cef_request_t* self);
+    cef_resource_type_t (CEF_CALLBACK* get_resource_type)(struct _cef_request_t* self);
+    cef_string_userfree_t (CEF_CALLBACK* get_url)(struct _cef_request_t* self);
+    cef_string_userfree_t (CEF_CALLBACK* get_method)(struct _cef_request_t* self);
+} cef_request_t;
+
+typedef struct _cef_response_t {
+    cef_base_ref_counted_t base;
+    int (CEF_CALLBACK* get_status)(struct _cef_response_t* self);
+    cef_string_userfree_t (CEF_CALLBACK* get_mime_type)(struct _cef_response_t* self);
+    cef_string_userfree_t (CEF_CALLBACK* get_url)(struct _cef_response_t* self);
+    cef_string_userfree_t (CEF_CALLBACK* get_header_by_name)(struct _cef_response_t* self, const cef_string_t* name);
+} cef_response_t;
+
+typedef struct _cef_frame_t {
+    cef_base_ref_counted_t base;
+    int (CEF_CALLBACK* is_main)(struct _cef_frame_t* self);
+    void (CEF_CALLBACK* execute_java_script)(struct _cef_frame_t* self, const cef_string_t* code, const cef_string_t* url, int line);
+    cef_string_userfree_t (CEF_CALLBACK* get_url)(struct _cef_frame_t* self);
+    void (CEF_CALLBACK* load_url)(struct _cef_frame_t* self, const cef_string_t* url);
+    void (CEF_CALLBACK* send_process_message)(struct _cef_frame_t* self, cef_process_id_t target, void* msg);
+} cef_frame_t;
+
+typedef struct _cef_browser_host_t {
+    cef_base_ref_counted_t base;
+    void (CEF_CALLBACK* close_browser)(struct _cef_browser_host_t* self, int force);
+} cef_browser_host_t;
+
+typedef struct _cef_browser_t {
+    cef_base_ref_counted_t base;
+    cef_frame_t* (CEF_CALLBACK* get_main_frame)(struct _cef_browser_t* self);
+    void (CEF_CALLBACK* stop_load)(struct _cef_browser_t* self);
+    int (CEF_CALLBACK* is_loading)(struct _cef_browser_t* self);
+    cef_browser_host_t* (CEF_CALLBACK* get_host)(struct _cef_browser_t* self);
+} cef_browser_t;
+
+typedef struct _cef_value_t {
+    cef_base_ref_counted_t base;
+    int (CEF_CALLBACK* set_bool)(struct _cef_value_t* self, int v);
+    int (CEF_CALLBACK* set_int)(struct _cef_value_t* self, int v);
+} cef_value_t;
+
+typedef struct _cef_preference_manager_t {
+    cef_base_ref_counted_t base;
+    int (CEF_CALLBACK* can_set_preference)(struct _cef_preference_manager_t* self, const cef_string_t* name);
+    int (CEF_CALLBACK* set_preference)(struct _cef_preference_manager_t* self, const cef_string_t* name, cef_value_t* value, cef_string_t* err);
+} cef_preference_manager_t;
+
+typedef struct _cef_request_context_t {
+    cef_preference_manager_t base;
+} cef_request_context_t;
+
+typedef struct _cef_list_value_t {
+    cef_base_ref_counted_t base;
+    size_t (CEF_CALLBACK* get_size)(struct _cef_list_value_t* self);
+    cef_string_userfree_t (CEF_CALLBACK* get_string)(struct _cef_list_value_t* self, size_t idx);
+    int (CEF_CALLBACK* get_int)(struct _cef_list_value_t* self, size_t idx);
+    int (CEF_CALLBACK* set_string)(struct _cef_list_value_t* self, size_t idx, const cef_string_t* val);
+} cef_list_value_t;
+
+typedef struct _cef_process_message_t {
+    cef_base_ref_counted_t base;
+    cef_string_userfree_t (CEF_CALLBACK* get_name)(struct _cef_process_message_t* self);
+    cef_list_value_t* (CEF_CALLBACK* get_argument_list)(struct _cef_process_message_t* self);
+} cef_process_message_t;
+
+typedef struct _cef_command_line_t {
+    cef_base_ref_counted_t base;
+    int (CEF_CALLBACK* is_valid)(struct _cef_command_line_t* self);
+    int (CEF_CALLBACK* has_switch)(struct _cef_command_line_t* self, const cef_string_t* name);
+    void (CEF_CALLBACK* append_switch)(struct _cef_command_line_t* self, const cef_string_t* name);
+    void (CEF_CALLBACK* append_switch_with_value)(struct _cef_command_line_t* self, const cef_string_t* name, const cef_string_t* val);
+    cef_string_userfree_t (CEF_CALLBACK* get_switch_value)(struct _cef_command_line_t* self, const cef_string_t* name);
+    void (CEF_CALLBACK* remove_switch)(struct _cef_command_line_t* self, const cef_string_t* name);
+} cef_command_line_t;
+
+typedef struct _cef_display_handler_t {
+    cef_base_ref_counted_t base;
+    int (CEF_CALLBACK* on_console_message)(struct _cef_display_handler_t*, cef_browser_t*, cef_log_severity_t, const cef_string_t*, const cef_string_t*, int);
+} cef_display_handler_t;
+
+typedef struct _cef_load_handler_t {
+    cef_base_ref_counted_t base;
+    void (CEF_CALLBACK* on_loading_state_change)(struct _cef_load_handler_t*, cef_browser_t*, int, int, int);
+    void (CEF_CALLBACK* on_load_start)(struct _cef_load_handler_t*, cef_browser_t*, cef_frame_t*, cef_transition_type_t);
+    void (CEF_CALLBACK* on_load_end)(struct _cef_load_handler_t*, cef_browser_t*, cef_frame_t*, int);
+    void (CEF_CALLBACK* on_load_error)(struct _cef_load_handler_t*, cef_browser_t*, cef_frame_t*, cef_errorcode_t, const cef_string_t*, const cef_string_t*);
+} cef_load_handler_t;
+
+typedef struct _cef_render_handler_t {
+    cef_base_ref_counted_t base;
+    void (CEF_CALLBACK* get_view_rect)(struct _cef_render_handler_t*, cef_browser_t*, cef_rect_t*);
+    void (CEF_CALLBACK* on_paint)(struct _cef_render_handler_t*, cef_browser_t*, cef_paint_element_type_t, size_t, const cef_rect_t*, const void*, int, int);
+    int (CEF_CALLBACK* get_screen_info)(struct _cef_render_handler_t*, cef_browser_t*, cef_screen_info_t*);
+} cef_render_handler_t;
+
+typedef struct _cef_life_span_handler_t {
+    cef_base_ref_counted_t base;
+    void (CEF_CALLBACK* on_after_created)(struct _cef_life_span_handler_t*, cef_browser_t*);
+    int (CEF_CALLBACK* do_close)(struct _cef_life_span_handler_t*, cef_browser_t*);
+    void (CEF_CALLBACK* on_before_close)(struct _cef_life_span_handler_t*, cef_browser_t*);
+} cef_life_span_handler_t;
+
+typedef struct _cef_resource_request_handler_t {
+    cef_base_ref_counted_t base;
+    cef_return_value_t (CEF_CALLBACK* on_before_resource_load)(struct _cef_resource_request_handler_t*, cef_browser_t*, cef_frame_t*, cef_request_t*, cef_callback_t*);
+    void (CEF_CALLBACK* on_resource_redirect)(struct _cef_resource_request_handler_t*, cef_browser_t*, cef_frame_t*, cef_request_t*, cef_response_t*, cef_string_t*);
+    int (CEF_CALLBACK* on_resource_response)(struct _cef_resource_request_handler_t*, cef_browser_t*, cef_frame_t*, cef_request_t*, cef_response_t*);
+    void (CEF_CALLBACK* on_resource_load_complete)(struct _cef_resource_request_handler_t*, cef_browser_t*, cef_frame_t*, cef_request_t*, cef_response_t*, cef_urlrequest_status_t, int64_t);
+} cef_resource_request_handler_t;
+
+typedef struct _cef_request_handler_t {
+    cef_base_ref_counted_t base;
+    int (CEF_CALLBACK* on_before_browse)(struct _cef_request_handler_t*, cef_browser_t*, cef_frame_t*, cef_request_t*, int, int);
+    cef_resource_request_handler_t* (CEF_CALLBACK* get_resource_request_handler)(struct _cef_request_handler_t*, cef_browser_t*, cef_frame_t*, cef_request_t*, int, int, const cef_string_t*, int*);
+    void (CEF_CALLBACK* on_render_process_terminated)(struct _cef_request_handler_t*, cef_browser_t*, cef_termination_status_t, int, const cef_string_t*);
+} cef_request_handler_t;
+
+typedef struct _cef_client_t {
+    cef_base_ref_counted_t base;
+    cef_life_span_handler_t* (CEF_CALLBACK* get_life_span_handler)(struct _cef_client_t*);
+    cef_load_handler_t* (CEF_CALLBACK* get_load_handler)(struct _cef_client_t*);
+    cef_render_handler_t* (CEF_CALLBACK* get_render_handler)(struct _cef_client_t*);
+    cef_display_handler_t* (CEF_CALLBACK* get_display_handler)(struct _cef_client_t*);
+    cef_request_handler_t* (CEF_CALLBACK* get_request_handler)(struct _cef_client_t*);
+    int (CEF_CALLBACK* on_process_message_received)(struct _cef_client_t*, cef_browser_t*, cef_frame_t*, cef_process_id_t, cef_process_message_t*);
+} cef_client_t;
+
+typedef struct _cef_browser_process_handler_t {
+    cef_base_ref_counted_t base;
+    void (CEF_CALLBACK* on_context_initialized)(struct _cef_browser_process_handler_t*);
+    void (CEF_CALLBACK* on_before_child_process_launch)(struct _cef_browser_process_handler_t*, cef_command_line_t*);
+} cef_browser_process_handler_t;
+
+typedef struct _cef_app_t {
+    cef_base_ref_counted_t base;
+    void (CEF_CALLBACK* on_before_command_line_processing)(struct _cef_app_t*, const cef_string_t*, cef_command_line_t*);
+    cef_browser_process_handler_t* (CEF_CALLBACK* get_browser_process_handler)(struct _cef_app_t*);
+} cef_app_t;
+
+static inline void cef_do_message_loop_work(void) {}
+static inline void cef_shutdown(void) {}
+static inline cef_value_t* cef_value_create(void) { return NULL; }
+static inline cef_preference_manager_t* cef_preference_manager_get_global(void) { return NULL; }
+static inline cef_request_context_t* cef_request_context_get_global_context(void) { return NULL; }
+static inline cef_process_message_t* cef_process_message_create(const cef_string_t* n) { (void)n; return NULL; }
+
+#endif
+"#;
+    fs::write(dir.path().join("include/cef_stub_defs.h"), stub_defs).unwrap();
+    for hdr in [
+        "cef_app_capi.h",
+        "cef_browser_capi.h",
+        "cef_browser_process_handler_capi.h",
+        "cef_client_capi.h",
+        "cef_command_line_capi.h",
+        "cef_display_handler_capi.h",
+        "cef_frame_capi.h",
+        "cef_life_span_handler_capi.h",
+        "cef_load_handler_capi.h",
+        "cef_preference_capi.h",
+        "cef_process_message_capi.h",
+        "cef_render_handler_capi.h",
+        "cef_request_context_capi.h",
+        "cef_request_handler_capi.h",
+        "cef_resource_request_handler_capi.h",
+        "cef_values_capi.h",
+    ] {
+        fs::write(inc_dir.join(hdr), "#include \"../cef_stub_defs.h\"\n").unwrap();
+    }
+    fs::write(dir.path().join("include/cef_api_hash.h"), "\n").unwrap();
+
+    let c_harness = r#"
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "renderer_core.h"
+
+typedef struct {
+    cef_request_t req;
+    uint64_t id;
+    cef_resource_type_t rt;
+    const char* url;
+    const char* method;
+} FakeReq;
+
+typedef struct {
+    cef_response_t resp;
+    int status;
+    const char* mime;
+    const char* url;
+    const char* server;
+    const char* cf_mitigated;
+    const char* waf_action;
+    const char* retry_after;
+} FakeResp;
+
+static cef_string_userfree_t make_u16(const char* s) {
+    if (!s) return NULL;
+    cef_string_t* out = (cef_string_t*)calloc(1, sizeof(cef_string_t));
+    if (!out) return NULL;
+    cef_string_utf8_to_utf16(s, strlen(s), out);
+    return out;
+}
+static uint64_t fake_req_id(cef_request_t* s) { return ((FakeReq*)s)->id; }
+static cef_resource_type_t fake_req_rt(cef_request_t* s) { return ((FakeReq*)s)->rt; }
+static cef_string_userfree_t fake_req_url(cef_request_t* s) { return make_u16(((FakeReq*)s)->url); }
+static cef_string_userfree_t fake_req_method(cef_request_t* s) { return make_u16(((FakeReq*)s)->method); }
+static int fake_resp_status(cef_response_t* s) { return ((FakeResp*)s)->status; }
+static cef_string_userfree_t fake_resp_mime(cef_response_t* s) { return make_u16(((FakeResp*)s)->mime); }
+static cef_string_userfree_t fake_resp_url(cef_response_t* s) { return make_u16(((FakeResp*)s)->url); }
+static cef_string_userfree_t fake_resp_hdr(cef_response_t* s, const cef_string_t* name) {
+    FakeResp* r = (FakeResp*)s;
+    cef_string_utf8_t u8 = {0};
+    cef_string_utf16_to_utf8(name->str, name->length, &u8);
+    const char* val = NULL;
+    if (pleb_ascii_streq_ci(u8.str, "server")) val = r->server;
+    else if (pleb_ascii_streq_ci(u8.str, "cf-mitigated")) val = r->cf_mitigated;
+    else if (pleb_ascii_streq_ci(u8.str, "x-amzn-waf-action")) val = r->waf_action;
+    else if (pleb_ascii_streq_ci(u8.str, "retry-after")) val = r->retry_after;
+    cef_string_utf8_clear(&u8);
+    return make_u16(val);
+}
+
+static void init_fake_req(FakeReq* fr, uint64_t id, cef_resource_type_t rt, const char* url) {
+    memset(fr, 0, sizeof(*fr));
+    fr->req.get_identifier = fake_req_id;
+    fr->req.get_resource_type = fake_req_rt;
+    fr->req.get_url = fake_req_url;
+    fr->req.get_method = fake_req_method;
+    fr->id = id;
+    fr->rt = rt;
+    fr->url = url;
+    fr->method = "GET";
+}
+static void init_fake_resp(FakeResp* fp, int status, const char* mime, const char* url) {
+    memset(fp, 0, sizeof(*fp));
+    fp->resp.get_status = fake_resp_status;
+    fp->resp.get_mime_type = fake_resp_mime;
+    fp->resp.get_url = fake_resp_url;
+    fp->resp.get_header_by_name = fake_resp_hdr;
+    fp->status = status;
+    fp->mime = mime;
+    fp->url = url;
+}
+
+typedef struct {
+    unsigned long gen;
+    int iters;
+} RaceArgs;
+
+static _Atomic int g_race_workers_started = 0;
+static _Atomic int g_race_workers_done = 0;
+
+static void* dns_refuse_worker(void* arg) {
+    RaceArgs* a = (RaceArgs*)arg;
+    atomic_fetch_add_explicit(&g_race_workers_started, 1, memory_order_release);
+    for (int i = 0; i < a->iters; i++) {
+        pleb_lookup_refused("evil.example", a->gen);
+    }
+    atomic_fetch_add_explicit(&g_race_workers_done, 1, memory_order_release);
+    return NULL;
+}
+
+static void* io_abort_worker(void* arg) {
+    RaceArgs* a = (RaceArgs*)arg;
+    atomic_fetch_add_explicit(&g_race_workers_started, 1, memory_order_release);
+    for (int i = 0; i < a->iters; i++) {
+        pleb_record_blocked_redirect(a->gen, "io abort");
+    }
+    atomic_fetch_add_explicit(&g_race_workers_done, 1, memory_order_release);
+    return NULL;
+}
+
+static void test_conc_1_and_2(void) {
+    char err[256] = {0};
+    // pleb-conc-2: stale DNS refusal for render A must not abort render B.
+    assert(pleb_set_active_request_origin("https://render-a.example/", err, sizeof(err)) == 1);
+    pthread_mutex_lock(&g_nav_policy_mutex);
+    unsigned long gen_a = g_req_generation;
+    pthread_mutex_unlock(&g_nav_policy_mutex);
+    atomic_store_explicit(&g_load_done, 0, memory_order_release);
+    atomic_store_explicit(&g_source_done, 0, memory_order_release);
+
+    assert(pleb_set_active_request_origin("https://render-b.example/", err, sizeof(err)) == 1);
+    pthread_mutex_lock(&g_nav_policy_mutex);
+    unsigned long gen_b = g_req_generation;
+    pthread_mutex_unlock(&g_nav_policy_mutex);
+    assert(gen_b > gen_a);
+
+    pleb_lookup_refused("evil.example", gen_a);
+    assert(pleb_check_blocked_redirect(err, sizeof(err)) == 0);
+    assert(atomic_load_explicit(&g_load_done, memory_order_acquire) == 0);
+    assert(atomic_load_explicit(&g_source_done, memory_order_acquire) == 0);
+
+    // Current-generation refusal does abort render B.
+    pleb_lookup_refused("evil.example", gen_b);
+    assert(pleb_check_blocked_redirect(err, sizeof(err)) == 1);
+    assert(atomic_load_explicit(&g_load_done, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_source_done, memory_order_acquire) == 1);
+
+    // pleb-conc-1: concurrent DNS rejection + IO abort + UI poll loop (verified under TSan).
+    assert(pleb_set_active_request_origin("https://race.example/", err, sizeof(err)) == 1);
+    pthread_mutex_lock(&g_nav_policy_mutex);
+    unsigned long race_gen = g_req_generation;
+    pthread_mutex_unlock(&g_nav_policy_mutex);
+    atomic_store_explicit(&g_load_done, 0, memory_order_release);
+    atomic_store_explicit(&g_source_done, 0, memory_order_release);
+    atomic_store_explicit(&g_race_workers_started, 0, memory_order_release);
+    atomic_store_explicit(&g_race_workers_done, 0, memory_order_release);
+
+    RaceArgs args = { race_gen, 200 };
+    pthread_t t1, t2;
+    assert(pthread_create(&t1, NULL, dns_refuse_worker, &args) == 0);
+    assert(pthread_create(&t2, NULL, io_abort_worker, &args) == 0);
+    while (atomic_load_explicit(&g_race_workers_started, memory_order_acquire) < 2) {
+        usleep(100);
+    }
+    int saw_done = 0;
+    for (int i = 0; i < 400 || atomic_load_explicit(&g_race_workers_done, memory_order_acquire) < 2; i++) {
+        int ld = atomic_load_explicit(&g_load_done, memory_order_acquire);
+        int sd = atomic_load_explicit(&g_source_done, memory_order_acquire);
+        if (ld || sd) saw_done++;
+        if (i % 50 == 0) {
+            atomic_store_explicit(&g_load_done, 0, memory_order_release);
+            atomic_store_explicit(&g_source_done, 0, memory_order_release);
+        }
+        if (i >= 400) usleep(100);
+    }
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    assert(saw_done > 0);
+}
+
+static void test_conc_3(void) {
+    char err[256] = {0};
+    assert(pleb_set_active_request_origin("https://render-a.example/", err, sizeof(err)) == 1);
+    FakeReq req_a, req_b, req_untracked;
+    init_fake_req(&req_a, 101, RT_XHR, "https://render-a.example/data.json");
+    init_fake_req(&req_b, 202, RT_XHR, "https://render-b.example/data.json");
+    init_fake_req(&req_untracked, 999, RT_XHR, "https://render-a.example/untracked.json");
+    assert(on_before_resource_load(&g_resource_request_handler, NULL, NULL, &req_a.req, NULL) == RV_CONTINUE);
+    assert(__atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE) == 1);
+
+    // Start render B; render A's req 101 is now stale.
+    assert(pleb_set_active_request_origin("https://render-b.example/", err, sizeof(err)) == 1);
+    assert(on_before_resource_load(&g_resource_request_handler, NULL, NULL, &req_b.req, NULL) == RV_CONTINUE);
+    assert(__atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE) == 1);
+
+    FakeResp resp_a, resp_b;
+    init_fake_resp(&resp_a, 200, "application/json", "https://render-a.example/data.json");
+    init_fake_resp(&resp_b, 200, "application/json", "https://render-b.example/data.json");
+
+    // Stale completion for req_a must leave render B inflight == 1 and datasets empty.
+    on_resource_load_complete(&g_resource_request_handler, NULL, NULL, &req_a.req, &resp_a.resp, UR_SUCCESS, 128);
+    assert(__atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE) == 1);
+    pthread_mutex_lock(&g_dataset_mutex);
+    assert(g_dataset_count == 0);
+    pthread_mutex_unlock(&g_dataset_mutex);
+
+    // Untracked completion must also be ignored.
+    on_resource_load_complete(&g_resource_request_handler, NULL, NULL, &req_untracked.req, &resp_a.resp, UR_SUCCESS, 64);
+    assert(__atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE) == 1);
+    pthread_mutex_lock(&g_dataset_mutex);
+    assert(g_dataset_count == 0);
+    pthread_mutex_unlock(&g_dataset_mutex);
+
+    // Active render B completion records dataset BEFORE decrementing inflight.
+    on_resource_load_complete(&g_resource_request_handler, NULL, NULL, &req_b.req, &resp_b.resp, UR_SUCCESS, 256);
+    assert(__atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE) == 0);
+    pthread_mutex_lock(&g_dataset_mutex);
+    assert(g_dataset_count == 1);
+    assert(strcmp(g_datasets[0].url, "https://render-b.example/data.json") == 0);
+    pthread_mutex_unlock(&g_dataset_mutex);
+    pleb_clear_datasets();
+}
+
+static void test_schneier_2_oversized_console_rejected_before_utf8(void) {
+    pleb_init_markers();
+    atomic_store_explicit(&g_source_done, 0, memory_order_release);
+    atomic_store_explicit(&g_html_too_large, 0, memory_order_release);
+    pleb_release_render_buffers();
+
+    size_t mlen = strlen(g_marker);
+    unsigned short prefix_buf[64] = {0};
+    for (size_t i = 0; i < mlen; i++) prefix_buf[i] = (unsigned char)g_marker[i];
+    cef_string_t oversized = { prefix_buf, mlen + PLEB_MAX_HTML_BYTES + 1, NULL };
+
+    g_stub_utf8_conv_calls = 0;
+    int handled = on_console_message(&g_display_handler, NULL, 0, &oversized, NULL, 0);
+    assert(handled == 1);
+    assert(g_stub_utf8_conv_calls == 0);
+    assert(g_html == NULL);
+    assert(g_pre_reveal_html == NULL);
+    assert(atomic_load_explicit(&g_html_too_large, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_source_done, memory_order_acquire) == 1);
+
+    // Pre-reveal oversized message is also rejected without UTF-8 conversion or allocation.
+    atomic_store_explicit(&g_source_done, 0, memory_order_release);
+    atomic_store_explicit(&g_html_too_large, 0, memory_order_release);
+    size_t prlen = strlen(g_pre_reveal_marker);
+    for (size_t i = 0; i < prlen; i++) prefix_buf[i] = (unsigned char)g_pre_reveal_marker[i];
+    cef_string_t oversized_pr = { prefix_buf, prlen + PLEB_MAX_HTML_BYTES + 1, NULL };
+    handled = on_console_message(&g_display_handler, NULL, 0, &oversized_pr, NULL, 0);
+    assert(handled == 1);
+    assert(g_stub_utf8_conv_calls == 0);
+    assert(g_pre_reveal_html == NULL);
+    assert(atomic_load_explicit(&g_html_too_large, memory_order_acquire) == 1);
+
+    // JS poller enforces maxHtmlBytes before emitting console IPC.
+    char* js = pleb_build_poller_js_ext(NULL, g_marker, g_sel_err_prefix, g_meta_marker, g_pre_reveal_marker, g_too_large_marker, "none", 0, 4000, 4000);
+    assert(js != NULL);
+    assert(strstr(js, "maxHtmlBytes=67108864") != NULL);
+    assert(strstr(js, "if(exceedsMaxBytes(curHtml))") != NULL);
+    assert(strstr(js, "if(exceedsMaxBytes(outHtml))") != NULL);
+    assert(strstr(js, g_too_large_marker) != NULL);
+    free(js);
+}
+
+static void test_schneier_4_diag_headers_captured_and_serialized(void) {
+    char err[256] = {0};
+    assert(pleb_set_active_request_origin("https://waf.example/", err, sizeof(err)) == 1);
+    FakeReq main_req;
+    init_fake_req(&main_req, 777, RT_MAIN_FRAME, "https://waf.example/");
+    assert(on_before_resource_load(&g_resource_request_handler, NULL, NULL, &main_req.req, NULL) == RV_CONTINUE);
+
+    FakeResp main_resp;
+    init_fake_resp(&main_resp, 202, "text/html", "https://waf.example/");
+    main_resp.server = "CloudFront";
+    main_resp.cf_mitigated = "challenge";
+    main_resp.waf_action = "challenge";
+    main_resp.retry_after = "30";
+    assert(on_resource_response(&g_resource_request_handler, NULL, NULL, &main_req.req, &main_resp.resp) == 0);
+    assert(__atomic_load_n(&g_main_response_status, __ATOMIC_ACQUIRE) == 202);
+
+    PlebDiagnosticHeaders snap = {0};
+    pthread_mutex_lock(&g_nav_policy_mutex);
+    snap = g_main_diag_headers;
+    pthread_mutex_unlock(&g_nav_policy_mutex);
+
+    FILE* tmp = tmpfile();
+    assert(tmp != NULL);
+    pleb_write_response_full(tmp, 202, "https://waf.example/", "<p>clean</p>", 12, NULL, 0, NULL, NULL, 0, &snap);
+    rewind(tmp);
+    char line[1024] = {0};
+    assert(fgets(line, sizeof(line), tmp) != NULL);
+    assert(strstr(line, "\"diagnostic_headers\":") != NULL);
+    assert(strstr(line, "\"server\":\"CloudFront\"") != NULL);
+    assert(strstr(line, "\"cf_mitigated\":\"challenge\"") != NULL);
+    assert(strstr(line, "\"retry_after\":\"30\"") != NULL);
+    assert(strstr(line, "\"waf_action\":\"aws-waf:challenge\"") != NULL);
+    fclose(tmp);
+}
+
+int main(void) {
+    pleb_init_cef_handlers();
+    pleb_init_cef_app();
+    test_conc_1_and_2();
+    test_conc_3();
+    test_schneier_2_oversized_console_rejected_before_utf8();
+    test_schneier_4_diag_headers_captured_and_serialized();
+    return 0;
+}
+"#;
+    let src = dir.path().join("test_renderer_core.c");
+    fs::write(&src, c_harness).unwrap();
+    let cef_inc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cef");
+
+    let use_asan = cc_supports_asan_ubsan(dir.path());
+    if sanitizers_required() {
+        assert!(
+            use_asan,
+            "ASan/UBSan toolchain required for renderer_core harness"
+        );
+    }
+    let asan_bin = dir.path().join("test_renderer_core_asan");
+    let mut cc_asan = std::process::Command::new("cc");
+    cc_asan.args([
+        "-std=c99",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-function",
+        "-Werror",
+        "-pthread",
+    ]);
+    if use_asan {
+        cc_asan.args([
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-fno-omit-frame-pointer",
+        ]);
+    }
+    let out_asan = cc_asan
+        .arg("-I")
+        .arg(dir.path())
+        .arg("-I")
+        .arg(&cef_inc)
+        .arg(&src)
+        .arg("-o")
+        .arg(&asan_bin)
+        .output()
+        .expect("cc compiler must be available");
+    assert!(
+        out_asan.status.success(),
+        "renderer_core ASan/UBSan compile failed:\n{}",
+        String::from_utf8_lossy(&out_asan.stderr)
+    );
+    let mut run_asan = std::process::Command::new(&asan_bin);
+    if use_asan {
+        run_asan.env("UBSAN_OPTIONS", UBSAN_OPTIONS_VAL);
+        if cfg!(target_os = "macos") {
+            run_asan.env("ASAN_OPTIONS", "detect_leaks=0");
+        }
+    }
+    let res_asan = run_asan.output().unwrap();
+    assert!(
+        res_asan.status.success(),
+        "renderer_core ASan/UBSan failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&res_asan.stdout),
+        String::from_utf8_lossy(&res_asan.stderr)
+    );
+
+    let use_tsan = cc_supports_tsan(dir.path());
+    if sanitizers_required() {
+        assert!(
+            use_tsan,
+            "TSan toolchain required for renderer_core concurrency harness (install libtsan or set PLEB_ALLOW_UNSANITIZED_C_TESTS=1)"
+        );
+    }
+    if use_tsan {
+        let tsan_bin = dir.path().join("test_renderer_core_tsan");
+        let out_tsan = std::process::Command::new("cc")
+            .args([
+                "-std=c99",
+                "-Wall",
+                "-Wextra",
+                "-Wno-unused-function",
+                "-Werror",
+                "-pthread",
+                "-fsanitize=thread",
+                "-fno-omit-frame-pointer",
+            ])
+            .arg("-I")
+            .arg(dir.path())
+            .arg("-I")
+            .arg(&cef_inc)
+            .arg(&src)
+            .arg("-o")
+            .arg(&tsan_bin)
+            .output()
+            .expect("cc compiler must be available");
+        assert!(
+            out_tsan.status.success(),
+            "renderer_core TSan compile failed:\n{}",
+            String::from_utf8_lossy(&out_tsan.stderr)
+        );
+        let res_tsan = std::process::Command::new(&tsan_bin)
+            .env("TSAN_OPTIONS", "halt_on_error=1:second_deadlock_stack=1")
+            .output()
+            .unwrap();
+        assert!(
+            res_tsan.status.success(),
+            "renderer_core TSan failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&res_tsan.stdout),
+            String::from_utf8_lossy(&res_tsan.stderr)
+        );
+    }
 }

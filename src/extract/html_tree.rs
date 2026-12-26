@@ -70,7 +70,7 @@ pub struct Element {
 }
 
 impl Element {
-    fn new(name: &str, attrs: Vec<Attribute>) -> Self {
+    pub(in crate::extract) fn new(name: &str, attrs: Vec<Attribute>) -> Self {
         let mut pairs: Vec<(Cow<'static, str>, String)> = Vec::with_capacity(attrs.len());
         if attrs.len() <= 16 {
             for attr in &attrs {
@@ -765,10 +765,26 @@ impl Html {
     }
 }
 
+/// Maximum nesting depth permitted during HTML tree construction to prevent
+/// pathological wrapper chains from overflowing downstream walkers.
+pub(crate) const MAX_DOM_DEPTH: u16 = 512;
+const MAX_WRAPPER_DEPTH: u16 = MAX_DOM_DEPTH - 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepthTier {
+    Normal,
+    WrapperClamped,
+    AttrClamped,
+    SuppressedClamped,
+}
+
 /// Transient `html5ever::TreeSink` that drops all `QualName` / `string_cache` handles on `finish`.
 struct SinkState {
     html: Html,
     qual_names: Vec<Option<QualName>>,
+    depths: Vec<u16>,
+    clamp_parent: Vec<Option<NodeId>>,
+    tiers: Vec<DepthTier>,
 }
 
 struct HtmlTreeSink(RefCell<SinkState>);
@@ -778,7 +794,158 @@ impl HtmlTreeSink {
         Self(RefCell::new(SinkState {
             html,
             qual_names: vec![None],
+            depths: vec![0],
+            clamp_parent: vec![None],
+            tiers: vec![DepthTier::Normal],
         }))
+    }
+}
+
+fn is_suppressed_or_raw_boundary(el: &Element) -> bool {
+    matches!(
+        el.name(),
+        "script"
+            | "style"
+            | "noscript"
+            | "template"
+            | "button"
+            | "nav"
+            | "header"
+            | "footer"
+            | "aside"
+            | "form"
+            | "dialog"
+            | "textarea"
+            | "title"
+            | "select"
+            | "option"
+            | "optgroup"
+            | "svg"
+            | "math"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "noframes"
+            | "noembed"
+            | "xmp"
+            | "plaintext"
+            | "menu"
+    ) || el.attr("hidden").is_some()
+        || el.attr("inert").is_some()
+        || el
+            .attr("aria-hidden")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        || el.attr("style").is_some()
+        || el.attr("role").is_some()
+        || el.has_class("hidden")
+        || el.has_class("d-none")
+        || el.has_class("is-hidden")
+        || el.has_class("sr-only")
+        || el.has_class("visually-hidden")
+}
+
+fn node_is_suppressed_boundary(state: &SinkState, id: NodeId) -> bool {
+    state.html.tree.nodes[id.index()]
+        .value
+        .as_element()
+        .is_some_and(is_suppressed_or_raw_boundary)
+}
+
+fn node_is_attr_boundary(state: &SinkState, id: NodeId) -> bool {
+    state.html.tree.nodes[id.index()]
+        .value
+        .as_element()
+        .is_some_and(|el| !el.attrs.is_empty())
+}
+
+fn resolve_element_parent(
+    state: &SinkState,
+    parent: NodeId,
+    child: NodeId,
+) -> (NodeId, u16, Option<NodeId>, DepthTier) {
+    let p_tier = state.tiers[parent.index()];
+    let p_depth = state.depths[parent.index()];
+    match p_tier {
+        DepthTier::Normal => {
+            let child_depth = p_depth.saturating_add(1);
+            if child_depth < MAX_WRAPPER_DEPTH {
+                (parent, child_depth, None, DepthTier::Normal)
+            } else if node_is_suppressed_boundary(state, child) {
+                (
+                    parent,
+                    child_depth,
+                    Some(child),
+                    DepthTier::SuppressedClamped,
+                )
+            } else if node_is_attr_boundary(state, child) {
+                (parent, child_depth, Some(child), DepthTier::AttrClamped)
+            } else {
+                (parent, child_depth, Some(child), DepthTier::WrapperClamped)
+            }
+        }
+        DepthTier::WrapperClamped => {
+            let anchor = state.clamp_parent[parent.index()].unwrap_or(parent);
+            let child_depth = state.depths[anchor.index()].saturating_add(1);
+            if node_is_suppressed_boundary(state, child) {
+                (
+                    anchor,
+                    child_depth,
+                    Some(child),
+                    DepthTier::SuppressedClamped,
+                )
+            } else if node_is_attr_boundary(state, child) {
+                (anchor, child_depth, Some(child), DepthTier::AttrClamped)
+            } else {
+                (anchor, child_depth, Some(anchor), DepthTier::WrapperClamped)
+            }
+        }
+        DepthTier::AttrClamped => {
+            let anchor = state.clamp_parent[parent.index()].unwrap_or(parent);
+            let child_depth = state.depths[anchor.index()].saturating_add(1);
+            if node_is_suppressed_boundary(state, child) {
+                (
+                    anchor,
+                    child_depth,
+                    Some(child),
+                    DepthTier::SuppressedClamped,
+                )
+            } else {
+                (anchor, child_depth, Some(anchor), DepthTier::AttrClamped)
+            }
+        }
+        DepthTier::SuppressedClamped => {
+            let anchor = state.clamp_parent[parent.index()].unwrap_or(parent);
+            let child_depth = state.depths[anchor.index()].saturating_add(1);
+            (
+                anchor,
+                child_depth,
+                Some(anchor),
+                DepthTier::SuppressedClamped,
+            )
+        }
+    }
+}
+
+fn sync_template_fragment_depth(state: &mut SinkState, elem_id: NodeId) {
+    let is_template = state.html.tree.nodes[elem_id.index()]
+        .value
+        .as_element()
+        .is_some_and(|el| el.name() == "template");
+    if !is_template {
+        return;
+    }
+    if let Some(frag_id) = state.html.tree.nodes[elem_id.index()].first_child {
+        if matches!(state.html.tree.nodes[frag_id.index()].value, Node::Fragment) {
+            let elem_tier = state.tiers[elem_id.index()];
+            state.depths[frag_id.index()] = state.depths[elem_id.index()];
+            if elem_tier == DepthTier::Normal {
+                state.clamp_parent[frag_id.index()] = None;
+                state.tiers[frag_id.index()] = DepthTier::Normal;
+            } else {
+                state.clamp_parent[frag_id.index()] = Some(frag_id);
+                state.tiers[frag_id.index()] = DepthTier::SuppressedClamped;
+            }
+        }
     }
 }
 
@@ -824,11 +991,17 @@ impl TreeSink for HtmlTreeSink {
         let id = state.html.tree.orphan(Node::Element(element)).id();
         debug_assert_eq!(state.qual_names.len(), id.index());
         state.qual_names.push(Some(name));
+        state.depths.push(0);
+        state.clamp_parent.push(None);
+        state.tiers.push(DepthTier::Normal);
 
         if is_template {
             let frag_id = state.html.tree.get_mut(id).unwrap().append(Node::Fragment);
             debug_assert_eq!(state.qual_names.len(), frag_id.index());
             state.qual_names.push(None);
+            state.depths.push(0);
+            state.clamp_parent.push(None);
+            state.tiers.push(DepthTier::Normal);
         }
 
         id
@@ -844,6 +1017,9 @@ impl TreeSink for HtmlTreeSink {
             }))
             .id();
         state.qual_names.push(None);
+        state.depths.push(0);
+        state.clamp_parent.push(None);
+        state.tiers.push(DepthTier::Normal);
         id
     }
 
@@ -851,6 +1027,9 @@ impl TreeSink for HtmlTreeSink {
         let mut state = self.0.borrow_mut();
         let id = state.html.tree.orphan(Node::ProcessingInstruction).id();
         state.qual_names.push(None);
+        state.depths.push(0);
+        state.clamp_parent.push(None);
+        state.tiers.push(DepthTier::Normal);
         id
     }
 
@@ -863,16 +1042,36 @@ impl TreeSink for HtmlTreeSink {
         let mut state = self.0.borrow_mut();
         let _ = state.html.tree.root_mut().append(Node::Doctype);
         state.qual_names.push(None);
+        state.depths.push(1);
+        state.clamp_parent.push(None);
+        state.tiers.push(DepthTier::Normal);
     }
 
     fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
         let mut state = self.0.borrow_mut();
         match child {
             NodeOrText::AppendNode(id) => {
-                state.html.tree.get_mut(*parent).unwrap().append_id(id);
+                let (target_parent, child_depth, clamp_id, tier) =
+                    resolve_element_parent(&state, *parent, id);
+                state.depths[id.index()] = child_depth;
+                state.clamp_parent[id.index()] = clamp_id;
+                state.tiers[id.index()] = tier;
+                state
+                    .html
+                    .tree
+                    .get_mut(target_parent)
+                    .unwrap()
+                    .append_id(id);
+                sync_template_fragment_depth(&mut state, id);
             }
             NodeOrText::AppendText(text) => {
-                let last_child_id = state.html.tree.nodes[parent.index()].last_child;
+                // Never lift text out of its immediate parent element (prevents leaking
+                // script/style/noscript/button/hidden text into visible ancestor prose).
+                let target_parent = *parent;
+                let child_depth = state.depths[target_parent.index()]
+                    .saturating_add(1)
+                    .min(MAX_DOM_DEPTH);
+                let last_child_id = state.html.tree.nodes[target_parent.index()].last_child;
                 if let Some(last_id) = last_child_id {
                     if let Node::Text(ref mut t) = state.html.tree.nodes[last_id.index()].value {
                         t.text.push_str(&text);
@@ -882,12 +1081,17 @@ impl TreeSink for HtmlTreeSink {
                 let _ = state
                     .html
                     .tree
-                    .get_mut(*parent)
+                    .get_mut(target_parent)
                     .unwrap()
                     .append(Node::Text(Text {
                         text: text.to_string(),
                     }));
+                let parent_clamp = state.clamp_parent[target_parent.index()];
+                let parent_tier = state.tiers[target_parent.index()];
                 state.qual_names.push(None);
+                state.depths.push(child_depth);
+                state.clamp_parent.push(parent_clamp);
+                state.tiers.push(parent_tier);
             }
         }
     }
@@ -900,14 +1104,29 @@ impl TreeSink for HtmlTreeSink {
         if state.html.tree.nodes[sibling.index()].parent.is_none() {
             return;
         }
+        let sib_depth = state.depths[sibling.index()];
+        let sib_clamp = state.clamp_parent[sibling.index()];
+        let sib_tier = state.tiers[sibling.index()];
         match new_node {
             NodeOrText::AppendNode(id) => {
+                state.depths[id.index()] = sib_depth;
+                if sib_tier != DepthTier::Normal
+                    && sib_tier != DepthTier::SuppressedClamped
+                    && node_is_suppressed_boundary(&state, id)
+                {
+                    state.clamp_parent[id.index()] = Some(id);
+                    state.tiers[id.index()] = DepthTier::SuppressedClamped;
+                } else {
+                    state.clamp_parent[id.index()] = sib_clamp;
+                    state.tiers[id.index()] = sib_tier;
+                }
                 state
                     .html
                     .tree
                     .get_mut(*sibling)
                     .unwrap()
                     .insert_id_before(id);
+                sync_template_fragment_depth(&mut state, id);
             }
             NodeOrText::AppendText(text) => {
                 let prev_id = state.html.tree.nodes[sibling.index()].prev_sibling;
@@ -926,6 +1145,9 @@ impl TreeSink for HtmlTreeSink {
                         text: text.to_string(),
                     }));
                 state.qual_names.push(None);
+                state.depths.push(sib_depth);
+                state.clamp_parent.push(sib_clamp);
+                state.tiers.push(sib_tier);
             }
         }
     }
@@ -957,13 +1179,26 @@ impl TreeSink for HtmlTreeSink {
     }
 
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
-        self.0
-            .borrow_mut()
-            .html
-            .tree
-            .get_mut(*new_parent)
-            .unwrap()
-            .reparent_from_id_append(*node);
+        let mut state = self.0.borrow_mut();
+        let mut cur = state.html.tree.nodes[node.index()].first_child;
+        while let Some(cid) = cur {
+            let next = state.html.tree.nodes[cid.index()].next_sibling;
+            let (target_parent, child_depth, clamp_id, tier) =
+                resolve_element_parent(&state, *new_parent, cid);
+            if target_parent != *node && target_parent != cid {
+                state.depths[cid.index()] = child_depth;
+                state.clamp_parent[cid.index()] = clamp_id;
+                state.tiers[cid.index()] = tier;
+                state
+                    .html
+                    .tree
+                    .get_mut(target_parent)
+                    .unwrap()
+                    .append_id(cid);
+                sync_template_fragment_depth(&mut state, cid);
+            }
+            cur = next;
+        }
     }
 
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
@@ -1236,5 +1471,94 @@ mod tests {
                 el.name() == "script" && el.attr("type") == Some("application/ld+json")
             })
         }));
+    }
+
+    #[test]
+    fn parse_document_caps_deep_nesting_and_preserves_prose() {
+        let depth = 2_000usize;
+        let mut html = String::with_capacity(depth * 11 + 128);
+        html.push_str("<!doctype html><html><body>");
+        for _ in 0..depth {
+            html.push_str("<div>");
+        }
+        html.push_str("<p>Deep prose preserved safely.</p>");
+        for _ in 0..depth {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+
+        let doc = Html::parse_document(&html);
+        let mut max_depth = 0usize;
+        let mut stack = vec![(doc.tree.root(), 0usize)];
+        while let Some((node, d)) = stack.pop() {
+            if d > max_depth {
+                max_depth = d;
+            }
+            for child in node.children() {
+                stack.push((child, d + 1));
+            }
+        }
+        assert!(
+            max_depth <= usize::from(MAX_DOM_DEPTH),
+            "expected DOM depth <= {MAX_DOM_DEPTH}, got {max_depth}"
+        );
+        let text: String = doc.root_element().text().collect();
+        assert!(text.contains("Deep prose preserved safely."));
+    }
+
+    #[test]
+    fn deep_nesting_never_leaks_script_style_noscript_button_or_hidden_text() {
+        use crate::extract::dom::ParsedHtml;
+        use crate::extract::{ExtractionScope, RevealPolicy};
+        use url::Url;
+
+        let base = Url::parse("https://deep.example.org/guard").unwrap();
+        for wrapper in ["<div>", r#"<div class="w">"#] {
+            let depth = 600usize;
+            let mut html = String::with_capacity(depth * (wrapper.len() + 6) + 512);
+            html.push_str("<!doctype html><html><body><main>");
+            for _ in 0..depth {
+                html.push_str(wrapper);
+            }
+            html.push_str("<p>Visible target prose survives cleanly.</p>");
+            html.push_str("<script>window.x = 'LEAK_SCRIPT';</script>");
+            html.push_str("<style>.x { content: 'LEAK_STYLE'; }</style>");
+            html.push_str("<noscript>LEAK_NOSCRIPT</noscript>");
+            html.push_str("<template><p>LEAK_TEMPLATE</p></template>");
+            html.push_str(r#"<button type="button"><span><b>LEAK_BUTTON</b></span></button>"#);
+            html.push_str(r#"<div hidden><p>LEAK_HIDDEN</p></div>"#);
+            html.push_str(r#"<div style="display:none"><p>LEAK_STYLE_HIDDEN</p></div>"#);
+            for _ in 0..depth {
+                html.push_str("</div>");
+            }
+            html.push_str("</main></body></html>");
+
+            let parsed = ParsedHtml::parse(&html);
+            let (md, _, _, _) = parsed.into_markdown_with_gates(
+                ExtractionScope::Clean,
+                RevealPolicy::None,
+                &base,
+                true,
+                true,
+            );
+            assert!(
+                md.contains("Visible target prose survives cleanly."),
+                "wrapper={wrapper}: missing prose: {md}"
+            );
+            for marker in [
+                "LEAK_SCRIPT",
+                "LEAK_STYLE",
+                "LEAK_NOSCRIPT",
+                "LEAK_TEMPLATE",
+                "LEAK_BUTTON",
+                "LEAK_HIDDEN",
+                "LEAK_STYLE_HIDDEN",
+            ] {
+                assert!(
+                    !md.contains(marker),
+                    "wrapper={wrapper}: leaked {marker} across depth cap: {md}"
+                );
+            }
+        }
     }
 }

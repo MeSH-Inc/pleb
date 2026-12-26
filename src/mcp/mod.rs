@@ -19,8 +19,8 @@ pub use plan::{
     ToolCall, ToolCallError,
 };
 
-use session::CommitBoundary;
 pub use session::{serve_io, serve_stdio};
+use session::{CancelToken, CommitBoundary, SlotPermit};
 
 use evidence::{
     call_evidence, evidence_tool_error, fit_response_prefix, invalid_evidence_arguments,
@@ -394,11 +394,13 @@ async fn call_tool(
     budget: WireBudget<'_>,
     call: ToolCall,
     commit_boundary: CommitBoundary,
+    cancel: CancelToken,
+    slot_permit: Arc<SlotPermit>,
 ) -> std::result::Result<Value, RpcError> {
     match call {
         ToolCall::Fetch(plan) => call_fetch(ctx, budget, plan).await,
         ToolCall::Extract { input, plan } => {
-            call_extract(ctx, budget.structured, input, plan).await
+            call_extract(ctx, budget.structured, input, plan, cancel, slot_permit).await
         }
         ToolCall::Search(plan) => {
             if plan.read.is_some() && !budget.structured {
@@ -596,7 +598,7 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
 
     // Run blocking Keychain/credential, provider health, CEF binary inspection,
     // page cache accounting, and evidence dir reads off the cooperative dispatcher.
-    let probe_task = tokio::task::spawn_blocking(move || probe_runtime_status(&config));
+    let probe_task = ctx.spawn_blocking_tracked(move || probe_runtime_status(&config));
     let daemon_status = crate::daemon::daemon_status_json(&state_dir).await;
     let probe = probe_task
         .await

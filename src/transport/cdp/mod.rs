@@ -173,6 +173,20 @@ impl CdpRenderer {
 
         let deadline = Instant::now() + timeout;
         let is_page_endpoint = cdp_url.path().starts_with("/devtools/page/");
+        let page_guard = if is_page_endpoint {
+            let lock = page_endpoint_mutex(&cdp_url);
+            let guard = tokio::time::timeout_at(deadline, lock.lock_owned())
+                .await
+                .map_err(|_| {
+                    cdp_err(
+                        TransportErrorKind::Timeout,
+                        format!("CDP render timed out waiting for page endpoint lock for {url}"),
+                    )
+                })?;
+            Some(guard)
+        } else {
+            None
+        };
         let needs_layout = options.reveal.is_explicit() || options.scroll_steps > 0;
         let ws_url = prepare_cdp_ws_url(&cdp_url, needs_layout, is_page_endpoint);
 
@@ -194,9 +208,11 @@ impl CdpRenderer {
 
         // Dropping a render must stop acquisition without dropping the session
         // in the middle of closing an owned target or disposing its context.
+        // For `/devtools/page/<id>`, keep `page_guard` until teardown finishes.
         let owner = self.owners.subscribe();
         let (mut tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
+            let _page_guard = page_guard;
             let outcome = tokio::select! {
                 biased;
                 _ = tx.closed() => None,
@@ -268,6 +284,31 @@ impl CdpRenderer {
         session.teardown().await;
         outcome
     }
+}
+
+/// Returns a per-endpoint async mutex keyed by normalized `(scheme, host, port, path)`
+/// so concurrent renders targeting the same `/devtools/page/<id>` tab strictly serialize
+/// across `CdpSession::execute` and teardown, even across distinct `CdpRenderer` clones.
+fn page_endpoint_mutex(cdp_url: &Url) -> Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{Mutex, OnceLock, Weak};
+    static PAGE_LOCKS: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let key = format!(
+        "{}://{}:{}{}",
+        cdp_url.scheme(),
+        cdp_url.host_str().unwrap_or_default(),
+        cdp_url.port_or_known_default().unwrap_or(0),
+        cdp_url.path()
+    );
+    let map = PAGE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
 /// Validate a loopback `ws://` `/devtools/page/<nonempty-id>` CDP endpoint for passive attach.

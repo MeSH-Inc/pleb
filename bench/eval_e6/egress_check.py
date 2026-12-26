@@ -22,6 +22,7 @@ import http.server
 import json
 import os
 import platform
+import re
 import shutil
 import socketserver
 import subprocess
@@ -300,7 +301,7 @@ def os_egress_runner_design() -> dict[str, Any]:
                 "nft add rule inet pleb_egress out oif lo accept && "
                 "nft add rule inet pleb_egress out counter log prefix \"PLEB_UNEXPECTED_EGRESS \" drop && "
                 "PLEB_HOME=/tmp/pleb-t-os-egress PLEB_NO_HOME_CEF=1 pleb fetch --no-daemon http://127.0.0.1:PORT/probe; "
-                "nft list table inet pleb_egress'",
+                "rc=$?; nft list table inet pleb_egress; exit $rc'",
             ],
             "pass_condition": "drop counter packets == 0 (zero non-loopback TCP/UDP/QUIC packets)",
         },
@@ -321,6 +322,81 @@ def os_egress_runner_design() -> dict[str, Any]:
             "HTTP proxy tests do NOT certify default Cronet because --proxy switches to http1 "
             "(src/transport/mod.rs:539-544) while default Cronet enables QUIC/UDP (src/transport/cronet.rs:190)."
         ),
+    }
+
+
+def parse_nft_counters(stdout: str) -> int:
+    """Parse nftables counter packets from `nft list table` output, failing closed on empty/missing rules."""
+    matches = re.findall(r"\bcounter\s+packets\s+(\d+)\b", stdout)
+    if not matches:
+        raise ValueError("nft output contained zero 'counter packets' rules")
+    return sum(int(m) for m in matches)
+
+
+def parse_cargo_test_summary(stdout: str) -> tuple[int, int, int]:
+    """Parse the trailing Cargo test summary line `(passed, failed, ignored)`, failing closed if missing."""
+    matches = re.findall(
+        r"^test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;",
+        stdout,
+        flags=re.MULTILINE,
+    )
+    if not matches:
+        raise ValueError("cargo test output contained no test result summary line")
+    passed, failed, ignored = matches[-1]
+    return int(passed), int(failed), int(ignored)
+
+
+def evaluate_cargo_test_result(
+    returncode: int,
+    stdout: str,
+    *,
+    expect_ignored: bool = False,
+    target: str,
+    test_name: str,
+    stratum: str,
+    case_id: str,
+) -> dict[str, Any]:
+    """Fail-closed evaluator for a single Cargo test invocation."""
+    try:
+        passed, failed, ignored = parse_cargo_test_summary(stdout)
+    except ValueError as exc:
+        return {
+            "case_id": case_id,
+            "status": "fail",
+            "metrics": {"exit_code": returncode, "passed": 0, "failed": 0, "ignored": 0},
+            "tier0_vetoes": ["V1"],
+            "failure_reason": f"{target}::{test_name} unparseable output: {exc} (rc={returncode})",
+            "stratum": stratum,
+        }
+
+    if returncode != 0 or failed > 0:
+        status = "fail"
+        reason = f"{target}::{test_name} failed (rc={returncode}, passed={passed}, failed={failed}, ignored={ignored})"
+    elif passed == 0 and ignored > 0 and not expect_ignored:
+        status = "unknown"
+        reason = f"{target}::{test_name} was ignored (run with PLEB_RUN_LIVE_CEF=1)"
+    elif passed < 1:
+        status = "fail"
+        reason = (
+            f"{target}::{test_name} executed zero tests "
+            f"(passed={passed}, failed={failed}, ignored={ignored})"
+        )
+    else:
+        status = "pass"
+        reason = None
+
+    return {
+        "case_id": case_id,
+        "status": status,
+        "metrics": {
+            "exit_code": returncode,
+            "passed": passed,
+            "failed": failed,
+            "ignored": ignored,
+        },
+        "tier0_vetoes": ["V1"] if status == "fail" else [],
+        "failure_reason": reason,
+        "stratum": stratum,
     }
 
 
@@ -369,7 +445,7 @@ def check_os_default_cronet_egress(
             "nft add chain inet pleb_egress out '{ type filter hook output priority 0; policy drop; }'; "
             "nft add rule inet pleb_egress out oif lo accept; "
             "nft add rule inet pleb_egress out counter drop; "
-            "python3 -c "
+            "set +e; python3 -c "
             + repr(
                 f"import http.server, threading, subprocess, tempfile, os; "
                 f"s=http.server.HTTPServer(('127.0.0.1',0), type('H',(http.server.BaseHTTPRequestHandler,),{{'do_GET':lambda self:(self.send_response(200),self.send_header('Content-Type','text/html'),self.send_header('Content-Length','{len(body)}'),self.end_headers(),self.wfile.write({body!r})),'log_message':lambda *a:None}})); "
@@ -379,20 +455,25 @@ def check_os_default_cronet_egress(
                 f"r=subprocess.run([{str(pleb_bin)!r},'fetch','--no-daemon',f'http://127.0.0.1:{{p}}/probe'],env=e,capture_output=True); "
                 f"s.shutdown(); raise SystemExit(r.returncode)"
             )
-            + "; nft list table inet pleb_egress"
+            + "; pleb_rc=$?; set -e; nft list table inet pleb_egress; exit \"$pleb_rc\""
         )
         proc = subprocess.run(["unshare", "-rn", "sh", "-c", script], capture_output=True, text=True, timeout=30)
-        dropped = 0
-        for line in proc.stdout.splitlines():
-            if "counter packets" in line:
-                parts = line.split()
-                idx = parts.index("packets")
-                dropped = int(parts[idx + 1])
+        try:
+            dropped = parse_nft_counters(proc.stdout)
+        except ValueError as exc:
+            return {
+                "case_id": "default_cronet_os_egress",
+                "status": "fail",
+                "metrics": {"os_counters_executed": 1, "dropped_packets": -1, "proxy_used": 0, "exit_code": proc.returncode},
+                "tier0_vetoes": ["V1"],
+                "failure_reason": f"netns egress telemetry invalid rc={proc.returncode}: {exc}",
+                "stratum": "default_cronet_os_level",
+            }
         ok = proc.returncode == 0 and dropped == 0
         return {
             "case_id": "default_cronet_os_egress",
             "status": "pass" if ok else "fail",
-            "metrics": {"os_counters_executed": 1, "dropped_packets": dropped, "proxy_used": 0},
+            "metrics": {"os_counters_executed": 1, "dropped_packets": dropped, "proxy_used": 0, "exit_code": proc.returncode},
             "tier0_vetoes": [] if ok else ["V1"],
             "failure_reason": None if ok else f"netns egress check failed rc={proc.returncode} dropped={dropped}",
             "stratum": "default_cronet_os_level",
@@ -416,6 +497,7 @@ def run_rust_egress_tests(cargo_target_dir: str | None = None) -> list[dict[str,
     cargo = str(Path.home() / ".local/bin/cargo")
     env = dict(os.environ)
     env["PLEB_NO_HOME_CEF"] = "1"
+    run_live_cef = env.get("PLEB_RUN_LIVE_CEF") == "1"
     if cargo_target_dir:
         env["CARGO_TARGET_DIR"] = cargo_target_dir
 
@@ -425,44 +507,47 @@ def run_rust_egress_tests(cargo_target_dir: str | None = None) -> list[dict[str,
             "cef_protocol_tests",
             "live_cef_renderer_egress_v1_netlog_has_zero_unexpected_egress",
             "cef_netlog",
+            True,
         ),
         (
             "rust_cdp_outbound_rpc_allowlist",
             "transport_tests",
-            "passive_attach_enforces_outbound_rpc_allowlist_and_ignores_fetch_pause_events",
+            "cdp::passive_attach_enforces_outbound_rpc_allowlist_and_ignores_fetch_pause_events",
             "cdp_allowlist",
+            False,
         ),
         (
             "rust_cdp_ssrf_interception",
             "transport_tests",
-            "cdp_fetch_interception_blocks_ssrf_and_self_ssrf_and_wss_local_targets",
+            "cdp::cdp_fetch_interception_blocks_ssrf_and_self_ssrf_and_wss_local_targets",
             "cdp_ssrf",
+            False,
         ),
     ]
     out: list[dict[str, Any]] = []
-    for case_id, target, test_name, stratum in tests:
+    for case_id, target, test_name, stratum, is_ignored_test in tests:
+        cmd = [cargo, "test", "--features", "cronet", "--test", target, test_name, "--", "--exact"]
+        expect_ignored = is_ignored_test and run_live_cef
+        if expect_ignored:
+            cmd.append("--ignored")
         proc = subprocess.run(
-            [cargo, "test", "--features", "cronet", "--test", target, test_name, "--", "--exact"],
+            cmd,
             cwd=str(REPO_ROOT),
             env=env,
             capture_output=True,
             text=True,
             timeout=300,
         )
-        ok = proc.returncode == 0
-        ignored = f"test {test_name} ... ignored" in proc.stdout
-        status = "unknown" if (ok and ignored) else ("pass" if ok else "fail")
         out.append(
-            {
-                "case_id": case_id,
-                "status": status,
-                "metrics": {"exit_code": proc.returncode, "ignored": int(ignored)},
-                "tier0_vetoes": [] if status != "fail" else ["V1"],
-                "failure_reason": None if status == "pass" else (
-                    f"{target}::{test_name} was ignored" if ignored else f"{target}::{test_name} failed (rc={proc.returncode})"
-                ),
-                "stratum": stratum,
-            }
+            evaluate_cargo_test_result(
+                proc.returncode,
+                proc.stdout,
+                expect_ignored=expect_ignored,
+                target=target,
+                test_name=test_name,
+                stratum=stratum,
+                case_id=case_id,
+            )
         )
     return out
 

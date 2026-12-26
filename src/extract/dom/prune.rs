@@ -280,7 +280,7 @@ fn is_chrome_header(node: NodeRef<'_>, landmarks: &mut HashMap<NodeId, Option<bo
             Node::Element(e)
                 if e.name() == "nav" || (e.name() == "form" && has_role_token(e, &["search"])) =>
             {
-                return true
+                return true;
             }
             Node::Element(e) if e.name() == "a" && e.attr("href").is_some() => links += 1,
             Node::Text(t) => prose += t.trim().len(),
@@ -614,7 +614,7 @@ fn counter_pair(node: NodeRef<'_>) -> Option<NodeId> {
                     ) || e.attr("tabindex").is_some()
                         || has_role_token(e, &["button", "link", "checkbox", "switch"]) =>
                 {
-                    return None
+                    return None;
                 }
                 Node::Text(t) => {
                     if value.len() + t.len() > 64 {
@@ -2461,12 +2461,28 @@ fn has_separable_prose_sibling(
     mut node: NodeRef<'_>,
     metrics: &HashMap<NodeId, NodeMetrics>,
     min_links: usize,
+    memo: &mut HashMap<(NodeId, usize), bool>,
 ) -> bool {
+    let mut chain = Vec::new();
     let branch = loop {
+        if let Some(&cached) = memo.get(&(node.id(), min_links)) {
+            for id in chain {
+                memo.insert((id, min_links), cached);
+            }
+            return cached;
+        }
         let Some(el) = node.value().as_element() else {
+            memo.insert((node.id(), min_links), false);
+            for id in chain {
+                memo.insert((id, min_links), false);
+            }
             return false;
         };
         if !matches!(el.name(), "div" | "section") || is_link_chrome(el, true) {
+            memo.insert((node.id(), min_links), false);
+            for id in chain {
+                memo.insert((id, min_links), false);
+            }
             return false;
         }
         let mut child_els = node.child_elements().filter(|child| {
@@ -2475,12 +2491,17 @@ fn has_separable_prose_sibling(
                 .is_some_and(|m| m.prose_bytes > 0 || m.link_count > 0)
         });
         let Some(first) = child_els.next() else {
+            memo.insert((node.id(), min_links), false);
+            for id in chain {
+                memo.insert((id, min_links), false);
+            }
             return false;
         };
         if child_els.next().is_none() {
             let parent_bytes = metrics.get(&node.id()).map_or(0, |m| m.prose_bytes);
             let first_bytes = metrics.get(&first.id()).map_or(0, |m| m.prose_bytes);
             if parent_bytes == first_bytes {
+                chain.push(node.id());
                 node = first;
                 continue;
             }
@@ -2488,6 +2509,7 @@ fn has_separable_prose_sibling(
         break node;
     };
 
+    let mut valid = true;
     let mut has_prose_sibling = false;
     let mut has_prunable_link_child = false;
     let mut child_prose_sum = 0usize;
@@ -2500,7 +2522,8 @@ fn has_separable_prose_sibling(
             continue;
         }
         let Some(child_el) = child.value().as_element() else {
-            return false;
+            valid = false;
+            break;
         };
         if cm.link_count == 0 {
             if !is_link_chrome(child_el, true) && cm.prose_bytes >= NON_LINK_SIBLING_MIN_BYTES {
@@ -2512,14 +2535,22 @@ fn has_separable_prose_sibling(
         {
             has_prunable_link_child = true;
         } else {
-            return false;
+            valid = false;
+            break;
         }
     }
-    let branch_prose = metrics.get(&branch.id()).map_or(0, |m| m.prose_bytes);
-    if branch_prose.saturating_sub(child_prose_sum) >= NON_LINK_SIBLING_MIN_BYTES {
-        has_prose_sibling = true;
+    if valid {
+        let branch_prose = metrics.get(&branch.id()).map_or(0, |m| m.prose_bytes);
+        if branch_prose.saturating_sub(child_prose_sum) >= NON_LINK_SIBLING_MIN_BYTES {
+            has_prose_sibling = true;
+        }
     }
-    has_prose_sibling && has_prunable_link_child
+    let result = valid && has_prose_sibling && has_prunable_link_child;
+    memo.insert((branch.id(), min_links), result);
+    for id in chain {
+        memo.insert((id, min_links), result);
+    }
+    result
 }
 
 fn collect_link_density_prune_ids(
@@ -2581,6 +2612,7 @@ fn collect_link_density_prune_ids(
             layouts.extend(menu.ancestors().map(|n| n.id()));
             menu.id()
         });
+    let mut separable_memo: HashMap<(NodeId, usize), bool> = HashMap::new();
     let mut stack = vec![(root, false, false, false)];
     while let Some((node, in_protected, in_header, in_content)) = stack.pop() {
         let Node::Element(el) = node.value() else {
@@ -2651,7 +2683,12 @@ fn collect_link_density_prune_ids(
                 if is_generic_link_dense(m, min_links, is_side_menu)
                     && (in_header
                         || is_side_menu
-                        || !has_separable_prose_sibling(node, metrics, min_links))
+                        || !has_separable_prose_sibling(
+                            node,
+                            metrics,
+                            min_links,
+                            &mut separable_memo,
+                        ))
                 {
                     out.push(node.id());
                     continue;
@@ -3297,4 +3334,86 @@ fn subtree_has_memo(
         }
     }
     memo.get(&root.id()).copied().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::html_tree::Html;
+    use std::time::Instant;
+
+    fn build_nested_wrapper_doc(wrappers: usize) -> Html {
+        let mut doc = Html::parse_document("<!doctype html><html><body></body></html>");
+        let body_id = doc
+            .elements()
+            .find(|(_, el)| el.name() == "body")
+            .unwrap()
+            .0
+            .id();
+        let mut parent_id = body_id;
+        for _ in 0..wrappers {
+            parent_id = doc
+                .tree
+                .get_mut(parent_id)
+                .unwrap()
+                .append(Node::Element(Element::new("div", Vec::new())));
+        }
+        let p_id = doc
+            .tree
+            .get_mut(parent_id)
+            .unwrap()
+            .append(Node::Element(Element::new("p", Vec::new())));
+        doc.tree.get_mut(p_id).unwrap().append(Node::Text(Text {
+            text: "Substantial non-link metadata prose exceeding thirty two bytes easily.".into(),
+        }));
+        let links_div = doc
+            .tree
+            .get_mut(parent_id)
+            .unwrap()
+            .append(Node::Element(Element::new("div", Vec::new())));
+        for idx in 0..20 {
+            let a_id = doc
+                .tree
+                .get_mut(links_div)
+                .unwrap()
+                .append(Node::Element(Element::new("a", Vec::new())));
+            doc.tree.get_mut(a_id).unwrap().append(Node::Text(Text {
+                text: format!("L{idx}"),
+            }));
+        }
+        doc
+    }
+
+    #[test]
+    fn collect_link_density_prune_ids_is_linear_on_deep_wrapper_chain() {
+        let small = build_nested_wrapper_doc(500);
+        let (small_metrics, _) = collect_doc_metrics(&small);
+        let mut small_out = Vec::new();
+        let t_small = Instant::now();
+        collect_link_density_prune_ids(small.root_element(), &small_metrics, &mut small_out);
+        let small_elapsed = t_small.elapsed();
+
+        let large = build_nested_wrapper_doc(2_000);
+        let (large_metrics, _) = collect_doc_metrics(&large);
+        let mut large_out = Vec::new();
+        let t_large = Instant::now();
+        collect_link_density_prune_ids(large.root_element(), &large_metrics, &mut large_out);
+        let large_elapsed = t_large.elapsed();
+
+        // Only the inner link-dense container should be pruned; the prose sibling survives.
+        assert_eq!(large_out.len(), 1, "expected only link-dense child pruned");
+        assert!(
+            large_elapsed.as_millis() < 50,
+            "2,000 nested wrappers took {:?} (expected < 50ms)",
+            large_elapsed
+        );
+        // Guard against quadratic blowup even on fast machines.
+        let floor_us = small_elapsed.as_micros().max(250);
+        assert!(
+            large_elapsed.as_micros() <= floor_us * 12,
+            "non-linear scaling detected: N=500 took {:?}, N=2000 took {:?}",
+            small_elapsed,
+            large_elapsed
+        );
+    }
 }

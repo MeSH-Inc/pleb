@@ -5168,6 +5168,7 @@ mod tests {
                 final_url: url.to_string(),
                 status_code: 200,
                 capture_meta: Default::default(),
+                diagnostic_headers: Default::default(),
             },
             None,
             false,
@@ -6509,5 +6510,69 @@ mod tests {
             fetch_error_advice(&login, false, Surface::CliFetch),
             recovery_hint("blocked")
         );
+    }
+
+    #[tokio::test]
+    async fn http_406_markdown_negotiation_challenge_exits_2_without_retry() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = "<!doctype html><html><head><title>Just a moment...</title></head><body><div id=\"cf-wrapper\">Checking your browser before accessing example.com.</div></body></html>";
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 406 Not Acceptable\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        static SEQ: AtomicUsize = AtomicUsize::new(9200);
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let err = fetch_document(
+            &ctx,
+            &format!("http://{addr}/article"),
+            &FetchOptions {
+                render: RenderMode::Cronet,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("HTTP 406 challenge body must abort with FetchError::Challenge");
+        assert_eq!(err.exit_code(), 2, "expected exit code 2, got {err:?}");
+        assert!(matches!(err, FetchError::Challenge { status: 406, .. }));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "HTTP 406 challenge must not retry without Accept: text/markdown"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

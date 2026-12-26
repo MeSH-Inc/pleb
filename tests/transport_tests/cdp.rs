@@ -2993,3 +2993,205 @@ async fn mcp_cancellation_closes_the_owned_cdp_target_even_on_immediate_eof() {
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].params["targetId"], "tgt-1");
 }
+
+#[tokio::test]
+async fn cdp_page_endpoint_serializes_concurrent_renders_without_interleaving() {
+    use std::sync::atomic::AtomicUsize;
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let active_bg = Arc::clone(&active);
+    let max_active_bg = Arc::clone(&max_active);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let active_c = Arc::clone(&active_bg);
+            let max_c = Arc::clone(&max_active_bg);
+            tokio::spawn(async move {
+                let Ok(mut ws) = accept_server_with_headers(stream, |_, _| Ok(())).await else {
+                    return;
+                };
+                let mut cur_url = String::new();
+                let mut entered = false;
+                while let Ok(Some(msg)) = ws.recv().await {
+                    let Message::Text(text) = msg else {
+                        if matches!(msg, Message::Close) {
+                            let _ = ws.send(Message::Close).await;
+                            break;
+                        }
+                        continue;
+                    };
+                    let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
+                        continue;
+                    };
+                    let id = val["id"].as_i64().unwrap_or(0);
+                    let method = val["method"].as_str().unwrap_or("");
+                    match method {
+                        "Page.enable" | "Network.enable" | "Kitesurf.setLayoutMode" => {
+                            let _ = ws
+                                .send(Message::Text(json!({"id": id, "result": {}}).to_string()))
+                                .await;
+                        }
+                        "Page.getFrameTree" => {
+                            entered = true;
+                            let prev = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_c.fetch_max(prev, Ordering::SeqCst);
+                            let _ = ws
+                                .send(Message::Text(
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "frameTree": {
+                                                "frame": {"id": "main", "url": "about:blank"}
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                        }
+                        "Page.navigate" => {
+                            cur_url = val["params"]["url"].as_str().unwrap_or("").to_string();
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            let _ = ws
+                                .send(Message::Text(
+                                    json!({
+                                        "method": "Network.responseReceived",
+                                        "params": {
+                                            "requestId": "req-1",
+                                            "frameId": "main",
+                                            "type": "Document",
+                                            "response": {
+                                                "url": cur_url,
+                                                "status": 200,
+                                                "mimeType": "text/html",
+                                                "headers": {"content-type": "text/html"}
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                            let _ = ws
+                                .send(Message::Text(
+                                    json!({
+                                        "method": "Page.frameNavigated",
+                                        "params": {"frame": {"id": "main", "url": cur_url}}
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                            let _ = ws
+                                .send(Message::Text(
+                                    json!({"id": id, "result": {"frameId": "main"}}).to_string(),
+                                ))
+                                .await;
+                            let _ = ws
+                                .send(Message::Text(
+                                    json!({"method": "Page.loadEventFired", "params": {}})
+                                        .to_string(),
+                                ))
+                                .await;
+                        }
+                        "DOM.getDocument" => {
+                            let _ = ws
+                                .send(Message::Text(
+                                    json!({"id": id, "result": {"root": {"nodeId": 7}}})
+                                        .to_string(),
+                                ))
+                                .await;
+                        }
+                        "DOM.getOuterHTML" => {
+                            let label = if cur_url.contains("page-a") {
+                                "Page-A-Body"
+                            } else {
+                                "Page-B-Body"
+                            };
+                            let _ = ws
+                                .send(Message::Text(
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "outerHTML": format!("<html><body><h1>{label}</h1></body></html>")
+                                        }
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                        }
+                        "Runtime.evaluate" => {
+                            let expr = val["params"]["expression"].as_str().unwrap_or("");
+                            let value = if expr.contains("outerHTML") {
+                                let label = if cur_url.contains("page-a") {
+                                    "Page-A-Body"
+                                } else {
+                                    "Page-B-Body"
+                                };
+                                json!(format!("<html><body><h1>{label}</h1></body></html>"))
+                            } else if expr.contains("readyState") {
+                                json!("complete")
+                            } else if expr.contains("location.href") {
+                                json!(cur_url)
+                            } else {
+                                json!(true)
+                            };
+                            let _ = ws
+                                .send(Message::Text(
+                                    json!({
+                                        "id": id,
+                                        "result": {"result": {"type": "string", "value": value}}
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                        }
+                        _ => {
+                            let _ = ws
+                                .send(Message::Text(json!({"id": id, "result": {}}).to_string()))
+                                .await;
+                        }
+                    }
+                }
+                if entered {
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+
+    let dir = TempStateDir::new();
+    let renderer = CdpRenderer::new(
+        format!("ws://127.0.0.1:{port}/devtools/page/1"),
+        dir.path().to_path_buf(),
+        None,
+    );
+    let opts = CdpRenderOptions {
+        allow_local_targets: true,
+        ..Default::default()
+    };
+    let r1 = renderer.clone();
+    let r2 = renderer.clone();
+    let o1 = opts.clone();
+    let o2 = opts.clone();
+    let (res1, res2) = tokio::join!(
+        r1.render("http://127.0.0.1:9/page-a", &o1, Duration::from_secs(5)),
+        r2.render("http://127.0.0.1:9/page-b", &o2, Duration::from_secs(5)),
+    );
+    let res1 = res1.unwrap();
+    let res2 = res2.unwrap();
+    assert_eq!(
+        max_active.load(Ordering::SeqCst),
+        1,
+        "/devtools/page/1 renders must execute strictly serially"
+    );
+    assert!(res1.html.contains("Page-A-Body") && !res1.html.contains("Page-B-Body"));
+    assert!(res2.html.contains("Page-B-Body") && !res2.html.contains("Page-A-Body"));
+    assert!(res1.final_url.contains("page-a"));
+    assert!(res2.final_url.contains("page-b"));
+    server.abort();
+}

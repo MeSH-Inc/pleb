@@ -28,7 +28,7 @@ const MAX_RENDER_HEADER_LINE_BYTES: usize = 64 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 64 * 1024;
 const MAX_HTML_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DIRECT_SLOT_LEASES: usize = 16;
-const CEF_SLOT_LOCK_NAME: &str = ".pleb-cef-slot.lock";
+pub(crate) const CEF_SLOT_LOCK_NAME: &str = ".pleb-cef-slot.lock";
 
 /// Clamps a requested CEF HTTP/code disk-cache ceiling to safe positive bounds
 /// (`1 MiB..=512 MiB`, matching `cef/protocol.h` so `0` can never disable capping).
@@ -179,6 +179,7 @@ pub struct CefRenderResult {
     pub final_url: String,
     pub status_code: u16,
     pub capture_meta: BrowserCaptureMetadata,
+    pub diagnostic_headers: crate::transport::DiagnosticHeaders,
 }
 
 #[derive(Serialize)]
@@ -237,6 +238,8 @@ struct RendererResponseHeader {
     error_kind: Option<crate::transport::TransportErrorKind>,
     #[serde(default)]
     renderer_terminated: bool,
+    #[serde(default)]
+    diagnostic_headers: crate::transport::DiagnosticHeaders,
 }
 
 struct DaemonProcess {
@@ -485,10 +488,32 @@ impl CefRenderer {
         }
         match self.daemon.try_lock() {
             Ok(mut guard) => match guard.as_mut() {
-                Some(proc) => matches!(proc.child.try_wait(), Ok(None)),
+                Some(proc) => {
+                    if matches!(proc.child.try_wait(), Ok(None)) {
+                        true
+                    } else {
+                        *guard = None;
+                        false
+                    }
+                }
                 None => false,
             },
             Err(_) => true,
+        }
+    }
+
+    /// Shuts down and reaps any in-process direct `pleb-renderer` child so
+    /// subsequent `execve` calls cannot orphan or leave zombie children.
+    pub async fn shutdown_direct(&self) {
+        if self.disabled {
+            return;
+        }
+        let proc = {
+            let mut guard = self.daemon.lock().await;
+            guard.take()
+        };
+        if let Some(proc) = proc {
+            let _ = tokio::task::spawn_blocking(move || shutdown_daemon_process(proc)).await;
         }
     }
 
@@ -607,6 +632,7 @@ impl CefRenderer {
                     .and_then(|c| c.try_wait().ok().flatten())
                     .is_some();
                 if child_exited {
+                    kill_guard.child.take();
                     drop(kill_guard);
                 } else {
                     let child = kill_guard.child.take().expect("child still owned");
@@ -1174,7 +1200,51 @@ fn perform_render(
         final_url,
         status_code: header.status_code,
         capture_meta,
+        diagnostic_headers: sanitize_cef_diagnostic_headers(header.diagnostic_headers),
     }))
+}
+
+fn sanitize_cef_diagnostic_headers(
+    raw: crate::transport::DiagnosticHeaders,
+) -> crate::transport::DiagnosticHeaders {
+    let mut out = crate::transport::DiagnosticHeaders::default();
+    if let Some(v) = raw.server.as_deref() {
+        out.capture_header("server", v);
+    }
+    if let Some(v) = raw.cf_mitigated.as_deref() {
+        out.capture_header("cf-mitigated", v);
+    }
+    if let Some(v) = raw.cf_ray.as_deref() {
+        out.capture_header("cf-ray", v);
+    }
+    if let Some(v) = raw.retry_after.as_deref() {
+        out.capture_header("retry-after", v);
+    }
+    if let Some(v) = raw.www_authenticate.as_deref() {
+        out.capture_header("www-authenticate", v);
+    }
+    if let Some(v) = raw.waf_action.as_deref() {
+        if v.len() >= 8 && v[..8].eq_ignore_ascii_case("aws-waf:") {
+            out.capture_header("x-amzn-waf-action", &v[8..]);
+        } else if v.eq_ignore_ascii_case("datadome") {
+            out.capture_header("x-datadome", "1");
+        } else if v.eq_ignore_ascii_case("sucuri") {
+            out.capture_header("x-sucuri-id", "1");
+        } else if v.eq_ignore_ascii_case("imperva") {
+            out.capture_header("x-iinfo", "1");
+        } else {
+            let cleaned: String = v.trim().chars().filter(|c| !c.is_control()).collect();
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() {
+                let mut end = trimmed.len().min(128);
+                while !trimmed.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.waf_action = Some(trimmed[..end].to_string());
+            }
+        }
+    }
+    out
 }
 
 struct RendererStderr {

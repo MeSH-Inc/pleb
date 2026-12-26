@@ -20,6 +20,7 @@ pub const MAX_DIGEST_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DIGEST_META_BYTES: usize = 256 * 1024;
 pub const MAX_SEARCH_REQUEST_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_SEARCH_HEADER_COUNT: usize = 16;
+pub const DEFAULT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct DigestBufferMetadata {
@@ -191,6 +192,20 @@ impl DaemonRequest {
             } => {
                 *expected_build_id = build_id;
             }
+        }
+    }
+
+    pub(crate) fn is_idempotent(&self) -> bool {
+        match self {
+            Self::SearchHttp { method, .. } => {
+                method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+            }
+            Self::Ping
+            | Self::Shutdown { .. }
+            | Self::HttpGet { .. }
+            | Self::CefRender { .. }
+            | Self::DigestLookup { .. }
+            | Self::DigestStore { .. } => true,
         }
     }
 }
@@ -588,6 +603,26 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     body: &[u8],
 ) -> Result<()> {
     write_frame_slices(writer, header, &[body]).await
+}
+
+pub async fn write_frame_slices_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    header: &DaemonResponseHeader,
+    slices: &[&[u8]],
+    timeout: std::time::Duration,
+) -> Result<()> {
+    tokio::time::timeout(timeout, write_frame_slices(writer, header, slices))
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out writing daemon response after {:?}", timeout))?
+}
+
+pub async fn write_frame_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    header: &DaemonResponseHeader,
+    body: &[u8],
+    timeout: std::time::Duration,
+) -> Result<()> {
+    write_frame_slices_with_timeout(writer, header, &[body], timeout).await
 }
 
 pub async fn read_frame<R: AsyncBufRead + Unpin>(

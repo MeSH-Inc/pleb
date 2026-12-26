@@ -26,10 +26,11 @@ async fn record_stats_async(ctx: &RuntimeContext, event: crate::stats::StatsEven
     }
     let state_dir = ctx.config.state_dir.clone();
     let ts = now_unix_secs();
-    let _ = tokio::task::spawn_blocking(move || {
-        crate::stats::record_event_at(&state_dir, event, ts);
-    })
-    .await;
+    let _ = ctx
+        .spawn_blocking_tracked(move || {
+            crate::stats::record_event_at(&state_dir, event, ts);
+        })
+        .await;
 }
 
 async fn record_search_failure_async(
@@ -48,7 +49,9 @@ async fn record_search_failure_async(
         timing_ms,
     );
     let state_dir = ctx.config.state_dir.clone();
-    let _ = tokio::task::spawn_blocking(move || pending.record(&state_dir)).await;
+    let _ = ctx
+        .spawn_blocking_tracked(move || pending.record(&state_dir))
+        .await;
 }
 
 pub use crate::policy::result_matches_site;
@@ -77,8 +80,9 @@ use providers::{
     execute_json_provider, search_ddg, ProviderFailure, ProviderSuccess, SearchHttpTransport,
 };
 use state::{
-    is_cooldown_active, key_fingerprint, record_outcome, reserve_dispatch, reserve_explicit,
-    reserve_federated, DispatchDecision, DispatchOutcome, RefreshOutcome, SkippedProvider,
+    is_cooldown_active, key_fingerprint, now_epoch_ms, now_epoch_secs,
+    record_outcome_with_seq_sync, reserve_dispatch_with_seq_sync, reserve_explicit_sync,
+    reserve_federated_sync, DispatchDecision, DispatchOutcome, RefreshOutcome, SkippedProvider,
 };
 
 const BRAVE_SEARCH_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
@@ -1437,21 +1441,22 @@ pub async fn search_with_endpoints(
     let explicit_provider = options.provider.concrete();
     let capture_hist = ctx.history_recording_allowed();
     let state_dir = ctx.config.state_dir.clone();
-    let (resolved, explicit_cred, hist_ticket) = tokio::task::spawn_blocking(move || {
-        let hist_ticket = if capture_hist {
-            crate::history::capture_history_ticket(&state_dir)
-        } else {
-            crate::history::HistoryTicket::DISABLED
-        };
-        let resolved = cached_credentials(&state_dir);
-        let explicit_cred = explicit_provider.map(|concrete| {
-            let shared = resolved.as_ref().ok().map(Arc::as_ref);
-            resolve_explicit_credential_pair(&state_dir, concrete, shared)
-        });
-        (resolved, explicit_cred, hist_ticket)
-    })
-    .await
-    .context("search credential resolution task failed")?;
+    let (resolved, explicit_cred, hist_ticket) = ctx
+        .spawn_blocking_tracked(move || {
+            let hist_ticket = if capture_hist {
+                crate::history::capture_history_ticket(&state_dir)
+            } else {
+                crate::history::HistoryTicket::DISABLED
+            };
+            let resolved = cached_credentials(&state_dir);
+            let explicit_cred = explicit_provider.map(|concrete| {
+                let shared = resolved.as_ref().ok().map(Arc::as_ref);
+                resolve_explicit_credential_pair(&state_dir, concrete, shared)
+            });
+            (resolved, explicit_cred, hist_ticket)
+        })
+        .await
+        .context("search credential resolution task failed")?;
     let shared: Option<Arc<SearchCredentials>> = match options.provider {
         SearchProvider::Auto | SearchProvider::Federated => Some(resolved?),
         // An explicit provider only needs its own key; a broken unrelated one must not fail it.
@@ -1490,7 +1495,16 @@ pub async fn search_with_endpoints(
 
     if let Some(ref key) = cache_key {
         let now_secs = now_unix_secs();
-        if let Some(mut hit) = cache::lookup_cached_search(&ctx.config.state_dir, key, now_secs) {
+        let state_dir_c = ctx.config.state_dir.clone();
+        let key_c = key.clone();
+        if let Some(mut hit) = ctx
+            .spawn_blocking_tracked(move || {
+                cache::lookup_cached_search(&state_dir_c, &key_c, now_secs)
+            })
+            .await
+            .ok()
+            .flatten()
+        {
             hit.timing_ms = start.elapsed().as_millis() as u64;
             record_stats_async(
                 ctx,
@@ -1694,12 +1708,19 @@ pub async fn search_with_endpoints(
     response.collapsed_duplicates = collapsed;
     response.timing_ms = start.elapsed().as_millis() as u64;
     if let Some(ref key) = cache_key {
-        cache::store_cached_search(
-            &ctx.config.state_dir,
-            key,
-            &response,
-            cache::DEFAULT_SEARCH_CACHE_TTL_SECS,
-        );
+        let state_dir_c = ctx.config.state_dir.clone();
+        let key_c = key.clone();
+        let resp_c = response.clone();
+        let _ = ctx
+            .spawn_blocking_tracked(move || {
+                cache::store_cached_search(
+                    &state_dir_c,
+                    &key_c,
+                    &resp_c,
+                    cache::DEFAULT_SEARCH_CACHE_TTL_SECS,
+                );
+            })
+            .await;
     }
     record_stats_async(
         ctx,
@@ -1892,6 +1913,7 @@ fn snippets_normalize_whitespace_and_bound_unicode() {
 struct SettledCall {
     provider: ConcreteProvider,
     fingerprint: Option<String>,
+    reservation_seq: u64,
     sub_limit: usize,
     cost: u64,
     paced_ms: u64,
@@ -1907,6 +1929,7 @@ async fn settle_provider_call(
     let SettledCall {
         provider,
         fingerprint,
+        reservation_seq,
         sub_limit,
         cost,
         paced_ms,
@@ -1914,16 +1937,22 @@ async fn settle_provider_call(
     } = call;
     match result {
         Ok(observed_budget) => {
-            record_outcome(
-                &ctx.config.state_dir,
-                provider,
-                fingerprint,
-                DispatchOutcome::Success {
-                    cost,
-                    observed: observed_budget,
-                },
-            )
-            .await?;
+            let dir = ctx.config.state_dir.clone();
+            ctx.spawn_blocking_tracked(move || {
+                record_outcome_with_seq_sync(
+                    &dir,
+                    provider,
+                    fingerprint.as_deref(),
+                    Some(reservation_seq),
+                    DispatchOutcome::Success {
+                        cost,
+                        observed: observed_budget,
+                    },
+                    now_epoch_secs(),
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))??;
             record_stats_async(
                 ctx,
                 crate::stats::StatsEvent::SearchProvider {
@@ -1950,16 +1979,24 @@ async fn settle_provider_call(
             Ok(())
         }
         Err(failure) => {
-            let _ = record_outcome(
-                &ctx.config.state_dir,
-                provider,
-                fingerprint,
-                DispatchOutcome::Failure {
-                    status: failure.status,
-                    cooldown_secs: failure.cooldown_secs,
-                },
-            )
-            .await;
+            let dir = ctx.config.state_dir.clone();
+            let status = failure.status;
+            let cooldown_secs = failure.cooldown_secs;
+            let _ = ctx
+                .spawn_blocking_tracked(move || {
+                    record_outcome_with_seq_sync(
+                        &dir,
+                        provider,
+                        fingerprint.as_deref(),
+                        Some(reservation_seq),
+                        DispatchOutcome::Failure {
+                            status,
+                            cooldown_secs,
+                        },
+                        now_epoch_secs(),
+                    )
+                })
+                .await;
             record_search_provider_failure(ctx, provider, failure.status, paced_ms, timing_ms)
                 .await;
             attempt_log.push(crate::history::SearchAttemptRecord {
@@ -1990,7 +2027,15 @@ async fn search_explicit(
 ) -> Result<SearchResponse> {
     let (cred_opt, fp_opt) = cred_pair;
 
-    reserve_explicit(&ctx.config.state_dir, provider, fp_opt.clone()).await?;
+    let reservation_seq = {
+        let dir = ctx.config.state_dir.clone();
+        let fp_c = fp_opt.clone();
+        ctx.spawn_blocking_tracked(move || {
+            reserve_explicit_sync(&dir, provider, fp_c.as_deref(), now_epoch_ms())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))??
+    };
     let cost = budget::estimated_cost(provider, count, options);
 
     let call_start = Instant::now();
@@ -2008,6 +2053,7 @@ async fn search_explicit(
     let call = SettledCall {
         provider,
         fingerprint: fp_opt,
+        reservation_seq,
         sub_limit: count,
         cost,
         paced_ms: 0,
@@ -2134,14 +2180,24 @@ async fn search_auto(
             break;
         }
 
-        let decision = reserve_dispatch(
-            &ctx.config.state_dir,
-            remaining,
-            conserve.clone(),
-            fingerprints.clone(),
-            timeout_ms,
-        )
-        .await?;
+        let (decision, reservation_seq) = {
+            let dir = ctx.config.state_dir.clone();
+            let conserve_c = conserve.clone();
+            let fps_c = fingerprints.clone();
+            ctx.spawn_blocking_tracked(move || {
+                reserve_dispatch_with_seq_sync(
+                    &dir,
+                    &remaining,
+                    &conserve_c,
+                    &fps_c,
+                    now_epoch_ms(),
+                    timeout_ms,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))??
+        };
+        let reservation_seq = reservation_seq.unwrap_or(0);
 
         let (provider, wait_ms, skipped) = match decision {
             DispatchDecision::Selected {
@@ -2185,6 +2241,7 @@ async fn search_auto(
         let call = SettledCall {
             provider,
             fingerprint: fp,
+            reservation_seq,
             sub_limit: count,
             cost,
             paced_ms: wait_ms,
@@ -2305,14 +2362,15 @@ async fn search_federated(
         conserve,
     } = evaluate_budget_plan(ctx, &all_configured, fingerprints, sub_limit, options);
 
-    let reservation = reserve_federated(
-        &ctx.config.state_dir,
-        ranked,
-        conserve,
-        fingerprints.clone(),
-        timeout_ms,
-    )
-    .await?;
+    let reservation = {
+        let dir = ctx.config.state_dir.clone();
+        let fps_c = fingerprints.clone();
+        ctx.spawn_blocking_tracked(move || {
+            reserve_federated_sync(&dir, &ranked, &conserve, &fps_c, now_epoch_ms(), timeout_ms)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))??
+    };
 
     let mut attempts: Vec<ProviderAttempt> = budget_skips
         .into_iter()
@@ -2339,7 +2397,7 @@ async fn search_federated(
     let max_paced_ms = reservation
         .selected
         .iter()
-        .map(|(_, _, wait_ms)| *wait_ms)
+        .map(|(_, _, wait_ms, _)| *wait_ms)
         .max()
         .unwrap_or(0);
     let mut successes: Vec<(usize, ConcreteProvider, Vec<SearchResult>)> = Vec::new();
@@ -2347,7 +2405,7 @@ async fn search_federated(
 
     if reservation.selected.len() == 1 && reservation.selected[0].1 == ConcreteProvider::DuckDuckGo
     {
-        let (slot, provider, _wait_ms) = reservation.selected[0];
+        let (slot, provider, _wait_ms, reservation_seq) = reservation.selected[0];
         let effective_query = build_filtered_query(
             raw_query,
             options.site.as_deref(),
@@ -2367,6 +2425,7 @@ async fn search_federated(
         let call = SettledCall {
             provider,
             fingerprint: None,
+            reservation_seq,
             sub_limit,
             cost: 0,
             paced_ms: 0,
@@ -2393,6 +2452,7 @@ async fn search_federated(
             slot: usize,
             provider: ConcreteProvider,
             wait_ms: u64,
+            reservation_seq: u64,
             call_ms: u64,
             res: Result<ProviderSuccess, ProviderFailure>,
         }
@@ -2400,7 +2460,7 @@ async fn search_federated(
         let mut join_set: JoinSet<FederatedCallResult> = JoinSet::new();
 
         let reservation_selected = reservation.selected;
-        for &(slot, provider, wait_ms) in &reservation_selected {
+        for &(slot, provider, wait_ms, reservation_seq) in &reservation_selected {
             let transport = transport.clone();
             let timeout = ctx.config.timeout.min(provider_hop_timeout(provider));
             let secret = creds
@@ -2425,6 +2485,7 @@ async fn search_federated(
                     slot,
                     provider,
                     wait_ms,
+                    reservation_seq,
                     call_ms,
                     res,
                 }
@@ -2434,7 +2495,7 @@ async fn search_federated(
         // Once one provider has answered, the rest get FEDERATED_GRACE to join the fusion;
         // a slow provider must not hold back an answer the others already gave.
         let mut pending: Vec<ConcreteProvider> = Vec::new();
-        for (_, provider, _) in &reservation_selected {
+        for (_, provider, _, _) in &reservation_selected {
             pending.push(*provider);
         }
         let mut grace_deadline: Option<tokio::time::Instant> = None;
@@ -2458,6 +2519,7 @@ async fn search_federated(
                 slot,
                 provider,
                 wait_ms,
+                reservation_seq,
                 call_ms,
                 res,
             } = match joined {
@@ -2473,6 +2535,7 @@ async fn search_federated(
             let call = SettledCall {
                 provider,
                 fingerprint: fp,
+                reservation_seq,
                 sub_limit,
                 cost,
                 paced_ms: wait_ms,
@@ -3215,10 +3278,11 @@ impl<'a> BudgetRefresh<'a> {
         let dir = ctx.config.state_dir.clone();
         let (provider, key, started_ms) = (job.provider, job.key.to_string(), self.started_ms);
         let now = state::now_epoch_secs();
-        let _ = tokio::task::spawn_blocking(move || {
-            state::record_budget_refresh_sync(&dir, provider, &key, started_ms, outcome, now)
-        })
-        .await;
+        let _ = ctx
+            .spawn_blocking_tracked(move || {
+                state::record_budget_refresh_sync(&dir, provider, &key, started_ms, outcome, now)
+            })
+            .await;
     }
 }
 

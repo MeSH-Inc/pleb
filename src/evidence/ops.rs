@@ -286,12 +286,13 @@ pub async fn capture_public_snapshot_with_acquired(
     .await
 }
 
-type CapturePreflight<'a> = &'a (dyn Fn(&SnapshotRecord) -> Result<(), EvidenceError> + Sync);
+type CapturePreflight =
+    std::sync::Arc<dyn Fn(&SnapshotRecord) -> Result<(), EvidenceError> + Send + Sync + 'static>;
 
-enum CaptureAuthority<'a> {
+enum CaptureAuthority {
     Local(McpAccess),
     LocalExisting,
-    Mcp(CapturePreflight<'a>),
+    Mcp(CapturePreflight),
 }
 
 pub(crate) async fn capture_mcp_snapshot(
@@ -300,7 +301,7 @@ pub(crate) async fn capture_mcp_snapshot(
     url: &str,
     expected_sha256: Option<Sha256Digest>,
     max_collection_bytes: Option<u64>,
-    preflight: CapturePreflight<'_>,
+    preflight: CapturePreflight,
 ) -> Result<CaptureOutput, EvidenceError> {
     let start = std::time::Instant::now();
     let hist_ticket = ctx.capture_history_ticket_async().await;
@@ -376,7 +377,7 @@ async fn capture_public_snapshot_checked(
     url: &str,
     expected_sha256: Option<Sha256Digest>,
     max_collection_bytes: Option<u64>,
-    authority: CaptureAuthority<'_>,
+    authority: CaptureAuthority,
 ) -> Result<
     (
         CaptureOutput,
@@ -385,28 +386,38 @@ async fn capture_public_snapshot_checked(
     ),
     EvidenceError,
 > {
-    let state_dir = &ctx.config.state_dir;
-    let check = |manifest: &CollectionManifest| {
-        check_budget(manifest, max_collection_bytes)?;
-        if manifest.snapshots.len() >= manifest.max_snapshots {
-            return Err(EvidenceError::BudgetExceeded(
-                "collection snapshot limit".into(),
-            ));
-        }
-        Ok(())
-    };
-    let (initial_access, required_access, require_existing) = match authority {
-        CaptureAuthority::Local(access) => (access, McpAccess::None, false),
-        CaptureAuthority::LocalExisting => (McpAccess::None, McpAccess::None, true),
-        CaptureAuthority::Mcp(_) => (McpAccess::None, McpAccess::ReadWrite, true),
+    let state_dir = ctx.config.state_dir.clone();
+    let (initial_access, required_access, require_existing, is_local_hint) = match &authority {
+        CaptureAuthority::Local(access) => (*access, McpAccess::None, false, true),
+        CaptureAuthority::LocalExisting => (McpAccess::None, McpAccess::None, true, true),
+        CaptureAuthority::Mcp(_) => (McpAccess::None, McpAccess::ReadWrite, true, false),
     };
     let initial = initial_manifest(collection, max_collection_bytes, initial_access)?;
-    if !require_existing {
-        check_collection_if_present(state_dir, collection, check)?;
-    } else {
-        let store = existing_store(state_dir, collection, required_access)?;
-        let locked = store.lock_collection_with_access(collection, required_access)?;
-        check(locked.manifest())?;
+    // Run synchronous `flock` preflight checks off the async/MCP cooperative dispatcher.
+    {
+        let state_dir_c = state_dir.clone();
+        let collection_c = collection.clone();
+        ctx.spawn_blocking_tracked(move || -> Result<(), EvidenceError> {
+            let check = |manifest: &CollectionManifest| {
+                check_budget(manifest, max_collection_bytes)?;
+                if manifest.snapshots.len() >= manifest.max_snapshots {
+                    return Err(EvidenceError::BudgetExceeded(
+                        "collection snapshot limit".into(),
+                    ));
+                }
+                Ok(())
+            };
+            if !require_existing {
+                check_collection_if_present(&state_dir_c, &collection_c, check)?;
+            } else {
+                let store = existing_store(&state_dir_c, &collection_c, required_access)?;
+                let locked = store.lock_collection_with_access(&collection_c, required_access)?;
+                check(locked.manifest())?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
     }
 
     let request = PublicFetchRequest::new(
@@ -424,11 +435,7 @@ async fn capture_public_snapshot_checked(
     )
     .map_err(FetchError::from)?;
     // Capture always uses the anonymous HTTP transport. CDP is never consulted.
-    let hint_collection = matches!(
-        authority,
-        CaptureAuthority::Local(_) | CaptureAuthority::LocalExisting
-    )
-    .then_some(collection);
+    let hint_collection = is_local_hint.then_some(collection);
     let acquired = fetch::acquire_public_representation_typed(ctx, &request)
         .await
         .map_err(|err| format_capture_error(err, request.url(), hint_collection))?;
@@ -445,30 +452,61 @@ async fn capture_public_snapshot_checked(
         &request.options().extract,
     )
     .await?;
-    let (snapshot, admitted_digest) = CommitSnapshot::public_http(&acquired, &projected);
-    let record = match authority {
-        CaptureAuthority::LocalExisting => EvidenceStore::commit_into_existing(
-            state_dir,
-            collection,
-            snapshot,
-            Some(admitted_digest),
-            check,
-        )?,
-        CaptureAuthority::Local(_) | CaptureAuthority::Mcp(_) => {
-            EvidenceStore::commit_with_initial_manifest(
-                state_dir,
-                initial,
-                snapshot,
-                Some(admitted_digest),
-                required_access,
-                check,
-                |record| match authority {
-                    CaptureAuthority::Mcp(preflight) => preflight(record),
-                    CaptureAuthority::Local(_) | CaptureAuthority::LocalExisting => Ok(()),
-                },
-            )?
-        }
-    };
+    // Offload synchronous `flock` + fsync commit to a tracked blocking task so
+    // MCP ping/cancel/dispatch never stall on a contended collection lock and
+    // in-place upgrades wait for the commit to finish before `execve`.
+    let collection_c = collection.clone();
+    let (record, acquired, projected) = ctx
+        .spawn_blocking_tracked(
+            move || -> Result<
+                (
+                    SnapshotRecord,
+                    crate::fetch::AcquiredRepresentation,
+                    crate::fetch::ProjectedRepresentation,
+                ),
+                EvidenceError,
+            > {
+                let check = |manifest: &CollectionManifest| {
+                    check_budget(manifest, max_collection_bytes)?;
+                    if manifest.snapshots.len() >= manifest.max_snapshots {
+                        return Err(EvidenceError::BudgetExceeded(
+                            "collection snapshot limit".into(),
+                        ));
+                    }
+                    Ok(())
+                };
+                let (snapshot, admitted_digest) =
+                    CommitSnapshot::public_http(&acquired, &projected);
+                let record = match authority {
+                    CaptureAuthority::LocalExisting => EvidenceStore::commit_into_existing(
+                        &state_dir,
+                        &collection_c,
+                        snapshot,
+                        Some(admitted_digest),
+                        check,
+                    )?,
+                    CaptureAuthority::Local(_) | CaptureAuthority::Mcp(_) => {
+                        EvidenceStore::commit_with_initial_manifest(
+                            &state_dir,
+                            initial,
+                            snapshot,
+                            Some(admitted_digest),
+                            required_access,
+                            check,
+                            |record| match &authority {
+                                CaptureAuthority::Mcp(preflight) => preflight(record),
+                                CaptureAuthority::Local(_) | CaptureAuthority::LocalExisting => {
+                                    Ok(())
+                                }
+                            },
+                        )?
+                    }
+                };
+                Ok((record, acquired, projected))
+            },
+        )
+        .await
+        .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
     Ok((record.into(), acquired, projected))
 }
 

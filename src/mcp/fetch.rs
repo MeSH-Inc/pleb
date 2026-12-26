@@ -1153,6 +1153,8 @@ pub(super) async fn call_extract(
     structured: bool,
     input: ExtractInputArguments,
     plan: ExtractPlan,
+    cancel: super::session::CancelToken,
+    slot_permit: Arc<super::session::SlotPermit>,
 ) -> std::result::Result<Value, RpcError> {
     let start = Instant::now();
     let parsed_url = plan.base_url();
@@ -1183,7 +1185,20 @@ pub(super) async fn call_extract(
     let parsed_url_for_job = parsed_url.clone();
     let opts_for_job = extract_opts.clone();
     let resource_manifest = plan.resource_manifest;
-    let job = tokio::task::spawn_blocking(move || -> std::result::Result<PreparedExtractJob, RpcError> {
+    let cancel_for_job = cancel.clone();
+    let slot_for_job = Arc::clone(&slot_permit);
+    let canceled_err = || RpcError {
+        code: -32800,
+        message: "request canceled".to_string(),
+    };
+    let job = ctx
+        .spawn_blocking_tracked(move || -> std::result::Result<PreparedExtractJob, RpcError> {
+            // Retain the MCP concurrency slot until the blocking extraction exits
+            // so canceling `pleb_extract` cannot oversubscribe the blocking pool.
+            let _slot_guard = slot_for_job;
+            if cancel_for_job.is_canceled() {
+                return Err(canceled_err());
+            }
         enum OwnedSource {
             Utf8(String),
             Bytes(Vec<u8>),
@@ -1237,6 +1252,10 @@ pub(super) async fn call_extract(
             (OwnedSource::Bytes(bytes), ct)
         };
 
+        if cancel_for_job.is_canceled() {
+            return Err(canceled_err());
+        }
+
         let raw_byte_len = match &source {
             OwnedSource::Utf8(text) => text.len() as u64,
             OwnedSource::Bytes(raw_bytes) => raw_bytes.len() as u64,
@@ -1252,6 +1271,9 @@ pub(super) async fn call_extract(
                     None,
                 )
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                if cancel_for_job.is_canceled() {
+                    return Err(canceled_err());
+                }
                 if let Some(outcome) = fetch::try_extract_prepared_offline_utf8_sync(
                     &text,
                     &parsed_url_for_job,
@@ -1281,6 +1303,9 @@ pub(super) async fn call_extract(
                     None,
                 )
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                if cancel_for_job.is_canceled() {
+                    return Err(canceled_err());
+                }
                 if let Some(outcome) = fetch::try_extract_prepared_offline_bytes_sync(
                     &bytes,
                     &parsed_url_for_job,
@@ -2128,7 +2153,16 @@ mod tests {
         else {
             unreachable!()
         };
-        let result = call_extract(&ctx, true, input, plan).await.unwrap();
+        let result = call_extract(
+            &ctx,
+            true,
+            input,
+            plan,
+            crate::mcp::CancelToken::new(),
+            crate::mcp::SlotPermit::for_test().await,
+        )
+        .await
+        .unwrap();
         let (metadata, blocks) = split_pages(&result);
         let text = blocks[0];
         assert!(

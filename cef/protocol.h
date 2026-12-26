@@ -35,6 +35,8 @@
 #define PLEB_MAX_REQUEST_LINE_BYTES (64 * 1024)
 #define PLEB_MAX_SCROLL_STEPS 20
 #define PLEB_MAX_REVEAL_META_BYTES (4 * 1024 * 1024)
+#define PLEB_MAX_HTML_BYTES (64u * 1024u * 1024u)
+#define PLEB_MAX_DIAG_HEADER_BYTES 128
 #define PLEB_DEFAULT_DISK_CACHE_SIZE_BYTES (128ULL * 1024ULL * 1024ULL)
 #define PLEB_MIN_DISK_CACHE_SIZE_BYTES (1ULL * 1024ULL * 1024ULL)
 #define PLEB_MAX_DISK_CACHE_SIZE_BYTES (512ULL * 1024ULL * 1024ULL)
@@ -71,6 +73,121 @@ static inline int pleb_parse_disk_cache_size(const char* raw, uint64_t* out_byte
     if (val > PLEB_MAX_DISK_CACHE_SIZE_BYTES) val = PLEB_MAX_DISK_CACHE_SIZE_BYTES;
     *out_bytes = val;
     return 1;
+}
+
+typedef struct {
+    char server[PLEB_MAX_DIAG_HEADER_BYTES + 1];
+    char cf_mitigated[PLEB_MAX_DIAG_HEADER_BYTES + 1];
+    char cf_ray[PLEB_MAX_DIAG_HEADER_BYTES + 1];
+    char retry_after[PLEB_MAX_DIAG_HEADER_BYTES + 1];
+    char www_authenticate[PLEB_MAX_DIAG_HEADER_BYTES + 1];
+    char waf_action[PLEB_MAX_DIAG_HEADER_BYTES + 1];
+} PlebDiagnosticHeaders;
+
+static inline int pleb_ascii_lower_byte(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (int)(c - 'A' + 'a') : (int)c;
+}
+
+static inline int pleb_ascii_streq_ci(const char* a, const char* b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (pleb_ascii_lower_byte((unsigned char)*a) != pleb_ascii_lower_byte((unsigned char)*b)) {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static inline int pleb_diag_headers_is_empty(const PlebDiagnosticHeaders* d) {
+    if (!d) return 1;
+    return !d->server[0] && !d->cf_mitigated[0] && !d->cf_ray[0] &&
+           !d->retry_after[0] && !d->www_authenticate[0] && !d->waf_action[0];
+}
+
+static inline int pleb_sanitize_diag_header(const char* raw, char* dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return 0;
+    dst[0] = '\0';
+    if (!raw) return 0;
+    size_t max_len = dst_cap - 1;
+    size_t len = 0;
+    int started = 0;
+    int truncated = 0;
+    const unsigned char* p = (const unsigned char*)raw;
+    for (; *p; p++) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7f) continue;
+        if (!started && (c == ' ' || c == '\t')) continue;
+        started = 1;
+        if (len >= max_len) {
+            truncated = 1;
+            break;
+        }
+        dst[len++] = (char)c;
+    }
+    if (truncated && (*p & 0xC0) == 0x80) {
+        while (len > 0 && ((unsigned char)dst[len - 1] & 0xC0) == 0x80) {
+            len--;
+        }
+        if (len > 0 && ((unsigned char)dst[len - 1] & 0xC0) == 0xC0) {
+            len--;
+        }
+    }
+    while (len > 0 && (dst[len - 1] == ' ' || dst[len - 1] == '\t')) {
+        len--;
+    }
+    dst[len] = '\0';
+    return len > 0;
+}
+
+__attribute__((unused)) static void pleb_diag_headers_capture(
+    PlebDiagnosticHeaders* d,
+    const char* name,
+    const char* value
+) {
+    if (!d || !name || !value) return;
+    if (pleb_ascii_streq_ci(name, "server")) {
+        if (!d->server[0]) pleb_sanitize_diag_header(value, d->server, sizeof(d->server));
+    } else if (pleb_ascii_streq_ci(name, "cf-mitigated")) {
+        if (!d->cf_mitigated[0]) {
+            pleb_sanitize_diag_header(value, d->cf_mitigated, sizeof(d->cf_mitigated));
+        }
+    } else if (pleb_ascii_streq_ci(name, "cf-ray")) {
+        if (!d->cf_ray[0]) pleb_sanitize_diag_header(value, d->cf_ray, sizeof(d->cf_ray));
+    } else if (pleb_ascii_streq_ci(name, "retry-after")) {
+        if (!d->retry_after[0]) {
+            pleb_sanitize_diag_header(value, d->retry_after, sizeof(d->retry_after));
+        }
+    } else if (pleb_ascii_streq_ci(name, "www-authenticate")) {
+        if (!d->www_authenticate[0]) {
+            pleb_sanitize_diag_header(value, d->www_authenticate, sizeof(d->www_authenticate));
+        }
+    } else if (pleb_ascii_streq_ci(name, "x-amzn-waf-action")) {
+        if (strncmp(d->waf_action, "aws-waf:", 8) != 0) {
+            char cleaned[PLEB_MAX_DIAG_HEADER_BYTES + 1];
+            if (pleb_sanitize_diag_header(value, cleaned, sizeof(cleaned))) {
+                char prefixed[PLEB_MAX_DIAG_HEADER_BYTES + 16];
+                snprintf(prefixed, sizeof(prefixed), "aws-waf:%s", cleaned);
+                pleb_sanitize_diag_header(prefixed, d->waf_action, sizeof(d->waf_action));
+            }
+        }
+    } else if (pleb_ascii_streq_ci(name, "x-datadome")) {
+        char cleaned[PLEB_MAX_DIAG_HEADER_BYTES + 1];
+        if (!d->waf_action[0] && pleb_sanitize_diag_header(value, cleaned, sizeof(cleaned))) {
+            snprintf(d->waf_action, sizeof(d->waf_action), "datadome");
+        }
+    } else if (pleb_ascii_streq_ci(name, "x-sucuri-id")) {
+        char cleaned[PLEB_MAX_DIAG_HEADER_BYTES + 1];
+        if (!d->waf_action[0] && pleb_sanitize_diag_header(value, cleaned, sizeof(cleaned))) {
+            snprintf(d->waf_action, sizeof(d->waf_action), "sucuri");
+        }
+    } else if (pleb_ascii_streq_ci(name, "x-iinfo")) {
+        char cleaned[PLEB_MAX_DIAG_HEADER_BYTES + 1];
+        if (!d->waf_action[0] && pleb_sanitize_diag_header(value, cleaned, sizeof(cleaned))) {
+            snprintf(d->waf_action, sizeof(d->waf_action), "imperva");
+        }
+    }
 }
 
 typedef struct {
@@ -501,7 +618,47 @@ __attribute__((unused)) static void pleb_write_ready_detailed(
     fflush(out);
 }
 
-static void pleb_write_response_ext(
+static void pleb_write_diag_headers_json(FILE* out, const PlebDiagnosticHeaders* d) {
+    int first = 1;
+    fputc('{', out);
+    if (d->server[0]) {
+        fputs("\"server\":", out);
+        pleb_write_json_escaped(out, d->server);
+        first = 0;
+    }
+    if (d->cf_mitigated[0]) {
+        if (!first) fputc(',', out);
+        fputs("\"cf_mitigated\":", out);
+        pleb_write_json_escaped(out, d->cf_mitigated);
+        first = 0;
+    }
+    if (d->cf_ray[0]) {
+        if (!first) fputc(',', out);
+        fputs("\"cf_ray\":", out);
+        pleb_write_json_escaped(out, d->cf_ray);
+        first = 0;
+    }
+    if (d->retry_after[0]) {
+        if (!first) fputc(',', out);
+        fputs("\"retry_after\":", out);
+        pleb_write_json_escaped(out, d->retry_after);
+        first = 0;
+    }
+    if (d->www_authenticate[0]) {
+        if (!first) fputc(',', out);
+        fputs("\"www_authenticate\":", out);
+        pleb_write_json_escaped(out, d->www_authenticate);
+        first = 0;
+    }
+    if (d->waf_action[0]) {
+        if (!first) fputc(',', out);
+        fputs("\"waf_action\":", out);
+        pleb_write_json_escaped(out, d->waf_action);
+    }
+    fputc('}', out);
+}
+
+static void pleb_write_response_full(
     FILE* out,
     int status_code,
     const char* final_url,
@@ -511,7 +668,8 @@ static void pleb_write_response_ext(
     size_t meta_len,
     const char* error,
     const char* error_kind,
-    int renderer_terminated
+    int renderer_terminated,
+    const PlebDiagnosticHeaders* diag
 ) {
     int has_err = (error && error[0]) ? 1 : 0;
     fprintf(out, "{\"status_code\":%d,\"final_url\":", status_code);
@@ -525,6 +683,10 @@ static void pleb_write_response_ext(
     if (renderer_terminated) {
         fputs(",\"renderer_terminated\":true", out);
     }
+    if (diag && !pleb_diag_headers_is_empty(diag)) {
+        fputs(",\"diagnostic_headers\":", out);
+        pleb_write_diag_headers_json(out, diag);
+    }
     fputs("}\n", out);
     if (!has_err && html && html_len > 0) {
         fwrite(html, 1, html_len, out);
@@ -533,6 +695,33 @@ static void pleb_write_response_ext(
         fwrite(meta_json, 1, meta_len, out);
     }
     fflush(out);
+}
+
+static void pleb_write_response_ext(
+    FILE* out,
+    int status_code,
+    const char* final_url,
+    const char* html,
+    size_t html_len,
+    const char* meta_json,
+    size_t meta_len,
+    const char* error,
+    const char* error_kind,
+    int renderer_terminated
+) {
+    pleb_write_response_full(
+        out,
+        status_code,
+        final_url,
+        html,
+        html_len,
+        meta_json,
+        meta_len,
+        error,
+        error_kind,
+        renderer_terminated,
+        NULL
+    );
 }
 
 __attribute__((unused)) static void pleb_write_response(
@@ -585,12 +774,13 @@ __attribute__((unused)) static void pleb_clamp_timeouts(
     *js_cap = eff_js;
 }
 
-__attribute__((unused)) static char* pleb_build_poller_js(
+__attribute__((unused)) static char* pleb_build_poller_js_ext(
     const char* selector_or_null,
     const char* marker,
     const char* sel_err_prefix,
     const char* meta_marker,
     const char* pre_reveal_marker,
+    const char* too_large_marker,
     const char* reveal_mode_or_null,
     int scroll_steps,
     int js_cap_ms,
@@ -624,7 +814,22 @@ __attribute__((unused)) static char* pleb_build_poller_js(
         "%s\n"
         "var sel=%s;"
         "var revealMode='%s',scrollSteps=%d,hasReveal=%d,revealBudgetMs=%d;"
-        "var metaMarker='%s',preRevealMarker='%s';"
+        "var metaMarker='%s',preRevealMarker='%s',tooLargeMarker='%s',maxHtmlBytes=%u;"
+        "var exceedsMaxBytes=function(s){"
+        "  if(!s)return false;"
+        "  if(s.length>maxHtmlBytes)return true;"
+        "  if(s.length*3<=maxHtmlBytes)return false;"
+        "  var b=0;"
+        "  for(var i=0;i<s.length;i++){"
+        "    var c=s.charCodeAt(i);"
+        "    if(c<0x80)b+=1;"
+        "    else if(c<0x800)b+=2;"
+        "    else if(c>=0xD800&&c<=0xDBFF&&i+1<s.length&&s.charCodeAt(i+1)>=0xDC00&&s.charCodeAt(i+1)<=0xDFFF){b+=4;i++;}"
+        "    else b+=3;"
+        "    if(b>maxHtmlBytes)return true;"
+        "  }"
+        "  return false;"
+        "};"
         "var start=Date.now(),lastMut=start,selMatchedAt=0,done=false,scheduled=false,revealStarted=false;"
         "var QUIET_MS=180;"
         "var obs=null,iv=null;"
@@ -643,6 +848,10 @@ __attribute__((unused)) static char* pleb_build_poller_js(
         "  done=true;"
         "  cleanup();"
         "  var curHtml=(document.documentElement?document.documentElement.outerHTML:'');"
+        "  if(exceedsMaxBytes(curHtml)){"
+        "    if(tooLargeMarker){console.log(tooLargeMarker);}"
+        "    return;"
+        "  }"
         "  var body=document.body;"
         "  var bt=body&&body.innerText?body.innerText:'';"
         "  if(!hasReveal||checkChallenge(bt.toLowerCase())){"
@@ -663,6 +872,10 @@ __attribute__((unused)) static char* pleb_build_poller_js(
         "  }).then(function(res){"
         "    res=res||{};"
         "    var outHtml=(res.navigated)?curHtml:(document.documentElement?document.documentElement.outerHTML:'');"
+        "    if(exceedsMaxBytes(outHtml)){"
+        "      if(tooLargeMarker){console.log(tooLargeMarker);}"
+        "      return;"
+        "    }"
         "    var panels=(res.navigated||res.challenge_detected)?[]:(res.revealed_panels||[]);"
         "    var warn=res.warning||(res.navigated?'aborted --reveal because a control triggered page navigation':null);"
         "    if(metaMarker){"
@@ -746,6 +959,8 @@ __attribute__((unused)) static char* pleb_build_poller_js(
         r_budget,
         meta_marker ? meta_marker : "",
         pre_reveal_marker ? pre_reveal_marker : "",
+        too_large_marker ? too_large_marker : "",
+        PLEB_MAX_HTML_BYTES,
         marker ? marker : "",
         marker ? marker : "",
         marker ? marker : "",
@@ -755,6 +970,31 @@ __attribute__((unused)) static char* pleb_build_poller_js(
 
     free(quoted_sel);
     return js;
+}
+
+__attribute__((unused)) static char* pleb_build_poller_js(
+    const char* selector_or_null,
+    const char* marker,
+    const char* sel_err_prefix,
+    const char* meta_marker,
+    const char* pre_reveal_marker,
+    const char* reveal_mode_or_null,
+    int scroll_steps,
+    int js_cap_ms,
+    int reveal_budget_ms
+) {
+    return pleb_build_poller_js_ext(
+        selector_or_null,
+        marker,
+        sel_err_prefix,
+        meta_marker,
+        pre_reveal_marker,
+        NULL,
+        reveal_mode_or_null,
+        scroll_steps,
+        js_cap_ms,
+        reveal_budget_ms
+    );
 }
 
 #ifdef PLEB_WITH_LIFECYCLE

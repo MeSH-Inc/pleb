@@ -10,6 +10,8 @@ set -euo pipefail
 
 DURATION_SECS=30
 PLEB_BIN="${PLEB_BIN:-}"
+MAX_RSS_DELTA_KB="${MAX_RSS_DELTA_KB:-65536}"
+MAX_FD_DELTA="${MAX_FD_DELTA:-16}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -21,6 +23,14 @@ while [[ $# -gt 0 ]]; do
             PLEB_BIN="$2"
             shift 2
             ;;
+        --max-rss-delta-kb)
+            MAX_RSS_DELTA_KB="$2"
+            shift 2
+            ;;
+        --max-fd-delta)
+            MAX_FD_DELTA="$2"
+            shift 2
+            ;;
         *)
             echo "Unknown argument: $1" >&2
             exit 1
@@ -30,6 +40,16 @@ done
 
 if [[ ! "$DURATION_SECS" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: --duration-secs must be a positive integer." >&2
+    exit 1
+fi
+
+if [[ ! "$MAX_RSS_DELTA_KB" =~ ^[0-9]+$ ]]; then
+    echo "Error: MAX_RSS_DELTA_KB must be a non-negative integer." >&2
+    exit 1
+fi
+
+if [[ ! "$MAX_FD_DELTA" =~ ^[0-9]+$ ]]; then
+    echo "Error: MAX_FD_DELTA must be a non-negative integer." >&2
     exit 1
 fi
 
@@ -116,13 +136,28 @@ rss_kb() {
 }
 open_fds() {
     local pid="$1"
+    local count=""
     if [[ -d "/proc/${pid}/fd" ]]; then
-        { find "/proc/${pid}/fd" -mindepth 1 -maxdepth 1 2>/dev/null || true; } | wc -l | tr -d ' '
+        if ! count="$(find "/proc/${pid}/fd" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"; then
+            echo "FAIL: unable to query /proc/${pid}/fd" >&2
+            return 1
+        fi
     elif command -v lsof >/dev/null 2>&1; then
-        { lsof -nP -a -p "$pid" 2>/dev/null || true; } | awk 'NR>1 && $4 ~ /^[0-9]+[rwu]?$/ {c++} END {print c+0}'
+        local out
+        if ! out="$(lsof -nP -a -p "$pid")"; then
+            echo "FAIL: lsof failed for daemon pid ${pid}" >&2
+            return 1
+        fi
+        count="$(printf '%s\n' "$out" | awk 'NR>1 && $4 ~ /^[0-9]+[rwu]?$/ {c++} END {print c+0}')"
     else
-        echo "unavailable"
+        echo "FAIL: unable to query open FDs (neither /proc/${pid}/fd nor lsof available)" >&2
+        return 1
     fi
+    if [[ ! "$count" =~ ^[1-9][0-9]*$ ]]; then
+        echo "FAIL: invalid open FD count '${count}' for live daemon pid ${pid}" >&2
+        return 1
+    fi
+    printf '%s\n' "$count"
 }
 list_children() {
     if command -v pgrep >/dev/null 2>&1; then
@@ -272,11 +307,19 @@ if [[ "$CHILD_LEAKS" != 0 ]]; then
     exit 1
 fi
 
-FD_SUMMARY="fds=${START_FDS}->${MID_FDS}->${END_FDS}"
-if [[ "$START_FDS" =~ ^[0-9]+$ && "$MID_FDS" =~ ^[0-9]+$ && "$END_FDS" =~ ^[0-9]+$ ]]; then
-    FD_DELTA=$((END_FDS - START_FDS))
-    FD_DELTA2=$((END_FDS - MID_FDS))
-    FD_SUMMARY="${FD_SUMMARY}(d=${FD_DELTA},d2=${FD_DELTA2})"
+FD_DELTA=$((END_FDS - START_FDS))
+FD_DELTA2=$((END_FDS - MID_FDS))
+RSS_DELTA_KB=$((END_RSS_KB - START_RSS_KB))
+FD_SUMMARY="fds=${START_FDS}->${MID_FDS}->${END_FDS}(d=${FD_DELTA},d2=${FD_DELTA2})"
+
+if [[ "$RSS_DELTA_KB" -gt "$MAX_RSS_DELTA_KB" ]]; then
+    echo "FAIL: daemon RSS delta ${RSS_DELTA_KB} KiB exceeded MAX_RSS_DELTA_KB=${MAX_RSS_DELTA_KB} (start=${START_RSS_KB}, end=${END_RSS_KB})" >&2
+    exit 1
 fi
 
-echo "Soak PASS: duration=${DURATION_SECS}s cli_fetches=${CLI_CALLS} mcp_sessions=${MCP_CALLS} daemon_pid=${DAEMON_PID} rss_kb=(${RSS_SUMMARY}) ${FD_SUMMARY} active_end=${ACTIVE_REQS} daemon_exited=yes child_leaks=${CHILD_LEAKS} socket_removed=yes"
+if [[ "$FD_DELTA" -gt "$MAX_FD_DELTA" ]]; then
+    echo "FAIL: daemon FD delta ${FD_DELTA} exceeded MAX_FD_DELTA=${MAX_FD_DELTA} (start=${START_FDS}, end=${END_FDS})" >&2
+    exit 1
+fi
+
+echo "Soak PASS: duration=${DURATION_SECS}s cli_fetches=${CLI_CALLS} mcp_sessions=${MCP_CALLS} daemon_pid=${DAEMON_PID} rss_kb=(${RSS_SUMMARY},d=${RSS_DELTA_KB}) ${FD_SUMMARY} active_end=${ACTIVE_REQS} daemon_exited=yes child_leaks=${CHILD_LEAKS} socket_removed=yes"

@@ -185,6 +185,58 @@ pub fn default_state_dir() -> PathBuf {
     std::env::temp_dir().join(format!("pleb-{user}"))
 }
 
+/// Tracks in-flight detached `spawn_blocking` background commits so MCP
+/// in-place `execve` upgrades wait for stats/search/evidence writes to finish.
+#[derive(Clone, Default)]
+pub(crate) struct BackgroundWork {
+    state: Arc<(Mutex<usize>, std::sync::Condvar)>,
+}
+
+pub(crate) struct BackgroundWorkGuard(Arc<(Mutex<usize>, std::sync::Condvar)>);
+
+impl Drop for BackgroundWorkGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+impl BackgroundWork {
+    pub(crate) fn track(&self) -> BackgroundWorkGuard {
+        let (lock, _) = &*self.state;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_add(1);
+        BackgroundWorkGuard(Arc::clone(&self.state))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn in_flight(&self) -> usize {
+        let (lock, _) = &*self.state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn wait_idle(&self, deadline: std::time::Instant) -> bool {
+        let (lock, cvar) = &*self.state;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next, _) = cvar
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            count = next;
+        }
+        true
+    }
+}
+
 pub struct RuntimeContext {
     pub config: RuntimeConfig,
     client: Mutex<Option<Arc<TransportClient>>>,
@@ -194,6 +246,7 @@ pub struct RuntimeContext {
     pub page_cache: crate::policy::PageCache,
     pub robots: RobotsCache,
     pub(crate) politeness: crate::politeness::OriginPoliteness,
+    pub(crate) background_work: BackgroundWork,
     robots_client: Mutex<Option<Arc<TransportClient>>>,
     auth_session: Option<Arc<AuthenticatedSession>>,
     http_client: Mutex<Option<crate::transport::http1::Http1Client>>,
@@ -228,6 +281,7 @@ impl RuntimeContext {
             page_cache,
             robots: RobotsCache::new(),
             politeness: crate::politeness::OriginPoliteness::new(),
+            background_work: BackgroundWork::default(),
             robots_client: Mutex::new(None),
             auth_session: Some(Arc::new(AuthenticatedSession::new(jar, output_dir))),
             http_client: Mutex::new(None),
@@ -259,6 +313,31 @@ impl RuntimeContext {
         self.mcp_client_name.lock().ok().and_then(|g| g.clone())
     }
 
+    /// Records a unit of detached background work awaited before MCP `execve` upgrades.
+    pub(crate) fn track_background_work(&self) -> BackgroundWorkGuard {
+        self.background_work.track()
+    }
+
+    /// Spawns a blocking closure tracked by [`Self::background_work`].
+    /// Even if the caller cancels/drops the returned `JoinHandle`, the guard stays
+    /// held until the blocking thread finishes.
+    pub(crate) fn spawn_blocking_tracked<F, R>(&self, f: F) -> tokio::task::JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let guard = self.track_background_work();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            f()
+        })
+    }
+
+    /// Waits until all tracked background blocking tasks complete, or `deadline` expires.
+    pub(crate) fn wait_background_idle(&self, deadline: std::time::Instant) -> bool {
+        self.background_work.wait_idle(deadline)
+    }
+
     /// Cheap in-memory check before inspecting history config on disk.
     pub fn history_recording_allowed(&self) -> bool {
         !self.is_authenticated() && !self.config.no_history
@@ -272,7 +351,7 @@ impl RuntimeContext {
             return crate::history::HistoryTicket::DISABLED;
         }
         let state_dir = self.config.state_dir.clone();
-        tokio::task::spawn_blocking(move || crate::history::capture_history_ticket(&state_dir))
+        self.spawn_blocking_tracked(move || crate::history::capture_history_ticket(&state_dir))
             .await
             .unwrap_or(crate::history::HistoryTicket::DISABLED)
     }
@@ -297,7 +376,7 @@ impl RuntimeContext {
         let state_dir = self.config.state_dir.clone();
         let surface = self.config.caller_surface;
         let client = self.mcp_client_name();
-        tokio::task::spawn_blocking(move || {
+        self.spawn_blocking_tracked(move || {
             let recorder =
                 crate::history::HistoryRecorder::from_ticket(&state_dir, surface, client, ticket);
             if !recorder.is_enabled() {
@@ -420,6 +499,7 @@ impl RuntimeContext {
             page_cache,
             robots,
             politeness: crate::politeness::OriginPoliteness::new(),
+            background_work: BackgroundWork::default(),
             robots_client: Mutex::new(None),
             auth_session: None,
             http_client: Mutex::new(None),

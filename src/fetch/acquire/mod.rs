@@ -1551,6 +1551,7 @@ async fn run_http_acquisition_loop<'a>(
         cache_evidence.markdown_discovery_checked |= !is_html;
 
         if status == 406 && state.effective_accept_markdown && !state.retried_406 {
+            reject_probe_challenge(&resp)?;
             state.effective_accept_markdown = false;
             state.retried_406 = true;
             state.retried_unconditional = true;

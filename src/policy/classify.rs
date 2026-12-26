@@ -271,6 +271,17 @@ fn classify_body(
     }
 
     if status >= 400 || status == 206 {
+        if is_html && status >= 400 {
+            if let Some((block_reason, reason)) =
+                detect_interstitial_challenge_with_parsed(body, parsed)
+            {
+                return ResponseClassification::Challenge {
+                    status,
+                    block_reason,
+                    reason,
+                };
+            }
+        }
         return ResponseClassification::HttpError { status };
     }
 
@@ -1136,7 +1147,9 @@ mod tests {
             )),
             ResponseClassification::Ok
         );
-        let challenge = format!("{panel}<script src='/ui.js'></script><h1>Prove your humanity</h1>Complete the challenge below");
+        let challenge = format!(
+            "{panel}<script src='/ui.js'></script><h1>Prove your humanity</h1>Complete the challenge below"
+        );
         assert!(matches!(
             classify(&challenge),
             ResponseClassification::Challenge { .. }
@@ -1145,8 +1158,11 @@ mod tests {
 
     #[test]
     fn busy_panel_survives_large_html_fast_path_and_resolves_only_when_ready() {
-        let html = format!("<main><p>{}</p><section role=tabpanel aria-busy=true>Loading</section></main><script>{}</script>",
-            "Related published report. ".repeat(40), " ".repeat(LARGE_HTML_CLASSIFY_THRESHOLD));
+        let html = format!(
+            "<main><p>{}</p><section role=tabpanel aria-busy=true>Loading</section></main><script>{}</script>",
+            "Related published report. ".repeat(40),
+            " ".repeat(LARGE_HTML_CLASSIFY_THRESHOLD)
+        );
         assert!(matches!(
             classify_response(200, true, &html),
             ResponseClassification::JavaScriptShell { .. }
@@ -1176,7 +1192,10 @@ mod tests {
         };
         let sorry = "https://www.google.com/sorry/index?continue=redacted";
         for status in [200, 429] {
-            for body in ["<html>Our systems have detected unusual traffic from your computer network.</html>", "<form id='captcha-form'></form>"] {
+            for body in [
+                "<html>Our systems have detected unusual traffic from your computer network.</html>",
+                "<form id='captcha-form'></form>",
+            ] {
                 let ResponseClassification::Challenge {
                     block_reason,
                     reason,
@@ -1191,8 +1210,8 @@ mod tests {
                     block_reason,
                     reason,
                 };
-                assert_eq!(err.exit_code(),2);
-                assert_eq!(err.block_reason(),Some(BlockReason::BotChallenge));
+                assert_eq!(err.exit_code(), 2);
+                assert_eq!(err.block_reason(), Some(BlockReason::BotChallenge));
             }
         }
         for url in [sorry, "https://api.example.org/quota"] {
@@ -1633,6 +1652,49 @@ mod tests {
                 .is_some(),
                 "must detect hidden JS challenge form for input name={name}"
             );
+        }
+    }
+
+    #[test]
+    fn http_406_and_400_challenge_html_classify_as_challenge_not_http_error() {
+        let cf_body = "<!doctype html><html><head><title>Just a moment...</title></head><body><div id=\"cf-wrapper\">Checking your browser before accessing example.com.</div></body></html>";
+        for status in [400u16, 406u16, 418u16] {
+            let mut parsed = None;
+            let cls = classify_response_with_headers(
+                status,
+                true,
+                Some("https://example.com/doc"),
+                Some("https://example.com/doc"),
+                cf_body,
+                &DiagnosticHeaders::default(),
+                &mut parsed,
+            );
+            assert!(
+                matches!(
+                    cls,
+                    ResponseClassification::Challenge {
+                        status: s,
+                        block_reason: BlockReason::CloudflareChallenge,
+                        ..
+                    } if s == status
+                ),
+                "expected Challenge for HTTP {status} WAF body, got {cls:?}"
+            );
+        }
+
+        // Inverse: ordinary 404/406 HTML pages remain HttpError.
+        for status in [404u16, 406u16] {
+            let mut parsed = None;
+            let cls = classify_response_with_headers(
+                status,
+                true,
+                Some("https://example.com/doc"),
+                Some("https://example.com/doc"),
+                "<html><body><h1>Not Acceptable</h1><p>No matching representation.</p></body></html>",
+                &DiagnosticHeaders::default(),
+                &mut parsed,
+            );
+            assert_eq!(cls, ResponseClassification::HttpError { status });
         }
     }
 }

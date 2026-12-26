@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,8 +46,9 @@
 static cef_browser_t* g_browser = NULL;
 static int g_browser_closed = 0;
 static uint64_t g_disk_cache_size_bytes = PLEB_DEFAULT_DISK_CACHE_SIZE_BYTES;
-static int g_load_done = 0;
-static int g_source_done = 0;
+static _Atomic int g_load_done = 0;
+static _Atomic int g_source_done = 0;
+static _Atomic int g_html_too_large = 0;
 static int g_status_code = 0;
 // HTTP status of the active request's main response; set on the browser IO thread.
 static volatile int g_main_response_status = 0;
@@ -67,6 +69,7 @@ static char g_marker[32];
 static char g_sel_err_prefix[48];
 static char g_meta_marker[48];
 static char g_pre_reveal_marker[48];
+static char g_too_large_marker[48];
 
 static int g_sandbox_report_received = 0;
 static int g_render_process_terminated = 0;
@@ -83,9 +86,21 @@ typedef struct {
     int has_byte_count;
 } PlebCapturedDataset;
 
+typedef struct PlebTrackedReq {
+    uint64_t request_id;
+    unsigned long generation;
+    struct PlebTrackedReq* next;
+} PlebTrackedReq;
+
+#define PLEB_MAX_TRACKED_REQUESTS 4096
+
+// Lock order: g_nav_policy_mutex -> g_dataset_mutex.
 static pthread_mutex_t g_dataset_mutex = PTHREAD_MUTEX_INITIALIZER;
 static PlebCapturedDataset g_datasets[PLEB_MAX_CAPTURED_DATASETS];
 static size_t g_dataset_count = 0;
+static PlebTrackedReq* g_tracked_requests = NULL;
+static size_t g_tracked_request_count = 0;
+static unsigned long g_active_subresource_gen = 0;
 
 static pthread_mutex_t g_nav_policy_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_req_has_active = 0;
@@ -95,14 +110,14 @@ static int g_blocked_redirect = 0;
 static char g_blocked_redirect_reason[256];
 static int g_allow_blank_reset = 0;
 static unsigned long g_req_generation = 0;
+static uint64_t g_main_frame_req_id = 0;
+static PlebDiagnosticHeaders g_main_diag_headers;
 static void pleb_stop_lookups(void);
 static int g_uses_proxy = 0;
 
-#define PLEB_MAX_HTML_BYTES (64u * 1024u * 1024u)
 #define PLEB_MAX_FINAL_URL_BYTES (16u * 1024u)
 
-static void pleb_clear_datasets(void) {
-    pthread_mutex_lock(&g_dataset_mutex);
+static void pleb_clear_datasets_locked(void) {
     for (size_t i = 0; i < g_dataset_count; i++) {
         free(g_datasets[i].url);
         free(g_datasets[i].mime_type);
@@ -112,6 +127,31 @@ static void pleb_clear_datasets(void) {
         g_datasets[i].has_byte_count = 0;
     }
     g_dataset_count = 0;
+}
+
+static void pleb_clear_tracked_requests_locked(void) {
+    PlebTrackedReq* cur = g_tracked_requests;
+    while (cur) {
+        PlebTrackedReq* next = cur->next;
+        free(cur);
+        cur = next;
+    }
+    g_tracked_requests = NULL;
+    g_tracked_request_count = 0;
+}
+
+static void pleb_reset_subresource_state_for_generation(unsigned long gen) {
+    pthread_mutex_lock(&g_dataset_mutex);
+    pleb_clear_datasets_locked();
+    pleb_clear_tracked_requests_locked();
+    g_active_subresource_gen = gen;
+    __atomic_store_n(&g_inflight_subresources, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_dataset_mutex);
+}
+
+static void pleb_clear_datasets(void) {
+    pthread_mutex_lock(&g_dataset_mutex);
+    pleb_clear_datasets_locked();
     pthread_mutex_unlock(&g_dataset_mutex);
 }
 
@@ -157,16 +197,129 @@ static void pleb_inflight_dec_clamped(void) {
     }
 }
 
+static int pleb_track_subresource_start(uint64_t request_id, unsigned long gen) {
+    if (request_id == 0) return 0;
+    pthread_mutex_lock(&g_dataset_mutex);
+    if (gen != g_active_subresource_gen) {
+        pthread_mutex_unlock(&g_dataset_mutex);
+        return 0;
+    }
+    for (PlebTrackedReq* cur = g_tracked_requests; cur; cur = cur->next) {
+        if (cur->request_id == request_id) {
+            cur->generation = gen;
+            pthread_mutex_unlock(&g_dataset_mutex);
+            return 1;
+        }
+    }
+    if (g_tracked_request_count >= PLEB_MAX_TRACKED_REQUESTS) {
+        pthread_mutex_unlock(&g_dataset_mutex);
+        return 0;
+    }
+    PlebTrackedReq* entry = (PlebTrackedReq*)malloc(sizeof(*entry));
+    if (!entry) {
+        pthread_mutex_unlock(&g_dataset_mutex);
+        return 0;
+    }
+    entry->request_id = request_id;
+    entry->generation = gen;
+    entry->next = g_tracked_requests;
+    g_tracked_requests = entry;
+    g_tracked_request_count++;
+    __atomic_fetch_add(&g_inflight_subresources, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&g_dataset_mutex);
+    return 1;
+}
+
+static void pleb_track_subresource_cancel(uint64_t request_id, unsigned long gen) {
+    if (request_id == 0) return;
+    pthread_mutex_lock(&g_dataset_mutex);
+    if (gen != g_active_subresource_gen) {
+        pthread_mutex_unlock(&g_dataset_mutex);
+        return;
+    }
+    PlebTrackedReq** link = &g_tracked_requests;
+    while (*link) {
+        PlebTrackedReq* cur = *link;
+        if (cur->request_id == request_id && cur->generation == gen) {
+            *link = cur->next;
+            free(cur);
+            g_tracked_request_count--;
+            pleb_inflight_dec_clamped();
+            break;
+        }
+        link = &cur->next;
+    }
+    pthread_mutex_unlock(&g_dataset_mutex);
+}
+
+static int pleb_complete_tracked_subresource(
+    uint64_t request_id,
+    int is_tracked,
+    int record_dataset,
+    char* url,
+    char* mime,
+    int64_t received_content_length
+) {
+    pthread_mutex_lock(&g_dataset_mutex);
+    PlebTrackedReq* found = NULL;
+    if (request_id != 0) {
+        PlebTrackedReq** link = &g_tracked_requests;
+        while (*link) {
+            PlebTrackedReq* cur = *link;
+            if (cur->request_id == request_id) {
+                *link = cur->next;
+                g_tracked_request_count--;
+                found = cur;
+                break;
+            }
+            link = &cur->next;
+        }
+    }
+    if (!found || found->generation != g_active_subresource_gen) {
+        free(found);
+        pthread_mutex_unlock(&g_dataset_mutex);
+        free(url);
+        free(mime);
+        return 0;
+    }
+    free(found);
+
+    if (record_dataset && url && url[0] && mime && g_dataset_count < PLEB_MAX_CAPTURED_DATASETS) {
+        g_datasets[g_dataset_count].url = url;
+        g_datasets[g_dataset_count].mime_type = mime;
+        if (received_content_length > 0) {
+            g_datasets[g_dataset_count].byte_count = (size_t)received_content_length;
+            g_datasets[g_dataset_count].has_byte_count = 1;
+        } else {
+            g_datasets[g_dataset_count].byte_count = 0;
+            g_datasets[g_dataset_count].has_byte_count = 0;
+        }
+        g_dataset_count++;
+    } else {
+        free(url);
+        free(mime);
+    }
+
+    // Decrement inflight strictly after dataset mutation so UI idle checks never
+    // observe inflight == 0 before the dataset entry is visible.
+    if (is_tracked) {
+        pleb_inflight_dec_clamped();
+    }
+    pthread_mutex_unlock(&g_dataset_mutex);
+    return 1;
+}
+
 static void pleb_init_markers(void) {
     static unsigned long fallback_seq = 0;
     FILE* f = fopen("/dev/urandom", "r");
-    unsigned char buf[48];
+    unsigned char buf[60];
     if (f && fread(buf, 1, sizeof(buf), f) == sizeof(buf)) {
         for (int i = 0; i < 12; i++) {
             snprintf(g_marker + i * 2, 3, "%02x", buf[i]);
             snprintf(g_sel_err_prefix + i * 2, 3, "%02x", buf[12 + i]);
             snprintf(g_meta_marker + i * 2, 3, "%02x", buf[24 + i]);
             snprintf(g_pre_reveal_marker + i * 2, 3, "%02x", buf[36 + i]);
+            snprintf(g_too_large_marker + i * 2, 3, "%02x", buf[48 + i]);
         }
         fclose(f);
     } else {
@@ -179,6 +332,8 @@ static void pleb_init_markers(void) {
         snprintf(g_meta_marker, sizeof(g_meta_marker), "_j%d_%ld_%lu_",
                  getpid(), (long)time(NULL), fallback_seq);
         snprintf(g_pre_reveal_marker, sizeof(g_pre_reveal_marker), "_p%d_%ld_%lu_",
+                 getpid(), (long)time(NULL), fallback_seq);
+        snprintf(g_too_large_marker, sizeof(g_too_large_marker), "_o%d_%ld_%lu_",
                  getpid(), (long)time(NULL), fallback_seq);
     }
 }
@@ -218,21 +373,45 @@ static int CEF_CALLBACK on_console_message(
     cef_log_severity_t level, const cef_string_t* message,
     const cef_string_t* source, int line) {
     (void)self; (void)browser; (void)level; (void)source; (void)line;
-    if (!message || !message->str || g_source_done) return 0;
+    if (!message || !message->str || atomic_load_explicit(&g_source_done, memory_order_acquire)) {
+        return 0;
+    }
 
+    size_t tllen = strlen(g_too_large_marker);
     size_t selen = strlen(g_sel_err_prefix);
     size_t prlen = strlen(g_pre_reveal_marker);
     size_t jlen = strlen(g_meta_marker);
     size_t mlen = strlen(g_marker);
-    int is_sel_err = pleb_utf16_has_ascii_prefix(message, g_sel_err_prefix, selen);
-    int is_pre_reveal =
-        !is_sel_err && pleb_utf16_has_ascii_prefix(message, g_pre_reveal_marker, prlen);
-    int is_meta =
-        !is_sel_err && !is_pre_reveal && pleb_utf16_has_ascii_prefix(message, g_meta_marker, jlen);
-    int is_marker = !is_sel_err && !is_pre_reveal && !is_meta &&
+    int is_too_large =
+        tllen > 0 && pleb_utf16_has_ascii_prefix(message, g_too_large_marker, tllen);
+    int is_sel_err =
+        !is_too_large && pleb_utf16_has_ascii_prefix(message, g_sel_err_prefix, selen);
+    int is_pre_reveal = !is_too_large && !is_sel_err &&
+                        pleb_utf16_has_ascii_prefix(message, g_pre_reveal_marker, prlen);
+    int is_meta = !is_too_large && !is_sel_err && !is_pre_reveal &&
+                  pleb_utf16_has_ascii_prefix(message, g_meta_marker, jlen);
+    int is_marker = !is_too_large && !is_sel_err && !is_pre_reveal && !is_meta &&
                     pleb_utf16_has_ascii_prefix(message, g_marker, mlen);
-    if (!is_sel_err && !is_pre_reveal && !is_meta && !is_marker) {
+    if (!is_too_large && !is_sel_err && !is_pre_reveal && !is_meta && !is_marker) {
         return 0;
+    }
+
+    if (is_too_large ||
+        (is_pre_reveal && message->length > prlen + PLEB_MAX_HTML_BYTES) ||
+        (is_marker && message->length > mlen + PLEB_MAX_HTML_BYTES)) {
+        free(g_pre_reveal_html);
+        g_pre_reveal_html = NULL;
+        g_pre_reveal_html_len = 0;
+        free(g_html);
+        g_html = NULL;
+        g_html_len = 0;
+        atomic_store_explicit(&g_html_too_large, 1, memory_order_release);
+        atomic_store_explicit(&g_source_done, 1, memory_order_release);
+        return 1;
+    }
+
+    if (is_meta && message->length > jlen + PLEB_MAX_REVEAL_META_BYTES) {
+        return 1;
     }
 
     cef_string_utf8_t utf8 = {};
@@ -247,7 +426,7 @@ static int CEF_CALLBACK on_console_message(
             memcpy(g_selector_error, msg, msg_len);
             g_selector_error[msg_len] = '\0';
         }
-        g_source_done = 1;
+        atomic_store_explicit(&g_source_done, 1, memory_order_release);
         cef_string_utf8_clear(&utf8);
         return 1;
     }
@@ -258,6 +437,15 @@ static int CEF_CALLBACK on_console_message(
         free(g_pre_reveal_html);
         g_pre_reveal_html = NULL;
         g_pre_reveal_html_len = 0;
+        if (html_len > PLEB_MAX_HTML_BYTES) {
+            free(g_html);
+            g_html = NULL;
+            g_html_len = 0;
+            atomic_store_explicit(&g_html_too_large, 1, memory_order_release);
+            atomic_store_explicit(&g_source_done, 1, memory_order_release);
+            cef_string_utf8_clear(&utf8);
+            return 1;
+        }
         if (html_len > 0) {
             g_pre_reveal_html = (char*)malloc(html_len);
             if (g_pre_reveal_html) {
@@ -296,6 +484,12 @@ static int CEF_CALLBACK on_console_message(
         free(g_html);
         g_html = NULL;
         g_html_len = 0;
+        if (html_len > PLEB_MAX_HTML_BYTES) {
+            atomic_store_explicit(&g_html_too_large, 1, memory_order_release);
+            atomic_store_explicit(&g_source_done, 1, memory_order_release);
+            cef_string_utf8_clear(&utf8);
+            return 1;
+        }
         if (html_len > 0) {
             g_html = (char*)malloc(html_len);
             if (g_html) {
@@ -303,7 +497,7 @@ static int CEF_CALLBACK on_console_message(
                 g_html_len = html_len;
             }
         }
-        g_source_done = 1;
+        atomic_store_explicit(&g_source_done, 1, memory_order_release);
         cef_string_utf8_clear(&utf8);
         return 1;
     }
@@ -322,11 +516,11 @@ static void CEF_CALLBACK on_loading_state_change(
     (void)self; (void)canGoBack; (void)canGoForward;
     if (isLoading && browser) {
         g_nav_count++;
-        g_load_done = 0;
-        g_source_done = 0;
+        atomic_store_explicit(&g_load_done, 0, memory_order_release);
+        atomic_store_explicit(&g_source_done, 0, memory_order_release);
     }
     if (!isLoading && browser) {
-        g_load_done = 1;
+        atomic_store_explicit(&g_load_done, 1, memory_order_release);
     }
 }
 
@@ -340,7 +534,6 @@ static void CEF_CALLBACK on_load_start(
         g_status_code = __atomic_load_n(&g_main_response_status, __ATOMIC_ACQUIRE);
         g_load_error = 0;
         g_committed_main_frame = g_status_code != 0;
-        __atomic_store_n(&g_inflight_subresources, 0, __ATOMIC_RELEASE);
     }
 }
 
@@ -366,8 +559,8 @@ static void CEF_CALLBACK on_load_error(
         }
         fprintf(stderr, "pleb-renderer: main frame load error %d\n", errorCode);
         g_load_error = (int)errorCode;
-        g_load_done = 1;
-        g_source_done = 1;
+        atomic_store_explicit(&g_load_done, 1, memory_order_release);
+        atomic_store_explicit(&g_source_done, 1, memory_order_release);
     }
 }
 
@@ -431,7 +624,7 @@ static void CEF_CALLBACK on_before_close(
         browser->base.release(&browser->base);
     }
     g_browser_closed = 1;
-    g_source_done = 1;
+    atomic_store_explicit(&g_source_done, 1, memory_order_release);
 }
 
 static void pleb_close_browser_and_shutdown(void) {
@@ -484,16 +677,24 @@ static int pleb_set_active_request_origin(const char* url, char* err_out, size_t
     pthread_mutex_lock(&g_nav_policy_mutex);
     g_req_has_active = 1;
     g_req_is_local = is_local;
-    g_req_generation++;
+    unsigned long new_gen = ++g_req_generation;
     snprintf(g_req_host, sizeof(g_req_host), "%s", host);
     g_blocked_redirect = 0;
     g_blocked_redirect_reason[0] = '\0';
+    g_main_frame_req_id = 0;
+    memset(&g_main_diag_headers, 0, sizeof(g_main_diag_headers));
+    __atomic_store_n(&g_main_response_status, 0, __ATOMIC_RELEASE);
+    pleb_reset_subresource_state_for_generation(new_gen);
     pthread_mutex_unlock(&g_nav_policy_mutex);
     return 1;
 }
 
-static void pleb_record_blocked_redirect(const char* reason) {
+static void pleb_record_blocked_redirect(unsigned long generation, const char* reason) {
     pthread_mutex_lock(&g_nav_policy_mutex);
+    if (generation != g_req_generation) {
+        pthread_mutex_unlock(&g_nav_policy_mutex);
+        return;
+    }
     g_blocked_redirect = 1;
     if (!g_blocked_redirect_reason[0]) {
         snprintf(
@@ -503,9 +704,9 @@ static void pleb_record_blocked_redirect(const char* reason) {
             (reason && reason[0]) ? reason : "blocked unsafe CEF navigation target"
         );
     }
+    atomic_store_explicit(&g_load_done, 1, memory_order_release);
+    atomic_store_explicit(&g_source_done, 1, memory_order_release);
     pthread_mutex_unlock(&g_nav_policy_mutex);
-    g_load_done = 1;
-    g_source_done = 1;
 }
 
 static int pleb_check_blocked_redirect(char* out, size_t cap) {
@@ -522,9 +723,15 @@ static int pleb_check_blocked_redirect(char* out, size_t cap) {
 static int pleb_url_allowed_for_active_render(
     const char* url,
     int is_main_frame,
+    unsigned long* out_generation,
     char* reason_out,
     size_t reason_cap) {
     if (!url || !url[0]) {
+        if (out_generation) {
+            pthread_mutex_lock(&g_nav_policy_mutex);
+            *out_generation = g_req_generation;
+            pthread_mutex_unlock(&g_nav_policy_mutex);
+        }
         if (reason_out && reason_cap > 0) snprintf(reason_out, reason_cap, "empty CEF request URL");
         return 0;
     }
@@ -532,14 +739,17 @@ static int pleb_url_allowed_for_active_render(
     int has_active = 0;
     int req_is_local = 0;
     int allow_blank_reset = 0;
+    unsigned long generation = 0;
     char req_host[256];
     req_host[0] = '\0';
     pthread_mutex_lock(&g_nav_policy_mutex);
     has_active = g_req_has_active;
     req_is_local = g_req_is_local;
     allow_blank_reset = g_allow_blank_reset;
+    generation = g_req_generation;
     snprintf(req_host, sizeof(req_host), "%s", g_req_host);
     pthread_mutex_unlock(&g_nav_policy_mutex);
+    if (out_generation) *out_generation = generation;
 
     if (!has_active || allow_blank_reset) {
         if (pleb_streq_ascii_ci(url, "about:blank")) return 1;
@@ -646,15 +856,11 @@ static int64_t pleb_monotonic_ms(void) {
 }
 
 static void pleb_lookup_refused(const char* host, unsigned long generation) {
-    pthread_mutex_lock(&g_nav_policy_mutex);
-    int current = generation == g_req_generation;
-    pthread_mutex_unlock(&g_nav_policy_mutex);
-    if (!current) return;
     char reason[256];
     snprintf(reason, sizeof(reason),
              "blocked SSRF redirect/request to host %.150s, which leads to a local or private address",
              host);
-    pleb_record_blocked_redirect(reason);
+    pleb_record_blocked_redirect(generation, reason);
 }
 
 static void* pleb_lookup_main(void* unused) {
@@ -804,26 +1010,33 @@ static cef_return_value_t CEF_CALLBACK on_before_resource_load(
     if (!request) return RV_CONTINUE;
     cef_resource_type_t rt = request->get_resource_type(request);
     int is_main_frame = (rt == RT_MAIN_FRAME);
+    uint64_t req_id = request->get_identifier ? request->get_identifier(request) : 0;
     char* url = pleb_cef_string_to_cstr(request->get_url(request));
     char reason[256];
     reason[0] = '\0';
-    int allowed = pleb_url_allowed_for_active_render(url, is_main_frame, reason, sizeof(reason));
+    unsigned long req_gen = 0;
+    int allowed =
+        pleb_url_allowed_for_active_render(url, is_main_frame, &req_gen, reason, sizeof(reason));
     if (!allowed) {
         free(url);
         if (is_main_frame) {
-            pleb_record_blocked_redirect(reason);
+            pleb_record_blocked_redirect(req_gen, reason);
         }
         return RV_CANCEL;
     }
-    // A waiting request counts as in flight. Its completion is reported even if it is refused.
-    int tracked = pleb_is_tracked_subresource(rt);
-    if (tracked) {
-        __atomic_fetch_add(&g_inflight_subresources, 1, __ATOMIC_ACQ_REL);
+    if (is_main_frame && req_id != 0) {
+        pthread_mutex_lock(&g_nav_policy_mutex);
+        if (req_gen == g_req_generation) {
+            g_main_frame_req_id = req_id;
+        }
+        pthread_mutex_unlock(&g_nav_policy_mutex);
     }
+    // A waiting request counts as in flight. Its completion is reported even if it is refused.
+    int tracked = pleb_is_tracked_subresource(rt) && pleb_track_subresource_start(req_id, req_gen);
     cef_return_value_t result = pleb_check_destination(url, is_main_frame, callback);
     free(url);
     if (tracked && result == RV_CANCEL) {
-        pleb_inflight_dec_clamped();
+        pleb_track_subresource_cancel(req_id, req_gen);
     }
     return result;
 }
@@ -842,13 +1055,31 @@ static void CEF_CALLBACK on_resource_redirect(
     char* next_url = pleb_cef_string_ref_to_cstr(new_url);
     char reason[256];
     reason[0] = '\0';
-    int allowed = pleb_url_allowed_for_active_render(next_url, is_main_frame, reason, sizeof(reason));
+    unsigned long req_gen = 0;
+    int allowed = pleb_url_allowed_for_active_render(
+        next_url, is_main_frame, &req_gen, reason, sizeof(reason));
     free(next_url);
     if (!allowed) {
         cef_string_from_utf8("", 0, new_url);
         if (is_main_frame) {
-            pleb_record_blocked_redirect(reason);
+            pleb_record_blocked_redirect(req_gen, reason);
         }
+    }
+}
+
+static void pleb_capture_response_diag_header(
+    cef_response_t* response,
+    const char* name,
+    PlebDiagnosticHeaders* out) {
+    if (!response || !response->get_header_by_name || !name || !out) return;
+    cef_string_t key = {};
+    cef_string_utf8_to_utf16(name, strlen(name), &key);
+    cef_string_userfree_t raw = response->get_header_by_name(response, &key);
+    cef_string_clear(&key);
+    char* val = pleb_cef_string_to_cstr(raw);
+    if (val) {
+        pleb_diag_headers_capture(out, name, val);
+        free(val);
     }
 }
 
@@ -860,7 +1091,24 @@ static int CEF_CALLBACK on_resource_response(
     cef_response_t* response) {
     (void)self; (void)browser; (void)frame;
     if (request && response && request->get_resource_type(request) == RT_MAIN_FRAME) {
-        __atomic_store_n(&g_main_response_status, response->get_status(response), __ATOMIC_RELEASE);
+        uint64_t req_id = request->get_identifier ? request->get_identifier(request) : 0;
+        int status = response->get_status(response);
+        PlebDiagnosticHeaders captured = {};
+        pleb_capture_response_diag_header(response, "server", &captured);
+        pleb_capture_response_diag_header(response, "cf-mitigated", &captured);
+        pleb_capture_response_diag_header(response, "cf-ray", &captured);
+        pleb_capture_response_diag_header(response, "retry-after", &captured);
+        pleb_capture_response_diag_header(response, "www-authenticate", &captured);
+        pleb_capture_response_diag_header(response, "x-amzn-waf-action", &captured);
+        pleb_capture_response_diag_header(response, "x-datadome", &captured);
+        pleb_capture_response_diag_header(response, "x-sucuri-id", &captured);
+        pleb_capture_response_diag_header(response, "x-iinfo", &captured);
+        pthread_mutex_lock(&g_nav_policy_mutex);
+        if (g_req_has_active && (g_main_frame_req_id == 0 || req_id == g_main_frame_req_id)) {
+            g_main_diag_headers = captured;
+            __atomic_store_n(&g_main_response_status, status, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&g_nav_policy_mutex);
     }
     return 0;
 }
@@ -878,11 +1126,13 @@ static int CEF_CALLBACK on_before_browse(
     char* url = pleb_cef_string_to_cstr(request->get_url(request));
     char reason[256];
     reason[0] = '\0';
-    int allowed = pleb_url_allowed_for_active_render(url, is_main_frame, reason, sizeof(reason));
+    unsigned long req_gen = 0;
+    int allowed =
+        pleb_url_allowed_for_active_render(url, is_main_frame, &req_gen, reason, sizeof(reason));
     free(url);
     if (!allowed) {
         if (is_main_frame) {
-            pleb_record_blocked_redirect(reason);
+            pleb_record_blocked_redirect(req_gen, reason);
         }
         return 1; // cancel navigation
     }
@@ -900,54 +1150,41 @@ static void CEF_CALLBACK on_resource_load_complete(
     (void)self; (void)browser; (void)frame;
     if (!request) return;
     cef_resource_type_t rt = request->get_resource_type(request);
-    if (pleb_is_tracked_subresource(rt)) {
-        pleb_inflight_dec_clamped();
-    }
-    if (rt != RT_XHR || status != UR_SUCCESS || !response) return;
+    int is_tracked = pleb_is_tracked_subresource(rt);
+    uint64_t req_id = request->get_identifier ? request->get_identifier(request) : 0;
 
-    int http_status = response->get_status(response);
-    if (http_status < 200 || http_status >= 300) return;
-
-    char* method = pleb_cef_string_to_cstr(request->get_method(request));
-    int is_get = (!method || pleb_streq_ascii_ci(method, "GET"));
-    free(method);
-    if (!is_get) return;
-
-    char* mime = pleb_cef_string_to_cstr(response->get_mime_type(response));
-    int looks_json = pleb_contains_ascii_ci(mime, "json");
-    if (!looks_json) {
-        free(mime);
-        return;
-    }
-
-    char* url = response->get_url ? pleb_cef_string_to_cstr(response->get_url(response)) : NULL;
-    if (!url || !url[0]) {
-        free(url);
-        url = pleb_cef_string_to_cstr(request->get_url(request));
-    }
-    if (!url || !url[0]) {
-        free(url);
-        free(mime);
-        return;
-    }
-
-    pthread_mutex_lock(&g_dataset_mutex);
-    if (g_dataset_count < PLEB_MAX_CAPTURED_DATASETS) {
-        g_datasets[g_dataset_count].url = url;
-        g_datasets[g_dataset_count].mime_type = mime;
-        if (received_content_length > 0) {
-            g_datasets[g_dataset_count].byte_count = (size_t)received_content_length;
-            g_datasets[g_dataset_count].has_byte_count = 1;
-        } else {
-            g_datasets[g_dataset_count].byte_count = 0;
-            g_datasets[g_dataset_count].has_byte_count = 0;
+    int record_dataset = 0;
+    char* url = NULL;
+    char* mime = NULL;
+    if (rt == RT_XHR && status == UR_SUCCESS && response) {
+        int http_status = response->get_status(response);
+        if (http_status >= 200 && http_status < 300) {
+            char* method = pleb_cef_string_to_cstr(request->get_method(request));
+            int is_get = (!method || pleb_streq_ascii_ci(method, "GET"));
+            free(method);
+            if (is_get) {
+                mime = pleb_cef_string_to_cstr(response->get_mime_type(response));
+                if (pleb_contains_ascii_ci(mime, "json")) {
+                    url = response->get_url ? pleb_cef_string_to_cstr(response->get_url(response)) : NULL;
+                    if (!url || !url[0]) {
+                        free(url);
+                        url = pleb_cef_string_to_cstr(request->get_url(request));
+                    }
+                    if (url && url[0]) {
+                        record_dataset = 1;
+                    }
+                }
+            }
         }
-        g_dataset_count++;
+    }
+
+    if (is_tracked || record_dataset) {
+        (void)pleb_complete_tracked_subresource(
+            req_id, is_tracked, record_dataset, url, mime, received_content_length);
     } else {
         free(url);
         free(mime);
     }
-    pthread_mutex_unlock(&g_dataset_mutex);
 }
 
 static cef_resource_request_handler_t g_resource_request_handler;
@@ -982,8 +1219,8 @@ static void CEF_CALLBACK on_render_process_terminated(
     g_render_process_terminated = 1;
     g_render_termination_status = (int)status;
     g_render_termination_error = error_code;
-    g_load_done = 1;
-    g_source_done = 1;
+    atomic_store_explicit(&g_load_done, 1, memory_order_release);
+    atomic_store_explicit(&g_source_done, 1, memory_order_release);
 }
 
 static cef_request_handler_t g_request_handler;
@@ -1655,16 +1892,24 @@ static void pleb_init_cef_app(void) {
 // With `parsed_only`, a document whose parser is still blocked dumps as empty.
 static void force_dump_dom(int parsed_only) {
     char* dump_js = pleb_asprintf(
-        "console.log('%s'+(document.documentElement&&!(%d&&document.readyState==='loading')"
-        "?document.documentElement.outerHTML:''));",
-        g_marker,
-        parsed_only
+        "(function(){"
+        "var h=(document.documentElement&&!(%d&&document.readyState==='loading')"
+        "?document.documentElement.outerHTML:'');"
+        "if(h.length>%u){console.log('%s');return;}"
+        "console.log('%s'+h);"
+        "})();",
+        parsed_only,
+        PLEB_MAX_HTML_BYTES,
+        g_too_large_marker,
+        g_marker
     );
     if (!dump_js) return;
     execute_js_on_main_frame(dump_js);
     free(dump_js);
 
-    for (int i = 0; i < 100 && !g_source_done && !pleb_parent_is_dead(); i++) {
+    for (int i = 0; i < 100 && !atomic_load_explicit(&g_source_done, memory_order_acquire) &&
+                    !pleb_parent_is_dead();
+         i++) {
         cef_do_message_loop_work();
         usleep(10000);
     }
@@ -1849,8 +2094,9 @@ static void render_url_v6(const PlebRenderRequest* req) {
         return;
     }
 
-    g_load_done = 0;
-    g_source_done = 0;
+    atomic_store_explicit(&g_load_done, 0, memory_order_release);
+    atomic_store_explicit(&g_source_done, 0, memory_order_release);
+    atomic_store_explicit(&g_html_too_large, 0, memory_order_release);
     g_status_code = 0;
     g_committed_main_frame = 0;
     g_load_error = 0;
@@ -1895,7 +2141,7 @@ static void render_url_v6(const PlebRenderRequest* req) {
         while (!is_blank && pleb_monotonic_ms() - started_ms < total_cap / 2 && !pleb_parent_is_dead()) {
             cef_do_message_loop_work();
             usleep(10000);
-            if (g_load_done) {
+            if (atomic_load_explicit(&g_load_done, memory_order_acquire)) {
                 char* url = copy_main_frame_url();
                 is_blank = url && strcmp(url, "about:blank") == 0;
                 free(url);
@@ -1920,8 +2166,8 @@ static void render_url_v6(const PlebRenderRequest* req) {
             pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, "main frame unavailable", "network");
             goto cleanup;
         }
-        g_load_done = 0;
-        g_source_done = 0;
+        atomic_store_explicit(&g_load_done, 0, memory_order_release);
+        atomic_store_explicit(&g_source_done, 0, memory_order_release);
         g_committed_main_frame = 0;
         g_load_error = 0;
     }
@@ -1948,7 +2194,7 @@ static void render_url_v6(const PlebRenderRequest* req) {
     int timed_out_uncommitted = 0;
     int timed_out_parsing = 0;
 
-    while (!g_source_done && !pleb_parent_is_dead()) {
+    while (!atomic_load_explicit(&g_source_done, memory_order_acquire) && !pleb_parent_is_dead()) {
         if (pleb_check_blocked_redirect(NULL, 0)) {
             break;
         }
@@ -1979,7 +2225,7 @@ static void render_url_v6(const PlebRenderRequest* req) {
                 free(g_reveal_meta);
                 g_reveal_meta = pleb_strdup("{\"revealed_panels\":[],\"reveal_warning\":\"aborted --reveal because a control triggered page navigation\"}");
                 g_reveal_meta_len = g_reveal_meta ? strlen(g_reveal_meta) : 0;
-                g_source_done = 1;
+                atomic_store_explicit(&g_source_done, 1, memory_order_release);
                 g_load_error = 0;
                 break;
             }
@@ -1990,12 +2236,13 @@ static void render_url_v6(const PlebRenderRequest* req) {
         }
 
         if (now_ms - started_ms >= total_cap) {
-            if (g_committed_main_frame && !g_source_done) {
-                const int still_loading = !g_load_done;
+            if (g_committed_main_frame && !atomic_load_explicit(&g_source_done, memory_order_acquire)) {
+                const int still_loading = !atomic_load_explicit(&g_load_done, memory_order_acquire);
                 force_dump_dom(still_loading);
-                if (still_loading && g_source_done && g_html_len == 0) {
+                if (still_loading && atomic_load_explicit(&g_source_done, memory_order_acquire) && g_html_len == 0 &&
+                    !atomic_load_explicit(&g_html_too_large, memory_order_acquire)) {
                     timed_out_parsing = 1;
-                } else if (still_loading && g_source_done && !g_reveal_meta) {
+                } else if (still_loading && atomic_load_explicit(&g_source_done, memory_order_acquire) && !g_reveal_meta) {
                     const int wants_reveal = req->reveal && strcmp(req->reveal, "none") != 0;
                     g_reveal_meta = pleb_asprintf(
                         "{\"revealed_panels\":[],\"still_loading\":true,\"reveal_capped\":true,\"reveal_warning\":\"page was still "
@@ -2012,7 +2259,7 @@ static void render_url_v6(const PlebRenderRequest* req) {
             break;
         }
 
-        if (g_load_done && g_load_error == 0) {
+        if (atomic_load_explicit(&g_load_done, memory_order_acquire) && g_load_error == 0) {
             post_load_ms += elapsed_ms;
 
             int cur_inflight = __atomic_load_n(&g_inflight_subresources, __ATOMIC_ACQUIRE);
@@ -2025,12 +2272,13 @@ static void render_url_v6(const PlebRenderRequest* req) {
 
             if (!poll_injected && g_browser) {
                 int reveal_budget = (post_load_cap > js_cap) ? (post_load_cap - js_cap) : (post_load_cap / 2);
-                char* poller_js = pleb_build_poller_js(
+                char* poller_js = pleb_build_poller_js_ext(
                     req->wait_for_selector,
                     g_marker,
                     g_sel_err_prefix,
                     g_meta_marker,
                     g_pre_reveal_marker,
+                    g_too_large_marker,
                     req->reveal,
                     req->scroll,
                     js_cap,
@@ -2043,7 +2291,8 @@ static void render_url_v6(const PlebRenderRequest* req) {
                 poll_injected = 1;
             }
 
-            if (post_load_ms >= post_load_cap && !g_source_done) {
+            if (post_load_ms >= post_load_cap &&
+                !atomic_load_explicit(&g_source_done, memory_order_acquire)) {
                 if (g_committed_main_frame) {
                     force_dump_dom(0);
                 } else {
@@ -2095,7 +2344,8 @@ static void render_url_v6(const PlebRenderRequest* req) {
         goto cleanup;
     }
 
-    if (timed_out_uncommitted || timed_out_parsing || !g_source_done) {
+    if (timed_out_uncommitted || timed_out_parsing ||
+        !atomic_load_explicit(&g_source_done, memory_order_acquire)) {
         const char* msg = timed_out_uncommitted ? "timed out before main frame commit"
             : timed_out_parsing ? "timed out before the page was parsed (slow response or blocking script)"
             : "timed out capturing rendered DOM";
@@ -2105,9 +2355,9 @@ static void render_url_v6(const PlebRenderRequest* req) {
         if (timed_out_uncommitted && __atomic_load_n(&g_main_response_status, __ATOMIC_ACQUIRE) != 0) {
             force_dump_dom(0);
         } else if (timed_out_uncommitted) {
-            g_source_done = 1;
+            atomic_store_explicit(&g_source_done, 1, memory_order_release);
         }
-        const int unresponsive = !g_source_done;
+        const int unresponsive = !atomic_load_explicit(&g_source_done, memory_order_acquire);
         pleb_write_response_ext(
             stdout, g_status_code, req->url, NULL, 0, NULL, 0, msg, "timeout", unresponsive);
         if (unresponsive) g_render_process_terminated = 1;
@@ -2115,15 +2365,20 @@ static void render_url_v6(const PlebRenderRequest* req) {
     }
 
     {
+        PlebDiagnosticHeaders diag_snapshot = {};
+        pthread_mutex_lock(&g_nav_policy_mutex);
+        diag_snapshot = g_main_diag_headers;
+        pthread_mutex_unlock(&g_nav_policy_mutex);
         char* final_url = saved_final_url ? saved_final_url : copy_main_frame_url();
         saved_final_url = NULL;
         const char* out_url = (final_url && final_url[0]) ? final_url : req->url;
         if (strlen(out_url) > PLEB_MAX_FINAL_URL_BYTES) {
             out_url = req->url;
         }
-        if (g_html_len > PLEB_MAX_HTML_BYTES) {
+        if (atomic_load_explicit(&g_html_too_large, memory_order_acquire) ||
+            g_html_len > PLEB_MAX_HTML_BYTES) {
             free(final_url);
-            pleb_write_response(
+            pleb_write_response_full(
                 stdout,
                 g_status_code,
                 req->url,
@@ -2132,13 +2387,27 @@ static void render_url_v6(const PlebRenderRequest* req) {
                 NULL,
                 0,
                 "rendered HTML exceeded 64 MiB limit",
-                "response_too_large"
+                "response_too_large",
+                0,
+                &diag_snapshot
             );
             goto cleanup;
         }
         size_t meta_len = 0;
         char* meta_json = pleb_build_combined_meta_json(&meta_len);
-        pleb_write_response(stdout, g_status_code, out_url, g_html, g_html_len, meta_json, meta_len, NULL, NULL);
+        pleb_write_response_full(
+            stdout,
+            g_status_code,
+            out_url,
+            g_html,
+            g_html_len,
+            meta_json,
+            meta_len,
+            NULL,
+            NULL,
+            0,
+            &diag_snapshot
+        );
         free(meta_json);
         free(final_url);
     }

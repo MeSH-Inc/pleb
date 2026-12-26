@@ -323,7 +323,10 @@ fn classify_rendered_result_with_parsed(
                         "rate limited after {} render (Retry-After: {secs}s)",
                         strategy.to_ascii_uppercase()
                     ),
-                    None => format!("rate limited after {} render", strategy.to_ascii_uppercase()),
+                    None => format!(
+                        "rate limited after {} render",
+                        strategy.to_ascii_uppercase()
+                    ),
                 },
                 diagnostics,
             ),
@@ -425,7 +428,9 @@ pub(in crate::fetch) fn classify_cdp_attach_result(
             reason: BlockReason::RateLimited,
             detail: format_block_detail(
                 &match retry_after_secs {
-                    Some(secs) => format!("rate limited in attached CDP page (Retry-After: {secs}s)"),
+                    Some(secs) => {
+                        format!("rate limited in attached CDP page (Retry-After: {secs}s)")
+                    }
                     None => "rate limited in attached CDP page".to_string(),
                 },
                 &res.diagnostics,
@@ -566,9 +571,22 @@ pub(in crate::fetch) fn classify_cef_result(
             capture_meta: res.capture_meta,
             escalated,
         },
-        &DiagnosticHeaders::default(),
+        &res.diagnostic_headers,
         parsed_html,
     )
+}
+
+fn detect_cef_challenge(
+    res: &CefRenderResult,
+    parsed_html: &mut Option<ParsedHtml>,
+) -> Option<(BlockReason, String)> {
+    if let Some(challenge) = crate::policy::classify::classify_definitive_challenge_headers(
+        res.status_code,
+        &res.diagnostic_headers,
+    ) {
+        return Some((challenge.block_reason(), challenge.to_string()));
+    }
+    detect_interstitial_challenge_with_parsed(&res.html, parsed_html)
 }
 
 pub(super) async fn render_cef_checked(
@@ -590,9 +608,7 @@ pub(super) async fn render_cef_checked(
     let mut parsed_html = None;
     let (result, checked) = match first_attempt {
         Ok(first) => {
-            if let Some((block_reason, reason)) =
-                detect_interstitial_challenge_with_parsed(&first.html, &mut parsed_html)
-            {
+            if let Some((block_reason, reason)) = detect_cef_challenge(&first, &mut parsed_html) {
                 return Err(challenge_error_from_render(
                     first.final_url,
                     first.status_code,
@@ -634,9 +650,7 @@ pub(super) async fn render_cef_checked(
     };
 
     if !checked {
-        if let Some((block_reason, reason)) =
-            detect_interstitial_challenge_with_parsed(&result.html, &mut parsed_html)
-        {
+        if let Some((block_reason, reason)) = detect_cef_challenge(&result, &mut parsed_html) {
             return Err(challenge_error_from_render(
                 result.final_url,
                 result.status_code,
@@ -1038,5 +1052,105 @@ mod tests {
 
         cdp_server.abort();
         http_server.abort();
+    }
+
+    #[tokio::test]
+    async fn cef_http_202_aws_waf_header_challenge_with_clean_or_empty_html_exits_2_without_retry()
+    {
+        let state = crate::evidence::tests::StateDirectory::new();
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut waf_headers = DiagnosticHeaders::default();
+        waf_headers.capture_header("x-amzn-waf-action", "challenge");
+
+        // Clean HTML with HTTP 202 + x-amzn-waf-action: challenge must classify as Challenge (exit 2).
+        let err = classify_cef_result(
+            &ctx,
+            "https://example.com/protected",
+            CefRenderResult {
+                html: "<html><body><main><p>Normal looking page text.</p></main></body></html>"
+                    .to_string(),
+                final_url: "https://example.com/protected".to_string(),
+                status_code: 202,
+                capture_meta: Default::default(),
+                diagnostic_headers: waf_headers.clone(),
+            },
+            None,
+            true,
+        )
+        .err()
+        .expect("HTTP 202 + AWS WAF challenge header must fail as Challenge");
+        assert_eq!(err.exit_code(), 2, "expected exit code 2, got {err:?}");
+        assert!(matches!(
+            err,
+            FetchError::Challenge {
+                status: 202,
+                block_reason: BlockReason::BotChallenge,
+                ..
+            }
+        ));
+
+        // Even with empty HTML (which would normally trigger a CEF retry), header challenge
+        // must terminate immediately after 1 renderer invocation.
+        #[cfg(unix)]
+        {
+            let count_file = state.path().join("cef-calls.log");
+            let cef_dir = state.path().join("cef");
+            std::fs::create_dir_all(&cef_dir).unwrap();
+            let mock_bin = cef_dir.join("pleb-renderer");
+            let platform = crate::transport::cef::expected_platform_sandbox();
+            let script = format!(
+                r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
+import json, sys
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "policy_revision": "egress-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.flush()
+for raw in sys.stdin:
+    req = json.loads(raw)
+    with open({count_file:?}, "a") as f:
+        f.write("1\n")
+    hdr = {{"status_code": 202, "final_url": req["url"], "html_bytes": 0, "error": None, "diagnostic_headers": {{"waf_action": "aws-waf:challenge"}}}}
+    sys.stdout.write(json.dumps(hdr) + "\n")
+    sys.stdout.flush()
+"#,
+                platform = platform,
+                count_file = count_file.display().to_string(),
+            );
+            std::fs::write(&mock_bin, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let renderer = CefRenderer::new_direct(state.path().to_path_buf(), None, false);
+            let err = render_cef_checked(
+                &renderer,
+                "https://example.com/empty-waf",
+                None,
+                crate::extract::RevealPolicy::None,
+                0,
+                Duration::from_secs(10),
+            )
+            .await
+            .err()
+            .expect("empty 202 AWS WAF challenge must return Challenge immediately");
+            assert_eq!(err.exit_code(), 2);
+            assert!(matches!(err, FetchError::Challenge { status: 202, .. }));
+            let calls = std::fs::read_to_string(&count_file).unwrap_or_default();
+            assert_eq!(
+                calls.lines().count(),
+                1,
+                "must not retry CEF on header challenge"
+            );
+        }
     }
 }

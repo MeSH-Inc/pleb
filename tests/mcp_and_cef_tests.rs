@@ -2521,15 +2521,40 @@ async fn w2a_mcp_initialize_serializes_against_active_and_subsequent_calls() {
         .unwrap(),
     );
     let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+    // Contrast baseline: under 2025-11-25, `pleb_status` emits structuredContent.
+    send_rpc(
+        &mut writer,
+        &mut reader,
+        &initialize_request(0, "2025-11-25"),
+    )
+    .await;
+    let baseline = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({"jsonrpc":"2.0","id":99,"method":"tools/call","params":{
+            "name":"pleb_status","arguments":{}
+        }}),
+    )
+    .await;
+    assert!(baseline.get("error").is_none(), "{baseline}");
+    assert_eq!(baseline["result"]["isError"], false, "{baseline}");
+    assert!(
+        baseline["result"].get("structuredContent").is_some(),
+        "2025-11-25 pleb_status must emit structuredContent: {baseline}"
+    );
+
     writer
         .write_all(
             format!(
-                "{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n",
                 json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
                     "name":"pleb_fetch","arguments":{"url":format!("{base}/before"),"no_cache":true}
                 }}),
                 initialize_request(2, "2024-11-05"),
                 json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+                    "name":"pleb_status","arguments":{}
+                }}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
                     "name":"pleb_fetch","arguments":{"url":format!("{base}/after"),"no_cache":true}
                 }}),
             )
@@ -2542,7 +2567,7 @@ async fn w2a_mcp_initialize_serializes_against_active_and_subsequent_calls() {
         .await
         .unwrap()
         .unwrap();
-    // Neither initialize (2) nor /after (3) may overtake active /before (1).
+    // Neither initialize (2) nor /after (4) may overtake active /before (1).
     assert!(
         tokio::time::timeout(Duration::from_millis(80), origin.accept())
             .await
@@ -2588,12 +2613,25 @@ async fn w2a_mcp_initialize_serializes_against_active_and_subsequent_calls() {
         )
         .await
         .unwrap();
-    line.clear();
-    reader.read_line(&mut line).await.unwrap();
-    let r3: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(r3["id"], 3);
-    // 2024-11-05 omits structuredContent, proving initialize took effect before /after.
-    assert!(r3["result"].get("structuredContent").is_none());
+
+    let mut replies = std::collections::HashMap::new();
+    for _ in 0..2 {
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let val: Value = serde_json::from_str(&line).unwrap();
+        replies.insert(val["id"].as_i64().unwrap(), val);
+    }
+    let r3 = &replies[&3];
+    assert!(r3.get("error").is_none(), "{r3}");
+    assert_eq!(r3["result"]["isError"], false, "{r3}");
+    // Unlike 2025-11-25 above, 2024-11-05 omits structuredContent on pleb_status.
+    assert!(
+        r3["result"].get("structuredContent").is_none(),
+        "2024-11-05 pleb_status must omit structuredContent: {r3}"
+    );
+    let r4 = &replies[&4];
+    assert!(r4.get("error").is_none(), "{r4}");
+    assert_eq!(r4["result"]["isError"], false, "{r4}");
 
     drop(writer);
     handle.await.unwrap();
@@ -2653,6 +2691,7 @@ async fn w2a_mcp_evidence_delete_commit_boundary_never_drops_committed_outcome()
     )
     .await;
 
+    let mut del_replies = std::collections::HashMap::<String, Value>::new();
     for (idx, snap_id) in snap_ids.iter().enumerate() {
         let del_id = 10 + idx as i64;
         let ping_id = 100 + idx as i64;
@@ -2673,43 +2712,55 @@ async fn w2a_mcp_evidence_delete_commit_boundary_never_drops_committed_outcome()
             .await
             .unwrap();
 
-        let mut got_del = None;
         loop {
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
             let reply: Value = serde_json::from_str(&line).unwrap();
             if reply["id"] == json!(del_id) {
-                got_del = Some(reply);
+                del_replies.insert(snap_id.as_str().to_string(), reply);
             } else if reply["id"] == json!(ping_id) {
                 break;
             }
         }
-        // Barrier: wait briefly in case the committed delete finishes right after ping.
-        let still_exists = store
-            .list_snapshots(&col)
-            .unwrap()
-            .snapshots
-            .contains_key(snap_id.as_str());
-        if got_del.is_none() && !still_exists {
-            let mut line = String::new();
-            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
-                .await
-                .expect("committed delete MUST deliver its reply even after cancel")
-                .unwrap();
-            got_del = Some(serde_json::from_str(&line).unwrap());
+    }
+
+    // Drain server shutdown completely before reading storage (never race `ping`!).
+    drop(writer);
+    handle.await.unwrap();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap() == 0 {
+            break;
         }
-        if let Some(reply) = got_del {
-            assert_eq!(reply["id"], del_id);
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        if let Some(id) = reply["id"].as_i64() {
+            if (10..15).contains(&id) {
+                let snap_id = snap_ids[(id - 10) as usize].as_str().to_string();
+                del_replies.insert(snap_id, reply);
+            }
+        }
+    }
+
+    let remaining = store.list_snapshots(&col).unwrap().snapshots;
+    for snap_id in &snap_ids {
+        let deleted_in_store = !remaining.contains_key(snap_id.as_str());
+        if let Some(reply) = del_replies.get(snap_id.as_str()) {
             assert_eq!(reply["result"]["isError"], false, "{reply}");
             assert_eq!(
                 reply["result"]["structuredContent"]["deleted_snapshot_id"],
                 snap_id.as_str()
             );
+            assert!(
+                deleted_in_store,
+                "delete reply delivered but snapshot {snap_id} still exists"
+            );
+        } else {
+            assert!(
+                !deleted_in_store,
+                "snapshot {snap_id} was deleted without delivering a reply"
+            );
         }
     }
-
-    drop(writer);
-    handle.await.unwrap();
 }
 
 #[tokio::test]
@@ -3038,15 +3089,20 @@ async fn w2a_mcp_evidence_capture_cancel_during_fetch_aborts_cleanly_and_race_is
             break;
         }
     }
-    let committed_snaps = store.list_snapshots(&col).unwrap().snapshots;
-    if !committed_snaps.is_empty() && got_capture.is_none() {
+    // Wait for `serve_io` to exit and drain any committed blocking capture before checking storage.
+    drop(writer);
+    handle.await.unwrap();
+    loop {
         let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
-            .await
-            .expect("committed capture MUST deliver its reply even after cancel")
-            .unwrap();
-        got_capture = Some(serde_json::from_str(&line).unwrap());
+        if reader.read_line(&mut line).await.unwrap() == 0 {
+            break;
+        }
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        if reply["id"] == 3 {
+            got_capture = Some(reply);
+        }
     }
+    let committed_snaps = store.list_snapshots(&col).unwrap().snapshots;
     if let Some(reply) = got_capture {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         let sid = reply["result"]["structuredContent"]["snapshot_id"]
@@ -3054,9 +3110,102 @@ async fn w2a_mcp_evidence_capture_cancel_during_fetch_aborts_cleanly_and_race_is
             .unwrap();
         assert!(committed_snaps.contains_key(sid));
     } else {
-        assert!(committed_snaps.is_empty());
+        assert!(
+            committed_snaps.is_empty(),
+            "capture committed snapshot(s) without delivering a reply: {:?}",
+            committed_snaps.keys().collect::<Vec<_>>()
+        );
     }
+}
 
+#[tokio::test]
+async fn mcp_ping_responds_immediately_while_evidence_capture_waits_on_external_flock() {
+    use pleb::evidence::{CollectionName, EvidenceStore, McpAccess, DEFAULT_MAX_TOTAL_BYTES};
+
+    let dir = TempStateDir::new();
+    let store = EvidenceStore::new(dir.path()).unwrap();
+    let col = CollectionName::parse("audit").unwrap();
+    store
+        .init_collection(&col, DEFAULT_MAX_TOTAL_BYTES, 16, McpAccess::ReadWrite)
+        .unwrap();
+
+    // Hold an external exclusive flock on `audit.lock` simulating cross-process contention.
+    let lock_path = dir.path().join("evidence/.locks/audit.lock");
+    let ext_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    ext_lock.lock().unwrap();
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", origin.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = origin.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = "<html><body><main><h1>Locked Capture</h1></main></body></html>";
+            let _ = sock
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+    send_rpc(
+        &mut writer,
+        &mut reader,
+        &initialize_request(0, "2025-11-25"),
+    )
+    .await;
+
+    let started = std::time::Instant::now();
+    writer
+        .write_all(
+            format!(
+                "{}\n{}\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                    "name":"pleb_evidence","arguments":{
+                        "action":"capture","collection":"audit","url":format!("{base}/locked")
+                    }
+                }}),
+                json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_millis(250), reader.read_line(&mut line))
+        .await
+        .expect("ping must NOT block on contended evidence flock")
+        .unwrap();
+    let ping_reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(ping_reply["id"], 2, "{ping_reply}");
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "ping took {:?} under contended evidence flock",
+        started.elapsed()
+    );
+
+    drop(ext_lock);
     drop(writer);
     handle.await.unwrap();
+    srv.abort();
 }

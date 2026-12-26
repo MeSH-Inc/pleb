@@ -46,6 +46,7 @@ fi
 
 export PLEB_NO_HOME_CEF=1
 export PLEB_NO_KEYCHAIN=1
+export PLEB_REQUIRE_SANITIZERS="${PLEB_REQUIRE_SANITIZERS:-1}"
 
 if [[ "$USE_CONTAINER" -eq 1 ]]; then
     if command -v podman >/dev/null 2>&1; then
@@ -72,6 +73,7 @@ if [[ "$USE_CONTAINER" -eq 1 ]]; then
         -e CARGO_TARGET_DIR=/tmp/pleb-ci-target \
         -e PLEB_MSRV="${PLEB_MSRV:-1.92.0}" \
         -e PLEB_RUN_LIVE_CEF="${PLEB_RUN_LIVE_CEF:-0}" \
+        -e PLEB_REQUIRE_SANITIZERS="${PLEB_REQUIRE_SANITIZERS:-1}" \
         -v "${REPO_ROOT}:/src${MOUNT_OPT}" \
         -w /src \
         "$CONTAINER_IMAGE" \
@@ -134,6 +136,24 @@ cargo test --locked
 echo "--- :test_tube: Cronet-enabled test suite + corpus ratchet"
 cargo test --features cronet --locked
 cargo test --features cronet --locked --test corpus_evaluation
+
+if [[ "${PLEB_RUN_LIVE_CEF:-0}" == "1" ]]; then
+    echo "--- :test_tube: Live CEF protocol & egress-v1 tests (--ignored)"
+    LIVE_CEF_LOG="${WORK_TMP}/live-cef.log"
+    cargo test --features cronet --locked --test cef_protocol_tests -- --ignored | tee "$LIVE_CEF_LOG"
+    LIVE_CEF_PASSED="$(python3 -c '
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+matches = re.findall(r"^test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;", text, flags=re.MULTILINE)
+if not matches:
+    sys.exit("missing cargo test summary for live CEF suite")
+passed, failed, ignored = map(int, matches[-1])
+if failed != 0 or ignored != 0 or passed < 5:
+    sys.exit(f"unexpected live CEF result: passed={passed} failed={failed} ignored={ignored} (expected >= 5 passed, 0 failed, 0 ignored)")
+print(passed)
+' "$LIVE_CEF_LOG")"
+    echo "Live CEF suite passed ${LIVE_CEF_PASSED} ignored test(s)."
+fi
 
 MSRV_TOOLCHAIN="${PLEB_MSRV:-1.92.0}"
 if ! command -v rustup >/dev/null 2>&1; then

@@ -4997,3 +4997,410 @@ fn mcp_server_holds_new_calls_until_running_ones_finish() {
     );
     finish_upgraded_mcp(&mut child, stdin, dir.path());
 }
+
+#[tokio::test]
+async fn spawned_daemon_is_reparented_away_from_parent_and_leaves_no_zombie() {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let (base, _slow) = spawn_daemon_test_server().await;
+    let dir = TempStateDir::new();
+    let _resp = daemon_http_get_with_executable(
+        dir.path(),
+        None,
+        Duration::from_secs(5),
+        65_536,
+        Duration::from_secs(30),
+        false,
+        &format!("{base}/fast-a"),
+        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+    )
+    .await
+    .unwrap();
+
+    let status = wait_for_ping(dir.path()).await;
+    let daemon_pid = status.pid;
+    let ppid_out = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &daemon_pid.to_string()])
+        .output()
+        .unwrap();
+    let ppid: u32 = String::from_utf8_lossy(&ppid_out.stdout)
+        .trim()
+        .parse()
+        .unwrap();
+    assert_ne!(
+        ppid,
+        std::process::id(),
+        "detached daemon must be double-forked away from spawning parent (got ppid={ppid})"
+    );
+    if cfg!(target_os = "macos") {
+        assert_eq!(ppid, 1, "on macOS detached daemon must reparent to PID 1");
+    }
+
+    assert!(daemon_stop(dir.path()).await.unwrap());
+    // Wait briefly and verify no zombie remains for daemon_pid.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let stat_out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &daemon_pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_string();
+    assert!(
+        stat.is_empty() || !stat.starts_with('Z'),
+        "stopped daemon pid {daemon_pid} remained zombie: stat={stat:?}"
+    );
+}
+
+#[tokio::test]
+async fn daemon_idle_timeout_does_not_abort_long_running_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone")
+                .await;
+        }
+    });
+
+    let dir = TempStateDir::new();
+    let dir_srv = dir.path().to_path_buf();
+    let daemon =
+        tokio::spawn(async move { run_daemon(dir_srv, Duration::from_millis(200), false).await });
+    wait_for_ping(dir.path()).await;
+
+    let resp = daemon_http_get(
+        dir.path(),
+        None,
+        Duration::from_secs(5),
+        65_536,
+        Duration::from_millis(200),
+        false,
+        &format!("{base}/slow"),
+    )
+    .await
+    .expect("600ms request must complete despite 200ms idle timeout");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"done");
+
+    tokio::time::timeout(Duration::from_secs(2), daemon)
+        .await
+        .expect("daemon must exit on idle timeout after request finishes")
+        .unwrap()
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn daemon_sigterm_during_connection_churn_shuts_down_gracefully() {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let dir = TempStateDir::new();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .args([
+            "--state-dir",
+            dir.path().to_str().unwrap(),
+            "daemon",
+            "run",
+            "--daemon-idle-timeout",
+            "30",
+        ])
+        .env("PLEB_NO_HOME_CEF", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let status = wait_for_ping(dir.path()).await;
+    let pid = status.pid;
+    assert_eq!(pid, child.id());
+
+    let stop_churn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop_churn);
+    let dir_c = dir.path().to_path_buf();
+    let churn = tokio::spawn(async move {
+        while !stop_c.load(Ordering::Relaxed) {
+            let _ = daemon_ping(&dir_c).await;
+            tokio::task::yield_now().await;
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "failed to send SIGTERM to daemon");
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let exit_status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not exit promptly on SIGTERM during churn"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    stop_churn.store(true, Ordering::Relaxed);
+    let _ = churn.await;
+    assert!(exit_status.success(), "daemon exited with {exit_status:?}");
+    assert!(!socket_path(dir.path()).exists());
+}
+
+#[tokio::test]
+async fn client_respawns_daemon_automatically_after_shutdown_drain_completes() {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let (base, slow) = spawn_daemon_test_server().await;
+    let dir = TempStateDir::new();
+    let bin = Path::new(env!("CARGO_BIN_EXE_pleb"));
+
+    // Prime daemon #1.
+    let _ = daemon_http_get_with_executable(
+        dir.path(),
+        None,
+        Duration::from_secs(5),
+        65_536,
+        Duration::from_secs(30),
+        false,
+        &format!("{base}/fast-a"),
+        Some(bin),
+    )
+    .await
+    .unwrap();
+    let daemon1 = wait_for_ping(dir.path()).await;
+
+    // Start a ~1s in-flight request on daemon #1.
+    let d1 = dir.path().to_path_buf();
+    let slow_url = format!("{base}/slow");
+    let req1 = tokio::spawn(async move {
+        daemon_http_get_with_executable(
+            &d1,
+            None,
+            Duration::from_secs(5),
+            65_536,
+            Duration::from_secs(30),
+            false,
+            &slow_url,
+            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), slow.started.notified())
+        .await
+        .expect("slow request reached origin");
+
+    // Send Shutdown directly on daemon.sock so daemon #1 unlinks socket and drains.
+    let mut shut_stream = tokio::net::UnixStream::connect(socket_path(dir.path()))
+        .await
+        .unwrap();
+    shut_stream
+        .write_all(b"{\"op\":\"shutdown\"}\n")
+        .await
+        .unwrap();
+    shut_stream.flush().await.unwrap();
+    let mut reader = BufReader::new(shut_stream);
+    let mut line = String::new();
+    let _ = reader.read_line(&mut line).await.unwrap();
+    drop(reader);
+
+    // Wait briefly until socket is unlinked while daemon #1 is still holding daemon.lock.
+    for _ in 0..50 {
+        if !socket_path(dir.path()).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!socket_path(dir.path()).exists());
+    assert!(pleb::daemon::is_daemon_running(dir.path()));
+
+    // Issue client request #2 DURING daemon #1's drain window.
+    let d2 = dir.path().to_path_buf();
+    let fast_url = format!("{base}/fast-b");
+    let req2 = tokio::spawn(async move {
+        daemon_http_get_with_executable(
+            &d2,
+            None,
+            Duration::from_secs(5),
+            65_536,
+            Duration::from_secs(30),
+            false,
+            &fast_url,
+            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        )
+        .await
+    });
+
+    // Release daemon #1's in-flight request after 400ms.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    slow.release.notify_one();
+
+    let r1 = req1
+        .await
+        .unwrap()
+        .expect("in-flight request on daemon #1 succeeds");
+    assert_eq!(r1.body, b"done");
+    let r2 = req2
+        .await
+        .unwrap()
+        .expect("request #2 arriving during drain must respawn daemon #2 and succeed");
+    assert_eq!(r2.body, b"beta");
+    let daemon2 = wait_for_ping(dir.path()).await;
+    assert_ne!(daemon1.pid, daemon2.pid);
+
+    let _ = daemon_stop(dir.path()).await;
+}
+
+#[tokio::test]
+async fn stalled_cef_reader_does_not_block_second_client_from_acquiring_single_slot() {
+    use pleb::transport::cef::CefRenderOptions;
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let dir = TempStateDir::new();
+    let cef_dir = dir.path().join("cef");
+    std::fs::create_dir_all(&cef_dir).unwrap();
+    let renderer_bin = cef_dir.join("pleb-renderer");
+    let big_done_marker = dir.path().join("big-sent");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+# PLEB_RENDERER_POLICY=egress-v1
+# PLEB_RENDERER_LIFECYCLE=lifecycle-v1
+import json, sys, time
+big_done = {big_done_marker:?}
+sys.stdout.write(json.dumps({{
+    "ready": True,
+    "protocol": "v6-meta",
+    "sandbox_capability": "sandbox-v1",
+    "policy_revision": "egress-v1",
+    "lifecycle_capability": "lifecycle-v1",
+    "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}},
+    "error": None,
+    "error_kind": None,
+}}) + "\n")
+sys.stdout.flush()
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        break
+    req = json.loads(line)
+    url = req["url"]
+    if "big" in url:
+        html = (b"<html><body>" + b"A" * (4 * 1024 * 1024) + b"</body></html>")
+    else:
+        time.sleep(0.05)
+        html = b"<html><body>fast-slot-ok</body></html>"
+    hdr = {{"status_code": 200, "final_url": url, "html_bytes": len(html), "meta_bytes": 0, "error": None}}
+    sys.stdout.write(json.dumps(hdr) + "\n")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(html)
+    sys.stdout.buffer.flush()
+    if "big" in url:
+        with open(big_done, "w") as mf:
+            mf.write("done\n")
+"#,
+        big_done_marker = big_done_marker,
+        platform = pleb::transport::cef::expected_platform_sandbox(),
+    );
+    std::fs::write(&renderer_bin, script).unwrap();
+    std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stderr_log = dir.path().join("daemon.stderr");
+    let stderr_file = std::fs::File::create(&stderr_log).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .args([
+            "--state-dir",
+            dir.path().to_str().unwrap(),
+            "daemon",
+            "run",
+            "--daemon-idle-timeout",
+            "30",
+        ])
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_CEF_MAX_SLOTS", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_file))
+        .spawn()
+        .unwrap();
+    let mut ready = false;
+    for _ in 0..200 {
+        if let Some(status) = child.try_wait().unwrap() {
+            let err = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+            panic!("daemon exited early ({status:?}): {err}");
+        }
+        if daemon_ping(dir.path()).await.is_some() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ready,
+        "timed out waiting for daemon ping at {}: {}",
+        dir.path().display(),
+        std::fs::read_to_string(&stderr_log).unwrap_or_default()
+    );
+
+    // Client #1 sends a 4 MiB CefRender request and reads 0 bytes.
+    let mut stalled = tokio::net::UnixStream::connect(socket_path(dir.path()))
+        .await
+        .unwrap();
+    let req1 = serde_json::json!({
+        "op": "cef_render",
+        "url": "https://mock.example/big",
+        "wait_for_selector": null,
+        "proxy": null,
+        "timeout_ms": 10000,
+        "reveal": "none",
+        "scroll_steps": 0,
+        "expected_protocol_version": PROTOCOL_VERSION,
+        "expected_build_id": BUILD_ID,
+    });
+    stalled
+        .write_all(format!("{req1}\n").as_bytes())
+        .await
+        .unwrap();
+    stalled.flush().await.unwrap();
+    // Wait until the mock renderer finishes emitting the 4 MiB payload and the
+    // daemon begins writing it into client #1's unread Unix socket buffer.
+    for _ in 0..200 {
+        if big_done_marker.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        big_done_marker.exists(),
+        "mock renderer never finished emitting /big: {}",
+        std::fs::read_to_string(&stderr_log).unwrap_or_default()
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Client #2 MUST immediately acquire the single CEF slot and finish while client #1 stays stalled.
+    let started = Instant::now();
+    let fast = tokio::time::timeout(
+        Duration::from_secs(2),
+        pleb::daemon::daemon_cef_render(
+            dir.path(),
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            false,
+            "https://mock.example/fast",
+            &CefRenderOptions::default(),
+        ),
+    )
+    .await
+    .expect("client #2 must not wait for stalled client #1 write")
+    .unwrap();
+    assert!(fast.html.contains("fast-slot-ok"));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "client #2 took {:?}",
+        started.elapsed()
+    );
+
+    drop(stalled);
+    let _ = daemon_stop(dir.path()).await;
+    let _ = child.wait();
+}

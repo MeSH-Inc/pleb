@@ -119,7 +119,7 @@ impl Upgrader {
             }
         }
         let deadline = self.hold_deadline(&replacement);
-        if !self.progress.wait_idle(received, deadline) {
+        if !self.wait_ready_to_exec(received, deadline) {
             return;
         }
         if replacement_executable().as_ref() != Some(&replacement) {
@@ -129,6 +129,9 @@ impl Upgrader {
         if let Some(renderer) = self.ctx.cdp_renderer() {
             self.runtime.block_on(renderer.drain());
         }
+        // Shut down and reap any direct in-process CEF renderer before `execve`
+        // so the replacement image never inherits an orphaned/zombie browser child.
+        self.runtime.block_on(self.ctx.cef.shutdown_direct());
         let protocol = *self
             .progress
             .protocol
@@ -149,6 +152,23 @@ impl Upgrader {
             replacement.path.display()
         );
         self.rejected = Some(replacement);
+    }
+
+    pub(super) fn wait_ready_to_exec(&self, received: usize, deadline: Instant) -> bool {
+        loop {
+            if !self.progress.wait_idle(received, deadline) {
+                return false;
+            }
+            if !self.ctx.wait_background_idle(deadline) {
+                return false;
+            }
+            if self.progress.is_idle(received) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+        }
     }
 
     fn hold_deadline(&mut self, replacement: &ReplacementExecutable) -> Instant {
@@ -275,5 +295,70 @@ mod tests {
         assert_eq!(parse_resume("42:2099-01-01", 42), Some((None, "unknown")));
         assert_eq!(parse_resume("42:2025-06-18:abc", 43), None);
         assert_eq!(parse_resume("garbage", 42), None);
+    }
+
+    #[tokio::test]
+    async fn upgrader_waits_for_tracked_blocking_commit_after_progress_is_idle() {
+        use std::sync::atomic::AtomicBool;
+        let dir = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-conc7", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = Arc::new(
+            RuntimeContext::new(crate::runtime::RuntimeConfig {
+                state_dir: dir.clone(),
+                use_daemon: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let progress = Arc::new(Progress::default());
+        progress.reply_queued();
+        progress.mark_handled(1, Some("2025-11-25"));
+        progress.reply_written();
+        assert!(progress.is_idle(1));
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        let dir_c = dir.clone();
+
+        // Simulate a canceled MCP request whose detached stats compaction is still mid-commit.
+        let handle = ctx.spawn_blocking_tracked(move || {
+            crate::stats::record_event_at(
+                &dir_c,
+                crate::stats::StatsEvent::Evidence {
+                    surface: crate::surface::CallerSurface::Mcp,
+                    op: crate::stats::EvidenceOpKind::Capture,
+                    ok: true,
+                },
+                crate::calendar::now_unix_secs(),
+            );
+            entered_c.wait();
+            release_c.wait();
+            let _ = crate::stats::storage::compact_blocking(&dir_c);
+        });
+        drop(handle);
+        entered.wait();
+
+        let upgrader = Upgrader::new(Arc::clone(&ctx), Arc::clone(&progress));
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_c = Arc::clone(&ready);
+        let waiter = std::thread::spawn(move || {
+            let ok = upgrader.wait_ready_to_exec(1, Instant::now() + Duration::from_secs(5));
+            ready_c.store(ok, Ordering::Release);
+            ok
+        });
+
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            !ready.load(Ordering::Acquire),
+            "Upgrader must NOT proceed to execve while tracked blocking commit is running"
+        );
+
+        release.wait();
+        assert!(waiter.join().unwrap());
+        assert!(ready.load(Ordering::Acquire));
+        assert!(!dir.join("stats/journal.jsonl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

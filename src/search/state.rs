@@ -37,6 +37,12 @@ pub struct ProviderHealthEntry {
     /// When a quota error last asked for a new report. Older refreshes do not answer it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub budget_refresh_requested_epoch_ms: u64,
+    /// Monotonic per-provider reservation sequence assigned at dispatch time.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_reservation_seq: u64,
+    /// Highest reservation sequence whose outcome updated cooldown, error, or budget state.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_outcome_seq: u64,
 }
 
 impl ProviderHealthEntry {
@@ -50,6 +56,7 @@ impl ProviderHealthEntry {
         {
             self.cooldown_until_epoch_secs = 0;
             self.last_error_status = None;
+            self.last_outcome_seq = 0;
             if self.budget.take().is_some() {
                 // Its report is gone, so that key has to ask again when it returns.
                 self.budget_refresh_after.remove(previous);
@@ -84,7 +91,7 @@ pub enum DispatchDecision {
 
 #[derive(Debug, Clone)]
 pub(crate) struct FederatedReservation {
-    pub selected: Vec<(usize, ConcreteProvider, u64)>,
+    pub selected: Vec<(usize, ConcreteProvider, u64, u64)>,
     pub skipped: Vec<SkippedProvider>,
 }
 
@@ -199,7 +206,7 @@ fn record_reservation(
     fingerprint: Option<&str>,
     slot_ms: u64,
     month_key: &str,
-) {
+) -> u64 {
     let entry = map.entry(provider.as_str().to_string()).or_default();
     if entry.month_key != month_key {
         entry.month_key = month_key.to_string();
@@ -208,28 +215,8 @@ fn record_reservation(
     entry.month_requests = entry.month_requests.saturating_add(1);
     entry.last_used_epoch_ms = slot_ms;
     entry.adopt_key(fingerprint);
-}
-
-pub(crate) async fn reserve_dispatch(
-    state_dir: &Path,
-    ordered_candidates: Vec<ConcreteProvider>,
-    conserve: Vec<ConcreteProvider>,
-    fingerprints: BTreeMap<ConcreteProvider, String>,
-    timeout_ms: u64,
-) -> Result<DispatchDecision> {
-    let dir = state_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        reserve_dispatch_sync(
-            &dir,
-            &ordered_candidates,
-            &conserve,
-            &fingerprints,
-            now_epoch_ms(),
-            timeout_ms,
-        )
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))?
+    entry.last_reservation_seq = entry.last_reservation_seq.saturating_add(1);
+    entry.last_reservation_seq
 }
 
 /// `conserve` lists budget-conserved providers: a Brave burst never spills onto them, since
@@ -242,6 +229,25 @@ pub fn reserve_dispatch_sync(
     now_ms: u64,
     timeout_ms: u64,
 ) -> Result<DispatchDecision> {
+    reserve_dispatch_with_seq_sync(
+        state_dir,
+        ordered_candidates,
+        conserve,
+        fingerprints,
+        now_ms,
+        timeout_ms,
+    )
+    .map(|(decision, _)| decision)
+}
+
+pub(crate) fn reserve_dispatch_with_seq_sync(
+    state_dir: &Path,
+    ordered_candidates: &[ConcreteProvider],
+    conserve: &[ConcreteProvider],
+    fingerprints: &BTreeMap<ConcreteProvider, String>,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<(DispatchDecision, Option<u64>)> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
     let path = state_dir.join(STATE_FILE_NAME);
@@ -270,7 +276,7 @@ pub fn reserve_dispatch_sync(
     }
 
     if healthy.is_empty() {
-        return Ok(DispatchDecision::AllCooledDown { skipped });
+        return Ok((DispatchDecision::AllCooledDown { skipped }, None));
     }
 
     let (brave_in_burst, brave_prev_ms) = brave_burst_state(map.get("brave"), now_ms);
@@ -297,65 +303,36 @@ pub fn reserve_dispatch_sync(
 
     let slot_ms = now_ms.saturating_add(wait_ms);
     let fp = fingerprints.get(&selected).map(String::as_str);
-    record_reservation(&mut map, selected, fp, slot_ms, &month_key);
+    let seq = record_reservation(&mut map, selected, fp, slot_ms, &month_key);
     save_state_atomic(&path, &map)?;
 
-    Ok(DispatchDecision::Selected {
-        provider: selected,
-        wait_ms,
-        skipped,
-    })
+    Ok((
+        DispatchDecision::Selected {
+            provider: selected,
+            wait_ms,
+            skipped,
+        },
+        Some(seq),
+    ))
 }
 
-pub(crate) async fn reserve_explicit(
+pub(crate) fn reserve_explicit_sync(
     state_dir: &Path,
     provider: ConcreteProvider,
-    fingerprint: Option<String>,
-) -> Result<()> {
-    let dir = state_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        ensure_private_dir(&dir)?;
-        let _lock = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
-        let path = dir.join(STATE_FILE_NAME);
-        let mut map = read_state_map(&path);
-        let now_ms = now_epoch_ms();
-        let month_key = utc_month_key(now_ms / 1_000);
-        record_reservation(
-            &mut map,
-            provider,
-            fingerprint.as_deref(),
-            now_ms,
-            &month_key,
-        );
-        save_state_atomic(&path, &map)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))?
+    fingerprint: Option<&str>,
+    now_ms: u64,
+) -> Result<u64> {
+    ensure_private_dir(state_dir)?;
+    let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
+    let path = state_dir.join(STATE_FILE_NAME);
+    let mut map = read_state_map(&path);
+    let month_key = utc_month_key(now_ms / 1_000);
+    let seq = record_reservation(&mut map, provider, fingerprint, now_ms, &month_key);
+    save_state_atomic(&path, &map)?;
+    Ok(seq)
 }
 
-pub(crate) async fn reserve_federated(
-    state_dir: &Path,
-    configured: Vec<ConcreteProvider>,
-    conserve: Vec<ConcreteProvider>,
-    fingerprints: BTreeMap<ConcreteProvider, String>,
-    timeout_ms: u64,
-) -> Result<FederatedReservation> {
-    let dir = state_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        reserve_federated_sync(
-            &dir,
-            &configured,
-            &conserve,
-            &fingerprints,
-            now_epoch_ms(),
-            timeout_ms,
-        )
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))?
-}
-
-fn reserve_federated_sync(
+pub(crate) fn reserve_federated_sync(
     state_dir: &Path,
     configured: &[ConcreteProvider],
     conserve: &[ConcreteProvider],
@@ -455,42 +432,34 @@ fn reserve_federated_sync(
         };
         let slot_ms = now_ms.saturating_add(wait_ms);
         let fp = fingerprints.get(&provider).map(String::as_str);
-        record_reservation(&mut map, provider, fp, slot_ms, &month_key);
-        selected.push((slot, provider, wait_ms));
+        let seq = record_reservation(&mut map, provider, fp, slot_ms, &month_key);
+        selected.push((slot, provider, wait_ms, seq));
     }
 
     save_state_atomic(&path, &map)?;
     Ok(FederatedReservation { selected, skipped })
 }
 
-pub(crate) async fn record_outcome(
-    state_dir: &Path,
-    provider: ConcreteProvider,
-    fingerprint: Option<String>,
-    outcome: DispatchOutcome,
-) -> Result<()> {
-    let dir = state_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        record_outcome_sync(
-            &dir,
-            provider,
-            fingerprint.as_deref(),
-            outcome,
-            now_epoch_secs(),
-        )
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))?
-}
-
 fn is_quota_error(status: Option<u16>) -> bool {
     matches!(status, Some(402 | 432 | 433))
 }
 
+#[cfg(test)]
 pub(crate) fn record_outcome_sync(
     state_dir: &Path,
     provider: ConcreteProvider,
     fingerprint: Option<&str>,
+    outcome: DispatchOutcome,
+    now_secs: u64,
+) -> Result<()> {
+    record_outcome_with_seq_sync(state_dir, provider, fingerprint, None, outcome, now_secs)
+}
+
+pub(crate) fn record_outcome_with_seq_sync(
+    state_dir: &Path,
+    provider: ConcreteProvider,
+    fingerprint: Option<&str>,
+    reservation_seq: Option<u64>,
     outcome: DispatchOutcome,
     now_secs: u64,
 ) -> Result<()> {
@@ -500,7 +469,19 @@ pub(crate) fn record_outcome_sync(
     let mut map = read_state_map(&path);
 
     let entry = map.entry(provider.as_str().to_string()).or_default();
-    entry.adopt_key(fingerprint);
+    if let Some(seq) = reservation_seq {
+        // Never let a late outcome from a rotated/cleared key re-adopt the old key
+        // or wipe a newer cooldown/budget update from a higher reservation sequence.
+        if entry.key_fingerprint.as_deref() != fingerprint {
+            return Ok(());
+        }
+        if seq < entry.last_outcome_seq {
+            return Ok(());
+        }
+        entry.last_outcome_seq = seq;
+    } else {
+        entry.adopt_key(fingerprint);
+    }
     let mut spent = 0;
     match outcome {
         DispatchOutcome::Success { cost, observed } => {
@@ -920,5 +901,91 @@ mod refresh_tests {
         assert_eq!(entry.key_fingerprint.as_deref(), Some("two"));
         // The first key's report was replaced, so it asks again.
         assert_eq!((state.wait("one", now), state.wait("two", now)), (0, 3_600));
+    }
+
+    #[test]
+    fn stale_outcome_and_rotated_key_never_corrupt_active_state_or_cooldown() {
+        let state = State::new("conc31");
+        let now = now_epoch_secs();
+        let now_ms = now * 1_000;
+        let mut fps_k1 = BTreeMap::new();
+        fps_k1.insert(TAVILY, "key-1".to_string());
+        let mut fps_k2 = BTreeMap::new();
+        fps_k2.insert(TAVILY, "key-2".to_string());
+
+        // (a) Same key: req1 starts (seq 1), req2 starts (seq 2), req2 fails with cooldown,
+        // then slower req1 succeeds with an older header budget -> cooldown and budget stay intact.
+        let (_, seq1) =
+            reserve_dispatch_with_seq_sync(&state.0, &[TAVILY], &[], &fps_k1, now_ms, 5_000)
+                .unwrap();
+        let (_, seq2) =
+            reserve_dispatch_with_seq_sync(&state.0, &[TAVILY], &[], &fps_k1, now_ms + 1, 5_000)
+                .unwrap();
+        assert!(seq2.unwrap() > seq1.unwrap());
+
+        record_outcome_with_seq_sync(
+            &state.0,
+            TAVILY,
+            Some("key-1"),
+            seq2,
+            DispatchOutcome::Failure {
+                status: Some(429),
+                cooldown_secs: 120,
+            },
+            now,
+        )
+        .unwrap();
+        record_outcome_with_seq_sync(
+            &state.0,
+            TAVILY,
+            Some("key-1"),
+            seq1,
+            DispatchOutcome::Success {
+                cost: 1,
+                observed: Some(BudgetSnapshot {
+                    remaining: 999,
+                    limit: Some(1_000),
+                    cycle_start_epoch_secs: None,
+                    cycle_end_epoch_secs: None,
+                    source: BudgetSource::Header,
+                    observed_at_epoch_secs: now,
+                }),
+            },
+            now,
+        )
+        .unwrap();
+        let entry = state.entry();
+        assert!(is_cooldown_active(&entry, Some("key-1"), now));
+        assert_eq!(entry.last_error_status, Some(429));
+        assert!(entry.budget.is_none());
+
+        // (b) Key rotation: req1 starts on key-1 (seq 3), key rotates to key-2 (seq 4),
+        // then late req1 failure/success from key-1 is ignored without adopting key-1.
+        let (_, old_seq) =
+            reserve_dispatch_with_seq_sync(&state.0, &[TAVILY], &[], &fps_k1, now_ms + 2, 5_000)
+                .unwrap();
+        // Wait: key-1 is cooled down, so reserve_explicit simulates in-flight rotation.
+        let old_seq = old_seq.unwrap_or_else(|| {
+            reserve_explicit_sync(&state.0, TAVILY, Some("key-1"), now_ms + 2).unwrap()
+        });
+        let _new_seq = reserve_explicit_sync(&state.0, TAVILY, Some("key-2"), now_ms + 3).unwrap();
+
+        record_outcome_with_seq_sync(
+            &state.0,
+            TAVILY,
+            Some("key-1"),
+            Some(old_seq),
+            DispatchOutcome::Failure {
+                status: Some(432),
+                cooldown_secs: 86_400,
+            },
+            now,
+        )
+        .unwrap();
+        let entry = state.entry();
+        assert_eq!(entry.key_fingerprint.as_deref(), Some("key-2"));
+        assert_eq!(entry.cooldown_until_epoch_secs, 0);
+        assert_eq!(entry.last_error_status, None);
+        assert!(entry.budget.is_none());
     }
 }

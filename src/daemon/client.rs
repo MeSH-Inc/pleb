@@ -600,6 +600,15 @@ pub fn is_daemon_running(state_dir: &Path) -> bool {
     matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
+/// Acquires an exclusive non-blocking lock on `daemon.lock` without unlinking it.
+/// Returns `Ok(None)` when another process currently holds the lock.
+pub(crate) fn try_acquire_daemon_lock(state_dir: &Path) -> Result<Option<std::fs::File>> {
+    ensure_private_dir(state_dir)?;
+    Ok(crate::fs_private::try_acquire_private_lock(&lock_path(
+        state_dir,
+    ))?)
+}
+
 pub async fn daemon_ping(state_dir: &Path) -> Option<DaemonStatus> {
     let sock = socket_path(state_dir);
     let (hdr, _) = try_send_once(&sock, &DaemonRequest::Ping, Duration::from_secs(2), 0)
@@ -855,6 +864,7 @@ pub async fn daemon_cef_render_with_executable(
             html,
             final_url: hdr.final_url.unwrap_or_else(|| url.to_string()),
             status_code: hdr.status_code.unwrap_or(200),
+            diagnostic_headers: hdr.diagnostics,
             capture_meta,
         })
     } else {
@@ -1079,17 +1089,33 @@ async fn send_daemon_rpc_with_payload(
     daemon_executable: Option<&Path>,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let sock = socket_path(state_dir);
+    let restart = DaemonRestartTarget {
+        state_dir,
+        idle_timeout,
+        verbose,
+        daemon_executable,
+    };
     let (hdr, body) =
         match try_send_once_with_payload(&sock, &req, payload, &[], io_timeout, max_body_bytes)
             .await
         {
             Ok(res) => res,
             Err(err) if is_retryable_pre_response_error(&err) => {
-                if !is_daemon_running(state_dir) {
+                let mut spawned_now = false;
+                if is_connect_missing_error(&err) && !is_daemon_running(state_dir) {
                     spawn_detached_daemon(state_dir, idle_timeout, verbose, daemon_executable)?;
+                    spawned_now = true;
                 }
-                send_with_start_retry_with_payload(&sock, &req, payload, io_timeout, max_body_bytes)
-                    .await?
+                send_with_start_retry_with_payload(
+                    &sock,
+                    &req,
+                    payload,
+                    io_timeout,
+                    max_body_bytes,
+                    Some(restart),
+                    spawned_now,
+                )
+                .await?
             }
             Err(err) => return Err(err),
         };
@@ -1119,6 +1145,8 @@ async fn send_daemon_rpc_with_payload(
                     payload,
                     io_timeout,
                     max_body_bytes,
+                    Some(restart),
+                    false,
                 )
                 .await?;
                 if compat_hdr.protocol_version != PROTOCOL_VERSION
@@ -1176,6 +1204,8 @@ async fn send_daemon_rpc_with_payload(
                             payload,
                             io_timeout,
                             max_body_bytes,
+                            Some(restart),
+                            false,
                         )
                         .await?;
                         if own_hdr.protocol_version == PROTOCOL_VERSION
@@ -1228,12 +1258,21 @@ async fn send_daemon_rpc_with_payload(
                 BUILD_ID
             )));
         }
+        let mut spawned_now = false;
         if !is_daemon_running(state_dir) {
             spawn_detached_daemon(state_dir, idle_timeout, verbose, daemon_executable)?;
+            spawned_now = true;
         }
-        let (restarted_hdr, restarted_body) =
-            send_with_start_retry_with_payload(&sock, &req, payload, io_timeout, max_body_bytes)
-                .await?;
+        let (restarted_hdr, restarted_body) = send_with_start_retry_with_payload(
+            &sock,
+            &req,
+            payload,
+            io_timeout,
+            max_body_bytes,
+            Some(restart),
+            spawned_now,
+        )
+        .await?;
         if restarted_hdr.protocol_version != PROTOCOL_VERSION || restarted_hdr.build_id != BUILD_ID
         {
             return Err(daemon_protocol_mismatch_error(format!(
@@ -1247,24 +1286,53 @@ async fn send_daemon_rpc_with_payload(
     Ok((hdr, body))
 }
 
+#[derive(Clone, Copy)]
+struct DaemonRestartTarget<'a> {
+    state_dir: &'a Path,
+    idle_timeout: Duration,
+    verbose: bool,
+    daemon_executable: Option<&'a Path>,
+}
+
+const RESPAWN_THROTTLE: Duration = Duration::from_millis(250);
+
 async fn send_with_start_retry_with_payload(
     sock: &Path,
     req: &DaemonRequest,
     payload: &[u8],
     io_timeout: Duration,
     max_body_bytes: usize,
+    restart: Option<DaemonRestartTarget<'_>>,
+    initially_spawned: bool,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let started = tokio::time::Instant::now();
     let deadline = started + DAEMON_START_TIMEOUT;
+    let mut last_spawn = initially_spawned.then_some(started);
     loop {
         match try_send_once_with_payload(sock, req, payload, &[], io_timeout, max_body_bytes).await
         {
             Ok(res) => return Ok(res),
             Err(err) if is_retryable_pre_response_error(&err) => {
-                if tokio::time::Instant::now() >= deadline {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
                     return Err(err).with_context(|| {
                         format!("timed out connecting to daemon socket {}", sock.display())
                     });
+                }
+                if let Some(target) = restart {
+                    if is_connect_missing_error(&err)
+                        && !is_daemon_running(target.state_dir)
+                        && last_spawn
+                            .is_none_or(|t| now.saturating_duration_since(t) >= RESPAWN_THROTTLE)
+                    {
+                        spawn_detached_daemon(
+                            target.state_dir,
+                            target.idle_timeout,
+                            target.verbose,
+                            target.daemon_executable,
+                        )?;
+                        last_spawn = Some(tokio::time::Instant::now());
+                    }
                 }
                 // A new daemon usually listens within 20 to 40 ms.
                 let pause = if started.elapsed() < Duration::from_millis(100) {
@@ -1357,29 +1425,35 @@ fn spawn_detached_daemon(
         .arg(&idle_secs)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::from(log_file))
-        .process_group(0);
+        .stderr(Stdio::from(log_file));
 
     if verbose {
         cmd.arg("--verbose");
     }
 
-    // Start the reaper first so a thread creation failure cannot orphan a child.
-    let (sender, receiver) = std::sync::mpsc::channel::<std::process::Child>();
-    std::thread::Builder::new()
-        .name("pleb-daemon-reaper".into())
-        .spawn(move || {
-            if let Ok(mut child) = receiver.recv() {
-                let _ = child.wait();
+    // Double-fork inside `pre_exec` so the daemon is detached in a new session
+    // and reparented to PID 1 (or the nearest subreaper) immediately, leaving
+    // zero unreaped children or reaper threads across MCP `execve` upgrades.
+    // SAFETY: `setsid`, `fork`, and `_exit` are async-signal-safe POSIX calls.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
             }
-        })
-        .context("failed to start transport daemon reaper")?;
-    let child = cmd
+            let pid = libc::fork();
+            if pid < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if pid > 0 {
+                libc::_exit(0);
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd
         .spawn()
         .context("failed to spawn detached transport daemon")?;
-    sender
-        .send(child)
-        .context("transport daemon reaper exited")?;
+    let _ = child.wait();
     Ok(())
 }
 
@@ -1448,17 +1522,49 @@ async fn try_send_once_with_payload(
 
         let mut encoded = serde_json::to_string(req)?;
         encoded.push('\n');
-        write_half.write_all(encoded.as_bytes()).await?;
+        let idempotent = req.is_idempotent();
+        let map_post_write_err = |err: anyhow::Error| -> anyhow::Error {
+            if idempotent {
+                return err;
+            }
+            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                return anyhow::Error::new(
+                    TransportError::new(
+                        TransportErrorKind::Network,
+                        format!(
+                            "daemon connection failed after request transmission started (non-idempotent request not retried): {io_err}"
+                        ),
+                    )
+                    .with_retryable(false),
+                );
+            }
+            err
+        };
+        write_half
+            .write_all(encoded.as_bytes())
+            .await
+            .map_err(|err| map_post_write_err(err.into()))?;
         if !payload_a.is_empty() {
-            write_half.write_all(payload_a).await?;
+            write_half
+                .write_all(payload_a)
+                .await
+                .map_err(|err| map_post_write_err(err.into()))?;
         }
         if !payload_b.is_empty() {
-            write_half.write_all(payload_b).await?;
+            write_half
+                .write_all(payload_b)
+                .await
+                .map_err(|err| map_post_write_err(err.into()))?;
         }
-        write_half.flush().await?;
+        write_half
+            .flush()
+            .await
+            .map_err(|err| map_post_write_err(err.into()))?;
 
         let mut reader = BufReader::new(read_half);
-        let res = read_frame_bounded(&mut reader, max_body_bytes).await?;
+        let res = read_frame_bounded(&mut reader, max_body_bytes)
+            .await
+            .map_err(map_post_write_err)?;
         drop(write_half);
         Ok::<(DaemonResponseHeader, Vec<u8>), anyhow::Error>(res)
     };
@@ -1471,6 +1577,15 @@ async fn try_send_once_with_payload(
             anyhow::Error::new(TransportError::new(TransportErrorKind::Timeout, msg))
         }
     })?
+}
+
+fn is_connect_missing_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+        matches!(
+            io_err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        )
+    })
 }
 
 fn is_retryable_pre_response_error(err: &anyhow::Error) -> bool {
@@ -1936,5 +2051,60 @@ mod challenge_tests {
         assert!(resolve_daemon_executable(Some(&prepared_missing_bare)).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn search_http_post_is_never_retried_after_payload_eof() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::UnixListener;
+
+        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-conc4", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure_private_dir(&dir).unwrap();
+        // Hold daemon.lock so send_daemon_rpc_with_payload does not try to spawn a daemon binary.
+        let _lock = crate::fs_private::acquire_private_lock(&lock_path(&dir)).unwrap();
+        let sock = socket_path(&dir);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                // Close immediately after reading the POST request (simulating crash mid-dispatch).
+                drop(stream);
+            }
+        });
+
+        let err = daemon_search_http(
+            &dir,
+            "POST",
+            "https://api.example/search",
+            vec![("content-type".into(), "application/json".into())],
+            br#"{"q":"test"}"#,
+            Duration::from_secs(2),
+            65_536,
+            Duration::from_secs(30),
+            false,
+            None,
+        )
+        .await
+        .expect_err("EOF after SearchHttp POST write must fail");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "POST must not be retried");
+        assert_eq!(
+            crate::transport::transport_error_kind(&err),
+            Some(TransportErrorKind::Network)
+        );
+        assert!(!crate::transport::is_retryable_network_error(&err));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

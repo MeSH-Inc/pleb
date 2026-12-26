@@ -74,23 +74,35 @@ async fn call_evidence_inner(
             let collection = args.collection.expect("validated collection");
             let url = args.url.expect("validated URL");
             let _origin_guard = ctx.politeness.acquire_for_url(url.as_str()).await;
-            let preflight = |record: &crate::evidence::SnapshotRecord| {
+            let budget_id = budget.id.clone();
+            let structured = budget.structured;
+            let preflight = std::sync::Arc::new(move |record: &crate::evidence::SnapshotRecord| {
+                let owned_budget = WireBudget {
+                    id: &budget_id,
+                    structured,
+                };
                 let receipt = CaptureOutput::receipt(record);
                 let mut metadata = evidence_metadata(Capture, &receipt);
                 set_omission(&mut metadata, "omitted_units", receipt.unit_count);
-                preflight_evidence_receipt(budget, &metadata)?;
+                preflight_evidence_receipt(owned_budget, &metadata)?;
                 // `preflight` executes synchronously inside `EvidenceStore::commit_with_initial_manifest`
-                // after network fetch and projection complete, immediately before disk writes.
-                commit_boundary.mark_committed();
+                // on the blocking commit thread, immediately before disk writes.
+                // Atomically refuse commit if `notifications/cancelled` already won.
+                if !commit_boundary.try_mark_committed() {
+                    return Err(EvidenceError::Storage(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "evidence capture canceled before commit",
+                    )));
+                }
                 Ok(())
-            };
+            });
             let receipt = ops::capture_mcp_snapshot(
                 ctx,
                 &collection,
                 url.as_str(),
                 args.expected_sha256,
                 args.max_collection_bytes.map(CollectionByteLimit::get),
-                &preflight,
+                preflight,
             )
             .await?;
             evidence_metadata(Capture, &receipt)
@@ -100,18 +112,19 @@ async fn call_evidence_inner(
             let citation = args.citation.expect("validated citation");
             let offset = args.offset.as_usize();
             let verify_blob = args.verify_blob;
-            let output = tokio::task::spawn_blocking(move || {
-                ops::read_evidence_citation_with_access(
-                    &state_dir,
-                    &citation,
-                    offset,
-                    max_bytes,
-                    verify_blob,
-                    read_access,
-                )
-            })
-            .await
-            .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            let output = ctx
+                .spawn_blocking_tracked(move || {
+                    ops::read_evidence_citation_with_access(
+                        &state_dir,
+                        &citation,
+                        offset,
+                        max_bytes,
+                        verify_blob,
+                        read_access,
+                    )
+                })
+                .await
+                .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
             return fit_evidence_read(budget, output);
         }
         Search => {
@@ -119,18 +132,19 @@ async fn call_evidence_inner(
             let collection = args.collection.expect("validated collection");
             let query = args.query.expect("validated query");
             let limit = args.limit.as_usize();
-            let output = tokio::task::spawn_blocking(move || {
-                search_evidence_collection_with_access(
-                    &state_dir,
-                    &collection,
-                    query.as_str(),
-                    limit,
-                    max_bytes,
-                    read_access,
-                )
-            })
-            .await
-            .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            let output = ctx
+                .spawn_blocking_tracked(move || {
+                    search_evidence_collection_with_access(
+                        &state_dir,
+                        &collection,
+                        query.as_str(),
+                        limit,
+                        max_bytes,
+                        read_access,
+                    )
+                })
+                .await
+                .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
             evidence_metadata(Search, &output)
         }
         Diff => {
@@ -157,28 +171,30 @@ async fn call_evidence_inner(
         }
         Outline => {
             let state_dir = state_dir.to_path_buf();
-            let output = tokio::task::spawn_blocking(move || {
-                ops::outline_with_access(
-                    &state_dir,
-                    args.collection.expect("validated collection"),
-                    args.snapshot_id.expect("validated snapshot"),
-                    args.offset.as_usize(),
-                    args.limit.as_usize(),
-                    read_access,
-                )
-            })
-            .await
-            .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            let output = ctx
+                .spawn_blocking_tracked(move || {
+                    ops::outline_with_access(
+                        &state_dir,
+                        args.collection.expect("validated collection"),
+                        args.snapshot_id.expect("validated snapshot"),
+                        args.offset.as_usize(),
+                        args.limit.as_usize(),
+                        read_access,
+                    )
+                })
+                .await
+                .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
             evidence_metadata(Outline, &output)
         }
         List => {
             let state_dir = state_dir.to_path_buf();
             let collection = args.collection;
-            let output = tokio::task::spawn_blocking(move || {
-                ops::list_evidence_with_access(&state_dir, collection.as_ref(), read_access)
-            })
-            .await
-            .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            let output = ctx
+                .spawn_blocking_tracked(move || {
+                    ops::list_evidence_with_access(&state_dir, collection.as_ref(), read_access)
+                })
+                .await
+                .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
             evidence_metadata(List, &output)
         }
         Delete => {
@@ -192,15 +208,21 @@ async fn call_evidence_inner(
             preflight_evidence_receipt(budget, &evidence_metadata(Delete, &receipt))?;
             // Transition atomically before handing the delete commit to `spawn_blocking`
             // so cancellation can no longer drop the future or suppress its actual outcome.
-            commit_boundary.mark_committed();
+            if !commit_boundary.try_mark_committed() {
+                return Err(EvidenceError::Storage(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "evidence delete canceled before commit",
+                )));
+            }
             let state_dir = state_dir.to_path_buf();
             let collection = receipt.collection;
             let snapshot_id = receipt.deleted_snapshot_id.expect("validated snapshot ID");
-            let output = tokio::task::spawn_blocking(move || {
-                ops::delete_mcp_snapshot(&state_dir, &collection, snapshot_id)
-            })
-            .await
-            .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            let output = ctx
+                .spawn_blocking_tracked(move || {
+                    ops::delete_mcp_snapshot(&state_dir, &collection, snapshot_id)
+                })
+                .await
+                .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
             return Ok(evidence_success(
                 budget,
                 &evidence_metadata(Delete, &output),

@@ -29,14 +29,14 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{self, BufRead};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 
 use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 
 use super::upgrade::{self, Progress, Upgrader};
 use super::{
@@ -75,22 +75,106 @@ impl CanonicalRequestId {
     }
 }
 
-/// Atomic one-way `Cancellable -> Committed` marker shared between the
-/// dispatcher and mutating evidence calls (`capture` and `delete`).
+const COMMIT_STATE_CANCELLABLE: u8 = 0;
+const COMMIT_STATE_COMMITTED: u8 = 1;
+const COMMIT_STATE_CANCELLED: u8 = 2;
+
+/// Atomic one-way `Cancellable -> Committed | Cancelled` marker shared between
+/// the dispatcher and mutating evidence calls (`capture` and `delete`).
 #[derive(Clone, Default)]
-pub(super) struct CommitBoundary(Arc<AtomicBool>);
+pub(super) struct CommitBoundary(Arc<AtomicU8>);
 
 impl CommitBoundary {
+    pub(super) fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(COMMIT_STATE_CANCELLABLE)))
+    }
+
+    pub(super) fn try_mark_committed(&self) -> bool {
+        match self.0.compare_exchange(
+            COMMIT_STATE_CANCELLABLE,
+            COMMIT_STATE_COMMITTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(COMMIT_STATE_COMMITTED) => true,
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_committed(&self) {
+        let _ = self.try_mark_committed();
+    }
+
+    pub(super) fn try_mark_cancelled(&self) -> bool {
+        self.0
+            .compare_exchange(
+                COMMIT_STATE_CANCELLABLE,
+                COMMIT_STATE_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+/// Shared cancellation flag flipped when an `ActiveCall` is dropped before
+/// entering its commit boundary.
+#[derive(Clone, Default)]
+pub(super) struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
     pub(super) fn new() -> Self {
         Self(Arc::new(AtomicBool::new(false)))
     }
 
-    pub(super) fn mark_committed(&self) {
+    pub(super) fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
 
-    pub(super) fn is_committed(&self) -> bool {
+    pub(super) fn is_canceled(&self) -> bool {
         self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Concurrency slot permit shared with detached `spawn_blocking` extraction
+/// work so canceling a request cannot release the slot until blocking work exits.
+pub(super) struct SlotPermit {
+    permit: Option<OwnedSemaphorePermit>,
+    notify: Arc<Notify>,
+}
+
+impl SlotPermit {
+    fn new(permit: OwnedSemaphorePermit, notify: Arc<Notify>) -> Self {
+        Self {
+            permit: Some(permit),
+            notify,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn for_test() -> Arc<Self> {
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.acquire_owned().await.expect("test permit");
+        Arc::new(Self::new(permit, Arc::new(Notify::new())))
+    }
+}
+
+impl Drop for SlotPermit {
+    fn drop(&mut self) {
+        // Release the semaphore permit BEFORE notifying the dispatcher so it
+        // never wakes, observes zero available permits, and deadlocks.
+        drop(self.permit.take());
+        self.notify.notify_one();
+    }
+}
+
+struct CancelOnDrop(CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -386,6 +470,7 @@ struct ActiveCall {
     id: Value,
     canon_id: CanonicalRequestId,
     commit_boundary: CommitBoundary,
+    cancel_token: CancelToken,
     /// Collection scope targeted by an active `pleb_evidence(delete)` (blocks later overlapping calls).
     delete_barrier: Option<OwnedEvidenceScope>,
     /// Collection scope(s) held by an active non-`capture` evidence call so a later `delete`
@@ -476,7 +561,8 @@ fn cancel_active_or_pending(
     pending: &mut VecDeque<Request>,
 ) {
     if let Some(pos) = active.iter().position(|call| &call.canon_id == target) {
-        if !active[pos].commit_boundary.is_committed() {
+        if active[pos].commit_boundary.try_mark_cancelled() {
+            active[pos].cancel_token.cancel();
             // Drop removes the future immediately, cancelling sockets and child workers.
             drop(active.swap_remove(pos));
         }
@@ -491,6 +577,7 @@ fn build_active_call(
     id: Value,
     canon_id: CanonicalRequestId,
     plan: ToolCall,
+    slot_permit: Arc<SlotPermit>,
 ) -> ActiveCall {
     let diff_ref_collection = |r: &crate::evidence::diff::DiffReference| match r {
         crate::evidence::diff::DiffReference::Citation(h) => h.collection.as_str().to_owned(),
@@ -540,10 +627,13 @@ fn build_active_call(
     };
     let commit_boundary = CommitBoundary::new();
     let commit_for_call = commit_boundary.clone();
+    let cancel_token = CancelToken::new();
+    let cancel_for_call = cancel_token.clone();
     let ctx_call = Arc::clone(ctx);
     let id_for_budget = id.clone();
     let structured = emits_structured_content(protocol);
     let fut: CallFuture = Box::pin(async move {
+        let _cancel_on_drop = CancelOnDrop(cancel_for_call.clone());
         let _origin_guard = match single_fetch_url.as_deref() {
             Some(url) => ctx_call.politeness.acquire_for_url(url).await,
             None => None,
@@ -552,34 +642,52 @@ fn build_active_call(
             id: &id_for_budget,
             structured,
         };
-        call_tool(&ctx_call, budget, plan, commit_for_call).await
+        call_tool(
+            &ctx_call,
+            budget,
+            plan,
+            commit_for_call,
+            cancel_for_call,
+            slot_permit,
+        )
+        .await
     });
     ActiveCall {
         id,
         canon_id,
         commit_boundary,
+        cancel_token,
         delete_barrier,
         evidence_read_scopes,
         fut,
     }
 }
 
+/// Returns `Ok(true)` when any pending item (including `initialize` waiting for
+/// all `MAX_CONCURRENT_MCP_CALLS` permits, or a `tools/call` waiting for 1 permit)
+/// could not be admitted because of held semaphore permits.
 async fn admit_runnable(
     ctx: &Arc<RuntimeContext>,
     protocol: &mut Option<&'static str>,
     pending: &mut VecDeque<Request>,
     active: &mut Vec<ActiveCall>,
     replies: &ReplySink,
-) -> Result<()> {
+    slot_sem: &Arc<Semaphore>,
+    slot_notify: &Arc<Notify>,
+) -> Result<bool> {
+    let mut blocked_on_slots = false;
     let mut idx = 0;
     while idx < pending.len() {
         let method = pending[idx].method.as_str();
         if method == "initialize" {
             if idx == 0 && active.is_empty() {
-                let req = pending.pop_front().expect("index 0 exists");
-                let result = protocol_request(ctx, &req.method, req.params.as_ref(), protocol);
-                replies.send((req.id, result)).await?;
-                continue;
+                if slot_sem.available_permits() == MAX_CONCURRENT_MCP_CALLS {
+                    let req = pending.pop_front().expect("index 0 exists");
+                    let result = protocol_request(ctx, &req.method, req.params.as_ref(), protocol);
+                    replies.send((req.id, result)).await?;
+                    continue;
+                }
+                blocked_on_slots = true;
             }
             // Keep `initialize` strictly ordered against both active and queued requests.
             break;
@@ -590,31 +698,43 @@ async fn admit_runnable(
             replies.send((req.id, result)).await?;
             continue;
         }
-        let blocked = active.len() >= MAX_CONCURRENT_MCP_CALLS || {
+        let slot_unavailable = slot_sem.available_permits() == 0;
+        let blocked = active.len() >= MAX_CONCURRENT_MCP_CALLS || slot_unavailable || {
             let earlier = pending.make_contiguous();
             blocked_by_collection_barrier(&earlier[idx], &earlier[..idx], active)
         };
         if blocked {
+            if slot_unavailable && active.len() < MAX_CONCURRENT_MCP_CALLS {
+                blocked_on_slots = true;
+            }
             idx += 1;
             continue;
         }
+        let Ok(permit) = Arc::clone(slot_sem).try_acquire_owned() else {
+            blocked_on_slots = true;
+            idx += 1;
+            continue;
+        };
         let req = pending.remove(idx).expect("index exists");
         match plan_request(ctx, req.params) {
             Ok(plan) => {
+                let slot_permit = Arc::new(SlotPermit::new(permit, Arc::clone(slot_notify)));
                 active.push(build_active_call(
                     ctx,
                     *protocol,
                     req.id,
                     req.canon_id,
                     plan,
+                    slot_permit,
                 ));
             }
             Err(err) => {
+                drop(permit);
                 replies.send((req.id, Err(err))).await?;
             }
         }
     }
-    Ok(())
+    Ok(blocked_on_slots)
 }
 
 fn is_duplicate_id(
@@ -628,9 +748,22 @@ fn is_duplicate_id(
 
 async fn dispatch(
     ctx: Arc<RuntimeContext>,
+    rx: mpsc::Receiver<Input>,
+    replies: ReplySink,
+    protocol: Option<&'static str>,
+) -> Result<()> {
+    let slot_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_CALLS));
+    let slot_notify = Arc::new(Notify::new());
+    dispatch_with_slots(ctx, rx, replies, protocol, slot_sem, slot_notify).await
+}
+
+async fn dispatch_with_slots(
+    ctx: Arc<RuntimeContext>,
     mut rx: mpsc::Receiver<Input>,
     replies: ReplySink,
     mut protocol: Option<&'static str>,
+    slot_sem: Arc<Semaphore>,
+    slot_notify: Arc<Notify>,
 ) -> Result<()> {
     let mut received = 0;
     let mut pending = VecDeque::<Request>::new();
@@ -638,7 +771,22 @@ async fn dispatch(
     let mut input_closed = false;
 
     loop {
-        admit_runnable(&ctx, &mut protocol, &mut pending, &mut active, &replies).await?;
+        // Register and enable the notification BEFORE checking `slot_sem` in
+        // `admit_runnable` so no permit release racing admission can lose a wakeup.
+        let slot_notified = slot_notify.notified();
+        tokio::pin!(slot_notified);
+        slot_notified.as_mut().enable();
+
+        let blocked_on_slots = admit_runnable(
+            &ctx,
+            &mut protocol,
+            &mut pending,
+            &mut active,
+            &replies,
+            &slot_sem,
+            &slot_notify,
+        )
+        .await?;
 
         if active.is_empty() && pending.is_empty() {
             replies.progress.mark_handled(received, protocol);
@@ -654,15 +802,38 @@ async fn dispatch(
                     replies.send(reply).await?;
                     continue;
                 }
+                _ = &mut slot_notified, if blocked_on_slots => {
+                    continue;
+                }
                 next = rx.recv() => next.transpose()?,
             }
         } else if !active.is_empty() {
             // EOF received: drain every accepted active and queued call.
-            let reply = poll_next_active(&mut active).await;
-            replies.send(reply).await?;
+            tokio::select! {
+                biased;
+                reply = poll_next_active(&mut active) => {
+                    replies.send(reply).await?;
+                    continue;
+                }
+                _ = &mut slot_notified, if blocked_on_slots => {
+                    continue;
+                }
+            }
+        } else if blocked_on_slots && !input_closed {
+            tokio::select! {
+                biased;
+                _ = &mut slot_notified => {
+                    continue;
+                }
+                next = rx.recv() => next.transpose()?,
+            }
+        } else if blocked_on_slots {
+            slot_notified.await;
             continue;
-        } else {
+        } else if !input_closed {
             rx.recv().await.transpose()?
+        } else {
+            return Ok(());
         };
 
         received += usize::from(next.is_some());
@@ -821,6 +992,7 @@ mod tests {
             id,
             canon_id: canon.clone(),
             commit_boundary: boundary.clone(),
+            cancel_token: CancelToken::new(),
             delete_barrier: Some(OwnedEvidenceScope::One("audit".into())),
             evidence_read_scopes: None,
             fut: Box::pin(async move {
@@ -846,6 +1018,7 @@ mod tests {
             id: uncommitted_id,
             canon_id: uncommitted_canon.clone(),
             commit_boundary: CommitBoundary::new(),
+            cancel_token: CancelToken::new(),
             delete_barrier: None,
             evidence_read_scopes: None,
             fut: Box::pin(async move {
@@ -875,6 +1048,7 @@ mod tests {
                 id: json!(id),
                 canon_id: CanonicalRequestId::Unsigned(id),
                 commit_boundary: CommitBoundary::new(),
+                cancel_token: CancelToken::new(),
                 delete_barrier,
                 evidence_read_scopes,
                 fut: Box::pin(async { Ok(json!({})) }),
@@ -1079,5 +1253,278 @@ mod tests {
             &slices[..0],
             &active
         ));
+    }
+
+    #[tokio::test]
+    async fn canceled_call_retains_slot_permit_until_blocking_work_exits() {
+        let slot_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_CALLS));
+        let slot_notify = Arc::new(Notify::new());
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+
+        let mut permits = Vec::new();
+        for _ in 0..(MAX_CONCURRENT_MCP_CALLS - 1) {
+            permits.push(Arc::clone(&slot_sem).try_acquire_owned().unwrap());
+        }
+        let permit_1 = Arc::clone(&slot_sem).try_acquire_owned().unwrap();
+        let slot_1 = Arc::new(SlotPermit::new(permit_1, Arc::clone(&slot_notify)));
+        let slot_for_blocking = Arc::clone(&slot_1);
+        let cancel_1 = CancelToken::new();
+        let cancel_for_blocking = cancel_1.clone();
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+
+        let blocking_handle = tokio::task::spawn_blocking(move || {
+            let _slot = slot_for_blocking;
+            entered_c.wait();
+            release_c.wait();
+            assert!(cancel_for_blocking.is_canceled());
+        });
+        entered.wait();
+
+        let id_1 = json!(1);
+        let canon_1 = CanonicalRequestId::from_value(&id_1);
+        let mut active = vec![ActiveCall {
+            id: id_1,
+            canon_id: canon_1.clone(),
+            commit_boundary: CommitBoundary::new(),
+            cancel_token: cancel_1.clone(),
+            delete_barrier: None,
+            evidence_read_scopes: None,
+            fut: Box::pin(async move {
+                let _s = slot_1;
+                std::future::pending::<()>().await;
+                Ok(json!({}))
+            }),
+        }];
+        let mut pending = VecDeque::from([Request {
+            id: json!(5),
+            canon_id: CanonicalRequestId::Unsigned(5),
+            method: "tools/call".into(),
+            params: Some(json!({"name": "pleb_status", "arguments": {}})),
+            bytes: 64,
+        }]);
+
+        // Cancel call 1 while its blocking extraction is paused at the barrier.
+        cancel_active_or_pending(&canon_1, &mut active, &mut pending);
+        assert!(active.is_empty());
+        assert!(cancel_1.is_canceled());
+        assert_eq!(slot_sem.available_permits(), 0);
+
+        let dir = format!("/tmp/pleb-t-{}-slot-cancel", std::process::id());
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = Arc::new(
+            RuntimeContext::new(crate::runtime::RuntimeConfig {
+                state_dir: std::path::PathBuf::from(&dir),
+                use_daemon: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let (tx, _rx) = mpsc::channel(4);
+        let replies = ReplySink {
+            tx,
+            progress: Arc::default(),
+        };
+        let mut proto = Some("2025-11-25");
+
+        // Call 5 MUST remain blocked in pending because canceled call 1 still holds its slot.
+        let blocked = admit_runnable(
+            &ctx,
+            &mut proto,
+            &mut pending,
+            &mut active,
+            &replies,
+            &slot_sem,
+            &slot_notify,
+        )
+        .await
+        .unwrap();
+        assert!(blocked);
+        assert_eq!(pending.len(), 1);
+        assert!(active.is_empty());
+
+        // Release barrier so blocking work exits and frees the slot permit.
+        let notified = slot_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        release.wait();
+        blocking_handle.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+            .await
+            .unwrap();
+        assert_eq!(slot_sem.available_permits(), 1);
+
+        let blocked = admit_runnable(
+            &ctx,
+            &mut proto,
+            &mut pending,
+            &mut active,
+            &replies,
+            &slot_sem,
+            &slot_notify,
+        )
+        .await
+        .unwrap();
+        assert!(!blocked);
+        assert!(pending.is_empty());
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, json!(5));
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(permits);
+    }
+
+    #[tokio::test]
+    async fn dispatch_waits_for_held_slot_before_initialize_with_open_stdin_and_eof() {
+        let init_line = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "slot-test", "version": "1.0"}
+            }
+        })
+        .to_string();
+
+        for (tag, close_stdin) in [("open", false), ("eof", true)] {
+            let dir = format!("/tmp/pleb-t-{}-slot-init-{tag}", std::process::id());
+            let _ = std::fs::remove_dir_all(&dir);
+            let ctx = Arc::new(
+                RuntimeContext::new(crate::runtime::RuntimeConfig {
+                    state_dir: std::path::PathBuf::from(&dir),
+                    use_daemon: false,
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            let slot_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_CALLS));
+            let slot_notify = Arc::new(Notify::new());
+            // Hold 1 of 4 slots simulating a canceled `pleb_extract` still exiting.
+            let held = SlotPermit::new(
+                Arc::clone(&slot_sem).try_acquire_owned().unwrap(),
+                Arc::clone(&slot_notify),
+            );
+            let (in_tx, in_rx) = mpsc::channel(4);
+            let (out_tx, mut out_rx) = mpsc::channel(4);
+            let replies = ReplySink {
+                tx: out_tx,
+                progress: Arc::default(),
+            };
+            let task = tokio::spawn(dispatch_with_slots(
+                ctx,
+                in_rx,
+                replies,
+                None,
+                Arc::clone(&slot_sem),
+                Arc::clone(&slot_notify),
+            ));
+
+            in_tx.send(Ok(decode(&init_line).unwrap())).await.unwrap();
+            let mut open_tx = Some(in_tx);
+            if close_stdin {
+                open_tx.take();
+            }
+
+            // `initialize` must stay blocked while 1/4 slots is still held.
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(80), out_rx.recv())
+                    .await
+                    .is_err(),
+                "initialize must wait for canceled call holding 1/4 slots (case={tag})"
+            );
+
+            // Releasing the held permit must wake `dispatch` with no further stdin input.
+            drop(held);
+            let (id, res) = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
+                .await
+                .expect("initialize reply after permit release")
+                .expect("channel open");
+            assert_eq!(id, json!(9));
+            assert!(res.is_ok(), "{res:?}");
+            assert_eq!(slot_sem.available_permits(), MAX_CONCURRENT_MCP_CALLS);
+
+            drop(open_tx);
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .expect("dispatch exited cleanly")
+                .unwrap()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_wakes_queued_tool_call_on_permit_release_without_further_stdin() {
+        let dir = format!("/tmp/pleb-t-{}-slot-wake", std::process::id());
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = Arc::new(
+            RuntimeContext::new(crate::runtime::RuntimeConfig {
+                state_dir: std::path::PathBuf::from(&dir),
+                use_daemon: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let slot_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_CALLS));
+        let slot_notify = Arc::new(Notify::new());
+        let mut held: Vec<SlotPermit> = (0..MAX_CONCURRENT_MCP_CALLS)
+            .map(|_| {
+                SlotPermit::new(
+                    Arc::clone(&slot_sem).try_acquire_owned().unwrap(),
+                    Arc::clone(&slot_notify),
+                )
+            })
+            .collect();
+
+        let (in_tx, in_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let replies = ReplySink {
+            tx: out_tx,
+            progress: Arc::default(),
+        };
+        let task = tokio::spawn(dispatch_with_slots(
+            ctx,
+            in_rx,
+            replies,
+            Some("2025-11-25"),
+            Arc::clone(&slot_sem),
+            Arc::clone(&slot_notify),
+        ));
+
+        let call_line = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {"name": "pleb_status", "arguments": {}}
+        })
+        .to_string();
+        in_tx.send(Ok(decode(&call_line).unwrap())).await.unwrap();
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), out_rx.recv())
+                .await
+                .is_err(),
+            "queued call must wait while all slots are held"
+        );
+
+        // Release one slot via `SlotPermit::drop` (verifying permit drops BEFORE notify).
+        drop(held.pop());
+        let (id, res) = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("queued call must wake and reply with no further stdin")
+            .expect("channel open");
+        assert_eq!(id, json!(42));
+        assert!(res.is_ok(), "{res:?}");
+
+        drop(held);
+        drop(in_tx);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("dispatch exited cleanly")
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -53,8 +53,7 @@ use pleb::cli::{
     HookAction, SessionAction, SkillAction, StatsAction,
 };
 use pleb::context::{
-    clear_state_dir, default_state_dir, probe_runtime_status, CallerSurface, RuntimeConfig,
-    RuntimeContext,
+    default_state_dir, probe_runtime_status, CallerSurface, RuntimeConfig, RuntimeContext,
 };
 use pleb::crawl;
 use pleb::daemon;
@@ -555,23 +554,9 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                 daemon::daemon_stop(&config.state_dir)
                     .await
                     .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SessionError, e))?;
-                if daemon::is_daemon_running(&config.state_dir) {
-                    return Err(CliError::runtime(
-                        CliRuntimeErrorKind::SessionError,
-                        "daemon is still running after stop; cannot clear state directory",
-                    ));
-                }
-                clear_state_dir(&config.state_dir)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SessionError, e))?;
-                let mut history_cleared = false;
-                let mut history_preserved = false;
-                if include_history {
-                    pleb::history::clear_history(&config.state_dir, false)
+                let (history_cleared, history_preserved) =
+                    pleb::context::clear_session_state(&config.state_dir, include_history)
                         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SessionError, e))?;
-                    history_cleared = true;
-                } else if pleb::history::has_stored_history(&config.state_dir) {
-                    history_preserved = true;
-                }
                 if json {
                     let mut payload = serde_json::json!({
                         "cleared": true,
