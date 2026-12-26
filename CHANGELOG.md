@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Fixed
+
+- **History entries lost during parallel MCP calls**: when an agent fetched several pages at once with `pleb history` on, some entries could be dropped. Calls in one server now queue for the history file, and no fetch waits longer than 250 ms to be recorded.
+
 ## [1.0.0-rc.17] - 2026-12-24
 
 The seventeenth release candidate adds opt-in local acquisition history (`pleb history`), fixes a browser renderer memory bug and concealed-content leaks, bounds adversarial CSS/XML/PDF/JSON parsing, speeds up macOS TLS setup, PDF reading, extraction, and MCP concurrency, and closes schema, custody, and durability gaps.

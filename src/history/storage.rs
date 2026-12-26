@@ -15,6 +15,7 @@
 //! - Forward compatibility: valid JSON lines with `v > HISTORY_SCHEMA_VERSION` are
 //!   preserved byte-for-byte during non-reset maintenance/delete rewrites.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -22,7 +23,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -53,9 +55,54 @@ const LOCK_FILE_NAME: &str = "history.lock";
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_META_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_KEY_BYTES: usize = 32;
-const HOT_APPEND_LOCK_MAX_WAIT_MS: u64 = 20;
+/// Longest a fetch waits to record its history entry, covering both the in-process queue and
+/// `history.lock`.
+const HOT_APPEND_MAX_WAIT: Duration = Duration::from_millis(250);
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Queue for writers inside this process, one per history directory. Parallel MCP calls wait
+/// here and wake in turn, instead of all polling `history.lock` and dropping records.
+#[derive(Default)]
+struct HistoryWriterQueue {
+    busy: Mutex<bool>,
+    freed: Condvar,
+}
+
+/// Holds this process's turn to write; the next writer wakes when it drops.
+struct HistoryWriterTurn(Arc<HistoryWriterQueue>);
+
+impl Drop for HistoryWriterTurn {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.freed.notify_one();
+    }
+}
+
+fn wait_for_history_turn(dir_path: &Path, deadline: Instant) -> Option<HistoryWriterTurn> {
+    static QUEUES: OnceLock<Mutex<HashMap<PathBuf, Arc<HistoryWriterQueue>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(dir_path).unwrap_or_else(|_| dir_path.to_path_buf());
+    let queue = Arc::clone(
+        QUEUES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default(),
+    );
+    let busy = queue.busy.lock().unwrap_or_else(|e| e.into_inner());
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let (mut busy, _) = queue
+        .freed
+        .wait_timeout_while(busy, remaining, |busy| *busy)
+        .unwrap_or_else(|e| e.into_inner());
+    if *busy {
+        return None;
+    }
+    *busy = true;
+    drop(busy);
+    Some(HistoryWriterTurn(queue))
+}
 
 pub fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -1002,12 +1049,19 @@ pub(crate) fn record_with_lock<F>(
 where
     F: FnOnce(&HistoryConfig, &[u8; MAX_KEY_BYTES], u64) -> Option<HistoryRecord>,
 {
-    let Ok(dir) = AnchoredDir::open_or_create(&history_dir(state_dir)) else {
+    let hdir = history_dir(state_dir);
+    let Ok(dir) = AnchoredDir::open_or_create(&hdir) else {
         return RecordAttempt::Dropped;
     };
-    let Ok(Some(_lock)) =
-        acquire_history_lock_bounded(&dir, Duration::from_millis(HOT_APPEND_LOCK_MAX_WAIT_MS))
-    else {
+    // One deadline covers both waits, so when another process holds the lock, queued writers
+    // give up together instead of each waiting the full time in turn.
+    let deadline = Instant::now() + HOT_APPEND_MAX_WAIT;
+    let Some(_turn) = wait_for_history_turn(&hdir, deadline) else {
+        bump_dropped_records_unlocked(&dir);
+        return RecordAttempt::Dropped;
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let Ok(Some(_lock)) = acquire_history_lock_bounded(&dir, remaining) else {
         bump_dropped_records_unlocked(&dir);
         return RecordAttempt::Dropped;
     };
@@ -2367,6 +2421,105 @@ mod tests {
         assert_eq!(eff.mode, HistoryMode::Off);
         assert_eq!(eff.source, HistoryConfigSource::FailClosed);
         assert!(eff.warning.unwrap().contains("exclude_domains"));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn queued_writers_share_one_deadline_when_another_process_holds_the_lock() {
+        let state = temp_state("queued-deadline");
+        update_history_config(
+            &state,
+            HistoryConfigUpdate {
+                mode: Some(HistoryMode::Metadata),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // A separate open file conflicts under flock just as another process would.
+        let dir = AnchoredDir::open_or_create(&history_dir(&state)).unwrap();
+        let held = acquire_history_lock_blocking(&dir).unwrap();
+
+        const WRITERS: u32 = 8;
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..WRITERS {
+                scope.spawn(|| {
+                    let attempt = record_with_lock(&state, None, |_, _, _| None);
+                    assert!(matches!(attempt, RecordAttempt::Dropped));
+                });
+            }
+        });
+        let elapsed = started.elapsed();
+        assert!(elapsed >= HOT_APPEND_MAX_WAIT, "gave up early: {elapsed:?}");
+        assert!(
+            elapsed < HOT_APPEND_MAX_WAIT * WRITERS / 2,
+            "writers waited in turn: {elapsed:?}"
+        );
+
+        drop(held);
+        let attempt = record_with_lock(&state, None, |_, _, _| None);
+        assert!(matches!(attempt, RecordAttempt::Skipped));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn concurrent_hot_path_appends_do_not_drop_records() {
+        let state = temp_state("concurrent-mcp");
+        update_history_config(
+            &state,
+            HistoryConfigUpdate {
+                mode: Some(HistoryMode::Metadata),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ticket = capture_history_ticket(&state);
+        assert!(ticket.is_enabled());
+
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 6;
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for t in 0..THREADS {
+            let state_cl = state.clone();
+            let ticket_cl = ticket.clone();
+            let barrier_cl = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier_cl.wait();
+                let mut ok_count = 0usize;
+                for i in 0..PER_THREAD {
+                    let rec = super::super::HistoryRecorder::from_ticket(
+                        &state_cl,
+                        CallerSurface::Mcp,
+                        Some("claude-code".into()),
+                        ticket_cl.clone(),
+                    );
+                    if rec
+                        .record_fetch(&FetchObservation {
+                            request_url: format!("https://parallel-{t}.example.org/p/{i}"),
+                            ok: true,
+                            ..Default::default()
+                        })
+                        .is_some()
+                    {
+                        ok_count += 1;
+                    }
+                }
+                ok_count
+            }));
+        }
+
+        let total_ok: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total_ok, THREADS * PER_THREAD);
+        let dir = AnchoredDir::open_readonly(&history_dir(&state))
+            .unwrap()
+            .unwrap();
+        let meta = load_meta_readonly(&dir).unwrap();
+        assert_eq!(meta.dropped_records, 0);
+        assert_eq!(
+            meta.segments.iter().map(|s| s.entries).sum::<u64>(),
+            (THREADS * PER_THREAD) as u64
+        );
         let _ = std::fs::remove_dir_all(&state);
     }
 }
