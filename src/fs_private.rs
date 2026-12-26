@@ -5,11 +5,58 @@
 //! of coupling upward to `crate::context::RuntimeContext`.
 
 use anyhow::Result;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+pub(crate) fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Formats human-readable bytes (`B`, `KiB`, `MiB`, `GiB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(crate) fn scan_jsonl_lines<E: From<std::io::Error>, F>(
+    file: std::fs::File,
+    mut f: F,
+) -> std::result::Result<(), E>
+where
+    F: FnMut(&[u8]) -> std::result::Result<bool, E>,
+{
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        if !f(line)? {
+            break;
+        }
+    }
+    Ok(())
+}
 
 pub fn ensure_private_dir(path: &Path) -> Result<()> {
     crate::anchored_file::ensure_private_directory_fd(path).map_err(|error| {
@@ -40,38 +87,127 @@ fn unwritable_state_hint(error: &std::io::Error) -> &'static str {
     ""
 }
 
-pub(crate) fn open_private_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
+fn open_private_file(
+    path: &Path,
+    opts: &mut std::fs::OpenOptions,
+    label: &str,
+    tighten_mode: bool,
+    with_hint: bool,
+) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    let mut lock_opts = std::fs::OpenOptions::new();
-    lock_opts
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW);
-    let lock_file = lock_opts.open(lock_path).map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!(
-                "cannot open lock file {}: {error}{}",
-                lock_path.display(),
-                unwritable_state_hint(&error)
-            ),
-        )
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let file = opts.open(path).map_err(|error| {
+        if with_hint {
+            std::io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot open {label} {}: {error}{}",
+                    path.display(),
+                    unwritable_state_hint(&error)
+                ),
+            )
+        } else {
+            error
+        }
     })?;
-    let meta = lock_file.metadata()?;
+    let meta = file.metadata()?;
     let current_uid = unsafe { libc::geteuid() };
     if !meta.is_file() || meta.uid() != current_uid {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("refusing to use lock file {}", lock_path.display()),
+            format!("refusing to use {label} {}", path.display()),
         ));
     }
-    if meta.mode() & 0o077 != 0 {
-        lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    if tighten_mode && meta.mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    Ok(lock_file)
+    Ok(file)
+}
+
+pub(crate) fn open_private_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600);
+    open_private_file(lock_path, &mut opts, "lock file", true, true)
+}
+
+pub(crate) fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true).mode(0o600);
+    open_private_file(path, &mut opts, "private append file", true, false)
+}
+
+pub(crate) fn open_private_read_optional(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    match open_private_file(path, &mut opts, "private file", false, false) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Atomically writes `parts` to `name` inside an already-verified anchored directory descriptor
+/// using a dot-prefixed temp file (`.{name}.tmp.<pid>.<seq>`, `0o600`, `O_EXCL | O_NOFOLLOW`).
+pub(crate) fn write_anchored_parts_atomic(
+    dir_fd: &std::fs::File,
+    name: &str,
+    parts: &[&[u8]],
+    sync: bool,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{name}.tmp.{}.{seq}", std::process::id());
+    let c_tmp = CString::new(tmp_name.as_str())?;
+    let c_final = CString::new(name)?;
+    let mut file = crate::anchored_file::open_at(
+        dir_fd,
+        &c_tmp,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | crate::anchored_file::PRIVATE_FILE_FLAGS,
+        0o600,
+    )?;
+    let write_res = (|| -> std::io::Result<()> {
+        for part in parts {
+            file.write_all(part)?;
+        }
+        if sync {
+            file.sync_all()?;
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        unsafe {
+            let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(err);
+    }
+    if unsafe {
+        libc::renameat(
+            dir_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            dir_fd.as_raw_fd(),
+            c_final.as_ptr(),
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(err);
+    }
+    if sync {
+        let _ = dir_fd.sync_all();
+    }
+    Ok(())
 }
 
 pub fn acquire_private_lock(lock_path: &Path) -> std::io::Result<std::fs::File> {

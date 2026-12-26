@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::calendar::{civil_from_days, days_from_civil};
 use crate::contains_ascii_ci;
+use crate::fs_private::is_zero_usize;
 use crate::surface::CallerSurface;
 
 use super::model::{
@@ -88,10 +89,6 @@ pub struct HistoryTimelineOutput {
     pub url: String,
     pub url_hmac_matched: bool,
     pub entries: Vec<TimelineEntry>,
-}
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
 }
 
 /// Parses window strings for `--since` and `--before`:
@@ -237,39 +234,24 @@ pub fn tokenize_search_query(query: &str) -> Vec<String> {
     let mut terms = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
+    let flush = |buf: &mut String, out: &mut Vec<String>| {
+        let t = buf.trim();
+        if !t.is_empty() {
+            out.push(t.to_string());
+        }
+        buf.clear();
+    };
     for ch in query.chars() {
         match ch {
             '"' => {
-                if in_quotes {
-                    let t = current.trim();
-                    if !t.is_empty() {
-                        terms.push(t.to_string());
-                    }
-                    current.clear();
-                    in_quotes = false;
-                } else {
-                    let t = current.trim();
-                    if !t.is_empty() {
-                        terms.push(t.to_string());
-                    }
-                    current.clear();
-                    in_quotes = true;
-                }
+                flush(&mut current, &mut terms);
+                in_quotes = !in_quotes;
             }
-            c if c.is_whitespace() && !in_quotes => {
-                let t = current.trim();
-                if !t.is_empty() {
-                    terms.push(t.to_string());
-                }
-                current.clear();
-            }
+            c if c.is_whitespace() && !in_quotes => flush(&mut current, &mut terms),
             c => current.push(c),
         }
     }
-    let tail = current.trim();
-    if !tail.is_empty() {
-        terms.push(tail.to_string());
-    }
+    flush(&mut current, &mut terms);
     terms
 }
 
@@ -339,6 +321,7 @@ fn record_matches_terms(record: &HistoryRecord, terms: &[String]) -> bool {
         .all(|t| record_matches_term(record, t.as_bytes()))
 }
 
+#[derive(Default)]
 struct ScanResult {
     records: Vec<HistoryRecord>,
     total_scanned_segments: usize,
@@ -354,22 +337,10 @@ fn scan_history_at(
     predicate: impl Fn(&HistoryRecord) -> bool,
 ) -> Result<ScanResult> {
     let Some(access) = open_readonly_access(state_dir)? else {
-        return Ok(ScanResult {
-            records: Vec::new(),
-            total_scanned_segments: 0,
-            truncated_by_limit: false,
-            malformed_lines_skipped: 0,
-            unsupported_version_lines: 0,
-        });
+        return Ok(ScanResult::default());
     };
     let Some(seg_dir) = access.seg_dir.as_ref() else {
-        return Ok(ScanResult {
-            records: Vec::new(),
-            total_scanned_segments: 0,
-            truncated_by_limit: false,
-            malformed_lines_skipped: 0,
-            unsupported_version_lines: 0,
-        });
+        return Ok(ScanResult::default());
     };
     let norm_domain = match filter.domain.as_deref() {
         Some(raw) => Some(
@@ -384,13 +355,7 @@ fn scan_history_at(
         .map_or(retention_cutoff_ms, |s| s.max(retention_cutoff_ms));
     let limit = filter.effective_limit();
 
-    let mut out = ScanResult {
-        records: Vec::new(),
-        total_scanned_segments: 0,
-        truncated_by_limit: false,
-        malformed_lines_skipped: 0,
-        unsupported_version_lines: 0,
-    };
+    let mut out = ScanResult::default();
     for seg in access.meta.segments.iter().rev() {
         if seg.max_ts_ms < min_ts_needed {
             continue;
@@ -660,63 +625,80 @@ pub fn timeline_history_at(
             if rec.ts_ms < retention_cutoff_ms {
                 continue;
             }
-            match &rec.payload {
+            let matched = |hmac: &Option<String>,
+                           req_redacted: bool,
+                           fin_redacted: bool,
+                           final_url: Option<&str>,
+                           req_url: &str| {
+                let is_hmac_hit = target_hmac.is_some() && *hmac == target_hmac;
+                let is_url_hit = !sanitized.query_redacted
+                    && !fin_redacted
+                    && !req_redacted
+                    && (final_url == Some(sanitized.display.as_str())
+                        || req_url == sanitized.display);
+                (
+                    is_hmac_hit || (target_hmac.is_none() && is_url_hit),
+                    is_hmac_hit,
+                )
+            };
+            let obs = match &rec.payload {
                 HistoryPayload::Fetch(f) => {
-                    let is_hmac_hit = target_hmac.is_some() && f.url_hmac == target_hmac;
-                    let is_url_hit = !sanitized.query_redacted
-                        && !f.final_query_redacted
-                        && !f.request_query_redacted
-                        && (f.final_url.as_deref() == Some(sanitized.display.as_str())
-                            || f.request_url == sanitized.display);
-                    if is_hmac_hit || (target_hmac.is_none() && is_url_hit) {
-                        if is_hmac_hit {
-                            url_hmac_matched = true;
-                        }
-                        push_obs(RawObs {
-                            acquisition_source: f.acquisition_source,
-                            strategy: f.strategy.clone(),
-                            representation_url: f.representation_url.clone(),
-                            extractor_version: f.extractor_version.clone(),
-                            status_code: f.status_code,
-                            content_outcome: f.content_outcome.clone(),
-                            acquired_sha256: f.acquired_sha256.clone(),
-                            projected_text_sha256: f.projected_text_sha256.clone(),
-                            title: f.title.clone(),
-                            evidence: f.evidence.clone(),
-                            query_redacted: f.final_query_redacted || f.request_query_redacted,
-                            rec,
-                        });
+                    let (hit, hmac_hit) = matched(
+                        &f.url_hmac,
+                        f.request_query_redacted,
+                        f.final_query_redacted,
+                        f.final_url.as_deref(),
+                        &f.request_url,
+                    );
+                    if !hit {
+                        continue;
+                    }
+                    url_hmac_matched |= hmac_hit;
+                    RawObs {
+                        acquisition_source: f.acquisition_source,
+                        strategy: f.strategy.clone(),
+                        representation_url: f.representation_url.clone(),
+                        extractor_version: f.extractor_version.clone(),
+                        status_code: f.status_code,
+                        content_outcome: f.content_outcome.clone(),
+                        acquired_sha256: f.acquired_sha256.clone(),
+                        projected_text_sha256: f.projected_text_sha256.clone(),
+                        title: f.title.clone(),
+                        evidence: f.evidence.clone(),
+                        query_redacted: f.final_query_redacted || f.request_query_redacted,
+                        rec,
                     }
                 }
                 HistoryPayload::Evidence(e) => {
-                    let is_hmac_hit = target_hmac.is_some() && e.url_hmac == target_hmac;
-                    let is_url_hit = !sanitized.query_redacted
-                        && !e.final_query_redacted
-                        && !e.request_query_redacted
-                        && (e.final_url.as_deref() == Some(sanitized.display.as_str())
-                            || e.request_url == sanitized.display);
-                    if is_hmac_hit || (target_hmac.is_none() && is_url_hit) {
-                        if is_hmac_hit {
-                            url_hmac_matched = true;
-                        }
-                        push_obs(RawObs {
-                            acquisition_source: AcquisitionSource::Network,
-                            strategy: Some("evidence_capture".into()),
-                            representation_url: None,
-                            extractor_version: None,
-                            status_code: None,
-                            content_outcome: Some("complete".into()),
-                            acquired_sha256: e.acquired_sha256.clone(),
-                            projected_text_sha256: e.projected_sha256.clone(),
-                            title: e.title.clone(),
-                            evidence: e.evidence.clone(),
-                            query_redacted: e.final_query_redacted || e.request_query_redacted,
-                            rec,
-                        });
+                    let (hit, hmac_hit) = matched(
+                        &e.url_hmac,
+                        e.request_query_redacted,
+                        e.final_query_redacted,
+                        e.final_url.as_deref(),
+                        &e.request_url,
+                    );
+                    if !hit {
+                        continue;
+                    }
+                    url_hmac_matched |= hmac_hit;
+                    RawObs {
+                        acquisition_source: AcquisitionSource::Network,
+                        strategy: Some("evidence_capture".into()),
+                        representation_url: None,
+                        extractor_version: None,
+                        status_code: None,
+                        content_outcome: Some("complete".into()),
+                        acquired_sha256: e.acquired_sha256.clone(),
+                        projected_text_sha256: e.projected_sha256.clone(),
+                        title: e.title.clone(),
+                        evidence: e.evidence.clone(),
+                        query_redacted: e.final_query_redacted || e.request_query_redacted,
+                        rec,
                     }
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            push_obs(obs);
         }
     }
 

@@ -6,11 +6,32 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use crate::fs_private::is_zero_u64 as is_zero;
 use crate::surface::CallerSurface;
 
 #[inline]
 fn inc(slot: &mut u64, delta: u64) {
     *slot = slot.saturating_add(delta);
+}
+
+#[inline]
+fn record_ok(ok_slot: &mut u64, fail_slot: &mut u64, ok: bool) {
+    inc(if ok { ok_slot } else { fail_slot }, 1);
+}
+
+#[inline]
+fn record_surface(cli: &mut u64, mcp: &mut u64, surface: CallerSurface) {
+    match surface {
+        CallerSurface::Cli => inc(cli, 1),
+        CallerSurface::Mcp => inc(mcp, 1),
+    }
+}
+
+#[inline]
+fn bump_opt_map(map: &mut BTreeMap<String, u64>, key: &Option<String>) {
+    if let Some(k) = key {
+        inc(map.entry(k.clone()).or_insert(0), 1);
+    }
 }
 
 macro_rules! merge_fields {
@@ -157,10 +178,6 @@ pub struct FailureEntry {
     pub detail: Option<String>,
 }
 
-pub(crate) fn is_zero(value: &u64) -> bool {
-    *value == 0
-}
-
 /// Coarse 4-bucket latency histogram (milliseconds).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatencyBuckets {
@@ -176,22 +193,20 @@ pub struct LatencyBuckets {
 
 impl LatencyBuckets {
     pub fn record(&mut self, timing_ms: u64) {
-        if timing_ms < 250 {
-            self.lt_250ms = self.lt_250ms.saturating_add(1);
+        let slot = if timing_ms < 250 {
+            &mut self.lt_250ms
         } else if timing_ms < 1_000 {
-            self.ms_250_1000 = self.ms_250_1000.saturating_add(1);
+            &mut self.ms_250_1000
         } else if timing_ms < 3_000 {
-            self.s_1_3 = self.s_1_3.saturating_add(1);
+            &mut self.s_1_3
         } else {
-            self.gt_3s = self.gt_3s.saturating_add(1);
-        }
+            &mut self.gt_3s
+        };
+        inc(slot, 1);
     }
 
     pub fn merge(&mut self, other: &Self) {
-        self.lt_250ms = self.lt_250ms.saturating_add(other.lt_250ms);
-        self.ms_250_1000 = self.ms_250_1000.saturating_add(other.ms_250_1000);
-        self.s_1_3 = self.s_1_3.saturating_add(other.s_1_3);
-        self.gt_3s = self.gt_3s.saturating_add(other.gt_3s);
+        merge_fields!(self, other; lt_250ms, ms_250_1000, s_1_3, gt_3s);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -443,91 +458,74 @@ impl MonthlyLedger {
     }
 }
 
-/// Search query aggregates for a day or merged window.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SearchQueryStats {
-    #[serde(default)]
-    pub total: u64,
-    #[serde(default)]
-    pub succeeded: u64,
-    #[serde(default)]
-    pub failed: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub auto: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub federated: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub explicit: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub cli: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub mcp: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub collapsed_duplicates: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub fallback_queries: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub cached: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub timing_ms: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub paced_ms: u64,
+macro_rules! u64_stats_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            req: [$($req:ident),* $(,)?],
+            opt: [$($opt:ident),* $(,)?],
+            $(extra: [$( $(#[$eattr:meta])* $efield:ident : $ety:ty ),* $(,)?],)?
+            $(empty_field: $empty:ident $(,)?)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct $name {
+            $(#[serde(default)] pub $req: u64,)*
+            $(#[serde(default, skip_serializing_if = "is_zero")] pub $opt: u64,)*
+            $($( $(#[$eattr])* pub $efield: $ety, )*)?
+        }
+
+        impl $name {
+            fn merge_counters(&mut self, other: &Self) {
+                merge_fields!(self, other; $($req,)* $($opt,)*);
+            }
+            $(
+                pub fn is_empty(&self) -> bool {
+                    self.$empty == 0
+                }
+            )?
+        }
+    };
+}
+
+u64_stats_struct! {
+    /// Search query aggregates for a day or merged window.
+    pub struct SearchQueryStats {
+        req: [total, succeeded, failed],
+        opt: [auto, federated, explicit, cli, mcp, collapsed_duplicates, fallback_queries, cached, timing_ms, paced_ms],
+        empty_field: total,
+    }
 }
 
 impl SearchQueryStats {
     pub fn merge(&mut self, other: &Self) {
-        merge_fields!(
-            self, other;
-            total, succeeded, failed, auto, federated, explicit, cli, mcp,
-            collapsed_duplicates, fallback_queries, cached, timing_ms, paced_ms,
-        );
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total == 0
+        self.merge_counters(other);
     }
 }
 
-/// Per-provider search stats for a day or merged window.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderDayStats {
-    #[serde(default)]
-    pub requests: u64,
-    #[serde(default)]
-    pub succeeded: u64,
-    #[serde(default)]
-    pub failed: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub rate_limited: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub quota_exhausted: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub abandoned: u64,
-    #[serde(default)]
-    pub credits: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub exa_lite_requests: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub exa_auto_requests: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub fallback_from: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub paced_ms: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub timing_ms: u64,
-    #[serde(default, skip_serializing_if = "LatencyBuckets::is_empty")]
-    pub latency: LatencyBuckets,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub errors: BTreeMap<String, u64>,
+u64_stats_struct! {
+    /// Per-provider search stats for a day or merged window.
+    pub struct ProviderDayStats {
+        req: [requests, succeeded, failed],
+        opt: [rate_limited, quota_exhausted, abandoned],
+        extra: [
+            #[serde(default)] credits: u64,
+            #[serde(default, skip_serializing_if = "is_zero")] exa_lite_requests: u64,
+            #[serde(default, skip_serializing_if = "is_zero")] exa_auto_requests: u64,
+            #[serde(default, skip_serializing_if = "is_zero")] fallback_from: u64,
+            #[serde(default, skip_serializing_if = "is_zero")] paced_ms: u64,
+            #[serde(default, skip_serializing_if = "is_zero")] timing_ms: u64,
+            #[serde(default, skip_serializing_if = "LatencyBuckets::is_empty")] latency: LatencyBuckets,
+            #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] errors: BTreeMap<String, u64>,
+        ],
+    }
 }
 
 impl ProviderDayStats {
     pub fn merge(&mut self, other: &Self) {
-        merge_fields!(
-            self, other;
-            requests, succeeded, failed, rate_limited, quota_exhausted, abandoned,
-            credits, exa_lite_requests, exa_auto_requests, fallback_from, paced_ms, timing_ms,
-        );
+        self.merge_counters(other);
+        merge_fields!(self, other; credits, exa_lite_requests, exa_auto_requests, fallback_from, paced_ms, timing_ms);
         self.latency.merge(&other.latency);
         merge_map_counts!(self.errors, &other.errors);
     }
@@ -566,37 +564,31 @@ impl SearchDayStats {
     }
 }
 
-/// Per-strategy fetch counts and total timing.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StrategyStats {
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub count: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub failed: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub timing_ms: u64,
+u64_stats_struct! {
+    /// Per-strategy fetch counts and total timing.
+    pub struct StrategyStats {
+        req: [],
+        opt: [count, failed, timing_ms],
+    }
 }
 
 impl StrategyStats {
     pub fn merge(&mut self, other: &Self) {
-        merge_fields!(self, other; count, failed, timing_ms);
+        self.merge_counters(other);
     }
 }
 
-/// Fetch completeness outcomes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FetchOutcomeCounts {
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub complete: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub incomplete_shell: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub image_only_document: u64,
+u64_stats_struct! {
+    /// Fetch completeness outcomes.
+    pub struct FetchOutcomeCounts {
+        req: [],
+        opt: [complete, incomplete_shell, image_only_document],
+    }
 }
 
 impl FetchOutcomeCounts {
     pub fn merge(&mut self, other: &Self) {
-        merge_fields!(self, other; complete, incomplete_shell, image_only_document);
+        self.merge_counters(other);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -604,51 +596,34 @@ impl FetchOutcomeCounts {
     }
 }
 
-/// Surgical read usage counts.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SurgicalCounts {
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub total: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub focus: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub sections: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub find: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub outline: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub offset: u64,
+u64_stats_struct! {
+    /// Surgical read usage counts.
+    pub struct SurgicalCounts {
+        req: [],
+        opt: [total, focus, sections, find, outline, offset],
+        empty_field: total,
+    }
 }
 
 impl SurgicalCounts {
-    pub fn record(&mut self, flags: SurgicalFlags) {
-        if flags.any() {
-            inc(&mut self.total, 1);
-            if flags.focus {
-                inc(&mut self.focus, 1);
-            }
-            if flags.sections {
-                inc(&mut self.sections, 1);
-            }
-            if flags.find {
-                inc(&mut self.find, 1);
-            }
-            if flags.outline {
-                inc(&mut self.outline, 1);
-            }
-            if flags.offset {
-                inc(&mut self.offset, 1);
-            }
-        }
-    }
-
     pub fn merge(&mut self, other: &Self) {
-        merge_fields!(self, other; total, focus, sections, find, outline, offset);
+        self.merge_counters(other);
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.total == 0
+    pub fn record(&mut self, flags: SurgicalFlags) {
+        if !flags.any() {
+            return;
+        }
+        inc(&mut self.total, 1);
+        for (flag, slot) in [
+            (flags.focus, &mut self.focus),
+            (flags.sections, &mut self.sections),
+            (flags.find, &mut self.find),
+            (flags.outline, &mut self.outline),
+            (flags.offset, &mut self.offset),
+        ] {
+            inc(slot, u64::from(flag));
+        }
     }
 }
 
@@ -675,56 +650,25 @@ impl FetchTierLatency {
     }
 }
 
-/// Fetch stats for a day or merged window.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FetchDayStats {
-    #[serde(default)]
-    pub total: u64,
-    #[serde(default)]
-    pub succeeded: u64,
-    #[serde(default)]
-    pub failed: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub cli: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub mcp: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub raw: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub staged: u64,
-    #[serde(default)]
-    pub cache_hits: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub cache_hit_bytes: u64,
-    #[serde(default)]
-    pub escalated: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub escalated_succeeded: u64,
-    #[serde(default)]
-    pub raw_bytes: u64,
-    #[serde(default)]
-    pub output_bytes: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub timing_ms: u64,
-    #[serde(default, skip_serializing_if = "SurgicalCounts::is_empty")]
-    pub surgical: SurgicalCounts,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub strategies: BTreeMap<String, StrategyStats>,
-    #[serde(default, skip_serializing_if = "FetchOutcomeCounts::is_empty")]
-    pub outcomes: FetchOutcomeCounts,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub errors: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "FetchTierLatency::is_empty")]
-    pub latency_by_tier: FetchTierLatency,
+u64_stats_struct! {
+    /// Fetch stats for a day or merged window.
+    pub struct FetchDayStats {
+        req: [total, succeeded, failed, cache_hits, escalated, raw_bytes, output_bytes],
+        opt: [cli, mcp, raw, staged, cache_hit_bytes, escalated_succeeded, timing_ms],
+        extra: [
+            #[serde(default, skip_serializing_if = "SurgicalCounts::is_empty")] surgical: SurgicalCounts,
+            #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] strategies: BTreeMap<String, StrategyStats>,
+            #[serde(default, skip_serializing_if = "FetchOutcomeCounts::is_empty")] outcomes: FetchOutcomeCounts,
+            #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] errors: BTreeMap<String, u64>,
+            #[serde(default, skip_serializing_if = "FetchTierLatency::is_empty")] latency_by_tier: FetchTierLatency,
+        ],
+        empty_field: total,
+    }
 }
 
 impl FetchDayStats {
     pub fn merge(&mut self, other: &Self) {
-        merge_fields!(
-            self, other;
-            total, succeeded, failed, cli, mcp, raw, staged, cache_hits, cache_hit_bytes,
-            escalated, escalated_succeeded, raw_bytes, output_bytes, timing_ms,
-        );
+        self.merge_counters(other);
         self.surgical.merge(&other.surgical);
         for (name, st) in &other.strategies {
             self.strategies.entry(name.clone()).or_default().merge(st);
@@ -733,172 +677,69 @@ impl FetchDayStats {
         merge_map_counts!(self.errors, &other.errors);
         self.latency_by_tier.merge(&other.latency_by_tier);
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.total == 0
-    }
 }
 
-/// Offline extraction stats.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtractDayStats {
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub total: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub succeeded: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub failed: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub cli: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub mcp: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub pdf: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub raw_bytes: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub output_bytes: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub timing_ms: u64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub errors: BTreeMap<String, u64>,
+u64_stats_struct! {
+    /// Offline extraction stats.
+    pub struct ExtractDayStats {
+        req: [],
+        opt: [total, succeeded, failed, cli, mcp, pdf, raw_bytes, output_bytes, timing_ms],
+        extra: [
+            #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] errors: BTreeMap<String, u64>,
+        ],
+        empty_field: total,
+    }
 }
 
 impl ExtractDayStats {
     pub fn merge(&mut self, other: &Self) {
-        merge_fields!(
-            self, other;
-            total, succeeded, failed, cli, mcp, pdf, raw_bytes, output_bytes, timing_ms,
-        );
+        self.merge_counters(other);
         merge_map_counts!(self.errors, &other.errors);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total == 0
     }
 }
 
-/// Crawl stats.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CrawlDayStats {
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub runs: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub succeeded: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub failed: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub cli: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub mcp: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub pages_crawled: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub pages_failed: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub urls_discovered: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub sitemaps_fetched: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub output_bytes: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub timing_ms: u64,
+u64_stats_struct! {
+    /// Crawl stats.
+    pub struct CrawlDayStats {
+        req: [],
+        opt: [runs, succeeded, failed, cli, mcp, pages_crawled, pages_failed, urls_discovered, sitemaps_fetched, output_bytes, timing_ms],
+        empty_field: runs,
+    }
 }
 
 impl CrawlDayStats {
     pub fn merge(&mut self, other: &Self) {
-        merge_fields!(
-            self, other;
-            runs, succeeded, failed, cli, mcp, pages_crawled, pages_failed,
-            urls_discovered, sitemaps_fetched, output_bytes, timing_ms,
-        );
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.runs == 0
+        self.merge_counters(other);
     }
 }
 
-/// Map stats.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MapDayStats {
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub runs: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub succeeded: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub failed: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub cli: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub mcp: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub urls_found: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub from_sitemap: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub pages_attempted: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub timing_ms: u64,
+u64_stats_struct! {
+    /// Map stats.
+    pub struct MapDayStats {
+        req: [],
+        opt: [runs, succeeded, failed, cli, mcp, urls_found, from_sitemap, pages_attempted, timing_ms],
+        empty_field: runs,
+    }
 }
 
 impl MapDayStats {
     pub fn merge(&mut self, other: &Self) {
-        merge_fields!(
-            self, other;
-            runs, succeeded, failed, cli, mcp, urls_found, from_sitemap, pages_attempted, timing_ms,
-        );
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.runs == 0
+        self.merge_counters(other);
     }
 }
 
-/// Evidence operation stats.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvidenceDayStats {
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub total: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub failed: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub cli: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub mcp: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub inits: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub captures: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub imports: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub outlines: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub reads: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub searches: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub diffs: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub lists: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub verifies: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub deletes: u64,
+u64_stats_struct! {
+    /// Evidence operation stats.
+    pub struct EvidenceDayStats {
+        req: [],
+        opt: [total, failed, cli, mcp, inits, captures, imports, outlines, reads, searches, diffs, lists, verifies, deletes],
+        empty_field: total,
+    }
 }
 
 impl EvidenceDayStats {
     pub fn merge(&mut self, other: &Self) {
-        merge_fields!(
-            self, other;
-            total, failed, cli, mcp, inits, captures, imports, outlines, reads,
-            searches, diffs, lists, verifies, deletes,
-        );
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total == 0
+        self.merge_counters(other);
     }
 }
 
@@ -942,33 +783,33 @@ impl DailyBucket {
                 fallback_from,
             } => {
                 let q = &mut self.search.queries;
-                q.total = q.total.saturating_add(1);
-                if *ok {
-                    q.succeeded = q.succeeded.saturating_add(1);
-                } else {
-                    q.failed = q.failed.saturating_add(1);
-                }
-                if *cached {
-                    q.cached = q.cached.saturating_add(1);
-                }
-                match mode {
-                    SearchModeKind::Auto => q.auto = q.auto.saturating_add(1),
-                    SearchModeKind::Federated => q.federated = q.federated.saturating_add(1),
-                    SearchModeKind::Explicit => q.explicit = q.explicit.saturating_add(1),
-                }
-                match surface {
-                    CallerSurface::Cli => q.cli = q.cli.saturating_add(1),
-                    CallerSurface::Mcp => q.mcp = q.mcp.saturating_add(1),
-                }
-                q.collapsed_duplicates =
-                    q.collapsed_duplicates.saturating_add(*collapsed_duplicates);
-                q.timing_ms = q.timing_ms.saturating_add(*timing_ms);
-                q.paced_ms = q.paced_ms.saturating_add(*paced_ms);
+                inc(&mut q.total, 1);
+                record_ok(&mut q.succeeded, &mut q.failed, *ok);
+                inc(&mut q.cached, u64::from(*cached));
+                inc(
+                    match mode {
+                        SearchModeKind::Auto => &mut q.auto,
+                        SearchModeKind::Federated => &mut q.federated,
+                        SearchModeKind::Explicit => &mut q.explicit,
+                    },
+                    1,
+                );
+                record_surface(&mut q.cli, &mut q.mcp, *surface);
+                inc(&mut q.collapsed_duplicates, *collapsed_duplicates);
+                inc(&mut q.timing_ms, *timing_ms);
+                inc(&mut q.paced_ms, *paced_ms);
                 if !fallback_from.is_empty() {
-                    q.fallback_queries = q.fallback_queries.saturating_add(1);
+                    inc(&mut q.fallback_queries, 1);
                     for provider in fallback_from {
-                        let entry = self.search.providers.entry(provider.clone()).or_default();
-                        entry.fallback_from = entry.fallback_from.saturating_add(1);
+                        inc(
+                            &mut self
+                                .search
+                                .providers
+                                .entry(provider.clone())
+                                .or_default()
+                                .fallback_from,
+                            1,
+                        );
                     }
                 }
             }
@@ -982,46 +823,34 @@ impl DailyBucket {
                 timing_ms,
             } => {
                 let entry = self.search.providers.entry(provider.clone()).or_default();
-                entry.requests = entry.requests.saturating_add(1);
+                inc(&mut entry.requests, 1);
                 match outcome {
                     ProviderCallOutcome::Succeeded => {
-                        entry.succeeded = entry.succeeded.saturating_add(1);
-                        entry.credits = entry.credits.saturating_add(*credits);
+                        inc(&mut entry.succeeded, 1);
+                        inc(&mut entry.credits, *credits);
                         if let Some(variant) = exa_variant {
-                            match variant {
-                                ExaVariant::Lite => {
-                                    entry.exa_lite_requests =
-                                        entry.exa_lite_requests.saturating_add(1);
-                                }
-                                ExaVariant::Auto => {
-                                    entry.exa_auto_requests =
-                                        entry.exa_auto_requests.saturating_add(1);
-                                }
-                            }
+                            inc(
+                                match variant {
+                                    ExaVariant::Lite => &mut entry.exa_lite_requests,
+                                    ExaVariant::Auto => &mut entry.exa_auto_requests,
+                                },
+                                1,
+                            );
                         }
                     }
-                    ProviderCallOutcome::Failed => {
-                        entry.failed = entry.failed.saturating_add(1);
-                    }
-                    ProviderCallOutcome::RateLimited => {
-                        entry.rate_limited = entry.rate_limited.saturating_add(1);
-                    }
-                    ProviderCallOutcome::QuotaExhausted => {
-                        entry.quota_exhausted = entry.quota_exhausted.saturating_add(1);
-                    }
+                    ProviderCallOutcome::Failed => inc(&mut entry.failed, 1),
+                    ProviderCallOutcome::RateLimited => inc(&mut entry.rate_limited, 1),
+                    ProviderCallOutcome::QuotaExhausted => inc(&mut entry.quota_exhausted, 1),
                     ProviderCallOutcome::Abandoned => {
-                        entry.abandoned = entry.abandoned.saturating_add(1);
+                        inc(&mut entry.abandoned, 1);
                         // Abandoned federated dispatches may still be billed by the provider.
-                        entry.credits = entry.credits.saturating_add(*credits);
+                        inc(&mut entry.credits, *credits);
                     }
                 }
-                if let Some(ref kind) = error_kind {
-                    let count = entry.errors.entry(kind.clone()).or_insert(0);
-                    *count = count.saturating_add(1);
-                }
-                entry.paced_ms = entry.paced_ms.saturating_add(*paced_ms);
+                bump_opt_map(&mut entry.errors, error_kind);
+                inc(&mut entry.paced_ms, *paced_ms);
                 if !matches!(outcome, ProviderCallOutcome::Abandoned) {
-                    entry.timing_ms = entry.timing_ms.saturating_add(*timing_ms);
+                    inc(&mut entry.timing_ms, *timing_ms);
                     entry.latency.record(*timing_ms);
                 }
             }
@@ -1041,72 +870,52 @@ impl DailyBucket {
                 surgical,
             } => {
                 let f = &mut self.fetch;
-                f.total = f.total.saturating_add(1);
-                if *ok {
-                    f.succeeded = f.succeeded.saturating_add(1);
-                } else {
-                    f.failed = f.failed.saturating_add(1);
-                }
-                match surface {
-                    CallerSurface::Cli => f.cli = f.cli.saturating_add(1),
-                    CallerSurface::Mcp => f.mcp = f.mcp.saturating_add(1),
-                }
-                if *raw {
-                    f.raw = f.raw.saturating_add(1);
-                }
-                if *staged {
-                    f.staged = f.staged.saturating_add(1);
-                }
+                inc(&mut f.total, 1);
+                record_ok(&mut f.succeeded, &mut f.failed, *ok);
+                record_surface(&mut f.cli, &mut f.mcp, *surface);
+                inc(&mut f.raw, u64::from(*raw));
+                inc(&mut f.staged, u64::from(*staged));
                 if *cached {
-                    f.cache_hits = f.cache_hits.saturating_add(1);
-                    f.cache_hit_bytes = f.cache_hit_bytes.saturating_add(*raw_bytes);
+                    inc(&mut f.cache_hits, 1);
+                    inc(&mut f.cache_hit_bytes, *raw_bytes);
                 }
                 if *escalated {
-                    f.escalated = f.escalated.saturating_add(1);
-                    if *ok {
-                        f.escalated_succeeded = f.escalated_succeeded.saturating_add(1);
-                    }
+                    inc(&mut f.escalated, 1);
+                    inc(&mut f.escalated_succeeded, u64::from(*ok));
                 }
-                f.raw_bytes = f.raw_bytes.saturating_add(*raw_bytes);
-                f.output_bytes = f.output_bytes.saturating_add(*output_bytes);
-                f.timing_ms = f.timing_ms.saturating_add(*timing_ms);
+                inc(&mut f.raw_bytes, *raw_bytes);
+                inc(&mut f.output_bytes, *output_bytes);
+                inc(&mut f.timing_ms, *timing_ms);
                 f.surgical.record(*surgical);
 
                 if let Some(ref strat) = strategy {
                     let entry = f.strategies.entry(strat.clone()).or_default();
-                    entry.count = entry.count.saturating_add(1);
-                    if !*ok {
-                        entry.failed = entry.failed.saturating_add(1);
-                    }
-                    entry.timing_ms = entry.timing_ms.saturating_add(*timing_ms);
+                    inc(&mut entry.count, 1);
+                    inc(&mut entry.failed, u64::from(!*ok));
+                    inc(&mut entry.timing_ms, *timing_ms);
                 }
                 if let Some(out) = outcome {
-                    match out {
-                        FetchOutcomeKind::Complete => {
-                            f.outcomes.complete = f.outcomes.complete.saturating_add(1);
-                        }
-                        FetchOutcomeKind::IncompleteShell => {
-                            f.outcomes.incomplete_shell =
-                                f.outcomes.incomplete_shell.saturating_add(1);
-                        }
-                        FetchOutcomeKind::ImageOnlyDocument => {
-                            f.outcomes.image_only_document =
-                                f.outcomes.image_only_document.saturating_add(1);
-                        }
-                    }
+                    inc(
+                        match out {
+                            FetchOutcomeKind::Complete => &mut f.outcomes.complete,
+                            FetchOutcomeKind::IncompleteShell => &mut f.outcomes.incomplete_shell,
+                            FetchOutcomeKind::ImageOnlyDocument => {
+                                &mut f.outcomes.image_only_document
+                            }
+                        },
+                        1,
+                    );
                 }
-                if let Some(ref err) = error_kind {
-                    let count = f.errors.entry(err.clone()).or_insert(0);
-                    *count = count.saturating_add(1);
-                }
+                bump_opt_map(&mut f.errors, error_kind);
                 if *ok {
-                    if *cached {
-                        f.latency_by_tier.cache.record(*timing_ms);
+                    let bucket = if *cached {
+                        &mut f.latency_by_tier.cache
                     } else if matches!(strategy.as_deref(), Some("cef" | "cdp" | "cdp_attach")) {
-                        f.latency_by_tier.browser.record(*timing_ms);
+                        &mut f.latency_by_tier.browser
                     } else {
-                        f.latency_by_tier.network.record(*timing_ms);
-                    }
+                        &mut f.latency_by_tier.network
+                    };
+                    bucket.record(*timing_ms);
                 }
             }
             StatsEvent::Extract {
@@ -1119,26 +928,14 @@ impl DailyBucket {
                 timing_ms,
             } => {
                 let e = &mut self.extract;
-                e.total = e.total.saturating_add(1);
-                if *ok {
-                    e.succeeded = e.succeeded.saturating_add(1);
-                } else {
-                    e.failed = e.failed.saturating_add(1);
-                }
-                match surface {
-                    CallerSurface::Cli => e.cli = e.cli.saturating_add(1),
-                    CallerSurface::Mcp => e.mcp = e.mcp.saturating_add(1),
-                }
-                if *pdf {
-                    e.pdf = e.pdf.saturating_add(1);
-                }
-                if let Some(ref kind) = error_kind {
-                    let count = e.errors.entry(kind.clone()).or_insert(0);
-                    *count = count.saturating_add(1);
-                }
-                e.raw_bytes = e.raw_bytes.saturating_add(*raw_bytes);
-                e.output_bytes = e.output_bytes.saturating_add(*output_bytes);
-                e.timing_ms = e.timing_ms.saturating_add(*timing_ms);
+                inc(&mut e.total, 1);
+                record_ok(&mut e.succeeded, &mut e.failed, *ok);
+                record_surface(&mut e.cli, &mut e.mcp, *surface);
+                inc(&mut e.pdf, u64::from(*pdf));
+                bump_opt_map(&mut e.errors, error_kind);
+                inc(&mut e.raw_bytes, *raw_bytes);
+                inc(&mut e.output_bytes, *output_bytes);
+                inc(&mut e.timing_ms, *timing_ms);
             }
             StatsEvent::Crawl {
                 surface,
@@ -1151,22 +948,15 @@ impl DailyBucket {
                 timing_ms,
             } => {
                 let c = &mut self.crawl;
-                c.runs = c.runs.saturating_add(1);
-                if *ok {
-                    c.succeeded = c.succeeded.saturating_add(1);
-                } else {
-                    c.failed = c.failed.saturating_add(1);
-                }
-                match surface {
-                    CallerSurface::Cli => c.cli = c.cli.saturating_add(1),
-                    CallerSurface::Mcp => c.mcp = c.mcp.saturating_add(1),
-                }
-                c.pages_crawled = c.pages_crawled.saturating_add(*pages_crawled);
-                c.pages_failed = c.pages_failed.saturating_add(*pages_failed);
-                c.urls_discovered = c.urls_discovered.saturating_add(*urls_discovered);
-                c.sitemaps_fetched = c.sitemaps_fetched.saturating_add(*sitemaps_fetched);
-                c.output_bytes = c.output_bytes.saturating_add(*output_bytes);
-                c.timing_ms = c.timing_ms.saturating_add(*timing_ms);
+                inc(&mut c.runs, 1);
+                record_ok(&mut c.succeeded, &mut c.failed, *ok);
+                record_surface(&mut c.cli, &mut c.mcp, *surface);
+                inc(&mut c.pages_crawled, *pages_crawled);
+                inc(&mut c.pages_failed, *pages_failed);
+                inc(&mut c.urls_discovered, *urls_discovered);
+                inc(&mut c.sitemaps_fetched, *sitemaps_fetched);
+                inc(&mut c.output_bytes, *output_bytes);
+                inc(&mut c.timing_ms, *timing_ms);
             }
             StatsEvent::Map {
                 surface,
@@ -1177,43 +967,32 @@ impl DailyBucket {
                 timing_ms,
             } => {
                 let m = &mut self.map;
-                m.runs = m.runs.saturating_add(1);
-                if *ok {
-                    m.succeeded = m.succeeded.saturating_add(1);
-                } else {
-                    m.failed = m.failed.saturating_add(1);
-                }
-                match surface {
-                    CallerSurface::Cli => m.cli = m.cli.saturating_add(1),
-                    CallerSurface::Mcp => m.mcp = m.mcp.saturating_add(1),
-                }
-                m.urls_found = m.urls_found.saturating_add(*urls_found);
-                m.from_sitemap = m.from_sitemap.saturating_add(*from_sitemap);
-                m.pages_attempted = m.pages_attempted.saturating_add(*pages_attempted);
-                m.timing_ms = m.timing_ms.saturating_add(*timing_ms);
+                inc(&mut m.runs, 1);
+                record_ok(&mut m.succeeded, &mut m.failed, *ok);
+                record_surface(&mut m.cli, &mut m.mcp, *surface);
+                inc(&mut m.urls_found, *urls_found);
+                inc(&mut m.from_sitemap, *from_sitemap);
+                inc(&mut m.pages_attempted, *pages_attempted);
+                inc(&mut m.timing_ms, *timing_ms);
             }
             StatsEvent::Evidence { surface, op, ok } => {
                 let ev = &mut self.evidence;
-                ev.total = ev.total.saturating_add(1);
-                if !*ok {
-                    ev.failed = ev.failed.saturating_add(1);
-                }
-                match surface {
-                    CallerSurface::Cli => ev.cli = ev.cli.saturating_add(1),
-                    CallerSurface::Mcp => ev.mcp = ev.mcp.saturating_add(1),
-                }
-                match op {
-                    EvidenceOpKind::Init => ev.inits = ev.inits.saturating_add(1),
-                    EvidenceOpKind::Capture => ev.captures = ev.captures.saturating_add(1),
-                    EvidenceOpKind::Import => ev.imports = ev.imports.saturating_add(1),
-                    EvidenceOpKind::Outline => ev.outlines = ev.outlines.saturating_add(1),
-                    EvidenceOpKind::Read => ev.reads = ev.reads.saturating_add(1),
-                    EvidenceOpKind::Search => ev.searches = ev.searches.saturating_add(1),
-                    EvidenceOpKind::Diff => ev.diffs = ev.diffs.saturating_add(1),
-                    EvidenceOpKind::List => ev.lists = ev.lists.saturating_add(1),
-                    EvidenceOpKind::Verify => ev.verifies = ev.verifies.saturating_add(1),
-                    EvidenceOpKind::Delete => ev.deletes = ev.deletes.saturating_add(1),
-                }
+                inc(&mut ev.total, 1);
+                inc(&mut ev.failed, u64::from(!*ok));
+                record_surface(&mut ev.cli, &mut ev.mcp, *surface);
+                let slot = match op {
+                    EvidenceOpKind::Init => &mut ev.inits,
+                    EvidenceOpKind::Capture => &mut ev.captures,
+                    EvidenceOpKind::Import => &mut ev.imports,
+                    EvidenceOpKind::Outline => &mut ev.outlines,
+                    EvidenceOpKind::Read => &mut ev.reads,
+                    EvidenceOpKind::Search => &mut ev.searches,
+                    EvidenceOpKind::Diff => &mut ev.diffs,
+                    EvidenceOpKind::List => &mut ev.lists,
+                    EvidenceOpKind::Verify => &mut ev.verifies,
+                    EvidenceOpKind::Delete => &mut ev.deletes,
+                };
+                inc(slot, 1);
             }
         }
     }

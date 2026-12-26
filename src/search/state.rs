@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::auth::CredentialProvider;
 use crate::fs_private::{
     acquire_private_lock, cleanup_abandoned_atomic_temps, ensure_private_dir,
-    remove_private_state_entry, write_private_file_atomic_advisory,
+    is_zero_u64 as is_zero, remove_private_state_entry, write_private_file_atomic_advisory,
 };
 
 use super::budget::{read_budget_config, save_spend_config, BudgetSnapshot};
@@ -64,10 +64,6 @@ impl ProviderHealthEntry {
         }
         self.key_fingerprint = Some(current.to_string());
     }
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
 }
 
 #[derive(Debug, Clone)]

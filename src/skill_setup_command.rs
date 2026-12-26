@@ -202,10 +202,6 @@ pub(crate) fn resolve_skill_install_targets(
     Ok(targets)
 }
 
-fn write_skill_file_atomic(skill_path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    write_file_atomic(skill_path, content.as_bytes())
-}
-
 fn read_skill_text(path: &std::path::Path, limit: u64) -> std::io::Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -387,7 +383,7 @@ pub(crate) fn install_bundled_skill_targets(
             Err(err) => return Err(CliError::runtime(CliRuntimeErrorKind::SkillError, err)),
         }
 
-        write_skill_file_atomic(&skill_path, BUNDLED_SKILL_MD)
+        write_file_atomic(&skill_path, BUNDLED_SKILL_MD.as_bytes())
             .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SkillError, e))?;
         write_managed_skill_checksum_hex(&dest, &bundled_digest)
             .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SkillError, e))?;

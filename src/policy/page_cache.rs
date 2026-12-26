@@ -35,6 +35,18 @@ const TRAILER_SHA256_BYTES: usize = 32;
 const PAGE_CACHE_DIR_NAME: &str = "page-cache";
 const PAGE_CACHE_LOCK_NAME: &str = "page-cache.lock";
 const PAGE_CACHE_GEN_NAME: &str = "page-cache.gen";
+const MAX_RECORD_FILE_LEN: u64 = (RECORD_MAGIC.len()
+    + 4
+    + MAX_RECORD_HEADER_BYTES
+    + PAGE_CACHE_MAX_ENTRY_BYTES
+    + TRAILER_SHA256_BYTES) as u64;
+
+fn validate_record_header_len(len: usize) -> Result<()> {
+    if len == 0 || len > MAX_RECORD_HEADER_BYTES {
+        anyhow::bail!("page cache record invalid header length");
+    }
+    Ok(())
+}
 
 static REVISION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -713,7 +725,7 @@ impl PageCache {
             body_len: input.body.len(),
             body_sha256: body_digest,
         };
-        let prefix = encode_header_prefix_ref(&header)?;
+        let prefix = encode_header_prefix(&header)?;
         let encoded_len = encoded_record_len(prefix.len(), input.body.len());
         if encoded_len > self.max_total_bytes {
             return Ok(None);
@@ -909,7 +921,7 @@ impl PageCache {
             body_len: stale.body.len(),
             body_sha256: &stale.body_sha256,
         };
-        let prefix = encode_header_prefix_ref(&header)?;
+        let prefix = encode_header_prefix(&header)?;
         let encoded_len = encoded_record_len(prefix.len(), stale.body.len());
         if encoded_len > self.max_total_bytes {
             return Ok(Refresh304Outcome::Unusable);
@@ -1112,7 +1124,7 @@ fn encoded_record_len(prefix_len: usize, body_len: usize) -> u64 {
         .saturating_add(TRAILER_SHA256_BYTES as u64)
 }
 
-fn encode_header_prefix_ref(header: &PageCacheRecordHeaderRef<'_>) -> Result<Vec<u8>> {
+fn encode_header_prefix<T: Serialize>(header: &T) -> Result<Vec<u8>> {
     let header_json = serde_json::to_vec(header)?;
     if header_json.len() > MAX_RECORD_HEADER_BYTES {
         anyhow::bail!("page cache record header exceeded limit");
@@ -1132,8 +1144,8 @@ fn compute_record_trailer(prefix: &[u8], body: &[u8]) -> ring::digest::Digest {
     ctx.finish()
 }
 
-fn encode_record_ref(header: &PageCacheRecordHeaderRef<'_>, body: &[u8]) -> Result<Vec<u8>> {
-    let prefix = encode_header_prefix_ref(header)?;
+fn encode_record<T: Serialize>(header: &T, body: &[u8]) -> Result<Vec<u8>> {
+    let prefix = encode_header_prefix(header)?;
     let trailer = compute_record_trailer(&prefix, body);
     let mut buf = Vec::with_capacity(prefix.len() + body.len() + TRAILER_SHA256_BYTES);
     buf.extend_from_slice(&prefix);
@@ -1142,49 +1154,13 @@ fn encode_record_ref(header: &PageCacheRecordHeaderRef<'_>, body: &[u8]) -> Resu
     Ok(buf)
 }
 
-fn encode_record(header: &PageCacheRecordHeader, body: &[u8]) -> Result<Vec<u8>> {
-    let header_ref = PageCacheRecordHeaderRef {
-        verified_public_egress: header.verified_public_egress,
-        markdown_discovery_checked: header.markdown_discovery_checked,
-        redirect_urls: &header.redirect_urls,
-        had_redirects: header.had_redirects,
-        schema_version: header.schema_version,
-        revision: header.revision,
-        key_hex: &header.key_hex,
-        request_url: &header.request_url,
-        final_url: &header.final_url,
-        extract_base_url: header.extract_base_url.as_deref(),
-        mirror_metadata: header.mirror_metadata.as_ref(),
-        navigational_links: header.navigational_links.as_deref(),
-        status_code: header.status_code,
-        content_type: header.content_type.as_deref(),
-        strategy: &header.strategy,
-        etag: header.etag.as_deref(),
-        last_modified: header.last_modified.as_deref(),
-        cache_control: &header.cache_control,
-        vary: &header.vary,
-        expires: header.expires.as_deref(),
-        date: header.date.as_deref(),
-        age_secs: header.age_secs,
-        stored_at_unix: header.stored_at_unix,
-        expires_at_unix: header.expires_at_unix,
-        body_len: header.body_len,
-        body_sha256: &header.body_sha256,
-    };
-    encode_record_ref(&header_ref, body)
-}
-
 /// Verifies a record and returns its entry, whose body reuses the record's buffer.
 fn decode_record_bytes(
     mut raw: Vec<u8>,
     expected_key_hex: Option<&str>,
 ) -> Result<Option<CachedPageEntry>> {
-    let max_file_len = (RECORD_MAGIC.len()
-        + 4
-        + MAX_RECORD_HEADER_BYTES
-        + PAGE_CACHE_MAX_ENTRY_BYTES
-        + TRAILER_SHA256_BYTES) as u64;
-    if raw.len() as u64 > max_file_len || raw.len() < RECORD_MAGIC.len() + 4 + TRAILER_SHA256_BYTES
+    if raw.len() as u64 > MAX_RECORD_FILE_LEN
+        || raw.len() < RECORD_MAGIC.len() + 4 + TRAILER_SHA256_BYTES
     {
         anyhow::bail!("page cache record truncated or oversized");
     }
@@ -1202,9 +1178,7 @@ fn decode_record_bytes(
     let header_len =
         u32::from_be_bytes(payload[RECORD_MAGIC.len()..RECORD_MAGIC.len() + 4].try_into()?)
             as usize;
-    if header_len == 0 || header_len > MAX_RECORD_HEADER_BYTES {
-        anyhow::bail!("page cache record invalid header length");
-    }
+    validate_record_header_len(header_len)?;
     let header_start = RECORD_MAGIC.len() + 4;
     let body_start = header_start.saturating_add(header_len);
     if body_start > payload.len() {
@@ -1409,12 +1383,7 @@ fn open_verified_record_file(
             "page cache entry must be private, owned by the current uid, and single-linked"
         );
     }
-    let max_file_len = (RECORD_MAGIC.len()
-        + 4
-        + MAX_RECORD_HEADER_BYTES
-        + PAGE_CACHE_MAX_ENTRY_BYTES
-        + TRAILER_SHA256_BYTES) as u64;
-    if meta.len() > max_file_len {
+    if meta.len() > MAX_RECORD_FILE_LEN {
         anyhow::bail!("page cache record exceeded maximum size");
     }
     Ok(Some((file, meta)))
@@ -1445,9 +1414,7 @@ fn read_record_revision_anchored(
     }
     let header_len =
         u32::from_be_bytes(prefix[RECORD_MAGIC.len()..header_start].try_into()?) as usize;
-    if header_len == 0 || header_len > MAX_RECORD_HEADER_BYTES {
-        anyhow::bail!("page cache record invalid header length");
-    }
+    validate_record_header_len(header_len)?;
     let header_end = (header_start + header_len) as u64;
     if header_end + TRAILER_SHA256_BYTES as u64 > file_len {
         anyhow::bail!("page cache record header out of bounds");
@@ -1486,12 +1453,7 @@ fn read_verified_record_anchored(
     let Some((file, meta)) = open_verified_record_file(dir, filename)? else {
         return Ok(None);
     };
-    let max_file_len = (RECORD_MAGIC.len()
-        + 4
-        + MAX_RECORD_HEADER_BYTES
-        + PAGE_CACHE_MAX_ENTRY_BYTES
-        + TRAILER_SHA256_BYTES) as u64;
-    let raw = crate::anchored_file::read_at_most(&file, meta.len(), max_file_len + 1)?;
+    let raw = crate::anchored_file::read_at_most(&file, meta.len(), MAX_RECORD_FILE_LEN + 1)?;
     let Some(entry) = decode_record_bytes(raw, Some(expected_key_hex))? else {
         return Ok(None);
     };
@@ -1537,50 +1499,9 @@ fn write_record_atomic_anchored(dir: &Path, filename: &str, bytes: &[u8]) -> Res
 }
 
 fn write_record_parts_atomic_anchored(dir: &Path, filename: &str, parts: &[&[u8]]) -> Result<()> {
-    use std::ffi::CString;
-    use std::io::Write;
-    use std::os::unix::io::AsRawFd;
-
     let dir_fd = open_verified_cache_dir(dir)?;
-    let seq = REVISION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_name = format!(".{filename}.tmp.{}.{seq}", std::process::id());
-    let c_tmp = CString::new(tmp_name.as_str())?;
-    let c_final = CString::new(filename)?;
-    let mut file = crate::anchored_file::open_at(
-        &dir_fd,
-        &c_tmp,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        0o600,
-    )?;
-    let write_res = (|| -> Result<()> {
-        // Not flushed: a record torn by a power loss fails its checksum and is dropped.
-        for part in parts {
-            file.write_all(part)?;
-        }
-        Ok(())
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        unsafe {
-            let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
-        }
-        return Err(err);
-    }
-    let rc = unsafe {
-        libc::renameat(
-            dir_fd.as_raw_fd(),
-            c_tmp.as_ptr(),
-            dir_fd.as_raw_fd(),
-            c_final.as_ptr(),
-        )
-    };
-    if rc != 0 {
-        let io_err = std::io::Error::last_os_error();
-        unsafe {
-            let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
-        }
-        return Err(io_err.into());
-    }
+    // Not flushed: a record torn by a power loss fails its checksum and is dropped.
+    crate::fs_private::write_anchored_parts_atomic(&dir_fd, filename, parts, false)?;
     Ok(())
 }
 
@@ -2703,8 +2624,8 @@ fn streamed_three_part_record_write_matches_encode_record_bytes() {
         body_len: body.len(),
         body_sha256: &body_sha256,
     };
-    let expected = encode_record_ref(&header_ref, body).unwrap();
-    let prefix = encode_header_prefix_ref(&header_ref).unwrap();
+    let expected = encode_record(&header_ref, body).unwrap();
+    let prefix = encode_header_prefix(&header_ref).unwrap();
     let trailer = compute_record_trailer(&prefix, body);
     let filename = PageCache::entry_filename(&key_hex);
     write_record_parts_atomic_anchored(&dir, &filename, &[&prefix, body, trailer.as_ref()])

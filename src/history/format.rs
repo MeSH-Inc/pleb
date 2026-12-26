@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 
 use crate::calendar::format_rfc3339_utc;
 use crate::extract::sanitize_collapsed_text;
+use crate::fs_private::format_bytes;
 
 use super::model::{EffectiveHistoryConfig, HistoryPayload, HistoryRecord};
 use super::query::{
@@ -36,27 +37,26 @@ fn escape_inert_markdown(raw: &str, max_bytes: usize) -> String {
     out
 }
 
-fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
+fn short_digest(digest: Option<&str>) -> &str {
+    digest.map_or("-", |d| d.get(..12).unwrap_or(d))
+}
+
+fn opt_tag(tag: Option<&str>) -> String {
+    tag.map_or_else(String::new, |t| format!(" [{t}]"))
+}
+
+fn opt_line(out: &mut String, label: &str, value: Option<&str>, max_bytes: usize) {
+    if let Some(v) = value {
+        let _ = writeln!(out, "{label}{}", safe(v, max_bytes));
     }
 }
 
-fn short_digest(digest: Option<&str>) -> &str {
-    match digest {
-        Some(d) if d.len() >= 12 => &d[..12],
-        Some(d) => d,
-        None => "-",
+fn append_future_preserved(out: &mut String, count: usize) {
+    if count > 0 {
+        let _ = writeln!(
+            out,
+            "Preserved {count} record(s) written by a newer schema version."
+        );
     }
 }
 
@@ -110,11 +110,7 @@ fn format_record_summary_line(rec: &HistoryRecord) -> String {
         Some(client) => format!("{}/{}", rec.surface.as_str(), safe(client, 24)),
         None => rec.surface.as_str().to_string(),
     };
-    let tag = rec
-        .tag
-        .as_deref()
-        .map(|t| format!(" [{t}]"))
-        .unwrap_or_default();
+    let tag = opt_tag(rec.tag.as_deref());
 
     let detail = match &rec.payload {
         HistoryPayload::Fetch(f) => {
@@ -177,43 +173,48 @@ fn format_record_summary_line(rec: &HistoryRecord) -> String {
     )
 }
 
-pub fn format_history_list(out_data: &HistoryListOutput) -> String {
-    if out_data.records.is_empty() {
-        return "No matching history entries.\n".to_string();
+fn format_record_collection(
+    records: &[HistoryRecord],
+    truncated: bool,
+    empty_msg: String,
+    count_label: &str,
+) -> String {
+    if records.is_empty() {
+        return empty_msg;
     }
     let mut out = String::new();
-    for rec in &out_data.records {
+    for rec in records {
         let _ = writeln!(out, "{}", format_record_summary_line(rec));
     }
-    if out_data.truncated_by_limit {
+    if truncated {
         let _ = writeln!(
             out,
-            "(showing {} newest entries; pass --limit to see more)",
-            out_data.records.len()
+            "(showing {} {count_label}; pass --limit to see more)",
+            records.len()
         );
     }
     out
 }
 
+pub fn format_history_list(out_data: &HistoryListOutput) -> String {
+    format_record_collection(
+        &out_data.records,
+        out_data.truncated_by_limit,
+        "No matching history entries.\n".to_string(),
+        "newest entries",
+    )
+}
+
 pub fn format_history_search(out_data: &HistorySearchOutput) -> String {
-    if out_data.records.is_empty() {
-        return format!(
+    format_record_collection(
+        &out_data.records,
+        out_data.truncated_by_limit,
+        format!(
             "No history entries matching \"{}\".\n",
             safe(&out_data.query, 80)
-        );
-    }
-    let mut out = String::new();
-    for rec in &out_data.records {
-        let _ = writeln!(out, "{}", format_record_summary_line(rec));
-    }
-    if out_data.truncated_by_limit {
-        let _ = writeln!(
-            out,
-            "(showing {} matches; pass --limit to see more)",
-            out_data.records.len()
-        );
-    }
-    out
+        ),
+        "matches",
+    )
 }
 
 pub fn format_history_show(show: &HistoryShowOutput) -> String {
@@ -252,35 +253,19 @@ pub fn format_history_show(show: &HistoryShowOutput) -> String {
 
     match &rec.payload {
         HistoryPayload::Fetch(f) => {
-            let _ = writeln!(out, "Request:  {}", safe(&f.request_url, 240));
-            if let Some(final_url) = f.final_url.as_deref() {
-                let _ = writeln!(out, "Final:    {}", safe(final_url, 240));
-            }
-            if let Some(repr) = f.representation_url.as_deref() {
-                let _ = writeln!(out, "Mirror:   {}", safe(repr, 240));
-            }
-            if let Some(title) = f.title.as_deref() {
-                let _ = writeln!(out, "Title:    {}", safe(title, 200));
-            }
+            opt_line(&mut out, "Request:  ", Some(&f.request_url), 240);
+            opt_line(&mut out, "Final:    ", f.final_url.as_deref(), 240);
+            opt_line(&mut out, "Mirror:   ", f.representation_url.as_deref(), 240);
+            opt_line(&mut out, "Title:    ", f.title.as_deref(), 200);
             let _ = writeln!(
                 out,
-                "Source:   {:?} | strategy: {} | verified_public_egress: {} | status: {}",
+                "Source:   {:?} | strategy: {} | verified_public_egress: {} | status: {}\nDigests:  acquired={} projected_text={}\nBytes:    raw={} output={} truncated={}",
                 f.acquisition_source,
                 f.strategy.as_deref().unwrap_or("-"),
                 f.verified_public_egress,
-                f.status_code
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "-".into())
-            );
-            let _ = writeln!(
-                out,
-                "Digests:  acquired={} projected_text={}",
+                f.status_code.map_or_else(|| "-".into(), |c| c.to_string()),
                 f.acquired_sha256.as_deref().unwrap_or("-"),
-                f.projected_text_sha256.as_deref().unwrap_or("-")
-            );
-            let _ = writeln!(
-                out,
-                "Bytes:    raw={} output={} truncated={}",
+                f.projected_text_sha256.as_deref().unwrap_or("-"),
                 format_bytes(f.raw_bytes),
                 format_bytes(f.output_bytes),
                 f.truncated
@@ -288,8 +273,7 @@ pub fn format_history_show(show: &HistoryShowOutput) -> String {
             if let Some(outcome) = f.content_outcome.as_deref() {
                 let _ = writeln!(
                     out,
-                    "Outcome:  content={} focus={}",
-                    outcome,
+                    "Outcome:  content={outcome} focus={}",
                     f.focus_outcome.as_deref().unwrap_or("-")
                 );
             }
@@ -307,19 +291,13 @@ pub fn format_history_show(show: &HistoryShowOutput) -> String {
             }
         }
         HistoryPayload::Search(s) => {
-            if let Some(q) = s.query.as_deref() {
-                let _ = writeln!(out, "Query:    {}", safe(q, 240));
-            }
+            opt_line(&mut out, "Query:    ", s.query.as_deref(), 240);
             let _ = writeln!(
                 out,
-                "Provider: {} (requested: {}, estimated_credits: {})",
+                "Provider: {} (requested: {}, estimated_credits: {})\nResults:  {} shown / {} total (omitted: {})",
                 s.provider.as_deref().unwrap_or("-"),
                 s.requested_provider,
-                s.estimated_credits
-            );
-            let _ = writeln!(
-                out,
-                "Results:  {} shown / {} total (omitted: {})",
+                s.estimated_credits,
                 s.results.len(),
                 s.total_results,
                 s.omitted_results
@@ -332,16 +310,14 @@ pub fn format_history_show(show: &HistoryShowOutput) -> String {
                     safe(&r.title, 120),
                     safe(&r.url, 160)
                 );
-                if let Some(snip) = r.snippet.as_deref() {
-                    let _ = writeln!(out, "      {}", safe(snip, 240));
-                }
+                opt_line(&mut out, "      ", r.snippet.as_deref(), 240);
             }
             if let Some(err) = s.error_kind.as_deref() {
                 let _ = writeln!(out, "Error:    {err}");
             }
         }
         HistoryPayload::Crawl(c) => {
-            let _ = writeln!(out, "Seed:     {}", safe(&c.seed_url, 200));
+            opt_line(&mut out, "Seed:     ", Some(&c.seed_url), 200);
             let _ = writeln!(
                 out,
                 "Summary:  depth={} attempted={} ok={} failed={} discovered={}",
@@ -357,7 +333,7 @@ pub fn format_history_show(show: &HistoryShowOutput) -> String {
             }
         }
         HistoryPayload::Map(m) => {
-            let _ = writeln!(out, "Seed:     {}", safe(&m.seed_url, 200));
+            opt_line(&mut out, "Seed:     ", Some(&m.seed_url), 200);
             let _ = writeln!(
                 out,
                 "Summary:  urls_found={} from_sitemap={} attempted={}",
@@ -368,10 +344,8 @@ pub fn format_history_show(show: &HistoryShowOutput) -> String {
             }
         }
         HistoryPayload::Evidence(e) => {
-            let _ = writeln!(out, "Request:  {}", safe(&e.request_url, 200));
-            if let Some(f) = e.final_url.as_deref() {
-                let _ = writeln!(out, "Final:    {}", safe(f, 200));
-            }
+            opt_line(&mut out, "Request:  ", Some(&e.request_url), 200);
+            opt_line(&mut out, "Final:    ", e.final_url.as_deref(), 200);
             if let Some(ev) = e.evidence.as_ref() {
                 let _ = writeln!(out, "Evidence: {} ({})", ev.citation, ev.collection);
             }
@@ -523,13 +497,7 @@ pub fn format_delete_outcome(del: &DeleteOutcome) -> String {
         "Deleted {} record(s), updated {} mixed record(s) ({} nested item(s) removed), removed {} empty segment(s).\n",
         del.removed_records, del.updated_records, del.removed_nested_items, del.removed_segments
     );
-    if del.preserved_future_records > 0 {
-        let _ = writeln!(
-            out,
-            "Preserved {} record(s) written by a newer schema version.",
-            del.preserved_future_records
-        );
-    }
+    append_future_preserved(&mut out, del.preserved_future_records);
     for w in &del.warnings {
         let _ = writeln!(out, "Note: {w}");
     }
@@ -544,13 +512,7 @@ pub fn format_prune_outcome(p: &PruneOutcome) -> String {
         p.removed_segments,
         format_bytes(p.bytes_reclaimed)
     );
-    if p.preserved_future_records > 0 {
-        let _ = writeln!(
-            out,
-            "Preserved {} record(s) written by a newer schema version.",
-            p.preserved_future_records
-        );
-    }
+    append_future_preserved(&mut out, p.preserved_future_records);
     out
 }
 

@@ -856,13 +856,7 @@ pub struct TimelineEntry {
     pub evidence: Option<EvidenceLinkReceipt>,
 }
 
-pub(crate) fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
-pub(crate) fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
+pub(crate) use crate::fs_private::{is_zero_u64, is_zero_usize};
 
 const BASE36_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 const TS_BASE36_WIDTH: usize = 11;

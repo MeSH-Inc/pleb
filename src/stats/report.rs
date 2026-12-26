@@ -543,22 +543,7 @@ fn build_fetch_report(stats: &FetchDayStats) -> FetchReport {
     }
 }
 
-/// Formats human-readable bytes (`B`, `KiB`, `MiB`, `GiB`).
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
+pub use crate::fs_private::format_bytes;
 
 fn format_count(n: u64) -> String {
     let s = n.to_string();
@@ -572,15 +557,407 @@ fn format_count(n: u64) -> String {
     out
 }
 
+fn fmt_pct(value: Option<f64>) -> String {
+    value.map_or_else(String::new, |v| format!(" ({v:.1}%)"))
+}
+
+fn fmt_sorted_pairs<'a>(
+    items: impl Iterator<Item = (&'a str, u64, u64)>,
+    include_failed: bool,
+) -> String {
+    let mut pairs: Vec<(&str, u64, u64)> = items.collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    pairs
+        .into_iter()
+        .map(|(k, count, failed)| {
+            if include_failed && failed > 0 {
+                format!("{k}={count} ({failed} err)")
+            } else {
+                format!("{k}={count}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn fmt_sorted_counts(map: &BTreeMap<String, u64>) -> String {
+    fmt_sorted_pairs(map.iter().map(|(k, &v)| (k.as_str(), v, 0)), false)
+}
+
+fn write_search_section(out: &mut String, search: &SearchReport) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "\nSearch");
+    let q = &search.queries;
+    if q.total == 0 && search.total_provider_requests == 0 {
+        let _ = writeln!(out, "  No ledgered search activity in this window.");
+    } else {
+        let mut summary = format!(
+            "  Queries: {} ({} ok, {} failed | cli {}, mcp {} | auto {}, federated {}, explicit {})",
+            format_count(q.total), format_count(q.succeeded), format_count(q.failed),
+            format_count(q.cli), format_count(q.mcp), format_count(q.auto),
+            format_count(q.federated), format_count(q.explicit),
+        );
+        for (val, label) in [
+            (q.collapsed_duplicates, "deduped"),
+            (q.fallback_queries, "fallback(s)"),
+            (q.cached, "cached"),
+        ] {
+            if val > 0 {
+                let _ = write!(summary, " | {} {label}", format_count(val));
+            }
+        }
+        let _ = writeln!(
+            out,
+            "{summary}\n  Provider calls: {} | weighted credits: {}",
+            format_count(search.total_provider_requests),
+            format_count(search.total_credits)
+        );
+    }
+    if search.providers.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "  {:<11} {:>7} {:>7} {:>8} {:>11} {:>16} {:>9}",
+        "provider", "reqs", "ok/err", "credits", "burn/day", "budget left", "avg ms"
+    );
+    for (name, p) in &search.providers {
+        let errs = p
+            .usage
+            .failed
+            .saturating_add(p.usage.rate_limited)
+            .saturating_add(p.usage.quota_exhausted);
+        let burn = match (p.credits_per_day, p.estimated_days_remaining) {
+            (Some(rate), Some(days)) => format!("{rate:.1} (~{days:.0}d)"),
+            (Some(rate), None) => format!("{rate:.1}"),
+            _ => "—".to_string(),
+        };
+        let budget_col = match p.budget.as_ref() {
+            Some(b) => match (b.remaining, b.limit) {
+                (Some(rem), Some(lim)) => format!("{rem}/{lim}"),
+                (Some(rem), None) => format!("{rem}"),
+                _ => format!("{:?}", b.standing).to_ascii_lowercase(),
+            },
+            None if name == "duckduckgo" || name == "searxng" => "unmetered".to_string(),
+            None => "unknown".to_string(),
+        };
+        let avg = p
+            .avg_timing_ms
+            .map_or_else(|| "—".to_string(), |ms| format!("{ms}ms"));
+        let _ = writeln!(
+            out,
+            "  {:<11} {:>7} {:>7} {:>8} {:>11} {:>16} {:>9}",
+            name,
+            format_count(p.usage.requests),
+            format!("{}/{}", p.usage.succeeded, errs),
+            format_count(p.usage.credits),
+            burn,
+            budget_col,
+            avg
+        );
+        let mut extras = Vec::new();
+        if p.usage.exa_lite_requests > 0 || p.usage.exa_auto_requests > 0 {
+            let usd = p
+                .estimated_usd
+                .map_or_else(String::new, |v| format!(" (~${v:.2})"));
+            extras.push(format!(
+                "exa split: {} lite, {} auto{usd}",
+                p.usage.exa_lite_requests, p.usage.exa_auto_requests
+            ));
+        }
+        for (val, label, unit) in [
+            (p.usage.rate_limited, "429", ""),
+            (p.usage.quota_exhausted, "quota", ""),
+            (p.usage.abandoned, "abandoned", ""),
+            (p.usage.fallback_from, "fallback_from", ""),
+            (p.usage.paced_ms, "paced", "ms"),
+        ] {
+            if val > 0 {
+                extras.push(format!("{label}: {val}{unit}"));
+            }
+        }
+        let non_quota = fmt_sorted_pairs(
+            p.usage
+                .errors
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "rate_limited" | "quota_exhausted"))
+                .map(|(k, &v)| (k.as_str(), v, 0)),
+            false,
+        );
+        if !non_quota.is_empty() {
+            extras.push(format!("errors: {non_quota}"));
+        }
+        if let Some(month_reqs) = p.current_month_requests.filter(|_| p.usage.requests == 0) {
+            extras.push(format!(
+                "current UTC month reqs in search-state.json: {month_reqs} (pre-ledger)"
+            ));
+        }
+        if !extras.is_empty() {
+            let _ = writeln!(out, "              {}", extras.join(" | "));
+        }
+    }
+}
+
+fn write_fetch_section(out: &mut String, fetch: &FetchReport, extract: Option<&ExtractReport>) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "\nFetch & Extract");
+    let f = &fetch.stats;
+    if f.total == 0 {
+        let _ = writeln!(out, "  No fetch activity in this window.");
+    } else {
+        let esc_note = if f.escalated > 0 {
+            let rescue = fetch
+                .escalation_rescue_rate_pct
+                .map_or_else(String::new, |v| format!(", {v:.1}% rescued"));
+            format!(
+                " | escalated: {} ({} ok{rescue})",
+                f.escalated, f.escalated_succeeded
+            )
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "  Fetches: {} ({} ok{}, {} failed | cli {}, mcp {} | raw {}, staged {})\n  Cache hits: {}{} ({} avoided){esc_note}",
+            format_count(f.total), format_count(f.succeeded), fmt_pct(fetch.success_rate_pct),
+            format_count(f.failed), format_count(f.cli), format_count(f.mcp),
+            format_count(f.raw), format_count(f.staged), format_count(f.cache_hits),
+            fmt_pct(fetch.cache_hit_rate_pct), format_bytes(f.cache_hit_bytes)
+        );
+        if f.raw_bytes > 0 || f.output_bytes > 0 {
+            let ratio = fetch
+                .compression_ratio
+                .map_or_else(String::new, |r| format!(" ({r:.1}x)"));
+            let _ = writeln!(
+                out,
+                "  Compression: {} raw -> {} out{ratio} | ~{} tokens saved",
+                format_bytes(f.raw_bytes),
+                format_bytes(f.output_bytes),
+                format_count(fetch.estimated_tokens_saved)
+            );
+        }
+        if f.surgical.total > 0 {
+            let s = &f.surgical;
+            let _ = writeln!(
+                out,
+                "  Surgical reads: {} (focus {}, sections {}, find {}, outline {}, offset {})",
+                format_count(s.total),
+                s.focus,
+                s.sections,
+                s.find,
+                s.outline,
+                s.offset
+            );
+        }
+        let tiers: Vec<String> = [
+            ("cache", &f.latency_by_tier.cache),
+            ("network", &f.latency_by_tier.network),
+            ("browser", &f.latency_by_tier.browser),
+        ]
+        .into_iter()
+        .filter_map(|(label, b)| {
+            b.avg_ms()
+                .map(|avg| format!("{label}: {avg}ms (n={})", b.count))
+        })
+        .collect();
+        if !tiers.is_empty() {
+            let _ = writeln!(out, "  Avg latency: {}", tiers.join(" | "));
+        }
+        if !f.strategies.is_empty() {
+            let line = fmt_sorted_pairs(
+                f.strategies
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.count, v.failed)),
+                true,
+            );
+            let _ = writeln!(out, "  Strategies: {line}");
+        }
+        if !f.outcomes.is_empty() {
+            let o = &f.outcomes;
+            let _ = writeln!(
+                out,
+                "  Completeness: complete={}, incomplete_shell={}, image_only={}",
+                o.complete, o.incomplete_shell, o.image_only_document
+            );
+        }
+        if !f.errors.is_empty() {
+            let _ = writeln!(out, "  Errors/blocks: {}", fmt_sorted_counts(&f.errors));
+        }
+    }
+    if let Some(ext) = extract.filter(|e| e.stats.total > 0) {
+        let e = &ext.stats;
+        let _ = writeln!(
+            out,
+            "  Offline extracts: {} ({} ok, {} failed | pdf {} | {} -> {}, ~{} tokens saved)",
+            format_count(e.total),
+            format_count(e.succeeded),
+            format_count(e.failed),
+            format_count(e.pdf),
+            format_bytes(e.raw_bytes),
+            format_bytes(e.output_bytes),
+            format_count(ext.estimated_tokens_saved)
+        );
+        if !e.errors.is_empty() {
+            let _ = writeln!(out, "  Extract errors: {}", fmt_sorted_counts(&e.errors));
+        }
+    }
+}
+
+fn write_storage_section(
+    out: &mut String,
+    state_dir: &str,
+    s: &StorageFootprint,
+    failures_shown: bool,
+) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "\nStorage ({state_dir})");
+    let failure_note = if s.failure_log_entries > 0 {
+        format!(", {} recent failure(s)", s.failure_log_entries)
+    } else {
+        String::new()
+    };
+    let search_cache_note = if s.search_cache_entries > 0 || s.search_cache_bytes > 0 {
+        format!(
+            " | search-cache {} ({} entries)",
+            format_bytes(s.search_cache_bytes),
+            s.search_cache_entries
+        )
+    } else {
+        String::new()
+    };
+    let history_note = if s.history_bytes > 0 || s.history_files > 0 {
+        format!(
+            " | history {} ({} segment(s))",
+            format_bytes(s.history_bytes),
+            s.history_files
+        )
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "  Total: {} | page-cache {} ({} entries){search_cache_note} | evidence {} | artifacts {} | cef-cache {} | data {} | stats {} ({} month file(s){failure_note}){history_note}",
+        format_bytes(s.total_bytes), format_bytes(s.page_cache_bytes), s.page_cache_entries,
+        format_bytes(s.evidence_bytes), format_bytes(s.artifacts_bytes),
+        format_bytes(s.cef_cache_bytes), format_bytes(s.data_bytes),
+        format_bytes(s.stats_bytes), s.stats_months
+    );
+    if s.failure_log_entries > 0 && !failures_shown {
+        let _ = writeln!(
+            out,
+            "  Inspect recent failures with `pleb stats --failures` (configure via `pleb stats config --failure-log off|host|on`)."
+        );
+    }
+}
+
+fn write_failures_section(out: &mut String, fl: &FailureLogReport) {
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "\nRecent Failures (mode: {} [{}], {} in window, {}/{} stored)",
+        fl.mode.as_str(),
+        fl.source.as_str(),
+        fl.total_in_window,
+        fl.stored,
+        fl.max_entries
+    );
+    if fl.entries.is_empty() {
+        let msg = if fl.mode == FailureLogMode::Off {
+            format!(
+                "  Failure logging is disabled (enable via `pleb stats config --failure-log on` or unset {FAILURE_LOG_ENV})."
+            )
+        } else {
+            "  No recorded failures in this window.".to_string()
+        };
+        let _ = writeln!(out, "{msg}");
+        return;
+    }
+    for entry in &fl.entries {
+        let mut meta = Vec::new();
+        if let Some(code) = entry.status {
+            meta.push(format!("HTTP {code}"));
+        }
+        if let Some(ref strat) = entry.strategy {
+            meta.push(strat.clone());
+        }
+        if entry.escalated {
+            meta.push("escalated".to_string());
+        }
+        if entry.timing_ms > 0 {
+            meta.push(format!("{}ms", entry.timing_ms));
+        }
+        let meta_str = if meta.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", meta.join(", "))
+        };
+        let target_str = entry
+            .target
+            .as_deref()
+            .map_or_else(String::new, |t| format!(" {t}"));
+        let _ = writeln!(
+            out,
+            "  {}  {:<7} {:<22}{meta_str}{target_str}",
+            format_utc_timestamp(entry.ts),
+            entry.op.as_str(),
+            entry.kind
+        );
+        if let Some(ref detail) = entry.detail {
+            let _ = writeln!(out, "    {detail}");
+        }
+    }
+    if fl.total_in_window > fl.entries.len() {
+        let _ = writeln!(
+            out,
+            "  ... showing {} of {} failures in window (pass --limit <N> up to {}).",
+            fl.entries.len(),
+            fl.total_in_window,
+            fl.max_entries
+        );
+    }
+}
+
+fn write_daily_section(out: &mut String, daily: &[DailySummaryRow]) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "\nDaily breakdown");
+    if daily.is_empty() {
+        let _ = writeln!(out, "  (no active days in window)");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "  {:<10} {:>8} {:>8} {:>8} {:>6} {:>6} {:>10} {:>6}",
+        "date", "searches", "credits", "fetches", "cache", "esc", "tok saved", "other"
+    );
+    for row in daily {
+        let other = row
+            .crawls
+            .saturating_add(row.maps)
+            .saturating_add(row.extracts)
+            .saturating_add(row.evidence_ops);
+        let _ = writeln!(
+            out,
+            "  {:<10} {:>8} {:>8} {:>8} {:>6} {:>6} {:>10} {:>6}",
+            row.date,
+            row.search_queries,
+            row.search_credits,
+            row.fetches,
+            row.fetch_cache_hits,
+            row.fetch_escalated,
+            format_count(row.tokens_saved),
+            other
+        );
+    }
+}
+
 /// Formats a [`StatsReport`] as a compact, scannable plain-text report.
 pub fn format_stats_report(report: &StatsReport) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-
-    let since_note = match &report.window.ledger_since {
-        Some(since) => format!(" | ledger since {since}"),
-        None => " | ledger empty".to_string(),
-    };
+    let since_note = report.window.ledger_since.as_deref().map_or_else(
+        || " | ledger empty".to_string(),
+        |s| format!(" | ledger since {s}"),
+    );
     let _ = writeln!(
         out,
         "pleb stats ({}: {} to {}, {} active day(s){since_note})",
@@ -589,507 +966,66 @@ pub fn format_stats_report(report: &StatsReport) -> String {
         report.window.end_date,
         report.window.active_days
     );
-
     if let Some(ref search) = report.search {
-        let _ = writeln!(out, "\nSearch");
-        let q = &search.queries;
-        if q.total == 0 && search.total_provider_requests == 0 {
-            let _ = writeln!(out, "  No ledgered search activity in this window.");
-        } else {
-            let mut summary = format!(
-                "  Queries: {} ({} ok, {} failed | cli {}, mcp {} | auto {}, federated {}, explicit {})",
-                format_count(q.total),
-                format_count(q.succeeded),
-                format_count(q.failed),
-                format_count(q.cli),
-                format_count(q.mcp),
-                format_count(q.auto),
-                format_count(q.federated),
-                format_count(q.explicit),
-            );
-            if q.collapsed_duplicates > 0 {
-                let _ = write!(
-                    summary,
-                    " | {} deduped",
-                    format_count(q.collapsed_duplicates)
-                );
-            }
-            if q.fallback_queries > 0 {
-                let _ = write!(
-                    summary,
-                    " | {} fallback(s)",
-                    format_count(q.fallback_queries)
-                );
-            }
-            if q.cached > 0 {
-                let _ = write!(summary, " | {} cached", format_count(q.cached));
-            }
-            let _ = writeln!(out, "{summary}");
-            let _ = writeln!(
-                out,
-                "  Provider calls: {} | weighted credits: {}",
-                format_count(search.total_provider_requests),
-                format_count(search.total_credits)
-            );
-        }
-
-        if !search.providers.is_empty() {
-            let _ = writeln!(
-                out,
-                "  {:<11} {:>7} {:>7} {:>8} {:>11} {:>16} {:>9}",
-                "provider", "reqs", "ok/err", "credits", "burn/day", "budget left", "avg ms"
-            );
-            for (name, p) in &search.providers {
-                let errs = p
-                    .usage
-                    .failed
-                    .saturating_add(p.usage.rate_limited)
-                    .saturating_add(p.usage.quota_exhausted);
-                let ok_err = format!("{}/{}", p.usage.succeeded, errs);
-                let burn = match (p.credits_per_day, p.estimated_days_remaining) {
-                    (Some(rate), Some(days)) => format!("{rate:.1} (~{days:.0}d)"),
-                    (Some(rate), None) => format!("{rate:.1}"),
-                    _ => "—".to_string(),
-                };
-                let budget_col = match p.budget.as_ref() {
-                    Some(b) => match (b.remaining, b.limit) {
-                        (Some(rem), Some(lim)) => format!("{rem}/{lim}"),
-                        (Some(rem), None) => format!("{rem}"),
-                        _ => format!("{:?}", b.standing).to_ascii_lowercase(),
-                    },
-                    None if name == "duckduckgo" || name == "searxng" => "unmetered".to_string(),
-                    None => "unknown".to_string(),
-                };
-                let avg = p
-                    .avg_timing_ms
-                    .map(|ms| format!("{ms}ms"))
-                    .unwrap_or_else(|| "—".to_string());
-                let _ = writeln!(
-                    out,
-                    "  {:<11} {:>7} {:>7} {:>8} {:>11} {:>16} {:>9}",
-                    name,
-                    format_count(p.usage.requests),
-                    ok_err,
-                    format_count(p.usage.credits),
-                    burn,
-                    budget_col,
-                    avg
-                );
-                let mut extras = Vec::new();
-                if p.usage.exa_lite_requests > 0 || p.usage.exa_auto_requests > 0 {
-                    let usd = p
-                        .estimated_usd
-                        .map(|v| format!(" (~${v:.2})"))
-                        .unwrap_or_default();
-                    extras.push(format!(
-                        "exa split: {} lite, {} auto{usd}",
-                        p.usage.exa_lite_requests, p.usage.exa_auto_requests
-                    ));
-                }
-                if p.usage.rate_limited > 0 {
-                    extras.push(format!("429: {}", p.usage.rate_limited));
-                }
-                if p.usage.quota_exhausted > 0 {
-                    extras.push(format!("quota: {}", p.usage.quota_exhausted));
-                }
-                if p.usage.abandoned > 0 {
-                    extras.push(format!("abandoned: {}", p.usage.abandoned));
-                }
-                if p.usage.fallback_from > 0 {
-                    extras.push(format!("fallback_from: {}", p.usage.fallback_from));
-                }
-                if p.usage.paced_ms > 0 {
-                    extras.push(format!("paced: {}ms", p.usage.paced_ms));
-                }
-                if !p.usage.errors.is_empty() {
-                    let mut errs: Vec<(&String, u64)> = p
-                        .usage
-                        .errors
-                        .iter()
-                        .filter(|(k, _)| !matches!(k.as_str(), "rate_limited" | "quota_exhausted"))
-                        .map(|(k, &v)| (k, v))
-                        .collect();
-                    errs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                    if !errs.is_empty() {
-                        let summary = errs
-                            .iter()
-                            .map(|(k, v)| format!("{k}={v}"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        extras.push(format!("errors: {summary}"));
-                    }
-                }
-                if let Some(month_reqs) = p.current_month_requests {
-                    if p.usage.requests == 0 {
-                        extras.push(format!(
-                            "current UTC month reqs in search-state.json: {month_reqs} (pre-ledger)"
-                        ));
-                    }
-                }
-                if !extras.is_empty() {
-                    let _ = writeln!(out, "              {}", extras.join(" | "));
-                }
-            }
-        }
+        write_search_section(&mut out, search);
     }
-
     if let Some(ref fetch) = report.fetch {
-        let _ = writeln!(out, "\nFetch & Extract");
-        let f = &fetch.stats;
-        if f.total == 0 {
-            let _ = writeln!(out, "  No fetch activity in this window.");
-        } else {
-            let pct = fetch
-                .success_rate_pct
-                .map(|v| format!(" ({v:.1}%)"))
-                .unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "  Fetches: {} ({} ok{pct}, {} failed | cli {}, mcp {} | raw {}, staged {})",
-                format_count(f.total),
-                format_count(f.succeeded),
-                format_count(f.failed),
-                format_count(f.cli),
-                format_count(f.mcp),
-                format_count(f.raw),
-                format_count(f.staged),
-            );
-            let cache_pct = fetch
-                .cache_hit_rate_pct
-                .map(|v| format!(" ({v:.1}%)"))
-                .unwrap_or_default();
-            let esc_note = if f.escalated > 0 {
-                let rescue = fetch
-                    .escalation_rescue_rate_pct
-                    .map(|v| format!(", {v:.1}% rescued"))
-                    .unwrap_or_default();
-                format!(
-                    " | escalated: {} ({} ok{rescue})",
-                    f.escalated, f.escalated_succeeded
-                )
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                out,
-                "  Cache hits: {}{cache_pct} ({} avoided){esc_note}",
-                format_count(f.cache_hits),
-                format_bytes(f.cache_hit_bytes)
-            );
-            if f.raw_bytes > 0 || f.output_bytes > 0 {
-                let ratio = fetch
-                    .compression_ratio
-                    .map(|r| format!(" ({r:.1}x)"))
-                    .unwrap_or_default();
-                let _ = writeln!(
-                    out,
-                    "  Compression: {} raw -> {} out{ratio} | ~{} tokens saved",
-                    format_bytes(f.raw_bytes),
-                    format_bytes(f.output_bytes),
-                    format_count(fetch.estimated_tokens_saved)
-                );
-            }
-            if f.surgical.total > 0 {
-                let _ = writeln!(
-                    out,
-                    "  Surgical reads: {} (focus {}, sections {}, find {}, outline {}, offset {})",
-                    format_count(f.surgical.total),
-                    f.surgical.focus,
-                    f.surgical.sections,
-                    f.surgical.find,
-                    f.surgical.outline,
-                    f.surgical.offset,
-                );
-            }
-            let mut tiers = Vec::new();
-            for (label, bucket) in [
-                ("cache", &f.latency_by_tier.cache),
-                ("network", &f.latency_by_tier.network),
-                ("browser", &f.latency_by_tier.browser),
-            ] {
-                if let Some(avg) = bucket.avg_ms() {
-                    tiers.push(format!("{label}: {avg}ms (n={})", bucket.count));
-                }
-            }
-            if !tiers.is_empty() {
-                let _ = writeln!(out, "  Avg latency: {}", tiers.join(" | "));
-            }
-            if !f.strategies.is_empty() {
-                let mut pairs: Vec<(&String, u64, u64)> = f
-                    .strategies
-                    .iter()
-                    .map(|(k, v)| (k, v.count, v.failed))
-                    .collect();
-                pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                let line = pairs
-                    .iter()
-                    .map(|(k, count, failed)| {
-                        if *failed > 0 {
-                            format!("{k}={count} ({failed} err)")
-                        } else {
-                            format!("{k}={count}")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let _ = writeln!(out, "  Strategies: {line}");
-            }
-            if !f.outcomes.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "  Completeness: complete={}, incomplete_shell={}, image_only={}",
-                    f.outcomes.complete,
-                    f.outcomes.incomplete_shell,
-                    f.outcomes.image_only_document
-                );
-            }
-            if !f.errors.is_empty() {
-                let mut pairs: Vec<(&String, u64)> =
-                    f.errors.iter().map(|(k, &v)| (k, v)).collect();
-                pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                let line = pairs
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let _ = writeln!(out, "  Errors/blocks: {line}");
-            }
-        }
-        if let Some(ref ext) = report.extract {
-            if ext.stats.total > 0 {
-                let _ = writeln!(
-                    out,
-                    "  Offline extracts: {} ({} ok, {} failed | pdf {} | {} -> {}, ~{} tokens saved)",
-                    format_count(ext.stats.total),
-                    format_count(ext.stats.succeeded),
-                    format_count(ext.stats.failed),
-                    format_count(ext.stats.pdf),
-                    format_bytes(ext.stats.raw_bytes),
-                    format_bytes(ext.stats.output_bytes),
-                    format_count(ext.estimated_tokens_saved)
-                );
-                if !ext.stats.errors.is_empty() {
-                    let mut pairs: Vec<(&String, u64)> =
-                        ext.stats.errors.iter().map(|(k, &v)| (k, v)).collect();
-                    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                    let line = pairs
-                        .iter()
-                        .map(|(k, v)| format!("{k}={v}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let _ = writeln!(out, "  Extract errors: {line}");
-                }
-            }
-        }
+        write_fetch_section(&mut out, fetch, report.extract.as_ref());
     }
-
     if let Some(ref cm) = report.crawl {
         if cm.crawl.runs > 0 || cm.map.runs > 0 {
             let _ = writeln!(out, "\nCrawl & Map");
             if cm.crawl.runs > 0 {
+                let c = &cm.crawl;
                 let _ = writeln!(
                     out,
                     "  Crawls: {} ({} ok, {} failed | {} pages crawled, {} failed, {} urls discovered, {})",
-                    format_count(cm.crawl.runs),
-                    format_count(cm.crawl.succeeded),
-                    format_count(cm.crawl.failed),
-                    format_count(cm.crawl.pages_crawled),
-                    format_count(cm.crawl.pages_failed),
-                    format_count(cm.crawl.urls_discovered),
-                    format_bytes(cm.crawl.output_bytes),
+                    format_count(c.runs), format_count(c.succeeded), format_count(c.failed),
+                    format_count(c.pages_crawled), format_count(c.pages_failed),
+                    format_count(c.urls_discovered), format_bytes(c.output_bytes)
                 );
             }
             if cm.map.runs > 0 {
+                let m = &cm.map;
                 let _ = writeln!(
                     out,
                     "  Maps: {} ({} ok, {} failed | {} urls found, {} from sitemap)",
-                    format_count(cm.map.runs),
-                    format_count(cm.map.succeeded),
-                    format_count(cm.map.failed),
-                    format_count(cm.map.urls_found),
-                    format_count(cm.map.from_sitemap),
+                    format_count(m.runs),
+                    format_count(m.succeeded),
+                    format_count(m.failed),
+                    format_count(m.urls_found),
+                    format_count(m.from_sitemap)
                 );
             }
         }
     }
-
-    if let Some(ref ev) = report.evidence {
-        if ev.total > 0 {
-            let _ = writeln!(out, "\nEvidence");
-            let _ = writeln!(
-                out,
-                "  Ops: {} ({} failed | cli {}, mcp {} | capture {}, import {}, read {}, search {}, diff {}, verify {})",
-                format_count(ev.total),
-                format_count(ev.failed),
-                format_count(ev.cli),
-                format_count(ev.mcp),
-                ev.captures,
-                ev.imports,
-                ev.reads,
-                ev.searches,
-                ev.diffs,
-                ev.verifies,
-            );
-        }
+    if let Some(ev) = report.evidence.as_ref().filter(|e| e.total > 0) {
+        let _ = writeln!(
+            out,
+            "\nEvidence\n  Ops: {} ({} failed | cli {}, mcp {} | capture {}, import {}, read {}, search {}, diff {}, verify {})",
+            format_count(ev.total), format_count(ev.failed), format_count(ev.cli),
+            format_count(ev.mcp), ev.captures, ev.imports, ev.reads, ev.searches, ev.diffs, ev.verifies
+        );
     }
-
     if let Some(ref storage) = report.storage {
-        let _ = writeln!(out, "\nStorage ({})", report.state_dir);
-        let failure_note = if storage.failure_log_entries > 0 {
-            format!(", {} recent failure(s)", storage.failure_log_entries)
-        } else {
-            String::new()
-        };
-        let search_cache_note =
-            if storage.search_cache_entries > 0 || storage.search_cache_bytes > 0 {
-                format!(
-                    " | search-cache {} ({} entries)",
-                    format_bytes(storage.search_cache_bytes),
-                    storage.search_cache_entries
-                )
-            } else {
-                String::new()
-            };
-        let history_note = if storage.history_bytes > 0 || storage.history_files > 0 {
-            format!(
-                " | history {} ({} segment(s))",
-                format_bytes(storage.history_bytes),
-                storage.history_files
-            )
-        } else {
-            String::new()
-        };
-        let _ = writeln!(
-            out,
-            "  Total: {} | page-cache {} ({} entries){search_cache_note} | evidence {} | artifacts {} | cef-cache {} | data {} | stats {} ({} month file(s){failure_note}){history_note}",
-            format_bytes(storage.total_bytes),
-            format_bytes(storage.page_cache_bytes),
-            storage.page_cache_entries,
-            format_bytes(storage.evidence_bytes),
-            format_bytes(storage.artifacts_bytes),
-            format_bytes(storage.cef_cache_bytes),
-            format_bytes(storage.data_bytes),
-            format_bytes(storage.stats_bytes),
-            storage.stats_months,
+        write_storage_section(
+            &mut out,
+            &report.state_dir,
+            storage,
+            report.failures.is_some(),
         );
-        if storage.failure_log_entries > 0 && report.failures.is_none() {
-            let _ = writeln!(
-                out,
-                "  Inspect recent failures with `pleb stats --failures` (configure via `pleb stats config --failure-log off|host|on`)."
-            );
-        }
     }
-
     if let Some(ref fl) = report.failures {
-        let _ = writeln!(
-            out,
-            "\nRecent Failures (mode: {} [{}], {} in window, {}/{} stored)",
-            fl.mode.as_str(),
-            fl.source.as_str(),
-            fl.total_in_window,
-            fl.stored,
-            fl.max_entries,
-        );
-        if fl.entries.is_empty() {
-            if fl.mode == FailureLogMode::Off {
-                let _ = writeln!(
-                    out,
-                    "  Failure logging is disabled (enable via `pleb stats config --failure-log on` or unset {FAILURE_LOG_ENV})."
-                );
-            } else {
-                let _ = writeln!(out, "  No recorded failures in this window.");
-            }
-        } else {
-            for entry in &fl.entries {
-                let ts = format_utc_timestamp(entry.ts);
-                let mut meta = Vec::new();
-                if let Some(code) = entry.status {
-                    meta.push(format!("HTTP {code}"));
-                }
-                if let Some(ref strat) = entry.strategy {
-                    meta.push(strat.clone());
-                }
-                if entry.escalated {
-                    meta.push("escalated".to_string());
-                }
-                if entry.timing_ms > 0 {
-                    meta.push(format!("{}ms", entry.timing_ms));
-                }
-                let meta_str = if meta.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [{}]", meta.join(", "))
-                };
-                let target_str = entry
-                    .target
-                    .as_deref()
-                    .map(|t| format!(" {t}"))
-                    .unwrap_or_default();
-                let _ = writeln!(
-                    out,
-                    "  {ts}  {:<7} {:<22}{meta_str}{target_str}",
-                    entry.op.as_str(),
-                    entry.kind
-                );
-                if let Some(ref detail) = entry.detail {
-                    let _ = writeln!(out, "    {detail}");
-                }
-            }
-            if fl.total_in_window > fl.entries.len() {
-                let _ = writeln!(
-                    out,
-                    "  ... showing {} of {} failures in window (pass --limit <N> up to {}).",
-                    fl.entries.len(),
-                    fl.total_in_window,
-                    fl.max_entries
-                );
-            }
-        }
+        write_failures_section(&mut out, fl);
     }
-
     if let Some(ref daily) = report.daily {
-        let _ = writeln!(out, "\nDaily breakdown");
-        if daily.is_empty() {
-            let _ = writeln!(out, "  (no active days in window)");
-        } else {
-            let _ = writeln!(
-                out,
-                "  {:<10} {:>8} {:>8} {:>8} {:>6} {:>6} {:>10} {:>6}",
-                "date", "searches", "credits", "fetches", "cache", "esc", "tok saved", "other"
-            );
-            for row in daily {
-                let other = row
-                    .crawls
-                    .saturating_add(row.maps)
-                    .saturating_add(row.extracts)
-                    .saturating_add(row.evidence_ops);
-                let _ = writeln!(
-                    out,
-                    "  {:<10} {:>8} {:>8} {:>8} {:>6} {:>6} {:>10} {:>6}",
-                    row.date,
-                    row.search_queries,
-                    row.search_credits,
-                    row.fetches,
-                    row.fetch_cache_hits,
-                    row.fetch_escalated,
-                    format_count(row.tokens_saved),
-                    other
-                );
-            }
-        }
+        write_daily_section(&mut out, daily);
     }
-
     out
 }
 
 fn format_utc_timestamp(epoch_secs: u64) -> String {
-    let day = utc_day_number(epoch_secs);
-    let (year, month, mday) = civil_from_days(day);
-    let rem = epoch_secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-    format!("{year:04}-{month:02}-{mday:02} {hour:02}:{minute:02}:{second:02}Z")
+    crate::calendar::format_rfc3339_utc(epoch_secs).replacen('T', " ", 1)
 }
 
 /// Formats [`EffectiveStatsConfig`] as concise plain text for `pleb stats config`.

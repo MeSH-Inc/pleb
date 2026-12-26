@@ -3,16 +3,16 @@
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::calendar::{civil_from_days, days_from_civil};
 use crate::fs_private::{
     acquire_private_lock, acquire_private_lock_shared, cleanup_abandoned_atomic_temps,
-    ensure_private_dir, remove_private_state_entry, try_acquire_private_lock,
-    write_private_file_atomic,
+    ensure_private_dir, is_zero_u64, is_zero_usize, open_private_append,
+    open_private_read_optional, remove_private_state_entry, scan_jsonl_lines,
+    try_acquire_private_lock, write_private_file_atomic,
 };
 
 use super::model::{
@@ -76,20 +76,26 @@ pub(crate) fn parse_month_key(raw: &str) -> Option<(i64, u32)> {
 /// Validates and parses `YYYY-MM-DD` into Unix day number.
 pub(crate) fn parse_date_key(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
-    if trimmed.len() != 10 || trimmed.as_bytes()[4] != b'-' || trimmed.as_bytes()[7] != b'-' {
+    if trimmed.len() != 10 || trimmed.as_bytes()[7] != b'-' {
         return None;
     }
-    let year: i64 = trimmed[..4].parse().ok()?;
-    let month: u32 = trimmed[5..7].parse().ok()?;
+    let (year, month) = parse_month_key(&trimmed[..7])?;
     let day: u32 = trimmed[8..10].parse().ok()?;
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
     let day_num = days_from_civil(year, month, day);
-    if civil_from_days(day_num) != (year, month, day) {
-        return None;
+    ((1..=31).contains(&day) && civil_from_days(day_num) == (year, month, day)).then_some(day_num)
+}
+
+fn in_day_window(day_num: i64, start_day: Option<i64>, end_day: i64) -> bool {
+    start_day.is_none_or(|start| day_num >= start) && day_num <= end_day
+}
+
+fn remove_file_and_temps(path: &Path) -> Result<bool> {
+    let existed = std::fs::symlink_metadata(path).is_ok();
+    if existed {
+        remove_private_state_entry(path)?;
     }
-    Some(day_num)
+    cleanup_abandoned_atomic_temps(path);
+    Ok(existed)
 }
 
 /// Last calendar day (Unix day number) of `(year, month)`.
@@ -102,81 +108,54 @@ pub(crate) fn last_day_of_month(year: i64, month: u32) -> i64 {
     days_from_civil(next_year, next_month, 1) - 1
 }
 
-fn open_private_append(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW);
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    let current_uid = unsafe { libc::geteuid() };
-    if !meta.is_file() || meta.uid() != current_uid {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("refusing to write stats journal {}", path.display()),
-        ));
+fn append_jsonl_locked<T: Serialize>(
+    state_dir: &Path,
+    file_name: &str,
+    row: &T,
+    trim_threshold: u64,
+    on_threshold: impl FnOnce(&Path),
+) -> Result<()> {
+    let dir = stats_dir(state_dir);
+    ensure_private_dir(state_dir)?;
+    ensure_private_dir(&dir)?;
+
+    let mut payload = serde_json::to_vec(row)?;
+    payload.push(b'\n');
+
+    let file_len = {
+        let _shared = acquire_private_lock_shared(&dir.join(LOCK_FILE_NAME))?;
+        let mut file = open_private_append(&dir.join(file_name))?;
+        file.write_all(&payload)?;
+        file.metadata().map(|m| m.len()).unwrap_or(0)
+    };
+    if file_len >= trim_threshold {
+        on_threshold(&dir);
     }
-    if meta.mode() & 0o077 != 0 {
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(file)
+    Ok(())
 }
 
-fn open_private_read(path: &Path) -> std::io::Result<Option<File>> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).custom_flags(libc::O_NOFOLLOW);
-    let file = match opts.open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
+fn with_nonblocking_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    let Some(_exclusive) = try_acquire_private_lock(&dir.join(LOCK_FILE_NAME))? else {
+        return Ok(None);
     };
-    let meta = file.metadata()?;
-    let current_uid = unsafe { libc::geteuid() };
-    if !meta.is_file() || meta.uid() != current_uid {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("refusing to read stats file {}", path.display()),
-        ));
-    }
-    Ok(Some(file))
+    f().map(Some)
 }
 
 /// Appends one event at `epoch_secs` under a shared lock (`LOCK_SH`).
 /// Triggers a non-blocking compaction if the journal exceeds `COMPACT_THRESHOLD_BYTES`.
 pub(crate) fn append_event_at(state_dir: &Path, event: StatsEvent, epoch_secs: u64) -> Result<()> {
-    let dir = stats_dir(state_dir);
-    ensure_private_dir(state_dir)?;
-    ensure_private_dir(&dir)?;
-
-    let mut payload = serde_json::to_vec(&JournalLine {
-        ts: epoch_secs,
-        e: event,
-    })?;
-    payload.push(b'\n');
-
-    let lock_path = dir.join(LOCK_FILE_NAME);
-    let journal_path = dir.join(JOURNAL_FILE_NAME);
-    let journal_len = {
-        let _shared = acquire_private_lock_shared(&lock_path)?;
-        let mut file = open_private_append(&journal_path)?;
-        file.write_all(&payload)?;
-        file.metadata().map(|m| m.len()).unwrap_or(0)
-    };
-
-    if journal_len >= COMPACT_THRESHOLD_BYTES {
-        let _ = compact_nonblocking(&dir);
-    }
-    Ok(())
-}
-
-/// Non-blocking compaction attempted opportunistically by hot-path writers.
-fn compact_nonblocking(dir: &Path) -> Result<bool> {
-    let lock_path = dir.join(LOCK_FILE_NAME);
-    let Some(_exclusive) = try_acquire_private_lock(&lock_path)? else {
-        return Ok(false);
-    };
-    compact_under_exclusive_lock(dir)
+    append_jsonl_locked(
+        state_dir,
+        JOURNAL_FILE_NAME,
+        &JournalLine {
+            ts: epoch_secs,
+            e: event,
+        },
+        COMPACT_THRESHOLD_BYTES,
+        |dir| {
+            let _ = with_nonblocking_lock(dir, || compact_under_exclusive_lock(dir));
+        },
+    )
 }
 
 /// Blocking compaction executed by `pleb stats` before reading rollups.
@@ -196,33 +175,24 @@ pub(crate) fn compact_blocking(state_dir: &Path) -> Result<bool> {
 }
 
 fn read_jsonl_lossy<T: serde::de::DeserializeOwned>(path: &Path, label: &str) -> Result<Vec<T>> {
-    let Some(file) = open_private_read(path)? else {
+    let Some(file) = open_private_read_optional(path)? else {
         return Ok(Vec::new());
     };
-    let mut reader = BufReader::new(file);
     let mut lines = Vec::new();
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        let Ok(line) = std::str::from_utf8(&buf) else {
+    scan_jsonl_lines::<std::io::Error, _>(file, |raw| {
+        let Ok(line) = std::str::from_utf8(raw) else {
             crate::log::warn!("skipping non-UTF-8 stats {label} line");
-            continue;
+            return Ok(true);
         };
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<T>(trimmed) {
-            Ok(parsed) => lines.push(parsed),
-            Err(err) => {
-                crate::log::warn!("skipping malformed stats {label} line: {err}");
+        if !trimmed.is_empty() {
+            match serde_json::from_str::<T>(trimmed) {
+                Ok(parsed) => lines.push(parsed),
+                Err(err) => crate::log::warn!("skipping malformed stats {label} line: {err}"),
             }
         }
-    }
+        Ok(true)
+    })?;
     Ok(lines)
 }
 
@@ -231,7 +201,7 @@ fn read_journal_entries(journal_path: &Path) -> Result<Vec<JournalLine>> {
 }
 
 fn read_monthly_ledger(path: &Path) -> Result<Option<MonthlyLedger>> {
-    let Some(mut file) = open_private_read(path)? else {
+    let Some(mut file) = open_private_read_optional(path)? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
@@ -399,41 +369,23 @@ pub(crate) fn load_days(
             continue;
         }
         for (day_key, bucket) in ledger.days {
-            if bucket.is_empty() {
-                continue;
+            if !bucket.is_empty()
+                && parse_date_key(&day_key).is_some_and(|d| in_day_window(d, start_day, end_day))
+            {
+                days.entry(day_key).or_default().merge(&bucket);
             }
-            let Some(day_num) = parse_date_key(&day_key) else {
-                continue;
-            };
-            if let Some(start) = start_day {
-                if day_num < start {
-                    continue;
-                }
-            }
-            if day_num > end_day {
-                continue;
-            }
-            days.entry(day_key).or_default().merge(&bucket);
         }
     }
 
     for line in pending_journal {
         let day_num = utc_day_number(line.ts);
         let day_key = format_utc_date(day_num);
-        match &ledger_since {
-            None => ledger_since = Some(day_key.clone()),
-            Some(existing) if day_key < *existing => ledger_since = Some(day_key.clone()),
-            _ => {}
+        if ledger_since.as_deref().is_none_or(|e| day_key.as_str() < e) {
+            ledger_since = Some(day_key.clone());
         }
-        if let Some(start) = start_day {
-            if day_num < start {
-                continue;
-            }
+        if in_day_window(day_num, start_day, end_day) {
+            days.entry(day_key).or_default().apply(&line.e);
         }
-        if day_num > end_day {
-            continue;
-        }
-        days.entry(day_key).or_default().apply(&line.e);
     }
 
     Ok(LoadedDays { days, ledger_since })
@@ -444,7 +396,11 @@ pub(crate) fn load_days(
 /// unreadable, corrupt, or unsupported config files fail closed to `(FailureLogMode::Off, true)`.
 fn read_persisted_config(state_dir: &Path) -> (FailureLogMode, bool) {
     let path = stats_dir(state_dir).join(CONFIG_FILE_NAME);
-    let mut file = match open_private_read(&path) {
+    let fail = |msg: String| {
+        crate::log::warn!("stats failure log disabled (fail-closed): {msg}");
+        (FailureLogMode::Off, true)
+    };
+    let mut file = match open_private_read_optional(&path) {
         Ok(Some(file)) => file,
         Ok(None) => return (FailureLogMode::On, false),
         Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
@@ -454,39 +410,20 @@ fn read_persisted_config(state_dir: &Path) -> (FailureLogMode, bool) {
             );
             return (FailureLogMode::Off, true);
         }
-        Err(err) => {
-            crate::log::warn!(
-                "stats failure log disabled (fail-closed): failed to read {}: {err}",
-                path.display()
-            );
-            return (FailureLogMode::Off, true);
-        }
+        Err(err) => return fail(format!("failed to read {}: {err}", path.display())),
     };
     let mut bytes = Vec::new();
     if let Err(err) = file.read_to_end(&mut bytes) {
-        crate::log::warn!(
-            "stats failure log disabled (fail-closed): failed to read {}: {err}",
-            path.display()
-        );
-        return (FailureLogMode::Off, true);
+        return fail(format!("failed to read {}: {err}", path.display()));
     }
     match serde_json::from_slice::<StatsConfig>(&bytes) {
         Ok(cfg) if cfg.schema_version == STATS_CONFIG_SCHEMA_VERSION => (cfg.failure_log, true),
-        Ok(cfg) => {
-            crate::log::warn!(
-                "stats failure log disabled (fail-closed): unsupported schema_version {} in {}",
-                cfg.schema_version,
-                path.display()
-            );
-            (FailureLogMode::Off, true)
-        }
-        Err(err) => {
-            crate::log::warn!(
-                "stats failure log disabled (fail-closed): corrupt config {}: {err}",
-                path.display()
-            );
-            (FailureLogMode::Off, true)
-        }
+        Ok(cfg) => fail(format!(
+            "unsupported schema_version {} in {}",
+            cfg.schema_version,
+            path.display()
+        )),
+        Err(err) => fail(format!("corrupt config {}: {err}", path.display())),
     }
 }
 
@@ -578,37 +515,18 @@ fn trim_failures_under_exclusive_lock(dir: &Path) -> Result<Vec<FailureEntry>> {
     Ok(entries)
 }
 
-fn trim_failures_nonblocking(dir: &Path) -> Result<bool> {
-    let Some(_exclusive) = try_acquire_private_lock(&dir.join(LOCK_FILE_NAME))? else {
-        return Ok(false);
-    };
-    let _ = trim_failures_under_exclusive_lock(dir)?;
-    Ok(true)
-}
-
 /// Appends one redacted failure entry to `<state_dir>/stats/failures.jsonl` under `LOCK_SH`.
 /// Opportunistically trims the ring buffer to `MAX_FAILURE_LOG_ENTRIES`.
 pub(crate) fn append_failure_entry(state_dir: &Path, entry: &FailureEntry) -> Result<()> {
-    let dir = stats_dir(state_dir);
-    ensure_private_dir(state_dir)?;
-    ensure_private_dir(&dir)?;
-
-    let mut payload = serde_json::to_vec(entry)?;
-    payload.push(b'\n');
-
-    let lock_path = dir.join(LOCK_FILE_NAME);
-    let failures_path = dir.join(FAILURES_FILE_NAME);
-    let file_len = {
-        let _shared = acquire_private_lock_shared(&lock_path)?;
-        let mut file = open_private_append(&failures_path)?;
-        file.write_all(&payload)?;
-        file.metadata().map(|m| m.len()).unwrap_or(0)
-    };
-
-    if file_len >= FAILURE_TRIM_THRESHOLD_BYTES {
-        let _ = trim_failures_nonblocking(&dir);
-    }
-    Ok(())
+    append_jsonl_locked(
+        state_dir,
+        FAILURES_FILE_NAME,
+        entry,
+        FAILURE_TRIM_THRESHOLD_BYTES,
+        |dir| {
+            let _ = with_nonblocking_lock(dir, || trim_failures_under_exclusive_lock(dir));
+        },
+    )
 }
 
 /// Loaded bounded failures plus window counts.
@@ -700,11 +618,7 @@ pub fn clear_failure_log(state_dir: &Path) -> Result<bool> {
     }
     ensure_private_dir(&dir)?;
     let _exclusive = acquire_private_lock(&dir.join(LOCK_FILE_NAME))?;
-    let existed = std::fs::symlink_metadata(&path).is_ok();
-    if existed {
-        remove_private_state_entry(&path)?;
-    }
-    cleanup_abandoned_atomic_temps(&path);
+    let existed = remove_file_and_temps(&path)?;
     Ok(existed)
 }
 
@@ -719,10 +633,6 @@ pub struct ResetOutcome {
     pub failures_cleared: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub failures_pruned: usize,
-}
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
 }
 
 /// Validates a user-supplied `YYYY-MM` month argument, returning the normalized `YYYY-MM` key.
@@ -778,21 +688,10 @@ pub fn reset_stats(
     match cutoff {
         None => {
             let months_removed = list_month_keys(state_dir);
-            let journal_path = dir.join(JOURNAL_FILE_NAME);
-            let journal_cleared = journal_path.exists();
-            if journal_cleared {
-                remove_private_state_entry(&journal_path)?;
-            }
-            let failures_path = dir.join(FAILURES_FILE_NAME);
-            let failures_cleared = std::fs::symlink_metadata(&failures_path).is_ok();
-            if failures_cleared {
-                remove_private_state_entry(&failures_path)?;
-            }
-            cleanup_abandoned_atomic_temps(&failures_path);
+            let journal_cleared = remove_file_and_temps(&dir.join(JOURNAL_FILE_NAME))?;
+            let failures_cleared = remove_file_and_temps(&dir.join(FAILURES_FILE_NAME))?;
             for month in &months_removed {
-                let path = dir.join(format!("{month}.json"));
-                remove_private_state_entry(&path)?;
-                cleanup_abandoned_atomic_temps(&path);
+                let _ = remove_file_and_temps(&dir.join(format!("{month}.json")))?;
             }
             Ok(ResetOutcome {
                 cleared_all: true,
@@ -810,9 +709,7 @@ pub fn reset_stats(
             let mut months_removed = Vec::new();
             for month in list_month_keys(state_dir) {
                 if month < before_month {
-                    let path = dir.join(format!("{month}.json"));
-                    remove_private_state_entry(&path)?;
-                    cleanup_abandoned_atomic_temps(&path);
+                    let _ = remove_file_and_temps(&dir.join(format!("{month}.json")))?;
                     months_removed.push(month);
                 }
             }
@@ -852,7 +749,7 @@ pub struct StorageFootprint {
     pub page_cache_bytes: u64,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub search_cache_entries: usize,
-    #[serde(default, skip_serializing_if = "super::model::is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub search_cache_bytes: u64,
     pub evidence_bytes: u64,
     pub artifacts_bytes: u64,
@@ -862,7 +759,7 @@ pub struct StorageFootprint {
     pub stats_months: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub failure_log_entries: usize,
-    #[serde(default, skip_serializing_if = "super::model::is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub history_bytes: u64,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub history_files: usize,
@@ -1097,7 +994,7 @@ fn dir_size_bounded(root: &Path, depth: usize) -> u64 {
     dir_size_bounded_portable(root, depth)
 }
 
-fn page_cache_footprint(cache_dir: &Path) -> (usize, u64) {
+fn cache_dir_footprint(cache_dir: &Path, ext: &str, recurse_subdirs: bool) -> (usize, u64) {
     let Ok(meta) = std::fs::symlink_metadata(cache_dir) else {
         return (0, 0);
     };
@@ -1108,7 +1005,7 @@ fn page_cache_footprint(cache_dir: &Path) -> (usize, u64) {
         return (0, 0);
     };
     let mut count = 0usize;
-    let mut logical_plebcache_bytes = 0u64;
+    let mut logical_match_bytes = 0u64;
     let mut dir_bytes = 0u64;
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
@@ -1126,49 +1023,17 @@ fn page_cache_footprint(cache_dir: &Path) -> (usize, u64) {
             }
             dir_bytes = dir_bytes.saturating_add(allocated_file_bytes(&meta));
             let file_name = entry.file_name();
-            if Path::new(&file_name).extension().and_then(|e| e.to_str()) == Some("plebcache") {
+            if Path::new(&file_name).extension().and_then(|e| e.to_str()) == Some(ext) {
                 count += 1;
-                logical_plebcache_bytes = logical_plebcache_bytes.saturating_add(meta.len());
+                if recurse_subdirs {
+                    logical_match_bytes = logical_match_bytes.saturating_add(meta.len());
+                }
             }
-        } else if file_type.is_dir() {
+        } else if recurse_subdirs && file_type.is_dir() {
             dir_bytes = dir_bytes.saturating_add(dir_size_bounded(&entry.path(), 1));
         }
     }
-    (count, dir_bytes.max(logical_plebcache_bytes))
-}
-
-fn search_cache_footprint(cache_dir: &Path) -> (usize, u64) {
-    let Ok(meta) = std::fs::symlink_metadata(cache_dir) else {
-        return (0, 0);
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return (0, 0);
-    }
-    let Ok(entries) = std::fs::read_dir(cache_dir) else {
-        return (0, 0);
-    };
-    let mut count = 0usize;
-    let mut bytes = 0u64;
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_symlink() || !file_type.is_file() {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        bytes = bytes.saturating_add(allocated_file_bytes(&meta));
-        let file_name = entry.file_name();
-        if Path::new(&file_name).extension().and_then(|e| e.to_str()) == Some("json") {
-            count += 1;
-        }
-    }
-    (count, bytes)
+    (count, dir_bytes.max(logical_match_bytes))
 }
 
 /// Scans `<state_dir>` without following symlinks to report disk footprint per subsystem.
@@ -1177,9 +1042,9 @@ pub(crate) fn compute_storage_footprint(state_dir: &Path) -> StorageFootprint {
         return StorageFootprint::default();
     }
     let (page_cache_entries, page_cache_bytes) =
-        page_cache_footprint(&state_dir.join("page-cache"));
+        cache_dir_footprint(&state_dir.join("page-cache"), "plebcache", true);
     let (search_cache_entries, search_cache_bytes) =
-        search_cache_footprint(&state_dir.join("search-cache"));
+        cache_dir_footprint(&state_dir.join("search-cache"), "json", false);
     let evidence_bytes = dir_size_bounded(&state_dir.join("evidence"), 0);
     let artifacts_bytes = dir_size_bounded(&state_dir.join("artifacts"), 0);
     let cef_cache_bytes = dir_size_bounded(&state_dir.join("cef-cache"), 0);

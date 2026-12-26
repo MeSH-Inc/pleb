@@ -191,12 +191,19 @@ pub fn host_matches_any_domain(host: &str, domains: &[String]) -> bool {
     let Some(norm_host) = normalize_domain_pattern(host) else {
         return false;
     };
-    domains.iter().any(|norm_rule| {
-        norm_host == *norm_rule
-            || (norm_host.len() > norm_rule.len() + 1
-                && norm_host.ends_with(norm_rule.as_str())
-                && norm_host.as_bytes()[norm_host.len() - norm_rule.len() - 1] == b'.')
+    domains.iter().any(|rule| {
+        norm_host == *rule
+            || (norm_host.len() > rule.len() + 1
+                && norm_host.ends_with(rule.as_str())
+                && norm_host.as_bytes()[norm_host.len() - rule.len() - 1] == b'.')
     })
+}
+
+fn url_matches_domain(raw_url: &str, domain: &str) -> bool {
+    Url::parse(raw_url)
+        .ok()
+        .and_then(|p| p.host_str().map(|h| host_matches_domain(h, domain)))
+        .unwrap_or(false)
 }
 
 /// Checks whether a URL uses an allowed `http`/`https` scheme and whether its host is local/private.
@@ -522,14 +529,73 @@ pub struct RecordBuildContext<'a> {
     pub hmac_key: &'a [u8; 32],
 }
 
-fn sanitize_client(raw: Option<&str>) -> Option<String> {
-    raw.map(|s| sanitize_collapsed_text(s, 64))
+fn clean_opt(raw: Option<&str>, max_bytes: usize) -> Option<String> {
+    raw.map(|s| sanitize_collapsed_text(s, max_bytes))
         .filter(|s| !s.is_empty())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_record_envelope(
+fn scrub_opt(raw: Option<&str>, max_bytes: usize) -> Option<String> {
+    raw.map(|s| scrub_text(s, max_bytes))
+        .filter(|s| !s.is_empty())
+}
+
+fn scrub_vec(items: &[String], take: usize, max_bytes: usize) -> Vec<String> {
+    items
+        .iter()
+        .take(take)
+        .map(|s| scrub_text(s, max_bytes))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn sanitize_client(raw: Option<&str>) -> Option<String> {
+    clean_opt(raw, 64)
+}
+
+/// Validates mode, primary/secondary URL syntax, locality (`include_local`), and `exclude_domains`.
+fn admit_record_urls(
     ctx: &RecordBuildContext<'_>,
+    primary_raw: &str,
+    final_raw: Option<&str>,
+    repr_raw: Option<&str>,
+    redirect_urls: &[String],
+    exclude_only_urls: &[&str],
+    alias_hosts: &[String],
+) -> Option<(SanitizedUrl, Option<SanitizedUrl>, Option<SanitizedUrl>)> {
+    if !ctx.mode.is_enabled() {
+        return None;
+    }
+    let req = sanitize_url(primary_raw)?;
+    let final_san = final_raw.and_then(sanitize_url);
+    let repr_san = repr_raw.and_then(sanitize_url);
+    if !ctx.config.include_local
+        && (url_is_local_or_private(primary_raw)
+            || final_raw.is_some_and(url_is_local_or_private)
+            || repr_raw.is_some_and(url_is_local_or_private)
+            || redirect_urls.iter().any(|u| url_is_local_or_private(u)))
+    {
+        return None;
+    }
+    let ex = &ctx.config.exclude_domains;
+    if host_matches_any_domain(&req.host, ex)
+        || final_san
+            .as_ref()
+            .is_some_and(|u| host_matches_any_domain(&u.host, ex))
+        || repr_san
+            .as_ref()
+            .is_some_and(|u| host_matches_any_domain(&u.host, ex))
+        || redirect_urls.iter().any(|u| url_matches_any_domain(u, ex))
+        || exclude_only_urls
+            .iter()
+            .any(|u| url_matches_any_domain(u, ex))
+        || alias_hosts.iter().any(|h| host_matches_any_domain(h, ex))
+    {
+        return None;
+    }
+    Some((req, final_san, repr_san))
+}
+
+struct RecordMeta {
     id: String,
     op: HistoryOp,
     ok: bool,
@@ -541,30 +607,100 @@ fn build_record_envelope(
     group_id: Option<String>,
     batch_index: Option<usize>,
     untrusted_content: bool,
+}
+
+impl RecordMeta {
+    fn simple(
+        ts_ms: u64,
+        op: HistoryOp,
+        ok: bool,
+        delivery: super::model::DeliveryStatus,
+        timing_ms: u64,
+        untrusted_content: bool,
+    ) -> Self {
+        Self {
+            id: mint_history_id(ts_ms),
+            op,
+            ok,
+            delivery,
+            custody: CustodyLevel::Full,
+            timing_ms,
+            cached: false,
+            parent_id: None,
+            group_id: None,
+            batch_index: None,
+            untrusted_content,
+        }
+    }
+}
+
+fn finish_record(
+    ctx: &RecordBuildContext<'_>,
+    meta: RecordMeta,
     payload: HistoryPayload,
 ) -> HistoryRecord {
     let mut record = HistoryRecord {
         v: HISTORY_SCHEMA_VERSION,
-        id,
+        id: meta.id,
         ts_ms: ctx.ts_ms,
         ts: ctx.ts_ms / 1000,
         surface: ctx.surface,
         client: sanitize_client(ctx.client),
         tag: ctx.tag.map(str::to_string),
-        op,
-        ok,
-        delivery,
-        custody,
-        timing_ms,
-        cached,
-        parent_id,
-        group_id,
-        batch_index,
-        untrusted_content,
+        op: meta.op,
+        ok: meta.ok,
+        delivery: meta.delivery,
+        custody: meta.custody,
+        timing_ms: meta.timing_ms,
+        cached: meta.cached,
+        parent_id: meta.parent_id,
+        group_id: meta.group_id,
+        batch_index: meta.batch_index,
+        untrusted_content: meta.untrusted_content,
         payload,
     };
     enforce_line_budget(&mut record, ctx.mode.line_cap_bytes());
     record
+}
+
+fn sanitize_capped_items<T, U>(
+    items: &[T],
+    cap: usize,
+    ctx: &RecordBuildContext<'_>,
+    raw_url: impl Fn(&T) -> &str,
+    map_item: impl Fn(&T, SanitizedUrl) -> U,
+) -> (Vec<U>, usize) {
+    let excluded = &ctx.config.exclude_domains;
+    let mut kept = Vec::new();
+    let mut omitted = 0usize;
+    for item in items {
+        let raw = raw_url(item);
+        let Some(san) = sanitize_url(raw) else {
+            omitted = omitted.saturating_add(1);
+            continue;
+        };
+        if host_matches_any_domain(&san.host, excluded)
+            || (!ctx.config.include_local && url_is_local_or_private(raw))
+            || kept.len() >= cap
+        {
+            omitted = omitted.saturating_add(1);
+            continue;
+        }
+        kept.push(map_item(item, san));
+    }
+    (kept, omitted)
+}
+
+fn admit_seed_urls(
+    ctx: &RecordBuildContext<'_>,
+    seed_url: &str,
+    seed_final_origin: Option<&str>,
+    alias_hosts: &[String],
+) -> Option<(SanitizedUrl, Option<String>)> {
+    let extra = seed_final_origin.into_iter().collect::<Vec<_>>();
+    let (seed, _, _) = admit_record_urls(ctx, seed_url, None, None, &[], &extra, alias_hosts)?;
+    let final_origin = seed_final_origin.and_then(sanitize_url).map(|u| u.origin);
+    Some((seed, final_origin))
 }
 
 /// Builds a redacted, custody-enforced, line-budgeted `HistoryRecord` from a fetch observation.
@@ -573,51 +709,18 @@ pub fn build_fetch_record(
     ctx: &RecordBuildContext<'_>,
     obs: &FetchObservation,
 ) -> Option<HistoryRecord> {
-    if !ctx.mode.is_enabled() || obs.custody.is_passive_cdp {
+    if obs.custody.is_passive_cdp {
         return None;
     }
-
-    let req = sanitize_url(&obs.request_url)?;
-    let final_san = obs.final_url.as_deref().and_then(sanitize_url);
-    let repr_san = obs.representation_url.as_deref().and_then(sanitize_url);
-
-    // Check locality across request, final, representation, and all redirect hops.
-    if !ctx.config.include_local
-        && (url_is_local_or_private(&obs.request_url)
-            || obs
-                .final_url
-                .as_deref()
-                .is_some_and(url_is_local_or_private)
-            || obs
-                .representation_url
-                .as_deref()
-                .is_some_and(url_is_local_or_private)
-            || obs
-                .custody
-                .redirect_urls
-                .iter()
-                .any(|u| url_is_local_or_private(u)))
-    {
-        return None;
-    }
-
-    // Check `exclude_domains` across every structured URL field & redirect hop.
-    let excluded = &ctx.config.exclude_domains;
-    if host_matches_any_domain(&req.host, excluded)
-        || final_san
-            .as_ref()
-            .is_some_and(|u| host_matches_any_domain(&u.host, excluded))
-        || repr_san
-            .as_ref()
-            .is_some_and(|u| host_matches_any_domain(&u.host, excluded))
-        || obs
-            .custody
-            .redirect_urls
-            .iter()
-            .any(|u| url_matches_any_domain(u, excluded))
-    {
-        return None;
-    }
+    let (req, final_san, repr_san) = admit_record_urls(
+        ctx,
+        &obs.request_url,
+        obs.final_url.as_deref(),
+        obs.representation_url.as_deref(),
+        &obs.custody.redirect_urls,
+        &[],
+        &[],
+    )?;
 
     let degraded = obs.custody.transport_used_cookies || obs.custody.is_navigated_cdp;
     let custody_level = if degraded {
@@ -626,96 +729,91 @@ pub fn build_fetch_record(
         CustodyLevel::Full
     };
 
-    let record_queries = ctx.config.record_queries && !degraded;
-    let record_excerpts = ctx.config.effective_record_excerpts(ctx.mode) && !degraded;
+    // Base allowlist safe for both OriginOnly (degraded) and Full custody.
+    let mut receipt = FetchReceipt {
+        request_url: if degraded { req.origin } else { req.display },
+        final_url: final_san
+            .as_ref()
+            .map(|u| if degraded { &u.origin } else { &u.display }.clone()),
+        status_code: obs.status_code,
+        content_type: obs
+            .content_type
+            .as_deref()
+            .map(|s| sanitize_collapsed_text(s, 80)),
+        strategy: obs
+            .strategy
+            .as_deref()
+            .map(|s| sanitize_collapsed_text(s, 32)),
+        acquisition_source: obs.custody.acquisition_source,
+        verified_public_egress: obs.custody.verified_public_egress,
+        escalated: obs.escalated,
+        raw: obs.raw,
+        staged: obs.staged,
+        content_outcome: obs.content_outcome.clone(),
+        extractor_version: obs.extractor_version.clone(),
+        source_mode: obs.source_mode.clone(),
+        raw_bytes: obs.raw_bytes,
+        output_bytes: obs.output_bytes,
+        truncated: obs.truncated,
+        error_kind: obs.error_kind.clone(),
+        ..FetchReceipt::default()
+    };
 
-    let receipt = if degraded {
-        // Explicit allowlist from Default: never carry titles, paths, queries, digests, or excerpts.
-        FetchReceipt {
-            request_url: req.origin,
-            final_url: final_san.map(|u| u.origin),
-            status_code: obs.status_code,
-            content_type: obs
-                .content_type
-                .as_deref()
-                .map(|s| sanitize_collapsed_text(s, 80)),
-            strategy: obs
-                .strategy
-                .as_deref()
-                .map(|s| sanitize_collapsed_text(s, 32)),
-            acquisition_source: obs.custody.acquisition_source,
-            verified_public_egress: obs.custody.verified_public_egress,
-            escalated: obs.escalated,
-            raw: obs.raw,
-            staged: obs.staged,
-            content_outcome: obs.content_outcome.clone(),
-            extractor_version: obs.extractor_version.clone(),
-            source_mode: obs.source_mode.clone(),
-            raw_bytes: obs.raw_bytes,
-            output_bytes: obs.output_bytes,
-            truncated: obs.truncated,
-            error_kind: obs.error_kind.clone(),
-            ..FetchReceipt::default()
-        }
-    } else {
+    if !degraded {
+        let record_queries = ctx.config.record_queries;
+        let record_excerpts = ctx.config.effective_record_excerpts(ctx.mode);
+        let rich_queries = record_queries && ctx.mode == HistoryMode::Rich;
         let hmac_source = obs.final_url.as_deref().unwrap_or(&obs.request_url);
-        let url_hmac = compute_url_hmac(ctx.hmac_key, hmac_source);
 
-        let surgical = if record_queries {
-            SurgicalReceipt {
-                focus: obs
-                    .surgical
-                    .focus
-                    .as_deref()
-                    .map(|s| scrub_text(s, MAX_SELECTOR_BYTES))
-                    .filter(|s| !s.is_empty()),
-                find: obs
-                    .surgical
-                    .find
-                    .iter()
-                    .take(8)
-                    .map(|s| scrub_text(s, MAX_SELECTOR_BYTES))
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-                sections: obs
-                    .surgical
-                    .sections
-                    .iter()
-                    .take(8)
-                    .map(|s| scrub_text(s, MAX_SELECTOR_BYTES))
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-                outline: obs.surgical.outline,
-                offset: obs.surgical.offset,
-            }
-        } else {
-            SurgicalReceipt {
-                outline: obs.surgical.outline,
-                offset: obs.surgical.offset,
-                ..SurgicalReceipt::default()
-            }
+        receipt.request_query_redacted = req.query_redacted;
+        receipt.final_query_redacted = final_san.as_ref().is_some_and(|u| u.query_redacted);
+        receipt.representation_url = repr_san.as_ref().map(|u| u.display.clone());
+        receipt.representation_query_redacted = repr_san.as_ref().is_some_and(|u| u.query_redacted);
+        receipt.url_truncated = req.truncated
+            || final_san.as_ref().is_some_and(|u| u.truncated)
+            || repr_san.as_ref().is_some_and(|u| u.truncated);
+        receipt.url_hmac = compute_url_hmac(ctx.hmac_key, hmac_source);
+        receipt.focus_outcome = obs.focus_outcome.clone();
+        receipt.focus_section = clean_opt(obs.focus_section.as_deref(), 120);
+        receipt.title = clean_opt(obs.title.as_deref(), MAX_TITLE_BYTES);
+        receipt.author = clean_opt(obs.author.as_deref(), MAX_AUTHOR_BYTES);
+        receipt.published_date = clean_opt(obs.published_date.as_deref(), MAX_DATE_BYTES);
+        receipt.acquired_sha256 = obs.acquired_sha256.clone();
+        receipt.projected_text_sha256 = obs.projected_text_sha256.clone();
+        receipt.evidence = obs.evidence.clone();
+        receipt.surgical = SurgicalReceipt {
+            focus: record_queries
+                .then(|| scrub_opt(obs.surgical.focus.as_deref(), MAX_SELECTOR_BYTES))
+                .flatten(),
+            find: if record_queries {
+                scrub_vec(&obs.surgical.find, 8, MAX_SELECTOR_BYTES)
+            } else {
+                Vec::new()
+            },
+            sections: if record_queries {
+                scrub_vec(&obs.surgical.sections, 8, MAX_SELECTOR_BYTES)
+            } else {
+                Vec::new()
+            },
+            outline: obs.surgical.outline,
+            offset: obs.surgical.offset,
         };
-
-        let (headings, omitted_headings) = if record_excerpts {
-            let mut h = Vec::new();
-            let mut omitted = 0usize;
+        if record_excerpts {
             for raw_h in &obs.headings {
                 let clean = sanitize_collapsed_text(raw_h, MAX_HEADING_BYTES);
                 if !clean.is_empty() {
-                    if h.len() < MAX_HEADINGS {
-                        h.push(clean);
+                    if receipt.headings.len() < MAX_HEADINGS {
+                        receipt.headings.push(clean);
                     } else {
-                        omitted = omitted.saturating_add(1);
+                        receipt.omitted_headings = receipt.omitted_headings.saturating_add(1);
                     }
                 }
             }
-            (h, omitted)
-        } else {
-            (Vec::new(), 0)
-        };
-
-        let find_summary = if record_queries && ctx.mode == HistoryMode::Rich {
-            obs.find_summary
+            receipt.headings_partial = obs.headings_partial;
+        }
+        if rich_queries {
+            receipt.find_summary = obs
+                .find_summary
                 .iter()
                 .take(8)
                 .map(|f| FindQuerySummary {
@@ -727,103 +825,32 @@ pub fn build_fetch_record(
                         .as_deref()
                         .map(|c| sanitize_collapsed_text(c, 120)),
                 })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let url_truncated = req.truncated
-            || final_san.as_ref().is_some_and(|u| u.truncated)
-            || repr_san.as_ref().is_some_and(|u| u.truncated);
-        FetchReceipt {
-            request_url: req.display,
-            request_query_redacted: req.query_redacted,
-            final_url: final_san.as_ref().map(|u| u.display.clone()),
-            final_query_redacted: final_san.as_ref().is_some_and(|u| u.query_redacted),
-            representation_url: repr_san.as_ref().map(|u| u.display.clone()),
-            representation_query_redacted: repr_san.as_ref().is_some_and(|u| u.query_redacted),
-            url_truncated,
-            url_hmac,
-            status_code: obs.status_code,
-            content_type: obs
-                .content_type
-                .as_deref()
-                .map(|s| sanitize_collapsed_text(s, 80)),
-            strategy: obs
-                .strategy
-                .as_deref()
-                .map(|s| sanitize_collapsed_text(s, 32)),
-            acquisition_source: obs.custody.acquisition_source,
-            verified_public_egress: obs.custody.verified_public_egress,
-            escalated: obs.escalated,
-            raw: obs.raw,
-            staged: obs.staged,
-            content_outcome: obs.content_outcome.clone(),
-            focus_outcome: obs.focus_outcome.clone(),
-            focus_section: obs
-                .focus_section
-                .as_deref()
-                .map(|s| sanitize_collapsed_text(s, 120)),
-            title: obs
-                .title
-                .as_deref()
-                .map(|s| sanitize_collapsed_text(s, MAX_TITLE_BYTES))
-                .filter(|s| !s.is_empty()),
-            author: obs
-                .author
-                .as_deref()
-                .map(|s| sanitize_collapsed_text(s, MAX_AUTHOR_BYTES))
-                .filter(|s| !s.is_empty()),
-            published_date: obs
-                .published_date
-                .as_deref()
-                .map(|s| sanitize_collapsed_text(s, MAX_DATE_BYTES))
-                .filter(|s| !s.is_empty()),
-            acquired_sha256: obs.acquired_sha256.clone(),
-            projected_text_sha256: obs.projected_text_sha256.clone(),
-            extractor_version: obs.extractor_version.clone(),
-            source_mode: obs.source_mode.clone(),
-            raw_bytes: obs.raw_bytes,
-            output_bytes: obs.output_bytes,
-            truncated: obs.truncated,
-            surgical,
-            headings,
-            omitted_headings,
-            headings_partial: obs.headings_partial && record_excerpts,
-            find_summary,
-            find_checked_scope: if record_queries && ctx.mode == HistoryMode::Rich {
-                obs.find_checked_scope.clone()
-            } else {
-                None
-            },
-            find_complete: if record_queries && ctx.mode == HistoryMode::Rich {
-                obs.find_complete
-            } else {
-                None
-            },
-            error_kind: obs.error_kind.clone(),
-            evidence: obs.evidence.clone(),
+                .collect();
+            receipt.find_checked_scope = obs.find_checked_scope.clone();
+            receipt.find_complete = obs.find_complete;
         }
-    };
+    }
 
     let untrusted = receipt.title.is_some()
         || !receipt.headings.is_empty()
         || receipt.author.is_some()
         || receipt.focus_section.is_some();
 
-    Some(build_record_envelope(
+    Some(finish_record(
         ctx,
-        mint_history_id(ctx.ts_ms),
-        HistoryOp::Fetch,
-        obs.ok,
-        obs.delivery,
-        custody_level,
-        obs.timing_ms,
-        obs.cached,
-        obs.parent_id.clone(),
-        obs.group_id.clone(),
-        obs.batch_index,
-        untrusted,
+        RecordMeta {
+            id: mint_history_id(ctx.ts_ms),
+            op: HistoryOp::Fetch,
+            ok: obs.ok,
+            delivery: obs.delivery,
+            custody: custody_level,
+            timing_ms: obs.timing_ms,
+            cached: obs.cached,
+            parent_id: obs.parent_id.clone(),
+            group_id: obs.group_id.clone(),
+            batch_index: obs.batch_index,
+            untrusted_content: untrusted,
+        },
         HistoryPayload::Fetch(Box::new(receipt)),
     ))
 }
@@ -846,9 +873,7 @@ pub fn build_search_record(
         return None;
     }
 
-    let record_queries = ctx.config.record_queries;
     let record_excerpts = ctx.config.effective_record_excerpts(ctx.mode);
-
     let mut results = Vec::new();
     let mut omitted_results = 0usize;
     let mut omitted_snippets = 0usize;
@@ -862,26 +887,20 @@ pub fn build_search_record(
                 .alternate_urls
                 .iter()
                 .any(|u| url_matches_any_domain(u, excluded))
+            || results.len() >= MAX_SEARCH_RESULTS
         {
             omitted_results = omitted_results.saturating_add(1);
             continue;
         }
-        if results.len() >= MAX_SEARCH_RESULTS {
-            omitted_results = omitted_results.saturating_add(1);
-            continue;
-        }
         let snippet = if record_excerpts && results.len() < MAX_SEARCH_SNIPPETS {
-            res.snippet
-                .as_deref()
-                .map(|s| scrub_text(s, MAX_SNIPPET_BYTES))
-                .filter(|s| !s.is_empty())
+            scrub_opt(res.snippet.as_deref(), MAX_SNIPPET_BYTES)
         } else {
             if res.snippet.as_deref().is_some_and(|s| !s.is_empty()) {
                 omitted_snippets = omitted_snippets.saturating_add(1);
             }
             None
         };
-        let alternate_urls: Vec<String> = res
+        let alternate_urls = res
             .alternate_urls
             .iter()
             .take(4)
@@ -892,26 +911,20 @@ pub fn build_search_record(
             url: san.display,
             query_redacted: san.query_redacted,
             title: sanitize_collapsed_text(&res.title, MAX_TITLE_BYTES),
-            published_date: res
-                .published_date
-                .as_deref()
-                .map(|s| sanitize_collapsed_text(s, MAX_DATE_BYTES))
-                .filter(|s| !s.is_empty()),
+            published_date: clean_opt(res.published_date.as_deref(), MAX_DATE_BYTES),
             snippet,
             extra_snippet_count: res.extra_snippet_count,
             alternate_urls,
         });
     }
 
-    let id = obs
-        .explicit_id
-        .clone()
-        .unwrap_or_else(|| mint_history_id(ctx.ts_ms));
     let untrusted = !results.is_empty();
     let receipt = SearchReceipt {
-        query: record_queries
-            .then(|| scrub_text(&obs.query, MAX_QUERY_BYTES))
-            .filter(|s| !s.is_empty()),
+        query: ctx
+            .config
+            .record_queries
+            .then(|| scrub_opt(Some(&obs.query), MAX_QUERY_BYTES))
+            .flatten(),
         requested_provider: obs.requested_provider.clone(),
         provider: obs.provider.clone(),
         providers_used: obs.providers_used.clone(),
@@ -927,21 +940,19 @@ pub fn build_search_record(
         error_kind: obs.error_kind.clone(),
     };
 
-    Some(build_record_envelope(
-        ctx,
-        id,
+    let mut meta = RecordMeta::simple(
+        ctx.ts_ms,
         HistoryOp::Search,
         obs.ok,
         obs.delivery,
-        CustodyLevel::Full,
         obs.timing_ms,
-        obs.cached,
-        None,
-        None,
-        None,
         untrusted,
-        HistoryPayload::Search(receipt),
-    ))
+    );
+    if let Some(id) = obs.explicit_id.clone() {
+        meta.id = id;
+    }
+    meta.cached = obs.cached;
+    Some(finish_record(ctx, meta, HistoryPayload::Search(receipt)))
 }
 
 /// Builds a redacted, line-budgeted `HistoryRecord` from a crawl observation.
@@ -949,80 +960,39 @@ pub fn build_crawl_record(
     ctx: &RecordBuildContext<'_>,
     obs: &CrawlObservation,
 ) -> Option<HistoryRecord> {
-    if !ctx.mode.is_enabled() {
-        return None;
-    }
-    let seed = sanitize_url(&obs.seed_url)?;
-    if !ctx.config.include_local && url_is_local_or_private(&obs.seed_url) {
-        return None;
-    }
-    let excluded = &ctx.config.exclude_domains;
-    if host_matches_any_domain(&seed.host, excluded)
-        || obs
-            .seed_final_origin
-            .as_deref()
-            .is_some_and(|u| url_matches_any_domain(u, excluded))
-        || obs
-            .alias_hosts
-            .iter()
-            .any(|h| host_matches_any_domain(h, excluded))
-    {
-        return None;
-    }
-
+    let (seed, seed_final_origin) = admit_seed_urls(
+        ctx,
+        &obs.seed_url,
+        obs.seed_final_origin.as_deref(),
+        &obs.alias_hosts,
+    )?;
     let page_cap = if ctx.mode == HistoryMode::Rich {
         MAX_CRAWL_PAGES_RICH
     } else {
         MAX_CRAWL_PAGES_METADATA
     };
-    let mut pages = Vec::new();
-    let mut omitted_pages = 0usize;
-    for page in &obs.pages {
-        let Some(san) = sanitize_url(&page.url) else {
-            omitted_pages = omitted_pages.saturating_add(1);
-            continue;
-        };
-        if host_matches_any_domain(&san.host, excluded)
-            || (!ctx.config.include_local && url_is_local_or_private(&page.url))
-        {
-            omitted_pages = omitted_pages.saturating_add(1);
-            continue;
-        }
-        if pages.len() < page_cap {
-            pages.push(CrawlPageReceipt {
-                url: san.display,
-                query_redacted: san.query_redacted,
-                title: page
-                    .title
-                    .as_deref()
-                    .map(|t| sanitize_collapsed_text(t, MAX_TITLE_BYTES))
-                    .filter(|t| !t.is_empty()),
-                acquired_sha256: page.acquired_sha256.clone(),
-            });
-        } else {
-            omitted_pages = omitted_pages.saturating_add(1);
-        }
-    }
-
+    let (pages, omitted_pages) = sanitize_capped_items(
+        &obs.pages,
+        page_cap,
+        ctx,
+        |p| &p.url,
+        |p, san| CrawlPageReceipt {
+            url: san.display,
+            query_redacted: san.query_redacted,
+            title: clean_opt(p.title.as_deref(), MAX_TITLE_BYTES),
+            acquired_sha256: p.acquired_sha256.clone(),
+        },
+    );
     let untrusted = pages.iter().any(|p| p.title.is_some());
     let receipt = CrawlReceipt {
         seed_url: seed.display,
         seed_query_redacted: seed.query_redacted,
-        seed_final_origin: obs
-            .seed_final_origin
-            .as_deref()
-            .and_then(sanitize_url)
-            .map(|u| u.origin),
+        seed_final_origin,
         focus: ctx
             .config
             .record_queries
-            .then(|| {
-                obs.focus
-                    .as_deref()
-                    .map(|s| scrub_text(s, MAX_SELECTOR_BYTES))
-            })
-            .flatten()
-            .filter(|s| !s.is_empty()),
+            .then(|| scrub_opt(obs.focus.as_deref(), MAX_SELECTOR_BYTES))
+            .flatten(),
         depth: obs.depth,
         max_pages: obs.max_pages,
         pages_attempted: obs.pages_attempted,
@@ -1035,20 +1005,16 @@ pub fn build_crawl_record(
         omitted_pages,
         error_kind: obs.error_kind.clone(),
     };
-
-    Some(build_record_envelope(
+    Some(finish_record(
         ctx,
-        mint_history_id(ctx.ts_ms),
-        HistoryOp::Crawl,
-        obs.ok,
-        obs.delivery,
-        CustodyLevel::Full,
-        obs.timing_ms,
-        false,
-        None,
-        None,
-        None,
-        untrusted,
+        RecordMeta::simple(
+            ctx.ts_ms,
+            HistoryOp::Crawl,
+            obs.ok,
+            obs.delivery,
+            obs.timing_ms,
+            untrusted,
+        ),
         HistoryPayload::Crawl(receipt),
     ))
 }
@@ -1058,70 +1024,30 @@ pub fn build_map_record(
     ctx: &RecordBuildContext<'_>,
     obs: &MapObservation,
 ) -> Option<HistoryRecord> {
-    if !ctx.mode.is_enabled() {
-        return None;
-    }
-    let seed = sanitize_url(&obs.seed_url)?;
-    if !ctx.config.include_local && url_is_local_or_private(&obs.seed_url) {
-        return None;
-    }
-    let excluded = &ctx.config.exclude_domains;
-    if host_matches_any_domain(&seed.host, excluded)
-        || obs
-            .seed_final_origin
-            .as_deref()
-            .is_some_and(|u| url_matches_any_domain(u, excluded))
-        || obs
-            .alias_hosts
-            .iter()
-            .any(|h| host_matches_any_domain(h, excluded))
-    {
-        return None;
-    }
-
+    let (seed, seed_final_origin) = admit_seed_urls(
+        ctx,
+        &obs.seed_url,
+        obs.seed_final_origin.as_deref(),
+        &obs.alias_hosts,
+    )?;
     let url_cap = if ctx.mode == HistoryMode::Rich {
         MAX_MAP_URLS_RICH
     } else {
         MAX_MAP_URLS_METADATA
     };
-    let mut urls = Vec::new();
-    let mut omitted_urls = 0usize;
-    for raw in &obs.urls {
-        let Some(san) = sanitize_url(raw) else {
-            omitted_urls = omitted_urls.saturating_add(1);
-            continue;
-        };
-        if host_matches_any_domain(&san.host, excluded)
-            || (!ctx.config.include_local && url_is_local_or_private(raw))
-        {
-            omitted_urls = omitted_urls.saturating_add(1);
-            continue;
-        }
-        if urls.len() < url_cap {
-            urls.push(san.display);
-        } else {
-            omitted_urls = omitted_urls.saturating_add(1);
-        }
-    }
-
+    let (urls, omitted_urls) =
+        sanitize_capped_items(&obs.urls, url_cap, ctx, String::as_str, |_, san| {
+            san.display
+        });
     let receipt = MapReceipt {
         seed_url: seed.display,
         seed_query_redacted: seed.query_redacted,
-        seed_final_origin: obs
-            .seed_final_origin
-            .as_deref()
-            .and_then(sanitize_url)
-            .map(|u| u.origin),
+        seed_final_origin,
         focus: ctx
             .config
             .record_queries
-            .then(|| {
-                obs.focus
-                    .as_deref()
-                    .map(|s| scrub_text(s, MAX_SELECTOR_BYTES))
-            })
-            .flatten()
-            .filter(|s| !s.is_empty()),
+            .then(|| scrub_opt(obs.focus.as_deref(), MAX_SELECTOR_BYTES))
+            .flatten(),
         from_sitemap: obs.from_sitemap,
         pages_attempted: obs.pages_attempted,
         urls_found: obs.urls_found,
@@ -1130,20 +1056,16 @@ pub fn build_map_record(
         omitted_urls,
         error_kind: obs.error_kind.clone(),
     };
-
-    Some(build_record_envelope(
+    Some(finish_record(
         ctx,
-        mint_history_id(ctx.ts_ms),
-        HistoryOp::Map,
-        obs.ok,
-        obs.delivery,
-        CustodyLevel::Full,
-        obs.timing_ms,
-        false,
-        None,
-        None,
-        None,
-        false,
+        RecordMeta::simple(
+            ctx.ts_ms,
+            HistoryOp::Map,
+            obs.ok,
+            obs.delivery,
+            obs.timing_ms,
+            false,
+        ),
         HistoryPayload::Map(receipt),
     ))
 }
@@ -1153,50 +1075,25 @@ pub fn build_evidence_record(
     ctx: &RecordBuildContext<'_>,
     obs: &EvidenceCaptureObservation,
 ) -> Option<HistoryRecord> {
-    if !ctx.mode.is_enabled() {
-        return None;
-    }
-    let req = sanitize_url(&obs.request_url)?;
-    let final_san = obs.final_url.as_deref().and_then(sanitize_url);
-    if !ctx.config.include_local
-        && (url_is_local_or_private(&obs.request_url)
-            || obs
-                .final_url
-                .as_deref()
-                .is_some_and(url_is_local_or_private)
-            || obs.redirect_urls.iter().any(|u| url_is_local_or_private(u)))
-    {
-        return None;
-    }
-    let excluded = &ctx.config.exclude_domains;
-    if host_matches_any_domain(&req.host, excluded)
-        || final_san
-            .as_ref()
-            .is_some_and(|u| host_matches_any_domain(&u.host, excluded))
-        || obs
-            .redirect_urls
-            .iter()
-            .any(|u| url_matches_any_domain(u, excluded))
-    {
-        return None;
-    }
-
+    let (req, final_san, _) = admit_record_urls(
+        ctx,
+        &obs.request_url,
+        obs.final_url.as_deref(),
+        None,
+        &obs.redirect_urls,
+        &[],
+        &[],
+    )?;
     let hmac_source = obs.final_url.as_deref().unwrap_or(&obs.request_url);
     let url_hmac = compute_url_hmac(ctx.hmac_key, hmac_source);
-    let title = obs
-        .title
-        .as_deref()
-        .map(|s| sanitize_collapsed_text(s, MAX_TITLE_BYTES))
-        .filter(|s| !s.is_empty());
+    let title = clean_opt(obs.title.as_deref(), MAX_TITLE_BYTES);
     let untrusted = title.is_some();
-
-    let url_truncated = req.truncated || final_san.as_ref().is_some_and(|u| u.truncated);
     let receipt = EvidenceReceipt {
         request_url: req.display,
         request_query_redacted: req.query_redacted,
         final_url: final_san.as_ref().map(|u| u.display.clone()),
         final_query_redacted: final_san.as_ref().is_some_and(|u| u.query_redacted),
-        url_truncated,
+        url_truncated: req.truncated || final_san.as_ref().is_some_and(|u| u.truncated),
         url_hmac,
         title,
         acquired_sha256: obs.acquired_sha256.clone(),
@@ -1204,24 +1101,21 @@ pub fn build_evidence_record(
         evidence: obs.evidence.clone(),
         error_kind: obs.error_kind.clone(),
     };
-
-    Some(build_record_envelope(
+    let delivery = if obs.ok {
+        super::model::DeliveryStatus::Returned
+    } else {
+        super::model::DeliveryStatus::Failed
+    };
+    Some(finish_record(
         ctx,
-        mint_history_id(ctx.ts_ms),
-        HistoryOp::Evidence,
-        obs.ok,
-        if obs.ok {
-            super::model::DeliveryStatus::Returned
-        } else {
-            super::model::DeliveryStatus::Failed
-        },
-        CustodyLevel::Full,
-        obs.timing_ms,
-        false,
-        None,
-        None,
-        None,
-        untrusted,
+        RecordMeta::simple(
+            ctx.ts_ms,
+            HistoryOp::Evidence,
+            obs.ok,
+            delivery,
+            obs.timing_ms,
+            untrusted,
+        ),
         HistoryPayload::Evidence(receipt),
     ))
 }
@@ -1269,12 +1163,13 @@ pub fn enforce_line_budget(record: &mut HistoryRecord, max_bytes: usize) {
 fn shed_one_step(payload: &mut HistoryPayload) -> Option<usize> {
     match payload {
         HistoryPayload::Fetch(f) => {
-            if let Some(h) = f.headings.pop() {
-                f.omitted_headings = f.omitted_headings.saturating_add(1);
-                return Some(h.len() + 3);
+            if let Some(saved) =
+                pop_and_count(&mut f.headings, &mut f.omitted_headings, |h| h.len() + 3)
+            {
+                return Some(saved);
             }
             if !f.find_summary.is_empty() {
-                let saved: usize = f.find_summary.iter().map(|s| s.query.len() + 48).sum();
+                let saved = f.find_summary.iter().map(|s| s.query.len() + 48).sum();
                 f.find_summary.clear();
                 return Some(saved);
             }
@@ -1294,121 +1189,112 @@ fn shed_one_step(payload: &mut HistoryPayload) -> Option<usize> {
                 f.surgical.focus = None;
                 return Some(saved);
             }
-            let mut saved = 0usize;
-            if let Some(t) = f.title.as_mut() {
-                saved += truncate_string_utf8(t, 96);
-            }
-            if let Some(a) = f.author.take() {
-                saved += a.len() + 12;
-            }
-            if let Some(s) = f.focus_section.take() {
-                saved += s.len() + 18;
-            }
-            let req_cut = truncate_string_utf8(&mut f.request_url, 256);
-            let fin_cut = f
-                .final_url
-                .as_mut()
-                .map_or(0, |u| truncate_string_utf8(u, 256));
-            let repr_cut = f
-                .representation_url
-                .as_mut()
-                .map_or(0, |u| truncate_string_utf8(u, 256));
-            if req_cut + fin_cut + repr_cut > 0 {
+            let mut saved = truncate_opt(&mut f.title, 96)
+                + f.author.take().map_or(0, |a| a.len() + 12)
+                + f.focus_section.take().map_or(0, |s| s.len() + 18);
+            let url_cut = truncate_string_utf8(&mut f.request_url, 256)
+                + truncate_opt(&mut f.final_url, 256)
+                + truncate_opt(&mut f.representation_url, 256);
+            if url_cut > 0 {
                 f.url_truncated = true;
-                saved += req_cut + fin_cut + repr_cut;
+                saved += url_cut;
             }
             (saved > 0).then_some(saved)
         }
         HistoryPayload::Search(s) => {
-            // 1. Shed snippets and alternate URLs from lowest-ranked results first.
             for res in s.results.iter_mut().rev() {
                 if let Some(snip) = res.snippet.take() {
                     s.omitted_snippets = s.omitted_snippets.saturating_add(1);
                     return Some(snip.len() + 14);
                 }
                 if !res.alternate_urls.is_empty() {
-                    let saved: usize = res.alternate_urls.iter().map(|u| u.len() + 3).sum();
+                    let saved = res.alternate_urls.iter().map(|u| u.len() + 3).sum();
                     res.alternate_urls.clear();
                     return Some(saved);
                 }
             }
-            // 2. Pop trailing search results.
-            if let Some(res) = s.results.pop() {
-                s.omitted_results = s.omitted_results.saturating_add(1);
-                return Some(res.url.len() + res.title.len() + 48);
+            if let Some(saved) = pop_and_count(&mut s.results, &mut s.omitted_results, |r| {
+                r.url.len() + r.title.len() + 48
+            }) {
+                return Some(saved);
             }
-            // 3. Shed attempts / oversized filters / query tail as last resort.
             if let Some(att) = s.attempts.pop() {
                 return Some(att.provider.len() + att.outcome.len() + 48);
             }
-            let mut saved = 0usize;
-            if let Some(site) = s.filters.site.as_mut() {
-                saved += truncate_string_utf8(site, 160);
-            }
-            if let Some(ex) = s.filters.exclude_site.as_mut() {
-                saved += truncate_string_utf8(ex, 160);
-            }
-            if let Some(q) = s.query.as_mut() {
-                saved += truncate_string_utf8(q, 160);
-            }
+            let saved = truncate_opt(&mut s.filters.site, 160)
+                + truncate_opt(&mut s.filters.exclude_site, 160)
+                + truncate_opt(&mut s.query, 160);
             (saved > 0).then_some(saved)
         }
         HistoryPayload::Crawl(c) => {
-            if let Some(page) = c.pages.pop() {
-                c.omitted_pages = c.omitted_pages.saturating_add(1);
-                return Some(page.url.len() + page.title.as_ref().map_or(0, String::len) + 24);
+            if let Some(saved) = pop_and_count(&mut c.pages, &mut c.omitted_pages, |p| {
+                p.url.len() + p.title.as_ref().map_or(0, String::len) + 24
+            }) {
+                return Some(saved);
             }
-            let mut saved = 0usize;
-            if let Some(focus) = c.focus.take() {
-                saved += focus.len() + 10;
-            }
-            saved += truncate_string_utf8(&mut c.seed_url, 256);
+            let saved = c.focus.take().map_or(0, |f| f.len() + 10)
+                + truncate_string_utf8(&mut c.seed_url, 256);
             (saved > 0).then_some(saved)
         }
         HistoryPayload::Map(m) => {
-            if let Some(url) = m.urls.pop() {
-                m.omitted_urls = m.omitted_urls.saturating_add(1);
-                return Some(url.len() + 3);
+            if let Some(saved) = pop_and_count(&mut m.urls, &mut m.omitted_urls, |u| u.len() + 3) {
+                return Some(saved);
             }
-            let mut saved = 0usize;
-            if let Some(focus) = m.focus.take() {
-                saved += focus.len() + 10;
-            }
-            saved += truncate_string_utf8(&mut m.seed_url, 256);
+            let saved = m.focus.take().map_or(0, |f| f.len() + 10)
+                + truncate_string_utf8(&mut m.seed_url, 256);
             (saved > 0).then_some(saved)
         }
         HistoryPayload::Evidence(e) => {
-            let mut saved = 0usize;
-            if let Some(t) = e.title.as_mut() {
-                saved += truncate_string_utf8(t, 96);
-            }
-            let req_cut = truncate_string_utf8(&mut e.request_url, 256);
-            let fin_cut = e
-                .final_url
-                .as_mut()
-                .map_or(0, |u| truncate_string_utf8(u, 256));
-            if req_cut + fin_cut > 0 {
+            let mut saved = truncate_opt(&mut e.title, 96);
+            let url_cut =
+                truncate_string_utf8(&mut e.request_url, 256) + truncate_opt(&mut e.final_url, 256);
+            if url_cut > 0 {
                 e.url_truncated = true;
-                saved += req_cut + fin_cut;
+                saved += url_cut;
             }
             (saved > 0).then_some(saved)
         }
     }
 }
 
+fn truncate_opt(field: &mut Option<String>, max_bytes: usize) -> usize {
+    field
+        .as_mut()
+        .map_or(0, |s| truncate_string_utf8(s, max_bytes))
+}
+
+fn pop_and_count<T>(
+    items: &mut Vec<T>,
+    omitted: &mut usize,
+    cost: impl FnOnce(T) -> usize,
+) -> Option<usize> {
+    let item = items.pop()?;
+    *omitted = omitted.saturating_add(1);
+    Some(cost(item))
+}
+
+fn retain_domain_free<T>(
+    items: &mut Vec<T>,
+    omitted: &mut usize,
+    drop_if: impl Fn(&T) -> bool,
+) -> usize {
+    let before = items.len();
+    items.retain(|item| !drop_if(item));
+    let removed = before.saturating_sub(items.len());
+    if removed > 0 {
+        *omitted = omitted.saturating_add(removed);
+    }
+    removed
+}
+
 /// Checks whether a persisted record's primary/seed/redirect URL matches `domain`.
 pub fn record_primary_matches_domain(record: &HistoryRecord, domain: &str) -> bool {
-    let matches_url = |u: &str| {
-        Url::parse(u)
-            .ok()
-            .and_then(|p| p.host_str().map(|h| host_matches_domain(h, domain)))
-            .unwrap_or(false)
-    };
+    let hit = |u: &str| url_matches_domain(u, domain);
     match &record.payload {
         HistoryPayload::Fetch(f) => {
-            matches_url(&f.request_url)
-                || f.final_url.as_deref().is_some_and(matches_url)
-                || f.representation_url.as_deref().is_some_and(matches_url)
+            hit(&f.request_url)
+                || f.final_url.as_deref().is_some_and(hit)
+                || f.representation_url.as_deref().is_some_and(hit)
         }
         HistoryPayload::Search(s) => search_constraints_match_excluded(
             s.query.as_deref(),
@@ -1417,13 +1303,13 @@ pub fn record_primary_matches_domain(record: &HistoryRecord, domain: &str) -> bo
             &[domain.to_string()],
         ),
         HistoryPayload::Crawl(c) => {
-            matches_url(&c.seed_url) || c.seed_final_origin.as_deref().is_some_and(matches_url)
+            hit(&c.seed_url) || c.seed_final_origin.as_deref().is_some_and(hit)
         }
         HistoryPayload::Map(m) => {
-            matches_url(&m.seed_url) || m.seed_final_origin.as_deref().is_some_and(matches_url)
+            hit(&m.seed_url) || m.seed_final_origin.as_deref().is_some_and(hit)
         }
         HistoryPayload::Evidence(e) => {
-            matches_url(&e.request_url) || e.final_url.as_deref().is_some_and(matches_url)
+            hit(&e.request_url) || e.final_url.as_deref().is_some_and(hit)
         }
     }
 }
@@ -1431,42 +1317,17 @@ pub fn record_primary_matches_domain(record: &HistoryRecord, domain: &str) -> bo
 /// Removes nested entries referencing `domain` inside a mixed record (search results, crawl
 /// pages, map URLs), returning the count of removed nested entries.
 pub fn scrub_nested_domain_entries(record: &mut HistoryRecord, domain: &str) -> usize {
-    let matches_url = |u: &str| {
-        Url::parse(u)
-            .ok()
-            .and_then(|p| p.host_str().map(|h| host_matches_domain(h, domain)))
-            .unwrap_or(false)
-    };
+    let hit = |u: &str| url_matches_domain(u, domain);
     match &mut record.payload {
         HistoryPayload::Search(s) => {
-            let before = s.results.len();
-            s.results.retain(|res| {
-                !matches_url(&res.url) && !res.alternate_urls.iter().any(|u| matches_url(u))
-            });
-            let removed = before.saturating_sub(s.results.len());
-            if removed > 0 {
-                s.omitted_results = s.omitted_results.saturating_add(removed);
-            }
-            removed
+            retain_domain_free(&mut s.results, &mut s.omitted_results, |res| {
+                hit(&res.url) || res.alternate_urls.iter().any(|u| hit(u))
+            })
         }
         HistoryPayload::Crawl(c) => {
-            let before = c.pages.len();
-            c.pages.retain(|p| !matches_url(&p.url));
-            let removed = before.saturating_sub(c.pages.len());
-            if removed > 0 {
-                c.omitted_pages = c.omitted_pages.saturating_add(removed);
-            }
-            removed
+            retain_domain_free(&mut c.pages, &mut c.omitted_pages, |p| hit(&p.url))
         }
-        HistoryPayload::Map(m) => {
-            let before = m.urls.len();
-            m.urls.retain(|u| !matches_url(u));
-            let removed = before.saturating_sub(m.urls.len());
-            if removed > 0 {
-                m.omitted_urls = m.omitted_urls.saturating_add(removed);
-            }
-            removed
-        }
+        HistoryPayload::Map(m) => retain_domain_free(&mut m.urls, &mut m.omitted_urls, |u| hit(u)),
         HistoryPayload::Fetch(_) | HistoryPayload::Evidence(_) => 0,
     }
 }
