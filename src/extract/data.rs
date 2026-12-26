@@ -36,14 +36,6 @@ impl DataFormat {
             Self::Tsv => "TSV",
         }
     }
-
-    fn fence_lang(self) -> &'static str {
-        match self {
-            Self::Json | Self::Ndjson => "json",
-            Self::Csv => "csv",
-            Self::Tsv => "tsv",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,44 +48,30 @@ pub enum DataWarningKind {
 
 impl DataWarningKind {
     pub fn message(self, format: DataFormat) -> String {
+        let lbl = format.label();
         match self {
-            Self::MalformedFallback => format!(
-                "malformed {} payload; returning bounded raw excerpt",
-                format.label()
-            ),
-            Self::PartialMalformedSkipped => format!(
-                "some {} records were malformed and skipped",
-                format.label()
-            ),
-            Self::OutputTruncated => format!(
-                "{} projection truncated to bounded output limits",
-                format.label()
-            ),
-            Self::InputTooLarge => format!(
-                "{} payload exceeded {} byte structured extraction limit; returning bounded projection",
-                format.label(),
-                MAX_DATA_EXTRACT_BYTES
-            ),
+            Self::MalformedFallback => format!("malformed {lbl} payload; returning bounded raw excerpt"),
+            Self::PartialMalformedSkipped => format!("some {lbl} records were malformed and skipped"),
+            Self::OutputTruncated => format!("{lbl} projection truncated to bounded output limits"),
+            Self::InputTooLarge => format!("{lbl} payload exceeded {MAX_DATA_EXTRACT_BYTES} byte structured extraction limit; returning bounded projection"),
         }
     }
 }
 
 /// Detect structured data MIME types (called strictly after HTML, PDF, and syndication feed checks).
 pub fn detect_data_format(mime: Option<&str>) -> Option<DataFormat> {
-    let m = mime?;
-    match m {
+    match mime? {
         "application/json" | "text/json" => Some(DataFormat::Json),
         "application/x-ndjson" | "application/ndjson" | "application/jsonl" => {
             Some(DataFormat::Ndjson)
         }
         "text/csv" => Some(DataFormat::Csv),
         "text/tab-separated-values" => Some(DataFormat::Tsv),
-        other if other.starts_with("application/") && other.ends_with("+json") => {
-            if other == "application/feed+json" {
-                None
-            } else {
-                Some(DataFormat::Json)
-            }
+        m if m.starts_with("application/")
+            && m.ends_with("+json")
+            && m != "application/feed+json" =>
+        {
+            Some(DataFormat::Json)
         }
         _ => None,
     }
@@ -116,7 +94,6 @@ impl BoundedWriter {
     fn new(limit: usize) -> Self {
         Self::new_with_outline(limit, false)
     }
-
     fn new_with_outline(limit: usize, track_outline: bool) -> Self {
         Self {
             buf: String::new(),
@@ -127,91 +104,65 @@ impl BoundedWriter {
             outline_notes: HashMap::new(),
         }
     }
-
-    fn record_outline_note(&mut self, offset: usize, note: String) {
-        if self.track_outline && !note.is_empty() {
-            self.outline_notes.insert(offset, note);
-        }
-    }
-
     fn insert_str_shifting_notes(&mut self, pos: usize, text: &str) {
         self.buf.insert_str(pos, text);
         if self.track_outline && !self.outline_notes.is_empty() && !text.is_empty() {
-            let delta = text.len();
-            let shifted = self
+            let d = text.len();
+            self.outline_notes = self
                 .outline_notes
                 .drain()
-                .map(|(k, v)| (if k >= pos { k + delta } else { k }, v))
+                .map(|(k, v)| (k + if k >= pos { d } else { 0 }, v))
                 .collect();
-            self.outline_notes = shifted;
         }
     }
-
+    fn new_for(options: &ExtractOptions) -> Self {
+        Self::new_with_outline(
+            MAX_DATA_OUTPUT_BYTES,
+            options.outline && options.format == OutputFormat::Markdown,
+        )
+    }
     fn push_noted_heading(&mut self, line: &str, note: Option<String>) {
         let offset = self.buf.len();
         if self.push_line(line) {
-            if let Some(note) = note {
-                self.record_outline_note(offset, note);
+            if let Some(note) = note.filter(|n| self.track_outline && !n.is_empty()) {
+                self.outline_notes.insert(offset, note);
             }
         }
+        self.push_line("");
     }
-
     pub(super) fn mark_truncated(&mut self) {
         self.truncated = true;
         self.omission_count += 1;
     }
-
     fn mark_structural_truncation(&mut self) {
-        self.record_structural_omissions(1);
+        self.omission_count += 1;
     }
-
     pub(super) fn record_structural_omissions(&mut self, count: usize) {
         self.omission_count += count;
     }
-
     pub(super) fn omission_count(&self) -> usize {
         self.omission_count
     }
-
     pub(super) fn is_truncated(&self) -> bool {
         self.omission_count > 0
     }
-
     pub(super) fn len(&self) -> usize {
         self.buf.len()
     }
-
     pub(super) fn section_range_since(&self, start: usize) -> std::ops::Range<usize> {
-        let section = &self.buf[start..];
-        let leading = section.len() - section.trim_start().len();
-        let origin = self.buf.len() - self.buf.trim_start().len();
-        let start = (start + leading).saturating_sub(origin);
-        start..start + section.trim().len()
+        let s = &self.buf[start..];
+        let a = (start + s.len() - s.trim_start().len())
+            .saturating_sub(self.buf.len() - self.buf.trim_start().len());
+        a..a + s.trim().len()
     }
-
     pub(super) fn is_full(&self) -> bool {
         self.truncated || self.buf.len() >= self.limit
     }
-
-    fn remaining(&self) -> usize {
-        if self.truncated {
-            0
-        } else {
-            self.limit.saturating_sub(self.buf.len())
-        }
-    }
-
-    /// Check whether the writer is full right before emitting a remaining item;
-    /// if so, record structural truncation so exact-budget exhaustion never hides omissions.
     fn check_full_before_item(&mut self) -> bool {
-        if self.is_full() {
-            self.mark_structural_truncation();
-            true
-        } else {
-            false
-        }
+        let full = self.is_full();
+        self.omission_count += usize::from(full);
+        full
     }
-
     fn push_str(&mut self, s: &str) -> bool {
         if self.truncated {
             if !s.is_empty() {
@@ -222,15 +173,12 @@ impl BoundedWriter {
         let rem = self.limit.saturating_sub(self.buf.len());
         if s.len() <= rem {
             self.buf.push_str(s);
-            true
-        } else {
-            let cut = floor_char_boundary(s, rem);
-            self.buf.push_str(&s[..cut]);
-            self.mark_truncated();
-            false
+            return true;
         }
+        self.buf.push_str(&s[..floor_char_boundary(s, rem)]);
+        self.mark_truncated();
+        false
     }
-
     pub(super) fn push_complete_line(&mut self, line: &str) {
         if line.len() >= self.limit.saturating_sub(self.buf.len()) {
             self.mark_truncated();
@@ -238,7 +186,6 @@ impl BoundedWriter {
             self.push_line(line);
         }
     }
-
     pub(super) fn push_complete(&mut self, prefix: &str, line: &str) {
         if self.truncated || prefix.len() + line.len() > self.limit.saturating_sub(self.buf.len()) {
             self.mark_truncated();
@@ -247,59 +194,44 @@ impl BoundedWriter {
             self.buf.push_str(line);
         }
     }
-
     fn push_line(&mut self, s: &str) -> bool {
         self.push_str(s) && self.push_str("\n")
     }
-
+    fn record_escape(&mut self, (cell, trunc): (String, bool)) -> String {
+        self.omission_count += usize::from(trunc);
+        cell
+    }
     pub(super) fn escape_md_cell(&mut self, raw: &str, max_chars: usize) -> String {
-        let (cell, trunc) = escape_md_cell(raw, max_chars);
-        if trunc {
-            self.mark_structural_truncation();
-        }
-        cell
+        self.record_escape(escape_md_cell(raw, max_chars))
     }
-
-    fn escape_md_heading(&mut self, raw: &str, max_chars: usize) -> String {
-        let (cell, trunc) = escape_md_cell(raw, max_chars);
-        if trunc {
-            self.mark_structural_truncation();
-        }
-        let trimmed = cell
-            .strip_prefix("\\#")
-            .map_or(cell.as_str(), |rest| rest.trim_start_matches('#'))
-            .trim();
-        if trimmed.is_empty() {
-            "field".to_string()
-        } else {
-            trimmed.to_string()
-        }
-    }
-
     pub(super) fn escape_text_cell(&mut self, raw: &str, max_chars: usize) -> String {
-        let (cell, trunc) = escape_text_cell(raw, max_chars);
-        if trunc {
-            self.mark_structural_truncation();
-        }
-        cell
+        self.record_escape(escape_text_cell(raw, max_chars))
     }
-
+    fn escape_cell(&mut self, raw: &str, max_chars: usize, is_md: bool) -> String {
+        self.record_escape(escape_cell_inner(raw, max_chars, is_md))
+    }
+    fn escape_md_heading(&mut self, raw: &str, max_chars: usize) -> String {
+        let cell = self.escape_md_cell(raw, max_chars);
+        let t = cell
+            .strip_prefix("\\#")
+            .map_or(cell.as_str(), |r| r.trim_start_matches('#'))
+            .trim();
+        if t.is_empty() { "field" } else { t }.to_owned()
+    }
     fn push_kv(&mut self, is_md: bool, key: &str, val: &str) {
-        if is_md {
-            self.push_line(&format!("- **{key}**: {val}"));
+        self.push_line(&if is_md {
+            format!("- **{key}**: {val}")
         } else {
-            self.push_line(&format!("{key}: {val}"));
-        }
+            format!("{key}: {val}")
+        });
     }
-
     fn push_note(&mut self, is_md: bool, text: &str) {
-        if is_md {
-            self.push_line(&format!("_{text}._"));
+        self.push_line(&if is_md {
+            format!("_{text}._")
         } else {
-            self.push_line(&format!("[{text}]"));
-        }
+            format!("[{text}]")
+        });
     }
-
     fn push_key_heading_noted(
         &mut self,
         hashes: &str,
@@ -310,34 +242,80 @@ impl BoundedWriter {
         if is_md {
             let h = self.escape_md_heading(key, 128);
             self.push_noted_heading(&format!("{hashes} {h}"), note);
-            self.push_line("");
         } else {
             let k = self.escape_text_cell(key, 128);
             self.push_line(&format!("[{k}]"));
         }
     }
-
+    fn push_escaped_kv(&mut self, is_md: bool, k: &str, v: &str) -> bool {
+        if self.check_full_before_item() {
+            return false;
+        }
+        let ek = self.escape_cell(k, MAX_DATA_CELL_CHARS, is_md);
+        let ev = self.escape_cell(v, MAX_DATA_CELL_CHARS, is_md);
+        self.push_kv(is_md, &ek, &ev);
+        true
+    }
+    fn push_overflow_note(&mut self, is_md: bool, total: usize, unit: &str, blank_md: bool) {
+        if total > MAX_DATA_TABLE_ROWS && !self.is_full() {
+            if is_md && blank_md {
+                self.push_line("");
+            }
+            self.push_note(
+                is_md,
+                &format!("Showing {MAX_DATA_TABLE_ROWS} of {total} {unit}"),
+            );
+        }
+    }
     fn push_summary_header_noted(&mut self, is_md: bool, entries: &[String], note: Option<String>) {
         if is_md {
             self.push_noted_heading("## Summary", note);
-            self.push_line("");
-            for entry in entries {
-                self.push_line(&format!("- {entry}"));
-            }
         } else {
             self.push_line("[Summary]");
-            for entry in entries {
-                self.push_line(entry);
-            }
+        }
+        let b = if is_md { "- " } else { "" };
+        for e in entries {
+            self.push_line(&format!("{b}{e}"));
         }
     }
-
-    fn escape_cell(&mut self, raw: &str, max_chars: usize, is_md: bool) -> String {
-        if is_md {
-            self.escape_md_cell(raw, max_chars)
-        } else {
-            self.escape_text_cell(raw, max_chars)
+    fn write_focus_pair(
+        &mut self,
+        is_md: bool,
+        budget: usize,
+        label: &str,
+        key_hit: Option<&str>,
+        text: &str,
+        hit: &str,
+    ) -> bool {
+        let mut lab = self.escape_cell(label, key_hit.map_or(128, |_| MAX_DATA_CELL_CHARS), is_md);
+        let val = self.escape_cell(text, MAX_DATA_CELL_CHARS, is_md);
+        let show_sep = key_hit.is_some() || !lab.is_empty();
+        if self.len() + val.len() + if show_sep { lab.len() + 2 } else { 0 } <= budget {
+            if show_sep {
+                lab.push_str(": ");
+            }
+            lab.push_str(&val);
+            return self.push_line(&lab);
         }
+        if !self.buf.is_empty() {
+            return false;
+        }
+        let line = match key_hit {
+            Some(_) if lab.len() <= budget => lab,
+            Some(raw) => self.escape_cell(raw, MAX_DATA_CELL_CHARS, is_md),
+            None => {
+                let h = self.escape_cell(hit, MAX_DATA_CELL_CHARS, is_md);
+                if !lab.is_empty() && lab.len() + 2 + h.len() <= budget {
+                    format!("{lab}: {h}")
+                } else {
+                    h
+                }
+            }
+        };
+        self.push_line(&line)
+    }
+    fn escape_col(&mut self, path: DistilledPath<'_>, is_md: bool, max_chars: usize) -> String {
+        self.escape_cell(path.to_bounded_cow(max_chars).as_ref(), max_chars, is_md)
     }
 }
 
@@ -358,68 +336,64 @@ fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
+fn adj_visible(s: &str, pos: usize, rev: bool) -> Option<char> {
+    if rev {
+        s[..pos]
+            .chars()
+            .rev()
+            .find(|&c| !super::is_concealed_unicode(c))
+    } else {
+        s[pos..].chars().find(|&c| !super::is_concealed_unicode(c))
+    }
+}
+
 fn escape_md_emphasis_in_cell(s: &str) -> Cow<'_, str> {
     if !s.contains(['*', '_']) {
         return Cow::Borrowed(s);
     }
     let bytes = s.as_bytes();
-    let mut out: Option<String> = None;
-    let mut last = 0usize;
-    let mut saw_star_open = false;
-    let mut i = 0usize;
+    let (mut out, mut last, mut i, mut saw_star_open) = (None::<String>, 0usize, 0usize, false);
+    let mut emit = |start: usize, end: usize, rep: &str, count: usize| {
+        let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 4));
+        buf.push_str(&s[last..start]);
+        for _ in 0..count {
+            buf.push_str(rep);
+        }
+        last = end;
+    };
     while i < bytes.len() {
+        let start = i;
         match bytes[i] {
             b'*' => {
-                let start = i;
                 while i < bytes.len() && bytes[i] == b'*' {
                     i += 1;
                 }
-                let prev = s[..start]
-                    .chars()
-                    .rev()
-                    .find(|&c| !super::is_concealed_unicode(c));
-                let next = s[i..].chars().find(|&c| !super::is_concealed_unicode(c));
-                let prev_ws = prev.is_none_or(char::is_whitespace);
-                let next_ws = next.is_none_or(char::is_whitespace);
-                let prev_punct = prev.is_some_and(super::focus::is_md_emphasis_punct);
-                let next_punct = next.is_some_and(super::focus::is_md_emphasis_punct);
-                let left_flanking = !next_ws && (!next_punct || prev_ws || prev_punct);
-                let right_flanking = !prev_ws && (!prev_punct || next_ws || next_punct);
-                if left_flanking {
-                    saw_star_open = true;
-                }
-                if left_flanking || (right_flanking && saw_star_open) {
-                    let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 4));
-                    buf.push_str(&s[last..start]);
-                    for _ in start..i {
-                        buf.push_str("\\*");
-                    }
-                    last = i;
+                let (prev, next) = (adj_visible(s, start, true), adj_visible(s, i, false));
+                let (prev_ws, next_ws) = (
+                    prev.is_none_or(char::is_whitespace),
+                    next.is_none_or(char::is_whitespace),
+                );
+                let (prev_p, next_p) = (
+                    prev.is_some_and(super::focus::is_md_emphasis_punct),
+                    next.is_some_and(super::focus::is_md_emphasis_punct),
+                );
+                let left = !next_ws && (!next_p || prev_ws || prev_p);
+                let right = !prev_ws && (!prev_p || next_ws || next_p);
+                saw_star_open |= left;
+                if left || (right && saw_star_open) {
+                    emit(start, i, "\\*", i - start);
                 }
             }
             b'_' => {
-                let start = i;
-                let prev = s[..start]
-                    .chars()
-                    .rev()
-                    .find(|&c| !super::is_concealed_unicode(c));
-                let next = s[start + 1..]
-                    .chars()
-                    .find(|&c| !super::is_concealed_unicode(c));
                 i += 1;
-                if !(prev.is_some_and(char::is_alphanumeric)
-                    && next.is_some_and(char::is_alphanumeric))
+                if !(adj_visible(s, start, true).is_some_and(char::is_alphanumeric)
+                    && adj_visible(s, i, false).is_some_and(char::is_alphanumeric))
                 {
-                    let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 4));
-                    buf.push_str(&s[last..start]);
-                    buf.push_str("\\_");
-                    last = i;
+                    emit(start, i, "\\_", 1);
                 }
             }
-            _ => {
-                // `b'*'` and `b'_'` are ASCII and never occur inside multi-byte UTF-8 sequences.
-                i += 1;
-            }
+            // `b'*'` and `b'_'` are ASCII and never occur inside multi-byte UTF-8 sequences.
+            _ => i += 1,
         }
     }
     match out {
@@ -447,9 +421,7 @@ fn escape_cell_inner(raw: &str, max_chars: usize, is_md: bool) -> (String, bool)
     );
     let raw = raw.as_ref();
     let mut cleaned = String::with_capacity(raw.len().min(max_chars + if is_md { 16 } else { 8 }));
-    let mut count = 0usize;
-    let mut last_space = false;
-    let mut truncated = false;
+    let (mut count, mut last_space, mut truncated) = (0usize, false, false);
     let mut chars = raw.chars();
     while let Some(ch) = chars.next() {
         if count >= max_chars {
@@ -459,8 +431,7 @@ fn escape_cell_inner(raw: &str, max_chars: usize, is_md: bool) -> (String, bool)
             }
             break;
         }
-        let is_ws_ctrl = matches!(ch, '\n' | '\r' | '\t') || ch.is_control();
-        if is_ws_ctrl || (is_md && ch == ' ') {
+        if matches!(ch, '\n' | '\r' | '\t') || ch.is_control() || (is_md && ch == ' ') {
             if !cleaned.is_empty() && !last_space {
                 cleaned.push(' ');
                 count += 1;
@@ -481,45 +452,34 @@ fn escape_cell_inner(raw: &str, max_chars: usize, is_md: bool) -> (String, bool)
         }
         count += 1;
     }
-    cleaned.truncate(cleaned.trim_end().len());
-    let lead = cleaned.len() - cleaned.trim_start().len();
-    if lead > 0 {
-        cleaned.drain(..lead);
+    let trimmed = cleaned.trim();
+    if trimmed.len() != cleaned.len() {
+        cleaned = trimmed.to_owned();
     }
     if !is_md {
         return (cleaned, truncated);
     }
-    let escaped_html = escape_html_tags_in_md_cell(&cleaned);
-    let escaped_links = super::escape_md_link_brackets(escaped_html.as_ref());
-    let escaped_emph = escape_md_emphasis_in_cell(escaped_links.as_ref());
-    let mut result = match escaped_emph {
-        Cow::Owned(s) => s,
-        Cow::Borrowed(_) => match escaped_links {
-            Cow::Owned(s) => s,
-            Cow::Borrowed(_) => match escaped_html {
-                Cow::Owned(s) => s,
-                Cow::Borrowed(_) => cleaned,
-            },
-        },
-    };
+    let mut s = Cow::Borrowed(cleaned.as_str());
+    for f in [
+        escape_html_tags_in_md_cell as fn(&str) -> Cow<'_, str>,
+        super::escape_md_link_brackets,
+        escape_md_emphasis_in_cell,
+    ] {
+        if let Cow::Owned(next) = f(&s) {
+            s = Cow::Owned(next);
+        }
+    }
+    let mut result = s.into_owned();
     if let Some((first_vis, first_ch)) = result
         .char_indices()
         .find(|&(_, c)| !super::is_concealed_unicode(c))
     {
-        let is_ref_def = first_ch == '[' && {
-            let tail = &result[first_vis..];
-            let candidate: Cow<'_, str> = if tail.chars().any(super::is_concealed_unicode) {
-                Cow::Owned(
-                    tail.chars()
-                        .filter(|&c| !super::is_concealed_unicode(c))
-                        .collect(),
-                )
-            } else {
-                Cow::Borrowed(tail)
-            };
-            super::cmark::is_non_bare_ref_def(candidate.as_ref())
-        };
-        if first_ch == '#' || is_ref_def {
+        if first_ch == '#'
+            || (first_ch == '['
+                && super::cmark::is_non_bare_ref_def(
+                    super::strip_concealed_unicode_cow(&result[first_vis..]).as_ref(),
+                ))
+        {
             result.insert(first_vis, '\\');
         }
     }
@@ -536,25 +496,18 @@ fn escape_text_cell(raw: &str, max_chars: usize) -> (String, bool) {
 
 fn escape_html_bounded(raw: &str, budget: usize) -> (String, bool) {
     let mut out = String::with_capacity(raw.len().min(budget));
+    let mut tmp = [0u8; 4];
     for ch in raw.chars() {
-        let escaped: &str = match ch {
+        let s = match ch {
             '&' => "&amp;",
             '<' => "&lt;",
             '>' => "&gt;",
-            _ => {
-                let mut tmp = [0u8; 4];
-                let s = ch.encode_utf8(&mut tmp);
-                if out.len().saturating_add(s.len()) > budget {
-                    return (out, true);
-                }
-                out.push_str(s);
-                continue;
-            }
+            _ => ch.encode_utf8(&mut tmp),
         };
-        if out.len().saturating_add(escaped.len()) > budget {
+        if out.len().saturating_add(s.len()) > budget {
             return (out, true);
         }
-        out.push_str(escaped);
+        out.push_str(s);
     }
     (out, false)
 }
@@ -630,21 +583,17 @@ impl<'de> serde::de::Visitor<'de> for StreamingArrayPretty<'_> {
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         use serde::de::Error as _;
-        let Some(first) = seq.next_element::<&'de serde_json::value::RawValue>()? else {
-            return self.w.write_all(b"[]").map_err(A::Error::custom);
-        };
-        self.w.write_all(b"[\n").map_err(A::Error::custom)?;
-        let mut next = Some(first);
         let mut idx = 0usize;
-        while let Some(elem) = next {
-            if idx > 0 {
-                self.w.write_all(b",\n").map_err(A::Error::custom)?;
-            }
+        while let Some(elem) = seq.next_element::<&'de serde_json::value::RawValue>()? {
+            let sep = if idx == 0 { "[\n" } else { ",\n" };
+            self.w.write_all(sep.as_bytes()).map_err(A::Error::custom)?;
             write_json_indent(self.w, self.depth + 1).map_err(A::Error::custom)?;
             pretty_raw_json(elem.get(), self.w, self.depth + 1, self.budget)
                 .map_err(A::Error::custom)?;
             idx += 1;
-            next = seq.next_element::<&'de serde_json::value::RawValue>()?;
+        }
+        if idx == 0 {
+            return self.w.write_all(b"[]").map_err(A::Error::custom);
         }
         self.w.write_all(b"\n").map_err(A::Error::custom)?;
         write_json_indent(self.w, self.depth).map_err(A::Error::custom)?;
@@ -658,6 +607,10 @@ const MAX_RAW_JSON_DEPTH: usize = 128;
 // arrays stream element-by-element, objects emit canonical sorted keys, and raw numeric
 // tokens (`1.2300`, `2.3599e1`, `-0`) stay verbatim. Bounding `&RawValue` re-scanning by
 // `budget` keeps pathological deep nesting strictly O(N).
+fn write_json_bytes(w: &mut BoundedIoWriter, data: &[u8]) -> serde_json::Result<()> {
+    w.write_all(data).map_err(serde_json::Error::io)
+}
+
 fn pretty_raw_json(
     raw: &str,
     w: &mut BoundedIoWriter,
@@ -685,27 +638,25 @@ fn pretty_raw_json(
             let map: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
                 serde_json::from_str(s)?;
             if map.is_empty() {
-                return w.write_all(b"{}").map_err(serde_json::Error::io);
+                return write_json_bytes(w, b"{}");
             }
-            w.write_all(b"{\n").map_err(serde_json::Error::io)?;
+            write_json_bytes(w, b"{\n")?;
             for (idx, (k, v)) in map.iter().enumerate() {
                 if idx > 0 {
-                    w.write_all(b",\n").map_err(serde_json::Error::io)?;
+                    write_json_bytes(w, b",\n")?;
                 }
                 write_json_indent(w, depth + 1).map_err(serde_json::Error::io)?;
-                w.write_all(serde_json::to_string(k)?.as_bytes())
-                    .map_err(serde_json::Error::io)?;
-                w.write_all(b": ").map_err(serde_json::Error::io)?;
+                write_json_bytes(w, serde_json::to_string(k)?.as_bytes())?;
+                write_json_bytes(w, b": ")?;
                 pretty_raw_json(v.get(), w, depth + 1, budget)?;
             }
-            w.write_all(b"\n").map_err(serde_json::Error::io)?;
+            write_json_bytes(w, b"\n")?;
             write_json_indent(w, depth).map_err(serde_json::Error::io)?;
-            w.write_all(b"}").map_err(serde_json::Error::io)
+            write_json_bytes(w, b"}")
         }
         Some(b'"') if s.as_bytes().contains(&b'\\') => {
             let decoded: String = serde_json::from_str(s)?;
-            w.write_all(serde_json::to_string(&decoded)?.as_bytes())
-                .map_err(serde_json::Error::io)
+            write_json_bytes(w, serde_json::to_string(&decoded)?.as_bytes())
         }
         Some(b'[' | b'{') => {
             // Budget exhausted: validate RFC 8259 syntax, lone surrogates, and cumulative depth
@@ -716,9 +667,9 @@ fn pretty_raw_json(
                 &mut de,
             )?;
             de.end()?;
-            w.write_all(s.as_bytes()).map_err(serde_json::Error::io)
+            write_json_bytes(w, s.as_bytes())
         }
-        _ => w.write_all(s.as_bytes()).map_err(serde_json::Error::io),
+        _ => write_json_bytes(w, s.as_bytes()),
     }
 }
 
@@ -726,43 +677,32 @@ struct DepthCheckSeed(usize);
 
 impl<'de> serde::de::DeserializeSeed<'de> for DepthCheckSeed {
     type Value = ();
-
     fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
         de.deserialize_any(self)
     }
 }
 
+macro_rules! ok_visit {
+    ($($name:ident($ty:ty)),* $(,)?) => {
+        $(fn $name<E>(self, _: $ty) -> Result<(), E> { Ok(()) })*
+    };
+}
+
 impl<'de> serde::de::Visitor<'de> for DepthCheckSeed {
     type Value = ();
-
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a valid JSON value within nesting depth limit")
     }
-
-    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_str<E>(self, _: &str) -> Result<(), E> {
-        Ok(())
-    }
-
+    ok_visit!(
+        visit_bool(bool),
+        visit_i64(i64),
+        visit_u64(u64),
+        visit_f64(f64),
+        visit_str(&str),
+    );
     fn visit_unit<E>(self) -> Result<(), E> {
         Ok(())
     }
-
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         use serde::de::Error as _;
         if self.0 == 0 {
@@ -771,7 +711,6 @@ impl<'de> serde::de::Visitor<'de> for DepthCheckSeed {
         while seq.next_element_seed(DepthCheckSeed(self.0 - 1))?.is_some() {}
         Ok(())
     }
-
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         use serde::de::Error as _;
         if self.0 == 0 {
@@ -782,21 +721,6 @@ impl<'de> serde::de::Visitor<'de> for DepthCheckSeed {
         }
         Ok(())
     }
-}
-
-fn pretty_json_bounded(raw: &str, max_bytes: usize) -> Option<(String, bool)> {
-    let mut w = BoundedIoWriter::new(max_bytes);
-    let mut budget = raw.len().saturating_mul(16).max(65_536);
-    if pretty_raw_json(raw, &mut w, 0, &mut budget).is_err() && !w.truncated {
-        return None;
-    }
-    let mut bytes = w.buf;
-    // Trim any incomplete trailing UTF-8 sequence created at the byte boundary.
-    while !bytes.is_empty() && std::str::from_utf8(&bytes).is_err() {
-        bytes.pop();
-    }
-    let text = String::from_utf8(bytes).unwrap_or_default();
-    Some((text, w.truncated))
 }
 
 fn is_short_scalar_array(arr: &[Value]) -> bool {
@@ -834,75 +758,83 @@ fn is_scalar(val: &Value) -> bool {
     )
 }
 
+fn is_inline_json_value(val: &Value) -> bool {
+    is_scalar(val) || matches!(val, Value::Array(a) if is_short_scalar_array(a))
+}
+
 fn is_lossy_scalar_summary(val: &Value) -> bool {
-    match val {
-        Value::Array(arr) => !arr.is_empty() && !is_short_scalar_array(arr),
-        Value::Object(map) => !map.is_empty(),
-        _ => false,
+    matches!(val, Value::Array(a) if !a.is_empty() && !is_short_scalar_array(a))
+        || matches!(val, Value::Object(m) if !m.is_empty())
+}
+
+fn render_raw_output(
+    source: &str,
+    format: DataFormat,
+    output_format: OutputFormat,
+) -> (String, bool) {
+    match output_format {
+        OutputFormat::Html => {
+            let (escaped, trunc) = escape_html_bounded(
+                source,
+                MAX_DATA_OUTPUT_BYTES.saturating_sub("<pre><code></code></pre>".len()),
+            );
+            (format!("<pre><code>{escaped}</code></pre>"), trunc)
+        }
+        OutputFormat::Text if source.len() > MAX_DATA_OUTPUT_BYTES => (
+            source[..floor_char_boundary(source, MAX_DATA_OUTPUT_BYTES)].to_owned(),
+            true,
+        ),
+        OutputFormat::Text => (source.to_owned(), false),
+        OutputFormat::Markdown => {
+            let trimmed = source.trim_end_matches('\n');
+            let lang = match format {
+                DataFormat::Json | DataFormat::Ndjson => "json",
+                DataFormat::Csv => "csv",
+                DataFormat::Tsv => "tsv",
+            };
+            let body_budget = MAX_DATA_OUTPUT_BYTES
+                .saturating_sub(compute_fence_delimiter(trimmed).len() * 2 + lang.len() + 2);
+            let (slice, trunc) = if trimmed.len() > body_budget {
+                (&trimmed[..floor_char_boundary(trimmed, body_budget)], true)
+            } else {
+                (trimmed, false)
+            };
+            let f = compute_fence_delimiter(slice);
+            (format!("{f}{lang}\n{slice}\n{f}"), trunc)
+        }
     }
 }
 
-fn json_value_type_name(val: &Value) -> &'static str {
-    match val {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-fn render_fenced_block(content: &str, lang: &str, limit: usize) -> (String, bool) {
-    let trimmed = content.trim_end_matches('\n');
-    let fence = compute_fence_delimiter(trimmed);
-    let overhead = fence.len() * 2 + lang.len() + 2;
-    let body_budget = limit.saturating_sub(overhead);
-    let (slice, truncated) = if trimmed.len() > body_budget {
-        let cut = floor_char_boundary(trimmed, body_budget);
-        (&trimmed[..cut], true)
-    } else {
-        (trimmed, false)
-    };
-    let final_fence = compute_fence_delimiter(slice);
-    (
-        format!("{final_fence}{lang}\n{slice}\n{final_fence}"),
-        truncated,
-    )
+fn focus_budget(options: &ExtractOptions) -> usize {
+    options
+        .max_bytes
+        .unwrap_or(super::focus::DEFAULT_FOCUS_MAX_BYTES)
 }
 
 fn render_malformed_fallback(
     body: &str,
     format: DataFormat,
     options: &ExtractOptions,
-    prior_warning: Option<DataWarningKind>,
+    input_too_large: bool,
 ) -> ExtractedDocument {
-    let warning_kind = prior_warning.unwrap_or(DataWarningKind::MalformedFallback);
-    let excerpt_len = body.len().min(MAX_FALLBACK_EXCERPT_BYTES);
-    let cut = floor_char_boundary(body, excerpt_len);
-    let excerpt = &body[..cut];
-    let truncated = cut < body.len();
-
-    let content = match options.format {
-        OutputFormat::Html => {
-            let budget = MAX_DATA_OUTPUT_BYTES.saturating_sub("<pre><code></code></pre>".len());
-            let (escaped, _) = escape_html_bounded(excerpt, budget);
-            format!("<pre><code>{escaped}</code></pre>")
-        }
-        OutputFormat::Text => excerpt.to_string(),
-        OutputFormat::Markdown => {
-            let (fenced, _) =
-                render_fenced_block(excerpt, format.fence_lang(), MAX_DATA_OUTPUT_BYTES);
-            format!(
-                "## Summary\n\n- Format: {} (malformed; raw excerpt)\n- Input bytes: {}\n\n{}",
-                format.label(),
-                body.len(),
-                fenced
-            )
-        }
+    let warning_kind = if input_too_large {
+        DataWarningKind::InputTooLarge
+    } else {
+        DataWarningKind::MalformedFallback
     };
-
-    let mut doc = ExtractedDocument::plain(None, content, truncated)
+    let cut = floor_char_boundary(body, body.len().min(MAX_FALLBACK_EXCERPT_BYTES));
+    let excerpt = &body[..cut];
+    let (rendered, _) = render_raw_output(excerpt, format, options.format);
+    let content = if options.format == OutputFormat::Markdown {
+        format!(
+            "## Summary\n\n- Format: {} (malformed; raw excerpt)\n- Input bytes: {}\n\n{rendered}",
+            format.label(),
+            body.len()
+        )
+    } else {
+        rendered
+    };
+    let mut doc = ExtractedDocument::plain(None, content, cut < body.len())
         .with_warning(Some(warning_kind.message(format)));
     doc.mark_incomplete(super::CompletenessFlags::MALFORMED_RECORD);
     doc
@@ -914,15 +846,13 @@ fn data_warning(
     partial_malformed: bool,
     output_truncated: bool,
 ) -> Option<String> {
-    if input_too_large {
-        Some(DataWarningKind::InputTooLarge.message(format))
-    } else if partial_malformed {
-        Some(DataWarningKind::PartialMalformedSkipped.message(format))
-    } else if output_truncated {
-        Some(DataWarningKind::OutputTruncated.message(format))
-    } else {
-        None
-    }
+    let kind = match (input_too_large, partial_malformed, output_truncated) {
+        (true, _, _) => DataWarningKind::InputTooLarge,
+        (_, true, _) => DataWarningKind::PartialMalformedSkipped,
+        (_, _, true) => DataWarningKind::OutputTruncated,
+        _ => return None,
+    };
+    Some(kind.message(format))
 }
 
 fn render_full_mode(
@@ -932,49 +862,25 @@ fn render_full_mode(
     input_too_large: bool,
 ) -> ExtractedDocument {
     let pretty_buf: String;
-    let mut pretty_truncated = false;
-    let source = match format {
-        DataFormat::Json => {
-            let rendered = serde_json::from_str::<serde::de::IgnoredAny>(body)
-                .ok()
-                .and_then(|_| pretty_json_bounded(body, MAX_DATA_OUTPUT_BYTES));
-            if let Some((rendered, trunc)) = rendered {
-                pretty_buf = rendered;
-                pretty_truncated = trunc;
-                pretty_buf.as_str()
-            } else {
-                return render_malformed_fallback(
-                    body,
-                    format,
-                    options,
-                    input_too_large.then_some(DataWarningKind::InputTooLarge),
-                );
-            }
+    let (source, pretty_truncated) = if format == DataFormat::Json {
+        let mut out = BoundedIoWriter::new(MAX_DATA_OUTPUT_BYTES);
+        let mut budget = body.len().saturating_mul(16).max(65_536);
+        let valid = serde_json::from_str::<serde::de::IgnoredAny>(body).is_ok()
+            && (pretty_raw_json(body, &mut out, 0, &mut budget).is_ok() || out.truncated);
+        if !valid {
+            return render_malformed_fallback(body, format, options, input_too_large);
         }
-        DataFormat::Ndjson | DataFormat::Csv | DataFormat::Tsv => body,
+        // Trim any incomplete trailing UTF-8 sequence created at the byte boundary.
+        while !out.buf.is_empty() && std::str::from_utf8(&out.buf).is_err() {
+            out.buf.pop();
+        }
+        pretty_buf = String::from_utf8(out.buf).unwrap_or_default();
+        (pretty_buf.as_str(), out.truncated)
+    } else {
+        (body, false)
     };
-
-    let (content, mut truncated) = match options.format {
-        OutputFormat::Html => {
-            let overhead = "<pre><code></code></pre>".len();
-            let budget = MAX_DATA_OUTPUT_BYTES.saturating_sub(overhead);
-            let (escaped, html_trunc) = escape_html_bounded(source, budget);
-            (format!("<pre><code>{escaped}</code></pre>"), html_trunc)
-        }
-        OutputFormat::Text => {
-            if source.len() > MAX_DATA_OUTPUT_BYTES {
-                let cut = floor_char_boundary(source, MAX_DATA_OUTPUT_BYTES);
-                (source[..cut].to_string(), true)
-            } else {
-                (source.to_string(), false)
-            }
-        }
-        OutputFormat::Markdown => {
-            render_fenced_block(source, format.fence_lang(), MAX_DATA_OUTPUT_BYTES)
-        }
-    };
-
-    truncated |= pretty_truncated || input_too_large;
+    let (content, raw_truncated) = render_raw_output(source, format, options.format);
+    let truncated = raw_truncated || pretty_truncated || input_too_large;
     ExtractedDocument::plain(None, content, truncated).with_warning(data_warning(
         format,
         input_too_large,
@@ -999,6 +905,188 @@ fn collect_object_columns(items: &[&serde_json::Map<String, Value>]) -> (Vec<Str
     (cols, false)
 }
 
+impl BoundedWriter {
+    fn write_table_fn(
+        &mut self,
+        headers: &[&str],
+        row_count: usize,
+        total_rows: usize,
+        is_md: bool,
+        mut fill_row: impl FnMut(usize, &mut Vec<String>),
+    ) {
+        if headers.is_empty() || self.check_full_before_item() {
+            return;
+        }
+        let emit = |w: &mut Self, cells: &[String]| {
+            w.push_line(&if is_md {
+                format!("| {} |", cells.join(" | "))
+            } else {
+                cells.join("\t")
+            });
+        };
+        let hcells: Vec<_> = headers
+            .iter()
+            .map(|h| self.escape_cell(h, MAX_DATA_CELL_CHARS, is_md))
+            .collect();
+        emit(self, &hcells);
+        if is_md {
+            self.push_line(&format!("| {} |", vec!["---"; headers.len()].join(" | ")));
+        }
+        let mut raw = Vec::with_capacity(headers.len());
+        for idx in 0..row_count.min(MAX_DATA_TABLE_ROWS) {
+            if self.check_full_before_item() {
+                break;
+            }
+            raw.clear();
+            fill_row(idx, &mut raw);
+            let cells: Vec<_> = (0..headers.len())
+                .map(|c| {
+                    self.escape_cell(
+                        raw.get(c).map_or("", String::as_str),
+                        MAX_DATA_CELL_CHARS,
+                        is_md,
+                    )
+                })
+                .collect();
+            emit(self, &cells);
+        }
+        self.push_overflow_note(is_md, total_rows, "rows", true);
+    }
+
+    fn write_record_blocks(
+        &mut self,
+        count: usize,
+        total_rows: usize,
+        heading_level: usize,
+        is_md: bool,
+        mut emit_fields: impl FnMut(&mut Self, usize),
+    ) {
+        let hashes = is_md.then(|| "#".repeat(heading_level.clamp(2, 6)));
+        for idx in 0..count.min(MAX_DATA_TABLE_ROWS) {
+            if self.check_full_before_item() {
+                break;
+            }
+            self.push_line(&match hashes.as_deref() {
+                Some(h) => format!("{h} Record {}\n", idx + 1),
+                None => format!("[Record {}]", idx + 1),
+            });
+            emit_fields(self, idx);
+            self.push_line("");
+        }
+        self.push_overflow_note(is_md, total_rows, "records", false);
+    }
+
+    fn write_json_table(
+        &mut self,
+        obj_refs: &[&serde_json::Map<String, Value>],
+        cols: &[&DistilledCol<'_>],
+        total_rows: usize,
+        is_md: bool,
+    ) {
+        let owned: Vec<_> = cols
+            .iter()
+            .map(|c| c.path.to_bounded_cow(MAX_DATA_CELL_CHARS))
+            .collect();
+        let headers: Vec<_> = owned.iter().map(Cow::as_ref).collect();
+        let mut lossy = false;
+        self.write_table_fn(&headers, obj_refs.len(), total_rows, is_md, |i, out| {
+            for c in cols {
+                out.push(c.path.get(obj_refs[i]).map_or_else(String::new, |v| {
+                    lossy |= is_lossy_scalar_summary(v);
+                    format_json_scalar_with_date(c.is_date, v)
+                }));
+            }
+        });
+        self.omission_count += usize::from(lossy);
+    }
+
+    fn write_json_object_rows(
+        &mut self,
+        obj_refs: &[&serde_json::Map<String, Value>],
+        precomputed_cols: Option<(Vec<String>, bool)>,
+        is_md: bool,
+        heading_level: usize,
+    ) {
+        let (cols, wide) = precomputed_cols.unwrap_or_else(|| collect_object_columns(obj_refs));
+        if !cols.is_empty() && !wide {
+            let dcols: Vec<_> = cols
+                .iter()
+                .map(|c| DistilledCol {
+                    path: DistilledPath::Top(c),
+                    is_date: false,
+                })
+                .collect();
+            let refs: Vec<_> = dcols.iter().collect();
+            self.omission_count += usize::from(obj_refs.len() > MAX_DATA_TABLE_ROWS);
+            return self.write_json_table(obj_refs, &refs, obj_refs.len(), is_md);
+        }
+        self.omission_count += usize::from(
+            obj_refs.len() > MAX_DATA_TABLE_ROWS
+                || obj_refs.iter().take(MAX_DATA_TABLE_ROWS).any(|m| {
+                    m.len() > MAX_DATA_TOP_KEYS
+                        || m.values()
+                            .take(MAX_DATA_TOP_KEYS)
+                            .any(is_lossy_scalar_summary)
+                }),
+        );
+        self.write_record_blocks(
+            obj_refs.len(),
+            obj_refs.len(),
+            heading_level,
+            is_md,
+            |w, idx| {
+                for (k, v) in obj_refs[idx].iter().take(MAX_DATA_TOP_KEYS) {
+                    if !w.push_escaped_kv(is_md, k, &scalar_summary_cow(v)) {
+                        break;
+                    }
+                }
+            },
+        );
+    }
+
+    fn write_json_array_with_objs(
+        &mut self,
+        arr: &[Value],
+        obj_refs: &[&serde_json::Map<String, Value>],
+        is_md: bool,
+        heading_level: usize,
+        depth: usize,
+    ) {
+        if arr.is_empty() {
+            self.push_line(if is_md { "_Empty array._" } else { "(empty)" });
+            return;
+        }
+        if depth >= MAX_DATA_NESTING_DEPTH {
+            self.mark_structural_truncation();
+            let em = if is_md { "_" } else { "" };
+            self.push_line(&format!(
+                "{em}[{} items; max nesting depth reached]{em}",
+                arr.len()
+            ));
+            return;
+        }
+        if !obj_refs.is_empty() && obj_refs.len() == arr.len() {
+            return self.write_json_object_rows(obj_refs, None, is_md, heading_level);
+        }
+        for (idx, item) in arr.iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
+            if self.check_full_before_item() {
+                break;
+            }
+            self.omission_count += usize::from(is_lossy_scalar_summary(item));
+            let cell = self.escape_cell(&scalar_summary(item), MAX_DATA_CELL_CHARS, is_md);
+            self.push_line(&if is_md {
+                format!("- {cell}")
+            } else {
+                format!("{}. {cell}", idx + 1)
+            });
+        }
+        if arr.len() > MAX_DATA_TABLE_ROWS {
+            self.mark_structural_truncation();
+            self.push_overflow_note(is_md, arr.len(), "items", true);
+        }
+    }
+}
+
 fn write_table(
     w: &mut BoundedWriter,
     headers: &[String],
@@ -1006,212 +1094,10 @@ fn write_table(
     total_rows: usize,
     is_md: bool,
 ) {
-    if headers.is_empty() || w.check_full_before_item() {
-        return;
-    }
-    let header_cells: Vec<String> = headers
-        .iter()
-        .map(|h| w.escape_cell(h, MAX_DATA_CELL_CHARS, is_md))
-        .collect();
-    if is_md {
-        let sep_cells: Vec<&str> = vec!["---"; headers.len()];
-        w.push_line(&format!("| {} |", header_cells.join(" | ")));
-        w.push_line(&format!("| {} |", sep_cells.join(" | ")));
-    } else {
-        w.push_line(&header_cells.join("\t"));
-    }
-    for row in rows.iter().take(MAX_DATA_TABLE_ROWS) {
-        if w.check_full_before_item() {
-            break;
-        }
-        let mut cells = Vec::with_capacity(headers.len());
-        for idx in 0..headers.len() {
-            let raw = row.get(idx).map(String::as_str).unwrap_or("");
-            cells.push(w.escape_cell(raw, MAX_DATA_CELL_CHARS, is_md));
-        }
-        if is_md {
-            w.push_line(&format!("| {} |", cells.join(" | ")));
-        } else {
-            w.push_line(&cells.join("\t"));
-        }
-    }
-    if total_rows > MAX_DATA_TABLE_ROWS && !w.is_full() {
-        if is_md {
-            w.push_line("");
-        }
-        w.push_note(
-            is_md,
-            &format!("Showing {MAX_DATA_TABLE_ROWS} of {total_rows} rows"),
-        );
-    }
-}
-
-fn write_record_heading(w: &mut BoundedWriter, idx: usize, hashes: Option<&str>) {
-    if let Some(hashes) = hashes {
-        w.push_line(&format!("{hashes} Record {}", idx + 1));
-        w.push_line("");
-    } else {
-        w.push_line(&format!("[Record {}]", idx + 1));
-    }
-}
-
-fn write_records_overflow_note(w: &mut BoundedWriter, total_rows: usize, is_md: bool) {
-    if total_rows > MAX_DATA_TABLE_ROWS && !w.is_full() {
-        w.push_note(
-            is_md,
-            &format!("Showing {MAX_DATA_TABLE_ROWS} of {total_rows} records"),
-        );
-    }
-}
-
-fn write_vertical_record_iter<'a, I, P>(
-    w: &mut BoundedWriter,
-    records: I,
-    total_rows: usize,
-    heading_level: usize,
-    is_md: bool,
-) where
-    I: IntoIterator<Item = P>,
-    P: IntoIterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
-{
-    let hashes = is_md.then(|| "#".repeat(heading_level.clamp(2, 6)));
-    for (idx, pairs) in records.into_iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
-        if w.check_full_before_item() {
-            break;
-        }
-        write_record_heading(w, idx, hashes.as_deref());
-        for (k, v) in pairs.into_iter().take(MAX_DATA_TOP_KEYS) {
-            if w.check_full_before_item() {
-                break;
-            }
-            let ek = w.escape_cell(&k, MAX_DATA_CELL_CHARS, is_md);
-            let ev = w.escape_cell(&v, MAX_DATA_CELL_CHARS, is_md);
-            w.push_kv(is_md, &ek, &ev);
-        }
-        w.push_line("");
-    }
-    write_records_overflow_note(w, total_rows, is_md);
-}
-
-fn write_json_array(
-    w: &mut BoundedWriter,
-    arr: &[Value],
-    is_md: bool,
-    heading_level: usize,
-    depth: usize,
-) {
-    let obj_refs: Vec<&serde_json::Map<String, Value>> =
-        arr.iter().filter_map(Value::as_object).collect();
-    write_json_array_with_objs(w, arr, &obj_refs, is_md, heading_level, depth);
-}
-
-fn write_json_object_rows(
-    w: &mut BoundedWriter,
-    obj_refs: &[&serde_json::Map<String, Value>],
-    precomputed_cols: Option<(Vec<String>, bool)>,
-    is_md: bool,
-    heading_level: usize,
-) {
-    let (cols, wide) = precomputed_cols.unwrap_or_else(|| collect_object_columns(obj_refs));
-    if !cols.is_empty() && !wide {
-        let mut lossy = false;
-        let rows: Vec<Vec<String>> = obj_refs
-            .iter()
-            .take(MAX_DATA_TABLE_ROWS)
-            .map(|m| {
-                cols.iter()
-                    .map(|c| {
-                        m.get(c)
-                            .map(|v| {
-                                if is_lossy_scalar_summary(v) {
-                                    lossy = true;
-                                }
-                                scalar_summary(v)
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            })
-            .collect();
-        if obj_refs.len() > MAX_DATA_TABLE_ROWS || lossy {
-            w.mark_structural_truncation();
-        }
-        write_table(w, &cols, &rows, obj_refs.len(), is_md);
-        return;
-    }
-    let records = obj_refs.iter().take(MAX_DATA_TABLE_ROWS).map(|m| {
-        m.iter()
-            .take(MAX_DATA_TOP_KEYS)
-            .map(|(k, v)| (Cow::Borrowed(k.as_str()), scalar_summary_cow(v)))
+    let hdrs: Vec<&str> = headers.iter().map(String::as_str).collect();
+    w.write_table_fn(&hdrs, rows.len(), total_rows, is_md, |i, out| {
+        out.extend(rows[i].iter().cloned())
     });
-    if obj_refs.len() > MAX_DATA_TABLE_ROWS
-        || obj_refs.iter().take(MAX_DATA_TABLE_ROWS).any(|m| {
-            m.len() > MAX_DATA_TOP_KEYS
-                || m.values()
-                    .take(MAX_DATA_TOP_KEYS)
-                    .any(is_lossy_scalar_summary)
-        })
-    {
-        w.mark_structural_truncation();
-    }
-    write_vertical_record_iter(w, records, obj_refs.len(), heading_level, is_md);
-}
-
-fn write_json_array_with_objs(
-    w: &mut BoundedWriter,
-    arr: &[Value],
-    obj_refs: &[&serde_json::Map<String, Value>],
-    is_md: bool,
-    heading_level: usize,
-    depth: usize,
-) {
-    if arr.is_empty() {
-        w.push_line(if is_md { "_Empty array._" } else { "(empty)" });
-        return;
-    }
-    if depth >= MAX_DATA_NESTING_DEPTH {
-        w.mark_structural_truncation();
-        w.push_line(&format!(
-            "{}[{} items; max nesting depth reached]{}",
-            if is_md { "_" } else { "" },
-            arr.len(),
-            if is_md { "_" } else { "" }
-        ));
-        return;
-    }
-    if !obj_refs.is_empty() && obj_refs.len() == arr.len() {
-        write_json_object_rows(w, obj_refs, None, is_md, heading_level);
-        return;
-    }
-
-    for (idx, item) in arr.iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
-        if w.check_full_before_item() {
-            break;
-        }
-        if is_lossy_scalar_summary(item) {
-            w.mark_structural_truncation();
-        }
-        let summary = scalar_summary(item);
-        if is_md {
-            let cell = w.escape_md_cell(&summary, MAX_DATA_CELL_CHARS);
-            w.push_line(&format!("- {cell}"));
-        } else {
-            let cell = w.escape_text_cell(&summary, MAX_DATA_CELL_CHARS);
-            w.push_line(&format!("{}. {cell}", idx + 1));
-        }
-    }
-    if arr.len() > MAX_DATA_TABLE_ROWS {
-        w.mark_structural_truncation();
-        if !w.is_full() {
-            if is_md {
-                w.push_line("");
-            }
-            w.push_note(
-                is_md,
-                &format!("Showing {MAX_DATA_TABLE_ROWS} of {} items", arr.len()),
-            );
-        }
-    }
 }
 
 const JSON_WIDE_COL_THRESHOLD: usize = 4;
@@ -1238,44 +1124,19 @@ const ENVELOPE_CONTAINER_KEYS: &[&str] = &[
     "list", "children", "values",
 ];
 
+const HTML_BOOL_ATTRS: &str = "async checked controls defer disabled download hidden inert ismap itemscope loop multiple muted noshade nowrap open playsinline readonly required reversed selected";
+const EMBEDDED_HTML_TAGS: &str = "a b blockquote br code dd div dl dt em h1 h2 h3 h4 h5 h6 hr i img li ol p pre span strong table td th tr ul";
+const EXTRA_GFM_TAGS: &str = "abbr article aside audio base body button canvas caption center cite col colgroup del details dialog embed fieldset figcaption figure font footer form head header html iframe input ins kbd label legend link main mark marquee math meta nav noscript object option q s samp script section select small source style sub summary sup svg tbody template textarea tfoot thead title u var video";
+
+fn word_in(list: &str, word: &str) -> bool {
+    !word.is_empty() && list.split(' ').any(|w| w.eq_ignore_ascii_case(word))
+}
+
 fn is_date_key(key: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "created",
-        "date",
-        "datetime",
-        "deleted",
-        "edited",
-        "epoch",
-        "exp",
-        "expires",
-        "expiry",
-        "iat",
-        "issued",
-        "modified",
-        "nbf",
-        "published",
-        "time",
-        "timestamp",
-        "ts",
-        "updated",
-        "utc",
-    ];
-    const EXCLUDED_TAIL: &[&str] = &[
-        "count", "duration", "id", "ids", "index", "limit", "offset", "size", "timeout", "ttl",
-    ];
-    const TOKENS: &[&str] = &[
-        "created",
-        "date",
-        "datetime",
-        "epoch",
-        "expires",
-        "expiry",
-        "modified",
-        "published",
-        "time",
-        "timestamp",
-        "updated",
-    ];
+    const EXACT: &str = "created date datetime deleted edited epoch exp expires expiry iat issued modified nbf published time timestamp ts updated utc";
+    const EXCLUDED_TAIL: &str = "count duration id ids index limit offset size timeout ttl";
+    const TOKENS: &str =
+        "created date datetime epoch expires expiry modified published time timestamp updated";
     let leaf = key
         .rsplit("->")
         .next()
@@ -1283,73 +1144,50 @@ fn is_date_key(key: &str) -> bool {
         .rsplit('.')
         .next()
         .unwrap_or(key);
-    if EXACT
-        .binary_search(&leaf.to_ascii_lowercase().as_str())
-        .is_ok()
-    {
+    if word_in(EXACT, leaf) {
         return true;
     }
-    let mut tokens: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut prev_lower = false;
-    for ch in leaf.chars() {
-        if matches!(ch, '_' | '-' | ' ') {
+    let (mut cur, mut last, mut count, mut has_date, mut prev_lower) =
+        (String::new(), String::new(), 0usize, false, false);
+    for ch in leaf.chars().chain(std::iter::once('_')) {
+        if matches!(ch, '_' | '-' | ' ') || (ch.is_ascii_uppercase() && prev_lower) {
             if !cur.is_empty() {
-                tokens.push(std::mem::take(&mut cur));
+                has_date |= word_in(TOKENS, &cur);
+                count += 1;
+                std::mem::swap(&mut last, &mut cur);
+                cur.clear();
             }
             prev_lower = false;
-        } else if ch.is_ascii_uppercase() && prev_lower {
-            if !cur.is_empty() {
-                tokens.push(std::mem::take(&mut cur));
-            }
-            cur.push(ch.to_ascii_lowercase());
-            prev_lower = false;
-        } else {
+        }
+        if !matches!(ch, '_' | '-' | ' ') {
             cur.push(ch.to_ascii_lowercase());
             prev_lower = ch.is_ascii_lowercase();
         }
     }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
-    if tokens
-        .last()
-        .is_some_and(|t| EXCLUDED_TAIL.binary_search(&t.as_str()).is_ok())
-    {
-        return false;
-    }
-    if tokens
-        .iter()
-        .any(|t| TOKENS.binary_search(&t.as_str()).is_ok())
-    {
-        return true;
-    }
-    tokens.len() >= 2 && matches!(tokens.last().map(String::as_str), Some("at" | "ts"))
-}
-
-fn format_epoch_annotation(raw: i64) -> Option<String> {
-    let secs = if (1_000_000_000..=4_000_000_000).contains(&raw) {
-        raw
-    } else if (1_000_000_000_000..=4_000_000_000_000).contains(&raw) {
-        raw / 1_000
-    } else {
-        return None;
-    };
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-    let (year, month, day) = crate::calendar::civil_from_days(days);
-    Some(format!(
-        "{raw} ({year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC)"
-    ))
+    !word_in(EXCLUDED_TAIL, &last)
+        && (has_date || (count >= 2 && matches!(last.as_str(), "at" | "ts")))
 }
 
 fn format_json_scalar_with_date(is_date: bool, val: &Value) -> String {
     if is_date {
-        if let Some(annotated) = val.as_i64().and_then(format_epoch_annotation) {
-            return annotated;
+        if let Some(raw) = val.as_i64() {
+            let secs = if (1_000_000_000..=4_000_000_000).contains(&raw) {
+                Some(raw)
+            } else if (1_000_000_000_000..=4_000_000_000_000).contains(&raw) {
+                Some(raw / 1_000)
+            } else {
+                None
+            };
+            if let Some(secs) = secs {
+                let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+                let (y, m, d) = crate::calendar::civil_from_days(days);
+                return format!(
+                    "{raw} ({y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC)",
+                    rem / 3_600,
+                    (rem % 3_600) / 60,
+                    rem % 60
+                );
+            }
         }
     }
     scalar_summary(val)
@@ -1369,210 +1207,98 @@ struct ParsedHtmlTag<'a> {
     preceded_by_ident: bool,
 }
 
-fn lower_ascii_bytes<'a, const N: usize>(s: &str, buf: &'a mut [u8; N]) -> Option<&'a [u8]> {
-    let len = s.len();
-    if len == 0 || len > N {
-        return None;
-    }
-    for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
-        *dst = src.to_ascii_lowercase();
-    }
-    Some(&buf[..len])
-}
-
 fn is_known_html_bool_attr(name: &str) -> bool {
-    const BOOL_ATTRS: &[&[u8]] = &[
-        b"async",
-        b"checked",
-        b"controls",
-        b"defer",
-        b"disabled",
-        b"download",
-        b"hidden",
-        b"inert",
-        b"ismap",
-        b"itemscope",
-        b"loop",
-        b"multiple",
-        b"muted",
-        b"noshade",
-        b"nowrap",
-        b"open",
-        b"playsinline",
-        b"readonly",
-        b"required",
-        b"reversed",
-        b"selected",
-    ];
-    if name.len() >= 5
-        && (name.as_bytes()[..5].eq_ignore_ascii_case(b"data-")
-            || name.as_bytes()[..5].eq_ignore_ascii_case(b"aria-"))
-    {
-        return true;
-    }
-    let mut buf = [0u8; 11];
-    lower_ascii_bytes(name, &mut buf).is_some_and(|lower| BOOL_ATTRS.binary_search(&lower).is_ok())
+    let b = name.as_bytes();
+    (b.len() >= 5
+        && (b[..5].eq_ignore_ascii_case(b"data-") || b[..5].eq_ignore_ascii_case(b"aria-")))
+        || word_in(HTML_BOOL_ATTRS, name)
 }
 
+fn scan_while(bytes: &[u8], mut i: usize, pred: impl Fn(u8) -> bool) -> usize {
+    while i < bytes.len() && pred(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn is_unquoted_attr_byte(b: u8) -> bool {
+    !matches!(
+        b,
+        b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'=' | b'<' | b'>' | b'`'
+    )
+}
+
+// Strict span-preserving tag parser used by cell escaping and embedded-HTML detection.
+// `html5ever::tokenizer` cannot replace this directly because it emits no byte offsets,
+// collapses bare unknown attributes with `attr=""` (breaking bool-attr rejection), and
+// consumes unclosed `<!--` to EOF. Full embedded-HTML rendering still delegates to `html5ever`.
 fn parse_html_tag_at(s: &str, lt: usize) -> Option<ParsedHtmlTag<'_>> {
     let bytes = s.as_bytes();
     if bytes.get(lt) != Some(&b'<') {
         return None;
     }
-    let preceded_by_ident = lt > 0 && {
-        let b = bytes[lt - 1];
-        b.is_ascii_alphanumeric() || matches!(b, b'_' | b':')
-    };
+    let preceded_by_ident =
+        lt > 0 && (bytes[lt - 1].is_ascii_alphanumeric() || matches!(bytes[lt - 1], b'_' | b':'));
     let mut i = lt + 1;
-    if bytes.get(i) == Some(&b'/') {
-        i += 1;
-        let name_start = i;
-        if !bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
-            return None;
-        }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
-            i += 1;
-        }
-        let name = &s[name_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b'>') {
-            return None;
-        }
-        return Some(ParsedHtmlTag {
-            end: i,
-            name,
-            is_closing: true,
-            is_self_closing: false,
-            has_attrs: false,
-            has_src_attr: false,
-            preceded_by_ident,
-        });
-    }
-
-    let name_start = i;
+    let is_closing = bytes.get(i) == Some(&b'/');
+    i += usize::from(is_closing);
     if !bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
         return None;
     }
-    i += 1;
-    while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
-        i += 1;
-    }
-    let name = &s[name_start..i];
-    let mut has_attrs = false;
-    let mut has_src_attr = false;
-    let mut is_self_closing = false;
-
-    loop {
-        let ws_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+    let name_end = scan_while(bytes, i + 1, |b| b.is_ascii_alphanumeric());
+    let name = &s[i..name_end];
+    i = name_end;
+    let (mut has_attrs, mut has_src_attr, mut is_self_closing) = (false, false, false);
+    if is_closing {
+        i = scan_while(bytes, i, |b| b.is_ascii_whitespace());
+        if bytes.get(i) != Some(&b'>') {
+            return None;
         }
-        let had_ws = i > ws_start;
-        match bytes.get(i).copied() {
-            Some(b'>') => break,
-            Some(b'/') => {
-                if bytes.get(i + 1) == Some(&b'>') {
+    } else {
+        loop {
+            let ws_start = i;
+            i = scan_while(bytes, i, |b| b.is_ascii_whitespace());
+            match bytes.get(i).copied()? {
+                b'>' => break,
+                b'/' if bytes.get(i + 1) == Some(&b'>') => {
                     i += 1;
                     is_self_closing = true;
                     break;
                 }
-                return None;
-            }
-            None => return None,
-            Some(b) => {
-                if !had_ws || !(b.is_ascii_alphabetic() || matches!(b, b'_' | b':')) {
-                    return None;
-                }
-                let attr_start = i;
-                i += 1;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric()
-                        || matches!(bytes[i], b'_' | b'.' | b':' | b'-'))
-                {
-                    i += 1;
-                }
-                let attr_name = &s[attr_start..i];
-                let attr_end = i;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if bytes.get(i) == Some(&b'=') {
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    match bytes.get(i).copied() {
-                        Some(q @ (b'"' | b'\'')) => {
-                            i += 1;
-                            while i < bytes.len() && bytes[i] != q {
-                                i += 1;
+                b if i > ws_start && (b.is_ascii_alphabetic() || matches!(b, b'_' | b':')) => {
+                    let attr_end = scan_while(bytes, i + 1, |c| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b':' | b'-')
+                    });
+                    let attr_name = &s[i..attr_end];
+                    let after_ws = scan_while(bytes, attr_end, |c| c.is_ascii_whitespace());
+                    if bytes.get(after_ws) == Some(&b'=') {
+                        let val_start =
+                            scan_while(bytes, after_ws + 1, |c| c.is_ascii_whitespace());
+                        i = match bytes.get(val_start).copied()? {
+                            q @ (b'"' | b'\'') => {
+                                val_start + 1 + memchr::memchr(q, &bytes[val_start + 1..])? + 1
                             }
-                            if bytes.get(i) != Some(&q) {
-                                return None;
+                            v if is_unquoted_attr_byte(v) => {
+                                scan_while(bytes, val_start, is_unquoted_attr_byte)
                             }
-                            i += 1;
-                        }
-                        Some(v)
-                            if !matches!(
-                                v,
-                                b' ' | b'\t'
-                                    | b'\n'
-                                    | b'\r'
-                                    | b'"'
-                                    | b'\''
-                                    | b'='
-                                    | b'<'
-                                    | b'>'
-                                    | b'`'
-                            ) =>
-                        {
-                            while i < bytes.len()
-                                && !matches!(
-                                    bytes[i],
-                                    b' ' | b'\t'
-                                        | b'\n'
-                                        | b'\r'
-                                        | b'"'
-                                        | b'\''
-                                        | b'='
-                                        | b'<'
-                                        | b'>'
-                                        | b'`'
-                                )
-                            {
-                                i += 1;
-                            }
-                        }
-                        _ => return None,
-                    }
-                    has_attrs = true;
-                    if attr_name.eq_ignore_ascii_case("src") {
-                        has_src_attr = true;
-                    }
-                } else {
-                    i = attr_end;
-                    let valid_bool_end = match bytes.get(i).copied() {
-                        Some(b'>') => true,
-                        Some(b'/') => bytes.get(i + 1) == Some(&b'>'),
-                        Some(c) if c.is_ascii_whitespace() => true,
-                        _ => false,
-                    };
-                    if !valid_bool_end || !is_known_html_bool_attr(attr_name) {
+                            _ => return None,
+                        };
+                        has_src_attr |= attr_name.eq_ignore_ascii_case("src");
+                    } else if !is_known_html_bool_attr(attr_name) {
                         return None;
+                    } else {
+                        i = attr_end;
                     }
                     has_attrs = true;
                 }
+                _ => return None,
             }
         }
     }
-
     Some(ParsedHtmlTag {
         end: i,
         name,
-        is_closing: false,
+        is_closing,
         is_self_closing,
         has_attrs,
         has_src_attr,
@@ -1580,174 +1306,56 @@ fn parse_html_tag_at(s: &str, lt: usize) -> Option<ParsedHtmlTag<'_>> {
     })
 }
 
-fn is_embedded_html_tag(name: &str) -> bool {
-    let mut buf = [0u8; 10];
-    lower_ascii_bytes(name, &mut buf).is_some_and(is_embedded_html_tag_lower)
-}
-
-fn is_embedded_html_tag_lower(lower: &[u8]) -> bool {
-    const TAGS: &[&[u8]] = &[
-        b"a",
-        b"b",
-        b"blockquote",
-        b"br",
-        b"code",
-        b"dd",
-        b"div",
-        b"dl",
-        b"dt",
-        b"em",
-        b"h1",
-        b"h2",
-        b"h3",
-        b"h4",
-        b"h5",
-        b"h6",
-        b"hr",
-        b"i",
-        b"img",
-        b"li",
-        b"ol",
-        b"p",
-        b"pre",
-        b"span",
-        b"strong",
-        b"table",
-        b"td",
-        b"th",
-        b"tr",
-        b"ul",
-    ];
-    TAGS.binary_search(&lower).is_ok()
-}
-
-fn is_gfm_html_tag(name: &str) -> bool {
-    const EXTRA_TAGS: &[&[u8]] = &[
-        b"abbr",
-        b"article",
-        b"aside",
-        b"audio",
-        b"base",
-        b"body",
-        b"button",
-        b"canvas",
-        b"caption",
-        b"center",
-        b"cite",
-        b"col",
-        b"colgroup",
-        b"del",
-        b"details",
-        b"dialog",
-        b"embed",
-        b"fieldset",
-        b"figcaption",
-        b"figure",
-        b"font",
-        b"footer",
-        b"form",
-        b"head",
-        b"header",
-        b"html",
-        b"iframe",
-        b"input",
-        b"ins",
-        b"kbd",
-        b"label",
-        b"legend",
-        b"link",
-        b"main",
-        b"mark",
-        b"marquee",
-        b"math",
-        b"meta",
-        b"nav",
-        b"noscript",
-        b"object",
-        b"option",
-        b"q",
-        b"s",
-        b"samp",
-        b"script",
-        b"section",
-        b"select",
-        b"small",
-        b"source",
-        b"style",
-        b"sub",
-        b"summary",
-        b"sup",
-        b"svg",
-        b"tbody",
-        b"template",
-        b"textarea",
-        b"tfoot",
-        b"thead",
-        b"title",
-        b"u",
-        b"var",
-        b"video",
-    ];
-    let mut buf = [0u8; 10];
-    let Some(lower) = lower_ascii_bytes(name, &mut buf) else {
-        return false;
-    };
-    is_embedded_html_tag_lower(lower) || EXTRA_TAGS.binary_search(&lower).is_ok()
-}
-
 enum HtmlToken<'a> {
-    Comment {
-        start: usize,
-        end: usize,
-    },
-    Tag {
-        start: usize,
-        tag: ParsedHtmlTag<'a>,
-    },
+    Comment(usize, usize),
+    Tag(usize, ParsedHtmlTag<'a>),
 }
 
 fn scan_html_tokens(
     s: &str,
     include_comments: bool,
 ) -> (Vec<HtmlToken<'_>>, HashMap<unicase::Ascii<&'_ str>, usize>) {
-    let mut tokens = Vec::new();
-    let mut closing_positions: HashMap<unicase::Ascii<&str>, usize> = HashMap::new();
-    let mut comment_close_missing = false;
-    let mut i = 0;
+    let (mut tokens, mut closes) = (Vec::new(), HashMap::new());
+    let (mut comment_close_missing, mut i) = (false, 0usize);
     while let Some(rel) = s[i..].find('<') {
         let lt = i + rel;
         if include_comments && s[lt..].starts_with("<!--") {
             let end = if comment_close_missing {
                 lt + 3
+            } else if let Some(off) = s[lt + 4..].find("-->") {
+                lt + 6 + off
             } else {
-                match s[lt + 4..].find("-->") {
-                    Some(off) => lt + 4 + off + 2,
-                    None => {
-                        comment_close_missing = true;
-                        lt + 3
-                    }
-                }
+                comment_close_missing = true;
+                lt + 3
             };
-            tokens.push(HtmlToken::Comment { start: lt, end });
+            tokens.push(HtmlToken::Comment(lt, end));
             i = end + 1;
-            continue;
-        }
-        if let Some(tag) = parse_html_tag_at(s, lt) {
-            if is_gfm_html_tag(tag.name) {
-                let next = tag.end + 1;
-                if tag.is_closing {
-                    closing_positions.insert(unicase::Ascii::new(tag.name), lt);
-                }
-                tokens.push(HtmlToken::Tag { start: lt, tag });
-                i = next;
-            } else {
-                i = lt + 1;
+        } else if let Some(tag) = parse_html_tag_at(s, lt)
+            .filter(|t| word_in(EMBEDDED_HTML_TAGS, t.name) || word_in(EXTRA_GFM_TAGS, t.name))
+        {
+            i = tag.end + 1;
+            if tag.is_closing {
+                closes.insert(unicase::Ascii::new(tag.name), lt);
             }
+            tokens.push(HtmlToken::Tag(lt, tag));
         } else {
             i = lt + 1;
         }
     }
-    (tokens, closing_positions)
+    (tokens, closes)
+}
+
+fn is_void_br_hr(tag: &ParsedHtmlTag<'_>) -> bool {
+    (tag.name.eq_ignore_ascii_case("br") || tag.name.eq_ignore_ascii_case("hr"))
+        && (tag.is_self_closing
+            || !tag.preceded_by_ident
+            || tag.name.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+fn has_later_close(tag: &ParsedHtmlTag<'_>, closes: &HashMap<unicase::Ascii<&str>, usize>) -> bool {
+    closes
+        .get(&unicase::Ascii::new(tag.name))
+        .is_some_and(|&pos| pos > tag.end)
 }
 
 fn escape_html_tags_in_md_cell(s: &str) -> Cow<'_, str> {
@@ -1755,133 +1363,88 @@ fn escape_html_tags_in_md_cell(s: &str) -> Cow<'_, str> {
         return Cow::Borrowed(s);
     }
     let (stripped, byte_map) = if s.chars().any(super::is_concealed_unicode) {
-        let mut clean = String::with_capacity(s.len());
-        let mut map = Vec::with_capacity(s.len());
-        for (orig_idx, ch) in s.char_indices() {
+        let (mut clean, mut map) = (String::with_capacity(s.len()), Vec::with_capacity(s.len()));
+        for (idx, ch) in s.char_indices() {
             if !super::is_concealed_unicode(ch) {
                 clean.push(ch);
-                for off in 0..ch.len_utf8() {
-                    map.push(orig_idx + off);
-                }
+                map.extend(idx..idx + ch.len_utf8());
             }
         }
         (Some(clean), Some(map))
     } else {
         (None, None)
     };
-    let scan_src = stripped.as_deref().unwrap_or(s);
-    let (tokens, closing_positions) = scan_html_tokens(scan_src, true);
-
-    let mut escape_spans: Vec<(usize, usize)> = Vec::new();
-    for token in tokens {
-        match token {
-            HtmlToken::Comment { start, end } => escape_spans.push((start, end)),
-            HtmlToken::Tag { start, tag } => {
-                let is_void_br_hr = (tag.name.eq_ignore_ascii_case("br")
-                    || tag.name.eq_ignore_ascii_case("hr"))
-                    && (tag.is_self_closing
-                        || !tag.preceded_by_ident
-                        || tag.name.bytes().all(|b| b.is_ascii_lowercase()));
-                let has_matching_close = closing_positions
-                    .get(&unicase::Ascii::new(tag.name))
-                    .is_some_and(|&close_pos| close_pos > tag.end);
-                let should_escape = if tag.is_closing {
-                    true
-                } else if tag.name.len() == 1 {
-                    tag.has_attrs || tag.is_self_closing || has_matching_close
-                } else {
-                    tag.has_attrs
-                        || tag.is_self_closing
-                        || has_matching_close
-                        || is_void_br_hr
-                        || (!tag.preceded_by_ident
-                            && tag.name.bytes().all(|b| b.is_ascii_lowercase()))
-                };
-                if should_escape {
-                    escape_spans.push((start, tag.end));
-                }
+    let (tokens, closes) = scan_html_tokens(stripped.as_deref().unwrap_or(s), true);
+    let (mut out, mut cursor) = (None::<String>, 0usize);
+    for tok in tokens {
+        let (start, end) = match tok {
+            HtmlToken::Comment(start, end) => (start, end),
+            HtmlToken::Tag(start, tag)
+                if tag.is_closing
+                    || tag.has_attrs
+                    || tag.is_self_closing
+                    || has_later_close(&tag, &closes)
+                    || (tag.name.len() > 1
+                        && (is_void_br_hr(&tag)
+                            || (!tag.preceded_by_ident
+                                && tag.name.bytes().all(|b| b.is_ascii_lowercase())))) =>
+            {
+                (start, tag.end)
             }
-        }
-    }
-
-    if escape_spans.is_empty() {
-        return Cow::Borrowed(s);
-    }
-
-    let mut out = String::with_capacity(s.len() + escape_spans.len() * 6);
-    let mut cursor = 0;
-    for (start, end) in escape_spans {
-        let (start, end) = match byte_map.as_deref() {
-            Some(map) => (map[start], map[end]),
-            None => (start, end),
+            _ => continue,
         };
+        let (start, end) = byte_map
+            .as_deref()
+            .map_or((start, end), |m| (m[start], m[end]));
         if start < cursor {
             continue;
         }
-        out.push_str(&s[cursor..start]);
+        let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 12));
+        buf.push_str(&s[cursor..start]);
         let span_end = (end + 1).min(s.len());
-        for ch in s[start..span_end].chars() {
-            match ch {
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                c => out.push(c),
-            }
-        }
+        buf.push_str(&s[start..span_end].replace('<', "&lt;").replace('>', "&gt;"));
         cursor = span_end;
     }
-    out.push_str(&s[cursor..]);
-    Cow::Owned(out)
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&s[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(s),
+    }
 }
 
 fn looks_like_embedded_html(s: &str) -> bool {
     if s.len() > MAX_EMBEDDED_HTML_BYTES || !s.contains('<') || !s.contains('>') {
         return false;
     }
-    let (tokens, closing_positions) = scan_html_tokens(s, false);
-    let mut structural_count = 0usize;
-    let mut anchored_lower_p_count = 0usize;
-
+    let (tokens, closes) = scan_html_tokens(s, false);
+    let (mut structural, mut anchored_lower_p) = (0usize, 0usize);
     for token in tokens {
-        let HtmlToken::Tag { tag, .. } = token else {
+        let HtmlToken::Tag(_, tag) = token else {
             continue;
         };
-        if tag.is_closing || !is_embedded_html_tag(tag.name) {
+        if tag.is_closing || !word_in(EMBEDDED_HTML_TAGS, tag.name) {
             continue;
         }
-        if closing_positions
-            .get(&unicase::Ascii::new(tag.name))
-            .is_some_and(|&pos| pos > tag.end)
+        if has_later_close(&tag, &closes)
+            || is_void_br_hr(&tag)
+            || (tag.name.eq_ignore_ascii_case("img") && tag.has_src_attr)
         {
             return true;
         }
-        // Unambiguous void HTML tags (`<br>`, `<br/>`, `<hr>`, `<img src=...>`).
-        if tag.name.eq_ignore_ascii_case("br") || tag.name.eq_ignore_ascii_case("hr") {
-            let is_lower = tag.name.bytes().all(|b| b.is_ascii_lowercase());
-            if tag.is_self_closing || !tag.preceded_by_ident || is_lower {
-                return true;
-            }
-        }
-        if tag.name.eq_ignore_ascii_case("img") && tag.has_src_attr {
-            return true;
-        }
-        // Count unambiguous structural / multi-letter open tags (never bare single-letter
-        // inline tokens like `Vec<B> and Option<I>` or `fn get<a>(x: a)`).
-        if tag.name.len() >= 2 {
-            if tag.has_attrs || !tag.preceded_by_ident {
-                structural_count += 1;
-            }
+        if tag.name.len() >= 2 && (tag.has_attrs || !tag.preceded_by_ident) {
+            structural += 1;
         } else if tag.name.eq_ignore_ascii_case("p") {
             let is_lower = tag.name.bytes().all(|b| b.is_ascii_lowercase());
             if tag.has_attrs || (!tag.preceded_by_ident && is_lower) {
-                structural_count += 1;
+                structural += 1;
             } else if is_lower {
-                anchored_lower_p_count += 1;
+                anchored_lower_p += 1;
             }
         }
     }
-
-    structural_count >= 2
-        || (structural_count >= 1 && structural_count + anchored_lower_p_count >= 2)
+    structural >= 2 || (structural >= 1 && structural + anchored_lower_p >= 2)
 }
 
 #[derive(Clone, Copy)]
@@ -1892,8 +1455,7 @@ struct JsonRenderFlags {
 }
 
 fn render_embedded_html(fragment: &str, render: JsonRenderFlags) -> String {
-    let wrapped = format!("<html><body>{fragment}</body></html>");
-    let parsed = super::dom::ParsedHtml::parse(&wrapped);
+    let parsed = super::dom::ParsedHtml::parse(&format!("<html><body>{fragment}</body></html>"));
     let mut raw = if render.is_md {
         let base =
             ::url::Url::parse(super::url::OFFLINE_NO_BASE_URL).expect("valid offline sentinel URL");
@@ -1908,49 +1470,32 @@ fn render_embedded_html(fragment: &str, render: JsonRenderFlags) -> String {
         parsed
             .into_plain_text(ExtractionScope::Clean)
             .trim()
-            .to_string()
+            .to_owned()
     };
     super::strip_terminal_escapes_and_controls(&mut raw);
     raw
 }
 
-fn is_small_metadata_object(val: &Value) -> bool {
-    let Value::Object(sub) = val else {
-        return false;
-    };
-    if sub.len() > 16 {
-        return false;
-    }
-    sub.values().all(|v| {
-        is_scalar(v)
-            || matches!(v, Value::Array(a) if a.len() <= 8 && a.iter().all(is_scalar))
-            || matches!(v, Value::Object(inner) if inner.len() <= 8 && inner.values().all(is_scalar))
-    })
-}
-
 fn detect_single_array_envelope<'a>(
     map: &'a serde_json::Map<String, Value>,
 ) -> Option<(&'a str, &'a [Value])> {
-    if map.keys().any(|k| {
-        PRIMARY_TITLE_KEYS
-            .iter()
-            .any(|title_key| k.eq_ignore_ascii_case(title_key))
-    }) {
+    if map
+        .keys()
+        .any(|k| PRIMARY_TITLE_KEYS.iter().any(|t| k.eq_ignore_ascii_case(t)))
+    {
         return None;
     }
     let mut candidate: Option<(&'a str, &'a [Value])> = None;
     for (k, v) in map {
         if let Value::Array(arr) = v {
-            if !arr.is_empty() && arr.iter().all(Value::is_object) {
-                if candidate.is_some() {
-                    return None;
-                }
-                candidate = Some((k.as_str(), arr.as_slice()));
-            } else {
-                // Any non-container array (e.g. `included: []`, `errors: []`) prevents unwrap.
+            // Non-container arrays (`included: []`, `errors: []`) or a second array prevent unwrap.
+            if arr.is_empty() || !arr.iter().all(Value::is_object) || candidate.is_some() {
                 return None;
             }
-        } else if !is_scalar(v) && !is_small_metadata_object(v) {
+            candidate = Some((k.as_str(), arr.as_slice()));
+        } else if !is_scalar(v)
+            && !matches!(v, Value::Object(sub) if sub.len() <= 16 && sub.values().all(|sv| is_inline_json_value(sv) || matches!(sv, Value::Object(inner) if inner.len() <= 8 && inner.values().all(is_scalar))))
+        {
             return None;
         }
     }
@@ -1961,48 +1506,39 @@ fn detect_single_array_envelope<'a>(
         .then_some((key, arr))
 }
 
-fn write_envelope_metadata(
-    w: &mut BoundedWriter,
-    map: &serde_json::Map<String, Value>,
-    container_key: &str,
-    is_md: bool,
-) {
-    let mut emit_kv = |k: &str, v: &Value| {
-        if w.check_full_before_item() {
-            return;
-        }
-        if is_lossy_scalar_summary(v) {
-            w.mark_structural_truncation();
-        }
-        let val = format_json_scalar(k, v);
-        let ek = w.escape_cell(k, 128, is_md);
-        let ev = w.escape_cell(&val, MAX_DATA_CELL_CHARS, is_md);
-        if is_md {
-            w.push_line(&format!("- {ek}: {ev}"));
-        } else {
-            w.push_line(&format!("{ek}: {ev}"));
-        }
-    };
-    for (key, val) in map {
-        if key == container_key {
-            continue;
-        }
-        match val {
-            Value::Object(sub) if !sub.is_empty() => {
-                for (sk, sv) in sub {
-                    let full_key = format!("{key}.{sk}");
-                    match sv {
-                        Value::Object(inner) if !inner.is_empty() => {
-                            for (ik, iv) in inner {
-                                let deep_key = format!("{full_key}.{ik}");
-                                emit_kv(&deep_key, iv);
-                            }
-                        }
-                        _ => emit_kv(&full_key, sv),
-                    }
+impl BoundedWriter {
+    fn write_envelope_metadata(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        skip: Option<&str>,
+        prefix: &str,
+        depth: usize,
+        is_md: bool,
+    ) {
+        for (key, val) in map {
+            if skip == Some(key.as_str()) {
+                continue;
+            }
+            let full = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            if let Value::Object(sub) = val {
+                if !sub.is_empty() && depth < 2 {
+                    self.write_envelope_metadata(sub, None, &full, depth + 1, is_md);
+                    continue;
                 }
             }
-            _ => emit_kv(key, val),
+            if self.check_full_before_item() {
+                return;
+            }
+            if is_lossy_scalar_summary(val) {
+                self.mark_structural_truncation();
+            }
+            let ek = self.escape_cell(&full, 128, is_md);
+            let ev = self.escape_cell(&format_json_scalar(&full, val), MAX_DATA_CELL_CHARS, is_md);
+            self.push_line(&format!("{}{ek}: {ev}", if is_md { "- " } else { "" }));
         }
     }
 }
@@ -2027,12 +1563,10 @@ fn format_suffix_bytes(mut val: u32, buf: &mut [u8; 12]) -> &[u8] {
         buf[pos] = b'0' + (val % 10) as u8;
         val /= 10;
         if val == 0 {
-            break;
+            buf[pos - 1] = b'#';
+            return &buf[pos - 1..];
         }
     }
-    pos -= 1;
-    buf[pos] = b'#';
-    &buf[pos..]
 }
 
 impl<'a> DistilledPath<'a> {
@@ -2058,15 +1592,16 @@ impl<'a> DistilledPath<'a> {
                 sub,
                 arrow,
                 suffix,
-            } => {
-                let sep: &[u8] = if arrow { b"->" } else { b"." };
-                let tail = if suffix > 0 {
+            } => [
+                parent.as_bytes(),
+                if arrow { b"->" } else { b"." },
+                sub.as_bytes(),
+                if suffix > 0 {
                     format_suffix_bytes(suffix, suffix_buf)
                 } else {
                     b""
-                };
-                [parent.as_bytes(), sep, sub.as_bytes(), tail]
-            }
+                },
+            ],
         }
     }
 
@@ -2107,9 +1642,7 @@ impl<'a> DistilledPath<'a> {
                 if ch.is_whitespace()
                     || matches!(ch, '\u{000B}' | '\u{000C}' | '\u{001C}'..='\u{001F}')
                 {
-                    if visible > 0 {
-                        pending_sp = true;
-                    }
+                    pending_sp = visible > 0;
                 } else if !ch.is_control() {
                     visible += 1 + usize::from(pending_sp);
                     pending_sp = false;
@@ -2120,12 +1653,7 @@ impl<'a> DistilledPath<'a> {
             }
         }
         let sep = if arrow { "->" } else { "." };
-        let mut out = String::with_capacity(
-            parent.len() + sep.len() + sub.len() + if suffix > 0 { 8 } else { 0 },
-        );
-        out.push_str(parent);
-        out.push_str(sep);
-        out.push_str(sub);
+        let mut out = format!("{parent}{sep}{sub}");
         if suffix > 0 {
             use std::fmt::Write as _;
             let _ = write!(&mut out, "#{suffix}");
@@ -2139,34 +1667,13 @@ impl PartialEq for DistilledPath<'_> {
         if let (Self::Top(a), Self::Top(b)) = (*self, *other) {
             return a == b;
         }
-        let (mut buf_a, mut buf_b) = ([0u8; 12], [0u8; 12]);
-        let (a, b) = (self.as_slices(&mut buf_a), other.as_slices(&mut buf_b));
-        let len_a: usize = a.iter().map(|s| s.len()).sum();
-        let len_b: usize = b.iter().map(|s| s.len()).sum();
-        if len_a != len_b {
-            return false;
-        }
-        let (mut ai, mut bi) = (a.len(), b.len());
-        let (mut sa, mut sb): (&[u8], &[u8]) = (b"", b"");
-        loop {
-            while sa.is_empty() && ai > 0 {
-                ai -= 1;
-                sa = a[ai];
-            }
-            while sb.is_empty() && bi > 0 {
-                bi -= 1;
-                sb = b[bi];
-            }
-            if sa.is_empty() && sb.is_empty() {
-                return true;
-            }
-            let k = sa.len().min(sb.len());
-            if sa[sa.len() - k..] != sb[sb.len() - k..] {
-                return false;
-            }
-            sa = &sa[..sa.len() - k];
-            sb = &sb[..sb.len() - k];
-        }
+        let (mut ba, mut bb) = ([0u8; 12], [0u8; 12]);
+        let (a, b) = (self.as_slices(&mut ba), other.as_slices(&mut bb));
+        a.iter().map(|s| s.len()).sum::<usize>() == b.iter().map(|s| s.len()).sum::<usize>()
+            && a.iter()
+                .rev()
+                .flat_map(|s| s.iter().rev())
+                .eq(b.iter().rev().flat_map(|s| s.iter().rev()))
     }
 }
 
@@ -2176,50 +1683,33 @@ impl std::hash::Hash for DistilledPath<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         const HALF: usize = 64;
         const CAP: usize = HALF * 2;
-        let mut suffix_buf = [0u8; 12];
-        let slices = self.as_slices(&mut suffix_buf);
-        let total_len: usize = slices.iter().map(|s| s.len()).sum();
-        let mut buf = [0u8; CAP];
-        let head_limit = if total_len <= CAP { total_len } else { HALF };
-        let mut pos = 0usize;
+        let mut sbuf = [0u8; 12];
+        let slices = self.as_slices(&mut sbuf);
+        let total: usize = slices.iter().map(|s| s.len()).sum();
+        let (head, used) = (if total <= CAP { total } else { HALF }, total.min(CAP));
+        let (mut buf, mut pos) = ([0u8; CAP], 0usize);
         for s in slices {
-            let take = s.len().min(head_limit - pos);
-            if take > 0 {
-                buf[pos..pos + take].copy_from_slice(&s[..take]);
-                pos += take;
-                if pos == head_limit {
+            let n = s.len().min(head - pos);
+            buf[pos..pos + n].copy_from_slice(&s[..n]);
+            pos += n;
+            if pos == head {
+                break;
+            }
+        }
+        if total > CAP {
+            let mut end = CAP;
+            for s in slices.iter().rev() {
+                let n = s.len().min(end - HALF);
+                end -= n;
+                buf[end..end + n].copy_from_slice(&s[s.len() - n..]);
+                if end == HALF {
                     break;
                 }
             }
         }
-        let used = if total_len <= CAP {
-            total_len
-        } else {
-            let mut tail_pos = CAP;
-            for s in slices.iter().rev() {
-                let take = s.len().min(tail_pos - HALF);
-                if take > 0 {
-                    tail_pos -= take;
-                    buf[tail_pos..tail_pos + take].copy_from_slice(&s[s.len() - take..]);
-                    if tail_pos == HALF {
-                        break;
-                    }
-                }
-            }
-            CAP
-        };
-        state.write_usize(total_len);
+        state.write_usize(total);
         state.write(&buf[..used]);
     }
-}
-
-fn escape_col_name(
-    w: &mut BoundedWriter,
-    path: DistilledPath<'_>,
-    is_md: bool,
-    max_chars: usize,
-) -> String {
-    w.escape_cell(path.to_bounded_cow(max_chars).as_ref(), max_chars, is_md)
 }
 
 struct DistilledCol<'a> {
@@ -2243,34 +1733,30 @@ struct CollectedDistilledCols<'a> {
     flattened_subkeys: HashMap<&'a str, HashSet<&'a str>>,
 }
 
+impl<'a> DistilledCol<'a> {
+    fn new(path: DistilledPath<'a>) -> Self {
+        Self {
+            path,
+            is_date: path.is_date_key(),
+        }
+    }
+}
+
 fn allocate_flattened_col_path<'a>(
     parent: &'a str,
     sub: &'a str,
     seen_raw: &HashSet<DistilledPath<'a>>,
     used: &mut HashSet<DistilledPath<'a>>,
 ) -> DistilledPath<'a> {
-    for (arrow, suffix) in [(false, 0u32), (true, 0u32)] {
-        let candidate = DistilledPath::Nested {
-            parent,
-            sub,
-            arrow,
-            suffix,
-        };
-        if !seen_raw.contains(&candidate) && !used.contains(&candidate) {
-            used.insert(candidate);
-            return candidate;
-        }
-    }
-    let mut suffix = 2u32;
+    let mut suffix = 0u32;
     loop {
         let candidate = DistilledPath::Nested {
             parent,
             sub,
-            arrow: true,
-            suffix,
+            arrow: suffix != 0,
+            suffix: if suffix <= 1 { 0 } else { suffix },
         };
-        if !seen_raw.contains(&candidate) && !used.contains(&candidate) {
-            used.insert(candidate);
+        if !seen_raw.contains(&candidate) && used.insert(candidate) {
             return candidate;
         }
         suffix += 1;
@@ -2280,129 +1766,86 @@ fn allocate_flattened_col_path<'a>(
 fn collect_distilled_columns<'a>(
     items: &[&'a serde_json::Map<String, Value>],
 ) -> CollectedDistilledCols<'a> {
-    let sample_len = items.len().min(MAX_DATA_TABLE_ROWS);
-    let mut raw_keys: Vec<&'a str> = Vec::new();
-    let mut seen_raw: HashSet<DistilledPath<'a>> = HashSet::new();
-    let mut truncated_keys = false;
-    'collect_keys: for map in &items[..sample_len] {
+    let sample = &items[..items.len().min(MAX_DATA_TABLE_ROWS)];
+    let (mut raw_keys, mut seen_raw, mut truncated_keys) = (Vec::new(), HashSet::new(), false);
+    'k: for map in sample {
         for key in map.keys() {
-            let top = DistilledPath::Top(key.as_str());
-            if !seen_raw.contains(&top) {
+            if seen_raw.insert(DistilledPath::Top(key.as_str())) {
                 if raw_keys.len() >= JSON_DISTILL_MAX_RAW_KEYS {
                     truncated_keys = true;
-                    break 'collect_keys;
+                    break 'k;
                 }
-                seen_raw.insert(top);
                 raw_keys.push(key.as_str());
             }
         }
     }
-
-    if raw_keys.len() <= JSON_WIDE_COL_THRESHOLD {
-        let cols = raw_keys
-            .into_iter()
-            .map(|k| {
-                let path = DistilledPath::Top(k);
-                DistilledCol {
-                    path,
-                    is_date: path.is_date_key(),
-                }
-            })
-            .collect();
-        return CollectedDistilledCols {
-            cols,
-            dropped_cols: Vec::new(),
-            dropped_overflow: 0,
-            truncated_keys,
-            seen_raw,
-            flattened_subkeys: HashMap::new(),
-        };
-    }
-
-    let mut used_names: HashSet<DistilledPath<'a>> = HashSet::new();
-    let mut cols = Vec::new();
-    let mut dropped_cols: Vec<DistilledPath<'a>> = Vec::new();
-    let mut dropped_overflow = 0usize;
-    let mut flattened_subkeys: HashMap<&'a str, HashSet<&'a str>> = HashMap::new();
-
+    let (mut used, mut cols, mut dropped_cols, mut dropped_overflow, mut flattened_subkeys) = (
+        HashSet::new(),
+        Vec::new(),
+        Vec::new(),
+        0usize,
+        HashMap::new(),
+    );
+    let flatten = raw_keys.len() > JSON_WIDE_COL_THRESHOLD;
     for key in raw_keys {
-        let mut has_object = false;
-        let mut all_object_or_null = true;
-        let mut subkeys: Vec<&'a str> = Vec::new();
-        let mut seen_sub: HashSet<&'a str> = HashSet::new();
-        let mut dropped_cap_subs: Vec<&'a str> = Vec::new();
-        let mut local_dropped_overflow = 0usize;
-        let mut non_scalar_subs: Vec<&'a str> = Vec::new();
-        let mut seen_non_scalar: HashSet<&'a str> = HashSet::new();
-        let remaining_dropped_cap = MAX_OMITTED_COL_CANDIDATES.saturating_sub(dropped_cols.len());
-        for map in &items[..sample_len] {
+        if !flatten {
+            cols.push(DistilledCol::new(DistilledPath::Top(key)));
+            continue;
+        }
+        let (mut has_obj, mut all_obj, mut local_overflow) = (false, true, 0usize);
+        let (mut subkeys, mut seen_sub, mut dropped, mut non_scalar) =
+            (Vec::new(), HashSet::new(), Vec::new(), Vec::new());
+        let rem = MAX_OMITTED_COL_CANDIDATES.saturating_sub(dropped_cols.len());
+        for map in sample {
             match map.get(key) {
                 None | Some(Value::Null) => {}
                 Some(Value::Object(sub)) => {
-                    has_object = true;
+                    has_obj = true;
                     for (sk, sv) in sub {
                         let sk = sk.as_str();
-                        if is_scalar(sv)
-                            || matches!(sv, Value::Array(a) if a.len() <= 8 && a.iter().all(is_scalar))
-                        {
-                            if seen_sub.insert(sk) {
-                                if subkeys.len() < JSON_DISTILL_MAX_FLATTEN_SUBKEYS {
-                                    subkeys.push(sk);
-                                } else if dropped_cap_subs.len() < remaining_dropped_cap {
-                                    dropped_cap_subs.push(sk);
-                                } else {
-                                    local_dropped_overflow += 1;
-                                }
+                        if !is_inline_json_value(sv) {
+                            if !non_scalar.contains(&sk) {
+                                non_scalar.push(sk);
                             }
-                        } else if seen_non_scalar.insert(sk) {
-                            non_scalar_subs.push(sk);
+                        } else if seen_sub.insert(sk) {
+                            if subkeys.len() < JSON_DISTILL_MAX_FLATTEN_SUBKEYS {
+                                subkeys.push(sk);
+                            } else if dropped.len() < rem {
+                                dropped.push(sk);
+                            } else {
+                                local_overflow += 1;
+                            }
                         }
                     }
                 }
                 Some(_) => {
-                    all_object_or_null = false;
+                    all_obj = false;
                     break;
                 }
             }
         }
-        if has_object && all_object_or_null && !subkeys.is_empty() {
-            let subkey_set: HashSet<&'a str> = subkeys.iter().copied().collect();
-            for sk in subkeys {
-                let path = allocate_flattened_col_path(key, sk, &seen_raw, &mut used_names);
-                cols.push(DistilledCol {
-                    path,
-                    is_date: path.is_date_key(),
-                });
-            }
-            if !dropped_cap_subs.is_empty() || local_dropped_overflow > 0 {
-                truncated_keys = true;
-            }
-            for sk in dropped_cap_subs.into_iter().chain(
-                non_scalar_subs
-                    .into_iter()
-                    .filter(|sk| !seen_sub.contains(sk)),
-            ) {
+        if has_obj && all_obj && !subkeys.is_empty() {
+            flattened_subkeys.insert(key, subkeys.iter().copied().collect());
+            cols.extend(subkeys.into_iter().map(|sk| {
+                DistilledCol::new(allocate_flattened_col_path(key, sk, &seen_raw, &mut used))
+            }));
+            for sk in dropped
+                .into_iter()
+                .chain(non_scalar.into_iter().filter(|sk| !seen_sub.contains(sk)))
+            {
                 truncated_keys = true;
                 if dropped_cols.len() < MAX_OMITTED_COL_CANDIDATES {
-                    dropped_cols.push(allocate_flattened_col_path(
-                        key,
-                        sk,
-                        &seen_raw,
-                        &mut used_names,
-                    ));
+                    dropped_cols.push(allocate_flattened_col_path(key, sk, &seen_raw, &mut used));
                 } else {
                     dropped_overflow += 1;
                 }
             }
-            dropped_overflow += local_dropped_overflow;
-            flattened_subkeys.insert(key, subkey_set);
+            truncated_keys |= local_overflow > 0;
+            dropped_overflow += local_overflow;
         } else {
             let path = DistilledPath::Top(key);
-            used_names.insert(path);
-            cols.push(DistilledCol {
-                path,
-                is_date: path.is_date_key(),
-            });
+            used.insert(path);
+            cols.push(DistilledCol::new(path));
         }
     }
     CollectedDistilledCols {
@@ -2415,580 +1858,405 @@ fn collect_distilled_columns<'a>(
     }
 }
 
-fn write_omitted_columns_footer(
-    w: &mut BoundedWriter,
-    omitted_names: &[DistilledPath<'_>],
-    extra_omitted: usize,
-    is_md: bool,
-) {
-    let total = omitted_names.len() + extra_omitted;
-    if total == 0 || w.check_full_before_item() {
-        return;
-    }
-    let footer_cap = MAX_OMITTED_COL_FOOTER_BYTES.min(w.remaining());
-    let mut body = String::new();
-    let mut emitted = 0usize;
-    for &path in omitted_names {
-        let escaped = escape_col_name(w, path, is_md, 128);
-        let sep_len = if emitted == 0 { 0 } else { 2 };
-        if emitted > 0 && body.len() + sep_len + escaped.len() > footer_cap {
-            break;
-        }
-        if emitted > 0 {
-            body.push_str(", ");
-        }
-        body.push_str(&escaped);
-        emitted += 1;
-    }
-    let remaining = total.saturating_sub(emitted);
-    if remaining > 0 {
-        w.mark_structural_truncation();
-        if emitted > 0 {
-            body.push_str(", ");
-        }
-        body.push_str(&format!("... (+{remaining} more)"));
-    }
-    if is_md {
-        w.push_line("");
-    }
-    w.push_note(is_md, &format!("Omitted columns: {body}"));
-}
-
-fn is_empty_json_cell(val: Option<&Value>) -> bool {
-    match val {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) => s.trim().is_empty(),
-        _ => false,
-    }
-}
-
-fn write_shared_fields_block(
-    w: &mut BoundedWriter,
-    constant_fields: &[(DistilledPath<'_>, String)],
-    empty_fields: &[DistilledPath<'_>],
-    is_md: bool,
-    heading_level: usize,
-) {
-    if (constant_fields.is_empty() && empty_fields.is_empty()) || w.check_full_before_item() {
-        return;
-    }
-    if is_md {
-        let hashes = "#".repeat(heading_level.clamp(2, 6));
-        w.push_line(&format!("{hashes} Shared fields"));
-        w.push_line("");
-    } else {
-        w.push_line("[Shared fields]");
-    }
-    for (k, v) in constant_fields {
-        if w.check_full_before_item() {
-            break;
-        }
-        let ek = escape_col_name(w, *k, is_md, MAX_DATA_CELL_CHARS);
-        let ev = w.escape_cell(v, MAX_DATA_CELL_CHARS, is_md);
-        w.push_kv(is_md, &ek, &ev);
-    }
-    if !empty_fields.is_empty() && !w.check_full_before_item() {
-        let names: Vec<String> = empty_fields
-            .iter()
-            .map(|&name| escape_col_name(w, name, is_md, 128))
-            .collect();
-        w.push_kv(is_md, "Empty/null in all records", &names.join(", "));
-    }
-    w.push_line("");
-}
-
-fn write_distilled_vertical_records<'a>(
-    w: &mut BoundedWriter,
-    items: &[&'a serde_json::Map<String, Value>],
-    cols: &[(&DistilledCol<'a>, ColHtmlScan)],
-    total_rows: usize,
-    render: JsonRenderFlags,
-    heading_level: usize,
-) {
-    if items.is_empty() || w.check_full_before_item() {
-        return;
-    }
-    let is_md = render.is_md;
-    let hashes = is_md.then(|| "#".repeat(heading_level.clamp(2, 6)));
-    let rendered_cols: Vec<(&DistilledCol<'a>, ColHtmlScan, String)> = cols
-        .iter()
-        .take(MAX_DATA_TOP_KEYS)
-        .map(|&(col, html_scan)| {
-            let escaped = escape_col_name(w, col.path, is_md, MAX_DATA_CELL_CHARS);
-            (col, html_scan, escaped)
-        })
-        .collect();
-    for (idx, map) in items.iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
-        if w.check_full_before_item() {
-            break;
-        }
-        write_record_heading(w, idx, hashes.as_deref());
-        for (col, html_scan, ek) in &rendered_cols {
-            if w.check_full_before_item() {
-                break;
-            }
-            let val = col.path.get(map);
-            if let Some(Value::String(raw_html)) = val {
-                let is_html = match *html_scan {
-                    ColHtmlScan::Clean => false,
-                    ColHtmlScan::FirstHit(hit_row) if idx < hit_row => false,
-                    ColHtmlScan::FirstHit(hit_row) if idx == hit_row => true,
-                    ColHtmlScan::FirstHit(_) | ColHtmlScan::Unknown => {
-                        looks_like_embedded_html(raw_html)
-                    }
-                };
-                if is_html {
-                    let rendered = render_embedded_html(raw_html, render);
-                    if is_md {
-                        if rendered.contains('\n') {
-                            w.push_line(&format!("- **{ek}**:"));
-                            w.push_line("");
-                            w.push_line(&rendered);
-                            w.push_line("");
-                        } else {
-                            w.push_line(&format!("- **{ek}**: {rendered}"));
-                        }
-                    } else if rendered.contains('\n') {
-                        w.push_line(&format!("{ek}:"));
-                        w.push_line(&rendered);
-                    } else {
-                        w.push_line(&format!("{ek}: {rendered}"));
-                    }
-                    continue;
-                }
-            }
-            let formatted = val
-                .map(|v| {
-                    if is_lossy_scalar_summary(v) {
-                        w.mark_structural_truncation();
-                    }
-                    format_json_scalar_with_date(col.is_date, v)
-                })
-                .unwrap_or_default();
-            let ev = w.escape_cell(&formatted, MAX_DATA_CELL_CHARS, is_md);
-            w.push_kv(is_md, ek, &ev);
-        }
-        w.push_line("");
-    }
-    write_records_overflow_note(w, total_rows, is_md);
-}
-
-fn write_distilled_json_array(
-    w: &mut BoundedWriter,
-    arr: &[Value],
-    typed_arr: Option<&[Value]>,
-    render: JsonRenderFlags,
-    heading_level: usize,
-    depth: usize,
-) {
-    let obj_refs: Vec<&serde_json::Map<String, Value>> =
-        arr.iter().filter_map(Value::as_object).collect();
-    write_distilled_json_array_with_objs(
-        w,
-        arr,
-        &obj_refs,
-        typed_arr,
-        render,
-        heading_level,
-        depth,
-    );
-}
-
-fn write_distilled_json_array_with_objs(
-    w: &mut BoundedWriter,
-    arr: &[Value],
-    obj_refs: &[&serde_json::Map<String, Value>],
-    typed_arr: Option<&[Value]>,
-    render: JsonRenderFlags,
-    heading_level: usize,
-    depth: usize,
-) {
-    let is_md = render.is_md;
-    if arr.is_empty()
-        || depth >= MAX_DATA_NESTING_DEPTH
-        || obj_refs.is_empty()
-        || obj_refs.len() != arr.len()
-    {
-        write_json_array_with_objs(w, arr, obj_refs, is_md, heading_level, depth);
-        return;
-    }
-
-    let collected = collect_distilled_columns(obj_refs);
-    let all_cols = collected.cols;
-    if all_cols.is_empty() {
-        write_json_array_with_objs(w, arr, obj_refs, is_md, heading_level, depth);
-        return;
-    }
-
-    let sample_len = obj_refs.len().min(MAX_DATA_TABLE_ROWS);
-    let mut dropped_cols = collected.dropped_cols;
-    let dropped_overflow = collected.dropped_overflow;
-    let mut structural_omission =
-        collected.truncated_keys || !dropped_cols.is_empty() || dropped_overflow > 0;
-    let mut has_unseen_tail_keys = false;
-    if obj_refs.len() > sample_len {
-        structural_omission = true;
-        'tail: for map in &obj_refs[sample_len..] {
-            for (k, v) in *map {
-                if !collected.seen_raw.contains(&DistilledPath::Top(k.as_str())) {
-                    has_unseen_tail_keys = true;
-                    break 'tail;
-                }
-                if let Some(sub_set) = collected.flattened_subkeys.get(k.as_str()) {
-                    match v {
-                        Value::Null => {}
-                        Value::Object(sub) => {
-                            if sub.keys().any(|sk| !sub_set.contains(sk.as_str())) {
-                                has_unseen_tail_keys = true;
-                                break 'tail;
-                            }
-                        }
-                        _ => {
-                            has_unseen_tail_keys = true;
-                            break 'tail;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let hoist =
-        obj_refs.len() >= JSON_DISTILL_MIN_HOIST_ROWS && all_cols.len() > JSON_WIDE_COL_THRESHOLD;
-    let mut constant_fields: Vec<(DistilledPath<'_>, String)> = Vec::new();
-    let mut empty_fields: Vec<DistilledPath<'_>> = Vec::new();
-    let mut varying_indices: Vec<usize> = Vec::new();
-
-    if hoist {
-        let typed_objs: Option<Vec<&serde_json::Map<String, Value>>> = typed_arr
-            .filter(|ta| ta.len() == arr.len())
-            .map(|ta| ta.iter().filter_map(Value::as_object).collect())
-            .filter(|to: &Vec<_>| to.len() == obj_refs.len());
-        for (idx, col) in all_cols.iter().enumerate() {
-            let first_raw = col.path.get(obj_refs[0]);
-            let first_typed = typed_objs.as_deref().map(|to| col.path.get(to[0]));
-            let all_same_typed = obj_refs[1..].iter().enumerate().all(|(i, map)| {
-                col.path.get(map) == first_raw
-                    && typed_objs
-                        .as_deref()
-                        .zip(first_typed)
-                        .is_none_or(|(to, ft)| col.path.get(to[i + 1]) == ft)
-            });
-            if !all_same_typed {
-                varying_indices.push(idx);
-                continue;
-            }
-            if is_empty_json_cell(first_raw) {
-                empty_fields.push(col.path);
-            } else if let Some(v) = first_raw {
-                if is_lossy_scalar_summary(v) {
-                    varying_indices.push(idx);
-                } else {
-                    constant_fields.push((col.path, format_json_scalar_with_date(col.is_date, v)));
-                }
-            } else {
-                varying_indices.push(idx);
-            }
-        }
-        write_shared_fields_block(w, &constant_fields, &empty_fields, is_md, heading_level);
-        if varying_indices.is_empty() {
-            if structural_omission || arr.len() > sample_len {
-                w.mark_structural_truncation();
-                let msg = if arr.len() > sample_len {
-                    if has_unseen_tail_keys {
-                        format!("Showing shared fields for first {sample_len} of {} records; later records contain additional fields", arr.len())
-                    } else {
-                        format!(
-                            "Showing {sample_len} of {} records (shared fields above)",
-                            arr.len()
-                        )
-                    }
-                } else {
-                    format!("All {} records share the scalar fields above", arr.len())
-                };
-                w.push_note(is_md, &msg);
-                write_omitted_columns_footer(w, &dropped_cols, dropped_overflow, is_md);
-            } else {
-                w.push_note(
-                    is_md,
-                    &format!("All {} records share the fields above", arr.len()),
-                );
-            }
+impl BoundedWriter {
+    fn write_omitted_columns_footer(
+        &mut self,
+        omitted: &[DistilledPath<'_>],
+        extra: usize,
+        is_md: bool,
+    ) {
+        let total = omitted.len() + extra;
+        if total == 0 || self.check_full_before_item() {
             return;
         }
-    } else {
-        varying_indices.extend(0..all_cols.len());
-    }
-
-    let mut col_html_scan = vec![ColHtmlScan::Unknown; all_cols.len()];
-    let mut use_vertical = false;
-    for &idx in &varying_indices {
-        let col = &all_cols[idx];
-        let mut hit_row = None;
-        for (row_idx, map) in obj_refs[..sample_len].iter().enumerate() {
-            if matches!(col.path.get(map), Some(Value::String(s)) if looks_like_embedded_html(s)) {
-                hit_row = Some(row_idx);
+        let cap = MAX_OMITTED_COL_FOOTER_BYTES.min(if self.truncated {
+            0
+        } else {
+            self.limit.saturating_sub(self.buf.len())
+        });
+        let (mut body, mut emitted) = (String::new(), 0usize);
+        for &path in omitted {
+            let esc = self.escape_col(path, is_md, 128);
+            if emitted > 0 && body.len() + 2 + esc.len() > cap {
                 break;
             }
+            if emitted > 0 {
+                body.push_str(", ");
+            }
+            body.push_str(&esc);
+            emitted += 1;
         }
-        if let Some(row_idx) = hit_row {
-            col_html_scan[idx] = ColHtmlScan::FirstHit(row_idx);
-            use_vertical = true;
-            break;
+        if total > emitted {
+            self.mark_structural_truncation();
+            body.push_str(&format!(
+                "{}... (+{} more)",
+                if emitted > 0 { ", " } else { "" },
+                total - emitted
+            ));
         }
-        col_html_scan[idx] = ColHtmlScan::Clean;
+        if is_md {
+            self.push_line("");
+        }
+        self.push_note(is_md, &format!("Omitted columns: {body}"));
     }
 
-    let max_display_cols = if use_vertical {
-        JSON_DISTILL_MAX_VERTICAL_COLS
-    } else {
-        JSON_DISTILL_MAX_TABLE_COLS
-    };
-
-    let (selected_indices, mut omitted_names): (Vec<usize>, Vec<DistilledPath<'_>>) =
-        if varying_indices.len() > max_display_cols {
-            let mut scored: Vec<(usize, f64)> = varying_indices
+    fn write_distilled_json_array_with_objs(
+        &mut self,
+        arr: &[Value],
+        obj_refs: &[&serde_json::Map<String, Value>],
+        typed_arr: Option<&[Value]>,
+        render: JsonRenderFlags,
+        heading_level: usize,
+        depth: usize,
+    ) {
+        let is_md = render.is_md;
+        let is_empty = |v: Option<&Value>| {
+            matches!(v, None | Some(Value::Null))
+                || matches!(v, Some(Value::String(s)) if s.trim().is_empty())
+        };
+        let Some(collected) = (!arr.is_empty()
+            && depth < MAX_DATA_NESTING_DEPTH
+            && !obj_refs.is_empty()
+            && obj_refs.len() == arr.len())
+        .then(|| collect_distilled_columns(obj_refs))
+        .filter(|c| !c.cols.is_empty()) else {
+            return self.write_json_array_with_objs(arr, obj_refs, is_md, heading_level, depth);
+        };
+        let sample_len = obj_refs.len().min(MAX_DATA_TABLE_ROWS);
+        let structural_omission = collected.truncated_keys
+            || !collected.dropped_cols.is_empty()
+            || collected.dropped_overflow > 0
+            || obj_refs.len() > sample_len;
+        let all_cols = &collected.cols;
+        let mut varying_indices = Vec::new();
+        if obj_refs.len() >= JSON_DISTILL_MIN_HOIST_ROWS && all_cols.len() > JSON_WIDE_COL_THRESHOLD
+        {
+            let (mut constants, mut empties) = (Vec::new(), Vec::new());
+            let typed_objs: Option<Vec<_>> = typed_arr
+                .filter(|ta| ta.len() == arr.len())
+                .and_then(|ta| ta.iter().map(Value::as_object).collect());
+            for (idx, col) in all_cols.iter().enumerate() {
+                let first = col.path.get(obj_refs[0]);
+                let first_t = typed_objs.as_deref().map(|to| col.path.get(to[0]));
+                let same = obj_refs[1..].iter().enumerate().all(|(i, m)| {
+                    col.path.get(m) == first
+                        && typed_objs
+                            .as_deref()
+                            .zip(first_t)
+                            .is_none_or(|(to, ft)| col.path.get(to[i + 1]) == ft)
+                });
+                match (
+                    same,
+                    is_empty(first),
+                    first.filter(|v| !is_lossy_scalar_summary(v)),
+                ) {
+                    (true, true, _) => empties.push(col.path),
+                    (true, false, Some(v)) => {
+                        constants.push((col.path, format_json_scalar_with_date(col.is_date, v)))
+                    }
+                    _ => varying_indices.push(idx),
+                }
+            }
+            if (!constants.is_empty() || !empties.is_empty()) && !self.check_full_before_item() {
+                self.push_line(&if is_md {
+                    format!("{} Shared fields\n", "#".repeat(heading_level.clamp(2, 6)))
+                } else {
+                    "[Shared fields]".into()
+                });
+                for (k, v) in &constants {
+                    if !self.push_escaped_kv(is_md, &k.to_bounded_cow(MAX_DATA_CELL_CHARS), v) {
+                        break;
+                    }
+                }
+                if !empties.is_empty() && !self.check_full_before_item() {
+                    let names: Vec<_> = empties
+                        .iter()
+                        .map(|&n| self.escape_col(n, is_md, 128))
+                        .collect();
+                    self.push_kv(is_md, "Empty/null in all records", &names.join(", "));
+                }
+                self.push_line("");
+            }
+            if varying_indices.is_empty() {
+                let unseen_tail = obj_refs.len() > sample_len
+                    && obj_refs[sample_len..].iter().any(|map| {
+                        map.iter().any(|(k, v)| {
+                            !collected.seen_raw.contains(&DistilledPath::Top(k.as_str()))
+                                || collected.flattened_subkeys.get(k.as_str()).is_some_and(|subs| {
+                                    matches!(v, Value::Object(sub) if sub.keys().any(|sk| !subs.contains(sk.as_str())))
+                                        || !matches!(v, Value::Null | Value::Object(_))
+                                })
+                        })
+                    });
+                let msg = match (arr.len() > sample_len, unseen_tail, structural_omission) {
+                    (true, true, _) => format!(
+                        "Showing shared fields for first {sample_len} of {} records; later records contain additional fields",
+                        arr.len()
+                    ),
+                    (true, false, _) => {
+                        format!("Showing {sample_len} of {} records (shared fields above)", arr.len())
+                    }
+                    (false, _, true) => {
+                        format!("All {} records share the scalar fields above", arr.len())
+                    }
+                    (false, _, false) => {
+                        self.push_note(
+                            is_md,
+                            &format!("All {} records share the fields above", arr.len()),
+                        );
+                        return;
+                    }
+                };
+                self.mark_structural_truncation();
+                self.push_note(is_md, &msg);
+                return self.write_omitted_columns_footer(
+                    &collected.dropped_cols,
+                    collected.dropped_overflow,
+                    is_md,
+                );
+            }
+        } else {
+            varying_indices.extend(0..all_cols.len());
+        }
+        let mut scans = vec![ColHtmlScan::Unknown; all_cols.len()];
+        let mut use_vertical = false;
+        for &idx in &varying_indices {
+            if let Some(r) = obj_refs[..sample_len].iter().position(|m| matches!(all_cols[idx].path.get(m), Some(Value::String(s)) if looks_like_embedded_html(s))) {
+                scans[idx] = ColHtmlScan::FirstHit(r);
+                use_vertical = true;
+                break;
+            }
+            scans[idx] = ColHtmlScan::Clean;
+        }
+        let max_cols = if use_vertical {
+            JSON_DISTILL_MAX_VERTICAL_COLS
+        } else {
+            JSON_DISTILL_MAX_TABLE_COLS
+        };
+        let (selected, mut omitted) = if varying_indices.len() > max_cols {
+            let mut scored: Vec<_> = varying_indices
                 .iter()
                 .map(|&idx| {
                     let col = &all_cols[idx];
-                    let mut present = 0usize;
-                    let mut total_width = 0usize;
-                    let mut distinct: HashSet<Cow<'_, str>> = HashSet::new();
-                    for map in &obj_refs[..sample_len] {
-                        let raw_v = col.path.get(map);
-                        if !is_empty_json_cell(raw_v) {
-                            let raw_text = scalar_summary_cow(raw_v.unwrap());
+                    let (mut present, mut width, mut distinct) = (0usize, 0usize, HashSet::new());
+                    for m in &obj_refs[..sample_len] {
+                        if let Some(v) = col.path.get(m).filter(|v| !is_empty(Some(v))) {
+                            let txt = scalar_summary_cow(v);
                             present += 1;
-                            total_width += raw_text.chars().count();
-                            distinct.insert(raw_text);
+                            width += txt.chars().count();
+                            distinct.insert(txt);
                         }
                     }
-                    let base_score = if present == 0 {
+                    let base = if present == 0 {
                         0.0
                     } else {
-                        let avg_width = (total_width as f64 / present as f64).max(1.0);
-                        (distinct.len() as f64 / present as f64) / avg_width
+                        (distinct.len() as f64 / present as f64)
+                            / (width as f64 / present as f64).max(1.0)
                     };
-                    let score = if col.path.is_nested() {
-                        base_score * 0.25
-                    } else {
-                        base_score
-                    };
-                    (idx, score)
+                    (
+                        idx,
+                        if col.path.is_nested() {
+                            base * 0.25
+                        } else {
+                            base
+                        },
+                    )
                 })
                 .collect();
             scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let mut kept: Vec<usize> = scored
-                .iter()
-                .take(max_display_cols)
-                .map(|&(idx, _)| idx)
-                .collect();
+            let mut kept: Vec<_> = scored.iter().take(max_cols).map(|&(i, _)| i).collect();
             kept.sort_unstable();
-            let kept_set: HashSet<usize> = kept.iter().copied().collect();
-            let omitted: Vec<DistilledPath<'_>> = varying_indices
+            let omitted = varying_indices
                 .iter()
-                .filter(|idx| !kept_set.contains(idx))
-                .map(|&idx| all_cols[idx].path)
+                .filter(|i| !kept.contains(i))
+                .map(|&i| all_cols[i].path)
                 .collect();
             (kept, omitted)
         } else {
             (varying_indices, Vec::new())
         };
-
-    omitted_names.append(&mut dropped_cols);
-
-    if structural_omission
-        || arr.len() > MAX_DATA_TABLE_ROWS
-        || !omitted_names.is_empty()
-        || dropped_overflow > 0
-    {
-        w.mark_structural_truncation();
-    }
-
-    if use_vertical {
-        let selected_cols: Vec<(&DistilledCol<'_>, ColHtmlScan)> = selected_indices
-            .iter()
-            .map(|&i| (&all_cols[i], col_html_scan[i]))
-            .collect();
-        write_distilled_vertical_records(
-            w,
-            obj_refs,
-            &selected_cols,
-            arr.len(),
-            render,
-            heading_level,
+        omitted.extend_from_slice(&collected.dropped_cols);
+        self.omission_count += usize::from(
+            structural_omission || !omitted.is_empty() || collected.dropped_overflow > 0,
         );
-    } else {
-        let selected_cols: Vec<&DistilledCol<'_>> =
-            selected_indices.iter().map(|&i| &all_cols[i]).collect();
-        let headers: Vec<String> = selected_cols
-            .iter()
-            .map(|c| c.path.to_bounded_cow(MAX_DATA_CELL_CHARS).into_owned())
-            .collect();
-        let mut lossy = false;
-        let rows: Vec<Vec<String>> = obj_refs
-            .iter()
-            .take(MAX_DATA_TABLE_ROWS)
-            .map(|m| {
-                selected_cols
-                    .iter()
-                    .map(|c| {
-                        c.path
-                            .get(m)
-                            .map(|v| {
-                                if is_lossy_scalar_summary(v) {
-                                    lossy = true;
-                                }
-                                format_json_scalar_with_date(c.is_date, v)
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            })
-            .collect();
-        if lossy {
-            w.mark_structural_truncation();
-        }
-        write_table(w, &headers, &rows, arr.len(), is_md);
-    }
-
-    write_omitted_columns_footer(w, &omitted_names, dropped_overflow, is_md);
-}
-
-fn write_json_object(
-    w: &mut BoundedWriter,
-    map: &serde_json::Map<String, Value>,
-    typed_map: Option<&serde_json::Map<String, Value>>,
-    render: JsonRenderFlags,
-    heading_level: usize,
-    depth: usize,
-    distill: bool,
-) {
-    let is_md = render.is_md;
-    if map.is_empty() {
-        w.push_line(if is_md { "_Empty object._" } else { "(empty)" });
-        return;
-    }
-    if depth >= MAX_DATA_NESTING_DEPTH {
-        w.mark_structural_truncation();
-        w.push_line(&format!(
-            "{}{{{} keys; max nesting depth reached}}{}",
-            if is_md { "_" } else { "" },
-            map.len(),
-            if is_md { "_" } else { "" }
-        ));
-        return;
-    }
-
-    let mut scalar_rows: Vec<Vec<String>> = Vec::new();
-    let mut html_fields: Vec<(&String, &str)> = Vec::new();
-    let mut nested: Vec<(&String, &Value)> = Vec::new();
-    for (key, val) in map.iter().take(MAX_DATA_TOP_KEYS) {
-        if distill {
-            if let Value::String(s) = val {
-                if looks_like_embedded_html(s) {
-                    html_fields.push((key, s.as_str()));
-                    continue;
+        if use_vertical {
+            let rcols: Vec<_> = selected
+                .iter()
+                .take(MAX_DATA_TOP_KEYS)
+                .map(|&i| {
+                    (
+                        &all_cols[i],
+                        scans[i],
+                        self.escape_col(all_cols[i].path, is_md, MAX_DATA_CELL_CHARS),
+                    )
+                })
+                .collect();
+            self.write_record_blocks(obj_refs.len(), arr.len(), heading_level, is_md, |w, idx| {
+                for (col, scan, ek) in &rcols {
+                    if w.check_full_before_item() {
+                        break;
+                    }
+                    let val = col.path.get(obj_refs[idx]);
+                    if let Some(Value::String(s)) = val {
+                        if match *scan {
+                            ColHtmlScan::Clean => false,
+                            ColHtmlScan::FirstHit(h) => {
+                                idx == h || (idx > h && looks_like_embedded_html(s))
+                            }
+                            ColHtmlScan::Unknown => looks_like_embedded_html(s),
+                        } {
+                            let rendered = render_embedded_html(s, render);
+                            if !rendered.contains('\n') {
+                                w.push_kv(is_md, ek, &rendered);
+                            } else {
+                                w.push_line(&if is_md {
+                                    format!("- **{ek}**:\n\n{rendered}\n")
+                                } else {
+                                    format!("{ek}:\n{rendered}")
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    let text = val.map_or_else(String::new, |v| {
+                        w.omission_count += usize::from(is_lossy_scalar_summary(v));
+                        format_json_scalar_with_date(col.is_date, v)
+                    });
+                    let ev = w.escape_cell(&text, MAX_DATA_CELL_CHARS, is_md);
+                    w.push_kv(is_md, ek, &ev);
                 }
+            });
+        } else {
+            let cols: Vec<_> = selected.iter().map(|&i| &all_cols[i]).collect();
+            self.write_json_table(obj_refs, &cols, arr.len(), is_md);
+        }
+        self.write_omitted_columns_footer(&omitted, collected.dropped_overflow, is_md);
+    }
+
+    fn write_json_object(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        typed_map: Option<&serde_json::Map<String, Value>>,
+        render: JsonRenderFlags,
+        heading_level: usize,
+        depth: usize,
+        distill: bool,
+    ) {
+        let is_md = render.is_md;
+        if map.is_empty() {
+            self.push_line(if is_md { "_Empty object._" } else { "(empty)" });
+            return;
+        }
+        if depth >= MAX_DATA_NESTING_DEPTH {
+            self.mark_structural_truncation();
+            let em = if is_md { "_" } else { "" };
+            self.push_line(&format!(
+                "{em}{{{} keys; max nesting depth reached}}{em}",
+                map.len()
+            ));
+            return;
+        }
+        let (mut scalar_rows, mut html_fields, mut nested) = (Vec::new(), Vec::new(), Vec::new());
+        for (key, val) in map.iter().take(MAX_DATA_TOP_KEYS) {
+            match val {
+                Value::String(s) if distill && looks_like_embedded_html(s) => {
+                    html_fields.push((key, s.as_str()))
+                }
+                v if is_inline_json_value(v) => scalar_rows.push((
+                    key.as_str(),
+                    if distill {
+                        format_json_scalar(key, v)
+                    } else {
+                        scalar_summary(v)
+                    },
+                )),
+                v => nested.push((key, v)),
             }
         }
-        if is_scalar(val)
-            || matches!(val, Value::Array(a) if a.len() <= 8 && a.iter().all(is_scalar))
-        {
-            let formatted = if distill {
-                format_json_scalar(key, val)
+        if !scalar_rows.is_empty() {
+            if is_md {
+                self.write_table_fn(
+                    &["Key", "Value"],
+                    scalar_rows.len(),
+                    scalar_rows.len(),
+                    true,
+                    |i, out| out.extend([scalar_rows[i].0.to_owned(), scalar_rows[i].1.clone()]),
+                );
             } else {
-                scalar_summary(val)
-            };
-            scalar_rows.push(vec![key.clone(), formatted]);
-        } else {
-            nested.push((key, val));
-        }
-    }
-
-    if !scalar_rows.is_empty() {
-        let headers = vec!["Key".to_string(), "Value".to_string()];
-        if is_md {
-            write_table(w, &headers, &scalar_rows, scalar_rows.len(), true);
-        } else {
-            for row in &scalar_rows {
-                if w.check_full_before_item() {
-                    break;
-                }
-                let k = w.escape_text_cell(&row[0], MAX_DATA_CELL_CHARS);
-                let v = w.escape_text_cell(&row[1], MAX_DATA_CELL_CHARS);
-                w.push_line(&format!("{k}: {v}"));
-            }
-        }
-        w.push_line("");
-    }
-
-    let hashes = "#".repeat(heading_level.clamp(2, 6));
-    for (key, raw_html) in html_fields {
-        if w.check_full_before_item() {
-            break;
-        }
-        let rendered = render_embedded_html(raw_html, render);
-        let note = w.track_outline.then(|| "string (HTML)".to_string());
-        w.push_key_heading_noted(&hashes, key, is_md, note);
-        w.push_line(&rendered);
-        w.push_line("");
-    }
-
-    for (key, val) in nested {
-        if w.check_full_before_item() {
-            break;
-        }
-        let note = w
-            .track_outline
-            .then(|| json_value_outline_note(val))
-            .flatten();
-        w.push_key_heading_noted(&hashes, key, is_md, note);
-        match val {
-            Value::Array(arr) => {
-                if distill {
-                    let typed_arr = typed_map
-                        .and_then(|tm| tm.get(key))
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice);
-                    write_distilled_json_array(
-                        w,
-                        arr,
-                        typed_arr,
-                        render,
-                        (heading_level + 1).min(6),
-                        depth + 1,
-                    );
-                } else {
-                    write_json_array(w, arr, is_md, (heading_level + 1).min(6), depth + 1);
+                for (k, v) in &scalar_rows {
+                    if !self.push_escaped_kv(false, k, v) {
+                        break;
+                    }
                 }
             }
-            Value::Object(sub) => {
-                let typed_sub = typed_map
-                    .and_then(|tm| tm.get(key))
-                    .and_then(Value::as_object);
-                write_json_object(
-                    w,
+            self.push_line("");
+        }
+        let hashes = "#".repeat(heading_level.clamp(2, 6));
+        for (key, raw_html) in html_fields {
+            if self.check_full_before_item() {
+                break;
+            }
+            self.push_key_heading_noted(
+                &hashes,
+                key,
+                is_md,
+                self.track_outline.then(|| "string (HTML)".into()),
+            );
+            self.push_line(&render_embedded_html(raw_html, render));
+            self.push_line("");
+        }
+        for (key, val) in nested {
+            if self.check_full_before_item() {
+                break;
+            }
+            self.push_key_heading_noted(
+                &hashes,
+                key,
+                is_md,
+                self.track_outline
+                    .then(|| json_value_outline_note(val))
+                    .flatten(),
+            );
+            let (next_h, typed_v) = (
+                (heading_level + 1).min(6),
+                typed_map.and_then(|tm| tm.get(key)),
+            );
+            match val {
+                Value::Array(arr) => {
+                    let objs: Vec<_> = arr.iter().filter_map(Value::as_object).collect();
+                    if distill {
+                        self.write_distilled_json_array_with_objs(
+                            arr,
+                            &objs,
+                            typed_v.and_then(Value::as_array).map(Vec::as_slice),
+                            render,
+                            next_h,
+                            depth + 1,
+                        );
+                    } else {
+                        self.write_json_array_with_objs(arr, &objs, is_md, next_h, depth + 1);
+                    }
+                }
+                Value::Object(sub) => self.write_json_object(
                     sub,
-                    typed_sub,
+                    typed_v.and_then(Value::as_object),
                     render,
-                    (heading_level + 1).min(6),
+                    next_h,
                     depth + 1,
                     distill,
+                ),
+                _ => {}
+            }
+            self.push_line("");
+        }
+        if map.len() > MAX_DATA_TOP_KEYS {
+            self.mark_structural_truncation();
+            if !self.is_full() {
+                self.push_note(
+                    is_md,
+                    &format!("Showing {MAX_DATA_TOP_KEYS} of {} keys", map.len()),
                 );
             }
-            _ => {}
-        }
-        w.push_line("");
-    }
-
-    if map.len() > MAX_DATA_TOP_KEYS {
-        w.mark_structural_truncation();
-        if !w.is_full() {
-            w.push_note(
-                is_md,
-                &format!("Showing {MAX_DATA_TOP_KEYS} of {} keys", map.len()),
-            );
         }
     }
 }
@@ -3003,13 +2271,8 @@ fn project_json(
     let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(_) => {
-            return render_malformed_fallback(
-                body,
-                DataFormat::Json,
-                options,
-                input_too_large.then_some(DataWarningKind::InputTooLarge),
-            )
-            .into();
+            return render_malformed_fallback(body, DataFormat::Json, options, input_too_large)
+                .into()
         }
     };
     if let Some(api) = Specification::detect(&val) {
@@ -3023,22 +2286,20 @@ fn project_json(
             MAX_OPENAPI_OUTPUT_BYTES
         };
         let mut writer = BoundedWriter::new(limit);
-        let (selection, references_warning, open_api_spans) =
-            api.render(&mut writer, options, selection);
-        let truncated = writer.is_truncated() || input_too_large;
-        let output_warning =
-            data_warning(DataFormat::Json, input_too_large, false, writer.truncated);
-        let warning = match (output_warning, references_warning) {
-            (Some(output), Some(references)) => Some(format!("{output}; {references}")),
-            (output, references) => output.or(references),
+        let (selection, refs_warn, open_api_spans) = api.render(&mut writer, options, selection);
+        let out_warn = data_warning(DataFormat::Json, input_too_large, false, writer.truncated);
+        let warning = match (out_warn, refs_warn) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.or(b),
         };
+        let document = ExtractedDocument::plain(
+            api.title().map(str::to_owned),
+            writer.buf.trim().to_owned(),
+            writer.is_truncated() || input_too_large,
+        )
+        .with_warning(warning);
         return ExtractedDocumentDraft {
-            document: ExtractedDocument::plain(
-                api.title().map(str::to_owned),
-                writer.buf.trim().to_owned(),
-                truncated,
-            )
-            .with_warning(warning),
+            document,
             selection,
             open_api_spans,
         };
@@ -3047,15 +2308,21 @@ fn project_json(
         drop(val);
         return render_full_mode(body, DataFormat::Json, options, input_too_large).into();
     }
-    let root_type = json_value_type_name(&val);
+    let root_type = match val {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
     let allow_distill = options.focus.is_none();
-    let (val, typed_val) = if query_wants_raw_numbers(options) {
-        match preserve_numbers_rewritten(body) {
-            Some(preserved) => (preserved, allow_distill.then_some(val)),
-            None => (val, None),
-        }
-    } else {
-        (val, None)
+    let (val, typed_val) = match query_wants_raw_numbers(options)
+        .then(|| preserve_numbers_rewritten(body))
+        .flatten()
+    {
+        Some(preserved) => (preserved, allow_distill.then_some(val)),
+        None => (val, None),
     };
     let is_md = options.format == OutputFormat::Markdown;
     let render = JsonRenderFlags {
@@ -3063,88 +2330,87 @@ fn project_json(
         include_images: options.include_images,
         include_links: options.include_links,
     };
-    let mut w = BoundedWriter::new_with_outline(MAX_DATA_OUTPUT_BYTES, options.outline && is_md);
-
+    let mut w = BoundedWriter::new_for(options);
     w.push_summary_header_noted(
         is_md,
         &["Format: JSON".into(), format!("Root type: {root_type}")],
         w.track_outline
             .then(|| json_root_outline_note(&val, root_type, allow_distill)),
     );
-
-    let mut selection = super::AppliedSelection::None;
-    match &val {
-        Value::Object(map) => {
-            let typed_map = typed_val.as_ref().and_then(Value::as_object);
-            if let Some((container_key, arr)) = detect_single_array_envelope(map) {
-                let typed_arr = typed_map
-                    .and_then(|tm| tm.get(container_key))
+    let res = match (&val, typed_val.as_ref()) {
+        (Value::Object(map), tv) => {
+            if let Some((ck, arr)) = detect_single_array_envelope(map) {
+                let ta = tv
+                    .and_then(Value::as_object)
+                    .and_then(|tm| tm.get(ck))
                     .and_then(Value::as_array)
                     .map(Vec::as_slice);
-                selection = project_json_array(
+                Some(project_json_array(
                     &mut w,
                     arr,
-                    typed_arr,
+                    ta,
                     options,
                     render,
-                    Some((map, container_key)),
-                );
+                    Some((map, ck)),
+                ))
             } else {
-                let bullet = if is_md { "- " } else { "" };
-                w.push_line(&format!("{bullet}Top-level keys: {}", map.len()));
+                w.push_line(&format!(
+                    "{}Top-level keys: {}",
+                    if is_md { "- " } else { "" },
+                    map.len()
+                ));
                 w.push_line("");
-                write_json_object(&mut w, map, typed_map, render, 2, 0, allow_distill);
+                w.write_json_object(
+                    map,
+                    tv.and_then(Value::as_object),
+                    render,
+                    2,
+                    0,
+                    allow_distill,
+                );
+                None
             }
         }
-        Value::Array(arr) => {
-            let typed_arr = typed_val
-                .as_ref()
-                .and_then(Value::as_array)
-                .map(Vec::as_slice);
-            selection = project_json_array(&mut w, arr, typed_arr, options, render, None);
-        }
+        (Value::Array(arr), tv) => Some(project_json_array(
+            &mut w,
+            arr,
+            tv.and_then(Value::as_array).map(Vec::as_slice),
+            options,
+            render,
+            None,
+        )),
         _ => {
-            let s = scalar_summary(&val);
             w.push_line("");
             if is_md {
-                let note = w.track_outline.then(|| root_type.to_string());
-                w.push_noted_heading("## Value", note);
-                w.push_line("");
+                w.push_noted_heading("## Value", w.track_outline.then(|| root_type.to_owned()));
             } else {
                 w.push_line("[Value]");
             }
-            let cell = w.escape_cell(&s, MAX_DATA_CELL_CHARS, is_md);
+            let cell = w.escape_cell(&scalar_summary(&val), MAX_DATA_CELL_CHARS, is_md);
             w.push_line(&cell);
+            None
         }
-    }
-
-    // Rendered JSON previews can look like Markdown emphasis or summarize nested
-    // containers (`{1 keys}` / `[1 items]`). Validate decoded matches and recover
-    // nested hits hidden behind lossy previews via `write_json_focus_cells`.
+    };
+    let mut selection = res.unwrap_or(super::AppliedSelection::None);
+    // Validate decoded matches and recover nested hits hidden behind lossy previews.
     if matches!(selection, super::AppliedSelection::None) && options.focus.is_some() {
         let focus = RowFocus::<()>::new(options);
         let phrase = options
             .focus
             .as_deref()
             .and_then(super::focus::priority_phrase);
-        let has_value_hit = focus.best_json_hit(&val, phrase.as_deref()).is_some();
-        let has_key_hit = !has_value_hit && focus.key_hit(&val).is_some();
-        if !has_value_hit && !has_key_hit {
-            if !focus.atomic.is_empty() || w.is_truncated() {
-                selection = super::AppliedSelection::Rows { matched: false };
-            }
-        } else if w.is_truncated() {
-            let budget = options
-                .max_bytes
-                .unwrap_or(super::focus::DEFAULT_FOCUS_MAX_BYTES);
-            write_json_focus_cells(
-                &mut w,
+        let has_val = focus.best_json_hit(&val, phrase.as_deref()).is_some();
+        let has_key = !has_val && focus.key_hit(&val).is_some();
+        if !has_val && !has_key && (!focus.atomic.is_empty() || w.is_truncated()) {
+            selection = super::AppliedSelection::Rows { matched: false };
+        } else if (has_val || has_key) && w.is_truncated() {
+            w.write_json_focus_cells(
                 &focus,
                 std::iter::once(&val),
-                has_value_hit,
+                has_val,
                 phrase.as_deref(),
                 is_md,
-                budget,
+                focus_budget(options),
             );
             selection = super::AppliedSelection::Rows { matched: true };
         }
@@ -3152,39 +2418,61 @@ fn project_json(
     finish_projection(
         w,
         DataFormat::Json,
-        input_too_large,
-        false,
-        false,
-        false,
+        ProjFlags {
+            input_too_large,
+            ..Default::default()
+        },
         selection,
         options,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default, Clone, Copy)]
+struct ProjFlags {
+    input_too_large: bool,
+    bad_lines: bool,
+    row_cap: bool,
+    extra_truncated: bool,
+}
+
 fn finish_projection(
     mut w: BoundedWriter,
     format: DataFormat,
-    input_too_large: bool,
-    bad_lines: bool,
-    row_cap_truncated: bool,
-    extra_truncated: bool,
+    flags: ProjFlags,
     mut selection: super::AppliedSelection,
     options: &ExtractOptions,
 ) -> ExtractedDocumentDraft {
-    let warning = data_warning(format, input_too_large, bad_lines, w.truncated);
-    let truncated =
-        w.is_truncated() || input_too_large || row_cap_truncated || extra_truncated || bad_lines;
+    let warning = data_warning(format, flags.input_too_large, flags.bad_lines, w.truncated);
+    let truncated = w.is_truncated()
+        || flags.input_too_large
+        || flags.row_cap
+        || flags.extra_truncated
+        || flags.bad_lines;
     let mut content = std::mem::take(&mut w.buf);
     content.truncate(content.trim_end().len());
     let mut document = ExtractedDocument::plain(None, content, truncated).with_warning(warning);
-    document.mark_incomplete_if(input_too_large, super::CompletenessFlags::UPSTREAM_CLIPPED);
-    document.mark_incomplete_if(bad_lines, super::CompletenessFlags::MALFORMED_RECORD);
     document.mark_incomplete_if(
-        row_cap_truncated,
-        super::CompletenessFlags::ROW_CAP_TRUNCATED,
+        flags.input_too_large,
+        super::CompletenessFlags::UPSTREAM_CLIPPED,
     );
-    finalize_data_outline(&w, &mut document, &mut selection, options);
+    document.mark_incomplete_if(flags.bad_lines, super::CompletenessFlags::MALFORMED_RECORD);
+    document.mark_incomplete_if(flags.row_cap, super::CompletenessFlags::ROW_CAP_TRUNCATED);
+    if options.outline
+        && options.format == OutputFormat::Markdown
+        && matches!(selection, super::AppliedSelection::None)
+    {
+        let outline = super::focus::extract_outline_with_notes(&document.content, &w.outline_notes);
+        document.content = outline.content;
+        if let Some(ow) = outline.warning {
+            document.warning = Some(
+                document
+                    .warning
+                    .take()
+                    .map_or(ow.clone(), |p| format!("{p}; {ow}")),
+            );
+        }
+        selection = super::AppliedSelection::Outline;
+    }
     ExtractedDocumentDraft {
         selection,
         ..document.into()
@@ -3203,12 +2491,30 @@ fn format_outline_label_preview(labels: &[String], has_more: bool, max_preview: 
     let mut out: Vec<String> = labels
         .iter()
         .take(max_preview)
-        .map(|label| escape_md_cell(label, 48).0)
+        .map(|l| escape_md_cell(l, 48).0)
         .collect();
     if has_more || labels.len() > max_preview {
         out.push("…".to_string());
     }
     out.join(", ")
+}
+
+fn outline_table_note(
+    count: usize,
+    unit: &str,
+    cols: &[String],
+    has_more: bool,
+    max: usize,
+) -> String {
+    let base = format!("{count} {unit}");
+    if cols.is_empty() {
+        base
+    } else {
+        format!(
+            "{base}; cols: {}",
+            format_outline_label_preview(cols, has_more, max)
+        )
+    }
 }
 
 fn json_value_outline_note(val: &Value) -> Option<String> {
@@ -3219,20 +2525,22 @@ fn json_value_outline_note(val: &Value) -> Option<String> {
             plural(sub.len(), "key", "keys")
         )),
         Value::Array(arr) => {
-            let unit = plural(arr.len(), "item", "items");
-            if !arr.is_empty() && arr.iter().all(Value::is_object) {
-                let objs: Vec<&serde_json::Map<String, Value>> =
-                    arr.iter().filter_map(Value::as_object).collect();
-                let (cols, wide) = collect_object_columns(&objs);
-                if !cols.is_empty() {
-                    return Some(format!(
-                        "array ({} {unit}; cols: {})",
-                        arr.len(),
-                        format_outline_label_preview(&cols, wide, 6)
-                    ));
-                }
-            }
-            Some(format!("array ({} {unit})", arr.len()))
+            let (cols, wide) = if !arr.is_empty() && arr.iter().all(Value::is_object) {
+                let objs: Vec<_> = arr.iter().filter_map(Value::as_object).collect();
+                collect_object_columns(&objs)
+            } else {
+                (Vec::new(), false)
+            };
+            Some(format!(
+                "array ({})",
+                outline_table_note(
+                    arr.len(),
+                    plural(arr.len(), "item", "items"),
+                    &cols,
+                    wide,
+                    6
+                )
+            ))
         }
         _ => None,
     }
@@ -3241,45 +2549,41 @@ fn json_value_outline_note(val: &Value) -> Option<String> {
 fn json_root_outline_note(val: &Value, root_type: &str, distill: bool) -> String {
     match val {
         Value::Object(map) => {
-            if let Some((container_key, arr)) = detect_single_array_envelope(map) {
-                let key = escape_md_cell(container_key, 48).0;
-                let unit = plural(arr.len(), "item", "items");
-                let mut meta_iter = map.keys().filter(|k| k.as_str() != container_key);
-                let meta_keys: Vec<String> = meta_iter.by_ref().take(4).cloned().collect();
-                if !meta_keys.is_empty() {
-                    let has_more = meta_iter.next().is_some();
-                    return format!(
-                        "JSON object, {key} ({} {unit}; meta: {})",
-                        arr.len(),
-                        format_outline_label_preview(&meta_keys, has_more, 4)
-                    );
-                }
-                return format!("JSON object, {key} ({} {unit})", arr.len());
+            if let Some((ck, arr)) = detect_single_array_envelope(map) {
+                let mut meta_it = map.keys().filter(|k| k.as_str() != ck);
+                let meta: Vec<_> = meta_it.by_ref().take(4).cloned().collect();
+                let base = format!("{} {}", arr.len(), plural(arr.len(), "item", "items"));
+                let inner = if meta.is_empty() {
+                    base
+                } else {
+                    format!(
+                        "{base}; meta: {}",
+                        format_outline_label_preview(&meta, meta_it.next().is_some(), 4)
+                    )
+                };
+                return format!("JSON object, {} ({inner})", escape_md_cell(ck, 48).0);
             }
-            let scalar_keys: Vec<String> = map
+            let scalars: Vec<_> = map
                 .iter()
                 .take(MAX_DATA_TOP_KEYS)
                 .filter(|(_, v)| {
-                    if distill {
-                        if let Value::String(s) = v {
-                            if looks_like_embedded_html(s) {
-                                return false;
-                            }
-                        }
-                    }
-                    is_scalar(v) || matches!(v, Value::Array(a) if is_short_scalar_array(a))
+                    !(distill && matches!(v, Value::String(s) if looks_like_embedded_html(s)))
+                        && is_inline_json_value(v)
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
-            let key_unit = plural(map.len(), "key", "keys");
-            if !scalar_keys.is_empty() {
-                format!(
-                    "JSON object, {} {key_unit} (scalars: {})",
-                    map.len(),
-                    format_outline_label_preview(&scalar_keys, false, 6)
-                )
+            let base = format!(
+                "JSON object, {} {}",
+                map.len(),
+                plural(map.len(), "key", "keys")
+            );
+            if scalars.is_empty() {
+                base
             } else {
-                format!("JSON object, {} {key_unit}", map.len())
+                format!(
+                    "{base} (scalars: {})",
+                    format_outline_label_preview(&scalars, false, 6)
+                )
             }
         }
         Value::Array(arr) => format!(
@@ -3291,25 +2595,101 @@ fn json_root_outline_note(val: &Value, root_type: &str, distill: bool) -> String
     }
 }
 
-fn finalize_data_outline(
-    w: &BoundedWriter,
-    document: &mut ExtractedDocument,
-    selection: &mut super::AppliedSelection,
-    options: &ExtractOptions,
-) {
-    if options.outline
-        && options.format == OutputFormat::Markdown
-        && matches!(selection, super::AppliedSelection::None)
-    {
-        let outline = super::focus::extract_outline_with_notes(&document.content, &w.outline_notes);
-        document.content = outline.content;
-        if let Some(ow) = outline.warning {
-            document.warning = Some(match document.warning.take() {
-                Some(prev) => format!("{prev}; {ow}"),
-                None => ow,
-            });
+impl BoundedWriter {
+    fn write_matched_json_rows<T>(
+        &mut self,
+        focus: &RowFocus<T>,
+        rows: &[&Value],
+        total: usize,
+        has_val_phrase: (bool, Option<&str>),
+        options: &ExtractOptions,
+        wide_ndjson: (bool, bool),
+    ) -> bool {
+        let (has_value_hits, phrase) = has_val_phrase;
+        let (wide, is_ndjson) = wide_ndjson;
+        let is_md = options.format == OutputFormat::Markdown;
+        let budget = focus_budget(options);
+        let selected_objs: Vec<_> = rows.iter().filter_map(|v| v.as_object()).collect();
+        let max_cols = if is_ndjson {
+            MAX_DATA_TOP_KEYS
+        } else {
+            MAX_DATA_TABLE_COLS
+        };
+        let mut use_focus = selected_objs.len() != rows.len()
+            || (!is_ndjson && wide)
+            || selected_objs
+                .iter()
+                .any(|m| m.len() > max_cols || m.values().any(value_has_preview_loss));
+        if !use_focus {
+            let pre = (!is_ndjson).then(|| collect_object_columns(&selected_objs));
+            if pre.as_ref().is_some_and(|&(_, w)| w) {
+                use_focus = true;
+            } else {
+                self.push_line(&format!(
+                    "Showing {} matching rows of {total} total",
+                    selected_objs.len()
+                ));
+                if is_ndjson {
+                    self.push_line("");
+                }
+                self.write_json_object_rows(&selected_objs, pre, is_md, 3);
+                use_focus = self.truncated || self.len() > budget;
+            }
         }
-        *selection = super::AppliedSelection::Outline;
+        if use_focus {
+            self.write_json_focus_cells(
+                focus,
+                rows.iter().copied(),
+                has_value_hits,
+                phrase,
+                is_md,
+                budget,
+            );
+        }
+        use_focus
+    }
+
+    fn write_json_focus_cells<'a, T>(
+        &mut self,
+        focus: &RowFocus<T>,
+        rows: impl IntoIterator<Item = &'a Value>,
+        has_value_hits: bool,
+        phrase: Option<&str>,
+        is_md: bool,
+        budget: usize,
+    ) {
+        *self = Self::new(MAX_DATA_OUTPUT_BYTES);
+        for row in rows {
+            let keep = if has_value_hits {
+                let Some((path, value, a, b)) = focus.best_json_hit(row, phrase) else {
+                    continue;
+                };
+                self.write_focus_pair(
+                    is_md,
+                    budget,
+                    &path,
+                    None,
+                    &focused_cell(&value, a, b),
+                    &value[a..b],
+                )
+            } else {
+                let Some((path, value, span)) = focus.key_hit(row) else {
+                    continue;
+                };
+                self.write_focus_pair(
+                    is_md,
+                    budget,
+                    &focused_cell(&path, span.start, span.end),
+                    Some(&path[span]),
+                    scalar_summary_cow(value).as_ref(),
+                    "",
+                )
+            };
+            if !keep {
+                break;
+            }
+        }
+        self.mark_structural_truncation();
     }
 }
 
@@ -3322,16 +2702,16 @@ fn project_json_array(
     envelope: Option<(&serde_json::Map<String, Value>, &str)>,
 ) -> super::AppliedSelection {
     let is_md = render.is_md;
-    let allow_distill = options.focus.is_none();
     let obj_refs: Vec<&serde_json::Map<String, Value>> =
         arr.iter().filter_map(Value::as_object).collect();
     let all_objects = !obj_refs.is_empty() && obj_refs.len() == arr.len();
-    let (cols, wide) = if all_objects && (envelope.is_none() || options.focus.is_some()) {
+    let has_cols = all_objects && (envelope.is_none() || options.focus.is_some());
+    let (cols, wide) = if has_cols {
         collect_object_columns(&obj_refs)
     } else {
         (Vec::new(), false)
     };
-    let emit_column_stats = envelope.is_none()
+    let emit_stats = envelope.is_none()
         && !wide
         && (options.focus.is_some() || cols.len() <= JSON_WIDE_COL_THRESHOLD);
     let mut summary = String::new();
@@ -3340,61 +2720,48 @@ fn project_json_array(
         .focus
         .as_deref()
         .and_then(super::focus::priority_phrase);
-    let mut preferred = Vec::new();
+    let (mut preferred, mut key_hits) = (Vec::new(), Vec::new());
     let focused = options.focus.is_some()
         && (arr.len() > MAX_DATA_TABLE_ROWS
             || !focus.atomic.is_empty()
             || json_rows_have_preview_loss(arr, all_objects, wide));
-    if emit_column_stats || focused {
+    if emit_stats || focused {
         let mut stats: Vec<ColumnStats> = cols.iter().map(|_| ColumnStats::default()).collect();
         for row in arr {
-            if focused && preferred.len() < MAX_DATA_TABLE_ROWS {
-                if row_matches_phrase(row, phrase.as_deref()) {
-                    preferred.push(row);
-                } else if focus.scanning() {
-                    let rank = focus.json_rank(row);
-                    if rank.0 > 0 {
-                        focus.insert(row, rank);
-                    }
-                }
+            if focused {
+                focus.observe_json(
+                    row,
+                    phrase.as_deref(),
+                    &mut preferred,
+                    &mut key_hits,
+                    || row,
+                );
             }
-            if emit_column_stats {
+            if emit_stats {
                 if let Some(obj) = row.as_object() {
                     for (col, stat) in cols.iter().zip(&mut stats) {
-                        if let Some(value) = obj.get(col).filter(|v| !v.is_null()) {
-                            stat.observe(&scalar_summary_cow(value));
+                        if let Some(v) = obj.get(col).filter(|v| !v.is_null()) {
+                            stat.observe(&scalar_summary_cow(v));
                         }
                     }
                 }
             }
         }
-        if emit_column_stats {
+        if emit_stats {
             for (col, stat) in cols.iter().zip(stats) {
                 summary.push_str(&stat.summary(col, arr.len(), is_md));
                 summary.push('\n');
             }
         }
     }
-    let budget = options
-        .max_bytes
-        .unwrap_or(super::focus::DEFAULT_FOCUS_MAX_BYTES);
-    let has_value_hits = focus.merge_preferred(preferred);
-    if focused && !has_value_hits {
-        for row in arr {
-            if focus.key_hit(row).is_some() {
-                focus.hits.push(row);
-                if focus.hits.len() >= MAX_DATA_TABLE_ROWS {
-                    break;
-                }
-            }
-        }
-    }
+    let budget = focus_budget(options);
+    let has_value_hits = focus.finish_json(preferred, key_hits);
     let matched = focused && !focus.hits.is_empty();
     let envelope_meta_matched = !matched
         && focused
-        && envelope.is_some_and(|(map, container_key)| {
+        && envelope.is_some_and(|(map, ck)| {
             map.iter().any(|(k, v)| {
-                k != container_key
+                k != ck
                     && (focus.hit(k).is_some()
                         || focus.json_rank(v).0 > 0
                         || focus.key_hit(v).is_some())
@@ -3408,100 +2775,60 @@ fn project_json_array(
 
     let summary_at = w.len();
     let records_note = (w.track_outline && is_md).then(|| {
-        let unit = plural(arr.len(), "item", "items");
-        let (outline_cols, outline_wide) = if !cols.is_empty() {
-            (cols.clone(), wide)
+        let (oc, ow) = if !cols.is_empty() {
+            (Cow::Borrowed(cols.as_slice()), wide)
         } else if all_objects {
-            collect_object_columns(&obj_refs)
+            let (c, w) = collect_object_columns(&obj_refs);
+            (Cow::Owned(c), w)
         } else {
-            (Vec::new(), false)
+            (Cow::Borrowed([].as_slice()), false)
         };
-        if !outline_cols.is_empty() {
-            format!(
-                "{} {unit}; cols: {}",
-                arr.len(),
-                format_outline_label_preview(&outline_cols, outline_wide, 8)
-            )
-        } else {
-            format!("{} {unit}", arr.len())
-        }
+        outline_table_note(arr.len(), plural(arr.len(), "item", "items"), &oc, ow, 8)
     });
     if let Some((map, container_key)) = envelope {
         let escaped_key = w.escape_cell(container_key, 128, is_md);
-        let prefix = if is_md { "- " } else { "" };
         w.push_line(&format!(
-            "{prefix}Container: {escaped_key} ({} items)",
+            "{}Container: {escaped_key} ({} items)",
+            if is_md { "- " } else { "" },
             arr.len()
         ));
-        write_envelope_metadata(w, map, container_key, is_md);
+        w.write_envelope_metadata(map, Some(container_key), "", 0, is_md);
         w.push_line("");
-        if is_md {
-            w.push_noted_heading("## Records", records_note);
-            w.push_line("");
-        }
     } else if is_md {
         w.push_line(&format!("- Items: {}", arr.len()));
         if !cols.is_empty() {
-            let preview: Vec<String> = cols
-                .iter()
-                .take(12)
-                .map(|c| escape_md_cell(c, 64).0)
-                .collect();
-            let extra = if wide || cols.len() > 12 { ", …" } else { "" };
-            w.push_line(&format!("- Columns: {}{}", preview.join(", "), extra));
+            w.push_line(&format!(
+                "- Columns: {}",
+                format_outline_label_preview(&cols, wide, 12)
+            ));
         }
-        w.push_line("");
-        w.push_noted_heading("## Records", records_note);
         w.push_line("");
     } else {
         w.push_line(&format!("Items: {}", arr.len()));
         w.push_line("");
     }
+    if is_md {
+        w.push_noted_heading("## Records", records_note);
+    }
 
     if matched {
-        // Keep full small tables. Switch to matching path/value pairs when
-        // the table would summarize a nested hit or bury it beyond the cap.
-        let selected_objs: Vec<&serde_json::Map<String, Value>> =
-            focus.hits.iter().filter_map(|v| v.as_object()).collect();
-        let mut use_focus_cells = selected_objs.len() != focus.hits.len()
-            || wide
-            || selected_objs
-                .iter()
-                .any(|m| row_exceeds_table_cells(m, MAX_DATA_TABLE_COLS));
-        if !use_focus_cells {
-            let (sel_cols, sel_wide) = collect_object_columns(&selected_objs);
-            if sel_wide {
-                use_focus_cells = true;
-            } else {
-                w.push_line(&format!(
-                    "Showing {} matching rows of {} total",
-                    selected_objs.len(),
-                    arr.len()
-                ));
-                write_json_object_rows(w, &selected_objs, Some((sel_cols, false)), is_md, 3);
-                use_focus_cells = w.truncated || w.len() > budget;
-            }
-        }
-        if use_focus_cells {
+        if w.write_matched_json_rows(
+            &focus,
+            &focus.hits,
+            arr.len(),
+            (has_value_hits, phrase.as_deref()),
+            options,
+            (wide, false),
+        ) {
             summary.clear();
-            write_json_focus_cells(
-                w,
-                &focus,
-                focus.hits.iter().copied(),
-                has_value_hits,
-                phrase.as_deref(),
-                is_md,
-                budget,
-            );
         }
         w.mark_structural_truncation();
-    } else if allow_distill {
-        write_distilled_json_array_with_objs(w, arr, &obj_refs, typed_arr, render, 3, 0);
+    } else if options.focus.is_none() {
+        w.write_distilled_json_array_with_objs(arr, &obj_refs, typed_arr, render, 3, 0);
     } else if all_objects {
-        let pre = (envelope.is_none() || options.focus.is_some()).then_some((cols, wide));
-        write_json_object_rows(w, &obj_refs, pre, is_md, 3);
+        w.write_json_object_rows(&obj_refs, has_cols.then_some((cols, wide)), is_md, 3);
     } else {
-        write_json_array_with_objs(w, arr, &obj_refs, is_md, 3, 0);
+        w.write_json_array_with_objs(arr, &obj_refs, is_md, 3, 0);
     }
     if !summary.is_empty()
         && (!matched || (budget >= 512 && w.len() + summary.len() <= budget))
@@ -3538,116 +2865,15 @@ fn json_rows_have_preview_loss(rows: &[Value], all_objects: bool, wide: bool) ->
     }
 }
 
-fn row_exceeds_table_cells(m: &serde_json::Map<String, Value>, max_cols: usize) -> bool {
-    m.len() > max_cols || m.values().any(value_has_preview_loss)
-}
-
-fn write_json_focus_cells<'a, T>(
-    w: &mut BoundedWriter,
-    focus: &RowFocus<T>,
-    rows: impl IntoIterator<Item = &'a Value>,
-    has_value_hits: bool,
-    phrase: Option<&str>,
-    is_md: bool,
-    budget: usize,
-) {
-    *w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
-    if has_value_hits {
-        for row in rows {
-            if let Some((path, value, start, end)) = focus.best_json_hit(row, phrase) {
-                if !write_focus_cell(w, is_md, budget, &path, &value, start..end) {
-                    break;
-                }
-            }
-        }
-    } else {
-        for row in rows {
-            if let Some((path, value, span)) = focus.key_hit(row) {
-                if !write_focus_key(w, is_md, budget, &path, value, span) {
-                    break;
-                }
-            }
-        }
-    }
-    w.mark_structural_truncation();
-}
-
-fn write_focus_pair(
-    w: &mut BoundedWriter,
-    budget: usize,
-    left: &str,
-    right: &str,
-    fallback: impl FnOnce(&mut BoundedWriter) -> String,
-) -> bool {
-    if w.len() + left.len() + right.len() + 2 <= budget {
-        w.push_line(&format!("{left}: {right}"))
-    } else if w.buf.is_empty() {
-        let line = fallback(w);
-        w.push_line(&line)
-    } else {
-        false
-    }
-}
-
-fn write_focus_cell(
-    w: &mut BoundedWriter,
-    is_md: bool,
-    budget: usize,
-    path: &str,
-    value: &str,
-    span: std::ops::Range<usize>,
-) -> bool {
-    let cell = w.escape_cell(
-        &focused_cell(value, span.start, span.end),
-        MAX_DATA_CELL_CHARS,
-        is_md,
-    );
-    let path = w.escape_cell(path, 128, is_md);
-    if path.is_empty() {
-        return if w.len() + cell.len() <= budget {
-            w.push_line(&cell)
-        } else if w.buf.is_empty() {
-            let hit = w.escape_cell(&value[span], MAX_DATA_CELL_CHARS, is_md);
-            w.push_line(&hit)
+fn join_json_path(prefix: &str, suffix: &str) -> String {
+    format!(
+        "{prefix}{}{suffix}",
+        if suffix.is_empty() || suffix.starts_with('[') {
+            ""
         } else {
-            false
-        };
-    }
-    write_focus_pair(w, budget, &path, &cell, |w| {
-        let hit = w.escape_cell(&value[span], MAX_DATA_CELL_CHARS, is_md);
-        if path.len() + 2 + hit.len() <= budget {
-            format!("{path}: {hit}")
-        } else {
-            hit
+            "."
         }
-    })
-}
-
-fn write_focus_key(
-    w: &mut BoundedWriter,
-    is_md: bool,
-    budget: usize,
-    path: &str,
-    value: &Value,
-    span: std::ops::Range<usize>,
-) -> bool {
-    let focused_path = w.escape_cell(
-        &focused_cell(path, span.start, span.end),
-        MAX_DATA_CELL_CHARS,
-        is_md,
-    );
-    let cell = w.escape_cell(
-        scalar_summary_cow(value).as_ref(),
-        MAX_DATA_CELL_CHARS,
-        is_md,
-    );
-    write_focus_pair(w, budget, &focused_path, &cell, |w| {
-        if focused_path.len() <= budget {
-            focused_path.clone()
-        } else {
-            w.escape_cell(&path[span], MAX_DATA_CELL_CHARS, is_md)
-        }
-    })
+    )
 }
 
 // Search decoded leaves and reconstruct the winning path on the way out.
@@ -3656,35 +2882,17 @@ fn json_hit(
     find: &impl Fn(&str) -> Option<(usize, usize)>,
 ) -> Option<(String, String, usize, usize)> {
     match value {
-        Value::Object(map) => map.iter().find_map(|(key, v)| {
-            let (path, cell, start, end) = json_hit(v, find)?;
-            let sep = if path.is_empty() || path.starts_with('[') {
-                ""
-            } else {
-                "."
-            };
-            Some((format!("{key}{sep}{path}"), cell, start, end))
+        Value::Object(map) => map.iter().find_map(|(k, v)| {
+            json_hit(v, find).map(|(p, c, a, b)| (join_json_path(k, &p), c, a, b))
         }),
         Value::Array(arr) => arr.iter().enumerate().find_map(|(i, v)| {
-            let (path, cell, start, end) = json_hit(v, find)?;
-            let sep = if path.is_empty() || path.starts_with('[') {
-                ""
-            } else {
-                "."
-            };
-            Some((format!("[{i}]{sep}{path}"), cell, start, end))
+            json_hit(v, find).map(|(p, c, a, b)| (join_json_path(&format!("[{i}]"), &p), c, a, b))
         }),
         _ => {
             let cell = scalar_summary(value);
-            let (start, end) = find(&cell)?;
-            Some((String::new(), cell, start, end))
+            find(&cell).map(|(a, b)| (String::new(), cell, a, b))
         }
     }
-}
-
-// Keep a bounded prefix for small tables and misses while scanning past it for hits.
-fn row_matches_phrase(row: &Value, phrase: Option<&str>) -> bool {
-    phrase.is_some_and(|p| json_hit(row, &|s| super::focus::literal_span(s, p)).is_some())
 }
 
 struct RowFocus<T> {
@@ -3704,9 +2912,6 @@ impl<'a> RowScore<'a> {
     fn rank(&self) -> (usize, usize) {
         (self.literals.len() + self.words.len(), self.literals.len())
     }
-
-    // Report a new winning cell only on the first hit or an upgrade
-    // from an ordinary word to a complete dotted component.
     fn observe<T>(&mut self, focus: &'a RowFocus<T>, text: &str) -> Option<(usize, usize)> {
         let mut winner = None;
         for (i, p) in focus.atomic.iter().enumerate() {
@@ -3729,7 +2934,6 @@ impl<'a> RowScore<'a> {
         }
         winner
     }
-
     fn observe_json<T>(&mut self, focus: &'a RowFocus<T>, value: &Value) {
         match value {
             Value::Object(map) => map.values().for_each(|v| self.observe_json(focus, v)),
@@ -3746,15 +2950,15 @@ impl<'a> RowScore<'a> {
 
 impl<T> RowFocus<T> {
     fn new(options: &ExtractOptions) -> Self {
-        let mut atomic = Vec::new();
-        let mut terms = HashSet::new();
-        let query = options
+        let (mut atomic, mut terms) = (Vec::new(), HashSet::new());
+        for word in options
             .focus
             .as_deref()
             .unwrap_or_default()
             .trim()
-            .trim_matches('"');
-        for word in query.split_whitespace() {
+            .trim_matches('"')
+            .split_whitespace()
+        {
             if let Some(p) =
                 super::focus::priority_phrase(word).filter(|p| super::focus::atomic_identifier(p))
             {
@@ -3772,18 +2976,15 @@ impl<T> RowFocus<T> {
             hits: Vec::new(),
         }
     }
-
     fn scanning(&self) -> bool {
         (!self.terms.is_empty() || !self.atomic.is_empty())
             && (self.hits.len() < MAX_DATA_TABLE_ROWS
                 || self
                     .ranks
                     .last()
-                    .is_some_and(|&(count, _)| count < self.atomic.len() + self.terms.len()))
+                    .is_some_and(|&(n, _)| n < self.atomic.len() + self.terms.len()))
     }
-
-    // Stable top-k by distinct query components, preferring literal dotted
-    // matches on ties. A full set of partial hits never stops the scan.
+    // Stable top-k by distinct query components, preferring literal dotted matches on ties.
     fn insert(&mut self, row: T, rank: (usize, usize)) -> Option<usize> {
         let i = self.ranks.partition_point(|&r| r >= rank);
         if i >= MAX_DATA_TABLE_ROWS {
@@ -3795,17 +2996,25 @@ impl<T> RowFocus<T> {
         self.hits.truncate(MAX_DATA_TABLE_ROWS);
         Some(i)
     }
-
     fn atomic_hit(&self, text: &str) -> Option<(usize, usize)> {
         self.atomic
             .iter()
             .find_map(|p| super::focus::literal_span(text, p))
     }
-
     fn hit(&self, text: &str) -> Option<(usize, usize)> {
-        self.atomic_hit(text).or_else(|| self.word_hit(text))
+        self.atomic_hit(text).or_else(|| {
+            if self.terms.is_empty() {
+                return None;
+            }
+            let mut hit = None;
+            super::focus::for_each_term_span(text, |a, b, t| {
+                if hit.is_none() && self.terms.contains(t) {
+                    hit = Some((a, b));
+                }
+            });
+            hit
+        })
     }
-
     fn best_json_hit(
         &self,
         row: &Value,
@@ -3818,65 +3027,68 @@ impl<T> RowFocus<T> {
                     .then(|| json_hit(row, &|s| self.atomic_hit(s)))
                     .flatten()
             })
-            .or_else(|| json_hit(row, &|s| self.word_hit(s)))
+            .or_else(|| json_hit(row, &|s| self.hit(s)))
     }
-
-    fn word_hit(&self, text: &str) -> Option<(usize, usize)> {
-        if self.terms.is_empty() {
-            return None;
-        }
-        let mut hit = None;
-        super::focus::for_each_term_span(text, |start, end, term| {
-            if hit.is_none() && self.terms.contains(term) {
-                hit = Some((start, end));
-            }
-        });
-        hit
-    }
-
     fn json_rank(&self, value: &Value) -> (usize, usize) {
         let mut score = RowScore::default();
         score.observe_json(self, value);
         score.rank()
     }
-
     fn key_hit<'a>(&self, value: &'a Value) -> Option<(String, &'a Value, std::ops::Range<usize>)> {
+        let lift =
+            |prefix: String, (path, matched, span): (String, &'a Value, std::ops::Range<usize>)| {
+                let full = join_json_path(&prefix, &path);
+                let shift = full.len() - path.len();
+                (full, matched, (span.start + shift)..(span.end + shift))
+            };
         match value {
             Value::Object(map) => map.iter().find_map(|(k, v)| {
-                if let Some((start, end)) = self.hit(k) {
-                    return Some((k.clone(), v, start..end));
-                }
-                let (path, matched, span) = self.key_hit(v)?;
-                let sep = if path.starts_with('[') { "" } else { "." };
-                let shift = k.len() + sep.len();
-                Some((
-                    format!("{k}{sep}{path}"),
-                    matched,
-                    (span.start + shift)..(span.end + shift),
-                ))
+                self.hit(k)
+                    .map(|(a, b)| (k.clone(), v, a..b))
+                    .or_else(|| self.key_hit(v).map(|h| lift(k.clone(), h)))
             }),
-            Value::Array(items) => items.iter().enumerate().find_map(|(i, v)| {
-                let (path, matched, span) = self.key_hit(v)?;
-                let sep = if path.starts_with('[') { "" } else { "." };
-                let prefix = format!("[{i}]{sep}");
-                let shift = prefix.len();
-                Some((
-                    format!("{prefix}{path}"),
-                    matched,
-                    (span.start + shift)..(span.end + shift),
-                ))
-            }),
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .find_map(|(i, v)| self.key_hit(v).map(|h| lift(format!("[{i}]"), h))),
             _ => None,
         }
     }
-
-    fn merge_preferred(&mut self, mut preferred: Vec<T>) -> bool {
+    fn observe_json<F: FnOnce() -> T>(
+        &mut self,
+        val: &Value,
+        phrase: Option<&str>,
+        preferred: &mut Vec<T>,
+        key_hits: &mut Vec<T>,
+        make: F,
+    ) {
+        if preferred.len() >= MAX_DATA_TABLE_ROWS {
+            return;
+        }
+        if phrase.is_some_and(|p| json_hit(val, &|s| super::focus::literal_span(s, p)).is_some()) {
+            key_hits.clear();
+            preferred.push(make());
+        } else if self.scanning() {
+            let rank = self.json_rank(val);
+            if rank.0 > 0 {
+                key_hits.clear();
+                self.insert(make(), rank);
+            } else if preferred.is_empty()
+                && self.hits.is_empty()
+                && key_hits.len() < MAX_DATA_TABLE_ROWS
+                && self.key_hit(val).is_some()
+            {
+                key_hits.push(make());
+            }
+        }
+    }
+    fn finish_json(&mut self, mut preferred: Vec<T>, key_hits: Vec<T>) -> bool {
         let take = MAX_DATA_TABLE_ROWS.saturating_sub(preferred.len());
         preferred.extend(self.hits.drain(..).take(take));
-        self.hits = preferred;
-        !self.hits.is_empty()
+        let has_value_hits = !preferred.is_empty();
+        self.hits = if has_value_hits { preferred } else { key_hits };
+        has_value_hits
     }
-
     fn select(
         &mut self,
         rows: &mut Vec<T>,
@@ -3911,31 +3123,17 @@ fn is_normalizable_json_number(token: &str) -> bool {
             || rest.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')))
 }
 
-fn query_has_numeric_literal(query: &str) -> bool {
-    query.split_whitespace().any(|word| {
-        let token = word
-            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
-        is_normalizable_json_number(token)
-    })
-}
-
-// serde_json normalizes floats, exponents, `-0`, and huge integers. On validated
-// focused JSON/NDJSON inputs with numeric queries, quote those numeric tokens for
-// the display/search projection only. Skip entire JSON strings, including escapes.
+// Quote normalized JSON numbers (`1.2300`, `2.3599e1`, `-0`, huge ints) for display/search only.
 fn preserve_numbers_rewritten(raw: &str) -> Option<Value> {
-    let mut bytes = raw.bytes().enumerate().peekable();
-    let mut out = String::new();
-    let mut copied = 0;
+    let (mut bytes, mut out, mut copied) = (raw.bytes().enumerate().peekable(), String::new(), 0);
     while let Some((i, b)) = bytes.next() {
         match b {
             b'"' => {
                 while let Some((_, ch)) = bytes.next() {
-                    match ch {
-                        b'\\' => {
-                            bytes.next();
-                        }
-                        b'"' => break,
-                        _ => {}
+                    if ch == b'\\' {
+                        bytes.next();
+                    } else if ch == b'"' {
+                        break;
                     }
                 }
             }
@@ -3967,16 +3165,15 @@ fn preserve_numbers_rewritten(raw: &str) -> Option<Value> {
     serde_json::from_str(&out).ok()
 }
 
-fn preserve_numbers(raw: &str, parsed: Value) -> Value {
-    preserve_numbers_rewritten(raw).unwrap_or(parsed)
-}
-
 fn query_wants_raw_numbers(options: &ExtractOptions) -> bool {
     options.find.is_some()
-        || options
-            .focus
-            .as_deref()
-            .is_some_and(query_has_numeric_literal)
+        || options.focus.as_deref().is_some_and(|q| {
+            q.split_whitespace().any(|w| {
+                is_normalizable_json_number(w.trim_matches(|c: char| {
+                    matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')
+                }))
+            })
+        })
 }
 
 fn project_ndjson(
@@ -4021,25 +3218,18 @@ fn project_ndjson(
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(v) => {
                     let v = if preserve_raw_numbers {
-                        preserve_numbers(trimmed, v)
+                        preserve_numbers_rewritten(trimmed).unwrap_or(v)
                     } else {
                         v
                     };
-                    if want_phrase && row_matches_phrase(&v, phrase.as_deref()) {
-                        key_hits.clear();
-                        preferred.push(v.clone());
-                    } else if want_rank {
-                        let rank = focus.json_rank(&v);
-                        if rank.0 > 0 {
-                            key_hits.clear();
-                            focus.insert(v.clone(), rank);
-                        } else if preferred.is_empty()
-                            && focus.hits.is_empty()
-                            && key_hits.len() < MAX_DATA_TABLE_ROWS
-                            && focus.key_hit(&v).is_some()
-                        {
-                            key_hits.push(v.clone());
-                        }
+                    if want_phrase || want_rank {
+                        focus.observe_json(
+                            &v,
+                            phrase.as_deref().filter(|_| want_phrase),
+                            &mut preferred,
+                            &mut key_hits,
+                            || v.clone(),
+                        );
                     }
                     if parsed.len() < MAX_DATA_TABLE_ROWS {
                         parsed.push(v);
@@ -4053,17 +3243,12 @@ fn project_ndjson(
     if (total_lines > 0 && parsed.is_empty())
         || (input_too_large && total_lines == 0 && !raw_body.trim().is_empty())
     {
-        return render_malformed_fallback(
-            raw_body,
-            DataFormat::Ndjson,
-            options,
-            input_too_large.then_some(DataWarningKind::InputTooLarge),
-        )
-        .into();
+        return render_malformed_fallback(raw_body, DataFormat::Ndjson, options, input_too_large)
+            .into();
     }
 
     let is_md = options.format == OutputFormat::Markdown;
-    let mut w = BoundedWriter::new_with_outline(MAX_DATA_OUTPUT_BYTES, options.outline && is_md);
+    let mut w = BoundedWriter::new_for(options);
     let mut summary = vec!["Format: NDJSON".into(), format!("Lines: {total_lines}")];
     if bad_lines > 0 {
         summary.push(format!("Malformed lines skipped: {bad_lines}"));
@@ -4078,46 +3263,35 @@ fn project_ndjson(
     });
     w.push_summary_header_noted(is_md, &summary, summary_note);
     w.push_line("");
-    let ndjson_all_objects = !parsed.is_empty() && parsed.iter().all(Value::is_object);
-    let ndjson_obj_refs: Vec<&serde_json::Map<String, Value>> = if ndjson_all_objects {
-        parsed.iter().filter_map(Value::as_object).collect()
-    } else {
-        Vec::new()
-    };
-    let precomputed_cols = (ndjson_all_objects
-        && ((is_md && w.track_outline)
-            || (options.focus.is_some()
-                && options.scope != ExtractionScope::Full
-                && total_lines <= MAX_DATA_TABLE_ROWS)))
-        .then(|| collect_object_columns(&ndjson_obj_refs));
-    if is_md {
-        let records_note = w.track_outline.then(|| {
-            let unit = plural(total_lines, "line", "lines");
-            if let Some((cols, wide)) = precomputed_cols.as_ref() {
-                if !cols.is_empty() {
-                    return format!(
-                        "{total_lines} {unit}; cols: {}",
-                        format_outline_label_preview(cols, *wide, 8)
-                    );
-                }
-            }
-            format!("{total_lines} {unit}")
-        });
-        w.push_noted_heading("## Records", records_note);
-        w.push_line("");
-    }
-
-    let has_value_hits = focus.merge_preferred(preferred);
-    // Keys are useful only if no decoded value matched anywhere.
-    if !has_value_hits {
-        focus.hits = key_hits;
-    }
-    let precomputed_cols = (options.focus.is_some()
+    let want_focus_cols = options.focus.is_some()
         && options.scope != ExtractionScope::Full
-        && ndjson_all_objects
-        && total_lines <= MAX_DATA_TABLE_ROWS)
-        .then_some(precomputed_cols)
-        .flatten();
+        && total_lines <= MAX_DATA_TABLE_ROWS;
+    let ndjson_all_objects = !parsed.is_empty() && parsed.iter().all(Value::is_object);
+    let precomputed_cols = (ndjson_all_objects && ((is_md && w.track_outline) || want_focus_cols))
+        .then(|| {
+            let refs: Vec<_> = parsed.iter().filter_map(Value::as_object).collect();
+            collect_object_columns(&refs)
+        });
+    if is_md {
+        let (cols, wide) = precomputed_cols
+            .as_ref()
+            .map_or(([].as_slice(), false), |(c, w)| (c.as_slice(), *w));
+        w.push_noted_heading(
+            "## Records",
+            w.track_outline.then(|| {
+                outline_table_note(
+                    total_lines,
+                    plural(total_lines, "line", "lines"),
+                    cols,
+                    wide,
+                    8,
+                )
+            }),
+        );
+    }
+    // Keys are useful only if no decoded value matched anywhere.
+    let has_value_hits = focus.finish_json(preferred, key_hits);
+    let precomputed_cols = precomputed_cols.filter(|_| want_focus_cols);
     let ndjson_wide = precomputed_cols.as_ref().is_some_and(|&(_, wide)| wide);
     let preview_lossy = options.focus.is_some()
         && (options.scope == ExtractionScope::Full
@@ -4129,61 +3303,42 @@ fn project_ndjson(
         preview_lossy,
         options.scope == ExtractionScope::Full,
     );
-    let budget = options
-        .max_bytes
-        .unwrap_or(super::focus::DEFAULT_FOCUS_MAX_BYTES);
     let ndjson_matched = matches!(selection, super::AppliedSelection::Rows { matched: true });
-    let mut use_focus_cells = ndjson_matched
-        && parsed.iter().any(|row| {
-            row.as_object()
-                .is_none_or(|m| row_exceeds_table_cells(m, MAX_DATA_TOP_KEYS))
-        });
-    if !use_focus_cells {
-        if ndjson_matched {
-            w.push_line(&format!(
-                "Showing {} matching rows of {total_lines} total",
-                parsed.len()
-            ));
-            w.push_line("");
-            write_json_array(&mut w, &parsed, is_md, 3, 0);
-        } else if ndjson_all_objects {
-            let obj_refs: Vec<&serde_json::Map<String, Value>> =
-                parsed.iter().filter_map(Value::as_object).collect();
-            write_json_object_rows(&mut w, &obj_refs, precomputed_cols, is_md, 3);
-        } else {
-            write_json_array(&mut w, &parsed, is_md, 3, 0);
-        }
-        use_focus_cells = ndjson_matched && (w.len() > budget || w.truncated);
-    }
-    if use_focus_cells {
-        write_json_focus_cells(
-            &mut w,
+    if ndjson_matched {
+        let row_refs: Vec<&Value> = parsed.iter().collect();
+        w.write_matched_json_rows(
             &focus,
-            parsed.iter(),
-            has_value_hits,
-            phrase.as_deref(),
-            is_md,
-            budget,
+            &row_refs,
+            total_lines,
+            (has_value_hits, phrase.as_deref()),
+            options,
+            (ndjson_wide, true),
         );
+    } else {
+        let obj_refs: Vec<&serde_json::Map<String, Value>> =
+            parsed.iter().filter_map(Value::as_object).collect();
+        if ndjson_all_objects {
+            w.write_json_object_rows(&obj_refs, precomputed_cols, is_md, 3);
+        } else {
+            w.write_json_array_with_objs(&parsed, &obj_refs, is_md, 3, 0);
+        }
     }
-    if !matches!(selection, super::AppliedSelection::Rows { matched: true })
-        && total_lines > MAX_DATA_TABLE_ROWS
-        && !w.is_full()
-    {
+    if !ndjson_matched && total_lines > MAX_DATA_TABLE_ROWS && !w.is_full() {
         w.push_line("");
         w.push_note(
             is_md,
             &format!("Showing {} of {total_lines} lines", parsed.len()),
         );
     }
-
     finish_projection(
         w,
         DataFormat::Ndjson,
-        input_too_large,
-        bad_lines > 0,
-        total_lines > MAX_DATA_TABLE_ROWS,
-        false,
+        ProjFlags {
+            input_too_large,
+            bad_lines: bad_lines > 0,
+            row_cap: total_lines > MAX_DATA_TABLE_ROWS,
+            extra_truncated: false,
+        },
         selection,
         options,
     )
@@ -4194,7 +3349,6 @@ fn project_ndjson(
 /// borrowed fields for summaries past the table row cap.
 struct DelimitedScanner<'a> {
     body: &'a str,
-    bytes: &'a [u8],
     pos: usize,
     delim: u8,
     terminated: bool,
@@ -4204,11 +3358,21 @@ impl<'a> DelimitedScanner<'a> {
     fn new(body: &'a str, delim: u8) -> Self {
         Self {
             body,
-            bytes: body.as_bytes(),
             pos: 0,
             delim,
             terminated: false,
         }
+    }
+
+    fn scan_to_sep(&mut self) -> usize {
+        let bytes = self.body.as_bytes();
+        while self.pos < bytes.len()
+            && bytes[self.pos] != self.delim
+            && !matches!(bytes[self.pos], b'\n' | b'\r')
+        {
+            self.pos += 1;
+        }
+        self.pos
     }
 
     fn next_record(
@@ -4218,98 +3382,69 @@ impl<'a> DelimitedScanner<'a> {
         scratch: &mut String,
         mut on_field: impl FnMut(usize, &str),
     ) -> Option<usize> {
-        let len = self.bytes.len();
-        while self.pos < len && matches!(self.bytes[self.pos], b'\n' | b'\r') {
+        let bytes = self.body.as_bytes();
+        let len = bytes.len();
+        while self.pos < len && matches!(bytes[self.pos], b'\n' | b'\r') {
             self.pos += 1;
         }
         if self.pos >= len {
             return None;
         }
-
         self.terminated = false;
         let mut col = 0usize;
         loop {
-            let emit_field = col < materialize_cols;
-            if self.pos < len && self.bytes[self.pos] == b'"' {
+            let (start, end, tail_start, tail_end, escaped) = if bytes.get(self.pos) == Some(&b'"')
+            {
                 self.pos += 1;
-                let start = self.pos;
-                let mut has_escaped_quote = false;
-                let mut closed_end = None;
+                let (s, mut esc, mut closed) = (self.pos, false, None);
                 while self.pos < len {
-                    if self.bytes[self.pos] == b'"' {
-                        if self.pos + 1 < len && self.bytes[self.pos + 1] == b'"' {
-                            has_escaped_quote = true;
+                    if bytes[self.pos] == b'"' {
+                        if bytes.get(self.pos + 1) == Some(&b'"') {
+                            esc = true;
                             self.pos += 2;
                             continue;
                         }
-                        closed_end = Some(self.pos);
+                        closed = Some(self.pos);
                         self.pos += 1;
                         break;
                     }
                     self.pos += 1;
                 }
-                let end = closed_end.unwrap_or(self.pos);
-                let tail_start = self.pos;
-                while self.pos < len
-                    && self.bytes[self.pos] != self.delim
-                    && !matches!(self.bytes[self.pos], b'\n' | b'\r')
-                {
-                    self.pos += 1;
-                }
-                let tail_end = self.pos;
-                if emit_field {
-                    let segment = &self.body[start..end];
-                    if !has_escaped_quote && tail_start == tail_end {
-                        on_field(col, segment);
-                    } else if summary_only
-                        && (segment.len() + tail_end - tail_start > MAX_DATA_CELL_CHARS * 4
-                            || segment
-                                .chars()
-                                .chain(self.body[tail_start..tail_end].chars())
-                                .nth(MAX_DATA_CELL_CHARS)
-                                .is_some())
-                    {
-                        // The encoded segment includes a literal quote. It is text,
-                        // and too large for the frequency map even after unescaping.
-                        on_field(col, &self.body[start..tail_end]);
-                    } else {
-                        scratch.clear();
-                        unescape_quoted_segment(&self.body[start..end], scratch);
-                        if tail_start < tail_end {
-                            scratch.push_str(&self.body[tail_start..tail_end]);
-                        }
-                        on_field(col, scratch.as_str());
-                    }
-                }
+                let e = closed.unwrap_or(self.pos);
+                let ts = self.pos;
+                (s, e, ts, self.scan_to_sep(), esc)
             } else {
-                let start = self.pos;
-                while self.pos < len
-                    && self.bytes[self.pos] != self.delim
-                    && !matches!(self.bytes[self.pos], b'\n' | b'\r')
+                let s = self.pos;
+                let e = self.scan_to_sep();
+                (s, e, e, e, false)
+            };
+            if col < materialize_cols {
+                let seg = &self.body[start..end];
+                if !escaped && tail_start == tail_end {
+                    on_field(col, seg);
+                } else if summary_only
+                    && (tail_end - start > MAX_DATA_CELL_CHARS * 4
+                        || seg
+                            .chars()
+                            .chain(self.body[tail_start..tail_end].chars())
+                            .nth(MAX_DATA_CELL_CHARS)
+                            .is_some())
                 {
-                    self.pos += 1;
-                }
-                if emit_field {
-                    on_field(col, &self.body[start..self.pos]);
+                    on_field(col, &self.body[start..tail_end]);
+                } else {
+                    scratch.clear();
+                    scratch.push_str(&seg.replace("\"\"", "\""));
+                    scratch.push_str(&self.body[tail_start..tail_end]);
+                    on_field(col, scratch.as_str());
                 }
             }
-
             col += 1;
-            match self.bytes.get(self.pos) {
-                Some(&b) if b == self.delim => {
-                    self.pos += 1;
-                }
-                Some(b'\r') => {
+            match bytes.get(self.pos) {
+                Some(&b) if b == self.delim => self.pos += 1,
+                Some(&b @ (b'\r' | b'\n')) => {
                     self.terminated = true;
-                    self.pos += 1;
-                    if self.bytes.get(self.pos) == Some(&b'\n') {
-                        self.pos += 1;
-                    }
-                    break;
-                }
-                Some(b'\n') => {
-                    self.terminated = true;
-                    self.pos += 1;
+                    self.pos +=
+                        1 + usize::from(b == b'\r' && bytes.get(self.pos + 1) == Some(&b'\n'));
                     break;
                 }
                 _ => break,
@@ -4317,16 +3452,6 @@ impl<'a> DelimitedScanner<'a> {
         }
         Some(col)
     }
-}
-
-fn unescape_quoted_segment(segment: &str, out: &mut String) {
-    out.reserve(segment.len());
-    let mut rest = segment;
-    while let Some(idx) = rest.find("\"\"") {
-        out.push_str(&rest[..idx + 1]);
-        rest = &rest[idx + 2..];
-    }
-    out.push_str(rest);
 }
 
 #[derive(Default)]
@@ -4389,10 +3514,12 @@ impl ColumnStats {
             self.present,
             rows - self.present
         );
-        if let Some((min, max)) = self.integers {
-            line.push_str(&format!(", min {min}, max {max}"));
-        } else if let Some((min, max)) = self.range {
-            line.push_str(&format!(", min {min}, max {max}"));
+        if let Some(ext) = self
+            .integers
+            .map(|(a, b)| format!(", min {a}, max {b}"))
+            .or_else(|| self.range.map(|(a, b)| format!(", min {a}, max {b}")))
+        {
+            line.push_str(&ext);
         }
         if !self.overflow && !self.counts.is_empty() {
             let mut counts: Vec<_> = self.counts.iter().collect();
@@ -4422,6 +3549,13 @@ fn focused_cell(cell: &str, start: usize, end: usize) -> String {
     )
 }
 
+fn col_label(headers: &[String], idx: usize) -> Cow<'_, str> {
+    headers.get(idx).map_or_else(
+        || Cow::Owned(format!("col_{}", idx + 1)),
+        |h| Cow::Borrowed(h.as_str()),
+    )
+}
+
 fn project_delimited(
     body: &str,
     format: DataFormat,
@@ -4438,8 +3572,7 @@ fn project_delimited(
     let mut scratch = String::new();
     // Locate the last complete CSV boundary without decoding any fields.
     let body = if input_too_large {
-        let mut scan = DelimitedScanner::new(raw_body, delim);
-        let mut end = 0;
+        let (mut scan, mut end) = (DelimitedScanner::new(raw_body, delim), 0);
         while scan.next_record(0, true, &mut scratch, |_, _| {}).is_some() {
             if scan.terminated {
                 end = scan.pos;
@@ -4449,59 +3582,43 @@ fn project_delimited(
     } else {
         raw_body
     };
-    let mut scanner = DelimitedScanner::new(body, delim);
-    let mut cell_truncated = false;
-    let mut headers: Vec<String> = Vec::new();
-
+    let (mut scanner, mut cell_truncated, mut headers) =
+        (DelimitedScanner::new(body, delim), false, Vec::new());
     let mut header_hit = None;
     let header_limit = if focus.atomic.is_empty() {
         MAX_DATA_TOP_KEYS
     } else {
         usize::MAX
     };
-    let Some(mut total_cols) =
-        scanner.next_record(header_limit, false, &mut scratch, |col_idx, raw| {
-            let trimmed = raw.trim();
-            if header_hit.is_none() && focus.atomic.iter().any(|p| unicase::eq(trimmed, p)) {
-                header_hit = Some((col_idx, trimmed.to_owned()));
-            }
-            if col_idx >= MAX_DATA_TOP_KEYS {
-                return;
-            }
-            if trimmed.is_empty() {
-                headers.push(format!("col_{}", col_idx + 1));
+    let Some(mut total_cols) = scanner.next_record(header_limit, false, &mut scratch, |i, raw| {
+        let t = raw.trim();
+        if header_hit.is_none() && focus.atomic.iter().any(|p| unicase::eq(t, p)) {
+            header_hit = Some((i, t.to_owned()));
+        }
+        if i < MAX_DATA_TOP_KEYS {
+            if t.is_empty() {
+                headers.push(format!("col_{}", i + 1));
             } else {
-                let (tr, did_trunc) = truncate_chars(trimmed, 128);
+                let (tr, did_trunc) = truncate_chars(t, 128);
                 cell_truncated |= did_trunc;
                 headers.push(tr);
             }
-        })
-    else {
-        return render_malformed_fallback(
-            raw_body,
-            format,
-            options,
-            input_too_large.then_some(DataWarningKind::InputTooLarge),
-        )
-        .into();
+        }
+    }) else {
+        return render_malformed_fallback(raw_body, format, options, input_too_large).into();
     };
 
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut total_rows = 0usize;
-    let mut dropped_extra_cols = total_cols > MAX_DATA_TOP_KEYS;
-    let mut current_row: Vec<String> = Vec::new();
-    let mut header_values = Vec::new();
-    let mut matching_columns = Vec::new();
-    let mut stats = Vec::<ColumnStats>::new();
+    let (mut rows, mut total_rows, mut dropped_extra_cols) =
+        (Vec::new(), 0usize, total_cols > MAX_DATA_TOP_KEYS);
+    let (mut current_row, mut header_values) = (Vec::new(), Vec::new());
+    let mut stats = Vec::new();
     if total_cols <= MAX_DATA_TABLE_COLS {
         stats.resize_with(MAX_DATA_TABLE_COLS, ColumnStats::default);
     }
-
     loop {
         let keep_row = rows.len() < MAX_DATA_TABLE_ROWS || focus.scanning();
-        let mut hit = None;
-        let mut score = RowScore::default();
-        let materialize_cols = if focus.scanning() {
+        let (mut hit, mut score) = (None, RowScore::default());
+        let mat = if focus.scanning() {
             usize::MAX
         } else if keep_row {
             MAX_DATA_TOP_KEYS
@@ -4509,90 +3626,63 @@ fn project_delimited(
             stats.len()
         };
         current_row.clear();
-        let Some(col_count) =
-            scanner.next_record(materialize_cols, !keep_row, &mut scratch, |idx, cell| {
-                if let Some(column) = stats.get_mut(idx) {
-                    column.observe(cell);
+        let Some(cc) = scanner.next_record(mat, !keep_row, &mut scratch, |idx, cell| {
+            if let Some(c) = stats.get_mut(idx) {
+                c.observe(cell);
+            }
+            if !keep_row {
+                return;
+            }
+            if focus.scanning() {
+                if let Some((a, b)) = score.observe(&focus, cell) {
+                    hit = Some((idx, focused_cell(cell, a, b), cell[a..b].to_owned()));
                 }
-                if !keep_row {
-                    return;
-                }
-                if focus.scanning() {
-                    if let Some((a, b)) = score.observe(&focus, cell) {
-                        hit = Some((idx, focused_cell(cell, a, b), cell[a..b].to_owned()));
-                    }
-                }
-                if rows.len() < MAX_DATA_TABLE_ROWS
-                    && header_hit.as_ref().is_some_and(|(col, _)| idx == *col)
-                {
-                    header_values.resize(total_rows, String::new());
-                    header_values.push(truncate_chars(cell, MAX_DATA_CELL_CHARS).0);
-                }
-                if idx >= MAX_DATA_TOP_KEYS {
-                    return;
-                }
+            }
+            if rows.len() < MAX_DATA_TABLE_ROWS
+                && header_hit.as_ref().is_some_and(|(col, _)| idx == *col)
+            {
+                header_values.resize(total_rows, String::new());
+                header_values.push(truncate_chars(cell, MAX_DATA_CELL_CHARS).0);
+            }
+            if idx < MAX_DATA_TOP_KEYS {
                 let (tr, did_trunc) = truncate_chars(cell, MAX_DATA_CELL_CHARS);
                 cell_truncated |= did_trunc;
                 current_row.push(tr);
-            })
-        else {
+            }
+        }) else {
             break;
         };
-
         total_rows += 1;
-        if col_count > total_cols {
-            total_cols = col_count;
+        if cc > total_cols {
+            total_cols = cc;
             if total_cols > MAX_DATA_TABLE_COLS {
                 stats.clear();
             }
         }
-        if col_count > MAX_DATA_TOP_KEYS {
-            dropped_extra_cols = true;
-        }
+        dropped_extra_cols |= cc > MAX_DATA_TOP_KEYS;
         if keep_row {
-            let kept_len = col_count.min(MAX_DATA_TOP_KEYS);
-            while headers.len() < kept_len {
-                let next_idx = headers.len() + 1;
-                headers.push(format!("col_{next_idx}"));
+            while headers.len() < cc.min(MAX_DATA_TOP_KEYS) {
+                headers.push(format!("col_{}", headers.len() + 1));
             }
             if let Some((idx, preview, literal)) = hit {
                 let mut row = current_row.clone();
                 if idx < row.len() {
                     row[idx] = preview.clone();
                 }
-                if let Some(i) = focus.insert(row, score.rank()) {
-                    matching_columns.insert(i, (idx, preview, literal));
-                    matching_columns.truncate(MAX_DATA_TABLE_ROWS);
-                }
+                focus.insert((row, (idx, preview, literal)), score.rank());
             }
             if rows.len() < MAX_DATA_TABLE_ROWS {
                 rows.push(std::mem::take(&mut current_row));
             }
         }
     }
-
     if headers.is_empty() && rows.is_empty() {
-        return render_malformed_fallback(
-            raw_body,
-            format,
-            options,
-            input_too_large.then_some(DataWarningKind::InputTooLarge),
-        )
-        .into();
+        return render_malformed_fallback(raw_body, format, options, input_too_large).into();
     }
 
     let is_md = options.format == OutputFormat::Markdown;
-    let mut w = BoundedWriter::new_with_outline(MAX_DATA_OUTPUT_BYTES, options.outline && is_md);
+    let mut w = BoundedWriter::new_for(options);
     let wide = total_cols > MAX_DATA_TABLE_COLS;
-
-    let summary_note = w.track_outline.then(|| {
-        format!(
-            "{}, {total_rows} {}, {total_cols} {}",
-            format.label(),
-            plural(total_rows, "row", "rows"),
-            plural(total_cols, "col", "cols")
-        )
-    });
     w.push_summary_header_noted(
         is_md,
         &[
@@ -4600,36 +3690,48 @@ fn project_delimited(
             format!("Columns: {total_cols}"),
             format!("Rows: {total_rows}"),
         ],
-        summary_note,
+        w.track_outline.then(|| {
+            format!(
+                "{}, {total_rows} {}, {total_cols} {}",
+                format.label(),
+                plural(total_rows, "row", "rows"),
+                plural(total_cols, "col", "cols")
+            )
+        }),
     );
     w.push_line("");
 
-    let budget = options
-        .max_bytes
-        .unwrap_or(super::focus::DEFAULT_FOCUS_MAX_BYTES);
+    let budget = focus_budget(options);
+    let mut matched_rows: Vec<(Vec<String>, (usize, String, String))> = Vec::new();
     let selection = focus.select(
-        &mut rows,
+        &mut matched_rows,
         total_rows,
         options,
         wide || cell_truncated || body.len() > budget,
         true,
     );
     let matched = matches!(selection, super::AppliedSelection::Rows { matched: true });
-    // A schema hit describes the column, not a set of matching values.
-    // Project it directly so even columns beyond the schema cap are visible.
+    let matching_columns: Vec<_> = if matched {
+        let (r, c): (Vec<_>, Vec<_>) = matched_rows.into_iter().unzip();
+        rows = r;
+        c
+    } else {
+        Vec::new()
+    };
+    // A schema hit describes the column, not matching values; project it directly past the schema cap.
     if !matched {
         if let Some((_, name)) = header_hit {
-            let column = [name];
             header_values.resize(rows.len(), String::new());
             let values: Vec<_> = header_values.into_iter().map(|v| vec![v]).collect();
-            write_table(&mut w, &column, &values, total_rows, is_md);
+            write_table(&mut w, &[name], &values, total_rows, is_md);
             return finish_projection(
                 w,
                 format,
-                input_too_large,
-                false,
-                false,
-                total_rows > MAX_DATA_TABLE_ROWS || cell_truncated,
+                ProjFlags {
+                    input_too_large,
+                    extra_truncated: total_rows > MAX_DATA_TABLE_ROWS || cell_truncated,
+                    ..Default::default()
+                },
                 super::AppliedSelection::Rows { matched: true },
                 options,
             );
@@ -4637,15 +3739,10 @@ fn project_delimited(
     }
     if !wide && !matched {
         for (idx, column) in stats.iter().take(total_cols).enumerate() {
-            let name = headers
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| format!("col_{}", idx + 1));
-            w.push_line(&column.summary(&name, total_rows, is_md));
+            w.push_line(&column.summary(&col_label(&headers, idx), total_rows, is_md));
         }
         w.push_line("");
     }
-
     let displayed_total = if matched {
         w.push_line(&format!(
             "Showing {} matching rows of {total_rows} total",
@@ -4656,93 +3753,77 @@ fn project_delimited(
     } else {
         total_rows
     };
-
-    // A wide schema or a single large row can consume the entire focus budget.
-    // Allow for Markdown escapes doubling the byte count and for table syntax.
     let row_budget = budget.saturating_sub(1024) / 2;
     let large_row = matched
-        && rows.first().is_some_and(|row| {
-            row.iter().chain(&headers).map(String::len).sum::<usize>() > row_budget
-        });
+        && rows
+            .first()
+            .is_some_and(|r| r.iter().chain(&headers).map(String::len).sum::<usize>() > row_budget);
     let rows_cols_note = (w.track_outline && is_md).then(|| {
-        let row_unit = plural(total_rows, "row", "rows");
-        if headers.is_empty() {
-            format!("{total_rows} {row_unit}")
-        } else {
-            format!(
-                "{total_rows} {row_unit}; cols: {}",
-                format_outline_label_preview(&headers, total_cols > headers.len(), 8)
-            )
-        }
+        outline_table_note(
+            total_rows,
+            plural(total_rows, "row", "rows"),
+            &headers,
+            total_cols > headers.len(),
+            8,
+        )
     });
+    if (wide || large_row) && is_md && !matched {
+        w.push_noted_heading(
+            "## Schema",
+            w.track_outline
+                .then(|| format!("{total_cols} {}", plural(total_cols, "column", "columns"))),
+        );
+        for (idx, col) in headers.iter().take(MAX_DATA_TOP_KEYS).enumerate() {
+            if w.check_full_before_item() {
+                break;
+            }
+            let cell = w.escape_md_cell(col, MAX_DATA_CELL_CHARS);
+            w.push_line(&format!("- col_{}: {cell}", idx + 1));
+        }
+        w.push_line("");
+    }
+    if is_md {
+        let h = if wide || large_row {
+            "## Records"
+        } else {
+            "## Table"
+        };
+        w.push_noted_heading(h, rows_cols_note);
+    }
     if wide || large_row {
-        if is_md && !matched {
-            let schema_note = w
-                .track_outline
-                .then(|| format!("{total_cols} {}", plural(total_cols, "column", "columns")));
-            w.push_noted_heading("## Schema", schema_note);
-            w.push_line("");
-            for (idx, col) in headers.iter().take(MAX_DATA_TOP_KEYS).enumerate() {
-                if w.check_full_before_item() {
+        w.write_record_blocks(rows.len(), displayed_total, 3, is_md, |w, number| {
+            let r = &rows[number];
+            let first = matched.then(|| &matching_columns[number]);
+            if let Some((idx, value, _)) = first {
+                if !w.push_escaped_kv(is_md, &col_label(&headers, *idx), value) {
+                    return;
+                }
+            }
+            for (idx, h) in headers.iter().enumerate() {
+                if first.is_none_or(|(col, ..)| idx != *col)
+                    && !w.push_escaped_kv(is_md, h, r.get(idx).map_or("", String::as_str))
+                {
                     break;
                 }
-                let cell = w.escape_md_cell(col, MAX_DATA_CELL_CHARS);
-                w.push_line(&format!("- col_{}: {cell}", idx + 1));
             }
-            w.push_line("");
-        }
-        if is_md {
-            w.push_noted_heading("## Records", rows_cols_note);
-            w.push_line("");
-        }
-        let records = rows.iter().enumerate().map(|(number, r)| {
-            let first = matched.then(|| &matching_columns[number]);
-            let leading = first.map(|(idx, value, _)| {
-                let name = headers
-                    .get(*idx)
-                    .map(|h| Cow::Borrowed(h.as_str()))
-                    .unwrap_or_else(|| Cow::Owned(format!("col_{}", idx + 1)));
-                (name, Cow::Borrowed(value.as_str()))
-            });
-            leading.into_iter().chain(
-                headers
-                    .iter()
-                    .enumerate()
-                    .filter(move |(idx, _)| first.is_none_or(|(col, ..)| idx != col))
-                    .map(move |(idx, h)| {
-                        (
-                            Cow::Borrowed(h.as_str()),
-                            Cow::Borrowed(r.get(idx).map(String::as_str).unwrap_or("")),
-                        )
-                    }),
-            )
         });
-        write_vertical_record_iter(&mut w, records, displayed_total, 3, is_md);
     } else {
-        if is_md {
-            w.push_noted_heading("## Table", rows_cols_note);
-            w.push_line("");
-        }
         write_table(&mut w, &headers, &rows, displayed_total, is_md);
     }
-
     if matched && (w.len() > budget || w.truncated) {
         w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
         for (idx, preview, literal) in matching_columns {
-            let path = headers
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| format!("col_{}", idx + 1));
             let (value, start) = preview
                 .find(&literal)
                 .map_or((&literal, 0), |i| (&preview, i));
-            if !write_focus_cell(
-                &mut w,
+            let text = focused_cell(value, start, start + literal.len());
+            if !w.write_focus_pair(
                 is_md,
                 budget,
-                &path,
-                value,
-                start..start + literal.len(),
+                &col_label(&headers, idx),
+                None,
+                &text,
+                &value[start..start + literal.len()],
             ) {
                 break;
             }
@@ -4752,10 +3833,12 @@ fn project_delimited(
     finish_projection(
         w,
         format,
-        input_too_large,
-        false,
-        total_rows > MAX_DATA_TABLE_ROWS,
-        dropped_extra_cols || cell_truncated,
+        ProjFlags {
+            input_too_large,
+            bad_lines: false,
+            row_cap: total_rows > MAX_DATA_TABLE_ROWS,
+            extra_truncated: dropped_extra_cols || cell_truncated,
+        },
         selection,
         options,
     )
