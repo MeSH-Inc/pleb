@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
@@ -11,7 +12,7 @@ use pleb::search::{self, SearchProviderStatus};
 use pleb::surface::CliRuntimeErrorKind;
 use serde::Serialize;
 
-use crate::cli_output::{print_json, CliError};
+use crate::cli_output::{emit_output, print_json, CliError};
 
 #[derive(Serialize)]
 pub(crate) struct AuthStatusJson {
@@ -21,12 +22,37 @@ pub(crate) struct AuthStatusJson {
     cdp_access: auth::CdpAccessStatus,
 }
 
+fn auth_err(err: impl std::fmt::Display) -> CliError {
+    CliError::runtime(CliRuntimeErrorKind::AuthError, err)
+}
+
+fn clear_search_cooldown(state_dir: &Path, provider: CredentialProvider) -> Result<(), CliError> {
+    if provider.is_search_provider() {
+        search::clear_provider_cooldown(state_dir, provider).map_err(auth_err)?;
+    }
+    Ok(())
+}
+
+fn warn_env_override(
+    provider: CredentialProvider,
+    prefix: &str,
+    suffix: &str,
+) -> Result<bool, CliError> {
+    let variable = auth::environment_override(provider).map_err(auth_err)?;
+    if let Some(variable) = variable {
+        eprintln!("warning: {variable} {prefix} {}{suffix}", provider.as_str());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(crate) fn run_sync_auth(
     action: AuthAction,
     config: &RuntimeConfig,
     quiet: bool,
     json: bool,
 ) -> Result<ExitCode, CliError> {
+    let state_dir = &config.state_dir;
     match action {
         AuthAction::Set {
             provider,
@@ -41,53 +67,39 @@ pub(crate) fn run_sync_auth(
             } else {
                 read_secret_from_tty(provider)?
             };
-            let source =
-                auth::set_credential(&config.state_dir, provider, secret.as_str(), storage)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+            let source = auth::set_credential(state_dir, provider, secret.as_str(), storage)
+                .map_err(auth_err)?;
             drop(secret);
-            if provider.is_search_provider() {
-                search::clear_provider_cooldown(&config.state_dir, provider)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
-            }
-            if json {
-                print_json(&serde_json::json!({
-                    "provider": provider.as_str(),
-                    "stored": true,
-                    "source": source,
-                }))?;
-            } else if !quiet {
+            clear_search_cooldown(state_dir, provider)?;
+            let payload = serde_json::json!({
+                "provider": provider.as_str(),
+                "stored": true,
+                "source": source,
+            });
+            emit_output(json, quiet, &payload, |_| {
                 println!(
                     "Stored {} credential ({})",
                     provider.as_str(),
                     credential_source_label(source)
                 );
-            }
-            Ok(ExitCode::SUCCESS)
+            })
         }
         AuthAction::Remove { provider, storage } => {
-            let removed = auth::remove_credential(&config.state_dir, provider, storage)
-                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
-            if provider.is_search_provider() {
-                search::clear_provider_cooldown(&config.state_dir, provider)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
-            }
-            let environment_override = auth::environment_override(provider)
-                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
-            let env_var_still_set = environment_override.is_some();
-            if let Some(variable) = environment_override {
-                eprintln!(
-                    "warning: {variable} still supplies {} and will continue to take precedence",
-                    provider.as_str()
-                );
-            }
-            if json {
-                print_json(&serde_json::json!({
-                    "provider": provider.as_str(),
-                    "removed": !removed.is_empty(),
-                    "removed_from": removed,
-                    "env_var_still_set": env_var_still_set,
-                }))?;
-            } else if !quiet {
+            let removed =
+                auth::remove_credential(state_dir, provider, storage).map_err(auth_err)?;
+            clear_search_cooldown(state_dir, provider)?;
+            let env_var_still_set = warn_env_override(
+                provider,
+                "still supplies",
+                " and will continue to take precedence",
+            )?;
+            let payload = serde_json::json!({
+                "provider": provider.as_str(),
+                "removed": !removed.is_empty(),
+                "removed_from": removed,
+                "env_var_still_set": env_var_still_set,
+            });
+            emit_output(json, quiet, &payload, |_| {
                 if removed.is_empty() {
                     println!("No stored {} credential found", provider.as_str());
                 } else {
@@ -102,18 +114,16 @@ pub(crate) fn run_sync_auth(
                         stores.join(", ")
                     );
                 }
-            }
-            Ok(ExitCode::SUCCESS)
+            })
         }
         AuthAction::Export { include } => {
-            #[derive(serde::Serialize)]
+            #[derive(Serialize)]
             struct ExportBundleJson<'a> {
                 env_var: &'static str,
                 providers: &'a [&'static str],
                 value: &'a str,
             }
-            let exported = auth::export_credential_bundle(&config.state_dir, &include)
-                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+            let exported = auth::export_credential_bundle(state_dir, &include).map_err(auth_err)?;
             let providers: Vec<&str> = exported.providers.iter().map(|p| p.as_str()).collect();
             if json {
                 print_json(&ExportBundleJson {
@@ -138,82 +148,69 @@ pub(crate) fn run_sync_auth(
             force,
             dry_run,
         } => {
-            let report =
-                auth::import_search_env_credentials(&config.state_dir, storage, force, dry_run)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+            let report = auth::import_search_env_credentials(state_dir, storage, force, dry_run)
+                .map_err(auth_err)?;
             if !dry_run {
                 for entry in &report.imported {
                     if let Some(provider) = CredentialProvider::from_name(entry.provider) {
-                        let _ = search::clear_provider_cooldown(&config.state_dir, provider);
+                        let _ = search::clear_provider_cooldown(state_dir, provider);
                     }
                 }
             }
-            if json {
-                print_json(&report)?;
-            } else if !quiet {
+            emit_output(json, quiet, &report, |report| {
                 if report.imported.is_empty() && report.skipped.is_empty() {
                     println!("No search provider environment variables are set to import.");
-                } else {
-                    for entry in &report.imported {
-                        let suffix = report
-                            .source
-                            .map(|s| format!(" ({})", credential_source_label(s)))
-                            .unwrap_or_default();
-                        println!(
-                            "{}: {} from {}{}",
-                            entry.provider, entry.status, entry.env_var, suffix
-                        );
-                    }
-                    for entry in &report.skipped {
-                        println!(
-                            "{}: {} (pass --force to overwrite from {})",
-                            entry.provider, entry.status, entry.env_var
-                        );
-                    }
+                    return;
                 }
-            }
-            Ok(ExitCode::SUCCESS)
+                let suffix = report
+                    .source
+                    .map(|s| format!(" ({})", credential_source_label(s)))
+                    .unwrap_or_default();
+                for entry in &report.imported {
+                    println!(
+                        "{}: {} from {}{suffix}",
+                        entry.provider, entry.status, entry.env_var
+                    );
+                }
+                for entry in &report.skipped {
+                    println!(
+                        "{}: {} (pass --force to overwrite from {})",
+                        entry.provider, entry.status, entry.env_var
+                    );
+                }
+            })
         }
         AuthAction::Status { signing } => {
-            let all_creds = auth::resolve_all_provider_results(&config.state_dir)
-                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+            let all_creds = auth::resolve_all_provider_results(state_dir).map_err(auth_err)?;
             let search_providers =
-                search::search_provider_statuses_from_results(&config.state_dir, &all_creds)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
-            let agent_identity =
-                auth::agent_identity_status_from_results(&all_creds, signing.no_web_bot_auth);
-            let cdp_access = auth::cdp_access_status_from_results(&all_creds);
+                search::search_provider_statuses_from_results(state_dir, &all_creds)
+                    .map_err(auth_err)?;
             let payload = AuthStatusJson {
                 search_providers,
-                agent_identity,
-                cdp_access,
+                agent_identity: auth::agent_identity_status_from_results(
+                    &all_creds,
+                    signing.no_web_bot_auth,
+                ),
+                cdp_access: auth::cdp_access_status_from_results(&all_creds),
             };
-            if json {
-                print_json(&payload)?;
-            } else {
-                print_auth_statuses(&payload);
-            }
-            Ok(ExitCode::SUCCESS)
+            emit_output(json, false, &payload, print_auth_statuses)
         }
         AuthAction::InitWebBotAuth {
             agent,
             storage,
             force,
         } => {
-            let res = auth::init_web_bot_auth(&config.state_dir, &agent, storage, force)
-                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+            let res =
+                auth::init_web_bot_auth(state_dir, &agent, storage, force).map_err(auth_err)?;
             for provider in [
                 CredentialProvider::WebBotAuthJwk,
                 CredentialProvider::WebBotAuthAgent,
             ] {
-                if let Some(variable) = auth::environment_override(provider)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?
-                {
-                    eprintln!(
-                        "warning: {variable} supplies {} and will take precedence over the stored credential",
-                        provider.as_str()
-                    );
-                }
+                warn_env_override(
+                    provider,
+                    "supplies",
+                    " and will take precedence over the stored credential",
+                )?;
             }
             if json {
                 print_json(&res)?;
@@ -247,36 +244,32 @@ pub(crate) fn validate_secret_input(
     provider: CredentialProvider,
     raw: &mut [u8],
 ) -> Result<SecretString, CliError> {
-    if raw.len() > MAX_SECRET_INPUT_BYTES {
-        auth::zeroize_bytes(raw);
-        return Err(CliError::invalid_input(
+    let result = if raw.len() > MAX_SECRET_INPUT_BYTES {
+        Err(CliError::invalid_input(
             "credential input exceeds 4096-byte limit",
-        ));
-    }
-    let result = match std::str::from_utf8(raw) {
-        Ok(text) => {
-            let trimmed = text.trim();
-            let allow_json_ws = provider == CredentialProvider::WebBotAuthJwk;
-            let has_disallowed_byte = trimmed.bytes().any(|b| {
-                !b.is_ascii()
-                    || (b.is_ascii_control()
-                        && !(allow_json_ws && matches!(b, b'\n' | b'\r' | b'\t')))
-            });
-            if trimmed.is_empty() {
-                Err(CliError::invalid_input("credential cannot be empty"))
-            } else if has_disallowed_byte {
-                Err(CliError::invalid_input(if allow_json_ws {
-                    "credential must contain printable ASCII or JSON whitespace only"
-                } else {
-                    "credential must be a single line of printable ASCII characters"
-                }))
+        ))
+    } else if let Ok(text) = std::str::from_utf8(raw) {
+        let trimmed = text.trim();
+        let allow_json_ws = provider == CredentialProvider::WebBotAuthJwk;
+        let has_disallowed_byte = trimmed.bytes().any(|b| {
+            !b.is_ascii()
+                || (b.is_ascii_control() && !(allow_json_ws && matches!(b, b'\n' | b'\r' | b'\t')))
+        });
+        if trimmed.is_empty() {
+            Err(CliError::invalid_input("credential cannot be empty"))
+        } else if has_disallowed_byte {
+            Err(CliError::invalid_input(if allow_json_ws {
+                "credential must contain printable ASCII or JSON whitespace only"
             } else {
-                Ok(SecretString::new(trimmed.to_string()))
-            }
+                "credential must be a single line of printable ASCII characters"
+            }))
+        } else {
+            Ok(SecretString::new(trimmed.to_string()))
         }
-        Err(_) => Err(CliError::invalid_input(
+    } else {
+        Err(CliError::invalid_input(
             "credential must be printable ASCII",
-        )),
+        ))
     };
     auth::zeroize_bytes(raw);
     result
@@ -284,8 +277,10 @@ pub(crate) fn validate_secret_input(
 
 fn read_secret_from_stdin(provider: CredentialProvider) -> Result<SecretString, CliError> {
     let mut buf = Vec::new();
-    let mut limited = std::io::stdin().take((MAX_SECRET_INPUT_BYTES + 1) as u64);
-    if let Err(err) = limited.read_to_end(&mut buf) {
+    if let Err(err) = std::io::stdin()
+        .take((MAX_SECRET_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+    {
         auth::zeroize_bytes(&mut buf);
         return Err(CliError::runtime(CliRuntimeErrorKind::IoError, err));
     }
@@ -301,8 +296,22 @@ fn read_secret_from_tty(provider: CredentialProvider) -> Result<SecretString, Cl
     validate_secret_input(provider, &mut buf)
 }
 
-/// Reads one line from the controlling terminal with echo disabled. The caller owns zeroizing
-/// the returned bytes.
+fn io_last_err() -> CliError {
+    CliError::runtime(
+        CliRuntimeErrorKind::IoError,
+        std::io::Error::last_os_error(),
+    )
+}
+
+fn interrupted_err() -> CliError {
+    CliError::with_exit(
+        CliRuntimeErrorKind::Interrupted.as_str(),
+        130,
+        "interrupted",
+    )
+}
+
+/// Reads one line from the controlling terminal with echo disabled. Caller owns zeroizing.
 fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
@@ -310,18 +319,15 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
     use std::sync::atomic::AtomicBool;
 
     static TTY_INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
     extern "C" fn handle_tty_interrupt(_sig: libc::c_int) {
         TTY_INTERRUPTED.store(true, Ordering::SeqCst);
     }
-
     struct EchoGuard {
         fd: libc::c_int,
         orig_termios: libc::termios,
         prev_sigint: libc::sigaction,
         prev_sigterm: libc::sigaction,
     }
-
     impl Drop for EchoGuard {
         fn drop(&mut self) {
             unsafe {
@@ -338,7 +344,6 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
             "stdin is not a terminal; pass --stdin to read a credential from a pipe",
         ));
     }
-
     let tty = OpenOptions::new()
         .read(true)
         .write(true)
@@ -346,53 +351,36 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
         .open("/dev/tty")
         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
     let fd = tty.as_raw_fd();
-
     let mut orig_termios: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(fd, &mut orig_termios) } != 0 {
-        return Err(CliError::runtime(
-            CliRuntimeErrorKind::IoError,
-            std::io::Error::last_os_error(),
-        ));
+        return Err(io_last_err());
     }
-
     TTY_INTERRUPTED.store(false, Ordering::SeqCst);
-
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
     sa.sa_sigaction = handle_tty_interrupt as *const () as libc::sighandler_t;
-    sa.sa_flags = 0; // Explicitly omit SA_RESTART so Ctrl-C interrupts read() with EINTR.
-    unsafe {
-        libc::sigemptyset(&mut sa.sa_mask);
-    }
-
+    // Omit SA_RESTART so Ctrl-C interrupts read() with EINTR.
+    unsafe { libc::sigemptyset(&mut sa.sa_mask) };
     let mut prev_sigint: libc::sigaction = unsafe { std::mem::zeroed() };
     if unsafe { libc::sigaction(libc::SIGINT, &sa, &mut prev_sigint) } != 0 {
-        return Err(CliError::runtime(
-            CliRuntimeErrorKind::IoError,
-            std::io::Error::last_os_error(),
-        ));
+        return Err(io_last_err());
     }
-
     let mut prev_sigterm: libc::sigaction = unsafe { std::mem::zeroed() };
     if unsafe { libc::sigaction(libc::SIGTERM, &sa, &mut prev_sigterm) } != 0 {
-        let err = std::io::Error::last_os_error();
-        unsafe {
-            libc::sigaction(libc::SIGINT, &prev_sigint, std::ptr::null_mut());
-        }
-        return Err(CliError::runtime(CliRuntimeErrorKind::IoError, err));
+        let err = io_last_err();
+        unsafe { libc::sigaction(libc::SIGINT, &prev_sigint, std::ptr::null_mut()) };
+        return Err(err);
     }
-
     let mut noecho = orig_termios;
     noecho.c_lflag &= !(libc::ECHO | libc::ECHONL);
     if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &noecho) } != 0 {
-        let err = std::io::Error::last_os_error();
+        let err = io_last_err();
         unsafe {
             libc::sigaction(libc::SIGINT, &prev_sigint, std::ptr::null_mut());
             libc::sigaction(libc::SIGTERM, &prev_sigterm, std::ptr::null_mut());
         }
-        return Err(CliError::runtime(CliRuntimeErrorKind::IoError, err));
+        return Err(err);
     }
-
-    let guard = EchoGuard {
+    let _guard = EchoGuard {
         fd,
         orig_termios,
         prev_sigint,
@@ -401,27 +389,21 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
 
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
-
     let mut buf = Vec::new();
     let mut byte = 0u8;
     loop {
         let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast::<libc::c_void>(), 1) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) || TTY_INTERRUPTED.load(Ordering::SeqCst) {
-                auth::zeroize_bytes(&mut buf);
-                drop(guard);
-                return Err(CliError {
-                    message: "interrupted".to_string(),
-                    kind: CliRuntimeErrorKind::Interrupted.as_str(),
-                    hint: None,
-                    block_reason: None,
-                    exit_code: 130,
-                });
-            }
             auth::zeroize_bytes(&mut buf);
-            drop(guard);
-            return Err(CliError::runtime(CliRuntimeErrorKind::IoError, err));
+            return Err(
+                if err.raw_os_error() == Some(libc::EINTR) || TTY_INTERRUPTED.load(Ordering::SeqCst)
+                {
+                    interrupted_err()
+                } else {
+                    CliError::runtime(CliRuntimeErrorKind::IoError, err)
+                },
+            );
         }
         if n == 0 || byte == b'\n' {
             break;
@@ -431,29 +413,15 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
             break;
         }
     }
-
-    drop(guard);
     if TTY_INTERRUPTED.load(Ordering::SeqCst) {
         auth::zeroize_bytes(&mut buf);
-        return Err(CliError {
-            message: "interrupted".to_string(),
-            kind: CliRuntimeErrorKind::Interrupted.as_str(),
-            hint: None,
-            block_reason: None,
-            exit_code: 130,
-        });
+        return Err(interrupted_err());
     }
-
     Ok(buf)
 }
 
 const ASKPASS_ENV: &str = "PLEB_ASKPASS";
-/// Long enough to sign up and copy a key, short enough that an agent's command timeout and
-/// a forgotten dialog behind other windows do not leave the run hanging.
 const DIALOG_TIMEOUT_SECS: u32 = 180;
-
-/// AppleScript run handler: `argv` is the prompt, then the window title. It prints the hidden
-/// answer, or nothing when the user chooses Skip or the dialog times out.
 const MACOS_DIALOG_SCRIPT: [&str; 6] = [
     "on run argv",
     "activate",
@@ -463,33 +431,28 @@ const MACOS_DIALOG_SCRIPT: [&str; 6] = [
     "end run",
 ];
 
-/// A program that shows a prompt, reads one secret without echo and prints it on stdout.
 struct SecretDialog {
     command: std::process::Command,
-    /// Exit code the program uses when the user cancels, which reads as a skip.
     cancel_code: Option<i32>,
 }
 
 fn dialog_unavailable(reason: impl std::fmt::Display) -> CliError {
-    CliError {
-        message: format!(
+    CliError::with_exit(
+        CliRuntimeErrorKind::DialogUnavailable.as_str(),
+        6,
+        format!(
             "no secure dialog is available ({reason}); the user must run the same command without --dialog in their own terminal, or set {ASKPASS_ENV} to a program that prompts for the key"
         ),
-        kind: CliRuntimeErrorKind::DialogUnavailable.as_str(),
-        hint: Some(
-            "Ask the user to run `pleb auth setup --providers <names>` in their own terminal. Never ask for the key in chat or build a command containing it. In containers and cloud sandboxes, set PLEB_CREDENTIALS from `pleb auth export` on a machine that has the keys.",
-        ),
-        block_reason: None,
-        exit_code: 6,
-    }
+    )
+    .with_hint(Some(
+        "Ask the user to run `pleb auth setup --providers <names>` in their own terminal. Never ask for the key in chat or build a command containing it. In containers and cloud sandboxes, set PLEB_CREDENTIALS from `pleb auth export` on a machine that has the keys.",
+    ))
 }
 
-/// Picks the dialog program: `PLEB_ASKPASS` when set, else `osascript` on macOS, else `zenity`
-/// or `kdialog` under a graphical Linux session. System programs are run from fixed paths.
 fn secret_dialog(prompt: &str) -> Result<SecretDialog, CliError> {
     use std::process::Command;
 
-    if let Some(program) = std::env::var_os(ASKPASS_ENV).filter(|value| !value.is_empty()) {
+    if let Some(program) = std::env::var_os(ASKPASS_ENV).filter(|v| !v.is_empty()) {
         let mut command = Command::new(program);
         command.arg(prompt);
         return Ok(SecretDialog {
@@ -514,18 +477,22 @@ fn secret_dialog(prompt: &str) -> Result<SecretDialog, CliError> {
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return Err(dialog_unavailable("no graphical session"));
     }
-    let zenity = std::path::Path::new("/usr/bin/zenity");
+    let zenity = Path::new("/usr/bin/zenity");
     if zenity.is_file() {
         let mut command = Command::new(zenity);
-        command.args(["--entry", "--hide-text", "--title=pleb"]);
-        command.arg(format!("--text={prompt}"));
-        command.arg(format!("--timeout={DIALOG_TIMEOUT_SECS}"));
+        command.args([
+            "--entry",
+            "--hide-text",
+            "--title=pleb",
+            &format!("--text={prompt}"),
+            &format!("--timeout={DIALOG_TIMEOUT_SECS}"),
+        ]);
         return Ok(SecretDialog {
             command,
             cancel_code: Some(1),
         });
     }
-    let kdialog = std::path::Path::new("/usr/bin/kdialog");
+    let kdialog = Path::new("/usr/bin/kdialog");
     if kdialog.is_file() {
         let mut command = Command::new(kdialog);
         command.args(["--title", "pleb", "--password", prompt]);
@@ -539,8 +506,6 @@ fn secret_dialog(prompt: &str) -> Result<SecretDialog, CliError> {
     ))
 }
 
-/// Asks for one secret through the dialog program. An empty result means the user skipped.
-/// The caller owns zeroizing the returned bytes.
 fn read_hidden_dialog_line(prompt: &str) -> Result<Vec<u8>, CliError> {
     let SecretDialog {
         mut command,
@@ -559,8 +524,7 @@ fn read_hidden_dialog_line(prompt: &str) -> Result<Vec<u8>, CliError> {
     let mut answer = output.stdout;
     if !output.status.success() {
         auth::zeroize_bytes(&mut answer);
-        let code = output.status.code();
-        if code.is_some() && code == cancel_code {
+        if output.status.code().is_some() && output.status.code() == cancel_code {
             return Ok(Vec::new());
         }
         return Err(dialog_unavailable("the dialog program failed"));
@@ -636,10 +600,7 @@ pub(crate) fn format_cdp_access_summary(status: &auth::CdpAccessStatus) -> Strin
     summary
 }
 
-/// Walks the user through each search provider: where to get a key, a hidden prompt, storage,
-/// and one verification query.
 pub(crate) struct AuthSetupOptions {
-    /// Search providers to ask about; empty means all of them.
     pub(crate) providers: Vec<CredentialProvider>,
     pub(crate) dialog: bool,
     pub(crate) decline: bool,
@@ -652,8 +613,7 @@ pub(crate) async fn run_auth_setup(
 ) -> Result<ExitCode, CliError> {
     let state_dir = config.state_dir.clone();
     if options.decline {
-        search::decline_search_keys(&state_dir)
-            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+        search::decline_search_keys(&state_dir).map_err(auth_err)?;
         if json {
             print_json(&serde_json::json!({ "declined": true }))?;
         } else {
@@ -663,11 +623,7 @@ pub(crate) async fn run_auth_setup(
         }
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(other) = options
-        .providers
-        .iter()
-        .find(|provider| !provider.is_search_provider())
-    {
+    if let Some(other) = options.providers.iter().find(|p| !p.is_search_provider()) {
         return Err(CliError::invalid_input(format!(
             "{0} is not a search provider; store it with `pleb auth set {0}`",
             other.as_str()
@@ -679,23 +635,18 @@ pub(crate) async fn run_auth_setup(
             "pleb auth setup needs an interactive terminal; pass --dialog to ask through a secure dialog, or pipe each key into `pleb auth set <provider> --stdin`",
         ));
     }
-    let selected = |provider: &CredentialProvider| {
-        options.providers.is_empty() || options.providers.contains(provider)
-    };
     let configured = auth::resolve_credentials(&state_dir, CredentialProvider::SEARCH_PROVIDERS)
-        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+        .map_err(auth_err)?;
     let ctx = RuntimeContext::new(config)
         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?;
     eprintln!(
         "Search provider setup. Without any key, pleb searches DuckDuckGo. Keys are read without echo; press Enter to skip a provider."
     );
-    let mut stored = Vec::new();
-    let mut verified = Vec::new();
-    let mut failed = Vec::new();
-    let mut skipped = Vec::new();
+    let (mut stored, mut verified, mut failed, mut skipped) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for &provider in CredentialProvider::SEARCH_PROVIDERS
         .iter()
-        .filter(|provider| selected(provider))
+        .filter(|p| options.providers.is_empty() || options.providers.contains(p))
     {
         let guide = search::provider_guide(provider).expect("search providers have a guide");
         eprintln!(
@@ -742,10 +693,9 @@ pub(crate) async fn run_auth_setup(
             secret.as_str(),
             auth::CredentialStorage::Auto,
         )
-        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+        .map_err(auth_err)?;
         drop(secret);
-        search::clear_provider_cooldown(&state_dir, provider)
-            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+        clear_search_cooldown(&state_dir, provider)?;
         stored.push(provider.as_str());
         eprintln!(
             "  Stored ({}). Verifying with one query...",
@@ -780,10 +730,10 @@ pub(crate) async fn run_auth_setup(
     if failed.is_empty() {
         Ok(ExitCode::SUCCESS)
     } else {
-        Err(CliError::runtime(
-            CliRuntimeErrorKind::AuthError,
-            format!("verification failed for: {}", failed.join(", ")),
-        ))
+        Err(auth_err(format!(
+            "verification failed for: {}",
+            failed.join(", ")
+        )))
     }
 }
 
@@ -825,7 +775,6 @@ pub(crate) fn print_auth_statuses(statuses: &AuthStatusJson) {
     );
 }
 
-/// Arguments of `pleb auth budget`.
 pub(crate) struct AuthBudgetRequest {
     pub policy: Option<search::BudgetPolicy>,
     pub provider: Option<CredentialProvider>,
@@ -836,7 +785,6 @@ pub(crate) struct AuthBudgetRequest {
     pub clear: bool,
 }
 
-/// Declares a budget for one provider, or refreshes usage endpoints and lists every budget.
 pub(crate) async fn run_auth_budget(
     config: RuntimeConfig,
     request: AuthBudgetRequest,
@@ -854,17 +802,13 @@ pub(crate) async fn run_auth_budget(
         if request.clear {
             declarations.push(search::BudgetDeclaration::Clear);
         }
-        if let Some(credits) = request.monthly {
-            declarations.push(search::BudgetDeclaration::Allowance {
-                credits,
-                period: search::AllowancePeriod::Monthly,
-            });
-        }
-        if let Some(credits) = request.once {
-            declarations.push(search::BudgetDeclaration::Allowance {
-                credits,
-                period: search::AllowancePeriod::Once,
-            });
+        for (credits, period) in [
+            (request.monthly, search::AllowancePeriod::Monthly),
+            (request.once, search::AllowancePeriod::Once),
+        ] {
+            if let Some(credits) = credits {
+                declarations.push(search::BudgetDeclaration::Allowance { credits, period });
+            }
         }
         if request.paid || request.free {
             declarations.push(search::BudgetDeclaration::Paid(request.paid));
@@ -875,30 +819,22 @@ pub(crate) async fn run_auth_budget(
             ));
         }
         let entry = search::declare_user_budgets(&state_dir, provider.as_str(), &declarations)
-            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
-        if json {
-            print_json(&serde_json::json!({
-                "provider": provider.as_str(),
-                "declared": entry,
-            }))?;
-        } else {
-            match entry {
-                Some(budget) => println!("{}: {}", provider.as_str(), format_user_budget(&budget)),
-                None => println!("{}: budget declaration removed", provider.as_str()),
-            }
-        }
-        return Ok(ExitCode::SUCCESS);
+            .map_err(auth_err)?;
+        let payload = serde_json::json!({ "provider": provider.as_str(), "declared": entry });
+        return emit_output(json, false, &payload, |_| match &entry {
+            Some(budget) => println!("{}: {}", provider.as_str(), format_user_budget(budget)),
+            None => println!("{}: budget declaration removed", provider.as_str()),
+        });
     }
 
     if let Some(policy) = request.policy {
-        search::set_saved_policy(&state_dir, policy)
-            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+        search::set_saved_policy(&state_dir, policy).map_err(auth_err)?;
     }
     let policy = search::saved_policy(&state_dir);
     let ctx = RuntimeContext::new(config)
         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?;
     let resolved = auth::resolve_credentials(&state_dir, CredentialProvider::SEARCH_PROVIDERS)
-        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+        .map_err(auth_err)?;
     search::refresh_stale_budgets_for_resolved(
         &ctx,
         &search::UsageEndpoints::default(),
@@ -906,48 +842,39 @@ pub(crate) async fn run_auth_budget(
         &resolved,
     )
     .await;
-    let statuses = search::search_provider_statuses_from_resolved(&state_dir, &resolved)
-        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::AuthError, e))?;
+    let statuses =
+        search::search_provider_statuses_from_resolved(&state_dir, &resolved).map_err(auth_err)?;
     let budgets: BTreeMap<String, Option<search::BudgetStatus>> = statuses
         .into_iter()
-        .filter(|(name, status)| {
-            name != "searxng" && (status.configured || status.budget.is_some())
-        })
-        .map(|(name, status)| (name, status.budget))
+        .filter(|(name, s)| name != "searxng" && (s.configured || s.budget.is_some()))
+        .map(|(name, s)| (name, s.budget))
         .collect();
-    if json {
-        print_json(&serde_json::json!({
-            "policy": policy,
-            "providers": budgets,
-        }))?;
-    } else if budgets.is_empty() {
-        println!("policy: {}", policy_label(policy));
-        println!("No metered search provider is configured.");
-    } else {
-        println!("policy: {}", policy_label(policy));
-        for (name, budget) in &budgets {
-            println!("{name}: {}", format_budget_status(budget.as_ref()));
+    let payload = serde_json::json!({ "policy": policy, "providers": budgets });
+    emit_output(json, false, &payload, |_| {
+        let label = match policy {
+            search::BudgetPolicy::Balanced => "balanced",
+            search::BudgetPolicy::FreeOnly => "free-only",
+            search::BudgetPolicy::Ignore => "ignore",
+        };
+        println!("policy: {label}");
+        if budgets.is_empty() {
+            println!("No metered search provider is configured.");
+        } else {
+            for (name, budget) in &budgets {
+                println!("{name}: {}", format_budget_status(budget.as_ref()));
+            }
         }
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn policy_label(policy: search::BudgetPolicy) -> &'static str {
-    match policy {
-        search::BudgetPolicy::Balanced => "balanced",
-        search::BudgetPolicy::FreeOnly => "free-only",
-        search::BudgetPolicy::Ignore => "ignore",
-    }
+    })
 }
 
 fn format_user_budget(budget: &search::UserBudget) -> String {
     let mut parts = Vec::new();
     match (budget.allowance, budget.period) {
-        (Some(credits), Some(search::AllowancePeriod::Monthly)) => {
-            parts.push(format!("{credits} credits per UTC month"));
+        (Some(c), Some(search::AllowancePeriod::Monthly)) => {
+            parts.push(format!("{c} credits per UTC month"))
         }
-        (Some(credits), Some(search::AllowancePeriod::Once)) => {
-            parts.push(format!("one-time pool of {credits} credits"));
+        (Some(c), Some(search::AllowancePeriod::Once)) => {
+            parts.push(format!("one-time pool of {c} credits"))
         }
         _ => {}
     }
@@ -964,8 +891,8 @@ pub(crate) fn format_budget_status(budget: Option<&search::BudgetStatus>) -> Str
     };
     let mut parts = Vec::new();
     match (budget.remaining, budget.limit) {
-        (Some(remaining), Some(limit)) => parts.push(format!("{remaining}/{limit} credits left")),
-        (Some(remaining), None) => parts.push(format!("{remaining} credits left")),
+        (Some(r), Some(l)) => parts.push(format!("{r}/{l} credits left")),
+        (Some(r), None) => parts.push(format!("{r} credits left")),
         _ => {}
     }
     parts.push(

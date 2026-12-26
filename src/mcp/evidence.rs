@@ -1,5 +1,6 @@
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 
 use super::explore::fitting_item_count;
 use super::fetch::{set_omission, set_optional};
@@ -19,6 +20,9 @@ use crate::evidence::ops::{self, CaptureOutput, DeleteOutput, ReadOutput};
 use crate::evidence::search::search_evidence_collection_with_access;
 use crate::evidence::{EvidenceError, McpAccess};
 
+const SUMMARY_LIMIT: usize = 8192;
+const SUMMARY_NOTICE: usize = 96;
+
 pub(super) fn invalid_evidence_arguments(error: ArgumentError) -> ToolCallError {
     let message = match error {
         ArgumentError::Invalid { path, message } if path.is_empty() => {
@@ -33,20 +37,30 @@ pub(super) fn invalid_evidence_arguments(error: ArgumentError) -> ToolCallError 
     ToolCallError::Evidence(clamp_meta_field(&message, 8192))
 }
 
+async fn run_blocking<T: Send + 'static>(
+    ctx: &RuntimeContext,
+    job: impl FnOnce() -> Result<T, EvidenceError> + Send + 'static,
+) -> Result<T, EvidenceError> {
+    ctx.spawn_blocking_tracked(job)
+        .await
+        .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))?
+}
+
 pub(super) async fn call_evidence(
     ctx: &RuntimeContext,
     budget: WireBudget<'_>,
     args: EvidenceToolArguments,
     commit_boundary: CommitBoundary,
 ) -> Result<Value, EvidenceError> {
+    use crate::stats::EvidenceOpKind;
     let op = match args.action {
-        EvidenceActionKind::Capture => crate::stats::EvidenceOpKind::Capture,
-        EvidenceActionKind::Read => crate::stats::EvidenceOpKind::Read,
-        EvidenceActionKind::Search => crate::stats::EvidenceOpKind::Search,
-        EvidenceActionKind::Diff => crate::stats::EvidenceOpKind::Diff,
-        EvidenceActionKind::Outline => crate::stats::EvidenceOpKind::Outline,
-        EvidenceActionKind::List => crate::stats::EvidenceOpKind::List,
-        EvidenceActionKind::Delete => crate::stats::EvidenceOpKind::Delete,
+        EvidenceActionKind::Capture => EvidenceOpKind::Capture,
+        EvidenceActionKind::Read => EvidenceOpKind::Read,
+        EvidenceActionKind::Search => EvidenceOpKind::Search,
+        EvidenceActionKind::Diff => EvidenceOpKind::Diff,
+        EvidenceActionKind::Outline => EvidenceOpKind::Outline,
+        EvidenceActionKind::List => EvidenceOpKind::List,
+        EvidenceActionKind::Delete => EvidenceOpKind::Delete,
     };
     let result = call_evidence_inner(ctx, budget, args, commit_boundary).await;
     crate::context::record_stats_async(
@@ -76,8 +90,7 @@ async fn call_evidence_inner(
             let collection = args.collection.expect("validated collection");
             let url = args.url.expect("validated URL");
             let _origin_guard = ctx.politeness.acquire_for_url(url.as_str()).await;
-            let budget_id = budget.id.clone();
-            let structured = budget.structured;
+            let (budget_id, structured) = (budget.id.clone(), budget.structured);
             let preflight = std::sync::Arc::new(move |record: &crate::evidence::SnapshotRecord| {
                 let owned_budget = WireBudget {
                     id: &budget_id,
@@ -87,9 +100,7 @@ async fn call_evidence_inner(
                 let mut metadata = evidence_metadata(Capture, &receipt);
                 set_omission(&mut metadata, "omitted_units", receipt.unit_count);
                 preflight_evidence_receipt(owned_budget, &metadata)?;
-                // `preflight` executes synchronously inside `EvidenceStore::commit_with_initial_manifest`
-                // on the blocking commit thread, immediately before disk writes.
-                // Atomically refuse commit if `notifications/cancelled` already won.
+                // Executed synchronously before disk writes so cancel races cannot commit.
                 if !commit_boundary.try_mark_committed() {
                     return Err(EvidenceError::Storage(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
@@ -112,22 +123,19 @@ async fn call_evidence_inner(
         Read => {
             let state_dir = state_dir.to_path_buf();
             let citation = args.citation.expect("validated citation");
-            let offset = args.offset.as_usize();
-            let verify_blob = args.verify_blob;
+            let (offset, verify_blob) = (args.offset.as_usize(), args.verify_blob);
             let read_cap = mcp_read_materialize_limit(max_bytes);
-            let output = ctx
-                .spawn_blocking_tracked(move || {
-                    ops::read_evidence_citation_with_access(
-                        &state_dir,
-                        &citation,
-                        offset,
-                        Some(read_cap),
-                        verify_blob,
-                        read_access,
-                    )
-                })
-                .await
-                .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            let output = run_blocking(ctx, move || {
+                ops::read_evidence_citation_with_access(
+                    &state_dir,
+                    &citation,
+                    offset,
+                    Some(read_cap),
+                    verify_blob,
+                    read_access,
+                )
+            })
+            .await?;
             return fit_evidence_read(budget, output);
         }
         Search => {
@@ -135,19 +143,17 @@ async fn call_evidence_inner(
             let collection = args.collection.expect("validated collection");
             let query = args.query.expect("validated query");
             let limit = args.limit.as_usize();
-            let output = ctx
-                .spawn_blocking_tracked(move || {
-                    search_evidence_collection_with_access(
-                        &state_dir,
-                        &collection,
-                        query.as_str(),
-                        limit,
-                        max_bytes,
-                        read_access,
-                    )
-                })
-                .await
-                .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            let output = run_blocking(ctx, move || {
+                search_evidence_collection_with_access(
+                    &state_dir,
+                    &collection,
+                    query.as_str(),
+                    limit,
+                    max_bytes,
+                    read_access,
+                )
+            })
+            .await?;
             evidence_metadata(Search, &output)
         }
         Diff => {
@@ -174,30 +180,26 @@ async fn call_evidence_inner(
         }
         Outline => {
             let state_dir = state_dir.to_path_buf();
-            let output = ctx
-                .spawn_blocking_tracked(move || {
-                    ops::outline_with_access(
-                        &state_dir,
-                        args.collection.expect("validated collection"),
-                        args.snapshot_id.expect("validated snapshot"),
-                        args.offset.as_usize(),
-                        args.limit.as_usize(),
-                        read_access,
-                    )
-                })
-                .await
-                .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            let output = run_blocking(ctx, move || {
+                ops::outline_with_access(
+                    &state_dir,
+                    args.collection.expect("validated collection"),
+                    args.snapshot_id.expect("validated snapshot"),
+                    args.offset.as_usize(),
+                    args.limit.as_usize(),
+                    read_access,
+                )
+            })
+            .await?;
             evidence_metadata(Outline, &output)
         }
         List => {
             let state_dir = state_dir.to_path_buf();
             let collection = args.collection;
-            let output = ctx
-                .spawn_blocking_tracked(move || {
-                    ops::list_evidence_with_access(&state_dir, collection.as_ref(), read_access)
-                })
-                .await
-                .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            let output = run_blocking(ctx, move || {
+                ops::list_evidence_with_access(&state_dir, collection.as_ref(), read_access)
+            })
+            .await?;
             evidence_metadata(List, &output)
         }
         Delete => {
@@ -209,8 +211,6 @@ async fn call_evidence_inner(
                 total_bytes: u64::MAX,
             };
             preflight_evidence_receipt(budget, &evidence_metadata(Delete, &receipt))?;
-            // Transition atomically before handing the delete commit to `spawn_blocking`
-            // so cancellation can no longer drop the future or suppress its actual outcome.
             if !commit_boundary.try_mark_committed() {
                 return Err(EvidenceError::Storage(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
@@ -220,12 +220,10 @@ async fn call_evidence_inner(
             let state_dir = state_dir.to_path_buf();
             let collection = receipt.collection;
             let snapshot_id = receipt.deleted_snapshot_id.expect("validated snapshot ID");
-            let output = ctx
-                .spawn_blocking_tracked(move || {
-                    ops::delete_mcp_snapshot(&state_dir, &collection, snapshot_id)
-                })
-                .await
-                .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            let output = run_blocking(ctx, move || {
+                ops::delete_mcp_snapshot(&state_dir, &collection, snapshot_id)
+            })
+            .await?;
             return Ok(evidence_success(
                 budget,
                 &evidence_metadata(Delete, &output),
@@ -265,26 +263,62 @@ pub(super) fn evidence_success(budget: WireBudget<'_>, metadata: &Value) -> Valu
     evidence_summary(budget, metadata, &[])
 }
 
+fn json_str<'a>(row: &'a Value, key: &str) -> &'a str {
+    row[key].as_str().unwrap_or_default()
+}
+
+fn append_diff_header(text: &mut String, metadata: &Value) {
+    let _ = writeln!(
+        text,
+        "{} → {}",
+        json_str(metadata, "left_citation"),
+        json_str(metadata, "right_citation")
+    );
+    if metadata["line_diff_skipped"] == "edit_work"
+        || metadata["changed_units"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|u| u["line_diff_skipped"] == "edit_work"))
+    {
+        let _ = writeln!(
+            text,
+            "Comparison work limit reached. Diff two smaller citation ranges."
+        );
+    }
+}
+
+fn format_line_diff_summary_text(
+    metadata: &Value,
+    diff: &str,
+    line_diff_truncated: bool,
+    text: &mut String,
+) {
+    text.clear();
+    append_diff_header(text, metadata);
+    let _ = writeln!(
+        text,
+        "Passage changed: {}\n{diff:.8192}",
+        metadata["passage_changed"]
+    );
+    if text.len() > SUMMARY_LIMIT || line_diff_truncated || diff.len() > SUMMARY_LIMIT {
+        text.truncate(text.floor_char_boundary(SUMMARY_LIMIT - SUMMARY_NOTICE));
+        text.push_str("\n... (truncated)\n");
+    }
+}
+
 pub(super) fn evidence_summary(
     budget: WireBudget<'_>,
     metadata: &Value,
     original: &[(&str, usize)],
 ) -> Value {
-    const LIMIT: usize = 8192;
-    const NOTICE: usize = 96;
     if !budget.structured {
         return tool_ok(metadata.to_string());
     }
-    use std::fmt::Write as _;
     let rows = |key: &str| {
         metadata[key]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default()
     };
-    fn field<'a>(row: &'a Value, key: &str) -> &'a str {
-        row[key].as_str().unwrap_or_default()
-    }
     let count = |key: &str| {
         original
             .iter()
@@ -293,66 +327,60 @@ pub(super) fn evidence_summary(
     };
     let mut text = String::new();
     let mut row_ends = Vec::new();
-    let mut total = 0;
-    let mut kind = "units";
-    let mut truncated = false;
-    match field(metadata, "action") {
+    let (mut total, mut kind, mut truncated) = (0, "units", false);
+    match json_str(metadata, "action") {
         "search" => {
             kind = "matches";
             total = count("matches")
                 .max(metadata["total_matches"].as_u64().unwrap_or_default() as usize);
-            writeln!(text, "{total} matches").unwrap();
+            let _ = writeln!(text, "{total} matches");
             for (i, hit) in rows("matches").iter().take(20).enumerate() {
                 let citation = hit["citation"]
                     .as_str()
-                    .unwrap_or_else(|| field(hit, "snippet_citation"));
+                    .unwrap_or_else(|| json_str(hit, "snippet_citation"));
                 let snippet = hit["snippet_citation"]
                     .as_str()
                     .filter(|s| *s != citation)
                     .map(|s| format!(" (snippet {s})"))
                     .unwrap_or_default();
-                writeln!(
+                let _ = writeln!(
                     text,
                     "[{}] {citation}{snippet} ({:.160}) — {:.512}",
                     i + 1,
-                    field(hit, "heading"),
-                    field(hit, "snippet")
-                )
-                .unwrap();
+                    json_str(hit, "heading"),
+                    json_str(hit, "snippet")
+                );
                 row_ends.push(text.len());
             }
         }
         "outline" => {
             total = count("units");
-            writeln!(
+            let _ = writeln!(
                 text,
                 "{}/{} ({} units, offset {})",
-                field(metadata, "collection"),
-                field(metadata, "snapshot_id"),
+                json_str(metadata, "collection"),
+                json_str(metadata, "snapshot_id"),
                 metadata["unit_count"],
                 metadata["offset"]
-            )
-            .unwrap();
+            );
             for unit in rows("units").iter().take(40) {
-                writeln!(
+                let _ = writeln!(
                     text,
                     "{} {:.200}",
-                    field(unit, "citation"),
-                    field(unit, "heading")
-                )
-                .unwrap();
+                    json_str(unit, "citation"),
+                    json_str(unit, "heading")
+                );
                 row_ends.push(text.len());
             }
         }
         "capture" => {
-            writeln!(
+            let _ = writeln!(
                 text,
                 "Citation: {} ({} units, sha256={:.12}...)",
-                field(metadata, "citation"),
+                json_str(metadata, "citation"),
                 metadata["unit_count"],
-                field(metadata, "acquired_sha256")
-            )
-            .unwrap();
+                json_str(metadata, "acquired_sha256")
+            );
             total =
                 count("units").max(metadata["unit_count"].as_u64().unwrap_or_default() as usize);
             if rows("units").iter().any(|u| u["locator"] == "doc") {
@@ -363,110 +391,89 @@ pub(super) fn evidence_summary(
                 .filter(|u| u["locator"] != "doc")
                 .take(12)
             {
-                writeln!(
+                let _ = writeln!(
                     text,
                     "#{} {:.200}",
-                    field(unit, "locator"),
-                    field(unit, "heading")
-                )
-                .unwrap();
+                    json_str(unit, "locator"),
+                    json_str(unit, "heading")
+                );
                 row_ends.push(text.len());
             }
         }
         "list" => {
             let snapshots = metadata.get("snapshots").is_some();
-            let key = if snapshots {
+            kind = if snapshots {
                 "snapshots"
             } else {
                 "collections"
             };
-            kind = key;
-            total = count(key);
-            writeln!(text, "{total} {key}").unwrap();
-            for item in rows(key).iter().take(40) {
+            total = count(kind);
+            let _ = writeln!(text, "{total} {kind}");
+            for item in rows(kind).iter().take(40) {
                 if snapshots {
-                    writeln!(
+                    let _ = writeln!(
                         text,
                         "{} | {} bytes",
-                        field(item, "citation"),
+                        json_str(item, "citation"),
                         item["bytes_on_disk"]
-                    )
-                    .unwrap();
+                    );
                 } else {
-                    writeln!(
+                    let _ = writeln!(
                         text,
                         "{} | {} snapshots | {} bytes",
-                        field(item, "collection"),
+                        json_str(item, "collection"),
                         item["snapshot_count"],
                         item["total_bytes"]
-                    )
-                    .unwrap();
+                    );
                 }
                 row_ends.push(text.len());
             }
         }
         "diff" => {
-            writeln!(
-                text,
-                "{} → {}",
-                field(metadata, "left_citation"),
-                field(metadata, "right_citation")
-            )
-            .unwrap();
-            if metadata["line_diff_skipped"] == "edit_work"
-                || rows("changed_units")
-                    .iter()
-                    .any(|u| u["line_diff_skipped"] == "edit_work")
-            {
-                writeln!(
-                    text,
-                    "Comparison work limit reached. Diff two smaller citation ranges."
-                )
-                .unwrap();
-            }
             if let Some(diff) = metadata["line_diff"].as_str() {
-                truncated = metadata["line_diff_truncated"] == true || diff.len() > LIMIT;
-                writeln!(
+                format_line_diff_summary_text(
+                    metadata,
+                    diff,
+                    metadata["line_diff_truncated"] == true,
+                    &mut text,
+                );
+                return tool_success(text, Some(metadata.clone()));
+            }
+            append_diff_header(&mut text, metadata);
+            for (label, key) in [
+                ("Changed", "changed_units"),
+                ("Added", "added_units"),
+                ("Removed", "removed_units"),
+                ("Ambiguous", "ambiguous_units"),
+            ] {
+                total += count(key);
+                let _ = writeln!(text, "{label}: {}", count(key));
+            }
+            for unit in rows("changed_units").iter().take(12).map(|u| &u["right"]) {
+                let _ = writeln!(
                     text,
-                    "Passage changed: {}\n{diff:.8192}",
-                    metadata["passage_changed"]
-                )
-                .unwrap();
-            } else {
-                for (label, key) in [
-                    ("Changed", "changed_units"),
-                    ("Added", "added_units"),
-                    ("Removed", "removed_units"),
-                    ("Ambiguous", "ambiguous_units"),
-                ] {
-                    total += count(key);
-                    writeln!(text, "{label}: {}", count(key)).unwrap();
-                }
-                for unit in rows("changed_units").iter().take(12).map(|u| &u["right"]) {
-                    writeln!(
-                        text,
-                        "{} {:.200}",
-                        field(unit, "citation"),
-                        field(unit, "heading")
-                    )
-                    .unwrap();
-                    row_ends.push(text.len());
-                }
+                    "{} {:.200}",
+                    json_str(unit, "citation"),
+                    json_str(unit, "heading")
+                );
+                row_ends.push(text.len());
             }
         }
-        "delete" => write!(
-            text,
-            "Deleted {}/{} ({} snapshots remaining, {} bytes)",
-            field(metadata, "collection"),
-            field(metadata, "deleted_snapshot_id"),
-            metadata["remaining_snapshots"],
-            metadata["total_bytes"]
-        )
-        .unwrap(),
+        "delete" => {
+            let _ = write!(
+                text,
+                "Deleted {}/{} ({} snapshots remaining, {} bytes)",
+                json_str(metadata, "collection"),
+                json_str(metadata, "deleted_snapshot_id"),
+                metadata["remaining_snapshots"],
+                metadata["total_bytes"]
+            );
+        }
         _ => unreachable!("reads use a separate renderer"),
     }
-    if text.len() > LIMIT || row_ends.len() < total || truncated {
-        let cap = LIMIT - NOTICE;
+    truncated |= text.len() > SUMMARY_LIMIT || row_ends.len() < total;
+    if truncated {
+        let cap = SUMMARY_LIMIT - SUMMARY_NOTICE;
         let shown = row_ends.partition_point(|&end| end <= cap);
         if shown < total {
             let end = if shown > 0 {
@@ -475,7 +482,7 @@ pub(super) fn evidence_summary(
                 text.len().min(cap)
             };
             text.truncate(text.floor_char_boundary(end));
-            writeln!(text, "... (showing {shown} of {total} {kind})").unwrap();
+            let _ = writeln!(text, "... (showing {shown} of {total} {kind})");
         } else {
             text.truncate(text.floor_char_boundary(cap));
             text.push_str("\n... (truncated)\n");
@@ -526,9 +533,7 @@ pub(super) fn fit_evidence_prefix(
     let render = |value: &Value| evidence_summary(budget, value, &original);
     let total = lists.iter().map(Vec::len).sum::<usize>();
     if metadata["action"] == "search" && metadata["match_outcome"] == "matched" {
-        let Some(first) = lists[0].first_mut() else {
-            return Err(evidence_wire_error());
-        };
+        let first = lists[0].first_mut().ok_or_else(evidence_wire_error)?;
         let mut candidate = metadata.clone();
         set_omission(&mut candidate, omitted, total - 1);
         candidate["matches"] = json!([first]);
@@ -543,8 +548,6 @@ pub(super) fn fit_evidence_prefix(
             }
         }
     }
-    // Bound the initial candidate by the raw array item sizes. JSON escaping in
-    // legacy text and the surrounding envelope can only reduce the final prefix.
     let byte_limit = if budget.structured && metadata["action"] == "capture" {
         MAX_MCP_SINGLE_STRUCTURED_BYTES
     } else {
@@ -585,6 +588,21 @@ pub(super) fn mcp_read_materialize_limit(max_bytes: Option<usize>) -> usize {
     })
 }
 
+fn serialize_map_excluding<S: serde::Serializer>(
+    serializer: S,
+    map: &serde_json::Map<String, Value>,
+    skip: &[&str],
+) -> Result<S::SerializeMap, S::Error> {
+    use serde::ser::SerializeMap;
+    let mut out = serializer.serialize_map(None)?;
+    for (key, value) in map {
+        if !skip.contains(&key.as_str()) {
+            out.serialize_entry(key, value)?;
+        }
+    }
+    Ok(out)
+}
+
 struct MapWithLineDiffRef<'a> {
     map: &'a serde_json::Map<String, Value>,
     line_diff: &'a str,
@@ -593,18 +611,19 @@ struct MapWithLineDiffRef<'a> {
     omitted_line_diff_bytes: usize,
 }
 
-impl serde::Serialize for MapWithLineDiffRef<'_> {
+impl Serialize for MapWithLineDiffRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let mut out = serializer.serialize_map(None)?;
-        for (key, value) in self.map {
-            if !matches!(
-                key.as_str(),
-                "line_diff" | "line_diff_truncated" | "truncated" | "omitted_line_diff_bytes"
-            ) {
-                out.serialize_entry(key, value)?;
-            }
-        }
+        let mut out = serialize_map_excluding(
+            serializer,
+            self.map,
+            &[
+                "line_diff",
+                "line_diff_truncated",
+                "truncated",
+                "omitted_line_diff_bytes",
+            ],
+        )?;
         out.serialize_entry("line_diff", self.line_diff)?;
         out.serialize_entry("line_diff_truncated", &self.line_diff_truncated)?;
         out.serialize_entry("truncated", &self.truncated)?;
@@ -622,15 +641,14 @@ struct MapWithReadMetaRef<'a> {
     next_offset: Option<usize>,
 }
 
-impl serde::Serialize for MapWithReadMetaRef<'_> {
+impl Serialize for MapWithReadMetaRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let mut out = serializer.serialize_map(None)?;
-        for (key, value) in self.map {
-            if !matches!(key.as_str(), "returned_bytes" | "truncated" | "next_offset") {
-                out.serialize_entry(key, value)?;
-            }
-        }
+        let mut out = serialize_map_excluding(
+            serializer,
+            self.map,
+            &["returned_bytes", "truncated", "next_offset"],
+        )?;
         out.serialize_entry("returned_bytes", &self.returned_bytes)?;
         out.serialize_entry("truncated", &self.truncated)?;
         if let Some(next_offset) = self.next_offset {
@@ -640,58 +658,12 @@ impl serde::Serialize for MapWithReadMetaRef<'_> {
     }
 }
 
-fn format_line_diff_summary_text(
-    metadata: &Value,
-    diff: &str,
-    line_diff_truncated: bool,
-    text: &mut String,
-) {
-    use std::fmt::Write as _;
-    const LIMIT: usize = 8192;
-    const NOTICE: usize = 96;
-    text.clear();
-    let field = |key: &str| metadata[key].as_str().unwrap_or_default();
-    writeln!(
-        text,
-        "{} → {}",
-        field("left_citation"),
-        field("right_citation")
-    )
-    .unwrap();
-    if metadata["line_diff_skipped"] == "edit_work"
-        || metadata["changed_units"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|u| u["line_diff_skipped"] == "edit_work"))
-    {
-        writeln!(
-            text,
-            "Comparison work limit reached. Diff two smaller citation ranges."
-        )
-        .unwrap();
-    }
-    let truncated = line_diff_truncated || diff.len() > LIMIT;
-    writeln!(
-        text,
-        "Passage changed: {}\n{diff:.8192}",
-        metadata["passage_changed"]
-    )
-    .unwrap();
-    if text.len() > LIMIT || truncated {
-        let cap = LIMIT - NOTICE;
-        text.truncate(text.floor_char_boundary(cap));
-        text.push_str("\n... (truncated)\n");
-    }
-}
-
 fn fit_measured_prefix(maximum: usize, mut fits_len: impl FnMut(usize) -> bool) -> Option<usize> {
     let maximum = maximum.min(MAX_MCP_BATCH_RESPONSE_BYTES);
     if fits_len(maximum) {
         return Some(maximum);
     }
-    if !fits_len(0) {
-        return None;
-    }
-    Some(fitting_item_count(maximum, fits_len))
+    fits_len(0).then(|| fitting_item_count(maximum, fits_len))
 }
 
 pub(super) fn fit_evidence_line_diff(
@@ -702,8 +674,10 @@ pub(super) fn fit_evidence_line_diff(
         Value::String(text) => text,
         _ => unreachable!("passage diff contains line diff text"),
     };
-    let truncated = metadata["line_diff_truncated"] == true;
-    let overall = metadata["truncated"] == true;
+    let (truncated, overall) = (
+        metadata["line_diff_truncated"] == true,
+        metadata["truncated"] == true,
+    );
     let mut text_buf = String::new();
     let base_legacy_len =
         (!budget.structured).then(|| serialized_tool_ok_envelope_len(budget.id, ""));
@@ -711,13 +685,11 @@ pub(super) fn fit_evidence_line_diff(
         let end = crate::extract::floor_char_boundary(&line_diff, count);
         let diff_slice = &line_diff[..end];
         let is_diff_truncated = truncated || end < line_diff.len();
-        let is_overall_truncated = overall || is_diff_truncated;
-        let map = metadata.as_object().expect("diff metadata object");
         let metadata_ref = MapWithLineDiffRef {
-            map,
+            map: metadata.as_object().expect("diff metadata object"),
             line_diff: diff_slice,
             line_diff_truncated: is_diff_truncated,
-            truncated: is_overall_truncated,
+            truncated: overall || is_diff_truncated,
             omitted_line_diff_bytes: line_diff.len() - end,
         };
         let wire_len = if budget.structured {
@@ -762,9 +734,8 @@ pub(super) fn fit_evidence_read(
         .as_object_mut()
         .expect("read metadata object")
         .remove("content");
-    if budget.structured && json_line_len(&metadata) - 1 > MAX_MCP_SINGLE_STRUCTURED_BYTES - 128 {
-        // Provenance is available in the stored record. Keep mandatory citation,
-        // verification, pagination and digest fields within the read wire cap.
+    let meta_cap = MAX_MCP_SINGLE_STRUCTURED_BYTES - 128;
+    if budget.structured && json_line_len(&metadata) - 1 > meta_cap {
         for field in [
             "title",
             "warning",
@@ -778,24 +749,24 @@ pub(super) fn fit_evidence_read(
                 *value = Value::Null;
             }
         }
-        if json_line_len(&metadata) - 1 > MAX_MCP_SINGLE_STRUCTURED_BYTES - 128 {
+        if json_line_len(&metadata) - 1 > meta_cap {
             metadata["heading"] = json!("");
             metadata["heading_path"] = json!([]);
             metadata["alignment_key"] = json!("");
         }
-        if json_line_len(&metadata) - 1 > MAX_MCP_SINGLE_STRUCTURED_BYTES - 128 {
+        if json_line_len(&metadata) - 1 > meta_cap {
             return Err(evidence_wire_error());
         }
     }
     let integrity = serde_json::to_string(&read.integrity).expect("serializable integrity report");
-    let format_legacy_header = |end: usize, truncated: bool, next_offset: Option<usize>| {
-        let continuation = match next_offset {
+    let legacy_header = |end: usize, truncated: bool, next_offset: Option<usize>| {
+        let cont = match next_offset {
             Some(next) => format!("\nNext offset: {next}"),
             None if truncated => "\nIncrease max_bytes to read the next character.".into(),
             None => String::new(),
         };
         format!(
-            "Citation: {}\nIntegrity: {integrity}\nReturned bytes: {end}\nTruncated: {truncated}{continuation}\n\n",
+            "Citation: {}\nIntegrity: {integrity}\nReturned bytes: {end}\nTruncated: {truncated}{cont}\n\n",
             read.citation
         )
     };
@@ -819,10 +790,11 @@ pub(super) fn fit_evidence_read(
             let meta_str = std::str::from_utf8(&meta_buf).expect("JSON metadata is UTF-8");
             serialized_pages_envelope_len(budget.id, meta_str, &[&body[..end]])
         } else {
-            let header = format_legacy_header(end, truncated, next_offset);
-            let empty_len = serialized_tool_ok_envelope_len(budget.id, &header);
-            let slice_extra = counted_json_len(&body[..end], false).saturating_sub(2);
-            empty_len.saturating_add(slice_extra)
+            let empty_len = serialized_tool_ok_envelope_len(
+                budget.id,
+                &legacy_header(end, truncated, next_offset),
+            );
+            empty_len.saturating_add(counted_json_len(&body[..end], false).saturating_sub(2))
         };
         wire_len < MAX_MCP_BATCH_RESPONSE_BYTES
     })
@@ -841,7 +813,7 @@ pub(super) fn fit_evidence_read(
         };
         tool_pages(&metadata, vec![page])
     } else {
-        let mut text = format_legacy_header(end, truncated, next_offset);
+        let mut text = legacy_header(end, truncated, next_offset);
         text.push_str(&body[..end]);
         tool_ok(text)
     };
@@ -867,7 +839,6 @@ fn fit_evidence(
     maximum: usize,
     mut candidate: impl FnMut(usize) -> Value,
 ) -> Result<Value, EvidenceError> {
-    // No response can carry more unescaped content bytes than its entire wire limit.
     fit_response_prefix(
         maximum.min(MAX_MCP_BATCH_RESPONSE_BYTES),
         &mut candidate,
@@ -912,16 +883,12 @@ pub(super) fn fit_response_prefix_with_bounds(
 }
 
 pub(super) fn evidence_tool_error(budget: WireBudget<'_>, error: &EvidenceError) -> Value {
-    let mut payload = json!({
-        "kind": error.kind(),
-        "exit_code": error.exit_code(),
-    });
+    let mut payload = json!({ "kind": error.kind(), "exit_code": error.exit_code() });
     if let EvidenceError::Fetch(error) = error {
         set_optional(&mut payload, "block_reason", error.block_reason());
         set_optional(&mut payload, "hint", crate::fetch::fetch_error_hint(error));
     }
     let message = error.to_string();
-    // The canonical envelope and request ID are bounded. Only the diagnostic varies.
     let mut candidate = |count| {
         let end = crate::extract::floor_char_boundary(&message, count);
         payload["error"] = json!(if end == message.len() {

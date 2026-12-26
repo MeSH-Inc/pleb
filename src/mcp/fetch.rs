@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -17,64 +18,163 @@ use crate::arguments::extract::ExtractPlan;
 use crate::arguments::fetch::FetchPlan;
 use crate::arguments::Surface;
 use crate::context::RuntimeContext;
-use crate::extract::OutputFormat;
-use crate::fetch::{
-    self, BatchItemFailure, BatchItemResult, BatchItemSuccess, ContentOutcome, PublicFetchRequest,
-};
+use crate::extract::{ExtractOptions, InDomRescue, OutputFormat, SliceOrigin};
+use crate::fetch::{self, BatchItemFailure, BatchItemResult, ContentOutcome, PublicFetchRequest};
 use crate::policy::ResourcePolicy;
+
+struct DocCues<'a> {
+    surface: Surface,
+    metadata_only: bool,
+    omit_resources: bool,
+    offer_render: bool,
+    status_line: String,
+    url_line: Option<&'a str>,
+    staged_line: Option<String>,
+    sections_cue: Option<String>,
+    next_offset: Option<usize>,
+    next_offset_hint: bool,
+    extract_opts: &'a ExtractOptions,
+    content: String,
+}
+
+struct DocHeader<'a> {
+    title: Option<&'a str>,
+    published_date: Option<&'a str>,
+    author: Option<&'a str>,
+    outcome: ContentOutcome,
+    resources: &'a [crate::extract::ResourceDescriptor],
+    ui_gates: &'a [crate::extract::UiGateDescriptor],
+    find: Option<&'a crate::extract::FindResult>,
+    warning: Option<&'a str>,
+}
+
+fn finish_doc_response(
+    structured: bool,
+    metadata: Value,
+    cues: DocCues<'_>,
+    header: DocHeader<'_>,
+) -> Result<Value, RpcError> {
+    if structured {
+        let mut metadata = metadata;
+        set_optional(&mut metadata, "next_offset", cues.next_offset);
+        set_optional(&mut metadata, "sections_cue", cues.sections_cue);
+        let bounded = bound_document_metadata(lean_document_metadata(metadata))?;
+        let body = if cues.metadata_only {
+            String::new()
+        } else {
+            cues.content
+        };
+        return Ok(tool_pages(&bounded, vec![body]));
+    }
+    let mut lines = Vec::new();
+    if let Some(t) = header.title {
+        lines.push(format!("Title: {t}"));
+    }
+    lines.extend(crate::extract::format_provenance_line(
+        header.published_date,
+        header.author,
+    ));
+    if let Some(u) = cues.url_line {
+        lines.push(format!("URL: {u}"));
+    }
+    lines.push(cues.status_line);
+    if header.outcome != ContentOutcome::Complete {
+        lines.push(format!("Content-Outcome: {}", header.outcome.as_str()));
+    }
+    lines.extend(cues.sections_cue);
+    let visible_res = if cues.omit_resources {
+        &[][..]
+    } else {
+        header.resources
+    };
+    let rescue = InDomRescue::for_document(
+        cues.extract_opts.format,
+        cues.extract_opts.scope,
+        cues.offer_render,
+    );
+    lines.extend(fetch::format_resource_cue(visible_res, cues.surface));
+    lines.extend(crate::extract::format_ui_gates_cue(
+        header.ui_gates,
+        rescue,
+        cues.surface,
+    ));
+    lines.extend(cues.staged_line);
+    lines.extend(header.find.map(crate::extract::format_find_cue));
+    if let Some(w) = header.warning {
+        lines.push(format!("Warning: {w}"));
+    }
+    if let Some(n) = cues.next_offset {
+        let tail = if cues.next_offset_hint {
+            format!(" (pass offset={n} to pleb_fetch for continuation)")
+        } else {
+            String::new()
+        };
+        lines.push(format!("Next-Offset: {n}{tail}"));
+    }
+    let text = if cues.metadata_only {
+        lines.join("\n")
+    } else {
+        format!("{}\n\n{}", lines.join("\n"), cues.content)
+    };
+    Ok(tool_success(text, None))
+}
+
+async fn call_fetch_batch(
+    ctx: &Arc<RuntimeContext>,
+    budget: WireBudget<'_>,
+    items: Vec<super::plan::BatchItemPlan>,
+    format: OutputFormat,
+) -> Result<Value, RpcError> {
+    let requests = items
+        .into_iter()
+        .map(|item| {
+            PublicFetchRequest::with_url_parameter(
+                ctx,
+                item.url.as_str(),
+                &item.parameter,
+                item.plan.options,
+                item.plan.metadata_only,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    preflight_mcp_batch(budget, requests.iter().map(PublicFetchRequest::url))?;
+    let ceilings: Vec<_> = requests
+        .iter()
+        .map(|r| {
+            let ex = &r.options().extract;
+            (
+                r.max_bytes(),
+                ex.focus.is_some() || ex.find.is_some() || ex.outline || !ex.sections.is_empty(),
+            )
+        })
+        .collect();
+    let mut results = fetch::fetch_public_batch(Arc::clone(ctx), requests, 4, |_, _| {}).await;
+    results.sort_by_key(|(idx, _)| *idx);
+    let ordered = results
+        .into_iter()
+        .map(|(idx, mut item)| {
+            let (ceiling, projected) = ceilings[idx];
+            if projected {
+                if let BatchItemResult::Success(s) = &mut item {
+                    s.next_offset = None;
+                    s.slice_origin = Default::default();
+                }
+            }
+            (item, ceiling)
+        })
+        .collect();
+    format_mcp_batch_output(budget, ordered, format == OutputFormat::Markdown)
+}
 
 pub(super) async fn call_fetch(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     plan: FetchToolPlan,
-) -> std::result::Result<Value, RpcError> {
+) -> Result<Value, RpcError> {
     let (url, plan) = match plan {
         FetchToolPlan::Document { url, plan } => (url, *plan),
         FetchToolPlan::Batch { items, format } => {
-            let requests = items
-                .into_iter()
-                .map(|item| {
-                    PublicFetchRequest::with_url_parameter(
-                        ctx,
-                        item.url.as_str(),
-                        &item.parameter,
-                        item.plan.options,
-                        item.plan.metadata_only,
-                    )
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            preflight_mcp_batch(budget, requests.iter().map(PublicFetchRequest::url))?;
-
-            let ceilings: Vec<_> = requests
-                .iter()
-                .map(|request| {
-                    let extract = &request.options().extract;
-                    (
-                        request.max_bytes(),
-                        extract.focus.is_some()
-                            || extract.find.is_some()
-                            || extract.outline
-                            || !extract.sections.is_empty(),
-                    )
-                })
-                .collect();
-            let mut results =
-                fetch::fetch_public_batch(Arc::clone(ctx), requests, 4, |_, _| {}).await;
-            results.sort_by_key(|(idx, _)| *idx);
-            let ordered = results
-                .into_iter()
-                .map(|(index, mut item)| {
-                    let (ceiling, projected) = ceilings[index];
-                    if projected {
-                        if let BatchItemResult::Success(success) = &mut item {
-                            success.next_offset = None;
-                            success.slice_origin = Default::default();
-                        }
-                    }
-                    (item, ceiling)
-                })
-                .collect();
-            return format_mcp_batch_output(budget, ordered, format == OutputFormat::Markdown);
+            return call_fetch_batch(ctx, budget, items, format).await
         }
     };
     let FetchPlan {
@@ -82,31 +182,24 @@ pub(super) async fn call_fetch(
         metadata_only,
         passive_attach,
     } = plan;
-    let resources = opts.resources;
-    let has_stage_request = !opts.stage_resources.is_empty();
-    let url = url.map(|url| url.to_string());
-
+    let url = url.map(|u| u.to_string());
     opts.extract.max_bytes = document_max_bytes(
         opts.extract.max_bytes,
         opts.extract.focus.is_some() || opts.extract.find.is_some(),
         opts.extract.outline || !opts.extract.sections.is_empty(),
     );
-
     let (target, opts) = if ctx.config.mcp_public_only {
         if passive_attach {
             return Err(RpcError::invalid_params(
                 "no_navigate passive CDP attach is disallowed under pleb mcp --public-only",
             ));
         }
-        let public = PublicFetchRequest::new(
-            ctx,
-            url.as_deref().expect("validated above"),
-            opts,
-            metadata_only,
-        )?;
-        let target_url = public.url().to_string();
-        let public_opts = public.options().clone();
-        (fetch::FetchTarget::Navigate(target_url), public_opts)
+        let pub_req =
+            PublicFetchRequest::new(ctx, url.as_deref().expect("validated"), opts, metadata_only)?;
+        (
+            fetch::FetchTarget::Navigate(pub_req.url().to_string()),
+            pub_req.options().clone(),
+        )
     } else if passive_attach {
         (
             fetch::FetchTarget::AttachCdp {
@@ -115,133 +208,81 @@ pub(super) async fn call_fetch(
             opts,
         )
     } else {
-        (
-            fetch::FetchTarget::Navigate(url.expect("validated above")),
-            opts,
-        )
+        (fetch::FetchTarget::Navigate(url.expect("validated")), opts)
     };
-
-    match fetch::fetch_target(ctx, target, &opts).await {
-        Ok(mut res) => {
-            if ctx.config.mcp_profile == crate::context::McpProfile::Core {
-                if let Some(ref find) = res.find_result {
-                    if let (Some(before), Some(after)) = (
-                        find.absence_message_with_raw_hint(true),
-                        find.absence_message_with_raw_hint(false),
-                    ) {
-                        if before != after {
-                            if let Some(rest) = res.content.strip_prefix(before.as_str()) {
-                                res.content = format!("{after}{rest}");
-                                res.content_bytes = res.content.len();
-                            } else if before.starts_with(res.content.as_str()) {
-                                let cut =
-                                    after.floor_char_boundary(res.content.len().min(after.len()));
-                                res.content = after[..cut].to_string();
-                                res.content_bytes = res.content.len();
-                            }
-                        }
+    let mut res = match fetch::fetch_target(ctx, target, &opts).await {
+        Ok(res) => res,
+        Err(err) => return Ok(tool_error_from_fetch(budget.structured, &err)),
+    };
+    if ctx.config.mcp_profile == crate::context::McpProfile::Core {
+        if let Some(ref find) = res.find_result {
+            if let (Some(before), Some(after)) = (
+                find.absence_message_with_raw_hint(true),
+                find.absence_message_with_raw_hint(false),
+            ) {
+                if before != after {
+                    if let Some(rest) = res.content.strip_prefix(before.as_str()) {
+                        res.content = format!("{after}{rest}");
+                        res.content_bytes = res.content.len();
+                    } else if before.starts_with(res.content.as_str()) {
+                        let cut = after.floor_char_boundary(res.content.len().min(after.len()));
+                        res.content = after[..cut].to_string();
+                        res.content_bytes = res.content.len();
                     }
                 }
             }
-            let next_offset = visible_offset(res.next_offset, res.slice_origin, metadata_only);
-            let sections_cue = opts.extract.sections_cue(
-                res.pre_slice_sections.as_ref(),
-                &res.content,
-                Surface::McpFetch,
-            );
-            if budget.structured {
-                let mut metadata = serde_json::to_value(fetch::FetchMetadataOutput::from(&res))
-                    .expect("fetch metadata is serializable");
-                metadata["cached"] = json!(res.cached);
-                set_optional(&mut metadata, "next_offset", next_offset);
-                if let Some(cue) = sections_cue {
-                    metadata["sections_cue"] = json!(cue);
-                }
-                let bounded = bound_document_metadata(lean_document_metadata(metadata))?;
-                let body = if metadata_only {
-                    String::new()
-                } else {
-                    res.content
-                };
-                return Ok(tool_pages(&bounded, vec![body]));
-            }
-            let mut lines = Vec::new();
-            if let Some(title) = res.title.as_deref() {
-                lines.push(format!("Title: {title}"));
-            }
-            if let Some(provenance) = crate::extract::format_provenance_line(
-                res.published_date.as_deref(),
-                res.author.as_deref(),
-            ) {
-                lines.push(provenance);
-            }
-            lines.push(format!("URL: {}", res.final_url));
-            let cached_part = if res.cached { " | Cached: true" } else { "" };
-            lines.push(format!(
-                "Status: {} | Strategy: {}{} | Bytes: {} | Time: {}ms",
-                res.status_code, res.strategy, cached_part, res.content_bytes, res.timing_ms
-            ));
-            if res.content_outcome != ContentOutcome::Complete {
-                lines.push(format!("Content-Outcome: {}", res.content_outcome.as_str()));
-            }
-            if let Some(cue) = sections_cue {
-                lines.push(cue);
-            }
-            append_discovery_cues(
-                &mut lines,
-                crate::extract::InDomRescue::for_document(
-                    opts.extract.format,
-                    opts.extract.scope,
-                    !res.is_browser_rendered(),
-                ),
-                if resources == ResourcePolicy::None && !has_stage_request {
-                    &res.resources
-                } else {
-                    &[]
-                },
-                &res.ui_gates,
-                Surface::McpFetch,
-            );
-            if let Some(staged) = fetch::format_staged_resources_line(&res.resources) {
-                lines.push(staged);
-            }
-            if let Some(ref find) = res.find_result {
-                lines.push(crate::extract::format_find_cue(find));
-            }
-            if let Some(warning) = res.warning.as_deref() {
-                lines.push(format!("Warning: {warning}"));
-            }
-            if let Some(next_offset) = next_offset {
-                lines.push(format!(
-                    "Next-Offset: {next_offset} (pass offset={next_offset} to pleb_fetch for continuation)"
-                ));
-            }
-            let text = if metadata_only {
-                lines.join("\n")
-            } else {
-                format!("{}\n\n{}", lines.join("\n"), res.content)
-            };
-            Ok(tool_success(text, None))
         }
-        Err(err) => Ok(tool_error_from_fetch(budget.structured, &err)),
     }
-}
-
-fn append_discovery_cues(
-    lines: &mut Vec<String>,
-    in_dom_rescue: crate::extract::InDomRescue,
-    resources: &[crate::extract::ResourceDescriptor],
-    ui_gates: &[crate::extract::UiGateDescriptor],
-    surface: Surface,
-) {
-    lines.extend(
-        [
-            fetch::format_resource_cue(resources, surface),
-            crate::extract::format_ui_gates_cue(ui_gates, in_dom_rescue, surface),
-        ]
-        .into_iter()
-        .flatten(),
+    let next_offset = visible_offset(res.next_offset, res.slice_origin, metadata_only);
+    let sections_cue = opts.extract.sections_cue(
+        res.pre_slice_sections.as_ref(),
+        &res.content,
+        Surface::McpFetch,
     );
+    let metadata = if budget.structured {
+        let mut m =
+            serde_json::to_value(fetch::FetchMetadataOutput::from(&res)).expect("serializable");
+        m["cached"] = json!(res.cached);
+        m
+    } else {
+        Value::Null
+    };
+    let cached = if res.cached { " | Cached: true" } else { "" };
+    let offer_render = !res.is_browser_rendered();
+    let staged_line = fetch::format_staged_resources_line(&res.resources);
+    let status_line = format!(
+        "Status: {} | Strategy: {}{cached} | Bytes: {} | Time: {}ms",
+        res.status_code, res.strategy, res.content_bytes, res.timing_ms
+    );
+    let cues = DocCues {
+        surface: Surface::McpFetch,
+        metadata_only,
+        omit_resources: opts.resources != ResourcePolicy::None || !opts.stage_resources.is_empty(),
+        offer_render,
+        status_line,
+        url_line: Some(&res.final_url),
+        staged_line,
+        sections_cue,
+        next_offset,
+        next_offset_hint: true,
+        extract_opts: &opts.extract,
+        content: res.content,
+    };
+    finish_doc_response(
+        budget.structured,
+        metadata,
+        cues,
+        DocHeader {
+            title: res.title.as_deref(),
+            published_date: res.published_date.as_deref(),
+            author: res.author.as_deref(),
+            outcome: res.content_outcome,
+            resources: &res.resources,
+            ui_gates: &res.ui_gates,
+            find: res.find_result.as_ref(),
+            warning: res.warning.as_deref(),
+        },
+    )
 }
 
 const DISCOVERY_FIELDS: [(&str, &str); 2] = [
@@ -261,41 +302,23 @@ pub(super) fn set_omission(object: &mut Value, key: &str, count: usize) {
     set_optional(object, key, (count > 0).then_some(count));
 }
 
-fn serialized_json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
-    counted_json_len(value, false)
-}
-
-fn decimal_digits(mut value: usize) -> usize {
-    let mut digits = 1;
-    while value >= 10 {
-        value /= 10;
-        digits += 1;
-    }
-    digits
-}
-
-/// Discovery arrays (`resources`, `ui_gates`) separated from fixed metadata
-/// fields along with precomputed compact-JSON byte prefix lengths so binary-search
-/// fitting never clones multi-thousand-entry arrays on probe iterations.
-/// `embedded` measures them inside the metadata text block of a page result.
 struct ItemDiscoveries {
     embedded: bool,
-    entries: [Vec<Value>; DISCOVERY_FIELDS.len()],
-    prefix_bytes: [Vec<usize>; DISCOVERY_FIELDS.len()],
+    entries: [Vec<Value>; 2],
+    prefix_bytes: [Vec<usize>; 2],
     total: usize,
 }
 
 impl ItemDiscoveries {
-    fn from_arrays(entries: [Vec<Value>; DISCOVERY_FIELDS.len()], embedded: bool) -> Self {
+    fn from_arrays(entries: [Vec<Value>; 2], embedded: bool) -> Self {
         let total = entries.iter().map(Vec::len).sum();
         let prefix_bytes = std::array::from_fn(|idx| {
             let mut prefix = Vec::with_capacity(entries[idx].len() + 1);
             prefix.push(0);
             let mut running = 0usize;
             for (i, entry) in entries[idx].iter().enumerate() {
-                let len = counted_json_len(entry, embedded);
                 running = running
-                    .saturating_add(len)
+                    .saturating_add(counted_json_len(entry, embedded))
                     .saturating_add(usize::from(i > 0));
                 prefix.push(running);
             }
@@ -323,25 +346,19 @@ impl ItemDiscoveries {
     }
 
     fn delta_bytes(&self, remaining: &mut usize) -> (usize, bool) {
-        let mut delta = 0usize;
-        let mut any_omitted = false;
-        let key_escapes = if self.embedded { 2 } else { 0 };
+        let (mut delta, mut any_omitted) = (0usize, false);
+        let esc = usize::from(self.embedded) * 2;
         for (idx, &(field, omission)) in DISCOVERY_FIELDS.iter().enumerate() {
-            let len = self.entries[idx].len();
-            let retained = len.min(*remaining);
-            let omitted = len - retained;
+            let retained = self.entries[idx].len().min(*remaining);
+            let omitted = self.entries[idx].len() - retained;
             *remaining -= retained;
             if retained > 0 {
-                // Compact JSON key-value added to a non-empty object: `,"<field>":[<items>]`
-                delta = delta.saturating_add(
-                    6 + key_escapes + field.len() + self.prefix_bytes[idx][retained],
-                );
+                delta =
+                    delta.saturating_add(6 + esc + field.len() + self.prefix_bytes[idx][retained]);
             }
             if omitted > 0 {
                 any_omitted = true;
-                // Compact JSON key-value added to a non-empty object: `,"<omission>":<digits>`
-                delta = delta
-                    .saturating_add(4 + key_escapes + omission.len() + decimal_digits(omitted));
+                delta = delta.saturating_add(5 + esc + omission.len() + omitted.ilog10() as usize);
             }
         }
         (delta, any_omitted)
@@ -372,14 +389,13 @@ fn batch_discovery_delta(
     discoveries: &[Option<ItemDiscoveries>],
     mut remaining: usize,
 ) -> (usize, bool) {
-    let mut total_delta = 0usize;
-    let mut any_omitted = false;
-    for entry in discoveries.iter().flatten() {
-        let (delta, omitted) = entry.delta_bytes(&mut remaining);
-        total_delta = total_delta.saturating_add(delta);
-        any_omitted |= omitted;
-    }
-    (total_delta, any_omitted)
+    discoveries
+        .iter()
+        .flatten()
+        .fold((0usize, false), |(d, o), e| {
+            let (ed, eo) = e.delta_bytes(&mut remaining);
+            (d.saturating_add(ed), o || eo)
+        })
 }
 
 fn value_array(value: Value) -> Vec<Value> {
@@ -390,9 +406,8 @@ fn value_array(value: Value) -> Vec<Value> {
 }
 
 fn trim_document_headers(metadata: &mut Value) {
-    let mut omitted = 0;
     let map = metadata.as_object_mut().expect("JSON object");
-    for field in [
+    let mut omitted = [
         "representation_url",
         "author",
         "published_date",
@@ -401,9 +416,10 @@ fn trim_document_headers(metadata: &mut Value) {
         "sections_cue",
         "title",
         "content_type",
-    ] {
-        omitted += usize::from(map.remove(field).is_some());
-    }
+    ]
+    .into_iter()
+    .filter(|f| map.remove(*f).is_some())
+    .count();
     if !map.contains_key("status_code") {
         omitted += usize::from(map.remove("url").is_some());
     }
@@ -426,78 +442,60 @@ fn trim_find_result_value(metadata: &mut Value, trim: FindTrim) -> bool {
     };
     match trim {
         FindTrim::Full => false,
-        FindTrim::DropMatchSections => {
-            let mut changed = false;
-            if let Some(matches) = find.get_mut("matches").and_then(Value::as_array_mut) {
-                for entry in matches {
-                    if let Some(obj) = entry.as_object_mut() {
-                        changed |= obj.remove("section").is_some();
-                    }
-                }
-            }
-            changed
-        }
+        FindTrim::DropMatchSections => find
+            .get_mut("matches")
+            .and_then(Value::as_array_mut)
+            .is_some_and(|ms| {
+                ms.iter_mut().fold(false, |c, e| {
+                    c | e
+                        .as_object_mut()
+                        .is_some_and(|o| o.remove("section").is_some())
+                })
+            }),
         FindTrim::DropMatches => find.remove("matches").is_some(),
     }
 }
 
 pub(super) fn bound_document_metadata(mut metadata: Value) -> Result<Value, RpcError> {
+    let too_large =
+        || RpcError::invalid_params("mandatory document metadata exceeds the 64 KiB MCP limit");
     let discoveries = ItemDiscoveries::extract(&mut metadata);
-    let base_len = serialized_json_len(&metadata);
-    let fits = |object: &Value| json_line_len(object) - 1 <= MAX_MCP_SINGLE_STRUCTURED_BYTES;
-
-    let (full_delta, _) = discoveries.delta_bytes(&mut { usize::MAX });
-    if base_len.saturating_add(full_delta) <= MAX_MCP_SINGLE_STRUCTURED_BYTES {
-        let mut remaining = usize::MAX;
-        discoveries.apply_owned(&mut metadata, &mut remaining);
-        debug_assert_eq!(json_line_len(&metadata) - 1, base_len + full_delta);
-        if fits(&metadata) {
-            return Ok(metadata);
-        }
-        return Err(RpcError::invalid_params(
-            "mandatory document metadata exceeds the 64 KiB MCP limit",
-        ));
+    let base_len = counted_json_len(&metadata, false);
+    let fits = |o: &Value| json_line_len(o) - 1 <= MAX_MCP_SINGLE_STRUCTURED_BYTES;
+    let apply = |mut m: Value, count: usize, d: ItemDiscoveries| {
+        let (delta, _) = d.delta_bytes(&mut { count });
+        d.apply_owned(&mut m, &mut { count });
+        debug_assert_eq!(json_line_len(&m) - 1, base_len + delta);
+        fits(&m).then_some(m).ok_or_else(too_large)
+    };
+    if base_len.saturating_add(discoveries.delta_bytes(&mut { usize::MAX }).0)
+        <= MAX_MCP_SINGLE_STRUCTURED_BYTES
+    {
+        return apply(metadata, usize::MAX, discoveries);
     }
-
-    let (zero_delta, _) = discoveries.delta_bytes(&mut { 0 });
-    if base_len.saturating_add(zero_delta) <= MAX_MCP_SINGLE_STRUCTURED_BYTES {
+    if base_len.saturating_add(discoveries.delta_bytes(&mut { 0 }).0)
+        <= MAX_MCP_SINGLE_STRUCTURED_BYTES
+    {
         let best = fitting_item_count(discoveries.total, |mut count| {
-            let (delta, _) = discoveries.delta_bytes(&mut count);
-            base_len.saturating_add(delta) <= MAX_MCP_SINGLE_STRUCTURED_BYTES
+            base_len.saturating_add(discoveries.delta_bytes(&mut count).0)
+                <= MAX_MCP_SINGLE_STRUCTURED_BYTES
         });
-        let (expected_delta, _) = discoveries.delta_bytes(&mut { best });
-        let mut remaining = best;
-        discoveries.apply_owned(&mut metadata, &mut remaining);
-        debug_assert_eq!(json_line_len(&metadata) - 1, base_len + expected_delta);
-        if fits(&metadata) {
-            return Ok(metadata);
-        }
-        return Err(RpcError::invalid_params(
-            "mandatory document metadata exceeds the 64 KiB MCP limit",
-        ));
+        return apply(metadata, best, discoveries);
     }
-
-    let mut remaining = 0;
-    discoveries.apply_owned(&mut metadata, &mut remaining);
+    discoveries.apply_owned(&mut metadata, &mut { 0 });
     trim_document_headers(&mut metadata);
-    if !fits(&metadata) {
-        trim_find_result_value(&mut metadata, FindTrim::DropMatchSections);
+    for trim in [FindTrim::DropMatchSections, FindTrim::DropMatches] {
+        if fits(&metadata) {
+            break;
+        }
+        trim_find_result_value(&mut metadata, trim);
     }
-    if !fits(&metadata) {
-        trim_find_result_value(&mut metadata, FindTrim::DropMatches);
-    }
-    if fits(&metadata) {
-        Ok(metadata)
-    } else {
-        Err(RpcError::invalid_params(
-            "mandatory document metadata exceeds the 64 KiB MCP limit",
-        ))
-    }
+    fits(&metadata).then_some(metadata).ok_or_else(too_large)
 }
 
 fn visible_offset(
     next_offset: Option<usize>,
-    origin: crate::extract::SliceOrigin,
+    origin: SliceOrigin,
     metadata_only: bool,
 ) -> Option<usize> {
     next_offset.filter(|_| !metadata_only && origin.source_bytes > 0)
@@ -514,37 +512,37 @@ pub(super) fn cut_body(
     raw: &str,
     byte_cap: usize,
     item_max_bytes: Option<usize>,
-    origin: crate::extract::SliceOrigin,
+    origin: SliceOrigin,
     next_offset: Option<usize>,
     markdown: bool,
     notice: &str,
 ) -> BodyCut {
     let ceiling = item_max_bytes.unwrap_or(usize::MAX);
-    let byte_cap = byte_cap.min(ceiling);
     let source_limit = origin.prefix_bytes.saturating_add(origin.source_bytes);
-    let end = if byte_cap < raw.len() && origin.source_bytes > 0 {
-        byte_cap.min(source_limit)
+    let clamp = |n: usize| {
+        if origin.source_bytes > 0 {
+            n.min(source_limit)
+        } else {
+            n
+        }
+    };
+    let end = if byte_cap < raw.len() {
+        clamp(byte_cap.min(ceiling))
     } else {
-        byte_cap.min(raw.len())
+        raw.len().min(ceiling)
     };
     let mut source_end = crate::extract::floor_char_boundary(raw, end);
     let closure = loop {
-        let closure = if markdown {
+        let c = if markdown {
             crate::extract::markdown::fence_closure(&raw[..source_end])
         } else {
             String::new()
         };
-        if closure.len() <= ceiling - source_end {
-            break closure;
+        if c.len() <= ceiling - source_end {
+            break c;
         }
-        // Reserve the closure before retrying, since cutting the prefix can change the fence.
-        let end = ceiling.saturating_sub(closure.len());
-        let end = if origin.source_bytes > 0 {
-            end.min(source_limit)
-        } else {
-            end
-        };
-        source_end = crate::extract::floor_char_boundary(raw, end);
+        source_end =
+            crate::extract::floor_char_boundary(raw, clamp(ceiling.saturating_sub(c.len())));
     };
     let shortened = source_end < raw.len();
     let progress = source_end
@@ -573,7 +571,7 @@ fn cut_feed_body(
     ends: &[crate::extract::FeedBoundary],
     byte_cap: usize,
     item_max_bytes: Option<usize>,
-    origin: crate::extract::SliceOrigin,
+    origin: SliceOrigin,
     next_offset: Option<usize>,
 ) -> BodyCut {
     let byte_cap = byte_cap.min(item_max_bytes.unwrap_or(usize::MAX));
@@ -598,49 +596,36 @@ pub(super) fn preflight_mcp_batch<'a>(
     budget: WireBudget<'_>,
     urls: impl Iterator<Item = &'a str>,
 ) -> Result<(), RpcError> {
-    // Serialize the same mandatory fields as a bodyless response. A success carries
-    // the identity in the text header, requested URL, and final URL.
-    let items: Vec<_> = urls
-        .map(|url| {
-            (
-                BatchItemResult::Success(Box::new(BatchItemSuccess {
-                    url: url.into(),
-                    ok: true,
-                    final_url: url.into(),
-                    representation_url: None,
-                    status_code: 200,
-                    content_type: None,
-                    title: None,
-                    author: None,
-                    published_date: None,
-                    strategy: "network".into(),
-                    content_outcome: ContentOutcome::Complete,
-                    acquired_sha256: "0".repeat(64),
-                    escalated: false,
-                    cached: false,
-                    truncated: true,
-                    next_offset: None,
-                    feed_ends: None,
-                    slice_origin: Default::default(),
-                    timing_ms: 0,
-                    content_bytes: 0,
-                    warning: None,
-                    focus_outcome: None,
-                    focus_section: None,
-                    find_result: None,
-                    content: None,
-                    resources: Vec::new(),
-                    sections: Vec::new(),
-                    ui_gates: Vec::new(),
-                })),
-                None,
-            )
-        })
-        .collect();
-    fit_mcp_batch_output(budget, &items, false, true, None).map(|_| ())
+    let urls: Vec<&str> = urls.collect();
+    let total = urls.len();
+    let sha = "0".repeat(64);
+    let result = if budget.structured {
+        let items: Vec<Value> = urls
+            .into_iter()
+            .map(|url| json!({
+                "url": url, "ok": true, "status_code": 200, "strategy": "network",
+                "content_outcome": ContentOutcome::Complete, "acquired_sha256": &sha, "truncated": true,
+            }))
+            .collect();
+        tool_pages(
+            &json!({ "truncated": total > 0, "items": items }),
+            Vec::new(),
+        )
+    } else {
+        let mut text = format!("Batch Results: {total} URL(s)");
+        for (i, url) in urls.into_iter().enumerate() {
+            let _ = write!(
+                text,
+                "\n\n---\n## [{}/{total}] {}\nStatus: 200 | Strategy: network | Bytes: 0 | Time: 0ms | Truncated: true",
+                i + 1,
+                wire_url(url)
+            );
+        }
+        tool_success(text, None)
+    };
+    budget.require_fit(result).map(|_| ())
 }
 
-/// Batch reply before serialization, so fitting can still add discovery arrays to the metadata.
 enum BatchReply {
     Pages(Value, Vec<String>),
     Text(String),
@@ -656,8 +641,8 @@ impl BatchReply {
 
     fn wire_len(&self, budget: WireBudget<'_>) -> usize {
         match self {
-            Self::Pages(metadata, pages) => {
-                serialized_pages_envelope_len(budget.id, &metadata.to_string(), pages)
+            Self::Pages(m, pages) => {
+                serialized_pages_envelope_len(budget.id, &m.to_string(), pages)
             }
             Self::Text(text) => super::serialized_tool_ok_envelope_len(budget.id, text),
         }
@@ -683,25 +668,23 @@ pub(super) fn format_mcp_batch_with_envelope(
         if result.is_ok() {
             return result;
         }
-        let redirect = items
+        let Some((_, item)) = items
             .iter_mut()
             .filter_map(|(item, _)| match item {
-                BatchItemResult::Success(success)
-                    if success.final_url.len() > success.url.len() =>
-                {
-                    Some((success.final_url.len() - success.url.len(), item))
+                BatchItemResult::Success(s) if s.final_url.len() > s.url.len() => {
+                    Some((s.final_url.len() - s.url.len(), item))
                 }
                 _ => None,
             })
-            .max_by_key(|(growth, _)| *growth);
-        let Some((_, item)) = redirect else {
+            .max_by_key(|(growth, _)| *growth)
+        else {
             return result;
         };
-        let BatchItemResult::Success(success) = item else {
+        let BatchItemResult::Success(s) = item else {
             unreachable!()
         };
         *item = BatchItemResult::Failure(BatchItemFailure {
-            url: fetch::failure_url(&success.url),
+            url: fetch::failure_url(&s.url),
             ok: false,
             kind: crate::surface::CliRuntimeErrorKind::WireLimit
                 .as_str()
@@ -724,8 +707,8 @@ pub(super) fn fit_mcp_batch_output(
     let total = items.len();
     let bodies: Vec<_> = items
         .iter()
-        .map(|(item, _)| match item {
-            BatchItemResult::Success(item) => item.content.as_deref(),
+        .map(|(i, _)| match i {
+            BatchItemResult::Success(s) => s.content.as_deref(),
             BatchItemResult::Failure(_) => None,
         })
         .collect();
@@ -733,48 +716,29 @@ pub(super) fn fit_mcp_batch_output(
         items
             .iter()
             .map(|(item, _)| match item {
-                BatchItemResult::Success(item) => {
-                    let mut metadata = json!({
-                        "url": item.url, "ok": true,
-                        "status_code": item.status_code, "strategy": item.strategy,
-                        "content_outcome": item.content_outcome, "acquired_sha256": item.acquired_sha256,
+                BatchItemResult::Success(s) => {
+                    let mut m = json!(s);
+                    let map = m.as_object_mut().expect("JSON object");
+                    map.retain(|k, v| match k.as_str() {
+                        "content" | "timing_ms" | "content_bytes" | "resources" | "ui_gates"
+                        | "sections" => false,
+                        "title" | "content_type" => !v.is_null(),
+                        "final_url" => v.as_str() != Some(s.url.as_str()),
+                        "escalated" => *v == Value::Bool(true),
+                        _ => true,
                     });
-                    if item.final_url != item.url {
-                        metadata["final_url"] = json!(item.final_url);
-                    }
-                    set_optional(&mut metadata, "content_type", item.content_type.as_ref());
-                    set_optional(&mut metadata, "title", item.title.as_ref());
-                    if item.cached {
-                        metadata["cached"] = json!(true);
-                    }
-                    if item.escalated {
-                        metadata["escalated"] = json!(true);
-                    }
-                    set_optional(
-                        &mut metadata,
-                        "representation_url",
-                        item.representation_url.as_ref(),
-                    );
-                    set_optional(&mut metadata, "author", item.author.as_ref());
-                    set_optional(
-                        &mut metadata,
-                        "published_date",
-                        item.published_date.as_ref(),
-                    );
-                    set_optional(&mut metadata, "warning", item.warning.as_ref());
-                    set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
-                    set_optional(&mut metadata, "focus_section", item.focus_section.as_ref());
-                    set_optional(&mut metadata, "find_result", item.find_result.as_ref());
-                    let discoveries = ItemDiscoveries::from_arrays(
-                        [
-                            value_array(json!(item.resources)),
-                            value_array(json!(item.ui_gates)),
-                        ],
-                        true,
-                    );
-                    (metadata, Some(discoveries))
+                    (
+                        m,
+                        Some(ItemDiscoveries::from_arrays(
+                            [
+                                value_array(json!(s.resources)),
+                                value_array(json!(s.ui_gates)),
+                            ],
+                            true,
+                        )),
+                    )
                 }
-                BatchItemResult::Failure(item) => (json!(item), None),
+                BatchItemResult::Failure(f) => (json!(f), None),
             })
             .unzip()
     } else {
@@ -786,19 +750,12 @@ pub(super) fn fit_mcp_batch_output(
         items
             .iter()
             .map(|(item, _)| match item {
-                BatchItemResult::Success(item) => item.find_result.as_ref().map(|find| {
+                BatchItemResult::Success(s) => s.find_result.as_ref().map(|find| {
                     let uncut = crate::extract::format_find_cue(find);
                     let cut = if find.expanded {
-                        crate::extract::format_find_cue(&crate::extract::FindResult {
-                            digest: None,
-                            checked_scope: find.checked_scope.clone(),
-                            complete: find.complete,
-                            certified_absent: find.certified_absent,
-                            total_matches: find.total_matches,
-                            expanded: false,
-                            matches: Vec::new(),
-                            terms: find.terms.clone(),
-                        })
+                        let mut c = find.clone();
+                        c.expanded = false;
+                        crate::extract::format_find_cue(&c)
                     } else {
                         uncut.clone()
                     };
@@ -808,302 +765,319 @@ pub(super) fn fit_mcp_batch_output(
             })
             .collect()
     };
-    let discoveries = item_discoveries
-        .iter()
-        .flatten()
-        .map(|entry| entry.total)
-        .sum::<usize>();
-    let assemble_base = |cap: usize, force_truncated: bool, headers: bool, find_trim: FindTrim| {
-        use std::fmt::Write as _;
+    let discoveries: usize = item_discoveries.iter().flatten().map(|e| e.total).sum();
+
+    let assemble = |cap: usize, force_truncated: bool, headers: bool, find_trim: FindTrim| {
         let mut text = if budget.structured {
             String::new()
         } else {
             format!("Batch Results: {total} URL(s)")
         };
-        let mut pages = Vec::new();
-        let mut retained = Vec::with_capacity(metadata.len());
-        let mut truncated = force_truncated;
-        for (index, ((item, item_max_bytes), body)) in items.iter().zip(&bodies).enumerate() {
-            let ordinal = index + 1;
-            let mut machine = metadata.get(index).cloned();
+        let (mut pages, mut retained, mut truncated) = (
+            Vec::new(),
+            Vec::with_capacity(metadata.len()),
+            force_truncated,
+        );
+        for (idx, ((item, item_max), body)) in items.iter().zip(&bodies).enumerate() {
+            let ordinal = idx + 1;
+            let mut machine = metadata.get(idx).cloned();
             match item {
-                BatchItemResult::Success(item) => {
-                    let cut = body.map(|raw| {
-                        if let Some(ends) = item.feed_ends.as_deref() {
-                            cut_feed_body(
-                                raw,
-                                ends,
-                                cap,
-                                *item_max_bytes,
-                                item.slice_origin,
-                                item.next_offset,
-                            )
-                        } else {
-                            cut_body(
-                                raw,
-                                cap,
-                                *item_max_bytes,
-                                item.slice_origin,
-                                item.next_offset,
-                                markdown,
-                                "\n\n[... truncated for batch wire limit]",
-                            )
+                BatchItemResult::Success(s) => {
+                    let cut = body.map(|raw| match s.feed_ends.as_deref() {
+                        Some(ends) => {
+                            cut_feed_body(raw, ends, cap, *item_max, s.slice_origin, s.next_offset)
                         }
+                        None => cut_body(
+                            raw,
+                            cap,
+                            *item_max,
+                            s.slice_origin,
+                            s.next_offset,
+                            markdown,
+                            "\n\n[... truncated for batch wire limit]",
+                        ),
                     });
-                    let bytes = cut
-                        .as_ref()
-                        .map_or(item.content_bytes, |cut| cut.text.len());
-                    let next_offset = cut.as_ref().and_then(|cut| cut.next_offset);
-                    let shortened = cut.as_ref().is_some_and(|cut| cut.shortened);
-                    let item_truncated = item.truncated || shortened;
+                    let (bytes, next_offset, shortened) = (
+                        cut.as_ref().map_or(s.content_bytes, |c| c.text.len()),
+                        cut.as_ref().and_then(|c| c.next_offset),
+                        cut.as_ref().is_some_and(|c| c.shortened),
+                    );
+                    let item_truncated = s.truncated || shortened;
                     truncated |= item_truncated;
-                    if budget.structured {
-                        if let Some(machine) = &mut machine {
-                            machine["truncated"] = json!(item_truncated);
-                            set_optional(machine, "next_offset", next_offset);
-                            if shortened {
-                                if let Some(find) = machine
-                                    .get_mut("find_result")
-                                    .and_then(Value::as_object_mut)
-                                {
-                                    find.insert("expanded".into(), json!(false));
-                                }
+                    if let Some(m) = &mut machine {
+                        m["truncated"] = json!(item_truncated);
+                        set_optional(m, "next_offset", next_offset);
+                        if shortened {
+                            if let Some(f) = m.get_mut("find_result").and_then(Value::as_object_mut)
+                            {
+                                f.insert("expanded".into(), json!(false));
                             }
-                            if !item.sections.is_empty() {
-                                let mut sections = item.sections.clone();
-                                if let Some(cut) = cut.as_ref().filter(|cut| cut.shortened) {
-                                    for section in &mut sections {
-                                        section.retain_prefix(cut.source_end);
-                                    }
-                                }
-                                machine["sections"] = json!(sections);
-                            }
-                            if !headers {
-                                trim_document_headers(machine);
-                            }
-                            let trimmed_find = trim_find_result_value(machine, find_trim);
-                            truncated |= machine.get("omitted_headers").is_some() || trimmed_find;
                         }
-                        if let Some(cut) = cut {
-                            pages.push(labeled_page(ordinal, total, &item.url, &cut.text));
+                        if !s.sections.is_empty() {
+                            let mut secs = s.sections.clone();
+                            if let Some(c) = cut.as_ref().filter(|c| c.shortened) {
+                                for sec in &mut secs {
+                                    sec.retain_prefix(c.source_end);
+                                }
+                            }
+                            m["sections"] = json!(secs);
+                        }
+                        if !headers {
+                            trim_document_headers(m);
+                        }
+                        let trimmed_find = trim_find_result_value(m, find_trim);
+                        truncated |= m.get("omitted_headers").is_some() || trimmed_find;
+                        if let Some(c) = cut {
+                            pages.push(labeled_page(ordinal, total, &s.url, &c.text));
                         }
                     } else {
-                        let _ = write!(
-                            text,
-                            "\n\n---\n## [{ordinal}/{total}] {}",
-                            wire_url(&item.url)
-                        );
+                        let _ =
+                            write!(text, "\n\n---\n## [{ordinal}/{total}] {}", wire_url(&s.url));
                         if headers {
-                            if let Some(title) = &item.title {
-                                let _ = write!(text, "\nTitle: {}", clamp_meta_field(title, 200));
+                            if let Some(t) = &s.title {
+                                let _ = write!(text, "\nTitle: {}", clamp_meta_field(t, 200));
                             }
-                            if let Some(provenance) = crate::extract::format_provenance_line(
-                                item.published_date.as_deref(),
-                                item.author.as_deref(),
+                            if let Some(p) = crate::extract::format_provenance_line(
+                                s.published_date.as_deref(),
+                                s.author.as_deref(),
                             ) {
-                                let _ = write!(text, "\n{}", clamp_meta_field(&provenance, 200));
+                                let _ = write!(text, "\n{}", clamp_meta_field(&p, 200));
                             }
-                            if item.final_url != item.url {
-                                let _ = write!(text, "\nFinal-URL: {}", wire_url(&item.final_url));
+                            if s.final_url != s.url {
+                                let _ = write!(text, "\nFinal-URL: {}", wire_url(&s.final_url));
                             }
-                            if let Some((uncut, cut)) = &find_cues[index] {
-                                let cue = if shortened { cut } else { uncut };
-                                let _ = write!(text, "\n{cue}");
+                            if let Some((u, c)) = &find_cues[idx] {
+                                let _ = write!(text, "\n{}", if shortened { c } else { u });
                             }
-                            if let Some(warning) = &item.warning {
-                                let _ =
-                                    write!(text, "\nWarning: {}", clamp_meta_field(warning, 240));
+                            if let Some(w) = &s.warning {
+                                let _ = write!(text, "\nWarning: {}", clamp_meta_field(w, 240));
                             }
                         }
-                        let cached = if item.cached { " | Cached: true" } else { "" };
-                        let _ = write!(text, "\nStatus: {} | Strategy: {}{cached} | Bytes: {bytes} | Time: {}ms | Truncated: {item_truncated}", item.status_code, item.strategy, item.timing_ms);
-                        if let Some(next_offset) = next_offset {
-                            let _ = write!(text, "\nNext-Offset: {next_offset}");
+                        let cached = if s.cached { " | Cached: true" } else { "" };
+                        let _ = write!(text, "\nStatus: {} | Strategy: {}{cached} | Bytes: {bytes} | Time: {}ms | Truncated: {item_truncated}", s.status_code, s.strategy, s.timing_ms);
+                        if let Some(n) = next_offset {
+                            let _ = write!(text, "\nNext-Offset: {n}");
                         }
-                        if let Some(cut) = cut.filter(|cut| !cut.text.is_empty()) {
-                            let _ = write!(text, "\n\n{}", cut.text);
+                        if let Some(c) = cut.filter(|c| !c.text.is_empty()) {
+                            let _ = write!(text, "\n\n{}", c.text);
                         }
                     }
                 }
-                BatchItemResult::Failure(item) => {
-                    let error = clamp_meta_field(&item.error, if headers { 1024 } else { 240 });
-                    if budget.structured {
+                BatchItemResult::Failure(f) => {
+                    let error = clamp_meta_field(&f.error, if headers { 1024 } else { 240 });
+                    if let Some(m) = &mut machine {
                         if !headers {
-                            if let Some(machine) = &mut machine {
-                                truncated |= error != item.error;
-                                machine["error"] = json!(error);
-                                if machine
-                                    .as_object_mut()
-                                    .is_some_and(|map| map.remove("search_snippet").is_some())
-                                {
-                                    truncated = true;
-                                }
-                            }
+                            truncated |= error != f.error;
+                            m["error"] = json!(error);
+                            truncated |= m
+                                .as_object_mut()
+                                .is_some_and(|o| o.remove("search_snippet").is_some());
                         }
                     } else {
-                        let _ = write!(
-                            text,
-                            "\n\n---\n## [{ordinal}/{total}] {}\nError: {} (kind={}, exit_code={})",
-                            wire_url(&item.url),
-                            error,
-                            item.kind,
-                            item.exit_code
-                        );
+                        let _ = write!(text, "\n\n---\n## [{ordinal}/{total}] {}\nError: {error} (kind={}, exit_code={})", wire_url(&f.url), f.kind, f.exit_code);
                         if headers {
-                            if let Some(snippet) = &item.search_snippet {
+                            if let Some(sn) = &f.search_snippet {
                                 let _ = write!(
                                     text,
                                     "\nSearch-Title: {}\nSearch-Snippet: {}",
-                                    clamp_meta_field(&snippet.title, 200),
-                                    clamp_meta_field(&snippet.snippet, 400)
+                                    clamp_meta_field(&sn.title, 200),
+                                    clamp_meta_field(&sn.snippet, 400)
                                 );
                             }
                         }
                     }
                 }
             }
-            if let Some(machine) = machine {
-                retained.push(machine);
+            if let Some(m) = machine {
+                retained.push(m);
             }
         }
         if budget.structured {
-            let mut envelope = json!({
-                "truncated": truncated,
-                "items": retained,
-            });
+            let mut env = json!({ "truncated": truncated, "items": retained });
             if let Some(extra) = extra_envelope {
-                let map = envelope.as_object_mut().expect("JSON object");
-                for (k, v) in extra {
-                    map.insert(k.clone(), v.clone());
-                }
+                env.as_object_mut()
+                    .expect("JSON object")
+                    .extend(extra.clone());
             }
-            BatchReply::Pages(envelope, pages)
+            BatchReply::Pages(env, pages)
         } else {
             BatchReply::Text(text)
         }
     };
-    let apply_discoveries = |mut reply: BatchReply,
-                             mut remaining: usize,
-                             item_discoveries: Vec<Option<ItemDiscoveries>>|
-     -> Value {
-        if let BatchReply::Pages(envelope, _) = &mut reply {
+    let finalize = |mut reply: BatchReply,
+                    base_len: Option<usize>,
+                    mut disc_count: usize,
+                    disc: Vec<Option<ItemDiscoveries>>| {
+        let (expected_delta, _) = batch_discovery_delta(&disc, disc_count);
+        if let BatchReply::Pages(env, _) = &mut reply {
             let mut any_omitted = false;
-            if let Some(items_arr) = envelope["items"].as_array_mut() {
-                for (machine, disc) in items_arr.iter_mut().zip(item_discoveries) {
-                    if let Some(disc) = disc {
-                        any_omitted |= disc.apply_owned(machine, &mut remaining);
+            if let Some(arr) = env["items"].as_array_mut() {
+                for (m, d) in arr.iter_mut().zip(disc) {
+                    if let Some(d) = d {
+                        any_omitted |= d.apply_owned(m, &mut disc_count);
                     }
                 }
             }
             if any_omitted {
-                envelope["truncated"] = json!(true);
+                env["truncated"] = json!(true);
             }
         }
-        reply.into_result()
-    };
-    let finalize = |base: BatchReply,
-                    expected_base_len: Option<usize>,
-                    disc_count: usize,
-                    item_discoveries: Vec<Option<ItemDiscoveries>>| {
-        let (expected_delta, _) = batch_discovery_delta(&item_discoveries, disc_count);
-        let result = apply_discoveries(base, disc_count, item_discoveries);
-        if let Some(base_len) = expected_base_len {
+        let result = reply.into_result();
+        if let Some(expected) = base_len {
             debug_assert_eq!(
                 budget.response_len(&result),
-                base_len.saturating_add(expected_delta)
+                expected.saturating_add(expected_delta)
             );
         }
         budget.require_fit(result)
     };
+    let max_body = bodies.iter().flatten().map(|r| r.len()).max().unwrap_or(0);
+    let fit_body = |force_trunc: bool, headers: bool, trim: FindTrim, disc_delta: usize| {
+        let cap = fitting_item_count(max_body, |c| {
+            assemble(c, force_trunc, headers, trim)
+                .wire_len(budget)
+                .saturating_add(disc_delta)
+                <= MAX_MCP_BATCH_RESPONSE_BYTES
+        });
+        let chosen = assemble(cap, force_trunc, headers, trim);
+        let len = chosen.wire_len(budget);
+        (chosen, len)
+    };
+    let (zero_delta, zero_omitted) = batch_discovery_delta(&item_discoveries, 0);
     if minimum_only {
-        let (_, zero_omitted) = batch_discovery_delta(&item_discoveries, 0);
-        let base = assemble_base(0, zero_omitted, false, FindTrim::DropMatches);
-        return finalize(base, None, 0, item_discoveries);
-    }
-    let maximum = bodies
-        .iter()
-        .flatten()
-        .map(|raw| raw.len())
-        .max()
-        .unwrap_or(0);
-    let (full_disc_delta, _) = batch_discovery_delta(&item_discoveries, discoveries);
-    let full_base = assemble_base(maximum, false, true, FindTrim::Full);
-    let full_base_len = full_base.wire_len(budget);
-    if full_base_len.saturating_add(full_disc_delta) <= MAX_MCP_BATCH_RESPONSE_BYTES {
         return finalize(
-            full_base,
-            Some(full_base_len),
-            discoveries,
+            assemble(0, zero_omitted, false, FindTrim::DropMatches),
+            None,
+            0,
             item_discoveries,
         );
     }
-    let zero_body_base = assemble_base(0, false, true, FindTrim::Full);
-    let zero_body_len = zero_body_base.wire_len(budget);
-    if zero_body_len.saturating_add(full_disc_delta) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-        let best_cap = fitting_item_count(maximum, |cap| {
-            let candidate = assemble_base(cap, false, true, FindTrim::Full);
-            candidate.wire_len(budget).saturating_add(full_disc_delta)
-                <= MAX_MCP_BATCH_RESPONSE_BYTES
-        });
-        let base = assemble_base(best_cap, false, true, FindTrim::Full);
-        let base_len = base.wire_len(budget);
-        return finalize(base, Some(base_len), discoveries, item_discoveries);
+    let (full_delta, _) = batch_discovery_delta(&item_discoveries, discoveries);
+    let full = assemble(max_body, false, true, FindTrim::Full);
+    let full_len = full.wire_len(budget);
+    if full_len.saturating_add(full_delta) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+        return finalize(full, Some(full_len), discoveries, item_discoveries);
     }
-    let zero_body_trunc_len = match &zero_body_base {
-        BatchReply::Pages(envelope, _) if envelope["truncated"] != true => {
-            assemble_base(0, true, true, FindTrim::Full).wire_len(budget)
+    let zero = assemble(0, false, true, FindTrim::Full);
+    let zero_len = zero.wire_len(budget);
+    if zero_len.saturating_add(full_delta) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+        let (chosen, len) = fit_body(false, true, FindTrim::Full, full_delta);
+        return finalize(chosen, Some(len), discoveries, item_discoveries);
+    }
+    let trunc_len = match &zero {
+        BatchReply::Pages(env, _) if env["truncated"] != true => {
+            assemble(0, true, true, FindTrim::Full).wire_len(budget)
         }
-        _ => zero_body_len,
+        _ => zero_len,
     };
-    let (zero_disc_delta, zero_any_omitted) = batch_discovery_delta(&item_discoveries, 0);
-    let zero_body_base_for = |any_omitted: bool| {
-        if any_omitted {
-            zero_body_trunc_len
-        } else {
-            zero_body_len
-        }
-    };
-    if zero_body_base_for(zero_any_omitted).saturating_add(zero_disc_delta)
-        <= MAX_MCP_BATCH_RESPONSE_BYTES
-    {
-        let best_count = fitting_item_count(discoveries, |count| {
-            let (delta, any_omitted) = batch_discovery_delta(&item_discoveries, count);
-            zero_body_base_for(any_omitted).saturating_add(delta) <= MAX_MCP_BATCH_RESPONSE_BYTES
+    let base_for = |omitted: bool| if omitted { trunc_len } else { zero_len };
+    if base_for(zero_omitted).saturating_add(zero_delta) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+        let best = fitting_item_count(discoveries, |n| {
+            let (d, o) = batch_discovery_delta(&item_discoveries, n);
+            base_for(o).saturating_add(d) <= MAX_MCP_BATCH_RESPONSE_BYTES
         });
-        let (_, any_omitted) = batch_discovery_delta(&item_discoveries, best_count);
-        let base = if any_omitted {
-            assemble_base(0, true, true, FindTrim::Full)
+        let (_, omitted) = batch_discovery_delta(&item_discoveries, best);
+        let base = if omitted {
+            assemble(0, true, true, FindTrim::Full)
         } else {
-            zero_body_base
+            zero
         };
-        let base_len = zero_body_base_for(any_omitted);
-        return finalize(base, Some(base_len), best_count, item_discoveries);
+        return finalize(base, Some(base_for(omitted)), best, item_discoveries);
     }
-    for find_trim in [
+    for trim in [
         FindTrim::Full,
         FindTrim::DropMatchSections,
         FindTrim::DropMatches,
     ] {
-        let base = assemble_base(0, zero_any_omitted, false, find_trim);
-        let base_len = base.wire_len(budget);
-        if base_len.saturating_add(zero_disc_delta) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-            if maximum > 0 {
-                let best_cap = fitting_item_count(maximum, |cap| {
-                    let candidate = assemble_base(cap, zero_any_omitted, false, find_trim);
-                    candidate.wire_len(budget).saturating_add(zero_disc_delta)
-                        <= MAX_MCP_BATCH_RESPONSE_BYTES
-                });
-                let chosen = assemble_base(best_cap, zero_any_omitted, false, find_trim);
-                let chosen_len = chosen.wire_len(budget);
-                return finalize(chosen, Some(chosen_len), 0, item_discoveries);
-            }
-            return finalize(base, Some(base_len), 0, item_discoveries);
+        let base = assemble(0, zero_omitted, false, trim);
+        let len = base.wire_len(budget);
+        if len.saturating_add(zero_delta) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+            let (chosen, clen) = if max_body > 0 {
+                fit_body(zero_omitted, false, trim, zero_delta)
+            } else {
+                (base, len)
+            };
+            return finalize(chosen, Some(clen), 0, item_discoveries);
         }
-        if find_trim == FindTrim::DropMatches {
-            return finalize(base, Some(base_len), 0, item_discoveries);
+        if trim == FindTrim::DropMatches {
+            return finalize(base, Some(len), 0, item_discoveries);
         }
     }
     unreachable!()
+}
+
+fn load_extract_source(
+    state_dir: &Path,
+    input: ExtractInputArguments,
+    explicit_ct: Option<String>,
+    url_path: &str,
+) -> Result<(Option<String>, Vec<u8>, String), RpcError> {
+    if let Some(text) = input.content {
+        if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
+            return Err(RpcError::invalid_params(format!(
+                "'content' exceeded {MAX_MCP_INLINE_EXTRACT_BYTES} byte inline limit; stage large inputs and pass 'artifact_path'"
+            )));
+        }
+        let bytes = text.as_bytes();
+        let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        let trimmed = body
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map_or(&[][..], |i| &body[i..]);
+        let textual = !trimmed.starts_with(b"%PDF-")
+            && (crate::extract::has_positive_html_prefix(bytes, explicit_ct.as_deref())
+                || explicit_ct
+                    .as_deref()
+                    .and_then(|r| crate::extract::extract_mime(Some(r)))
+                    .is_some_and(|m| {
+                        !matches!(m.as_str(), "application/pdf" | "application/x-pdf")
+                    })
+                || trimmed.starts_with(b"{")
+                || trimmed.starts_with(b"["));
+        if !textual && crate::artifacts::has_pdf_magic(bytes) {
+            return Err(RpcError::invalid_params(
+                "binary PDFs cannot be passed as inline 'content'; pass a staged 'artifact_path'",
+            ));
+        }
+        let ct = explicit_ct.unwrap_or_else(|| {
+            fetch::infer_offline_content_type_for_bytes(None, url_path, bytes).to_string()
+        });
+        return Ok((Some(text), Vec::new(), ct));
+    }
+    let raw_ref = input.artifact_path.expect("checked XOR above");
+    let (basename, ext) = resolve_confined_artifact_basename(state_dir, raw_ref.as_str())?;
+    let (bytes, ct) = read_confined_artifact_bytes_and_type(
+        state_dir,
+        &basename,
+        ext.as_deref(),
+        explicit_ct.as_deref(),
+        url_path,
+    )?;
+    Ok((None, bytes, ct))
+}
+
+async fn record_extract_stats(
+    ctx: &RuntimeContext,
+    ok: bool,
+    pdf: bool,
+    error_kind: Option<&str>,
+    raw_bytes: u64,
+    output_bytes: u64,
+    timing_ms: u64,
+) {
+    crate::context::record_stats_async(
+        ctx,
+        crate::stats::StatsEvent::Extract {
+            surface: crate::surface::CallerSurface::Mcp,
+            ok,
+            pdf,
+            error_kind: error_kind.map(str::to_string),
+            raw_bytes,
+            output_bytes,
+            timing_ms,
+        },
+    )
+    .await;
 }
 
 pub(super) async fn call_extract(
@@ -1113,183 +1087,80 @@ pub(super) async fn call_extract(
     plan: ExtractPlan,
     cancel: super::session::CancelToken,
     slot_permit: Arc<super::session::SlotPermit>,
-) -> std::result::Result<Value, RpcError> {
+) -> Result<Value, RpcError> {
     let start = Instant::now();
-    let parsed_url = plan.base_url();
-    let explicit_ct = plan.content_type.clone();
-    let metadata_only = plan.metadata_only;
+    let (parsed_url, explicit_ct, metadata_only) = (
+        plan.base_url(),
+        plan.content_type.clone(),
+        plan.metadata_only,
+    );
     let mut extract_opts = plan.options;
     extract_opts.max_bytes = document_max_bytes(
         extract_opts.max_bytes,
         extract_opts.focus.is_some() || extract_opts.find.is_some(),
         extract_opts.outline || !extract_opts.sections.is_empty(),
     );
-    enum PreparedExtractJob {
-        Ready {
-            outcome:
-                Box<std::result::Result<fetch::OfflineExtractResult, fetch::OfflineExtractError>>,
-            raw_byte_len: u64,
-            input_is_pdf: bool,
-        },
-        NeedsPdfWorker {
-            bytes: Vec<u8>,
-            prepared: fetch::PreparedOfflineInput,
-            raw_byte_len: u64,
-            input_is_pdf: bool,
-        },
-    }
-
-    let state_dir = ctx.config.state_dir.clone();
-    let parsed_url_for_job = parsed_url.clone();
-    let opts_for_job = extract_opts.clone();
-    let resource_manifest = plan.resource_manifest;
-    let cancel_for_job = cancel.clone();
-    let slot_for_job = Arc::clone(&slot_permit);
-    let canceled_err = || RpcError {
+    let (state_dir, url_job, opts_job, manifest, cancel_job, slot_job) = (
+        ctx.config.state_dir.clone(),
+        parsed_url.clone(),
+        extract_opts.clone(),
+        plan.resource_manifest,
+        cancel.clone(),
+        Arc::clone(&slot_permit),
+    );
+    let canceled = || RpcError {
         code: -32800,
-        message: "request canceled".to_string(),
+        message: "request canceled".into(),
     };
-    let job = ctx
-        .spawn_blocking_tracked(move || -> std::result::Result<PreparedExtractJob, RpcError> {
-            // Retain the MCP concurrency slot until the blocking extraction exits
-            // so canceling `pleb_extract` cannot oversubscribe the blocking pool.
-            let _slot_guard = slot_for_job;
-            if cancel_for_job.is_canceled() {
-                return Err(canceled_err());
+    let (raw_byte_len, input_is_pdf, ready_or_pdf) = ctx
+        .spawn_blocking_tracked(move || {
+            let _slot_guard = slot_job;
+            if cancel_job.is_canceled() {
+                return Err(canceled());
             }
-        enum OwnedSource {
-            Utf8(String),
-            Bytes(Vec<u8>),
-        }
-        impl OwnedSource {
-            fn as_bytes(&self) -> &[u8] {
-                match self {
-                    Self::Utf8(text) => text.as_bytes(),
-                    Self::Bytes(bytes) => bytes,
-                }
+            let (utf8, bytes, initial_ct) =
+                load_extract_source(&state_dir, input, explicit_ct, url_job.path())?;
+            if cancel_job.is_canceled() {
+                return Err(canceled());
             }
-            fn into_bytes(self) -> Vec<u8> {
-                match self {
-                    Self::Utf8(text) => text.into_bytes(),
-                    Self::Bytes(bytes) => bytes,
-                }
+            let src_bytes = utf8.as_deref().map_or(bytes.as_slice(), str::as_bytes);
+            let (raw_len, is_pdf) = (
+                src_bytes.len() as u64,
+                initial_ct.to_ascii_lowercase().contains("pdf"),
+            );
+            let prepared =
+                fetch::PreparedOfflineInput::prepare(src_bytes, &url_job, initial_ct, None)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            if cancel_job.is_canceled() {
+                return Err(canceled());
             }
-        }
+            let outcome = match utf8.as_deref() {
+                Some(t) => fetch::try_extract_prepared_offline_utf8_sync(
+                    t, &url_job, &prepared, &opts_job, manifest,
+                ),
+                None => fetch::try_extract_prepared_offline_bytes_sync(
+                    &bytes, &url_job, &prepared, &opts_job, manifest,
+                ),
+            };
+            Ok((
+                raw_len,
+                is_pdf,
+                match outcome {
+                    Some(r) => Ok(Box::new(r)),
+                    None => Err((utf8.map_or(bytes, String::into_bytes), prepared)),
+                },
+            ))
+        })
+        .await
+        .map_err(|e| RpcError {
+            code: -32603,
+            message: format!("offline extract task failed: {e}"),
+        })??;
 
-        let (source, initial_content_type) = if let Some(text) = input.content {
-            if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
-                return Err(RpcError::invalid_params(format!(
-                    "'content' exceeded {MAX_MCP_INLINE_EXTRACT_BYTES} byte inline limit; stage large inputs and pass 'artifact_path'"
-                )));
-            }
-            let bytes = text.as_bytes();
-            let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-            let trimmed_inline = without_bom
-                .iter()
-                .position(|b| !b.is_ascii_whitespace())
-                .map(|i| &without_bom[i..])
-                .unwrap_or(&[]);
-            let starts_with_pdf = trimmed_inline.starts_with(b"%PDF-");
-            let is_textual_with_embedded_marker = !starts_with_pdf
-                && (crate::extract::has_positive_html_prefix(bytes, explicit_ct.as_deref())
-                    || explicit_ct
-                        .as_deref()
-                        .and_then(|raw| crate::extract::extract_mime(Some(raw)))
-                        .is_some_and(|m| {
-                            !matches!(m.as_str(), "application/pdf" | "application/x-pdf")
-                        })
-                    || trimmed_inline.starts_with(b"{")
-                    || trimmed_inline.starts_with(b"["));
-            if !is_textual_with_embedded_marker && crate::artifacts::has_pdf_magic(bytes) {
-                return Err(RpcError::invalid_params(
-                    "binary PDFs cannot be passed as inline 'content'; pass a staged 'artifact_path'",
-                ));
-            }
-            let ct = explicit_ct.unwrap_or_else(|| {
-                fetch::infer_offline_content_type_for_bytes(None, parsed_url_for_job.path(), bytes)
-                    .to_string()
-            });
-            (OwnedSource::Utf8(text), ct)
-        } else {
-            let raw_ref = input.artifact_path.expect("checked XOR above");
-            let (basename, ext) =
-                resolve_confined_artifact_basename(&state_dir, raw_ref.as_str())?;
-            let (bytes, ct) = read_confined_artifact_bytes_and_type(
-                &state_dir,
-                &basename,
-                ext.as_deref(),
-                explicit_ct.as_deref(),
-                parsed_url_for_job.path(),
-            )?;
-            (OwnedSource::Bytes(bytes), ct)
-        };
-
-        if cancel_for_job.is_canceled() {
-            return Err(canceled_err());
-        }
-
-        let raw_byte_len = source.as_bytes().len() as u64;
-        let input_is_pdf = initial_content_type.to_ascii_lowercase().contains("pdf");
-        let prepared = fetch::PreparedOfflineInput::prepare(
-            source.as_bytes(),
-            &parsed_url_for_job,
-            initial_content_type,
-            None,
-        )
-        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-        if cancel_for_job.is_canceled() {
-            return Err(canceled_err());
-        }
-        let outcome = match &source {
-            OwnedSource::Utf8(text) => fetch::try_extract_prepared_offline_utf8_sync(
-                text,
-                &parsed_url_for_job,
-                &prepared,
-                &opts_for_job,
-                resource_manifest,
-            ),
-            OwnedSource::Bytes(bytes) => fetch::try_extract_prepared_offline_bytes_sync(
-                bytes,
-                &parsed_url_for_job,
-                &prepared,
-                &opts_for_job,
-                resource_manifest,
-            ),
-        };
-        if let Some(outcome) = outcome {
-            Ok(PreparedExtractJob::Ready {
-                outcome: Box::new(outcome),
-                raw_byte_len,
-                input_is_pdf,
-            })
-        } else {
-            Ok(PreparedExtractJob::NeedsPdfWorker {
-                bytes: source.into_bytes(),
-                prepared,
-                raw_byte_len,
-                input_is_pdf,
-            })
-        }
-    })
-    .await
-    .map_err(|err| RpcError {
-        code: -32603,
-        message: format!("offline extract task failed: {err}"),
-    })??;
-
-    let (offline_res, raw_byte_len, input_is_pdf) = match job {
-        PreparedExtractJob::Ready {
-            outcome,
-            raw_byte_len,
-            input_is_pdf,
-        } => (*outcome, raw_byte_len, input_is_pdf),
-        PreparedExtractJob::NeedsPdfWorker {
-            bytes,
-            prepared,
-            raw_byte_len,
-            input_is_pdf,
-        } => {
-            let outcome = fetch::extract_prepared_offline_bytes(
+    let offline_res = match ready_or_pdf {
+        Ok(res) => *res,
+        Err((bytes, prepared)) => {
+            fetch::extract_prepared_offline_bytes(
                 &bytes,
                 &parsed_url,
                 &prepared,
@@ -1297,39 +1168,36 @@ pub(super) async fn call_extract(
                 plan.resource_manifest,
                 ctx.config.pdf_worker_executable.as_deref(),
             )
-            .await;
-            (outcome, raw_byte_len, input_is_pdf)
+            .await
         }
     };
-
+    let timing_ms = start.elapsed().as_millis() as u64;
     let offline = match offline_res {
         Ok(res) => res,
         Err(err) => {
-            let timing_ms = start.elapsed().as_millis() as u64;
             let (stats_kind, wire_kind, exit_code, message) = match err {
-                fetch::OfflineExtractError::UnsupportedContent(error) => {
-                    ("unsupported_content", "unsupported_content_type", 5, error)
+                fetch::OfflineExtractError::UnsupportedContent(e) => {
+                    ("unsupported_content", "unsupported_content_type", 5, e)
                 }
-                fetch::OfflineExtractError::Extract(err) => {
-                    let stats_kind = if input_is_pdf {
+                fetch::OfflineExtractError::Extract(e) => (
+                    if input_is_pdf {
                         "pdf_extract_error"
                     } else {
                         "extract_error"
-                    };
-                    (stats_kind, "extract_error", 1, err.to_string())
-                }
+                    },
+                    "extract_error",
+                    1,
+                    e.to_string(),
+                ),
             };
-            crate::context::record_stats_async(
+            record_extract_stats(
                 ctx,
-                crate::stats::StatsEvent::Extract {
-                    surface: crate::surface::CallerSurface::Mcp,
-                    ok: false,
-                    pdf: input_is_pdf,
-                    error_kind: Some(stats_kind.to_string()),
-                    raw_bytes: raw_byte_len,
-                    output_bytes: 0,
-                    timing_ms,
-                },
+                false,
+                input_is_pdf,
+                Some(stats_kind),
+                raw_byte_len,
+                0,
+                timing_ms,
             )
             .await;
             crate::stats::record_failure_async(ctx, |surface| {
@@ -1344,11 +1212,7 @@ pub(super) async fn call_extract(
             .await;
             return Ok(tool_error(
                 structured,
-                json!({
-                    "error": message,
-                    "kind": wire_kind,
-                    "exit_code": exit_code,
-                }),
+                json!({ "error": message, "kind": wire_kind, "exit_code": exit_code }),
             ));
         }
     };
@@ -1358,123 +1222,91 @@ pub(super) async fn call_extract(
         content_outcome,
         acquired_sha256,
     } = offline;
-    crate::context::record_stats_async(
+    record_extract_stats(
         ctx,
-        crate::stats::StatsEvent::Extract {
-            surface: crate::surface::CallerSurface::Mcp,
-            ok: true,
-            pdf: input_is_pdf || content_type.to_ascii_lowercase().contains("pdf"),
-            error_kind: None,
-            raw_bytes: raw_byte_len,
-            output_bytes: doc.content.len() as u64,
-            timing_ms: start.elapsed().as_millis() as u64,
-        },
+        true,
+        input_is_pdf || content_type.to_ascii_lowercase().contains("pdf"),
+        None,
+        raw_byte_len,
+        doc.content.len() as u64,
+        timing_ms,
     )
     .await;
-
     let next_offset = visible_offset(doc.next_offset, doc.slice_origin, metadata_only);
     let sections_cue = extract_opts.sections_cue(
         doc.pre_slice_sections.as_ref(),
         &doc.content,
         Surface::McpExtract,
     );
-    if structured {
-        let mut metadata = json!({
-            "content_type": content_type,
-            "content_outcome": content_outcome, "acquired_sha256": acquired_sha256,
-            "truncated": doc.truncated, "resources": doc.resources,
-            "ui_gates": doc.ui_gates,
+    let metadata = if structured {
+        let mut m = json!({
+            "content_type": content_type, "content_outcome": content_outcome,
+            "acquired_sha256": acquired_sha256, "truncated": doc.truncated,
+            "resources": doc.resources, "ui_gates": doc.ui_gates,
         });
-        set_optional(&mut metadata, "title", doc.title.as_ref());
-        set_optional(&mut metadata, "next_offset", next_offset);
-        set_optional(
-            &mut metadata,
-            "url",
-            plan.url.as_ref().map(url::Url::as_str),
-        );
-        set_optional(&mut metadata, "author", doc.author.as_ref());
-        set_optional(&mut metadata, "published_date", doc.published_date.as_ref());
-        set_optional(&mut metadata, "warning", doc.warning.as_ref());
-        set_optional(&mut metadata, "focus_outcome", doc.focus_outcome);
-        set_optional(&mut metadata, "focus_section", doc.focus_section.as_ref());
-        set_optional(&mut metadata, "find_result", doc.find_result.as_ref());
+        for (k, v) in [
+            ("url", plan.url.as_ref().map(url::Url::as_str)),
+            ("title", doc.title.as_deref()),
+            ("author", doc.author.as_deref()),
+            ("published_date", doc.published_date.as_deref()),
+            ("warning", doc.warning.as_deref()),
+            ("focus_section", doc.focus_section.as_deref()),
+        ] {
+            set_optional(&mut m, k, v);
+        }
+        set_optional(&mut m, "focus_outcome", doc.focus_outcome);
+        set_optional(&mut m, "find_result", doc.find_result.as_ref());
         if !doc.section_matches.is_empty() {
-            metadata["sections"] = json!(doc.section_matches);
+            m["sections"] = json!(doc.section_matches);
         }
-        if let Some(cue) = sections_cue {
-            metadata["sections_cue"] = json!(cue);
-        }
-        let bounded = bound_document_metadata(lean_document_metadata(metadata))?;
-        let body = if metadata_only {
-            String::new()
-        } else {
-            doc.content
-        };
-        return Ok(tool_pages(&bounded, vec![body]));
-    }
-    let mut lines = Vec::new();
-    if let Some(title) = doc.title.as_deref() {
-        lines.push(format!("Title: {title}"));
-    }
-    if let Some(provenance) =
-        crate::extract::format_provenance_line(doc.published_date.as_deref(), doc.author.as_deref())
-    {
-        lines.push(provenance);
-    }
-    lines.push(format!(
-        "Content-Type: {} | Bytes: {} | SHA256: {}",
-        content_type,
-        doc.content.len(),
-        acquired_sha256
-    ));
-    if content_outcome != ContentOutcome::Complete {
-        lines.push(format!("Content-Outcome: {}", content_outcome.as_str()));
-    }
-    if let Some(cue) = sections_cue {
-        lines.push(cue);
-    }
-    append_discovery_cues(
-        &mut lines,
-        crate::extract::InDomRescue::for_document(extract_opts.format, extract_opts.scope, false),
-        if plan.resource_manifest {
-            &[]
-        } else {
-            &doc.resources
-        },
-        &doc.ui_gates,
-        Surface::McpExtract,
-    );
-    if let Some(ref find) = doc.find_result {
-        lines.push(crate::extract::format_find_cue(find));
-    }
-    if let Some(warning) = doc.warning.as_deref() {
-        lines.push(format!("Warning: {warning}"));
-    }
-    if let Some(next_offset) = next_offset {
-        lines.push(format!("Next-Offset: {next_offset}"));
-    }
-    let text = if metadata_only {
-        lines.join("\n")
+        m
     } else {
-        format!("{}\n\n{}", lines.join("\n"), doc.content)
+        Value::Null
     };
-    Ok(tool_success(text, None))
+    let status_line = format!(
+        "Content-Type: {content_type} | Bytes: {} | SHA256: {acquired_sha256}",
+        doc.content.len()
+    );
+    let cues = DocCues {
+        surface: Surface::McpExtract,
+        metadata_only,
+        omit_resources: plan.resource_manifest,
+        offer_render: false,
+        status_line,
+        url_line: None,
+        staged_line: None,
+        sections_cue,
+        next_offset,
+        next_offset_hint: false,
+        extract_opts: &extract_opts,
+        content: doc.content,
+    };
+    finish_doc_response(
+        structured,
+        metadata,
+        cues,
+        DocHeader {
+            title: doc.title.as_deref(),
+            published_date: doc.published_date.as_deref(),
+            author: doc.author.as_deref(),
+            outcome: content_outcome,
+            resources: &doc.resources,
+            ui_gates: &doc.ui_gates,
+            find: doc.find_result.as_ref(),
+            warning: doc.warning.as_deref(),
+        },
+    )
 }
 
-/// Resolves the content byte budget of one MCP document (`pleb_fetch` single URL or
-/// `pleb_extract`): explicit `max_bytes` values are capped at `MAX_MCP_DOCUMENT_OUTPUT_BYTES`
-/// (256 KiB), `focus` and `find` keep their own bounded projection budgets, explicit `outline`
-/// or `sections` selections allow up to 256 KiB, and unprojected requests default to
-/// `DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES` (24 KiB) with `next_offset` and `sections_cue`.
 pub(super) fn document_max_bytes(
     requested: Option<usize>,
-    has_bounded_projection: bool,
-    has_explicit_projection: bool,
+    bounded: bool,
+    explicit: bool,
 ) -> Option<usize> {
     match requested {
-        Some(bytes) => Some(bytes.min(MAX_MCP_DOCUMENT_OUTPUT_BYTES)),
-        None if has_bounded_projection => None,
-        None if has_explicit_projection => Some(MAX_MCP_DOCUMENT_OUTPUT_BYTES),
+        Some(b) => Some(b.min(MAX_MCP_DOCUMENT_OUTPUT_BYTES)),
+        None if bounded => None,
+        None if explicit => Some(MAX_MCP_DOCUMENT_OUTPUT_BYTES),
         None => Some(DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES),
     }
 }
@@ -1485,8 +1317,6 @@ fn resolve_artifact_type_and_limit(
     ext: Option<&str>,
     url_path: &str,
 ) -> (String, usize) {
-    // Derive ONE canonical representation type from the bounded prefix, explicit MIME,
-    // basename extension, and URL path so read budget and extraction always agree (§5.1).
     let explicit_mime = crate::extract::extract_mime(explicit_ct);
     let declared_html = matches!(
         explicit_mime.as_deref(),
@@ -1502,76 +1332,70 @@ fn resolve_artifact_type_and_limit(
         };
         return (ct, crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
     }
-
     let is_octet_or_none = matches!(
         explicit_mime.as_deref(),
         None | Some("application/octet-stream")
     );
-    let pdf_candidate_path = ext == Some("pdf") || crate::extract::url_path_ends_with_pdf(url_path);
-    let is_verified_pdf = crate::artifacts::has_pdf_magic(prefix)
+    let pdf_path = ext == Some("pdf") || crate::extract::url_path_ends_with_pdf(url_path);
+    if crate::artifacts::has_pdf_magic(prefix)
         && (matches!(
             explicit_mime.as_deref(),
             Some("application/pdf" | "application/x-pdf")
-        ) || (is_octet_or_none && pdf_candidate_path));
-
-    if is_verified_pdf {
+        ) || (is_octet_or_none && pdf_path))
+    {
         return (
-            "application/pdf".to_string(),
+            "application/pdf".into(),
             crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES,
         );
     }
-
-    let effective_ct = explicit_ct.map_or_else(
+    let ct = explicit_ct.map_or_else(
         || fetch::infer_offline_content_type_for_bytes(ext, url_path, prefix).to_string(),
         str::to_string,
     );
-    let eff_mime = crate::extract::extract_mime(Some(&effective_ct));
+    let eff = crate::extract::extract_mime(Some(&ct));
     let limit = if matches!(
-        eff_mime.as_deref(),
+        eff.as_deref(),
         Some("application/pdf" | "application/x-pdf")
     ) {
         crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES
-    } else if crate::extract::data::detect_data_format(eff_mime.as_deref()).is_some() {
+    } else if crate::extract::data::detect_data_format(eff.as_deref()).is_some() {
         crate::extract::data::MAX_DATA_EXTRACT_BYTES
     } else {
         crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES
     };
-    (effective_ct, limit)
+    (ct, limit)
 }
 
 pub(super) fn resolve_confined_artifact_basename(
     state_dir: &Path,
     raw_ref: &str,
-) -> std::result::Result<(String, Option<String>), RpcError> {
+) -> Result<(String, Option<String>), RpcError> {
+    let bad = RpcError::invalid_params;
     if raw_ref.contains('\0') {
-        return Err(RpcError::invalid_params(
-            "'artifact_path' contains disallowed NUL byte",
-        ));
+        return Err(bad("'artifact_path' contains disallowed NUL byte"));
     }
     let path = Path::new(raw_ref);
     if path
         .components()
         .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
-        return Err(RpcError::invalid_params(
+        return Err(bad(
             "'artifact_path' must not contain '.' or '..' path segments",
         ));
     }
-
     let artifacts_dir = state_dir.join("artifacts");
     let basename = if !raw_ref.contains('/') && !raw_ref.contains('\\') {
         raw_ref.to_string()
     } else {
-        let Some(parent) = path.parent() else {
-            return Err(RpcError::invalid_params(
-                "'artifact_path' must be a staged basename or path inside <state_dir>/artifacts",
-            ));
-        };
-        let parent_matches = parent == artifacts_dir
-            || (std::fs::canonicalize(parent).ok() == std::fs::canonicalize(&artifacts_dir).ok()
-                && artifacts_dir.exists());
-        if !parent_matches {
-            return Err(RpcError::invalid_params(
+        let parent = path.parent().ok_or_else(|| {
+            bad("'artifact_path' must be a staged basename or path inside <state_dir>/artifacts")
+        })?;
+        let matches = parent == artifacts_dir
+            || (artifacts_dir.exists()
+                && std::fs::canonicalize(parent).ok()
+                    == std::fs::canonicalize(&artifacts_dir).ok());
+        if !matches {
+            return Err(bad(
                 "'artifact_path' must reside directly inside <state_dir>/artifacts",
             ));
         }
@@ -1579,21 +1403,20 @@ pub(super) fn resolve_confined_artifact_basename(
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
             .map(str::to_string)
-            .ok_or_else(|| {
-                RpcError::invalid_params("'artifact_path' missing valid staged filename")
-            })?
+            .ok_or_else(|| bad("'artifact_path' missing valid staged filename"))?
     };
-
     if basename.is_empty() || basename == "." || basename == ".." {
-        return Err(RpcError::invalid_params(
+        return Err(bad(
             "'artifact_path' must be a valid single-segment staged filename",
         ));
     }
-    let ext = Path::new(&basename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    Ok((basename, ext))
+    Ok((
+        basename.clone(),
+        Path::new(&basename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase()),
+    ))
 }
 
 fn read_confined_artifact_bytes_and_type(
@@ -1602,29 +1425,20 @@ fn read_confined_artifact_bytes_and_type(
     ext: Option<&str>,
     explicit_ct: Option<&str>,
     url_path: &str,
-) -> std::result::Result<(Vec<u8>, String), RpcError> {
+) -> Result<(Vec<u8>, String), RpcError> {
     use std::ffi::CString;
     use std::os::unix::fs::MetadataExt;
-
-    let artifacts_dir = state_dir.join("artifacts");
-    let c_name = CString::new(basename.as_bytes())
-        .map_err(|_| RpcError::invalid_params("invalid artifact basename"))?;
-
-    let dir = crate::anchored_file::open_directory(&artifacts_dir).map_err(|_| {
-        RpcError::invalid_params("staged artifact directory is unavailable or invalid")
-    })?;
-    let dir_meta = dir
+    let bad = RpcError::invalid_params;
+    let c_name = CString::new(basename.as_bytes()).map_err(|_| bad("invalid artifact basename"))?;
+    let dir = crate::anchored_file::open_directory(&state_dir.join("artifacts"))
+        .map_err(|_| bad("staged artifact directory is unavailable or invalid"))?;
+    let dm = dir
         .metadata()
-        .map_err(|_| RpcError::invalid_params("failed to inspect artifacts directory"))?;
-    if !dir_meta.is_dir()
-        || !crate::anchored_file::owned_by_current_user(&dir_meta)
-        || (dir_meta.mode() & 0o077) != 0
+        .map_err(|_| bad("failed to inspect artifacts directory"))?;
+    if !dm.is_dir() || !crate::anchored_file::owned_by_current_user(&dm) || (dm.mode() & 0o077) != 0
     {
-        return Err(RpcError::invalid_params(
-            "refusing to read from non-private artifacts directory",
-        ));
+        return Err(bad("refusing to read from non-private artifacts directory"));
     }
-
     let mut file = crate::anchored_file::open_at(
         &dir,
         &c_name,
@@ -1632,32 +1446,25 @@ fn read_confined_artifact_bytes_and_type(
         0,
     )
     .map_err(|_| {
-        RpcError::invalid_params(
-            "staged artifact not found or disallowed (symlinks/outside paths rejected)",
-        )
+        bad("staged artifact not found or disallowed (symlinks/outside paths rejected)")
     })?;
-    let file_meta = file
+    let fm = file
         .metadata()
-        .map_err(|_| RpcError::invalid_params("failed to inspect staged artifact"))?;
-    if !file_meta.is_file()
-        || !crate::anchored_file::owned_by_current_user(&file_meta)
-        || file_meta.nlink() != 1
-        || (file_meta.mode() & 0o177) != 0
+        .map_err(|_| bad("failed to inspect staged artifact"))?;
+    if !fm.is_file()
+        || !crate::anchored_file::owned_by_current_user(&fm)
+        || fm.nlink() != 1
+        || (fm.mode() & 0o177) != 0
     {
-        return Err(RpcError::invalid_params(
-            "staged artifact failed confinement checks (must be owner-only non-executable regular file with nlink=1 and 0600/0400 mode)",
-        ));
+        return Err(bad("staged artifact failed confinement checks (must be owner-only non-executable regular file with nlink=1 and 0600/0400 mode)"));
     }
-
-    // Read a bounded prefix from the verified FD to determine exact type & limit once.
     let mut buf = Vec::new();
     (&mut file)
         .take(crate::extract::HTML_PREFIX_BYTES as u64)
         .read_to_end(&mut buf)
         .map_err(|e| RpcError::invalid_params(format!("failed reading staged artifact: {e}")))?;
-    let (effective_ct, limit) = resolve_artifact_type_and_limit(&buf, explicit_ct, ext, url_path);
-    let remaining_limit = limit.saturating_sub(buf.len());
-    file.take((remaining_limit as u64).saturating_add(1))
+    let (ct, limit) = resolve_artifact_type_and_limit(&buf, explicit_ct, ext, url_path);
+    file.take((limit.saturating_sub(buf.len()) as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| RpcError::invalid_params(format!("failed reading staged artifact: {e}")))?;
     if buf.len() > limit {
@@ -1665,7 +1472,7 @@ fn read_confined_artifact_bytes_and_type(
             "staged artifact exceeded {limit} byte extraction limit"
         )));
     }
-    Ok((buf, effective_ct))
+    Ok((buf, ct))
 }
 
 #[cfg(test)]
@@ -1673,6 +1480,7 @@ mod tests {
     use super::super::wire_tests::split_pages;
     use super::*;
     use crate::extract::{FindMatch, FindResult};
+    use crate::fetch::BatchItemSuccess;
 
     fn sample_find_batch_item(content: String, expanded: bool) -> BatchItemResult {
         BatchItemResult::Success(Box::new(BatchItemSuccess {

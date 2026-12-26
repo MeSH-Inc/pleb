@@ -4,19 +4,20 @@ use std::process::ExitCode;
 use pleb::arguments::Bounded;
 use pleb::cli::EvidenceAction;
 use pleb::context::{RuntimeConfig, RuntimeContext};
-use pleb::evidence::diff::{diff_evidence, DiffDetails, DiffOutput};
+use pleb::evidence::diff::{diff_evidence, DiffDetails, DiffLimit, DiffOutput};
 use pleb::evidence::ops::{
     capture_public_snapshot_with_unit_limit, delete_evidence,
     import_local_snapshot_with_unit_limit, init_collection, list_evidence, read_evidence_citation,
     verify_evidence, CaptureOutput, CollectionSummary, ListOutput, CAPTURE_PREVIEW_UNIT_LIMIT,
 };
 use pleb::evidence::search::{search_evidence_collection, MatchOutcome};
-use pleb::evidence::{EvidenceError, McpAccess};
+use pleb::evidence::{EvidenceError, McpAccess, OriginKind};
 use pleb::surface::CliRuntimeErrorKind;
-use serde::Serialize;
 
-use crate::cli_output::{eprintln_terminal_line, format_terminal_stdout, println_terminal};
-use crate::{print_json, CliError};
+use crate::cli_output::{
+    emit_output, eprintln_terminal_line, format_terminal_stdout, print_json, println_terminal,
+    CliError,
+};
 
 fn plain_title(title: Option<&str>) -> String {
     let title = title
@@ -45,24 +46,24 @@ impl From<EvidenceError> for CliError {
             }
             return cli;
         }
-        Self {
-            hint: match error {
-                EvidenceError::InvalidCitation(_) => Some("Use cite:<collection>/<snapshot_id>#<locator>[@start..end] (e.g. #doc or #sec:0). Run pleb evidence list <collection> then pleb evidence outline <collection>/<snapshot_id> to copy a valid handle."),
-                EvidenceError::NotFound(_) => Some("Run pleb evidence list <collection> then pleb evidence outline <collection>/<snapshot_id> to find valid locators."),
-                EvidenceError::UnsupportedSchemaVersion { .. } => Some("Upgrade pleb to read evidence written by a newer schema version."),
-                _ => None,
+        let hint = match error {
+            EvidenceError::InvalidCitation(_) => Some("Use cite:<collection>/<snapshot_id>#<locator>[@start..end] (e.g. #doc or #sec:0). Run pleb evidence list <collection> then pleb evidence outline <collection>/<snapshot_id> to copy a valid handle."),
+            EvidenceError::NotFound(_) => Some("Run pleb evidence list <collection> then pleb evidence outline <collection>/<snapshot_id> to find valid locators."),
+            EvidenceError::UnsupportedSchemaVersion { .. } => Some("Upgrade pleb to read evidence written by a newer schema version."),
+            _ => None,
+        };
+        let message = match &error {
+            EvidenceError::NotFound(value) => match value.parse::<pleb::evidence::CitationHandle>()
+            {
+                Ok(handle) => format!(
+                    "{error}. Run pleb evidence outline {}/{} to find valid locators.",
+                    handle.collection, handle.snapshot_id
+                ),
+                Err(_) => error.to_string(),
             },
-            kind: error.kind(),
-            exit_code: error.exit_code() as u8,
-            message: match &error {
-                EvidenceError::NotFound(value) => match value.parse::<pleb::evidence::CitationHandle>() {
-                    Ok(handle) => format!("{error}. Run pleb evidence outline {}/{} to find valid locators.", handle.collection, handle.snapshot_id),
-                    Err(_) => error.to_string(),
-                },
-                _ => error.to_string(),
-            },
-            block_reason: None,
-        }
+            _ => error.to_string(),
+        };
+        Self::with_exit(error.kind(), error.exit_code() as u8, message).with_hint(hint)
     }
 }
 
@@ -94,10 +95,35 @@ pub fn try_run_sync(
     config: &RuntimeConfig,
     json: bool,
 ) -> SyncDispatch<EvidenceAction> {
+    if matches!(
+        action,
+        EvidenceAction::Capture(_) | EvidenceAction::Import(_) | EvidenceAction::Diff(_)
+    ) {
+        return SyncDispatch::Async(Box::new(action));
+    }
     let state_dir = &config.state_dir;
     let op = evidence_op_kind(&action);
-    let res = match action {
-        EvidenceAction::Init(args) => (|| {
+    let res = run_sync_inner(action, state_dir, json);
+    if state_dir.exists() && res.is_ok() {
+        pleb::stats::record_event(
+            state_dir,
+            pleb::stats::StatsEvent::Evidence {
+                surface: pleb::context::CallerSurface::Cli,
+                op,
+                ok: true,
+            },
+        );
+    }
+    SyncDispatch::Done(res)
+}
+
+fn run_sync_inner(
+    action: EvidenceAction,
+    state_dir: &std::path::Path,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    match action {
+        EvidenceAction::Init(args) => {
             let result = init_collection(
                 state_dir,
                 &args.collection,
@@ -105,10 +131,9 @@ pub fn try_run_sync(
                 args.max_snapshots.as_usize(),
                 args.mcp_access,
             )?;
-            emit(json, &result, |result| print_collection(&result.summary))?;
-            Ok(ExitCode::SUCCESS)
-        })(),
-        EvidenceAction::Read(args) => (|| {
+            emit_output(json, false, &result, |r| print_collection(&r.summary))
+        }
+        EvidenceAction::Read(args) => {
             let result = read_evidence_citation(
                 state_dir,
                 &args.citation.parse()?,
@@ -116,7 +141,7 @@ pub fn try_run_sync(
                 args.max_bytes.map(Bounded::as_usize),
                 args.verify_blob,
             )?;
-            emit(json, &result, |result| {
+            emit_output(json, false, &result, |result| {
                 if result.integrity.blob_verified == Some(true) {
                     eprintln_terminal_line(&format!(
                         "Integrity: verified (blob sha256={:.12}..., unit_verified={})",
@@ -125,10 +150,13 @@ pub fn try_run_sync(
                 }
                 println_terminal(&format!("`{}`\n", result.citation));
                 if result.truncated {
-                    if let Some(offset) = result.next_offset {
-                        println!("> Passage truncated. Continue with `--offset {offset}`.\n");
-                    } else {
-                        println!("> Passage truncated. Increase `--max-bytes` to fit the next character.\n");
+                    match result.next_offset {
+                        Some(offset) => {
+                            println!("> Passage truncated. Continue with `--offset {offset}`.\n")
+                        }
+                        None => println!(
+                            "> Passage truncated. Increase `--max-bytes` to fit the next character.\n"
+                        ),
                     }
                 }
                 let rendered =
@@ -137,10 +165,9 @@ pub fn try_run_sync(
                 if !rendered.ends_with('\n') {
                     println!();
                 }
-            })?;
-            Ok(ExitCode::SUCCESS)
-        })(),
-        EvidenceAction::Search(args) => (|| {
+            })
+        }
+        EvidenceAction::Search(args) => {
             let result = search_evidence_collection(
                 state_dir,
                 &args.collection,
@@ -148,40 +175,39 @@ pub fn try_run_sync(
                 args.limit.as_usize(),
                 args.max_bytes.map(Bounded::as_usize),
             )?;
-            emit(json, &result, |result| {
+            emit_output(json, false, &result, |result| {
                 if result.match_outcome == MatchOutcome::NoMatch {
                     println!("No matching passages in `{}`.", result.collection);
                 }
                 for hit in &result.matches {
-                    let citation = &hit.citation;
                     let snippet = hit
                         .snippet_citation
                         .as_ref()
                         .map(|s| format!(" (snippet `{s}`)"))
                         .unwrap_or_default();
+                    let label = if hit.heading.is_empty() {
+                        &hit.locator
+                    } else {
+                        &hit.heading
+                    };
                     println_terminal(&format!(
-                        "- `{citation}`{snippet} ({:.6}) [{} | {}]\n\n  {}\n",
+                        "- `{}`{snippet} ({:.6}) [{} | {label}]\n\n  {}\n",
+                        hit.citation,
                         hit.score,
                         hit.url.as_deref().unwrap_or("local import"),
-                        if hit.heading.is_empty() {
-                            &hit.locator
-                        } else {
-                            &hit.heading
-                        },
                         hit.snippet.replace('\n', "\n  ")
                     ));
                 }
-            })?;
-            Ok(ExitCode::SUCCESS)
-        })(),
-        EvidenceAction::Outline(args) => (|| {
+            })
+        }
+        EvidenceAction::Outline(args) => {
             let result = pleb::evidence::ops::outline_snapshot(
                 state_dir,
                 args.snapshot,
                 args.offset,
                 args.limit.as_usize(),
             )?;
-            emit(json, &result, |r| {
+            emit_output(json, false, &result, |r| {
                 print_units(
                     &r.units,
                     r.offset,
@@ -189,12 +215,11 @@ pub fn try_run_sync(
                     &r.collection,
                     &r.snapshot_id,
                 )
-            })?;
-            Ok(ExitCode::SUCCESS)
-        })(),
-        EvidenceAction::List(args) => (|| {
+            })
+        }
+        EvidenceAction::List(args) => {
             let result = list_evidence(state_dir, args.collection.as_ref())?;
-            emit(json, &result, |result| match result {
+            emit_output(json, false, &result, |result| match result {
                 ListOutput::Collections { collections } => {
                     if collections.is_empty() {
                         println!("No evidence collections.");
@@ -205,17 +230,16 @@ pub fn try_run_sync(
                 }
                 ListOutput::Snapshots { summary, snapshots } => {
                     print_collection(summary);
-                    let stdout_is_tty = std::io::stdout().is_terminal();
+                    let is_tty = std::io::stdout().is_terminal();
                     for snapshot in snapshots {
                         let origin = match snapshot.origin_kind {
-                            pleb::evidence::OriginKind::LocalImport => "local import",
-                            pleb::evidence::OriginKind::PublicHttp => "public HTTP",
+                            OriginKind::LocalImport => "local import",
+                            OriginKind::PublicHttp => "public HTTP",
                         };
                         let raw_title = snapshot
                             .title
                             .as_deref()
-                            .map(|t| format_terminal_stdout(t, stdout_is_tty));
-                        let title = plain_title(raw_title.as_deref());
+                            .map(|t| format_terminal_stdout(t, is_tty));
                         let units = if snapshot.unit_count == 1 {
                             "unit"
                         } else {
@@ -224,38 +248,38 @@ pub fn try_run_sync(
                         let url = snapshot
                             .final_url
                             .as_deref()
-                            .map(|url| format!(" {}", format_terminal_stdout(url, stdout_is_tty)))
+                            .map(|u| format!(" {}", format_terminal_stdout(u, is_tty)))
                             .unwrap_or_default();
                         println!(
-                            "- `{}` · {title} · {} {units} · {origin}{url}",
-                            format_terminal_stdout(&snapshot.citation, stdout_is_tty),
+                            "- `{}` · {} · {} {units} · {origin}{url}",
+                            format_terminal_stdout(&snapshot.citation, is_tty),
+                            plain_title(raw_title.as_deref()),
                             snapshot.unit_count
                         );
                     }
                 }
-            })?;
-            Ok(ExitCode::SUCCESS)
-        })(),
-        EvidenceAction::Verify(args) => (|| {
+            })
+        }
+        EvidenceAction::Verify(args) => {
             let result = verify_evidence(state_dir, args.collection.as_ref())?;
-            emit(json, &result, |result| {
+            emit_output(json, false, &result, |result| {
                 if result.collections.is_empty() {
                     println!("No evidence collections to verify.");
                     return;
                 }
                 for report in &result.collections {
                     let status = if report.ok { "OK" } else { "FAILED" };
+                    let orphans = if report.orphan_files.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {} orphan file(s)", report.orphan_files.len())
+                    };
                     println!(
-                        "{status} `{}` · {} snapshots · {} blobs · {} bytes{}",
+                        "{status} `{}` · {} snapshots · {} blobs · {} bytes{orphans}",
                         report.collection,
                         report.snapshots_checked,
                         report.blobs_verified,
-                        report.total_bytes,
-                        if report.orphan_files.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · {} orphan file(s)", report.orphan_files.len())
-                        }
+                        report.total_bytes
                     );
                     for issue in &report.issues {
                         let target = issue.snapshot_id.as_deref().unwrap_or("manifest");
@@ -271,34 +295,24 @@ pub fn try_run_sync(
             } else {
                 ExitCode::from(8)
             })
-        })(),
-        EvidenceAction::Delete(args) => (|| {
+        }
+        EvidenceAction::Delete(args) => {
             let (collection, target) = args.into_target()?;
             let result = delete_evidence(state_dir, &collection, target)?;
-            emit(json, &result, |result| match &result.deleted_snapshot_id {
-                Some(id) => println!(
-                    "Deleted `{}/{id}`. {} snapshots remain.",
-                    result.collection, result.remaining_snapshots
-                ),
-                None => println!("Deleted collection `{}`.", result.collection),
-            })?;
-            Ok(ExitCode::SUCCESS)
-        })(),
-        async_action @ (EvidenceAction::Capture(_)
-        | EvidenceAction::Import(_)
-        | EvidenceAction::Diff(_)) => return SyncDispatch::Async(Box::new(async_action)),
-    };
-    if state_dir.exists() && res.is_ok() {
-        pleb::stats::record_event(
-            state_dir,
-            pleb::stats::StatsEvent::Evidence {
-                surface: pleb::context::CallerSurface::Cli,
-                op,
-                ok: true,
-            },
-        );
+            emit_output(json, false, &result, |result| {
+                match &result.deleted_snapshot_id {
+                    Some(id) => println!(
+                        "Deleted `{}/{id}`. {} snapshots remain.",
+                        result.collection, result.remaining_snapshots
+                    ),
+                    None => println!("Deleted collection `{}`.", result.collection),
+                }
+            })
+        }
+        EvidenceAction::Capture(_) | EvidenceAction::Import(_) | EvidenceAction::Diff(_) => {
+            unreachable!("async evidence actions dispatched separately")
+        }
     }
-    SyncDispatch::Done(res)
 }
 
 pub async fn run(
@@ -348,9 +362,7 @@ async fn run_async_evidence(
                     "public requests cannot run when an explicit proxy is configured",
                 ));
             }
-            // Public capture uses isolated anonymous HTTP and never contends for
-            // the daemon's Cronet data directory, so allow it even when a daemon
-            // owns `state_dir`.
+            // Public capture uses isolated anonymous HTTP, so allow it even when a daemon runs.
             let context = RuntimeContext::new(RuntimeConfig {
                 use_daemon: true,
                 ..config
@@ -366,7 +378,7 @@ async fn run_async_evidence(
                 CAPTURE_PREVIEW_UNIT_LIMIT,
             )
             .await?;
-            print_capture(json, result)?;
+            print_capture(json, result)
         }
         EvidenceAction::Import(args) => {
             let (collection, options) = args.into_import();
@@ -378,49 +390,27 @@ async fn run_async_evidence(
                 CAPTURE_PREVIEW_UNIT_LIMIT,
             )
             .await?;
-            print_capture(json, result)?;
+            print_capture(json, result)
         }
         EvidenceAction::Diff(args) => {
             let (reextract, max_bytes) = (args.reextract, args.max_bytes.map(Bounded::as_usize));
             let target = args.into_target()?;
             let mixed = target.has_mixed_references();
-            let result = diff_evidence(
-                state_dir,
-                pdf_worker,
-                target,
-                reextract,
-                max_bytes,
-            )
-            .await
-            .map_err(|error| {
-                let invalid = matches!(error, EvidenceError::InvalidInput(_));
-                let mut cli = CliError::from(error);
-                if mixed && invalid {
-                    cli.hint = Some(
-                        "Use two collection/snapshot_id references for alignment or two cite: handles for passage comparison.",
-                    );
-                }
-                cli
-            })?;
-            emit(json, &result, print_diff)?;
+            let result = diff_evidence(state_dir, pdf_worker, target, reextract, max_bytes)
+                .await
+                .map_err(|error| {
+                    let invalid = matches!(error, EvidenceError::InvalidInput(_));
+                    let mut cli = CliError::from(error);
+                    if mixed && invalid {
+                        cli.hint = Some(
+                            "Use two collection/snapshot_id references for alignment or two cite: handles for passage comparison.",
+                        );
+                    }
+                    cli
+                })?;
+            emit_output(json, false, &result, print_diff)
         }
-        EvidenceAction::Init(_)
-        | EvidenceAction::Read(_)
-        | EvidenceAction::Search(_)
-        | EvidenceAction::Outline(_)
-        | EvidenceAction::List(_)
-        | EvidenceAction::Verify(_)
-        | EvidenceAction::Delete(_) => unreachable!("sync evidence actions handled above"),
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn emit<T: Serialize>(json: bool, result: &T, markdown: impl FnOnce(&T)) -> Result<(), CliError> {
-    if json {
-        print_json(result)
-    } else {
-        markdown(result);
-        Ok(())
+        _ => unreachable!("sync evidence actions handled above"),
     }
 }
 
@@ -438,9 +428,9 @@ fn print_collection(summary: &CollectionSummary) {
     );
 }
 
-fn print_capture(json: bool, result: CaptureOutput) -> Result<(), CliError> {
+fn print_capture(json: bool, result: CaptureOutput) -> Result<ExitCode, CliError> {
     if json {
-        return print_json(&result.into_preview());
+        return print_json(&result.into_preview()).map(|()| ExitCode::SUCCESS);
     }
     println!("`{}`\n", result.citation);
     print_units(
@@ -450,7 +440,7 @@ fn print_capture(json: bool, result: CaptureOutput) -> Result<(), CliError> {
         &result.collection,
         &result.snapshot_id,
     );
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_units(
@@ -466,7 +456,7 @@ fn print_units(
         } else {
             unit.heading_path.join(" › ")
         };
-        println_terminal(format!("- `{}` {}", unit.citation, heading).trim_end());
+        println_terminal(format!("- `{}` {heading}", unit.citation).trim_end());
     }
     let next = offset + units.len();
     if next < total {
@@ -478,19 +468,16 @@ fn print_units(
 }
 
 fn print_diff(result: &DiffOutput) {
-    let label = |heading: &str| match heading.trim() {
+    let label = |h: &str| match h.trim() {
         "" => String::new(),
-        title => format!(" ({title})"),
+        t => format!(" ({t})"),
+    };
+    let kind = match result.details {
+        DiffDetails::Snapshot { .. } => "Snapshot alignment",
+        DiffDetails::Passage { .. } => "Passage diff",
     };
     println!(
-        "{}",
-        match result.details {
-            DiffDetails::Snapshot { .. } => "Snapshot alignment",
-            DiffDetails::Passage { .. } => "Passage diff",
-        }
-    );
-    println!(
-        "`{}` → `{}` ({:?})\n",
+        "{kind}\n`{}` → `{}` ({:?})\n",
         result.left_citation, result.right_citation, result.comparison_mode
     );
     println!("- Source bytes changed: {}", result.source_bytes_changed);
@@ -512,12 +499,24 @@ fn print_diff(result: &DiffOutput) {
             line_diff_skipped,
             ..
         } => {
-            print_line_diff(
-                line_diff,
-                *line_diff_truncated,
-                *line_diff_total_bytes,
-                *line_diff_skipped,
-            );
+            print_diff_body(line_diff);
+            if *line_diff_truncated {
+                if let Some(total) = line_diff_total_bytes {
+                    println!(
+                        "\n> Line diff truncated at {} of {total} bytes — pass --max-bytes {total} for more.",
+                        line_diff.len()
+                    );
+                } else if matches!(line_diff_skipped, Some(DiffLimit::EditWork)) {
+                    println!("\n> Comparison work limit (edit_work) reached. Run pleb evidence diff on two smaller citation ranges.");
+                } else {
+                    let reason = match line_diff_skipped {
+                        Some(DiffLimit::Lines) => "comparison line limit",
+                        Some(DiffLimit::OutputBytes) => "shared output byte limit",
+                        _ => "comparison limit",
+                    };
+                    println!("\n> Line diff unavailable due to the {reason}.");
+                }
+            }
         }
         DiffDetails::Snapshot {
             changed_units,
@@ -534,14 +533,16 @@ fn print_diff(result: &DiffOutput) {
                 .recommended_max_bytes
                 .map(|n| format!(" — pass --max-bytes {n}"))
                 .unwrap_or_default();
-            println!("Changed {} / Added {} / Removed {} / Unchanged {unchanged_unit_count} / Truncated {truncated}{advice}", changed_units.len(), added_units.len(), removed_units.len());
+            println!(
+                "Changed {} / Added {} / Removed {} / Unchanged {unchanged_unit_count} / Truncated {truncated}{advice}",
+                changed_units.len(),
+                added_units.len(),
+                removed_units.len()
+            );
             if changed_units.iter().any(|u| {
                 matches!(
                     u.line_diff_skipped,
-                    Some(
-                        pleb::evidence::diff::DiffLimit::Lines
-                            | pleb::evidence::diff::DiffLimit::EditWork
-                    )
+                    Some(DiffLimit::Lines | DiffLimit::EditWork)
                 )
             }) {
                 println!("Comparison limit reached. Compare smaller citation ranges.");
@@ -556,56 +557,23 @@ fn print_diff(result: &DiffOutput) {
                 ));
                 print_diff_body(&unit.line_diff);
             }
-            for unit in added_units {
-                println_terminal(&format!(
-                    "- Added `{}`{}",
-                    unit.citation,
-                    label(&unit.heading)
-                ));
-            }
-            for unit in removed_units {
-                println_terminal(&format!(
-                    "- Removed `{}`{}",
-                    unit.citation,
-                    label(&unit.heading)
-                ));
+            for (verb, units) in [("Added", added_units), ("Removed", removed_units)] {
+                for unit in units {
+                    println_terminal(&format!(
+                        "- {verb} `{}`{}",
+                        unit.citation,
+                        label(&unit.heading)
+                    ));
+                }
             }
             for group in ambiguous_units {
                 println_terminal(&format!("- Ambiguous alignment `{}`", group.alignment_key));
-                for unit in &group.left {
-                    println_terminal(&format!("  - Left `{}`", unit.citation));
-                }
-                for unit in &group.right {
-                    println_terminal(&format!("  - Right `{}`", unit.citation));
+                for (side, units) in [("Left", &group.left), ("Right", &group.right)] {
+                    for unit in units {
+                        println_terminal(&format!("  - {side} `{}`", unit.citation));
+                    }
                 }
             }
-        }
-    }
-}
-
-fn print_line_diff(
-    diff: &str,
-    truncated: bool,
-    total: Option<usize>,
-    skipped: Option<pleb::evidence::diff::DiffLimit>,
-) {
-    print_diff_body(diff);
-    if truncated {
-        let shown = diff.len();
-        if let Some(total) = total {
-            println!("\n> Line diff truncated at {shown} of {total} bytes — pass --max-bytes {total} for more.");
-        } else {
-            use pleb::evidence::diff::DiffLimit;
-            let reason = match skipped {
-                Some(DiffLimit::Lines) => "comparison line limit",
-                Some(DiffLimit::EditWork) => {
-                    println!("\n> Comparison work limit (edit_work) reached. Run pleb evidence diff on two smaller citation ranges.");
-                    return;
-                }
-                Some(DiffLimit::OutputBytes) => "shared output byte limit",
-                None => "comparison limit",
-            };
-            println!("\n> Line diff unavailable due to the {reason}.");
         }
     }
 }

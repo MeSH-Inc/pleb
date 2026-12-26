@@ -28,14 +28,14 @@ use auth_command::{
 };
 use cli_output::{
     batch_jsonl_io_error, batch_jsonl_stdout, bounded_jsonl, build_cdp_status, cut_line,
-    emit_cli_error, eprint_terminal_block, eprintln_terminal_line, failure_line, feed_cue,
-    fetch_stderr_cues, find_result_cue, format_terminal_stderr_line, jsonl_omission_record,
-    markdown_source_cue, pipes_page_text, plain_cli_message, plain_error_message, plain_manifest,
-    preflight_authenticated_context, print_cdp_status, print_daemon_status, print_json,
-    println_terminal, read_bounded_auth_batch_stdin, read_bounded_batch_stdin, read_bounded_stdin,
-    reserve_cut_line, staged_asset_cue, stdout_result, write_batch_jsonl, write_cli_output_file,
-    write_contract_catalog, write_file_atomic, write_terminal_stdout, CliError, ExtractOutput,
-    StatusJson, BATCH_BYTES,
+    emit_cli_error, emit_output, emit_plain_document, eprint_terminal_block,
+    eprintln_terminal_line, failure_line, feed_cue, fetch_stderr_cues, find_result_cue,
+    format_coverage_caps, jsonl_omission_record, markdown_source_cue, pipes_page_text,
+    plain_cli_message, plain_error_message, plain_manifest, preflight_authenticated_context,
+    print_cdp_status, print_daemon_status, print_json, println_terminal, read_bounded_stdin,
+    read_bounded_urls_stdin, reserve_cut_line, staged_asset_cue, stdout_result, write_batch_jsonl,
+    write_cli_output_file, write_contract_catalog, write_encoded_output, write_terminal_stdout,
+    CliError, ExtractOutput, StatusJson, BATCH_BYTES, MAX_BATCH_STDIN_BYTES,
 };
 use skill_setup_command::{
     install_bundled_skill, install_bundled_skill_targets, print_setup_report,
@@ -69,6 +69,17 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+
+struct StatsQueryArgs {
+    since: Option<String>,
+    month: Option<String>,
+    daily: bool,
+    section: Option<pleb::stats::StatsSection>,
+    provider: Option<search::ConcreteProvider>,
+    refresh: bool,
+    failures: bool,
+    limit: Option<usize>,
+}
 
 fn invokes_schema() -> bool {
     if !std::env::args_os().skip(1).any(|arg| arg == "schema") {
@@ -113,8 +124,7 @@ fn main() -> ExitCode {
             if err.use_stderr() {
                 if invokes_schema() || std::env::args_os().any(|a| a == "--json" || a == "--jsonl")
                 {
-                    let cli_err = CliError::invalid_input(err.to_string().trim_end());
-                    emit_cli_error(&cli_err, true);
+                    emit_cli_error(&CliError::invalid_input(err.to_string().trim_end()), true);
                 } else {
                     let _ = err.print();
                 }
@@ -151,11 +161,7 @@ fn main() -> ExitCode {
         pleb::log::init(cli.global.verbose, is_auth_cmd);
     }
     let json_error_mode = cli.global.json
-        || matches!(
-            &cli.command,
-            Command::Fetch { command_line, .. } if command_line.jsonl
-        );
-
+        || matches!(&cli.command, Command::Fetch { command_line, .. } if command_line.jsonl);
     let pipes_page = pipes_page_text(&cli);
     let fail = |err: &CliError| {
         emit_cli_error(err, json_error_mode);
@@ -182,9 +188,7 @@ fn main() -> ExitCode {
     };
     let runtime = match runtime_builder.enable_all().build() {
         Ok(rt) => rt,
-        Err(err) => {
-            return fail(&CliError::runtime(CliRuntimeErrorKind::RuntimeError, err));
-        }
+        Err(err) => return fail(&CliError::runtime(CliRuntimeErrorKind::RuntimeError, err)),
     };
 
     let result = match async_job {
@@ -264,72 +268,96 @@ fn build_runtime_config(command: &Command, global: &GlobalArguments) -> RuntimeC
     config
 }
 
-/// Dispatches purely synchronous CLI commands directly on the main thread without spawning
-/// a Tokio runtime.
-fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
-    use evidence_command::SyncDispatch;
-
-    let config = build_runtime_config(&cli.command, &cli.global);
-    let quiet = cli.global.quiet;
-    let json = cli.global.json;
-    match cli.command {
-        Command::Evidence { action } => match evidence_command::try_run_sync(action, &config, json)
-        {
-            SyncDispatch::Done(res) => MainDispatch::Done(res),
-            SyncDispatch::Async(action) => MainDispatch::Async(
-                Box::new(Cli {
-                    global: cli.global,
-                    command: Command::Evidence { action: *action },
+fn run_skill(action: SkillAction, quiet: bool, json: bool) -> Result<ExitCode, CliError> {
+    match action {
+        SkillAction::Print => emit_output(
+            json,
+            false,
+            &serde_json::json!({
+                "name": "pleb",
+                "version": env!("CARGO_PKG_VERSION"),
+                "content": BUNDLED_SKILL_MD,
+            }),
+            |_| print!("{BUNDLED_SKILL_MD}"),
+        ),
+        SkillAction::Install { dir, force } => {
+            let entries = install_bundled_skill(dir, force)?;
+            emit_output(
+                json,
+                quiet,
+                &serde_json::json!({
+                    "name": "pleb",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "installed": entries,
                 }),
-                Box::new(config),
-            ),
-        },
-        Command::History { action } => {
-            match history_command::try_run_sync(action, &config, quiet, json) {
-                SyncDispatch::Done(res) => MainDispatch::Done(res),
-                SyncDispatch::Async(action) => MainDispatch::Async(
-                    Box::new(Cli {
-                        global: cli.global,
-                        command: Command::History {
-                            action: Some(*action),
-                        },
-                    }),
-                    Box::new(config),
-                ),
-            }
-        }
-        Command::Skill { action } => MainDispatch::Done((|| match action {
-            SkillAction::Print => {
-                if json {
-                    print_json(&serde_json::json!({
-                        "name": "pleb",
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "content": BUNDLED_SKILL_MD,
-                    }))?;
-                } else {
-                    print!("{}", BUNDLED_SKILL_MD);
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-            SkillAction::Install { dir, force } => {
-                let entries = install_bundled_skill(dir, force)?;
-                if json {
-                    print_json(&serde_json::json!({
-                        "name": "pleb",
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "installed": entries,
-                    }))?;
-                } else if !quiet {
+                |_| {
                     for entry in &entries {
                         match entry.status {
                             "up_to_date" => println!("Up to date: {}", entry.path),
                             _ => println!("Installed {}", entry.path),
                         }
                     }
-                }
-                Ok(ExitCode::SUCCESS)
+                },
+            )
+        }
+    }
+}
+
+fn run_hook(action: HookAction) -> Result<ExitCode, CliError> {
+    let (mut stdin, mut stdout, mut stderr) = (
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+        std::io::stderr().lock(),
+    );
+    let code = match action {
+        HookAction::ClaudeWebfetch { mode } => {
+            setup::run_claude_webfetch_hook(mode, &mut stdin, &mut stdout, &mut stderr)
+        }
+        HookAction::ClaudeWebsearch { mode } => {
+            setup::run_claude_websearch_hook(mode, &mut stdin, &mut stdout, &mut stderr)
+        }
+        HookAction::AntigravityWebsearch { mode } => {
+            setup::run_antigravity_websearch_hook(mode, &mut stdin, &mut stdout)
+        }
+    }
+    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::HookError, e))?;
+    Ok(ExitCode::from(code))
+}
+
+fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
+    use evidence_command::SyncDispatch;
+
+    let config = build_runtime_config(&cli.command, &cli.global);
+    let (quiet, json) = (cli.global.quiet, cli.global.json);
+    let async_back = |command: Command, config: RuntimeConfig| {
+        MainDispatch::Async(
+            Box::new(Cli {
+                global: cli.global,
+                command,
+            }),
+            Box::new(config),
+        )
+    };
+    match cli.command {
+        Command::Evidence { action } => match evidence_command::try_run_sync(action, &config, json)
+        {
+            SyncDispatch::Done(res) => MainDispatch::Done(res),
+            SyncDispatch::Async(action) => {
+                async_back(Command::Evidence { action: *action }, config)
             }
-        })()),
+        },
+        Command::History { action } => {
+            match history_command::try_run_sync(action, &config, quiet, json) {
+                SyncDispatch::Done(res) => MainDispatch::Done(res),
+                SyncDispatch::Async(action) => async_back(
+                    Command::History {
+                        action: Some(*action),
+                    },
+                    config,
+                ),
+            }
+        }
+        Command::Skill { action } => MainDispatch::Done(run_skill(action, quiet, json)),
         Command::Setup {
             target,
             scope,
@@ -365,8 +393,8 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
             let mut report = setup::run_setup(&opts)
                 .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SetupError, e))?;
             if !skip_skill && !remove && !dry_run {
-                let targets = resolve_setup_skill_targets(target)?;
-                let installed = install_bundled_skill_targets(targets, force)?;
+                let installed =
+                    install_bundled_skill_targets(resolve_setup_skill_targets(target)?, force)?;
                 report.skills = installed
                     .into_iter()
                     .map(|e| setup::SkillInstallStatus {
@@ -382,68 +410,29 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
                         Err(err) => search::SearchOnboarding::unknown(err),
                     });
             }
-            if json {
-                print_json(&report)?;
-            } else if !quiet {
-                let cef_probe = config.probe_cef_renderer();
-                print_setup_report(&report, &cef_probe);
-            }
-            Ok(ExitCode::SUCCESS)
+            emit_output(json, quiet, &report, |report| {
+                print_setup_report(report, &config.probe_cef_renderer())
+            })
         })()),
-        Command::Hook { action } => MainDispatch::Done((|| match action {
-            HookAction::ClaudeWebfetch { mode } => {
-                let mut stdin = std::io::stdin().lock();
-                let mut stdout = std::io::stdout().lock();
-                let mut stderr = std::io::stderr().lock();
-                let code =
-                    setup::run_claude_webfetch_hook(mode, &mut stdin, &mut stdout, &mut stderr)
-                        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::HookError, e))?;
-                Ok(ExitCode::from(code))
-            }
-            HookAction::ClaudeWebsearch { mode } => {
-                let mut stdin = std::io::stdin().lock();
-                let mut stdout = std::io::stdout().lock();
-                let mut stderr = std::io::stderr().lock();
-                let code =
-                    setup::run_claude_websearch_hook(mode, &mut stdin, &mut stdout, &mut stderr)
-                        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::HookError, e))?;
-                Ok(ExitCode::from(code))
-            }
-            HookAction::AntigravityWebsearch { mode } => {
-                let mut stdin = std::io::stdin().lock();
-                let mut stdout = std::io::stdout().lock();
-                let code = setup::run_antigravity_websearch_hook(mode, &mut stdin, &mut stdout)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::HookError, e))?;
-                Ok(ExitCode::from(code))
-            }
-        })()),
+        Command::Hook { action } => MainDispatch::Done(run_hook(action)),
         Command::Auth {
             action: action @ (AuthAction::Setup { .. } | AuthAction::Budget { .. }),
-        } => MainDispatch::Async(
-            Box::new(Cli {
-                global: cli.global,
-                command: Command::Auth { action },
-            }),
-            Box::new(config),
-        ),
+        } => async_back(Command::Auth { action }, config),
         Command::Auth { action } => MainDispatch::Done(run_sync_auth(action, &config, quiet, json)),
         Command::Extract {
             command_line,
             arguments,
         } => match prepare_extract(config, command_line, arguments, quiet, json, pipes_page) {
-            Ok(prepared) => {
-                if let Some(offline_res) = fetch::try_extract_prepared_offline_bytes_sync(
-                    &prepared.raw_bytes,
-                    &prepared.parsed_url,
-                    &prepared.prepared,
-                    &prepared.plan.options,
-                    prepared.plan.resource_manifest,
-                ) {
-                    MainDispatch::Done(finish_extract(&prepared, offline_res))
-                } else {
-                    MainDispatch::PdfExtract(Box::new(prepared))
-                }
-            }
+            Ok(prepared) => match fetch::try_extract_prepared_offline_bytes_sync(
+                &prepared.raw_bytes,
+                &prepared.parsed_url,
+                &prepared.prepared,
+                &prepared.plan.options,
+                prepared.plan.resource_manifest,
+            ) {
+                Some(offline_res) => MainDispatch::Done(finish_extract(&prepared, offline_res)),
+                None => MainDispatch::PdfExtract(Box::new(prepared)),
+            },
             Err(err) => MainDispatch::Done(Err(err)),
         },
         Command::Stats {
@@ -458,27 +447,22 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
             limit,
         } => {
             if refresh && action.is_none() {
-                MainDispatch::Async(
-                    Box::new(Cli {
-                        global: cli.global,
-                        command: Command::Stats {
-                            action,
-                            since,
-                            month,
-                            daily,
-                            section,
-                            provider,
-                            refresh,
-                            failures,
-                            limit,
-                        },
-                    }),
-                    Box::new(config),
+                async_back(
+                    Command::Stats {
+                        action,
+                        since,
+                        month,
+                        daily,
+                        section,
+                        provider,
+                        refresh,
+                        failures,
+                        limit,
+                    },
+                    config,
                 )
             } else {
-                MainDispatch::Done(run_sync_stats(
-                    &config.state_dir,
-                    action,
+                let args = StatsQueryArgs {
                     since,
                     month,
                     daily,
@@ -487,24 +471,16 @@ fn try_run_sync(cli: Cli, pipes_page: bool) -> MainDispatch {
                     refresh,
                     failures,
                     limit,
-                    quiet,
-                    json,
-                ))
+                };
+                MainDispatch::Done(run_sync_stats(&config.state_dir, action, args, quiet, json))
             }
         }
-        other => MainDispatch::Async(
-            Box::new(Cli {
-                global: cli.global,
-                command: other,
-            }),
-            Box::new(config),
-        ),
+        other => async_back(other, config),
     }
 }
 
 async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCode, CliError> {
     let GlobalArguments { quiet, json, .. } = cli.global;
-
     match cli.command {
         Command::Schema { .. } => unreachable!("schema is dispatched before runtime startup"),
         Command::Evidence { action } => evidence_command::run(action, config, json).await,
@@ -512,211 +488,11 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
             action: Some(action),
         } => history_command::run_async(action, config, quiet, json).await,
         Command::History { action: None } => unreachable!("bare history dispatches sync"),
-        Command::Daemon { action } => match action {
-            DaemonAction::Run { .. } => {
-                // Narrow process creation mask before binding daemon.sock so the
-                // socket inode is created strictly 0o600/0o700 without a race window.
-                unsafe {
-                    libc::umask(0o077);
-                }
-                daemon::run_daemon(config.state_dir, config.daemon_idle_timeout, config.verbose)
-                    .await
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::DaemonError, e))?;
-                Ok(ExitCode::SUCCESS)
-            }
-            DaemonAction::Status => {
-                let status = daemon_status_json(&config.state_dir).await;
-                if json {
-                    print_json(&status)?;
-                } else {
-                    print_daemon_status(&status);
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-            DaemonAction::Stop => {
-                let stopped = daemon::daemon_stop(&config.state_dir)
-                    .await
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::DaemonError, e))?;
-                if json {
-                    println!("{}", serde_json::json!({ "stopped": stopped }));
-                } else if !quiet {
-                    if stopped {
-                        println!("Stopped transport daemon");
-                    } else {
-                        println!("Transport daemon not running");
-                    }
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-        },
-        Command::Session { action } => match action {
-            SessionAction::Clear { include_history } => {
-                daemon::daemon_stop(&config.state_dir)
-                    .await
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SessionError, e))?;
-                let (history_cleared, history_preserved) =
-                    pleb::context::clear_session_state(&config.state_dir, include_history)
-                        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SessionError, e))?;
-                if json {
-                    let mut payload = serde_json::json!({
-                        "cleared": true,
-                        "state_dir": config.state_dir.display().to_string(),
-                    });
-                    if history_cleared {
-                        payload["history_cleared"] = serde_json::json!(true);
-                    }
-                    if history_preserved {
-                        payload["history_preserved"] = serde_json::json!(true);
-                    }
-                    println!("{payload}");
-                } else if !quiet {
-                    eprintln!("Cleared session state at {}", config.state_dir.display());
-                    if history_cleared {
-                        eprintln!("Cleared opt-in history segments.");
-                    } else if history_preserved {
-                        eprintln!("Preserved opt-in history (pass `--include-history` or run `pleb history clear` to wipe).");
-                    }
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-        },
-        Command::Status { .. } => {
-            let daemon_json = daemon_status_json(&config.state_dir).await;
-            let status_probe = probe_runtime_status(&config)
-                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::StatusError, e))?;
-            let probe = status_probe.cef_probe;
-            let renderer_json = probe.to_status();
-            let search_providers = status_probe.search_providers;
-            let search_onboarding = status_probe.search_onboarding;
-            let agent_identity = status_probe.agent_identity;
-            let cdp_renderer = build_cdp_status(&config, status_probe.cdp_access);
-            let page_cache = status_probe.page_cache;
-            let skills = probe_installed_skills();
-            let evidence_collections = status_probe.evidence_collections;
-
-            if json {
-                let payload = StatusJson {
-                    version: env!("CARGO_PKG_VERSION"),
-                    build_id: pleb::daemon::BUILD_ID,
-                    cronet_enabled: cfg!(feature = "cronet"),
-                    cef_renderer: renderer_json,
-                    cdp_renderer,
-                    daemon: daemon_json,
-                    state_dir: config.state_dir.display().to_string(),
-                    page_cache,
-                    search_providers,
-                    search_onboarding,
-                    agent_identity,
-                    evidence_collections,
-                    skills,
-                };
-                print_json(&payload)?;
-            } else {
-                println!(
-                    "pleb {} (build {})",
-                    env!("CARGO_PKG_VERSION"),
-                    pleb::daemon::BUILD_ID
-                );
-                println!(
-                    "Cronet: {}",
-                    if cfg!(feature = "cronet") {
-                        "enabled"
-                    } else {
-                        "disabled (http1 fallback — build with --features cronet for Chrome TLS/HTTP2/QUIC)"
-                    }
-                );
-                match probe {
-                    RendererProbe::Ready(path) => println!(
-                        "CEF renderer: installed ({}, protocol {}, sandbox {} unverified until launch)",
-                        path.display(),
-                        cef::EXPECTED_PROTOCOL,
-                        cef::EXPECTED_SANDBOX_CAPABILITY
-                    ),
-                    RendererProbe::ProtocolMismatch {
-                        path,
-                        found,
-                        expected,
-                    } => println!(
-                        "CEF renderer: protocol mismatch at {} (found {}, expected {}; rebuild with: {})",
-                        path.display(),
-                        found.as_deref().unwrap_or("none"),
-                        expected,
-                        cef::rebuild_command_hint()
-                    ),
-                    RendererProbe::NotInstalled => println!("CEF renderer: not installed"),
-                }
-                print_cdp_status(&cdp_renderer);
-                print_daemon_status(&daemon_json);
-                let pdf_sandbox = pleb::extract::pdf::probe_pdf_worker_sandbox_status();
-                println!(
-                    "PDF sandbox: {} ({})",
-                    pdf_sandbox.posture.as_str(),
-                    pdf_sandbox.detail
-                );
-                println!("State dir: {}", config.state_dir.display());
-                println!(
-                    "Page cache: {} entries ({} bytes)",
-                    page_cache.entries, page_cache.bytes
-                );
-                println!(
-                    "Agent identity: {}",
-                    format_agent_identity_summary(&agent_identity)
-                );
-                let configured: Vec<&str> = search_providers
-                    .iter()
-                    .filter(|(_, st)| st.configured)
-                    .map(|(name, _)| name.as_str())
-                    .collect();
-                println!(
-                    "Search providers: {}",
-                    if configured.is_empty() {
-                        "none configured (duckduckgo fallback)".to_string()
-                    } else if let Some(cov) = &search_onboarding.coverage {
-                        let mut caps = Vec::new();
-                        if cov.exact {
-                            caps.push("exact");
-                        }
-                        if cov.semantic {
-                            caps.push("semantic");
-                        }
-                        if cov.unmetered {
-                            caps.push("unmetered");
-                        }
-                        if caps.is_empty() {
-                            configured.join(", ")
-                        } else {
-                            format!("{} ({})", configured.join(", "), caps.join(" + "))
-                        }
-                    } else {
-                        configured.join(", ")
-                    }
-                );
-                if !evidence_collections.is_empty() {
-                    let formatted: Vec<String> = evidence_collections
-                        .iter()
-                        .map(|entry| {
-                            format!("{} ({})", entry.collection, entry.mcp_access.as_str())
-                        })
-                        .collect();
-                    println!("Evidence collections (MCP): {}", formatted.join(", "));
-                }
-                if !skills.is_empty() {
-                    let stale = skills.iter().filter(|s| s.status == "stale").count();
-                    let modified = skills.iter().filter(|s| s.status == "modified").count();
-                    if stale == 0 && modified == 0 {
-                        println!("Skills: {} installed (all up to date)", skills.len());
-                    } else {
-                        println!(
-                            "Skills: {} installed ({} stale, {} modified — run `pleb skill install` or `pleb skill install --force`)",
-                            skills.len(),
-                            stale,
-                            modified
-                        );
-                    }
-                }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        Command::Daemon { action } => run_daemon(action, config, quiet, json).await,
+        Command::Session {
+            action: SessionAction::Clear { include_history },
+        } => run_session_clear(config, include_history, quiet, json).await,
+        Command::Status { .. } => run_status(config, json).await,
         Command::Doctor { live, .. } => doctor_command::run_doctor(config, live, quiet, json).await,
         Command::Skill { .. } | Command::Setup { .. } | Command::Hook { .. } => {
             unreachable!("sync commands are dispatched before runtime startup")
@@ -735,9 +511,17 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
             if action.is_some() || !refresh {
                 unreachable!("non-refresh stats commands are dispatched before runtime startup")
             }
-            let query = build_stats_query(since, month, daily, section, provider, failures, limit)?;
-            let ctx = RuntimeContext::new(config)
-                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?;
+            let query = build_stats_query(StatsQueryArgs {
+                since,
+                month,
+                daily,
+                section,
+                provider,
+                refresh,
+                failures,
+                limit,
+            })?;
+            let ctx = new_context(config)?;
             search::refresh_stale_budgets(&ctx, &search::UsageEndpoints::default(), true).await;
             emit_stats_query(&ctx.config.state_dir, &query, json)
         }
@@ -747,11 +531,7 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                     "--public-only cannot be combined with --proxy",
                 ));
             }
-            let ctx = Arc::new(
-                RuntimeContext::new(config)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?,
-            );
-            pleb::mcp::serve_stdio(ctx)
+            pleb::mcp::serve_stdio(Arc::new(new_context(config)?))
                 .await
                 .map_err(|e| CliError::runtime(CliRuntimeErrorKind::McpError, e))?;
             Ok(ExitCode::SUCCESS)
@@ -760,958 +540,11 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
             command_line,
             arguments,
             ..
-        } => {
-            let FetchCommandLine {
-                urls,
-                referer,
-                raw,
-                expect_content_type,
-                stage,
-                output,
-                concurrency,
-                max_entries,
-                jsonl,
-                storage,
-                output_dir,
-                save_evidence,
-            } = *command_line;
-            let validation = ValidationContext::new(&config);
-            let FetchPlan {
-                options: mut opts,
-                metadata_only,
-                passive_attach: no_navigate,
-            } = arguments
-                .validate(&validation)
-                .map_err(|error| CliError::invalid_argument(error, Surface::CliFetch))?;
-            opts.extract.raw_available = true;
-            opts.extract.max_entries = max_entries.map(|n| n.as_usize());
-            opts.referer = referer;
-            let respect_robots = opts.respect_robots;
-            let render = opts.render;
-            let auth_source = storage.jar_source().map_err(CliError::invalid_input)?;
-            let is_authenticated = auth_source.is_some();
-            if output_dir.is_some() && !is_authenticated {
-                return Err(CliError::invalid_input(
-                    "--output-dir can only be used with --storage-state or --cookie-header",
-                ));
-            }
-            if metadata_only && !(json || jsonl || opts.resources == ResourcePolicy::Manifest) {
-                return Err(CliError::invalid_input(
-                    "--metadata-only requires --json, --jsonl or --resources manifest",
-                ));
-            }
-            if !no_navigate && urls.is_empty() {
-                return Err(CliError::invalid_input(
-                    "a target URL (or '-' for stdin) is required unless --no-navigate is set",
-                ));
-            }
-            let is_stdin = !no_navigate && urls.len() == 1 && urls[0] == "-";
-            if !no_navigate && urls.len() > 1 && urls.iter().any(|u| u == "-") {
-                return Err(CliError::invalid_input(
-                    "stdin '-' cannot be mixed with positional URLs",
-                ));
-            }
-            let batch_mode = !no_navigate && (is_stdin || urls.len() > 1);
-            if opts.expected_sha256.is_some() && batch_mode {
-                return Err(CliError::invalid_input(
-                    "--expect-sha256 cannot be combined with batch mode",
-                ));
-            }
-            if is_stdin
-                && auth_source
-                    .as_ref()
-                    .is_some_and(|(src, _)| src.reads_stdin())
-            {
-                return Err(CliError::invalid_input(
-                    "--storage-state - / --cookie-header - cannot be combined with reading URLs from stdin ('-')",
-                ));
-            }
-            let mut expected_attach_origin: Option<String> = None;
-            if no_navigate {
-                if urls.len() > 1 {
-                    return Err(CliError::invalid_input(
-                        "--no-navigate accepts at most one optional expected-origin URL",
-                    ));
-                }
-                if let Some(raw_expected) = urls.first() {
-                    if raw_expected == "-" {
-                        return Err(CliError::invalid_input(
-                            "--no-navigate cannot be combined with stdin '-' batch mode",
-                        ));
-                    }
-                    let parsed =
-                        fetch::parse_http_url(raw_expected).map_err(CliError::from_fetch)?;
-                    expected_attach_origin = Some(parsed.to_string());
-                }
-            }
-            if stage && batch_mode {
-                return Err(CliError::invalid_input(
-                    "--stage cannot be combined with batch mode",
-                ));
-            }
-            if save_evidence.is_some() {
-                if batch_mode {
-                    return Err(CliError::invalid_input(
-                        "--save-evidence cannot be combined with batch mode",
-                    ));
-                }
-                if matches!(render, RenderMode::Cef | RenderMode::Cdp) {
-                    return Err(CliError::invalid_input(
-                        "--save-evidence requires anonymous HTTP capture (cannot use --render cef or --render cdp)",
-                    ));
-                }
-                if opts.source == pleb::policy::SourceMode::Literal {
-                    return Err(CliError::invalid_input(
-                        "--save-evidence requires default source acquisition (cannot use --source literal)",
-                    ));
-                }
-                if !opts.stage_resources.is_empty() {
-                    return Err(CliError::invalid_input(
-                        "--save-evidence cannot be combined with --stage-resource",
-                    ));
-                }
-                if opts.referer.is_some() {
-                    return Err(CliError::invalid_input(
-                        "--save-evidence requires anonymous public capture (cannot use --referer)",
-                    ));
-                }
-                if opts.wait_for_selector.is_some() {
-                    return Err(CliError::invalid_input(
-                        "--save-evidence cannot be combined with --wait-for-selector",
-                    ));
-                }
-                if config.proxy.is_active() {
-                    return Err(CliError::invalid_input(
-                        "--save-evidence requires direct public egress (cannot use --proxy)",
-                    ));
-                }
-            }
-            let checked_download =
-                raw && (json || opts.expected_sha256.is_some() || expect_content_type.is_some());
-            if raw && batch_mode {
-                return Err(CliError::invalid_input(
-                    "--raw cannot be combined with batch mode",
-                ));
-            }
-            if checked_download && output.is_none() {
-                return Err(CliError::invalid_input(
-                    "--raw with --json or download checks requires --output <path>",
-                ));
-            }
-            if batch_mode && output.is_some() {
-                return Err(CliError::invalid_input(
-                    "--output cannot be combined with batch mode",
-                ));
-            }
-            if raw && output.is_none() && std::io::stdout().is_terminal() {
-                return Err(CliError::invalid_input(
-                    "refusing to write raw bytes to a terminal; pass --output <path> or redirect stdout",
-                ));
-            }
-
-            if is_authenticated {
-                if let Some(conflict) = opts.authenticated_render_conflict() {
-                    return Err(CliError::invalid_input(conflict));
-                }
-                if render == RenderMode::Cdp && (raw || stage) {
-                    return Err(CliError::invalid_input(
-                        "--storage-state / --cookie-header cannot combine --render cdp with --raw or --stage",
-                    ));
-                }
-                if render == RenderMode::Cdp {
-                    let effective_cdp = config.resolve_cdp_url().ok_or_else(|| {
-                        CliError::invalid_input(
-                            "authenticated --render cdp requires --cdp-url or PLEB_CDP_URL pointing to a /devtools/browser endpoint",
-                        )
-                    })?;
-                    pleb::transport::cdp::validate_browser_cdp_url(&effective_cdp)
-                        .map_err(|e| CliError::invalid_input(e.to_string()))?;
-                }
-                let writes_staged = stage
-                    || !opts.stage_resources.is_empty()
-                    || matches!(
-                        opts.resources,
-                        ResourcePolicy::Diagrams | ResourcePolicy::All
-                    );
-                if writes_staged && output_dir.is_none() {
-                    return Err(CliError::invalid_input(
-                        "authenticated staging (--stage, --stage-resources, --resources diagrams|all) requires an explicit private --output-dir <DIR>",
-                    ));
-                }
-            }
-
-            if render == RenderMode::Cdp && config.proxy.is_active() {
-                return Err(CliError::from_fetch(FetchError::cdp_proxy_bypass()));
-            }
-
-            let stream_stdin = is_stdin && jsonl && !is_authenticated;
-            let target_urls = if is_stdin && !stream_stdin {
-                if is_authenticated {
-                    read_bounded_auth_batch_stdin()?
-                } else {
-                    read_bounded_batch_stdin()?
-                }
-            } else {
-                urls
-            };
-
-            let ctx = if let Some((jar_source, cd_host)) = auth_source {
-                preflight_authenticated_context(
-                    config,
-                    &jar_source,
-                    &cd_host,
-                    &target_urls,
-                    render == RenderMode::Cdp,
-                    output_dir,
-                )?
-            } else {
-                RuntimeContext::new(config)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?
-            };
-
-            if stage {
-                let url = &target_urls[0];
-                let res =
-                    fetch::fetch_staged_asset(&ctx, url, opts.referer.as_deref(), respect_robots)
-                        .await
-                        .map_err(|err| {
-                            CliError::from_fetch_with_auth(err, ctx.is_authenticated())
-                        })?;
-                if json {
-                    print_json(&res)?;
-                } else {
-                    if !quiet {
-                        eprintln_terminal_line(&staged_asset_cue(&res, ctx.is_authenticated()));
-                    }
-                    println_terminal(&res.staged_path);
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
-
-            if raw {
-                let url = &target_urls[0];
-                let checks = checked_download.then_some(fetch::DownloadChecks {
-                    expected_sha256: opts.expected_sha256.as_deref(),
-                    expected_content_type: expect_content_type.as_deref(),
-                });
-                let res = fetch::fetch_raw_with_checks(&ctx, url, respect_robots, checks)
-                    .await
-                    .map_err(|err| CliError::from_fetch_with_auth(err, ctx.is_authenticated()))?;
-
-                if !quiet && !json {
-                    eprintln!(
-                        "Status: {} | Time: {}ms | Bytes: {}",
-                        res.status_code,
-                        res.timing_ms,
-                        res.bytes.len()
-                    );
-                }
-                if let Some(ref path) = output {
-                    write_cli_output_file(
-                        path,
-                        &res.bytes,
-                        checked_download || ctx.is_authenticated(),
-                    )?;
-                    if json {
-                        print_json(&serde_json::json!({
-                            "url": res.url,
-                            "final_url": res.final_url,
-                            "status_code": res.status_code,
-                            "content_type": res.content_type,
-                            "byte_count": res.bytes.len(),
-                            "acquired_sha256": res.acquired_sha256,
-                        }))?;
-                    }
-                } else {
-                    stdout_result(std::io::stdout().write_all(&res.bytes))?;
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
-
-            let manifest_offset = if metadata_only && !json && !jsonl {
-                std::mem::take(&mut opts.extract.offset)
-            } else {
-                0
-            };
-            if !batch_mode {
-                // Raw responses returned above. Continuations use the same page size.
-                let default_page = !json
-                    && !jsonl
-                    && output.is_none()
-                    && !metadata_only
-                    && opts.extract.scope != pleb::extract::ExtractionScope::Full
-                    && opts.extract.max_bytes.is_none()
-                    && opts.extract.focus.is_none()
-                    && opts.extract.find.is_none()
-                    && opts.extract.sections.is_empty()
-                    && !opts.extract.outline
-                    && !stdout_is_saved_or_piped();
-                if default_page {
-                    opts.extract.max_bytes = Some(BATCH_BYTES);
-                }
-                let pipes_page = pipes_page && !metadata_only;
-                if pipes_page {
-                    reserve_cut_line(&mut opts.extract);
-                }
-                let (display_url, target) = if no_navigate {
-                    (
-                        expected_attach_origin
-                            .clone()
-                            .unwrap_or_else(|| "attached-cdp-page".to_string()),
-                        fetch::FetchTarget::AttachCdp {
-                            expected_origin: expected_attach_origin,
-                        },
-                    )
-                } else {
-                    let u = target_urls[0].clone();
-                    (u.clone(), fetch::FetchTarget::Navigate(u))
-                };
-                let mut res = if let Some(ref collection) = save_evidence {
-                    let capture_start = std::time::Instant::now();
-                    let hist_ticket = if opts.suppress_history {
-                        pleb::history::HistoryTicket::DISABLED
-                    } else {
-                        ctx.capture_history_ticket_async().await
-                    };
-                    let (receipt, acquired, canonical_projected) =
-                        pleb::evidence::ops::capture_public_snapshot_with_acquired(
-                            &ctx,
-                            collection,
-                            &display_url,
-                            opts.expected_sha256.clone(),
-                        )
-                        .await
-                        .map_err(CliError::from)?;
-                    let raw_len = acquired.raw_bytes.len() as u64;
-                    let acq_final_url = acquired.final_url.clone();
-                    let acq_sha = acquired.acquired_sha256.clone();
-                    let ev_link = pleb::history::EvidenceLinkReceipt {
-                        collection: receipt.collection.to_string(),
-                        snapshot_id: receipt.snapshot_id.to_string(),
-                        citation: receipt.citation.clone(),
-                    };
-                    let projected_res = fetch::project_acquired_to_fetch_output(
-                        &ctx,
-                        acquired,
-                        Some(canonical_projected),
-                        &opts.extract,
-                        capture_start,
-                    )
-                    .await;
-                    match projected_res {
-                        Ok(mut projected) => {
-                            projected.evidence = Some(fetch::SavedEvidenceReceipt {
-                                collection: receipt.collection.to_string(),
-                                snapshot_id: receipt.snapshot_id.to_string(),
-                                citation: receipt.citation,
-                            });
-                            fetch::record_save_evidence_fetch_history(
-                                &ctx,
-                                fetch::SaveEvidenceHistoryInput {
-                                    out: Some(&projected),
-                                    raw_bytes: raw_len,
-                                    request_url: &display_url,
-                                    final_url: Some(&acq_final_url),
-                                    acquired_sha256: Some(&acq_sha),
-                                    evidence: ev_link,
-                                    error_kind: None,
-                                    timing_ms: projected.timing_ms,
-                                    options: &opts,
-                                    history_ticket: hist_ticket,
-                                },
-                            )
-                            .await;
-                            projected
-                        }
-                        Err(err) => {
-                            let kind = err.kind().to_string();
-                            fetch::record_save_evidence_fetch_history(
-                                &ctx,
-                                fetch::SaveEvidenceHistoryInput {
-                                    out: None,
-                                    raw_bytes: raw_len,
-                                    request_url: &display_url,
-                                    final_url: Some(&acq_final_url),
-                                    acquired_sha256: Some(&acq_sha),
-                                    evidence: ev_link,
-                                    error_kind: Some(kind),
-                                    timing_ms: capture_start.elapsed().as_millis() as u64,
-                                    options: &opts,
-                                    history_ticket: hist_ticket,
-                                },
-                            )
-                            .await;
-                            return Err(CliError::from_fetch_with_auth(
-                                err,
-                                ctx.is_authenticated(),
-                            ));
-                        }
-                    }
-                } else {
-                    fetch::fetch_target(&ctx, target, &opts)
-                        .await
-                        .map_err(|err| {
-                            CliError::from_fetch_with_auth(err, ctx.is_authenticated())
-                        })?
-                };
-
-                if jsonl {
-                    let item = BatchItemResult::from_result(&display_url, Ok(res), metadata_only);
-                    if let Some(ref path) = output {
-                        let encoded = serde_json::to_string(&item).map_err(|e| {
-                            CliError::runtime(CliRuntimeErrorKind::SerializationError, e)
-                        })?;
-                        write_cli_output_file(
-                            path,
-                            format!("{encoded}\n").as_bytes(),
-                            ctx.is_authenticated(),
-                        )?;
-                    } else {
-                        return match batch_jsonl_stdout()
-                            .and_then(|mut stdout| write_batch_jsonl(&mut stdout, &item))
-                        {
-                            Ok(()) => Ok(ExitCode::SUCCESS),
-                            Err(error) => batch_jsonl_io_error(error),
-                        };
-                    }
-                } else if json {
-                    let encoded = if metadata_only {
-                        serde_json::to_string(&FetchMetadataOutput::from(&res))
-                    } else {
-                        serde_json::to_string(&res)
-                    }
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
-
-                    if let Some(ref path) = output {
-                        write_cli_output_file(
-                            path,
-                            format!("{encoded}\n").as_bytes(),
-                            ctx.is_authenticated(),
-                        )?;
-                    } else {
-                        println!("{}", encoded);
-                    }
-                } else {
-                    if metadata_only {
-                        (res.content, res.truncated, res.next_offset) = plain_manifest(
-                            &mut res.title,
-                            res.content_type.as_deref(),
-                            &res.resources,
-                            opts.extract.scope,
-                            manifest_offset,
-                            opts.extract.max_bytes,
-                        );
-                        res.content_bytes = res.content.len();
-                        res.feed_ends = None;
-                    }
-                    if !quiet {
-                        let stderr_is_tty = std::io::stderr().is_terminal();
-                        let mut block = String::new();
-                        let mut push_line = |line: &str| {
-                            block.push_str(&format_terminal_stderr_line(line, stderr_is_tty));
-                            block.push('\n');
-                        };
-                        for cue in
-                            fetch_stderr_cues(&res, &opts, ctx.is_authenticated(), metadata_only)
-                        {
-                            push_line(&cue);
-                        }
-                        if let Some(warning) = &res.warning {
-                            push_line(&format!("Warning: {warning}"));
-                        }
-                        if metadata_only {
-                            push_line(&format!(
-                                "Bytes: {} | Truncated: {}",
-                                res.content_bytes, res.truncated
-                            ));
-                        }
-                        if let Some(next_offset) = res.next_offset {
-                            push_line(&format!("Next-Offset: {next_offset}"));
-                            if default_page {
-                                push_line(&format!(
-                                    "32 KiB limit. Continue with --offset {next_offset}, select --section or --focus, or pass --max-bytes <N> or --scope full."
-                                ));
-                            }
-                        }
-                        if let Some(ev) = &res.evidence {
-                            push_line(&format!("Evidence: {}", ev.citation));
-                        }
-                        if res.cached {
-                            push_line(&format!(
-                                "Status: {} | Strategy: {} | Cached: true | Time: {}ms",
-                                res.status_code, res.strategy, res.timing_ms
-                            ));
-                        } else {
-                            push_line(&format!(
-                                "Status: {} | Strategy: {} | Time: {}ms",
-                                res.status_code, res.strategy, res.timing_ms
-                            ));
-                        }
-                        block.push('\n');
-                        eprint!("{block}");
-                    }
-                    if let Some(ref path) = output {
-                        write_cli_output_file(
-                            path,
-                            res.content.as_bytes(),
-                            ctx.is_authenticated(),
-                        )?;
-                    } else {
-                        if pipes_page {
-                            if let Some(line) = cut_line(
-                                &opts.extract,
-                                res.content_bytes,
-                                res.slice_origin,
-                                res.next_offset,
-                            ) {
-                                write_terminal_stdout(&line);
-                            }
-                        }
-                        write_terminal_stdout(&res.content);
-                    }
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
-
-            let concurrency = concurrency.as_usize();
-            let default_budget = opts.extract.max_bytes.is_none()
-                && opts.extract.scope != pleb::extract::ExtractionScope::Full
-                && (jsonl || !(json || stdout_is_saved_or_piped()));
-            let mut count = Some(target_urls.len());
-            let mut stdin_requests = None;
-            if stream_stdin {
-                let mut streaming = opts.clone();
-                if default_budget {
-                    streaming.extract.max_bytes = Some(BATCH_BYTES / 4 - 512);
-                }
-                let source = fetch::batch_stdin_requests(streaming, metadata_only)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
-                let (source, size) = if default_budget {
-                    match source.preview_stdin().await {
-                        Ok(result) => result,
-                        Err(e) => return batch_jsonl_io_error(e),
-                    }
-                } else {
-                    (source, None)
-                };
-                stdin_requests = Some(source);
-                count = size;
-            }
-            let capped = default_budget
-                && (count.is_none_or(|n| n > 1)
-                    || (!jsonl
-                        && !metadata_only
-                        && opts.extract.focus.is_none()
-                        && opts.extract.find.is_none()
-                        && opts.extract.sections.is_empty()
-                        && !opts.extract.outline));
-            let share = BATCH_BYTES / count.unwrap_or(4).max(1);
-            if capped {
-                opts.extract.max_bytes =
-                    Some(share.saturating_sub(if jsonl { 512 } else { 160 }).max(1));
-            }
-            if let Some(fetch::BatchRequestSource::List(items)) = &mut stdin_requests {
-                for item in items.as_mut_slice() {
-                    item.fetch.extract.max_bytes = opts.extract.max_bytes;
-                }
-            }
-            let (format, scope) = (opts.extract.format, opts.extract.scope);
-            let source = opts.source;
-            let entry_limit = opts.extract.max_entries;
-            let manifest_limit = opts.extract.max_bytes;
-            let batch_opts = BatchFetchOptions {
-                fetch: opts,
-                concurrency,
-                metadata_only,
-            };
-            let batch_is_authenticated = ctx.is_authenticated();
-            let ctx = Arc::new(ctx);
-            if jsonl {
-                let mut stdout = match batch_jsonl_stdout() {
-                    Ok(stdout) => stdout,
-                    Err(error) => return batch_jsonl_io_error(error),
-                };
-                let mut remaining = BATCH_BYTES;
-                let mut emitted = 0usize;
-                let mut warned_budget = false;
-                let completed = |index, item: &BatchItemResult, outstanding: usize| {
-                    if !capped {
-                        return write_batch_jsonl(&mut stdout, item);
-                    }
-                    // Reserve a worst-case compact record for queued and in-flight
-                    // requests, and at least the first 128 arrivals on open pipes.
-                    const FRAME: usize = 64;
-                    let record = if remaining > 0 {
-                        let limit = if count.is_none() {
-                            let reserve = outstanding
-                                .max(127usize.saturating_sub(emitted))
-                                .min(remaining.saturating_sub(FRAME) / FRAME);
-                            let spare = remaining.saturating_sub((reserve + 1) * FRAME);
-                            FRAME + spare / (outstanding + 1).max(4)
-                        } else {
-                            share.max(FRAME)
-                        };
-                        bounded_jsonl(
-                            index,
-                            item,
-                            limit.min(remaining),
-                            format == OutputFormat::Markdown,
-                        )?
-                    } else {
-                        Vec::new()
-                    };
-                    let record = if record.is_empty() {
-                        remaining = 0;
-                        if !warned_budget {
-                            warned_budget = true;
-                            eprintln!(
-                                "warning: 32 KiB JSONL content budget reached after {emitted} records; emitting compact omitted stubs for remaining items. Pass --max-bytes for per-URL limits."
-                            );
-                        }
-                        jsonl_omission_record(index, item)?
-                    } else {
-                        remaining = remaining.saturating_sub(record.len());
-                        record
-                    };
-                    emitted += 1;
-                    stdout.write_all(&record)?;
-                    stdout.flush()
-                };
-                let requests = stdin_requests.unwrap_or_else(|| {
-                    fetch::BatchRequestSource::from_requests(batch_opts.requests(target_urls))
-                });
-                let result =
-                    fetch::fetch_batch_stream_with_pending(ctx, requests, concurrency, completed)
-                        .await;
-                return match result {
-                    Ok(summary) if summary.total == 0 => {
-                        Err(CliError::invalid_input("no URLs provided on stdin"))
-                    }
-                    Ok(summary) => Ok(ExitCode::from(summary.exit_code())),
-                    Err(error) => batch_jsonl_io_error(error),
-                };
-            }
-            let mut results = fetch::fetch_batch(ctx, target_urls, batch_opts, |_, _| {}).await;
-
-            results.sort_by_key(|(idx, _)| *idx);
-            let mut ordered: Vec<BatchItemResult> =
-                results.into_iter().map(|(_, item)| item).collect();
-            let exit_code = fetch::batch_exit_code(&ordered);
-
-            if json {
-                let encoded = serde_json::to_string(&ordered)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
-                println!("{encoded}");
-            } else {
-                let total = ordered.len();
-                let mut printed_any = false;
-                for (i, item) in ordered.iter_mut().enumerate() {
-                    match item {
-                        BatchItemResult::Success(s) => {
-                            if metadata_only {
-                                let (page, truncated, next) = plain_manifest(
-                                    &mut s.title,
-                                    s.content_type.as_deref(),
-                                    &s.resources,
-                                    scope,
-                                    manifest_offset,
-                                    manifest_limit,
-                                );
-                                s.content_bytes = page.len();
-                                s.content = Some(page);
-                                s.feed_ends = None;
-                                s.next_offset = next;
-                                s.truncated = truncated;
-                                s.slice_origin = pleb::extract::SliceOrigin {
-                                    start_offset: manifest_offset,
-                                    source_bytes: s.content_bytes,
-                                    ..Default::default()
-                                };
-                            }
-                            let cue = pleb::extract::format_ui_gates_cue_with_details(
-                                &s.ui_gates,
-                                InDomRescue::for_document(
-                                    format,
-                                    scope,
-                                    !matches!(s.strategy.as_str(), "cef" | "cdp" | "cdp_attach"),
-                                ),
-                                Surface::CliFetch,
-                                !batch_is_authenticated,
-                            );
-                            let render = |row: &fetch::BatchItemSuccess| {
-                                let mut body = format!(
-                                    "> Status: {} | Strategy: {} | Bytes: {} | Cached: {}",
-                                    row.status_code, row.strategy, row.content_bytes, row.cached
-                                );
-                                if let Some(offset) = row.next_offset {
-                                    use std::fmt::Write as _;
-                                    write!(body, " | Next-Offset: {offset}").unwrap();
-                                }
-                                if row.truncated {
-                                    body.push_str(" | Truncated: true");
-                                }
-                                if let Some(cue) = &cue {
-                                    body.push_str(" | ");
-                                    body.push_str(cue);
-                                }
-                                body.push_str("\n\n");
-                                body.push_str(row.content.as_deref().unwrap_or(""));
-                                format_page_section(
-                                    i + 1,
-                                    total,
-                                    row.title.as_deref(),
-                                    &row.final_url,
-                                    &body,
-                                )
-                            };
-                            let mut page = render(s);
-                            let budget = share.saturating_sub(usize::from(printed_any));
-                            if capped && page.len() > budget {
-                                let framing = page.len().saturating_sub(s.content_bytes)
-                                    + " | Truncated: true | Next-Offset: ".len()
-                                    + usize::MAX.to_string().len();
-                                s.limit_content(
-                                    budget.saturating_sub(framing),
-                                    format == OutputFormat::Markdown,
-                                );
-                                page = render(s);
-                                if page.len() > budget {
-                                    page = format!(
-                                        "[{}/{}] [... truncated; fetch this URL separately]\n",
-                                        i + 1,
-                                        total
-                                    );
-                                    s.content_bytes = 0;
-                                    s.truncated = true;
-                                    s.next_offset = None;
-                                    if let Some(ref mut find) = s.find_result {
-                                        find.expanded = false;
-                                    }
-                                }
-                                if page.len() > budget {
-                                    return Err(CliError::invalid_input(
-                                        "32 KiB batch budget exhausted; pass --max-bytes per URL",
-                                    ));
-                                }
-                            }
-                            if !quiet {
-                                let target = if batch_is_authenticated {
-                                    fetch::sanitize_diagnostic_origin(&s.url)
-                                } else {
-                                    fetch::diagnostic_path(&s.url)
-                                };
-                                if let Some(cue) = markdown_source_cue(source, &s.strategy) {
-                                    eprintln_terminal_line(&format!("[{target}] {cue}"));
-                                }
-                                if let Some(ref find) = s.find_result {
-                                    eprintln_terminal_line(&format!(
-                                        "[{target}] {}",
-                                        find_result_cue(find)
-                                    ));
-                                }
-                                if s.feed_ends.is_some() {
-                                    if let Some(cue) =
-                                        feed_cue(s.content_bytes, s.truncated, entry_limit)
-                                    {
-                                        eprintln_terminal_line(&format!("[{target}] {cue}"));
-                                    }
-                                }
-                                if let Some(ref warning) = s.warning {
-                                    eprintln_terminal_line(&format!(
-                                        "warning [{target}]: {warning}"
-                                    ));
-                                }
-                            }
-                            if printed_any {
-                                write_terminal_stdout("\n");
-                            }
-                            write_terminal_stdout(&page);
-                            printed_any = true;
-                        }
-                        BatchItemResult::Failure(f) => {
-                            let mut msg =
-                                plain_error_message(&f.error, f.exit_code, f.block_reason);
-                            if batch_is_authenticated
-                                && f.block_reason == Some(pleb::policy::BlockReason::LoginWall)
-                            {
-                                msg.push_str("; hint: ");
-                                msg.push_str(CliError::AUTH_LOGIN_WALL_HINT);
-                            }
-                            eprintln_terminal_line(&format!("error [{}]: {msg}", f.url));
-                            if pipes_page {
-                                let budget = if capped {
-                                    share.saturating_sub(usize::from(printed_any))
-                                } else {
-                                    usize::MAX
-                                };
-                                let row = format!("{}/{total} ", i + 1);
-                                let text = format!("{}: {msg}", f.url);
-                                let mut line = failure_line(&row, f.exit_code, &text);
-                                if line.len() > budget {
-                                    line = failure_line(&row, f.exit_code, "fetch separately");
-                                }
-                                if line.len() <= budget {
-                                    if printed_any {
-                                        write_terminal_stdout("\n");
-                                    }
-                                    write_terminal_stdout(&line);
-                                    printed_any = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Ok(ExitCode::from(exit_code))
-        }
+        } => run_fetch(config, *command_line, arguments, quiet, json, pipes_page).await,
         Command::Extract { .. } => {
             unreachable!("extract is prepared in try_run_sync before runtime startup")
         }
-        Command::Search { arguments, .. } => {
-            let SearchPlan {
-                query,
-                options: opts,
-                urls_only,
-                read,
-            } = arguments
-                .validate()
-                .map_err(|e| CliError::invalid_argument(e, Surface::CliSearch))?;
-            let ctx = std::sync::Arc::new(
-                RuntimeContext::new(config)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?,
-            );
-            let sites = if read.is_some() {
-                fetch::public_egress(&ctx).map_err(|e| CliError::invalid_input(e.to_string()))?;
-                search::resolve_search_read_sites(&query, opts.site.as_deref())
-                    .map_err(CliError::invalid_input)?
-            } else {
-                Vec::new()
-            };
-            let response = search::search(&ctx, &query, &opts).await.map_err(|e| {
-                CliError::runtime(CliRuntimeErrorKind::SearchError, e)
-                    .with_hint(search::zero_key_search_hint(&ctx.config.state_dir))
-            })?;
-            let effective_limit = opts.limit.as_usize();
-            if let Some(read_plan) = read {
-                let mut prepared = search::prepare_search_read_requests(
-                    &ctx,
-                    &response.results,
-                    &query,
-                    sites,
-                    &read_plan,
-                )
-                .map_err(|e| CliError::invalid_input(e.to_string()))?;
-                prepared.set_history_parent_id(response.history_id.clone());
-                let omitted = prepared.omitted;
-                let items =
-                    search::execute_search_read_requests(std::sync::Arc::clone(&ctx), prepared)
-                        .await;
-                if json {
-                    print_json(&crate::cli_output::SearchReadCliOutput {
-                        provider: response.provider,
-                        providers_used: response.providers_used,
-                        items,
-                        timing_ms: response.timing_ms,
-                        paced_ms: response.paced_ms,
-                        collapsed_duplicates: response.collapsed_duplicates,
-                        site_dropped_results: response.site_dropped_results,
-                        omitted_results: omitted,
-                        fallback_from: response.fallback_from,
-                        cached: response.cached,
-                    })?;
-                } else {
-                    if !quiet {
-                        eprint_terminal_block(&format!(
-                            "{}\n\n",
-                            search::format_search_status_line(&response, effective_limit)
-                        ));
-                    }
-                    let total = items.len();
-                    if total == 0 {
-                        println_terminal("No readable public results found.");
-                    } else {
-                        for (idx, item) in items.iter().enumerate() {
-                            if idx > 0 {
-                                println_terminal("\n---");
-                            }
-                            match item {
-                                fetch::BatchItemResult::Success(row) => {
-                                    println_terminal(&format!(
-                                        "## [{}/{}] {}",
-                                        idx + 1,
-                                        total,
-                                        row.final_url
-                                    ));
-                                    if let Some(title) = row.title.as_deref() {
-                                        println_terminal(&format!("Title: {title}"));
-                                    }
-                                    println_terminal(&format!(
-                                        "Status: {} | Strategy: {} | Bytes: {} | SHA-256: {}",
-                                        row.status_code,
-                                        row.strategy,
-                                        row.content_bytes,
-                                        row.acquired_sha256
-                                    ));
-                                    if let Some(body) = row.content.as_deref() {
-                                        if !body.is_empty() {
-                                            println_terminal(&format!("\n{body}"));
-                                        }
-                                    }
-                                }
-                                fetch::BatchItemResult::Failure(fail) => {
-                                    println_terminal(&format!(
-                                        "## [{}/{}] {}",
-                                        idx + 1,
-                                        total,
-                                        fail.url
-                                    ));
-                                    println_terminal(&format!(
-                                        "Error: {} (kind={})",
-                                        fail.error, fail.kind
-                                    ));
-                                    if let Some(snippet) = &fail.search_snippet {
-                                        if !snippet.title.is_empty() {
-                                            println_terminal(&format!(
-                                                "Search-Title: {}",
-                                                snippet.title
-                                            ));
-                                        }
-                                        if !snippet.snippet.is_empty() {
-                                            println_terminal(&format!(
-                                                "Search-Snippet: {}",
-                                                snippet.snippet
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if urls_only {
-                if !quiet {
-                    eprintln_terminal_line(&search::format_search_status_line(
-                        &response,
-                        effective_limit,
-                    ));
-                }
-                if !response.results.is_empty() {
-                    println_terminal(&search::format_urls_only(&response));
-                }
-            } else if json {
-                print_json(&response)?;
-            } else {
-                if !quiet {
-                    eprint_terminal_block(&format!(
-                        "{}\n\n",
-                        search::format_search_status_line(&response, effective_limit)
-                    ));
-                }
-                println_terminal(&search::format_results(&response));
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        Command::Search { arguments, .. } => run_search(config, arguments, quiet, json).await,
         Command::Auth {
             action:
                 AuthAction::Setup {
@@ -1743,96 +576,1218 @@ async fn run(cli: Cli, config: RuntimeConfig, pipes_page: bool) -> Result<ExitCo
                     clear,
                 },
         } => {
-            let request = AuthBudgetRequest {
-                policy,
-                provider,
-                monthly,
-                once,
-                paid,
-                free,
-                clear,
-            };
-            run_auth_budget(config, request, json).await
+            run_auth_budget(
+                config,
+                AuthBudgetRequest {
+                    policy,
+                    provider,
+                    monthly,
+                    once,
+                    paid,
+                    free,
+                    clear,
+                },
+                json,
+            )
+            .await
         }
         Command::Auth { .. } => {
             unreachable!("sync auth commands are dispatched before runtime startup")
         }
         Command::Crawl {
             arguments, storage, ..
-        } => {
-            let auth_source = storage.jar_source().map_err(CliError::invalid_input)?;
-            let CrawlPlan { url, options } = arguments.plan();
-            let ctx = if let Some((jar_source, cd_host)) = auth_source {
-                preflight_authenticated_context(
-                    config,
-                    &jar_source,
-                    &cd_host,
-                    std::slice::from_ref(&url),
-                    false,
-                    None,
-                )?
-            } else {
-                RuntimeContext::new(config)
-                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?
-            };
-            let result = crawl::crawl(&ctx, &url, options).await.map_err(|e| {
-                match e.downcast::<FetchError>() {
-                    Ok(fetch_err) => {
-                        CliError::from_fetch_with_auth(fetch_err, ctx.is_authenticated())
-                    }
-                    Err(other) => {
-                        if ctx.is_authenticated() {
-                            CliError::runtime(
-                                CliRuntimeErrorKind::CrawlError,
-                                anyhow::anyhow!("authenticated crawl failed"),
-                            )
-                        } else {
-                            CliError::runtime(CliRuntimeErrorKind::CrawlError, other)
-                        }
-                    }
-                }
-            })?;
-            if json {
-                print_json(&result)?;
-            } else {
-                let host = crawl::url_host_or_raw(&url);
-                if !quiet {
-                    eprint_terminal_block(&format!(
-                        "Crawled {} pages in {:.1}s\n\n",
-                        result.pages.len(),
-                        result.timing_ms as f64 / 1000.0
-                    ));
-                }
-                write_terminal_stdout(&crawl::format_crawl_output(&result, &host));
-            }
+        } => run_crawl(config, arguments, storage, quiet, json).await,
+        Command::Map { arguments, .. } => run_map(config, arguments, quiet, json).await,
+    }
+}
+
+fn new_context(config: RuntimeConfig) -> Result<RuntimeContext, CliError> {
+    RuntimeContext::new(config).map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))
+}
+
+async fn run_daemon(
+    action: DaemonAction,
+    config: RuntimeConfig,
+    quiet: bool,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    match action {
+        DaemonAction::Run { .. } => {
+            // Narrow umask before binding daemon.sock so inode is strictly 0o600/0o700.
+            unsafe { libc::umask(0o077) };
+            daemon::run_daemon(config.state_dir, config.daemon_idle_timeout, config.verbose)
+                .await
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::DaemonError, e))?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Map { arguments, .. } => {
-            let MapPlan { url, options } = arguments.plan();
-            let ctx = RuntimeContext::new(config)
-                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))?;
-            let result = crawl::map(&ctx, &url, options).await.map_err(|e| {
-                match e.downcast::<FetchError>() {
-                    Ok(fetch_err) => CliError::from_fetch(fetch_err),
-                    Err(other) => CliError::runtime(CliRuntimeErrorKind::MapError, other),
-                }
-            })?;
-            if json {
-                print_json(&result)?;
-            } else {
-                let host = crawl::url_host_or_raw(&url);
-                if !quiet {
-                    eprint_terminal_block(&format!(
-                        "Found {} URLs in {:.1}s\n\n",
-                        result.urls.len(),
-                        result.timing_ms as f64 / 1000.0
-                    ));
-                }
-                write_terminal_stdout(&crawl::format_map_output(&result, &host));
-            }
-            Ok(ExitCode::SUCCESS)
+        DaemonAction::Status => {
+            let status = daemon_status_json(&config.state_dir).await;
+            emit_output(json, false, &status, print_daemon_status)
+        }
+        DaemonAction::Stop => {
+            let stopped = daemon::daemon_stop(&config.state_dir)
+                .await
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::DaemonError, e))?;
+            emit_output(
+                json,
+                quiet,
+                &serde_json::json!({ "stopped": stopped }),
+                |_| {
+                    println!(
+                        "{}",
+                        if stopped {
+                            "Stopped transport daemon"
+                        } else {
+                            "Transport daemon not running"
+                        }
+                    );
+                },
+            )
         }
     }
+}
+
+async fn run_session_clear(
+    config: RuntimeConfig,
+    include_history: bool,
+    quiet: bool,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    let err_map = |e| CliError::runtime(CliRuntimeErrorKind::SessionError, e);
+    daemon::daemon_stop(&config.state_dir)
+        .await
+        .map_err(err_map)?;
+    let (history_cleared, history_preserved) =
+        pleb::context::clear_session_state(&config.state_dir, include_history).map_err(err_map)?;
+    let mut payload = serde_json::json!({
+        "cleared": true,
+        "state_dir": config.state_dir.display().to_string(),
+    });
+    if history_cleared {
+        payload["history_cleared"] = serde_json::json!(true);
+    }
+    if history_preserved {
+        payload["history_preserved"] = serde_json::json!(true);
+    }
+    emit_output(json, quiet, &payload, |_| {
+        eprintln!("Cleared session state at {}", config.state_dir.display());
+        if history_cleared {
+            eprintln!("Cleared opt-in history segments.");
+        } else if history_preserved {
+            eprintln!("Preserved opt-in history (pass `--include-history` or run `pleb history clear` to wipe).");
+        }
+    })
+}
+
+async fn run_status(config: RuntimeConfig, json: bool) -> Result<ExitCode, CliError> {
+    let daemon_json = daemon_status_json(&config.state_dir).await;
+    let probe = probe_runtime_status(&config)
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::StatusError, e))?;
+    let cdp_renderer = build_cdp_status(&config, probe.cdp_access);
+    let skills = probe_installed_skills();
+    if json {
+        return print_json(&StatusJson {
+            version: env!("CARGO_PKG_VERSION"),
+            build_id: pleb::daemon::BUILD_ID,
+            cronet_enabled: cfg!(feature = "cronet"),
+            cef_renderer: probe.cef_probe.to_status(),
+            cdp_renderer,
+            daemon: daemon_json,
+            state_dir: config.state_dir.display().to_string(),
+            page_cache: probe.page_cache,
+            search_providers: probe.search_providers,
+            search_onboarding: probe.search_onboarding,
+            agent_identity: probe.agent_identity,
+            evidence_collections: probe.evidence_collections,
+            skills,
+        })
+        .map(|()| ExitCode::SUCCESS);
+    }
+    println!(
+        "pleb {} (build {})",
+        env!("CARGO_PKG_VERSION"),
+        pleb::daemon::BUILD_ID
+    );
+    println!(
+        "Cronet: {}",
+        if cfg!(feature = "cronet") {
+            "enabled"
+        } else {
+            "disabled (http1 fallback — build with --features cronet for Chrome TLS/HTTP2/QUIC)"
+        }
+    );
+    match probe.cef_probe {
+        RendererProbe::Ready(path) => println!(
+            "CEF renderer: installed ({}, protocol {}, sandbox {} unverified until launch)",
+            path.display(),
+            cef::EXPECTED_PROTOCOL,
+            cef::EXPECTED_SANDBOX_CAPABILITY
+        ),
+        RendererProbe::ProtocolMismatch {
+            path,
+            found,
+            expected,
+        } => println!(
+            "CEF renderer: protocol mismatch at {} (found {}, expected {}; rebuild with: {})",
+            path.display(),
+            found.as_deref().unwrap_or("none"),
+            expected,
+            cef::rebuild_command_hint()
+        ),
+        RendererProbe::NotInstalled => println!("CEF renderer: not installed"),
+    }
+    print_cdp_status(&cdp_renderer);
+    print_daemon_status(&daemon_json);
+    let pdf_sandbox = pleb::extract::pdf::probe_pdf_worker_sandbox_status();
+    println!(
+        "PDF sandbox: {} ({})",
+        pdf_sandbox.posture.as_str(),
+        pdf_sandbox.detail
+    );
+    println!("State dir: {}", config.state_dir.display());
+    println!(
+        "Page cache: {} entries ({} bytes)",
+        probe.page_cache.entries, probe.page_cache.bytes
+    );
+    println!(
+        "Agent identity: {}",
+        format_agent_identity_summary(&probe.agent_identity)
+    );
+    let configured: Vec<&str> = probe
+        .search_providers
+        .iter()
+        .filter(|(_, st)| st.configured)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let search_summary = if configured.is_empty() {
+        "none configured (duckduckgo fallback)".to_string()
+    } else if let Some(caps) = probe
+        .search_onboarding
+        .coverage
+        .as_ref()
+        .and_then(|c| format_coverage_caps(c.exact, c.semantic, c.unmetered))
+    {
+        format!("{} ({caps})", configured.join(", "))
+    } else {
+        configured.join(", ")
+    };
+    println!("Search providers: {search_summary}");
+    if !probe.evidence_collections.is_empty() {
+        let formatted: Vec<String> = probe
+            .evidence_collections
+            .iter()
+            .map(|e| format!("{} ({})", e.collection, e.mcp_access.as_str()))
+            .collect();
+        println!("Evidence collections (MCP): {}", formatted.join(", "));
+    }
+    if !skills.is_empty() {
+        let stale = skills.iter().filter(|s| s.status == "stale").count();
+        let modified = skills.iter().filter(|s| s.status == "modified").count();
+        if stale == 0 && modified == 0 {
+            println!("Skills: {} installed (all up to date)", skills.len());
+        } else {
+            println!(
+                "Skills: {} installed ({stale} stale, {modified} modified — run `pleb skill install` or `pleb skill install --force`)",
+                skills.len()
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn validate_save_evidence_flags(
+    opts: &fetch::FetchOptions,
+    config: &RuntimeConfig,
+    batch_mode: bool,
+) -> Result<(), CliError> {
+    let checks: &[(bool, &str)] = &[
+        (
+            batch_mode,
+            "--save-evidence cannot be combined with batch mode",
+        ),
+        (
+            matches!(opts.render, RenderMode::Cef | RenderMode::Cdp),
+            "--save-evidence requires anonymous HTTP capture (cannot use --render cef or --render cdp)",
+        ),
+        (
+            opts.source == pleb::policy::SourceMode::Literal,
+            "--save-evidence requires default source acquisition (cannot use --source literal)",
+        ),
+        (
+            !opts.stage_resources.is_empty(),
+            "--save-evidence cannot be combined with --stage-resource",
+        ),
+        (
+            opts.referer.is_some(),
+            "--save-evidence requires anonymous public capture (cannot use --referer)",
+        ),
+        (
+            opts.wait_for_selector.is_some(),
+            "--save-evidence cannot be combined with --wait-for-selector",
+        ),
+        (
+            config.proxy.is_active(),
+            "--save-evidence requires direct public egress (cannot use --proxy)",
+        ),
+    ];
+    for &(bad, msg) in checks {
+        if bad {
+            return Err(CliError::invalid_input(msg));
+        }
+    }
+    Ok(())
+}
+
+async fn run_fetch(
+    config: RuntimeConfig,
+    command_line: FetchCommandLine,
+    arguments: pleb::arguments::fetch::FetchArguments,
+    quiet: bool,
+    json: bool,
+    pipes_page: bool,
+) -> Result<ExitCode, CliError> {
+    let FetchCommandLine {
+        urls,
+        referer,
+        raw,
+        expect_content_type,
+        stage,
+        output,
+        concurrency,
+        max_entries,
+        jsonl,
+        storage,
+        output_dir,
+        save_evidence,
+    } = command_line;
+    let validation = ValidationContext::new(&config);
+    let FetchPlan {
+        options: mut opts,
+        metadata_only,
+        passive_attach: no_navigate,
+    } = arguments
+        .validate(&validation)
+        .map_err(|error| CliError::invalid_argument(error, Surface::CliFetch))?;
+    opts.extract.raw_available = true;
+    opts.extract.max_entries = max_entries.map(|n| n.as_usize());
+    opts.referer = referer;
+    let auth_source = storage.jar_source().map_err(CliError::invalid_input)?;
+    let is_authenticated = auth_source.is_some();
+    if output_dir.is_some() && !is_authenticated {
+        return Err(CliError::invalid_input(
+            "--output-dir can only be used with --storage-state or --cookie-header",
+        ));
+    }
+    if metadata_only && !(json || jsonl || opts.resources == ResourcePolicy::Manifest) {
+        return Err(CliError::invalid_input(
+            "--metadata-only requires --json, --jsonl or --resources manifest",
+        ));
+    }
+    if !no_navigate && urls.is_empty() {
+        return Err(CliError::invalid_input(
+            "a target URL (or '-' for stdin) is required unless --no-navigate is set",
+        ));
+    }
+    let is_stdin = !no_navigate && urls.len() == 1 && urls[0] == "-";
+    if !no_navigate && urls.len() > 1 && urls.iter().any(|u| u == "-") {
+        return Err(CliError::invalid_input(
+            "stdin '-' cannot be mixed with positional URLs",
+        ));
+    }
+    let batch_mode = !no_navigate && (is_stdin || urls.len() > 1);
+    let mut expected_attach_origin = None;
+    if no_navigate {
+        if urls.len() > 1 {
+            return Err(CliError::invalid_input(
+                "--no-navigate accepts at most one optional expected-origin URL",
+            ));
+        }
+        if let Some(raw_expected) = urls.first() {
+            if raw_expected == "-" {
+                return Err(CliError::invalid_input(
+                    "--no-navigate cannot be combined with stdin '-' batch mode",
+                ));
+            }
+            expected_attach_origin = Some(
+                fetch::parse_http_url(raw_expected)
+                    .map_err(CliError::from_fetch)?
+                    .to_string(),
+            );
+        }
+    }
+    let checked_download =
+        raw && (json || opts.expected_sha256.is_some() || expect_content_type.is_some());
+    for (bad, msg) in [
+        (
+            opts.expected_sha256.is_some() && batch_mode,
+            "--expect-sha256 cannot be combined with batch mode",
+        ),
+        (
+            is_stdin && auth_source.as_ref().is_some_and(|(s, _)| s.reads_stdin()),
+            "--storage-state - / --cookie-header - cannot be combined with reading URLs from stdin ('-')",
+        ),
+        (stage && batch_mode, "--stage cannot be combined with batch mode"),
+        (raw && batch_mode, "--raw cannot be combined with batch mode"),
+        (
+            checked_download && output.is_none(),
+            "--raw with --json or download checks requires --output <path>",
+        ),
+        (
+            batch_mode && output.is_some(),
+            "--output cannot be combined with batch mode",
+        ),
+        (
+            raw && output.is_none() && std::io::stdout().is_terminal(),
+            "refusing to write raw bytes to a terminal; pass --output <path> or redirect stdout",
+        ),
+    ] {
+        if bad {
+            return Err(CliError::invalid_input(msg));
+        }
+    }
+    if save_evidence.is_some() {
+        validate_save_evidence_flags(&opts, &config, batch_mode)?;
+    }
+    if is_authenticated {
+        if let Some(conflict) = opts.authenticated_render_conflict() {
+            return Err(CliError::invalid_input(conflict));
+        }
+        if opts.render == RenderMode::Cdp && (raw || stage) {
+            return Err(CliError::invalid_input(
+                "--storage-state / --cookie-header cannot combine --render cdp with --raw or --stage",
+            ));
+        }
+        if opts.render == RenderMode::Cdp {
+            let effective_cdp = config.resolve_cdp_url().ok_or_else(|| {
+                CliError::invalid_input(
+                    "authenticated --render cdp requires --cdp-url or PLEB_CDP_URL pointing to a /devtools/browser endpoint",
+                )
+            })?;
+            pleb::transport::cdp::validate_browser_cdp_url(&effective_cdp)
+                .map_err(|e| CliError::invalid_input(e.to_string()))?;
+        }
+        let writes_staged = stage
+            || !opts.stage_resources.is_empty()
+            || matches!(
+                opts.resources,
+                ResourcePolicy::Diagrams | ResourcePolicy::All
+            );
+        if writes_staged && output_dir.is_none() {
+            return Err(CliError::invalid_input(
+                "authenticated staging (--stage, --stage-resources, --resources diagrams|all) requires an explicit private --output-dir <DIR>",
+            ));
+        }
+    }
+    if opts.render == RenderMode::Cdp && config.proxy.is_active() {
+        return Err(CliError::from_fetch(FetchError::cdp_proxy_bypass()));
+    }
+
+    let stream_stdin = is_stdin && jsonl && !is_authenticated;
+    let target_urls = if is_stdin && !stream_stdin {
+        if is_authenticated {
+            use pleb::auth::storage_state::{MAX_AUTH_BATCH_BYTES, MAX_AUTH_BATCH_URLS};
+            read_bounded_urls_stdin(
+                MAX_AUTH_BATCH_BYTES,
+                "authenticated batch stdin",
+                Some(MAX_AUTH_BATCH_URLS),
+            )?
+        } else {
+            read_bounded_urls_stdin(MAX_BATCH_STDIN_BYTES, "batch stdin", None)?
+        }
+    } else {
+        urls
+    };
+
+    let ctx = if let Some((jar_source, cd_host)) = auth_source {
+        preflight_authenticated_context(
+            config,
+            &jar_source,
+            &cd_host,
+            &target_urls,
+            opts.render == RenderMode::Cdp,
+            output_dir,
+        )?
+    } else {
+        new_context(config)?
+    };
+    let is_auth = ctx.is_authenticated();
+    let fetch_err = |err| CliError::from_fetch_with_auth(err, is_auth);
+
+    if stage {
+        let res = fetch::fetch_staged_asset(
+            &ctx,
+            &target_urls[0],
+            opts.referer.as_deref(),
+            opts.respect_robots,
+        )
+        .await
+        .map_err(fetch_err)?;
+        return if json {
+            print_json(&res).map(|()| ExitCode::SUCCESS)
+        } else {
+            if !quiet {
+                eprintln_terminal_line(&staged_asset_cue(&res, is_auth));
+            }
+            println_terminal(&res.staged_path);
+            Ok(ExitCode::SUCCESS)
+        };
+    }
+
+    if raw {
+        let checks = checked_download.then_some(fetch::DownloadChecks {
+            expected_sha256: opts.expected_sha256.as_deref(),
+            expected_content_type: expect_content_type.as_deref(),
+        });
+        let res = fetch::fetch_raw_with_checks(&ctx, &target_urls[0], opts.respect_robots, checks)
+            .await
+            .map_err(fetch_err)?;
+        if !quiet && !json {
+            eprintln!(
+                "Status: {} | Time: {}ms | Bytes: {}",
+                res.status_code,
+                res.timing_ms,
+                res.bytes.len()
+            );
+        }
+        if let Some(ref path) = output {
+            write_cli_output_file(path, &res.bytes, checked_download || is_auth)?;
+            if json {
+                print_json(&serde_json::json!({
+                    "url": res.url,
+                    "final_url": res.final_url,
+                    "status_code": res.status_code,
+                    "content_type": res.content_type,
+                    "byte_count": res.bytes.len(),
+                    "acquired_sha256": res.acquired_sha256,
+                }))?;
+            }
+        } else {
+            stdout_result(std::io::stdout().write_all(&res.bytes))?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let manifest_offset = if metadata_only && !json && !jsonl {
+        std::mem::take(&mut opts.extract.offset)
+    } else {
+        0
+    };
+    let emit = FetchEmitOptions {
+        manifest_offset,
+        metadata_only,
+        quiet,
+        json,
+        jsonl,
+        pipes_page,
+    };
+    if !batch_mode {
+        let (display_url, target) = if no_navigate {
+            (
+                expected_attach_origin
+                    .clone()
+                    .unwrap_or_else(|| "attached-cdp-page".to_string()),
+                fetch::FetchTarget::AttachCdp {
+                    expected_origin: expected_attach_origin,
+                },
+            )
+        } else {
+            let u = target_urls[0].clone();
+            (u.clone(), fetch::FetchTarget::Navigate(u))
+        };
+        return run_single_fetch(&ctx, opts, display_url, target, save_evidence, output, emit)
+            .await;
+    }
+    run_fetch_batch(
+        ctx,
+        target_urls,
+        opts,
+        concurrency.as_usize(),
+        stream_stdin,
+        emit,
+    )
+    .await
+}
+
+async fn run_save_evidence_fetch(
+    ctx: &RuntimeContext,
+    collection: &pleb::evidence::CollectionName,
+    display_url: &str,
+    opts: &fetch::FetchOptions,
+) -> Result<fetch::FetchOutput, CliError> {
+    let capture_start = std::time::Instant::now();
+    let hist_ticket = if opts.suppress_history {
+        pleb::history::HistoryTicket::DISABLED
+    } else {
+        ctx.capture_history_ticket_async().await
+    };
+    let (receipt, acquired, canonical_projected) =
+        pleb::evidence::ops::capture_public_snapshot_with_acquired(
+            ctx,
+            collection,
+            display_url,
+            opts.expected_sha256.clone(),
+        )
+        .await
+        .map_err(CliError::from)?;
+    let raw_bytes = acquired.raw_bytes.len() as u64;
+    let acq_final_url = acquired.final_url.clone();
+    let acq_sha = acquired.acquired_sha256.clone();
+    let ev_link = pleb::history::EvidenceLinkReceipt {
+        collection: receipt.collection.to_string(),
+        snapshot_id: receipt.snapshot_id.to_string(),
+        citation: receipt.citation.clone(),
+    };
+    let projected_res = fetch::project_acquired_to_fetch_output(
+        ctx,
+        acquired,
+        Some(canonical_projected),
+        &opts.extract,
+        capture_start,
+    )
+    .await;
+    let (out, error_kind, timing_ms) = match &projected_res {
+        Ok(projected) => (Some(projected), None, projected.timing_ms),
+        Err(err) => (
+            None,
+            Some(err.kind().to_string()),
+            capture_start.elapsed().as_millis() as u64,
+        ),
+    };
+    fetch::record_save_evidence_fetch_history(
+        ctx,
+        fetch::SaveEvidenceHistoryInput {
+            out,
+            raw_bytes,
+            request_url: display_url,
+            final_url: Some(&acq_final_url),
+            acquired_sha256: Some(&acq_sha),
+            evidence: ev_link,
+            error_kind,
+            timing_ms,
+            options: opts,
+            history_ticket: hist_ticket,
+        },
+    )
+    .await;
+    let mut projected =
+        projected_res.map_err(|err| CliError::from_fetch_with_auth(err, ctx.is_authenticated()))?;
+    projected.evidence = Some(fetch::SavedEvidenceReceipt {
+        collection: receipt.collection.to_string(),
+        snapshot_id: receipt.snapshot_id.to_string(),
+        citation: receipt.citation,
+    });
+    Ok(projected)
+}
+
+struct FetchEmitOptions {
+    manifest_offset: usize,
+    metadata_only: bool,
+    quiet: bool,
+    json: bool,
+    jsonl: bool,
+    pipes_page: bool,
+}
+
+async fn run_single_fetch(
+    ctx: &RuntimeContext,
+    mut opts: fetch::FetchOptions,
+    display_url: String,
+    target: fetch::FetchTarget,
+    save_evidence: Option<pleb::evidence::CollectionName>,
+    output: Option<std::path::PathBuf>,
+    emit: FetchEmitOptions,
+) -> Result<ExitCode, CliError> {
+    let FetchEmitOptions {
+        manifest_offset,
+        metadata_only,
+        quiet,
+        json,
+        jsonl,
+        pipes_page,
+    } = emit;
+    let default_page = !json
+        && !jsonl
+        && output.is_none()
+        && !metadata_only
+        && opts.extract.scope != pleb::extract::ExtractionScope::Full
+        && opts.extract.max_bytes.is_none()
+        && opts.extract.focus.is_none()
+        && opts.extract.find.is_none()
+        && opts.extract.sections.is_empty()
+        && !opts.extract.outline
+        && !stdout_is_saved_or_piped();
+    if default_page {
+        opts.extract.max_bytes = Some(BATCH_BYTES);
+    }
+    let pipes_page = pipes_page && !metadata_only;
+    if pipes_page {
+        reserve_cut_line(&mut opts.extract);
+    }
+    let is_auth = ctx.is_authenticated();
+    let mut res = if let Some(ref collection) = save_evidence {
+        run_save_evidence_fetch(ctx, collection, &display_url, &opts).await?
+    } else {
+        fetch::fetch_target(ctx, target, &opts)
+            .await
+            .map_err(|err| CliError::from_fetch_with_auth(err, is_auth))?
+    };
+
+    if jsonl {
+        let item = BatchItemResult::from_result(&display_url, Ok(res), metadata_only);
+        if let Some(ref path) = output {
+            let encoded = serde_json::to_string(&item)
+                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
+            write_encoded_output(Some(path), &encoded, is_auth)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        return match batch_jsonl_stdout()
+            .and_then(|mut stdout| write_batch_jsonl(&mut stdout, &item))
+        {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) => batch_jsonl_io_error(error),
+        };
+    }
+    if json {
+        let encoded = if metadata_only {
+            serde_json::to_string(&FetchMetadataOutput::from(&res))
+        } else {
+            serde_json::to_string(&res)
+        }
+        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
+        write_encoded_output(output.as_deref(), &encoded, is_auth)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if metadata_only {
+        (res.content, res.truncated, res.next_offset) = plain_manifest(
+            &mut res.title,
+            res.content_type.as_deref(),
+            &res.resources,
+            opts.extract.scope,
+            manifest_offset,
+            opts.extract.max_bytes,
+        );
+        res.content_bytes = res.content.len();
+        res.feed_ends = None;
+    }
+    let stderr_lines = (!quiet).then(|| {
+        let mut lines = fetch_stderr_cues(&res, &opts, is_auth, metadata_only);
+        if let Some(warning) = &res.warning {
+            lines.push(format!("Warning: {warning}"));
+        }
+        if metadata_only {
+            lines.push(format!(
+                "Bytes: {} | Truncated: {}",
+                res.content_bytes, res.truncated
+            ));
+        }
+        if let Some(next_offset) = res.next_offset {
+            lines.push(format!("Next-Offset: {next_offset}"));
+            if default_page {
+                lines.push(format!(
+                    "32 KiB limit. Continue with --offset {next_offset}, select --section or --focus, or pass --max-bytes <N> or --scope full."
+                ));
+            }
+        }
+        if let Some(ev) = &res.evidence {
+            lines.push(format!("Evidence: {}", ev.citation));
+        }
+        let cached = if res.cached { " | Cached: true" } else { "" };
+        lines.push(format!(
+            "Status: {} | Strategy: {}{cached} | Time: {}ms",
+            res.status_code, res.strategy, res.timing_ms
+        ));
+        lines
+    });
+    let cut = (pipes_page && output.is_none())
+        .then(|| {
+            cut_line(
+                &opts.extract,
+                res.content_bytes,
+                res.slice_origin,
+                res.next_offset,
+            )
+        })
+        .flatten();
+    emit_plain_document(output.as_deref(), is_auth, cut, &res.content, stderr_lines)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn run_fetch_batch(
+    ctx: RuntimeContext,
+    target_urls: Vec<String>,
+    mut opts: fetch::FetchOptions,
+    concurrency: usize,
+    stream_stdin: bool,
+    emit: FetchEmitOptions,
+) -> Result<ExitCode, CliError> {
+    let FetchEmitOptions {
+        manifest_offset,
+        metadata_only,
+        quiet,
+        json,
+        jsonl,
+        pipes_page,
+    } = emit;
+    let default_budget = opts.extract.max_bytes.is_none()
+        && opts.extract.scope != pleb::extract::ExtractionScope::Full
+        && (jsonl || !(json || stdout_is_saved_or_piped()));
+    let mut count = Some(target_urls.len());
+    let mut stdin_requests = None;
+    if stream_stdin {
+        let mut streaming = opts.clone();
+        if default_budget {
+            streaming.extract.max_bytes = Some(BATCH_BYTES / 4 - 512);
+        }
+        let source = fetch::batch_stdin_requests(streaming, metadata_only)
+            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
+        let (source, size) = if default_budget {
+            match source.preview_stdin().await {
+                Ok(result) => result,
+                Err(e) => return batch_jsonl_io_error(e),
+            }
+        } else {
+            (source, None)
+        };
+        stdin_requests = Some(source);
+        count = size;
+    }
+    let capped = default_budget
+        && (count.is_none_or(|n| n > 1)
+            || (!jsonl
+                && !metadata_only
+                && opts.extract.focus.is_none()
+                && opts.extract.find.is_none()
+                && opts.extract.sections.is_empty()
+                && !opts.extract.outline));
+    let share = BATCH_BYTES / count.unwrap_or(4).max(1);
+    if capped {
+        opts.extract.max_bytes = Some(share.saturating_sub(if jsonl { 512 } else { 160 }).max(1));
+    }
+    if let Some(fetch::BatchRequestSource::List(items)) = &mut stdin_requests {
+        for item in items.as_mut_slice() {
+            item.fetch.extract.max_bytes = opts.extract.max_bytes;
+        }
+    }
+    let (format, scope) = (opts.extract.format, opts.extract.scope);
+    let source = opts.source;
+    let (entry_limit, manifest_limit) = (opts.extract.max_entries, opts.extract.max_bytes);
+    let batch_opts = BatchFetchOptions {
+        fetch: opts,
+        concurrency,
+        metadata_only,
+    };
+    let is_auth = ctx.is_authenticated();
+    let ctx = Arc::new(ctx);
+
+    if jsonl {
+        let mut stdout = match batch_jsonl_stdout() {
+            Ok(stdout) => stdout,
+            Err(error) => return batch_jsonl_io_error(error),
+        };
+        let (mut remaining, mut emitted, mut warned) = (BATCH_BYTES, 0usize, false);
+        let completed = |index, item: &BatchItemResult, outstanding: usize| {
+            if !capped {
+                return write_batch_jsonl(&mut stdout, item);
+            }
+            const FRAME: usize = 64;
+            let record = if remaining > 0 {
+                let limit = if count.is_none() {
+                    let reserve = outstanding
+                        .max(127usize.saturating_sub(emitted))
+                        .min(remaining.saturating_sub(FRAME) / FRAME);
+                    FRAME
+                        + remaining.saturating_sub((reserve + 1) * FRAME) / (outstanding + 1).max(4)
+                } else {
+                    share.max(FRAME)
+                };
+                bounded_jsonl(
+                    index,
+                    item,
+                    limit.min(remaining),
+                    format == OutputFormat::Markdown,
+                )?
+            } else {
+                Vec::new()
+            };
+            let record = if record.is_empty() {
+                remaining = 0;
+                if !warned {
+                    warned = true;
+                    eprintln!(
+                        "warning: 32 KiB JSONL content budget reached after {emitted} records; emitting compact omitted stubs for remaining items. Pass --max-bytes for per-URL limits."
+                    );
+                }
+                jsonl_omission_record(index, item)?
+            } else {
+                remaining = remaining.saturating_sub(record.len());
+                record
+            };
+            emitted += 1;
+            stdout.write_all(&record)?;
+            stdout.flush()
+        };
+        let requests = stdin_requests.unwrap_or_else(|| {
+            fetch::BatchRequestSource::from_requests(batch_opts.requests(target_urls))
+        });
+        return match fetch::fetch_batch_stream_with_pending(ctx, requests, concurrency, completed)
+            .await
+        {
+            Ok(summary) if summary.total == 0 => {
+                Err(CliError::invalid_input("no URLs provided on stdin"))
+            }
+            Ok(summary) => Ok(ExitCode::from(summary.exit_code())),
+            Err(error) => batch_jsonl_io_error(error),
+        };
+    }
+
+    let mut results = fetch::fetch_batch(ctx, target_urls, batch_opts, |_, _| {}).await;
+    results.sort_by_key(|(idx, _)| *idx);
+    let mut ordered: Vec<BatchItemResult> = results.into_iter().map(|(_, item)| item).collect();
+    let exit_code = fetch::batch_exit_code(&ordered);
+    if json {
+        print_json(&ordered)?;
+        return Ok(ExitCode::from(exit_code));
+    }
+
+    let total = ordered.len();
+    let mut printed_any = false;
+    for (i, item) in ordered.iter_mut().enumerate() {
+        let budget = if capped {
+            share.saturating_sub(usize::from(printed_any))
+        } else {
+            usize::MAX
+        };
+        match item {
+            BatchItemResult::Success(s) => {
+                if metadata_only {
+                    let (page, truncated, next) = plain_manifest(
+                        &mut s.title,
+                        s.content_type.as_deref(),
+                        &s.resources,
+                        scope,
+                        manifest_offset,
+                        manifest_limit,
+                    );
+                    s.content_bytes = page.len();
+                    s.content = Some(page);
+                    s.feed_ends = None;
+                    s.next_offset = next;
+                    s.truncated = truncated;
+                    s.slice_origin = pleb::extract::SliceOrigin {
+                        start_offset: manifest_offset,
+                        source_bytes: s.content_bytes,
+                        ..Default::default()
+                    };
+                }
+                let cue = pleb::extract::format_ui_gates_cue_with_details(
+                    &s.ui_gates,
+                    InDomRescue::for_document(
+                        format,
+                        scope,
+                        !matches!(s.strategy.as_str(), "cef" | "cdp" | "cdp_attach"),
+                    ),
+                    Surface::CliFetch,
+                    !is_auth,
+                );
+                let render = |row: &fetch::BatchItemSuccess| {
+                    let mut body = format!(
+                        "> Status: {} | Strategy: {} | Bytes: {} | Cached: {}",
+                        row.status_code, row.strategy, row.content_bytes, row.cached
+                    );
+                    if let Some(offset) = row.next_offset {
+                        use std::fmt::Write as _;
+                        let _ = write!(body, " | Next-Offset: {offset}");
+                    }
+                    if row.truncated {
+                        body.push_str(" | Truncated: true");
+                    }
+                    if let Some(cue) = &cue {
+                        body.push_str(" | ");
+                        body.push_str(cue);
+                    }
+                    body.push_str("\n\n");
+                    body.push_str(row.content.as_deref().unwrap_or(""));
+                    format_page_section(i + 1, total, row.title.as_deref(), &row.final_url, &body)
+                };
+                let mut page = render(s);
+                if capped && page.len() > budget {
+                    let framing = page.len().saturating_sub(s.content_bytes)
+                        + " | Truncated: true | Next-Offset: ".len()
+                        + usize::MAX.to_string().len();
+                    s.limit_content(
+                        budget.saturating_sub(framing),
+                        format == OutputFormat::Markdown,
+                    );
+                    page = render(s);
+                    if page.len() > budget {
+                        page = format!(
+                            "[{}/{total}] [... truncated; fetch this URL separately]\n",
+                            i + 1
+                        );
+                        s.content_bytes = 0;
+                        s.truncated = true;
+                        s.next_offset = None;
+                        if let Some(ref mut find) = s.find_result {
+                            find.expanded = false;
+                        }
+                    }
+                    if page.len() > budget {
+                        return Err(CliError::invalid_input(
+                            "32 KiB batch budget exhausted; pass --max-bytes per URL",
+                        ));
+                    }
+                }
+                if !quiet {
+                    let target = if is_auth {
+                        fetch::sanitize_diagnostic_origin(&s.url)
+                    } else {
+                        fetch::diagnostic_path(&s.url)
+                    };
+                    for cue in markdown_source_cue(source, &s.strategy)
+                        .into_iter()
+                        .chain(s.find_result.as_ref().map(find_result_cue))
+                        .chain(
+                            s.feed_ends
+                                .is_some()
+                                .then(|| feed_cue(s.content_bytes, s.truncated, entry_limit))
+                                .flatten(),
+                        )
+                    {
+                        eprintln_terminal_line(&format!("[{target}] {cue}"));
+                    }
+                    if let Some(ref warning) = s.warning {
+                        eprintln_terminal_line(&format!("warning [{target}]: {warning}"));
+                    }
+                }
+                if printed_any {
+                    write_terminal_stdout("\n");
+                }
+                write_terminal_stdout(&page);
+                printed_any = true;
+            }
+            BatchItemResult::Failure(f) => {
+                let mut msg = plain_error_message(&f.error, f.exit_code, f.block_reason);
+                if is_auth && f.block_reason == Some(pleb::policy::BlockReason::LoginWall) {
+                    msg.push_str("; hint: ");
+                    msg.push_str(CliError::AUTH_LOGIN_WALL_HINT);
+                }
+                eprintln_terminal_line(&format!("error [{}]: {msg}", f.url));
+                if pipes_page {
+                    let row = format!("{}/{total} ", i + 1);
+                    let mut line = failure_line(&row, f.exit_code, &format!("{}: {msg}", f.url));
+                    if line.len() > budget {
+                        line = failure_line(&row, f.exit_code, "fetch separately");
+                    }
+                    if line.len() <= budget {
+                        if printed_any {
+                            write_terminal_stdout("\n");
+                        }
+                        write_terminal_stdout(&line);
+                        printed_any = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok(ExitCode::from(exit_code))
+}
+
+async fn run_search(
+    config: RuntimeConfig,
+    arguments: pleb::arguments::search::SearchArguments,
+    quiet: bool,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    let SearchPlan {
+        query,
+        options: opts,
+        urls_only,
+        read,
+    } = arguments
+        .validate()
+        .map_err(|e| CliError::invalid_argument(e, Surface::CliSearch))?;
+    let ctx = Arc::new(new_context(config)?);
+    let sites = if read.is_some() {
+        fetch::public_egress(&ctx).map_err(|e| CliError::invalid_input(e.to_string()))?;
+        search::resolve_search_read_sites(&query, opts.site.as_deref())
+            .map_err(CliError::invalid_input)?
+    } else {
+        Vec::new()
+    };
+    let response = search::search(&ctx, &query, &opts).await.map_err(|e| {
+        CliError::runtime(CliRuntimeErrorKind::SearchError, e)
+            .with_hint(search::zero_key_search_hint(&ctx.config.state_dir))
+    })?;
+    let effective_limit = opts.limit.as_usize();
+    if let Some(read_plan) = read {
+        let mut prepared = search::prepare_search_read_requests(
+            &ctx,
+            &response.results,
+            &query,
+            sites,
+            &read_plan,
+        )
+        .map_err(|e| CliError::invalid_input(e.to_string()))?;
+        prepared.set_history_parent_id(response.history_id.clone());
+        let omitted = prepared.omitted;
+        let items = search::execute_search_read_requests(Arc::clone(&ctx), prepared).await;
+        if json {
+            print_json(&cli_output::SearchReadCliOutput {
+                provider: response.provider,
+                providers_used: response.providers_used,
+                items,
+                timing_ms: response.timing_ms,
+                paced_ms: response.paced_ms,
+                collapsed_duplicates: response.collapsed_duplicates,
+                site_dropped_results: response.site_dropped_results,
+                omitted_results: omitted,
+                fallback_from: response.fallback_from,
+                cached: response.cached,
+            })?;
+        } else {
+            if !quiet {
+                eprint_terminal_block(&format!(
+                    "{}\n\n",
+                    search::format_search_status_line(&response, effective_limit)
+                ));
+            }
+            print_search_read_items(&items);
+        }
+    } else if urls_only {
+        if !quiet {
+            eprintln_terminal_line(&search::format_search_status_line(
+                &response,
+                effective_limit,
+            ));
+        }
+        if !response.results.is_empty() {
+            println_terminal(&search::format_urls_only(&response));
+        }
+    } else if json {
+        print_json(&response)?;
+    } else {
+        if !quiet {
+            eprint_terminal_block(&format!(
+                "{}\n\n",
+                search::format_search_status_line(&response, effective_limit)
+            ));
+        }
+        println_terminal(&search::format_results(&response));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_search_read_items(items: &[BatchItemResult]) {
+    let total = items.len();
+    if total == 0 {
+        println_terminal("No readable public results found.");
+        return;
+    }
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            println_terminal("\n---");
+        }
+        match item {
+            BatchItemResult::Success(row) => {
+                println_terminal(&format!("## [{}/{total}] {}", idx + 1, row.final_url));
+                if let Some(title) = row.title.as_deref() {
+                    println_terminal(&format!("Title: {title}"));
+                }
+                println_terminal(&format!(
+                    "Status: {} | Strategy: {} | Bytes: {} | SHA-256: {}",
+                    row.status_code, row.strategy, row.content_bytes, row.acquired_sha256
+                ));
+                if let Some(body) = row.content.as_deref().filter(|b| !b.is_empty()) {
+                    println_terminal(&format!("\n{body}"));
+                }
+            }
+            BatchItemResult::Failure(fail) => {
+                println_terminal(&format!("## [{}/{total}] {}", idx + 1, fail.url));
+                println_terminal(&format!("Error: {} (kind={})", fail.error, fail.kind));
+                if let Some(snippet) = &fail.search_snippet {
+                    if !snippet.title.is_empty() {
+                        println_terminal(&format!("Search-Title: {}", snippet.title));
+                    }
+                    if !snippet.snippet.is_empty() {
+                        println_terminal(&format!("Search-Snippet: {}", snippet.snippet));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn traversal_error(err: anyhow::Error, kind: CliRuntimeErrorKind, is_auth: bool) -> CliError {
+    match err.downcast::<FetchError>() {
+        Ok(fetch_err) => CliError::from_fetch_with_auth(fetch_err, is_auth),
+        Err(_) if is_auth => CliError::runtime(kind, anyhow::anyhow!("authenticated crawl failed")),
+        Err(other) => CliError::runtime(kind, other),
+    }
+}
+
+async fn run_crawl(
+    config: RuntimeConfig,
+    arguments: pleb::arguments::traversal::CrawlArguments,
+    storage: pleb::cli::StorageStateArguments,
+    quiet: bool,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    let auth_source = storage.jar_source().map_err(CliError::invalid_input)?;
+    let CrawlPlan { url, options } = arguments.plan();
+    let ctx = if let Some((jar_source, cd_host)) = auth_source {
+        preflight_authenticated_context(
+            config,
+            &jar_source,
+            &cd_host,
+            std::slice::from_ref(&url),
+            false,
+            None,
+        )?
+    } else {
+        new_context(config)?
+    };
+    let result = crawl::crawl(&ctx, &url, options)
+        .await
+        .map_err(|e| traversal_error(e, CliRuntimeErrorKind::CrawlError, ctx.is_authenticated()))?;
+    emit_output(json, false, &result, |result| {
+        if !quiet {
+            eprint_terminal_block(&format!(
+                "Crawled {} pages in {:.1}s\n\n",
+                result.pages.len(),
+                result.timing_ms as f64 / 1000.0
+            ));
+        }
+        write_terminal_stdout(&crawl::format_crawl_output(
+            result,
+            &crawl::url_host_or_raw(&url),
+        ));
+    })
+}
+
+async fn run_map(
+    config: RuntimeConfig,
+    arguments: pleb::arguments::traversal::MapArguments,
+    quiet: bool,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    let MapPlan { url, options } = arguments.plan();
+    let ctx = new_context(config)?;
+    let result = crawl::map(&ctx, &url, options)
+        .await
+        .map_err(|e| traversal_error(e, CliRuntimeErrorKind::MapError, false))?;
+    emit_output(json, false, &result, |result| {
+        if !quiet {
+            eprint_terminal_block(&format!(
+                "Found {} URLs in {:.1}s\n\n",
+                result.urls.len(),
+                result.timing_ms as f64 / 1000.0
+            ));
+        }
+        write_terminal_stdout(&crawl::format_map_output(
+            result,
+            &crawl::url_host_or_raw(&url),
+        ));
+    })
 }
 
 fn prepare_extract(
@@ -1865,11 +1820,10 @@ fn prepare_extract(
     }
     let max_input_bytes = max_input_bytes.as_usize();
     let parsed_url = plan.base_url();
-    // One byte past the limit detects oversized input.
     let read_limit = max_input_bytes.saturating_add(1);
     let raw_bytes = match input.as_deref() {
         None => read_bounded_stdin(read_limit)?,
-        Some(p) if p == std::path::Path::new("-") => read_bounded_stdin(read_limit)?,
+        Some(p) if p == Path::new("-") => read_bounded_stdin(read_limit)?,
         Some(path) => {
             let file = std::fs::File::open(path)
                 .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
@@ -1885,7 +1839,6 @@ fn prepare_extract(
             "input exceeded {max_input_bytes} byte limit"
         )));
     }
-
     let input_ext = input
         .as_deref()
         .and_then(|p| (p != Path::new("-")).then(|| p.extension().and_then(|e| e.to_str())))
@@ -1906,14 +1859,12 @@ fn prepare_extract(
         expected_sha256.as_ref(),
     )
     .map_err(CliError::from_fetch)?;
-
     let start = std::time::Instant::now();
     let manifest_offset = if plan.metadata_only && !json {
         std::mem::take(&mut plan.options.offset)
     } else {
         0
     };
-
     Ok(PreparedExtract {
         config,
         plan,
@@ -1944,7 +1895,7 @@ async fn run_pdf_extract(prepared: PreparedExtract) -> Result<ExitCode, CliError
 
 fn finish_extract(
     prepared: &PreparedExtract,
-    offline: std::result::Result<fetch::OfflineExtractResult, fetch::OfflineExtractError>,
+    offline: Result<fetch::OfflineExtractResult, fetch::OfflineExtractError>,
 ) -> Result<ExitCode, CliError> {
     let PreparedExtract {
         config,
@@ -1959,9 +1910,7 @@ fn finish_extract(
         pipes_page,
         ..
     } = prepared;
-    let quiet = *quiet;
-    let json = *json;
-    let metadata_only = plan.metadata_only;
+    let (quiet, json, metadata_only) = (*quiet, *json, plan.metadata_only);
     let extract_opts = &plan.options;
     let raw_byte_len = raw_bytes.len() as u64;
     let input_is_pdf = offline_input.is_pdf;
@@ -2004,13 +1953,9 @@ fn finish_extract(
                 timing_ms,
             );
             return Err(match err {
-                fetch::OfflineExtractError::UnsupportedContent(message) => CliError {
-                    message,
-                    kind: "unsupported_content_type",
-                    hint: None,
-                    block_reason: None,
-                    exit_code: 5,
-                },
+                fetch::OfflineExtractError::UnsupportedContent(message) => {
+                    CliError::with_exit("unsupported_content_type", 5, message)
+                }
                 fetch::OfflineExtractError::Extract(e) => {
                     CliError::runtime(CliRuntimeErrorKind::ExtractError, e)
                 }
@@ -2073,103 +2018,72 @@ fn finish_extract(
         };
         let encoded = serde_json::to_string(&payload)
             .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
-        if let Some(ref path) = output {
-            write_file_atomic(path, format!("{encoded}\n").as_bytes())
-                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
-        } else {
-            println!("{encoded}");
-        }
-    } else {
-        if !quiet {
-            let stderr_is_tty = std::io::stderr().is_terminal();
-            let mut block = String::new();
-            let mut push_line = |line: &str| {
-                block.push_str(&format_terminal_stderr_line(line, stderr_is_tty));
-                block.push('\n');
-            };
-            if let Some(title) = doc.title.as_ref().filter(|_| !metadata_only) {
-                push_line(&format!("Title: {title}"));
-            }
-            if let Some(ref find) = doc.find_result {
-                push_line(&find_result_cue(find));
-            }
-            if let Some(provenance) = pleb::extract::format_provenance_line(
-                doc.published_date.as_deref(),
-                doc.author.as_deref(),
-            ) {
-                push_line(&provenance);
-            }
-            if !metadata_only {
-                if let Some(cue) = extract_opts.sections_cue(
-                    doc.pre_slice_sections.as_ref(),
-                    &doc.content,
-                    Surface::CliExtract,
-                ) {
-                    push_line(&cue);
-                }
-            }
-            if !plan.resource_manifest {
-                if let Some(cue) = fetch::format_resource_cue(&doc.resources, Surface::CliExtract) {
-                    push_line(&cue);
-                }
-            }
-            if let Some(cue) = pleb::extract::format_ui_gates_cue(
-                &doc.ui_gates,
-                InDomRescue::for_document(extract_opts.format, extract_opts.scope, false),
-                Surface::CliExtract,
-            ) {
-                push_line(&cue);
-            }
-            if doc.feed_ends.is_some() {
-                if let Some(cue) = feed_cue(content_bytes, doc.truncated, extract_opts.max_entries)
-                {
-                    push_line(&cue);
-                }
-            }
-            if let Some(ref warning) = doc.warning {
-                push_line(&format!("Warning: {warning}"));
-            }
-            if metadata_only {
-                push_line(&format!("Truncated: {}", doc.truncated));
-            }
-            if let Some(next_offset) = doc.next_offset {
-                push_line(&format!("Next-Offset: {next_offset}"));
-            }
-            push_line(&format!("Bytes: {content_bytes} | Time: {timing_ms}ms"));
-            block.push('\n');
-            eprint!("{block}");
-        }
-        if let Some(ref path) = output {
-            write_file_atomic(path, doc.content.as_bytes())
-                .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
-        } else {
-            if *pipes_page {
-                if let Some(line) = cut_line(
-                    extract_opts,
-                    content_bytes,
-                    doc.slice_origin,
-                    doc.next_offset,
-                ) {
-                    write_terminal_stdout(&line);
-                }
-            }
-            write_terminal_stdout(&doc.content);
-        }
+        write_encoded_output(output.as_deref(), &encoded, true)?;
+        return Ok(ExitCode::SUCCESS);
     }
-
+    let stderr_lines = (!quiet).then(|| {
+        let mut lines = Vec::new();
+        if let Some(title) = doc.title.as_ref().filter(|_| !metadata_only) {
+            lines.push(format!("Title: {title}"));
+        }
+        lines.extend(doc.find_result.as_ref().map(find_result_cue));
+        lines.extend(pleb::extract::format_provenance_line(
+            doc.published_date.as_deref(),
+            doc.author.as_deref(),
+        ));
+        if !metadata_only {
+            lines.extend(extract_opts.sections_cue(
+                doc.pre_slice_sections.as_ref(),
+                &doc.content,
+                Surface::CliExtract,
+            ));
+        }
+        if !plan.resource_manifest {
+            lines.extend(fetch::format_resource_cue(
+                &doc.resources,
+                Surface::CliExtract,
+            ));
+        }
+        lines.extend(pleb::extract::format_ui_gates_cue(
+            &doc.ui_gates,
+            InDomRescue::for_document(extract_opts.format, extract_opts.scope, false),
+            Surface::CliExtract,
+        ));
+        if doc.feed_ends.is_some() {
+            lines.extend(feed_cue(
+                content_bytes,
+                doc.truncated,
+                extract_opts.max_entries,
+            ));
+        }
+        if let Some(ref warning) = doc.warning {
+            lines.push(format!("Warning: {warning}"));
+        }
+        if metadata_only {
+            lines.push(format!("Truncated: {}", doc.truncated));
+        }
+        if let Some(next_offset) = doc.next_offset {
+            lines.push(format!("Next-Offset: {next_offset}"));
+        }
+        lines.push(format!("Bytes: {content_bytes} | Time: {timing_ms}ms"));
+        lines
+    });
+    let cut = (*pipes_page && output.is_none())
+        .then(|| {
+            cut_line(
+                extract_opts,
+                content_bytes,
+                doc.slice_origin,
+                doc.next_offset,
+            )
+        })
+        .flatten();
+    emit_plain_document(output.as_deref(), true, cut, &doc.content, stderr_lines)?;
     Ok(ExitCode::SUCCESS)
 }
 
-fn build_stats_query(
-    since: Option<String>,
-    month: Option<String>,
-    daily: bool,
-    section: Option<pleb::stats::StatsSection>,
-    provider: Option<search::ConcreteProvider>,
-    failures: bool,
-    limit: Option<usize>,
-) -> Result<pleb::stats::StatsQuery, CliError> {
-    let window = match (since, month) {
+fn build_stats_query(args: StatsQueryArgs) -> Result<pleb::stats::StatsQuery, CliError> {
+    let window = match (args.since, args.month) {
         (Some(raw), None) => pleb::stats::StatsWindow::parse_since(&raw)
             .map_err(|e| CliError::invalid_input(e.to_string()))?,
         (None, Some(raw)) => pleb::stats::StatsWindow::parse_month(&raw)
@@ -2178,10 +2092,10 @@ fn build_stats_query(
         (Some(_), Some(_)) => {
             return Err(CliError::invalid_input(
                 "--since cannot be combined with --month",
-            ));
+            ))
         }
     };
-    if let Some(n) = limit {
+    if let Some(n) = args.limit {
         if n == 0 || n > pleb::stats::MAX_FAILURE_LOG_ENTRIES {
             return Err(CliError::invalid_input(format!(
                 "--limit must be between 1 and {}",
@@ -2189,14 +2103,16 @@ fn build_stats_query(
             )));
         }
     }
-    let wants_failures =
-        failures || limit.is_some() || matches!(section, Some(pleb::stats::StatsSection::Failures));
-    if provider.is_some() && matches!(section, Some(pleb::stats::StatsSection::Failures)) {
+    let wants_failures = args.failures
+        || args.limit.is_some()
+        || matches!(args.section, Some(pleb::stats::StatsSection::Failures));
+    if args.provider.is_some() && matches!(args.section, Some(pleb::stats::StatsSection::Failures))
+    {
         return Err(CliError::invalid_input(
             "--provider can only be used with --section search or --section all",
         ));
     }
-    let effective_section = match (section, provider, wants_failures) {
+    let section = match (args.section, args.provider, wants_failures) {
         (Some(sec), Some(_), _)
             if !matches!(
                 sec,
@@ -2214,11 +2130,11 @@ fn build_stats_query(
     };
     Ok(pleb::stats::StatsQuery {
         window,
-        daily,
-        section: effective_section,
-        provider: provider.map(|p| p.as_str().to_string()),
+        daily: args.daily,
+        section,
+        provider: args.provider.map(|p| p.as_str().to_string()),
         include_failures: wants_failures,
-        failure_limit: limit,
+        failure_limit: args.limit,
     })
 }
 
@@ -2229,38 +2145,26 @@ fn emit_stats_query(
 ) -> Result<ExitCode, CliError> {
     let report = pleb::stats::query_stats(state_dir, query)
         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::StatsError, e))?;
-    if json {
-        print_json(&report)?;
-    } else {
-        print!("{}", pleb::stats::format_stats_report(&report));
-    }
-    Ok(ExitCode::SUCCESS)
+    emit_output(json, false, &report, |r| {
+        print!("{}", pleb::stats::format_stats_report(r))
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_sync_stats(
     state_dir: &Path,
     action: Option<StatsAction>,
-    since: Option<String>,
-    month: Option<String>,
-    daily: bool,
-    section: Option<pleb::stats::StatsSection>,
-    provider: Option<search::ConcreteProvider>,
-    refresh: bool,
-    failures: bool,
-    limit: Option<usize>,
+    args: StatsQueryArgs,
     quiet: bool,
     json: bool,
 ) -> Result<ExitCode, CliError> {
-    let has_query_flags = since.is_some()
-        || month.is_some()
-        || daily
-        || section.is_some()
-        || provider.is_some()
-        || refresh
-        || failures
-        || limit.is_some();
-
+    let has_query_flags = args.since.is_some()
+        || args.month.is_some()
+        || args.daily
+        || args.section.is_some()
+        || args.provider.is_some()
+        || args.refresh
+        || args.failures
+        || args.limit.is_some();
     if let Some(action) = action {
         match action {
             StatsAction::Reset {
@@ -2272,24 +2176,24 @@ fn run_sync_stats(
                         "query flags cannot be combined with `pleb stats reset`",
                     ));
                 }
-                let validated_before = match before.as_deref() {
-                    Some(raw) => Some(
-                        pleb::stats::validate_month_arg(raw).map_err(CliError::invalid_input)?,
-                    ),
-                    None => None,
-                };
-                let outcome =
-                    pleb::stats::reset_stats(state_dir, validated_before.as_deref(), failures_only)
-                        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::StatsError, e))?;
-                if json {
-                    print_json(&outcome)?;
-                } else if !quiet {
+                let cutoff = before
+                    .as_deref()
+                    .map(|raw| {
+                        pleb::stats::validate_month_arg(raw).map_err(CliError::invalid_input)
+                    })
+                    .transpose()?;
+                let outcome = pleb::stats::reset_stats(state_dir, cutoff.as_deref(), failures_only)
+                    .map_err(|e| CliError::runtime(CliRuntimeErrorKind::StatsError, e))?;
+                return emit_output(json, quiet, &outcome, |outcome| {
                     if failures_only {
-                        if outcome.failures_cleared {
-                            println!("Cleared recent failure log.");
-                        } else {
-                            println!("No recent failure log to clear.");
-                        }
+                        println!(
+                            "{}",
+                            if outcome.failures_cleared {
+                                "Cleared recent failure log."
+                            } else {
+                                "No recent failure log to clear."
+                            }
+                        );
                     } else if outcome.cleared_all {
                         if outcome.months_removed.is_empty()
                             && !outcome.journal_cleared
@@ -2297,29 +2201,28 @@ fn run_sync_stats(
                         {
                             println!("No usage stats to clear.");
                         } else {
-                            let failure_note = if outcome.failures_cleared {
+                            let note = if outcome.failures_cleared {
                                 ", failure log cleared"
                             } else {
                                 ""
                             };
                             println!(
-                                "Cleared usage stats ({} month file(s) removed{failure_note}).",
+                                "Cleared usage stats ({} month file(s) removed{note}).",
                                 outcome.months_removed.len()
                             );
                         }
                     } else if let Some(ref cutoff) = outcome.before {
-                        let failure_note = if outcome.failures_pruned > 0 {
+                        let note = if outcome.failures_pruned > 0 {
                             format!(", {} failure entry(ies) pruned", outcome.failures_pruned)
                         } else {
                             String::new()
                         };
                         println!(
-                            "Pruned {} month file(s) before {cutoff}{failure_note}.",
+                            "Pruned {} month file(s) before {cutoff}{note}.",
                             outcome.months_removed.len()
                         );
                     }
-                }
-                return Ok(ExitCode::SUCCESS);
+                });
             }
             StatsAction::Config { failure_log } => {
                 if has_query_flags {
@@ -2332,18 +2235,13 @@ fn run_sync_stats(
                         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::StatsError, e))?,
                     None => pleb::stats::resolve_stats_config(state_dir),
                 };
-                if json {
-                    print_json(&effective)?;
-                } else if !quiet {
-                    print!("{}", pleb::stats::format_stats_config(&effective));
-                }
-                return Ok(ExitCode::SUCCESS);
+                return emit_output(json, quiet, &effective, |cfg| {
+                    print!("{}", pleb::stats::format_stats_config(cfg))
+                });
             }
         }
     }
-
-    let query = build_stats_query(since, month, daily, section, provider, failures, limit)?;
-    emit_stats_query(state_dir, &query, json)
+    emit_stats_query(state_dir, &build_stats_query(args)?, json)
 }
 
 #[cfg(test)]

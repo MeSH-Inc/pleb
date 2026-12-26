@@ -19,7 +19,9 @@ use pleb::setup::{
 use pleb::transport::cef::{self, RendererProbe, RendererStatus};
 use serde::Serialize;
 
-use crate::cli_output::{build_cdp_status, print_json, CdpStatusJson, CliError};
+use crate::cli_output::{
+    build_cdp_status, emit_output, format_coverage_caps, CdpStatusJson, CliError,
+};
 use crate::skill_setup_command::{probe_installed_skills, SkillStatusEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -37,6 +39,33 @@ pub(crate) struct DoctorCheck {
     pub(crate) summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) remediation: Option<String>,
+}
+
+impl DoctorCheck {
+    fn ok(name: &'static str, summary: impl Into<String>) -> Self {
+        Self {
+            name,
+            status: CheckStatus::Ok,
+            summary: summary.into(),
+            remediation: None,
+        }
+    }
+    fn warn(name: &'static str, summary: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            name,
+            status: CheckStatus::Warn,
+            summary: summary.into(),
+            remediation: Some(fix.into()),
+        }
+    }
+    fn err(name: &'static str, summary: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            name,
+            status: CheckStatus::Error,
+            summary: summary.into(),
+            remediation: Some(fix.into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,168 +109,120 @@ pub(crate) struct DoctorReport {
     pub(crate) live_search: Option<LiveSearchCheck>,
 }
 
+fn failed_live_search(start: std::time::Instant, error: impl std::fmt::Display) -> LiveSearchCheck {
+    LiveSearchCheck {
+        ok: false,
+        provider: None,
+        results: 0,
+        timing_ms: start.elapsed().as_millis() as u64,
+        error: Some(error.to_string()),
+    }
+}
+
 pub(crate) async fn run_doctor(
     config: RuntimeConfig,
     live: bool,
     quiet: bool,
     json: bool,
 ) -> Result<ExitCode, CliError> {
-    let mut checks: Vec<DoctorCheck> = Vec::new();
-
-    // 1. Binary & symlink stability.
+    let mut checks = Vec::new();
     let resolved_bin = resolve_pleb_binary(None)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "pleb".to_string());
-    let canonical_exe = std::env::current_exe().ok();
-    let bin_is_symlink = std::fs::symlink_metadata(&resolved_bin)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
-    let bin_summary = if bin_is_symlink {
-        format!(
-            "{resolved_bin} (symlink -> {})",
-            canonical_exe
-                .as_ref()
+    let bin_summary =
+        if std::fs::symlink_metadata(&resolved_bin).is_ok_and(|m| m.file_type().is_symlink()) {
+            let target = std::env::current_exe()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "resolved".to_string())
-        )
-    } else {
-        resolved_bin.clone()
-    };
-    checks.push(DoctorCheck {
-        name: "binary",
-        status: CheckStatus::Ok,
-        summary: bin_summary,
-        remediation: None,
-    });
+                .unwrap_or_else(|_| "resolved".to_string());
+            format!("{resolved_bin} (symlink -> {target})")
+        } else {
+            resolved_bin.clone()
+        };
+    checks.push(DoctorCheck::ok("binary", bin_summary));
 
-    // 2. Harnesses, hooks, and read-only harness config diagnostics.
     let evidence_collections = list_exposed_collections_readonly(&config.state_dir);
     let harnesses = inspect_harness_registrations();
-    let configured_harnesses: Vec<&str> = harnesses
-        .iter()
-        .filter(|h| h.status == "configured" || h.status == "present")
-        .map(|h| h.target)
-        .collect();
-    let unconfigured_harnesses: Vec<&str> = harnesses
-        .iter()
-        .filter(|h| matches!(h.status, "not_configured" | "disabled"))
-        .map(|h| h.target)
-        .collect();
-    if unconfigured_harnesses.is_empty() {
-        checks.push(DoctorCheck {
-            name: "harnesses",
-            status: CheckStatus::Ok,
-            summary: if configured_harnesses.is_empty() {
-                "no local agent harnesses detected".to_string()
-            } else {
-                format!("detected/configured: {}", configured_harnesses.join(", "))
-            },
-            remediation: None,
-        });
+    let pick = |wanted: &[&str]| -> Vec<&str> {
+        harnesses
+            .iter()
+            .filter(|h| wanted.contains(&h.status))
+            .map(|h| h.target)
+            .collect()
+    };
+    let configured_h = pick(&["configured", "present"]);
+    let unconfigured_h = pick(&["not_configured", "disabled"]);
+    checks.push(if unconfigured_h.is_empty() {
+        let msg = if configured_h.is_empty() {
+            "no local agent harnesses detected".into()
+        } else {
+            format!("detected/configured: {}", configured_h.join(", "))
+        };
+        DoctorCheck::ok("harnesses", msg)
     } else {
-        let mut summary = format!(
-            "installed but not registered/enabled for MCP: {}",
-            unconfigured_harnesses.join(", ")
-        );
-        if !configured_harnesses.is_empty() {
-            summary.push_str(&format!(
-                " (configured: {})",
-                configured_harnesses.join(", ")
-            ));
-        }
-        checks.push(DoctorCheck {
-            name: "harnesses",
-            status: CheckStatus::Warn,
-            summary,
-            remediation: Some(
-                "Run `pleb setup` to register pleb MCP in detected harnesses.".into(),
+        let extra = if configured_h.is_empty() {
+            String::new()
+        } else {
+            format!(" (configured: {})", configured_h.join(", "))
+        };
+        DoctorCheck::warn(
+            "harnesses",
+            format!(
+                "installed but not registered/enabled for MCP: {}{extra}",
+                unconfigured_h.join(", ")
             ),
-        });
-    }
+            "Run `pleb setup` to register pleb MCP in detected harnesses.",
+        )
+    });
 
     let claude_hook = inspect_claude_hooks(ClaudeScope::User);
-    let claude_mcp_configured = harnesses
+    let claude_mcp = harnesses
         .iter()
         .any(|h| h.target == "claude" && h.status == "configured");
-    if let Some(ref hook) = claude_hook {
-        match hook.status {
-            "configured" => checks.push(DoctorCheck {
-                name: "claude_hooks",
-                status: CheckStatus::Ok,
-                summary: format!(
-                    "mode={} ({})",
-                    hook.mode,
-                    hook.detail.as_deref().unwrap_or("active")
-                ),
-                remediation: None,
-            }),
-            "partial" => checks.push(DoctorCheck {
-                name: "claude_hooks",
-                status: CheckStatus::Warn,
-                summary: format!(
-                    "partial hooks ({})",
-                    hook.detail.as_deref().unwrap_or("missing pair")
-                ),
-                remediation: Some(
-                    "Run `pleb setup --target claude` to install paired WebFetch + WebSearch hooks."
-                        .into(),
-                ),
-            }),
-            "not_configured" if claude_mcp_configured => checks.push(DoctorCheck {
-                name: "claude_hooks",
-                status: CheckStatus::Warn,
-                summary: "pleb MCP registered in Claude Code without WebFetch/WebSearch hooks"
-                    .to_string(),
-                remediation: Some(
-                    "Run `pleb setup --target claude` (or `--hooks fallback`) to wire Claude Code hooks."
-                        .into(),
-                ),
-            }),
-            _ => checks.push(DoctorCheck {
-                name: "claude_hooks",
-                status: CheckStatus::Ok,
-                summary: format!("status={}", hook.status),
-                remediation: None,
-            }),
-        }
-    } else if claude_mcp_configured {
-        checks.push(DoctorCheck {
-            name: "claude_hooks",
-            status: CheckStatus::Warn,
-            summary: "pleb MCP registered in Claude Code without WebFetch/WebSearch hooks"
-                .to_string(),
-            remediation: Some(
-                "Run `pleb setup --target claude` (or `--hooks fallback`) to wire Claude Code hooks."
-                    .into(),
+    let hook_ok = |name, h: &HookSetupResult| {
+        DoctorCheck::ok(
+            name,
+            format!(
+                "mode={} ({})",
+                h.mode,
+                h.detail.as_deref().unwrap_or("active")
             ),
-        });
+        )
+    };
+    match claude_hook.as_ref() {
+        Some(h) if h.status == "configured" => checks.push(hook_ok("claude_hooks", h)),
+        Some(h) if h.status == "partial" => checks.push(DoctorCheck::warn(
+            "claude_hooks",
+            format!(
+                "partial hooks ({})",
+                h.detail.as_deref().unwrap_or("missing pair")
+            ),
+            "Run `pleb setup --target claude` to install paired WebFetch + WebSearch hooks.",
+        )),
+        Some(h) if h.status != "not_configured" => checks.push(DoctorCheck::ok(
+            "claude_hooks",
+            format!("status={}", h.status),
+        )),
+        _ if claude_mcp => checks.push(DoctorCheck::warn(
+            "claude_hooks",
+            "pleb MCP registered in Claude Code without WebFetch/WebSearch hooks",
+            "Run `pleb setup --target claude` (or `--hooks fallback`) to wire Claude Code hooks.",
+        )),
+        Some(h) => checks.push(DoctorCheck::ok(
+            "claude_hooks",
+            format!("status={}", h.status),
+        )),
+        None => {}
     }
 
     let antigravity_hook = inspect_antigravity_hooks();
-    if let Some(ref hook) = antigravity_hook {
-        match hook.status {
-            "configured" => checks.push(DoctorCheck {
-                name: "antigravity_hooks",
-                status: CheckStatus::Ok,
-                summary: format!(
-                    "mode={} ({})",
-                    hook.mode,
-                    hook.detail.as_deref().unwrap_or("active")
-                ),
-                remediation: None,
-            }),
-            "disabled" => checks.push(DoctorCheck {
-                name: "antigravity_hooks",
-                status: CheckStatus::Warn,
-                summary: format!(
-                    "disabled ({})",
-                    hook.detail.as_deref().unwrap_or("pleb-websearch disabled")
-                ),
-                remediation: Some(
-                    "Run `pleb setup --target antigravity` to re-enable or `--hooks none` to skip hooks."
-                        .into(),
-                ),
-            }),
+    if let Some(ref h) = antigravity_hook {
+        match h.status {
+            "configured" => checks.push(hook_ok("antigravity_hooks", h)),
+            "disabled" => checks.push(DoctorCheck::warn(
+                "antigravity_hooks",
+                format!("disabled ({})", h.detail.as_deref().unwrap_or("pleb-websearch disabled")),
+                "Run `pleb setup --target antigravity` to re-enable or `--hooks none` to skip hooks.",
+            )),
             _ => {}
         }
     }
@@ -250,101 +231,78 @@ pub(crate) async fn run_doctor(
         std::path::Path::new(&resolved_bin),
         !evidence_collections.is_empty(),
     );
-    for diag in &harness_diagnostics {
-        checks.push(DoctorCheck {
-            name: "harness_config",
-            status: CheckStatus::Warn,
-            summary: format!("{}: {}", diag.target, diag.summary),
-            remediation: Some(diag.remediation.clone()),
-        });
+    for d in &harness_diagnostics {
+        checks.push(DoctorCheck::warn(
+            "harness_config",
+            format!("{}: {}", d.target, d.summary),
+            &d.remediation,
+        ));
     }
 
-    // 3. Installed bundled skills drift.
     let skills = probe_installed_skills();
-    let stale_skills = skills.iter().filter(|s| s.status == "stale").count();
-    let modified_skills = skills.iter().filter(|s| s.status == "modified").count();
-    if skills.is_empty() {
-        checks.push(DoctorCheck {
-            name: "skills",
-            status: CheckStatus::Warn,
-            summary: "no bundled SKILL.md copies installed".to_string(),
-            remediation: Some("Run `pleb skill install` (or `pleb setup`).".into()),
-        });
-    } else if stale_skills > 0 || modified_skills > 0 {
-        checks.push(DoctorCheck {
-            name: "skills",
-            status: CheckStatus::Warn,
-            summary: format!(
-                "{} installed ({stale_skills} stale, {modified_skills} modified)",
+    let stale = skills.iter().filter(|s| s.status == "stale").count();
+    let modified = skills.iter().filter(|s| s.status == "modified").count();
+    checks.push(if skills.is_empty() {
+        DoctorCheck::warn(
+            "skills",
+            "no bundled SKILL.md copies installed",
+            "Run `pleb skill install` (or `pleb setup`).",
+        )
+    } else if stale > 0 || modified > 0 {
+        DoctorCheck::warn(
+            "skills",
+            format!(
+                "{} installed ({stale} stale, {modified} modified)",
                 skills.len()
             ),
-            remediation: Some(
-                "Run `pleb skill install` (or `--force` to overwrite local edits).".into(),
-            ),
-        });
+            "Run `pleb skill install` (or `--force` to overwrite local edits).",
+        )
     } else {
-        checks.push(DoctorCheck {
-            name: "skills",
-            status: CheckStatus::Ok,
-            summary: format!("{} installed (all up to date)", skills.len()),
-            remediation: None,
-        });
-    }
+        DoctorCheck::ok(
+            "skills",
+            format!("{} installed (all up to date)", skills.len()),
+        )
+    });
 
-    // 4. Transport: Cronet, CEF, CDP, Daemon.
     let cronet_enabled = cfg!(feature = "cronet");
-    checks.push(DoctorCheck {
-        name: "cronet",
-        status: if cronet_enabled {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Warn
-        },
-        summary: if cronet_enabled {
-            "enabled (Chromium TLS/HTTP2/QUIC)".to_string()
-        } else {
-            "disabled (http1 fallback)".to_string()
-        },
-        remediation: (!cronet_enabled)
-            .then(|| "Rebuild with `--features cronet` for Chrome TLS/HTTP2/QUIC.".into()),
+    checks.push(if cronet_enabled {
+        DoctorCheck::ok("cronet", "enabled (Chromium TLS/HTTP2/QUIC)")
+    } else {
+        DoctorCheck::warn(
+            "cronet",
+            "disabled (http1 fallback)",
+            "Rebuild with `--features cronet` for Chrome TLS/HTTP2/QUIC.",
+        )
     });
 
     let cef_probe = config.probe_cef_renderer();
     let cef_renderer = cef_probe.to_status();
-    match &cef_probe {
-        RendererProbe::Ready(path) => checks.push(DoctorCheck {
-            name: "cef_renderer",
-            status: CheckStatus::Ok,
-            summary: format!("ready ({})", path.display()),
-            remediation: None,
-        }),
-        RendererProbe::NotInstalled => checks.push(DoctorCheck {
-            name: "cef_renderer",
-            status: CheckStatus::Ok,
-            summary: "not installed (optional SPA escalation)".to_string(),
-            remediation: None,
-        }),
+    checks.push(match &cef_probe {
+        RendererProbe::Ready(p) => {
+            DoctorCheck::ok("cef_renderer", format!("ready ({})", p.display()))
+        }
+        RendererProbe::NotInstalled => {
+            DoctorCheck::ok("cef_renderer", "not installed (optional SPA escalation)")
+        }
         RendererProbe::ProtocolMismatch {
             path,
             found,
             expected,
-        } => checks.push(DoctorCheck {
-            name: "cef_renderer",
-            status: CheckStatus::Error,
-            summary: format!(
+        } => DoctorCheck::err(
+            "cef_renderer",
+            format!(
                 "protocol mismatch at {} (found {}, expected {expected})",
                 path.display(),
                 found.as_deref().unwrap_or("none")
             ),
-            remediation: Some(format!("Rebuild with: {}", cef::rebuild_command_hint())),
-        }),
-    }
+            format!("Rebuild with: {}", cef::rebuild_command_hint()),
+        ),
+    });
 
     let daemon = daemon_status_json(&config.state_dir).await;
-    checks.push(DoctorCheck {
-        name: "daemon",
-        status: CheckStatus::Ok,
-        summary: if daemon.running {
+    checks.push(DoctorCheck::ok(
+        "daemon",
+        if daemon.running {
             format!(
                 "running (pid {}, cronet_slots={}, cef_alive={})",
                 daemon.pid.unwrap_or(0),
@@ -352,145 +310,52 @@ pub(crate) async fn run_doctor(
                 daemon.cef_renderers_alive
             )
         } else {
-            "stopped (auto-starts on demand)".to_string()
+            "stopped (auto-starts on demand)".into()
         },
-        remediation: None,
-    });
+    ));
 
     let processes = running_pleb_processes(daemon.pid.as_slice());
     let outdated: Vec<String> = processes
         .outdated
         .iter()
-        .map(|process| match &process.parent {
-            Some(parent) => format!("pid {} ({parent})", process.pid),
-            None => format!("pid {}", process.pid),
+        .map(|p| match &p.parent {
+            Some(parent) => format!("pid {} ({parent})", p.pid),
+            None => format!("pid {}", p.pid),
         })
         .collect();
-    checks.push(DoctorCheck {
-        name: "processes",
-        status: if outdated.is_empty() {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Warn
-        },
-        summary: if outdated.is_empty() {
-            format!("{} running (all on the installed binary)", processes.running)
-        } else {
-            format!(
-                "{} of {} running on a replaced binary: {}",
-                outdated.len(),
-                processes.running,
-                outdated.join(", ")
-            )
-        },
-        remediation: (!outdated.is_empty()).then(|| {
-            "MCP servers newer than 1.0.0-rc.13 switch on their next call; restart the listed app or session for older ones.".into()
-        }),
+    checks.push(if outdated.is_empty() {
+        DoctorCheck::ok("processes", format!("{} running (all on the installed binary)", processes.running))
+    } else {
+        DoctorCheck::warn(
+            "processes",
+            format!("{} of {} running on a replaced binary: {}", outdated.len(), processes.running, outdated.join(", ")),
+            "MCP servers newer than 1.0.0-rc.13 switch on their next call; restart the listed app or session for older ones.",
+        )
     });
 
     let pdf_sandbox = probe_pdf_worker_sandbox_status();
-    checks.push(DoctorCheck {
-        name: "pdf_sandbox",
-        status: if pdf_sandbox.posture.is_kernel_enforced() {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Warn
-        },
-        summary: format!("{} ({})", pdf_sandbox.posture.as_str(), pdf_sandbox.detail),
-        remediation: match pdf_sandbox.posture {
-            PdfSandboxPosture::SeccompAllowlist | PdfSandboxPosture::Seatbelt => None,
-            PdfSandboxPosture::DegradedEnosys => Some(
-                "Kernel or container runtime disabled seccomp(2) (ENOSYS); run on a seccomp-enabled Linux kernel/container for full syscall allowlist isolation.".into(),
-            ),
-            PdfSandboxPosture::RlimitOnly => Some(
-                "PDF worker is running with Layer 1 POSIX rlimit containment only (no nested kernel MAC sandbox); see SECURITY.md §3.3.".into(),
-            ),
-        },
+    let pdf_summary = format!("{} ({})", pdf_sandbox.posture.as_str(), pdf_sandbox.detail);
+    checks.push(match pdf_sandbox.posture {
+        PdfSandboxPosture::SeccompAllowlist | PdfSandboxPosture::Seatbelt => DoctorCheck::ok("pdf_sandbox", pdf_summary),
+        PdfSandboxPosture::DegradedEnosys => DoctorCheck::warn(
+            "pdf_sandbox",
+            pdf_summary,
+            "Kernel or container runtime disabled seccomp(2) (ENOSYS); run on a seccomp-enabled Linux kernel/container for full syscall allowlist isolation.",
+        ),
+        PdfSandboxPosture::RlimitOnly => DoctorCheck::warn(
+            "pdf_sandbox",
+            pdf_summary,
+            "PDF worker is running with Layer 1 POSIX rlimit containment only (no nested kernel MAC sandbox); see SECURITY.md §3.3.",
+        ),
     });
 
-    // 5. Credentials vault, Keychain readability, CDP access, and search provider standing.
     let (search_providers, search_onboarding, cdp_renderer) =
-        match auth::resolve_all_provider_results(&config.state_dir) {
-            Ok(all_creds) => {
-                let cdp_access = auth::cdp_access_status_from_results(&all_creds);
-                let cdp_renderer = build_cdp_status(&config, cdp_access);
-                let cred_errors: Vec<String> = all_creds
-                    .iter()
-                    .filter_map(|(provider, res)| {
-                        res.as_ref()
-                            .err()
-                            .map(|err| format!("{}: {err}", provider.as_str()))
-                    })
-                    .collect();
-                if cred_errors.is_empty() {
-                    checks.push(DoctorCheck {
-                        name: "credentials",
-                        status: CheckStatus::Ok,
-                        summary: "credential store readable".to_string(),
-                        remediation: None,
-                    });
-                } else {
-                    checks.push(DoctorCheck {
-                        name: "credentials",
-                        status: CheckStatus::Error,
-                        summary: format!("credential errors: {}", cred_errors.join("; ")),
-                        remediation: Some(
-                            "Inspect Keychain access or `~/.pleb/credentials.json` (`0600`) and run `pleb auth status`."
-                                .into(),
-                        ),
-                    });
-                }
-                let statuses =
-                    search::search_provider_statuses_from_results(&config.state_dir, &all_creds);
-                drop(all_creds);
-                match statuses {
-                    Ok(statuses) => {
-                        let onboarding = search::search_onboarding(&config.state_dir, &statuses);
-                        record_search_checks(&mut checks, &statuses, &onboarding);
-                        (statuses, onboarding, cdp_renderer)
-                    }
-                    Err(err) => {
-                        checks.push(DoctorCheck {
-                            name: "search",
-                            status: CheckStatus::Error,
-                            summary: format!("failed to inspect search providers: {err:#}"),
-                            remediation: Some(
-                                "Run `pleb auth status` to inspect credentials.".into(),
-                            ),
-                        });
-                        (
-                            BTreeMap::new(),
-                            SearchOnboarding::unknown(err),
-                            cdp_renderer,
-                        )
-                    }
-                }
-            }
-            Err(err) => {
-                let cdp_renderer = build_cdp_status(&config, auth::CdpAccessStatus::default());
-                checks.push(DoctorCheck {
-                    name: "credentials",
-                    status: CheckStatus::Error,
-                    summary: format!("failed to read credential store: {err:#}"),
-                    remediation: Some(
-                        "Check Keychain unlock state or fix permissions/syntax on `~/.pleb/credentials.json` (`0600`)."
-                            .into(),
-                    ),
-                });
-                (
-                    BTreeMap::new(),
-                    SearchOnboarding::unknown(err),
-                    cdp_renderer,
-                )
-            }
-        };
+        inspect_credentials_and_search(&config, &mut checks);
 
-    // 6. Exposed MCP evidence collections (side-effect-free; probed earlier for harness checks).
-    checks.push(DoctorCheck {
-        name: "evidence",
-        status: CheckStatus::Ok,
-        summary: if evidence_collections.is_empty() {
-            "no MCP-exposed collections (CLI-only unless initialized with --mcp-access)".to_string()
+    checks.push(DoctorCheck::ok(
+        "evidence",
+        if evidence_collections.is_empty() {
+            "no MCP-exposed collections (CLI-only unless initialized with --mcp-access)".into()
         } else {
             let names: Vec<String> = evidence_collections
                 .iter()
@@ -498,10 +363,8 @@ pub(crate) async fn run_doctor(
                 .collect();
             format!("MCP-exposed: {}", names.join(", "))
         },
-        remediation: None,
-    });
+    ));
 
-    // 7. Optional `--live` 1-query search smoke check (never pollutes research history).
     let live_search = if live {
         let start = std::time::Instant::now();
         let mut probe_config = config.clone();
@@ -521,49 +384,31 @@ pub(crate) async fn run_doctor(
                         timing_ms: resp.timing_ms,
                         error: None,
                     },
-                    Err(err) => LiveSearchCheck {
-                        ok: false,
-                        provider: None,
-                        results: 0,
-                        timing_ms: start.elapsed().as_millis() as u64,
-                        error: Some(err.to_string()),
-                    },
+                    Err(err) => failed_live_search(start, err),
                 }
             }
-            Err(err) => LiveSearchCheck {
-                ok: false,
-                provider: None,
-                results: 0,
-                timing_ms: start.elapsed().as_millis() as u64,
-                error: Some(err.to_string()),
-            },
+            Err(err) => failed_live_search(start, err),
         };
-        if probe.ok {
-            checks.push(DoctorCheck {
-                name: "live_search",
-                status: CheckStatus::Ok,
-                summary: format!(
+        checks.push(if probe.ok {
+            DoctorCheck::ok(
+                "live_search",
+                format!(
                     "provider={} ({} result(s), {}ms)",
                     probe.provider.as_deref().unwrap_or("unknown"),
                     probe.results,
                     probe.timing_ms
                 ),
-                remediation: None,
-            });
+            )
         } else {
-            checks.push(DoctorCheck {
-                name: "live_search",
-                status: CheckStatus::Error,
-                summary: format!(
+            DoctorCheck::err(
+                "live_search",
+                format!(
                     "live search probe failed: {}",
                     probe.error.as_deref().unwrap_or("unknown error")
                 ),
-                remediation: Some(
-                    "Check network connectivity and configured provider keys (`pleb auth status`)."
-                        .into(),
-                ),
-            });
-        }
+                "Check network connectivity and configured provider keys (`pleb auth status`).",
+            )
+        });
         Some(probe)
     } else {
         None
@@ -578,7 +423,6 @@ pub(crate) async fn run_doctor(
         .filter(|c| c.status == CheckStatus::Warn)
         .count();
     let ok = errors == 0;
-
     let report = DoctorReport {
         ok,
         version: env!("CARGO_PKG_VERSION"),
@@ -600,38 +444,93 @@ pub(crate) async fn run_doctor(
         evidence_collections,
         live_search,
     };
-
-    if json {
-        print_json(&report)?;
-    } else if !quiet {
+    emit_output(json, quiet, &report, |report| {
         println!("pleb doctor ({})", report.version);
-        for check in &report.checks {
-            let tag = match check.status {
+        for c in &report.checks {
+            let tag = match c.status {
                 CheckStatus::Ok => "ok",
                 CheckStatus::Warn => "warn",
                 CheckStatus::Error => "ERROR",
             };
-            println!("  [{tag}] {}: {}", check.name, check.summary);
-            if let Some(ref fix) = check.remediation {
+            println!("  [{tag}] {}: {}", c.name, c.summary);
+            if let Some(ref fix) = c.remediation {
                 println!("        fix: {fix}");
             }
         }
         if ok {
             println!(
-                "Doctor: ok ({} checks, {} warning(s))",
-                report.checks.len(),
-                warnings
+                "Doctor: ok ({} checks, {warnings} warning(s))",
+                report.checks.len()
             );
         } else {
             println!("Doctor: failed ({errors} error(s), {warnings} warning(s))");
         }
-    }
-
+    })?;
     Ok(if ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
+}
+
+fn inspect_credentials_and_search(
+    config: &RuntimeConfig,
+    checks: &mut Vec<DoctorCheck>,
+) -> (
+    BTreeMap<String, SearchProviderStatus>,
+    SearchOnboarding,
+    CdpStatusJson,
+) {
+    let all_creds = match auth::resolve_all_provider_results(&config.state_dir) {
+        Ok(creds) => creds,
+        Err(err) => {
+            checks.push(DoctorCheck::err(
+                "credentials",
+                format!("failed to read credential store: {err:#}"),
+                "Check Keychain unlock state or fix permissions/syntax on `~/.pleb/credentials.json` (`0600`).",
+            ));
+            return (
+                BTreeMap::new(),
+                SearchOnboarding::unknown(err),
+                build_cdp_status(config, auth::CdpAccessStatus::default()),
+            );
+        }
+    };
+    let cdp_renderer = build_cdp_status(config, auth::cdp_access_status_from_results(&all_creds));
+    let cred_errors: Vec<String> = all_creds
+        .iter()
+        .filter_map(|(p, r)| r.as_ref().err().map(|e| format!("{}: {e}", p.as_str())))
+        .collect();
+    checks.push(if cred_errors.is_empty() {
+        DoctorCheck::ok("credentials", "credential store readable")
+    } else {
+        DoctorCheck::err(
+            "credentials",
+            format!("credential errors: {}", cred_errors.join("; ")),
+            "Inspect Keychain access or `~/.pleb/credentials.json` (`0600`) and run `pleb auth status`.",
+        )
+    });
+    let statuses = search::search_provider_statuses_from_results(&config.state_dir, &all_creds);
+    drop(all_creds);
+    match statuses {
+        Ok(statuses) => {
+            let onboarding = search::search_onboarding(&config.state_dir, &statuses);
+            record_search_checks(checks, &statuses, &onboarding);
+            (statuses, onboarding, cdp_renderer)
+        }
+        Err(err) => {
+            checks.push(DoctorCheck::err(
+                "search",
+                format!("failed to inspect search providers: {err:#}"),
+                "Run `pleb auth status` to inspect credentials.",
+            ));
+            (
+                BTreeMap::new(),
+                SearchOnboarding::unknown(err),
+                cdp_renderer,
+            )
+        }
+    }
 }
 
 fn record_search_checks(
@@ -642,26 +541,20 @@ fn record_search_checks(
     let configured: Vec<&str> = statuses
         .iter()
         .filter(|(_, s)| s.configured)
-        .map(|(name, _)| name.as_str())
+        .map(|(n, _)| n.as_str())
         .collect();
     if configured.is_empty() {
-        let status = if onboarding.state == SearchOnboardingState::Declined {
-            CheckStatus::Ok
+        checks.push(if onboarding.state == SearchOnboardingState::Declined {
+            DoctorCheck::ok("search", "no API keys configured (duckduckgo zero-key fallback only)")
         } else {
-            CheckStatus::Warn
-        };
-        checks.push(DoctorCheck {
-            name: "search",
-            status,
-            summary: "no API keys configured (duckduckgo zero-key fallback only)".to_string(),
-            remediation: (status == CheckStatus::Warn).then(|| {
-                "Run `pleb auth import-env` or `pleb auth setup --dialog` to add a free-tier provider."
-                    .into()
-            }),
+            DoctorCheck::warn(
+                "search",
+                "no API keys configured (duckduckgo zero-key fallback only)",
+                "Run `pleb auth import-env` or `pleb auth setup --dialog` to add a free-tier provider.",
+            )
         });
         return;
     }
-
     let exhausted: Vec<&str> = statuses
         .iter()
         .filter(|(_, s)| {
@@ -670,29 +563,20 @@ fn record_search_checks(
                     .as_ref()
                     .is_some_and(|b| b.standing == BudgetStanding::Exhausted)
         })
-        .map(|(name, _)| name.as_str())
+        .map(|(n, _)| n.as_str())
         .collect();
     let cooled: Vec<String> = statuses
         .iter()
         .filter(|(_, s)| s.configured && s.cooldown_remaining_secs > 0)
-        .map(|(name, s)| format!("{name} ({}s)", s.cooldown_remaining_secs))
+        .map(|(n, s)| format!("{n} ({}s)", s.cooldown_remaining_secs))
         .collect();
-
     let mut summary = configured.join(", ");
-    if let Some(ref cov) = onboarding.coverage {
-        let mut caps = Vec::new();
-        if cov.exact {
-            caps.push("exact");
-        }
-        if cov.semantic {
-            caps.push("semantic");
-        }
-        if cov.unmetered {
-            caps.push("unmetered");
-        }
-        if !caps.is_empty() {
-            summary.push_str(&format!(" [{}]", caps.join(" + ")));
-        }
+    if let Some(caps) = onboarding
+        .coverage
+        .as_ref()
+        .and_then(|c| format_coverage_caps(c.exact, c.semantic, c.unmetered))
+    {
+        summary.push_str(&format!(" [{caps}]"));
     }
     if !exhausted.is_empty() {
         summary.push_str(&format!("; exhausted: {}", exhausted.join(", ")));
@@ -700,19 +584,20 @@ fn record_search_checks(
     if !cooled.is_empty() {
         summary.push_str(&format!("; cooldown: {}", cooled.join(", ")));
     }
-
-    let all_exhausted = exhausted.len() == configured.len();
-    checks.push(DoctorCheck {
-        name: "search",
-        status: if all_exhausted || !exhausted.is_empty() || !cooled.is_empty() {
-            CheckStatus::Warn
-        } else {
-            CheckStatus::Ok
-        },
-        summary,
-        remediation: (!exhausted.is_empty()).then(|| {
-            "Run `pleb auth budget` to inspect remaining credits or add another search provider."
-                .into()
-        }),
+    checks.push(if !exhausted.is_empty() {
+        DoctorCheck::warn(
+            "search",
+            summary,
+            "Run `pleb auth budget` to inspect remaining credits or add another search provider.",
+        )
+    } else if !cooled.is_empty() {
+        DoctorCheck {
+            name: "search",
+            status: CheckStatus::Warn,
+            summary,
+            remediation: None,
+        }
+    } else {
+        DoctorCheck::ok("search", summary)
     });
 }

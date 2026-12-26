@@ -9,7 +9,7 @@ use pleb::auth;
 use pleb::cli::{Cli, Command};
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::daemon::DaemonStatusJson;
-use pleb::extract::{ExtractOptions, InDomRescue, OutputFormat, SliceOrigin};
+use pleb::extract::{ExtractOptions, ExtractionScope, InDomRescue, OutputFormat, SliceOrigin};
 use pleb::fetch::{self, BatchItemResult, FetchError, FetchOptions};
 use pleb::policy::ResourcePolicy;
 use pleb::schema::{contract_catalog, SchemaOperation};
@@ -21,6 +21,8 @@ use serde::Serialize;
 use crate::skill_setup_command::SkillStatusEntry;
 use crate::stdout_target::stdout_is_separate_pipe;
 
+pub(crate) use pleb::context::write_private_file_atomic as write_file_atomic;
+
 #[derive(Debug)]
 pub(crate) struct CliError {
     pub(crate) message: String,
@@ -31,46 +33,42 @@ pub(crate) struct CliError {
 }
 
 impl CliError {
-    pub(crate) fn invalid_input(message: impl Into<String>) -> Self {
+    pub(crate) const AUTH_LOGIN_WALL_HINT: &'static str = fetch::AUTH_LOGIN_WALL_HINT;
+
+    pub(crate) fn with_exit(kind: &'static str, exit_code: u8, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            kind: "invalid_input",
+            kind,
             hint: None,
             block_reason: None,
-            exit_code: 6,
+            exit_code,
         }
+    }
+
+    pub(crate) fn invalid_input(message: impl Into<String>) -> Self {
+        Self::with_exit("invalid_input", 6, message)
     }
 
     pub(crate) fn invalid_argument(error: ArgumentError, surface: Surface) -> Self {
         Self::invalid_input(error.render(surface))
     }
 
-    pub(crate) const AUTH_LOGIN_WALL_HINT: &'static str = fetch::AUTH_LOGIN_WALL_HINT;
-
     pub(crate) fn from_fetch(err: FetchError) -> Self {
         Self::from_fetch_with_auth(err, false)
     }
 
     pub(crate) fn from_fetch_with_auth(err: FetchError, authenticated: bool) -> Self {
-        let block_reason = err.block_reason();
-        let hint = fetch::fetch_error_hint_for(&err, authenticated, Surface::CliFetch);
         Self {
-            hint,
+            hint: fetch::fetch_error_hint_for(&err, authenticated, Surface::CliFetch),
             kind: err.kind(),
-            block_reason,
+            block_reason: err.block_reason(),
             exit_code: err.exit_code().clamp(1, 255) as u8,
             message: err.to_string(),
         }
     }
 
     pub(crate) fn runtime(kind: CliRuntimeErrorKind, err: impl std::fmt::Display) -> Self {
-        Self {
-            message: err.to_string(),
-            kind: kind.as_str(),
-            hint: None,
-            block_reason: None,
-            exit_code: 1,
-        }
+        Self::with_exit(kind.as_str(), 1, err.to_string())
     }
 
     pub(crate) fn with_hint(mut self, hint: Option<&'static str>) -> Self {
@@ -79,13 +77,7 @@ impl CliError {
     }
 
     pub(crate) fn response_too_large(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            kind: "response_too_large",
-            hint: None,
-            block_reason: None,
-            exit_code: 8,
-        }
+        Self::with_exit("response_too_large", 8, message)
     }
 }
 
@@ -153,12 +145,8 @@ pub(crate) struct StatusJson {
     pub(crate) skills: Vec<SkillStatusEntry>,
 }
 
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
+fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 #[derive(Serialize)]
@@ -167,15 +155,15 @@ pub(crate) struct SearchReadCliOutput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) providers_used: Vec<&'static str>,
     pub(crate) items: Vec<BatchItemResult>,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) timing_ms: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) paced_ms: u64,
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) collapsed_duplicates: usize,
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) site_dropped_results: usize,
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) omitted_results: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) fallback_from: Vec<pleb::search::FallbackEntry>,
@@ -195,7 +183,6 @@ pub(crate) fn write_contract_catalog(
         .map_err(|err| CliError::runtime(CliRuntimeErrorKind::IoError, err))
 }
 
-/// Reports a failed stdout write, unless the reader just stopped early.
 pub(crate) fn stdout_result(written: std::io::Result<()>) -> Result<(), CliError> {
     match written {
         Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => {
@@ -210,6 +197,73 @@ pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::SerializationError, e))?;
     println!("{encoded}");
     Ok(())
+}
+
+pub(crate) fn emit_output<T: Serialize>(
+    json: bool,
+    quiet: bool,
+    value: &T,
+    text: impl FnOnce(&T),
+) -> Result<ExitCode, CliError> {
+    if json {
+        print_json(value)?;
+    } else if !quiet {
+        text(value);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn write_encoded_output(
+    path: Option<&Path>,
+    encoded: &str,
+    private_atomic: bool,
+) -> Result<(), CliError> {
+    if let Some(path) = path {
+        write_cli_output_file(path, format!("{encoded}\n").as_bytes(), private_atomic)
+    } else {
+        println!("{encoded}");
+        Ok(())
+    }
+}
+
+pub(crate) fn emit_plain_document(
+    output: Option<&Path>,
+    private_atomic: bool,
+    cut: Option<String>,
+    content: &str,
+    stderr_lines: Option<Vec<String>>,
+) -> Result<(), CliError> {
+    if let Some(lines) = stderr_lines {
+        let is_tty = std::io::stderr().is_terminal();
+        let mut block = String::new();
+        for line in lines {
+            block.push_str(&format_terminal_stderr_line(&line, is_tty));
+            block.push('\n');
+        }
+        block.push('\n');
+        eprint!("{block}");
+    }
+    if let Some(path) = output {
+        write_cli_output_file(path, content.as_bytes(), private_atomic)?;
+    } else {
+        if let Some(line) = cut {
+            write_terminal_stdout(&line);
+        }
+        write_terminal_stdout(content);
+    }
+    Ok(())
+}
+
+pub(crate) fn format_coverage_caps(exact: bool, semantic: bool, unmetered: bool) -> Option<String> {
+    let caps: Vec<&str> = [
+        ("exact", exact),
+        ("semantic", semantic),
+        ("unmetered", unmetered),
+    ]
+    .into_iter()
+    .filter_map(|(label, on)| on.then_some(label))
+    .collect();
+    (!caps.is_empty()).then(|| caps.join(" + "))
 }
 
 pub(crate) fn print_daemon_status(status: &DaemonStatusJson) {
@@ -236,17 +290,20 @@ pub(crate) fn build_cdp_status(
         .as_deref()
         .map(cdp::sanitize_cdp_url_for_display);
     let proxy_blocked = configured && config.proxy.is_active();
-    let status_error = if let Some(raw) = config.cdp_url.as_deref() {
-        if let Err(err) = cdp::validate_cdp_url(raw) {
-            Some(err.to_string())
-        } else if config.proxy.is_active() {
-            Some("CDP renderer disabled while --proxy / PLEB_PROXY is active".to_string())
-        } else {
-            access.status_error.clone()
-        }
-    } else {
-        access.status_error.clone()
-    };
+    let status_error = config
+        .cdp_url
+        .as_deref()
+        .and_then(|raw| {
+            cdp::validate_cdp_url(raw)
+                .err()
+                .map(|e| e.to_string())
+                .or_else(|| {
+                    config.proxy.is_active().then(|| {
+                        "CDP renderer disabled while --proxy / PLEB_PROXY is active".into()
+                    })
+                })
+        })
+        .or_else(|| access.status_error.clone());
     CdpStatusJson {
         configured,
         url,
@@ -260,25 +317,25 @@ pub(crate) fn build_cdp_status(
 pub(crate) fn print_cdp_status(status: &CdpStatusJson) {
     if !status.configured {
         println!("CDP renderer: not configured");
-    } else {
-        let mut line = format!(
-            "CDP renderer: {} (prefer_cdp: {})",
-            status.url.as_deref().unwrap_or("[invalid-cdp-url]"),
-            status.prefer_cdp
-        );
-        if status.proxy_blocked {
-            line.push_str(" [blocked by proxy]");
-        }
-        if status.access.configured {
-            if let Some(ref host) = status.access.access_host {
-                line.push_str(&format!(" | access_host: {host}"));
-            }
-        }
-        if let Some(ref err) = status.status_error {
-            line.push_str(&format!(" | error: {err}"));
-        }
-        println!("{line}");
+        return;
     }
+    let mut line = format!(
+        "CDP renderer: {} (prefer_cdp: {})",
+        status.url.as_deref().unwrap_or("[invalid-cdp-url]"),
+        status.prefer_cdp
+    );
+    if status.proxy_blocked {
+        line.push_str(" [blocked by proxy]");
+    }
+    if status.access.configured {
+        if let Some(ref host) = status.access.access_host {
+            line.push_str(&format!(" | access_host: {host}"));
+        }
+    }
+    if let Some(ref err) = status.status_error {
+        line.push_str(&format!(" | error: {err}"));
+    }
+    println!("{line}");
 }
 
 pub(crate) fn read_bounded_stdin(read_limit: usize) -> Result<Vec<u8>, CliError> {
@@ -296,78 +353,32 @@ pub(crate) fn read_bounded_stdin(read_limit: usize) -> Result<Vec<u8>, CliError>
     Ok(buf)
 }
 
-pub(crate) fn write_file_atomic(dest: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("output");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
-    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    drop(file);
-    if let Err(err) = std::fs::rename(&tmp_path, dest) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
-}
+pub(crate) const MAX_BATCH_STDIN_BYTES: usize = 16 * 1024 * 1024;
 
-const MAX_BATCH_STDIN_BYTES: usize = 16 * 1024 * 1024;
-
-pub(crate) fn read_bounded_batch_stdin() -> Result<Vec<String>, CliError> {
+pub(crate) fn read_bounded_urls_stdin(
+    max_bytes: usize,
+    label: &str,
+    max_urls: Option<usize>,
+) -> Result<Vec<String>, CliError> {
     let mut raw = Vec::new();
     std::io::stdin()
-        .take(MAX_BATCH_STDIN_BYTES as u64 + 1)
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut raw)
         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
-    if raw.len() > MAX_BATCH_STDIN_BYTES {
+    if raw.len() > max_bytes {
         return Err(CliError::invalid_input(format!(
-            "batch stdin exceeds {MAX_BATCH_STDIN_BYTES} byte limit"
+            "{label} exceeds {max_bytes} byte limit"
         )));
     }
     let text = String::from_utf8(raw)
-        .map_err(|_| CliError::invalid_input("batch stdin must be valid UTF-8"))?;
+        .map_err(|_| CliError::invalid_input(format!("{label} must be valid UTF-8")))?;
     let parsed = fetch::parse_batch_stdin(&text);
     if parsed.is_empty() {
         return Err(CliError::invalid_input("no URLs provided on stdin"));
     }
-    Ok(parsed)
-}
-
-pub(crate) fn read_bounded_auth_batch_stdin() -> Result<Vec<String>, CliError> {
-    use pleb::auth::storage_state::{MAX_AUTH_BATCH_BYTES, MAX_AUTH_BATCH_URLS};
-    let mut raw = Vec::new();
-    std::io::stdin()
-        .take(MAX_AUTH_BATCH_BYTES as u64 + 1)
-        .read_to_end(&mut raw)
-        .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))?;
-    if raw.len() > MAX_AUTH_BATCH_BYTES {
+    if let Some(limit) = max_urls.filter(|&limit| parsed.len() > limit) {
         return Err(CliError::invalid_input(format!(
-            "authenticated batch stdin exceeds {MAX_AUTH_BATCH_BYTES} byte limit"
-        )));
-    }
-    let text = String::from_utf8(raw)
-        .map_err(|_| CliError::invalid_input("authenticated batch stdin must be valid UTF-8"))?;
-    let parsed = fetch::parse_batch_stdin(&text);
-    if parsed.is_empty() {
-        return Err(CliError::invalid_input("no URLs provided on stdin"));
-    }
-    if parsed.len() > MAX_AUTH_BATCH_URLS {
-        return Err(CliError::invalid_input(format!(
-            "authenticated batch URL count ({}) exceeds limit of {MAX_AUTH_BATCH_URLS}",
+            "authenticated batch URL count ({}) exceeds limit of {limit}",
             parsed.len()
         )));
     }
@@ -386,15 +397,13 @@ pub(crate) fn preflight_authenticated_context(
 
     let pin = CookieDomainPin::parse(cookie_domain)
         .map_err(|e| CliError::invalid_input(e.to_string()))?;
-
-    let mut validated_origins = Vec::with_capacity(target_urls.len());
-    for raw in target_urls {
-        let origin = pin
-            .validate_target_url_str(raw)
-            .map_err(|e| CliError::invalid_input(e.to_string()))?;
-        validated_origins.push(origin);
-    }
-
+    let validated_origins = target_urls
+        .iter()
+        .map(|raw| {
+            pin.validate_target_url_str(raw)
+                .map_err(|e| CliError::invalid_input(e.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let jar = match jar_source {
         JarSource::Path(path) => PinnedCookieJar::from_path(path, pin),
         JarSource::Stdin => PinnedCookieJar::from_reader(std::io::stdin().lock(), pin),
@@ -419,21 +428,18 @@ pub(crate) fn preflight_authenticated_context(
         jar.ensure_usable_for_http(now)
             .map_err(|e| CliError::invalid_input(e.to_string()))?;
     }
-
-    // Validate/create private --output-dir ONLY after storage state and usable
-    // credential checks pass, so rejected invocations never modify directory modes.
+    // Validate/create private --output-dir only after credential checks pass.
     if let Some(ref out_dir) = output_dir {
         pleb::context::ensure_private_dir(out_dir)
             .map_err(|e| CliError::invalid_input(format!("invalid --output-dir: {e}")))?;
     }
-
     RuntimeContext::new_authenticated(config, jar, output_dir)
         .map_err(|e| CliError::runtime(CliRuntimeErrorKind::ContextError, e))
 }
 
 pub(crate) fn batch_jsonl_stdout() -> std::io::Result<impl Write> {
     use std::os::fd::AsFd;
-    // The standard stdout wrapper silently discards EBADF.
+    // Standard stdout silently discards EBADF.
     let descriptor = std::io::stdout().as_fd().try_clone_to_owned()?;
     Ok(std::io::BufWriter::new(std::fs::File::from(descriptor)))
 }
@@ -448,13 +454,11 @@ struct ByteCounter {
 impl Write for ByteCounter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let next = self.bytes.saturating_add(buf.len());
-        if let Some(limit) = self.limit {
-            if next >= limit {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "json exceeds budget",
-                ));
-            }
+        if self.limit.is_some_and(|limit| next >= limit) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "json exceeds budget",
+            ));
         }
         self.bytes = next;
         Ok(buf.len())
@@ -465,7 +469,7 @@ impl Write for ByteCounter {
     }
 }
 
-fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> std::io::Result<usize> {
+fn json_len<T: Serialize + ?Sized>(value: &T) -> std::io::Result<usize> {
     let mut counter = ByteCounter {
         bytes: 0,
         limit: None,
@@ -474,7 +478,7 @@ fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> std::io::Result<usize> {
     Ok(counter.bytes)
 }
 
-fn json_len_below<T: serde::Serialize + ?Sized>(
+fn json_len_below<T: Serialize + ?Sized>(
     value: &T,
     limit: usize,
 ) -> std::io::Result<Option<usize>> {
@@ -491,13 +495,8 @@ fn json_len_below<T: serde::Serialize + ?Sized>(
     }
 }
 
-fn decimal_digits(mut n: usize) -> usize {
-    let mut digits = 1;
-    while n >= 10 {
-        n /= 10;
-        digits += 1;
-    }
-    digits
+fn decimal_digits(n: usize) -> usize {
+    n.max(1).ilog10() as usize + 1
 }
 
 fn mutable_json_overhead(
@@ -511,24 +510,30 @@ fn mutable_json_overhead(
     let sections_len = if sections.is_empty() {
         0
     } else {
-        // `,"sections":` is 12 bytes, preceded by always-present `content`.
-        12 + json_len(sections)?
+        12 + json_len(sections)? // `,"sections":`
     };
-    let next_offset_len = next_offset.map_or(0, |n| {
-        // `,"next_offset":` is 15 bytes, always between `truncated` and `timing_ms`.
-        15 + decimal_digits(n)
-    });
-    let truncated_len = if truncated { 4 } else { 5 };
-    let find_expanded_len = find_expanded.map_or(0, |e| if e { 4 } else { 5 });
+    let next_offset_len = next_offset.map_or(0, |n| 15 + decimal_digits(n)); // `,"next_offset":`
     Ok(json_len(content)?
         + sections_len
         + decimal_digits(content_bytes)
-        + truncated_len
+        + usize::from(!truncated)
+        + 4
         + next_offset_len
-        + find_expanded_len)
+        + find_expanded.map_or(0, |e| if e { 4 } else { 5 }))
 }
 
-// Budget the encoded record, including escaping, optional metadata and LF.
+fn base_omission(index: usize, item: &BatchItemResult) -> (&str, Option<&str>, serde_json::Value) {
+    let (url, kind) = match item {
+        BatchItemResult::Success(s) => (s.url.as_str(), None),
+        BatchItemResult::Failure(f) => (f.url.as_str(), Some(f.kind.as_str())),
+    };
+    let mut omission = serde_json::json!({ "index": index, "omitted": true });
+    if let Some(kind) = kind {
+        omission["kind"] = serde_json::json!(kind);
+    }
+    (url, kind, omission)
+}
+
 pub(crate) fn bounded_jsonl(
     index: usize,
     item: &BatchItemResult,
@@ -544,85 +549,61 @@ pub(crate) fn bounded_jsonl(
 
     let mut bytes = Vec::new();
     if let BatchItemResult::Success(original) = item {
-        if let Some(orig_content) = original.content.as_deref() {
-            let high = orig_content.len();
-            if high > 0 {
-                // Measure invariant record bytes once so binary search never clones
-                // or re-serializes oversized `resources`/`ui_gates` arrays, and abort
-                // early if invariant metadata alone already exceeds `limit`.
-                let orig_mutable = mutable_json_overhead(
-                    orig_content,
-                    &original.sections,
-                    original.content_bytes,
-                    original.truncated,
-                    original.next_offset,
-                    original.find_result.as_ref().map(|f| f.expanded),
-                )?;
-                let projected_find_expanded = original.find_result.as_ref().map(|_| false);
-                let min_mutable_floor =
-                    2 + decimal_digits(0) + 4 + usize::from(projected_find_expanded.is_some()) * 5;
-                let max_full_len = limit
-                    .saturating_add(orig_mutable)
-                    .saturating_sub(min_mutable_floor);
-                if let Some(full_len) = json_len_below(item, max_full_len)? {
-                    let fixed_len = full_len - orig_mutable;
-                    let probe_len = |mid: usize| -> std::io::Result<usize> {
-                        if let Some((content, sections, content_bytes, next_offset)) =
-                            original.project_content_limit(mid, markdown)
-                        {
-                            Ok(fixed_len
-                                + mutable_json_overhead(
-                                    &content,
-                                    &sections,
-                                    content_bytes,
-                                    true,
-                                    next_offset,
-                                    projected_find_expanded,
-                                )?)
-                        } else {
-                            Ok(full_len)
-                        }
-                    };
-
-                    // Probe `mid = 0` first: if invariant metadata alone exceeds `limit`,
-                    // skip binary search and full-row cloning entirely.
-                    let len0 = probe_len(0)?;
-                    if len0 < limit {
-                        let mut best_mid = 0usize;
-                        let mut best_predicted = len0;
-                        let mut low = 1usize;
-                        let mut hi = high;
-                        while low < hi {
-                            let mid = low + (hi - low) / 2;
-                            let candidate_len = probe_len(mid)?;
-                            if candidate_len < limit {
-                                best_mid = mid;
-                                best_predicted = candidate_len;
-                                low = mid + 1;
-                            } else {
-                                hi = mid;
-                            }
-                        }
-                        let mut row = original.clone();
-                        row.limit_content(best_mid, markdown);
-                        bytes = Vec::with_capacity(best_predicted + 1);
-                        serde_json::to_writer(&mut bytes, &row)?;
-                        debug_assert_eq!(bytes.len(), best_predicted);
+        if let Some(orig_content) = original.content.as_deref().filter(|c| !c.is_empty()) {
+            let orig_mutable = mutable_json_overhead(
+                orig_content,
+                &original.sections,
+                original.content_bytes,
+                original.truncated,
+                original.next_offset,
+                original.find_result.as_ref().map(|f| f.expanded),
+            )?;
+            let projected_find = original.find_result.as_ref().map(|_| false);
+            let min_floor = 7 + usize::from(projected_find.is_some()) * 5;
+            let max_full = limit.saturating_add(orig_mutable).saturating_sub(min_floor);
+            if let Some(full_len) = json_len_below(item, max_full)? {
+                let fixed_len = full_len - orig_mutable;
+                let probe_len = |mid: usize| -> std::io::Result<usize> {
+                    if let Some((content, sections, content_bytes, next_offset)) =
+                        original.project_content_limit(mid, markdown)
+                    {
+                        Ok(fixed_len
+                            + mutable_json_overhead(
+                                &content,
+                                &sections,
+                                content_bytes,
+                                true,
+                                next_offset,
+                                projected_find,
+                            )?)
+                    } else {
+                        Ok(full_len)
                     }
+                };
+                let len0 = probe_len(0)?;
+                if len0 < limit {
+                    let (mut best_mid, mut best_len, mut low, mut hi) =
+                        (0usize, len0, 1usize, orig_content.len());
+                    while low < hi {
+                        let mid = low + (hi - low) / 2;
+                        let candidate_len = probe_len(mid)?;
+                        if candidate_len < limit {
+                            (best_mid, best_len, low) = (mid, candidate_len, mid + 1);
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let mut row = original.clone();
+                    row.limit_content(best_mid, markdown);
+                    bytes = Vec::with_capacity(best_len + 1);
+                    serde_json::to_writer(&mut bytes, &row)?;
+                    debug_assert_eq!(bytes.len(), best_len);
                 }
             }
         }
     }
     if bytes.is_empty() || bytes.len() >= limit {
-        bytes.clear();
-        let (url, kind) = match item {
-            BatchItemResult::Success(s) => (&s.url, None),
-            BatchItemResult::Failure(f) => (&f.url, Some(&f.kind)),
-        };
-        let mut omission = serde_json::json!({"index":index,"omitted":true});
-        if let Some(kind) = kind {
-            omission["kind"] = serde_json::json!(kind);
-        }
+        let (url, kind, mut omission) = base_omission(index, item);
         bytes = serde_json::to_vec(&omission)?;
         omission["ok"] = serde_json::json!(kind.is_none());
         omission["truncated"] = serde_json::json!(true);
@@ -648,19 +629,9 @@ pub(crate) fn jsonl_omission_record(
     index: usize,
     item: &BatchItemResult,
 ) -> std::io::Result<Vec<u8>> {
-    let (url, kind) = match item {
-        BatchItemResult::Success(s) => (&s.url, None),
-        BatchItemResult::Failure(f) => (&f.url, Some(&f.kind)),
-    };
-    let mut omission = serde_json::json!({
-        "index": index,
-        "omitted": true,
-        "ok": kind.is_none(),
-        "truncated": true,
-    });
-    if let Some(kind) = kind {
-        omission["kind"] = serde_json::json!(kind);
-    }
+    let (url, kind, mut omission) = base_omission(index, item);
+    omission["ok"] = serde_json::json!(kind.is_none());
+    omission["truncated"] = serde_json::json!(true);
     if url.len() <= 2048 {
         omission["url"] = serde_json::json!(url);
     }
@@ -691,12 +662,12 @@ pub(crate) fn write_cli_output_file(
     bytes: &[u8],
     private_atomic: bool,
 ) -> Result<(), CliError> {
-    if private_atomic {
-        pleb::context::write_private_file_atomic(path, bytes)
-            .map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))
+    let res = if private_atomic {
+        write_file_atomic(path, bytes)
     } else {
-        std::fs::write(path, bytes).map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))
-    }
+        std::fs::write(path, bytes)
+    };
+    res.map_err(|e| CliError::runtime(CliRuntimeErrorKind::IoError, e))
 }
 
 pub(crate) fn format_terminal_stdout(text: &str, is_tty: bool) -> Cow<'_, str> {
@@ -707,7 +678,6 @@ pub(crate) fn format_terminal_stdout(text: &str, is_tty: bool) -> Cow<'_, str> {
     }
 }
 
-/// Prints page text. A reader that stops early, such as `head`, is not an error.
 pub(crate) fn write_terminal_stdout(text: &str) {
     let mut stdout = std::io::stdout().lock();
     let rendered = format_terminal_stdout(text, stdout.is_terminal());
@@ -718,13 +688,10 @@ pub(crate) fn write_terminal_stdout(text: &str) {
     );
 }
 
-/// Backs this binary's `print!` and `println!`.
 pub(crate) fn print_stdout(text: std::fmt::Arguments<'_>) {
     accept_closed_pipe(std::io::stdout().lock().write_fmt(text));
 }
 
-/// Drops output nobody reads any more. The command still finishes its work and keeps its own
-/// exit code.
 fn accept_closed_pipe(written: std::io::Result<()>) {
     if let Err(err) = written {
         assert!(
@@ -734,10 +701,6 @@ fn accept_closed_pipe(written: std::io::Result<()>) {
     }
 }
 
-/// Whether this command prints a page as text into a pipe whose reader gets no stderr cue.
-///
-/// `2>&1 |` puts the cues into the same pipe, and a file keeps the page alone. `--quiet` and
-/// output that programs read as data never carry pleb's own lines.
 pub(crate) fn pipes_page_text(cli: &Cli) -> bool {
     if cli.global.quiet || cli.global.json {
         return false;
@@ -759,7 +722,6 @@ pub(crate) fn pipes_page_text(cli: &Cli) -> bool {
     format != OutputFormat::Html && output.is_none() && stdout_is_separate_pipe()
 }
 
-/// One line that repeats a failure for a reader without stderr. `row` names a batch position.
 pub(crate) fn failure_line(row: &str, exit_code: u8, message: &str) -> String {
     format!(
         "[pleb: {row}failed with exit code {exit_code}: {}]\n",
@@ -767,10 +729,8 @@ pub(crate) fn failure_line(row: &str, exit_code: u8, message: &str) -> String {
     )
 }
 
-/// Room a cut page leaves for [`cut_line`].
 const CUT_LINE_BYTES: usize = 112;
 
-/// Leaves room for [`cut_line`] inside the cap. A small cap goes to the page alone.
 pub(crate) fn reserve_cut_line(options: &mut ExtractOptions) {
     if options
         .max_bytes
@@ -780,7 +740,6 @@ pub(crate) fn reserve_cut_line(options: &mut ExtractOptions) {
     }
 }
 
-/// The line that starts a cut page: `head` drops the mark at the end.
 pub(crate) fn cut_line(
     options: &ExtractOptions,
     content_bytes: usize,
@@ -788,28 +747,31 @@ pub(crate) fn cut_line(
     next_offset: Option<usize>,
 ) -> Option<String> {
     let next = next_offset?;
-    // Focus matches never page, so an offset means the query fell back to the page start.
     let (reason, resume) = if options.focus.is_some() {
         ("no --focus match", "continue without --focus at --offset")
     } else {
         ("truncated", "continue with --offset")
     };
     let shown = if origin.total_bytes > 0 {
-        let (start, total) = (origin.start_offset, origin.total_bytes);
-        format!(", showing bytes {start}-{next} of {total}")
+        format!(
+            ", showing bytes {}-{next} of {}",
+            origin.start_offset, origin.total_bytes
+        )
     } else {
         String::new()
     };
     let line = format!("[pleb: {reason}{shown}; {resume} {next}]\n\n");
-    let fits = options
+    options
         .max_bytes
-        .is_none_or(|max| max >= 8 * CUT_LINE_BYTES && content_bytes + line.len() <= max);
-    fits.then_some(line)
+        .is_none_or(|max| max >= 8 * CUT_LINE_BYTES && content_bytes + line.len() <= max)
+        .then_some(line)
 }
 
 pub(crate) fn println_terminal(text: &str) {
-    let rendered = format_terminal_stdout(text, std::io::stdout().is_terminal());
-    println!("{rendered}");
+    println!(
+        "{}",
+        format_terminal_stdout(text, std::io::stdout().is_terminal())
+    );
 }
 
 pub(crate) fn format_terminal_stderr_line(line: &str, is_tty: bool) -> Cow<'_, str> {
@@ -827,8 +789,7 @@ pub(crate) fn format_terminal_stderr_block(block: &str, is_tty: bool) -> Cow<'_,
     let mut out: Option<String> = None;
     let mut offset = 0;
     for segment in block.split('\n') {
-        let cleaned = pleb::extract::sanitize_terminal_line(segment);
-        match (&mut out, cleaned) {
+        match (&mut out, pleb::extract::sanitize_terminal_line(segment)) {
             (Some(buf), cleaned) => {
                 if offset > 0 {
                     buf.push('\n');
@@ -845,20 +806,21 @@ pub(crate) fn format_terminal_stderr_block(block: &str, is_tty: bool) -> Cow<'_,
         }
         offset += segment.len() + 1;
     }
-    match out {
-        Some(buf) => Cow::Owned(buf),
-        None => Cow::Borrowed(block),
-    }
+    out.map_or(Cow::Borrowed(block), Cow::Owned)
 }
 
 pub(crate) fn eprint_terminal_block(block: &str) {
-    let rendered = format_terminal_stderr_block(block, std::io::stderr().is_terminal());
-    eprint!("{rendered}");
+    eprint!(
+        "{}",
+        format_terminal_stderr_block(block, std::io::stderr().is_terminal())
+    );
 }
 
 pub(crate) fn eprintln_terminal_line(line: &str) {
-    let rendered = format_terminal_stderr_line(line, std::io::stderr().is_terminal());
-    eprintln!("{rendered}");
+    eprintln!(
+        "{}",
+        format_terminal_stderr_line(line, std::io::stderr().is_terminal())
+    );
 }
 
 pub(crate) fn emit_cli_error(err: &CliError, json: bool) {
@@ -888,14 +850,15 @@ pub(crate) fn plain_cli_error(err: &CliError) -> String {
 
 pub(crate) fn plain_cli_message(err: &CliError) -> String {
     let message = plain_error_message(&err.message, err.exit_code, err.block_reason);
-    if err.kind == "invalid_citation"
-        || (err.block_reason == Some(pleb::policy::BlockReason::LoginWall) && err.hint.is_some())
-    {
-        if let Some(hint) = err.hint {
-            return format!("{message}; hint: {hint}");
+    match err.hint {
+        Some(hint)
+            if err.kind == "invalid_citation"
+                || err.block_reason == Some(pleb::policy::BlockReason::LoginWall) =>
+        {
+            format!("{message}; hint: {hint}")
         }
+        _ => message,
     }
-    message
 }
 
 pub(crate) fn plain_error_message(
@@ -937,15 +900,11 @@ pub(crate) fn feed_cue(
     })
 }
 
-fn strip_scope_concealed(value: &mut String, scope: pleb::extract::ExtractionScope) {
-    if scope != pleb::extract::ExtractionScope::Full {
-        value.retain(|c| !pleb::extract::is_concealed_unicode(c));
-    }
-}
-
-fn clean_manifest_line(value: &str, scope: pleb::extract::ExtractionScope) -> String {
+fn clean_manifest_line(value: &str, scope: ExtractionScope) -> String {
     let mut out = pleb::extract::sanitize_terminal_line(value).into_owned();
-    strip_scope_concealed(&mut out, scope);
+    if scope != ExtractionScope::Full {
+        out.retain(|c| !pleb::extract::is_concealed_unicode(c));
+    }
     out
 }
 
@@ -953,7 +912,7 @@ pub(crate) fn plain_manifest(
     title: &mut Option<String>,
     mime: Option<&str>,
     resources: &[pleb::extract::ResourceDescriptor],
-    scope: pleb::extract::ExtractionScope,
+    scope: ExtractionScope,
     offset: usize,
     limit: Option<usize>,
 ) -> (String, bool, Option<usize>) {
@@ -968,8 +927,11 @@ pub(crate) fn plain_manifest(
         pleb::extract::format_resource_manifest_markdown(resources)
     );
     let mut text = pleb::extract::sanitize_terminal_text(&raw_text).into_owned();
-    text.retain(|c| c == '\n' || !c.is_control());
-    strip_scope_concealed(&mut text, scope);
+    text.retain(|c| {
+        c == '\n'
+            || (!c.is_control()
+                && (scope == ExtractionScope::Full || !pleb::extract::is_concealed_unicode(c)))
+    });
     let start = text.ceil_char_boundary(offset.min(text.len()));
     let end = text.floor_char_boundary(
         start
@@ -1015,9 +977,7 @@ pub(crate) fn fetch_stderr_cues(
     let mut cues = Vec::new();
     let surface = Surface::CliFetch;
     cues.extend(markdown_source_cue(options.source, &res.strategy));
-    if let Some(ref find) = res.find_result {
-        cues.push(find_result_cue(find));
-    }
+    cues.extend(res.find_result.as_ref().map(find_result_cue));
     if res.feed_ends.is_some() {
         cues.extend(feed_cue(
             res.content_bytes,

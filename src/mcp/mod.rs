@@ -29,7 +29,7 @@ use explore::{call_crawl, call_map, call_search};
 use fetch::{call_extract, call_fetch};
 
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -40,18 +40,10 @@ use catalog::mcp_tool_definitions_for_profile;
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MCP_BATCH_RESPONSE_BYTES: usize = 256 * 1024;
-/// Content byte budget of a public batch item without `max_bytes`.
 pub(super) const DEFAULT_MCP_BATCH_ITEM_BYTES: usize = 12_000;
-/// Content bytes a public batch delivers across all items.
 pub(super) const MAX_MCP_BATCH_CONTENT_BYTES: usize = 120_000;
-/// Items a public batch (`urls` or `requests`) accepts.
 pub const MAX_MCP_BATCH_URLS: usize = 10;
-/// Bytes of inline `pleb_extract` `content`.
 pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
-/// Default content byte budget of an unprojected single-document MCP `pleb_fetch` or
-/// `pleb_extract` call when `max_bytes` is omitted (keeps typical docs whole while guarding
-/// LLM prompt caches on giant pages; explicit `max_bytes` overrides up to
-/// `MAX_MCP_DOCUMENT_OUTPUT_BYTES`).
 pub const DEFAULT_MCP_DOCUMENT_OUTPUT_BYTES: usize = 24 * 1024;
 pub const MAX_MCP_DOCUMENT_OUTPUT_BYTES: usize = 256 * 1024;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -223,9 +215,7 @@ fn fit_diagnostic_ref(mut message: String, len_of: impl Fn(&str) -> usize) -> St
     if len_of(&message) <= MAX_MCP_BATCH_RESPONSE_BYTES {
         return message;
     }
-
-    let mut low = 0;
-    let mut high = message.len().min(MAX_MCP_BATCH_RESPONSE_BYTES) + 1;
+    let (mut low, mut high) = (0, message.len().min(MAX_MCP_BATCH_RESPONSE_BYTES) + 1);
     while high - low > 1 {
         let mid = (low + high) / 2;
         let cut = crate::extract::floor_char_boundary(&message, mid);
@@ -273,14 +263,10 @@ async fn write_json_result<W: AsyncWrite + Unpin>(
             None => serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or(""))?,
         };
         if let Some(message) = payload["error"].as_str().map(str::to_owned) {
-            let build = |diagnostic: &str| {
+            let fitted_msg = fit_diagnostic_ref(message, |diagnostic| {
                 let mut candidate = payload.clone();
                 candidate["error"] = json!(diagnostic);
-                tool_error(structured, candidate)
-            };
-            let fitted_msg = fit_diagnostic_ref(message, |diagnostic| {
-                let err_result = build(diagnostic);
-                serialized_envelope_len_ref(&id, &err_result)
+                serialized_envelope_len_ref(&id, &tool_error(structured, candidate))
             });
             payload["error"] = json!(fitted_msg);
             let fitted_result = tool_error(structured, payload);
@@ -333,6 +319,18 @@ async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, payload: &Value)
     write_serialized_line(writer, payload).await
 }
 
+fn require_nonempty_str<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    err: &str,
+) -> Result<&'a str, RpcError> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RpcError::invalid_params(err))
+}
+
 fn protocol_request(
     ctx: &RuntimeContext,
     method: &str,
@@ -344,13 +342,11 @@ fn protocol_request(
             let params = params
                 .and_then(Value::as_object)
                 .ok_or_else(|| RpcError::invalid_params("initialize requires object params"))?;
-            let requested = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .filter(|version| !version.trim().is_empty())
-                .ok_or_else(|| {
-                    RpcError::invalid_params("protocolVersion must be a non-empty string")
-                })?;
+            let requested = require_nonempty_str(
+                params,
+                "protocolVersion",
+                "protocolVersion must be a non-empty string",
+            )?;
             if !params.get("capabilities").is_some_and(Value::is_object) {
                 return Err(RpcError::invalid_params("capabilities must be an object"));
             }
@@ -358,14 +354,8 @@ fn protocol_request(
                 .get("clientInfo")
                 .and_then(Value::as_object)
                 .ok_or_else(|| RpcError::invalid_params("clientInfo must be an object"))?;
-            let client_name = client
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| {
-                    RpcError::invalid_params("clientInfo.name must be a non-empty string")
-                })?;
+            let client_name =
+                require_nonempty_str(client, "name", "clientInfo.name must be a non-empty string")?;
             if !client.get("version").is_some_and(Value::is_string) {
                 return Err(RpcError::invalid_params(
                     "clientInfo.version must be a string",
@@ -375,7 +365,7 @@ fn protocol_request(
             let negotiated = SUPPORTED_PROTOCOLS
                 .iter()
                 .copied()
-                .find(|version| *version == requested)
+                .find(|v| *v == requested)
                 .unwrap_or(DEFAULT_PROTOCOL);
             *negotiated_protocol = Some(negotiated);
             let instructions = match ctx.config.mcp_profile {
@@ -391,15 +381,8 @@ fn protocol_request(
             };
             Ok(json!({
                 "protocolVersion": negotiated,
-                "capabilities": {
-                    "tools": {
-                        "listChanged": true
-                    }
-                },
-                "serverInfo": {
-                    "name": "pleb",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
+                "capabilities": { "tools": { "listChanged": true } },
+                "serverInfo": { "name": "pleb", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": format!("{instructions} Page reads return metadata JSON first, then page text. In a batch, block [n/total] is entry n of items or pages.")
             }))
         }
@@ -419,14 +402,9 @@ fn plan_request(
             "tools/call requires an object params",
         ));
     };
-    let name = params_obj
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| RpcError::invalid_params("missing tool name"))?
-        .to_owned();
+    let name = require_nonempty_str(&params_obj, "name", "missing tool name")?.to_owned();
     let args = match params_obj.remove("arguments") {
-        None => serde_json::Map::new(),
+        None => Map::new(),
         Some(Value::Object(map)) => map,
         Some(_) => {
             return Err(RpcError::invalid_params(
@@ -470,11 +448,7 @@ async fn call_tool(
             Ok(status) => format_mcp_status(budget, status),
             Err(err) => Ok(tool_error(
                 budget.structured,
-                json!({
-                    "error": format!("{err:#}"),
-                    "kind": "status_error",
-                    "exit_code": 1,
-                }),
+                json!({ "error": format!("{err:#}"), "kind": "status_error", "exit_code": 1 }),
             )),
         },
         ToolCall::Evidence(arguments) => {
@@ -492,11 +466,7 @@ pub(super) fn clamp_meta_field(raw: &str, max_chars: usize) -> String {
             out.push('…');
             break;
         }
-        if matches!(ch, '\n' | '\r') {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
+        out.push(if matches!(ch, '\n' | '\r') { ' ' } else { ch });
     }
     out
 }
@@ -510,11 +480,13 @@ pub(super) fn json_line_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
 }
 
 pub(super) fn serialized_tool_ok_envelope_len(req_id: &Value, text: &str) -> usize {
-    let result = ToolOkRef {
-        content: [TextBlockRef { kind: "text", text }],
-        is_error: false,
-    };
-    serialized_envelope_len_ref(req_id, &result)
+    serialized_envelope_len_ref(
+        req_id,
+        &ToolOkRef {
+            content: [TextBlockRef { kind: "text", text }],
+            is_error: false,
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -541,13 +513,9 @@ impl WireBudget<'_> {
     }
 
     pub(super) fn require_fit(self, result: Value) -> Result<Value, RpcError> {
-        if self.fits(&result) {
-            Ok(result)
-        } else {
-            Err(RpcError::invalid_params(
-                "mandatory response fields exceed the 256 KiB MCP wire limit",
-            ))
-        }
+        self.fitting(result).ok_or_else(|| {
+            RpcError::invalid_params("mandatory response fields exceed the 256 KiB MCP wire limit")
+        })
     }
 
     pub(super) fn fit_prefix(self, maximum: usize, candidate: impl Fn(usize) -> Value) -> Value {
@@ -568,7 +536,7 @@ fn format_mcp_status(budget: WireBudget<'_>, status: Value) -> Result<Value, Rpc
         .map(|providers| {
             providers
                 .iter()
-                .filter(|(_, provider)| provider["configured"] == true)
+                .filter(|(_, p)| p["configured"] == true)
                 .map(|(name, _)| name.as_str())
                 .collect::<Vec<_>>()
                 .join(",")
@@ -587,14 +555,12 @@ fn format_mcp_status(budget: WireBudget<'_>, status: Value) -> Result<Value, Rpc
     let summary = format!(
         "Cronet enabled: {} | CEF: {} | CDP configured: {} | Search providers: {}{evidence_part} | Daemon: {daemon}",
         status["cronet_enabled"],
-        status["cef_renderer"]["status"]
-            .as_str()
-            .unwrap_or_default(),
+        status["cef_renderer"]["status"].as_str().unwrap_or_default(),
         status["cdp_renderer"]["configured"],
         if configured_providers.is_empty() {
             "none (duckduckgo fallback)"
         } else {
-            configured_providers.as_str()
+            &configured_providers
         },
     );
     budget.require_fit(budget.success(summary, || status))
@@ -608,33 +574,19 @@ fn mcp_client_hint(
     let name = client_name?.trim().to_ascii_lowercase();
     if name.contains("claude") {
         Some(match profile {
-            McpProfile::Full => {
-                "Claude Code defers MCP tools behind ToolSearch; run `pleb setup --target claude` for WebFetch/WebSearch hooks, `--allow-read-tools` to pre-allow read-only pleb_* tools (never pleb_evidence), or `--profile core` for a compact 3-tool catalog."
-            }
-            McpProfile::Core => {
-                "Claude Code defers MCP tools behind ToolSearch; run `pleb setup --target claude --profile core --allow-read-tools` to pre-allow all 3 read-only core tools."
-            }
+            McpProfile::Full => "Claude Code defers MCP tools behind ToolSearch; run `pleb setup --target claude` for WebFetch/WebSearch hooks, `--allow-read-tools` to pre-allow read-only pleb_* tools (never pleb_evidence), or `--profile core` for a compact 3-tool catalog.",
+            McpProfile::Core => "Claude Code defers MCP tools behind ToolSearch; run `pleb setup --target claude --profile core --allow-read-tools` to pre-allow all 3 read-only core tools.",
         })
     } else if name.contains("codex") {
         Some(match (profile, has_exposed_evidence) {
-            (McpProfile::Full, true) => {
-                "Read-only pleb_* tools (including pleb_fetch) advertise readOnlyHint=true for Codex; for non-interactive pleb_evidence calls add `[mcp_servers.pleb.tools.pleb_evidence]` `approval_mode = \"approve\"` in config.toml (avoid blanket server approval), or use `--profile core` when evidence is unneeded."
-            }
-            (McpProfile::Full, false) => {
-                "All read-only pleb_* tools (including pleb_fetch) advertise readOnlyHint=true for Codex; use `--profile core` for a compact 3-tool catalog (<4 KiB) without pleb_evidence."
-            }
-            (McpProfile::Core, _) => {
-                "Running `--profile core`: all 3 exposed tools (pleb_fetch, pleb_search, pleb_status) advertise readOnlyHint=true for Codex."
-            }
+            (McpProfile::Full, true) => "Read-only pleb_* tools (including pleb_fetch) advertise readOnlyHint=true for Codex; for non-interactive pleb_evidence calls add `[mcp_servers.pleb.tools.pleb_evidence]` `approval_mode = \"approve\"` in config.toml (avoid blanket server approval), or use `--profile core` when evidence is unneeded.",
+            (McpProfile::Full, false) => "All read-only pleb_* tools (including pleb_fetch) advertise readOnlyHint=true for Codex; use `--profile core` for a compact 3-tool catalog (<4 KiB) without pleb_evidence.",
+            (McpProfile::Core, _) => "Running `--profile core`: all 3 exposed tools (pleb_fetch, pleb_search, pleb_status) advertise readOnlyHint=true for Codex.",
         })
     } else if name.contains("antigravity") || name == "agy" {
-        Some(
-            "Antigravity supports `pleb setup --target antigravity` (MCP, skill, and search_web hook) and opt-in `--allow-read-tools` for narrow `mcp(pleb/pleb_*)` allow rules (never pleb_evidence).",
-        )
+        Some("Antigravity supports `pleb setup --target antigravity` (MCP, skill, and search_web hook) and opt-in `--allow-read-tools` for narrow `mcp(pleb/pleb_*)` allow rules (never pleb_evidence).")
     } else if name.contains("cursor") && profile == McpProfile::Full {
-        Some(
-            "All read-only pleb_* tools advertise readOnlyHint=true; pass `pleb setup --target cursor --profile core` for a compact 3-tool catalog.",
-        )
+        Some("All read-only pleb_* tools advertise readOnlyHint=true; pass `pleb setup --target cursor --profile core` for a compact 3-tool catalog.")
     } else {
         None
     }
@@ -649,9 +601,6 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
         .configured_cdp_url()
         .map(|u| crate::transport::cdp::sanitize_cdp_url_for_display(&u));
     let prefer_cdp = ctx.config.prefer_cdp;
-
-    // Run blocking Keychain/credential, provider health, CEF binary inspection,
-    // page cache accounting, and evidence dir reads off the cooperative dispatcher.
     let probe_task = ctx.spawn_blocking_tracked(move || probe_runtime_status(&config));
     let daemon_status = crate::daemon::daemon_status_json(&state_dir).await;
     let probe = probe_task
@@ -663,11 +612,7 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
         "build_id": crate::daemon::BUILD_ID,
         "cronet_enabled": cfg!(feature = "cronet"),
         "cef_renderer": probe.cef_probe.to_status(),
-        "cdp_renderer": {
-            "configured": cdp_url.is_some(),
-            "url": cdp_url,
-            "prefer_cdp": prefer_cdp,
-        },
+        "cdp_renderer": { "configured": cdp_url.is_some(), "url": cdp_url, "prefer_cdp": prefer_cdp },
         "daemon": daemon_status,
         "state_dir": state_dir.display().to_string(),
         "page_cache": probe.page_cache,
@@ -690,10 +635,7 @@ pub(super) fn tool_ok(text: String) -> Value {
 }
 
 pub(super) fn tool_success(text: String, structured: Option<Value>) -> Value {
-    let mut result = json!({
-        "content": [{ "type": "text", "text": text }],
-        "isError": false,
-    });
+    let mut result = json!({ "content": [{ "type": "text", "text": text }], "isError": false });
     if let Some(structured) = structured {
         result["structuredContent"] = structured;
     }
@@ -701,31 +643,18 @@ pub(super) fn tool_success(text: String, structured: Option<Value>) -> Value {
 }
 
 pub(super) fn tool_structured_only(structured: Value) -> Value {
-    json!({
-        "content": [],
-        "isError": false,
-        "structuredContent": structured,
-    })
+    json!({ "content": [], "isError": false, "structuredContent": structured })
 }
 
-/// Result that carries page text: metadata JSON in the first block, then one block per page.
-///
-/// It never sets `structuredContent`. The MCP specification treats `content` as a copy of
-/// `structuredContent`, so Claude Code and Codex show the model only the latter when both are
-/// present, and page text kept in `content` would be lost.
+/// Never sets `structuredContent` alongside page text blocks (MCP clients hide `content` when both exist).
 pub(super) fn tool_pages(metadata: &Value, pages: Vec<String>) -> Value {
     let content: Vec<Value> = std::iter::once(metadata.to_string())
         .chain(pages.into_iter().filter(|page| !page.is_empty()))
         .map(|text| json!({ "type": "text", "text": text }))
         .collect();
-    json!({
-        "content": content,
-        "isError": false,
-    })
+    json!({ "content": content, "isError": false })
 }
 
-/// Page block of a multi-page result. The label ties it to entry `ordinal` of the metadata
-/// list, because clients may join blocks without a separator. An empty page has no block.
 pub(super) fn labeled_page(ordinal: usize, total: usize, url: &str, text: &str) -> String {
     if text.is_empty() {
         return String::new();
@@ -754,24 +683,27 @@ pub(super) fn lean_document_metadata(mut metadata: Value) -> Value {
 pub(super) fn tool_error(structured: bool, mut payload: Value) -> Value {
     if structured {
         payload.as_object_mut().unwrap().remove("exit_code");
-        let hint = payload["hint"].as_str().map_or_else(
-            || crate::fetch::recovery_hint(payload["kind"].as_str().unwrap_or_default()),
-            |hint| hint,
-        );
-        let hint = hint.to_owned();
+        let hint = payload["hint"]
+            .as_str()
+            .map_or_else(
+                || crate::fetch::recovery_hint(payload["kind"].as_str().unwrap_or_default()),
+                |h| h,
+            )
+            .to_owned();
         payload["hint"] = json!(hint);
         let text = format!(
             "{}: {} {hint}",
             payload["kind"].as_str().unwrap_or("error"),
             payload["error"].as_str().unwrap_or_default()
         );
-        return json!({"content":[{"type":"text","text":text}],"isError":true,"structuredContent":payload});
+        return json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": true,
+            "structuredContent": payload
+        });
     }
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "isError": true,
-    })
+    json!({ "content": [{ "type": "text", "text": text }], "isError": true })
 }
 
 pub(super) fn tool_error_from_fetch(structured: bool, err: &FetchError) -> Value {
@@ -780,11 +712,7 @@ pub(super) fn tool_error_from_fetch(structured: bool, err: &FetchError) -> Value
         "kind": err.kind(),
         "exit_code": err.exit_code(),
     });
-    if let Some(reason) = err.block_reason() {
-        payload["block_reason"] = json!(reason);
-    }
-    if let Some(hint) = crate::fetch::fetch_error_hint(err) {
-        payload["hint"] = json!(hint);
-    }
+    fetch::set_optional(&mut payload, "block_reason", err.block_reason());
+    fetch::set_optional(&mut payload, "hint", crate::fetch::fetch_error_hint(err));
     tool_error(structured, payload)
 }
