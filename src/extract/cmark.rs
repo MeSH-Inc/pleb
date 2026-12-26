@@ -17,14 +17,13 @@ pub(super) fn frontmatter_end(md: &str) -> usize {
 }
 
 pub(super) fn is_bare_ref_def(md: &str, dest: &str, has_title: bool, span: Range<usize>) -> bool {
-    if has_title || dest.contains(['/', '.', '#', '?', ':']) {
-        return false;
-    }
-    let after_colon = md
-        .get(span)
-        .and_then(|s| s.split_once(':'))
-        .map_or("", |(_, r)| r.trim_start());
-    !after_colon.starts_with('<')
+    !has_title
+        && !dest.contains(['/', '.', '#', '?', ':'])
+        && !md
+            .get(span)
+            .and_then(|s| s.split_once(':'))
+            .map_or("", |(_, r)| r.trim_start())
+            .starts_with('<')
 }
 
 pub(super) fn is_ignored_ref_def(
@@ -41,9 +40,21 @@ pub(super) fn is_non_bare_ref_def(line: &str) -> bool {
     !collect_defined_ref_labels(line).is_empty()
 }
 
+pub(super) fn is_ref_link(lt: LinkType) -> bool {
+    matches!(
+        lt,
+        LinkType::Reference
+            | LinkType::Collapsed
+            | LinkType::Shortcut
+            | LinkType::ReferenceUnknown
+            | LinkType::CollapsedUnknown
+            | LinkType::ShortcutUnknown
+    )
+}
+
 pub(super) fn collect_defined_ref_labels(md: &str) -> HashSet<String> {
     let body = &md[frontmatter_end(md)..];
-    let labels = Parser::new_ext(body, options())
+    Parser::new_ext(body, options())
         .reference_definitions()
         .iter()
         .filter(|(label, def)| {
@@ -57,8 +68,7 @@ pub(super) fn collect_defined_ref_labels(md: &str) -> HashSet<String> {
                 )
         })
         .map(|(label, _)| normalize_ref_label(label))
-        .collect();
-    labels
+        .collect()
 }
 
 pub(super) enum WalkItem<'a> {
@@ -83,35 +93,28 @@ pub(super) fn walk_events(
     skip_bare: bool,
     on_item: &mut dyn FnMut(WalkItem<'_>),
 ) {
-    let valid_def = |src: &str, label: &str, dest: &str, has_title: bool, span: Range<usize>| {
-        if skip_bare {
-            !is_ignored_ref_def(src, label, dest, has_title, span)
-        } else {
-            !label.trim_start().starts_with('^')
+    let collect = |src: &str, p: &Parser<'_, RefLinkCb<'_>>, f: &mut dyn FnMut(WalkItem<'_>)| {
+        let (mut max_cost, mut batch) = (0usize, Vec::new());
+        for (l, d) in p.reference_definitions().iter() {
+            f(WalkItem::Def(
+                l,
+                &d.dest,
+                d.title.as_deref(),
+                d.span.clone(),
+            ));
+            let keep = !l.trim_start().starts_with('^')
+                && (!skip_bare
+                    || !is_bare_ref_def(src, &d.dest, d.title.is_some(), d.span.clone()));
+            if keep {
+                max_cost = max_cost.max(d.dest.len() + d.title.as_deref().map_or(0, str::len));
+                batch.push((normalize_ref_label(l), d.span.clone()));
+            }
         }
+        (max_cost, batch)
     };
     let parser =
         Parser::new_with_broken_link_callback(body, options(), Some(RefLinkCb(extra_refs, None)));
-    let mut max_cost = 0usize;
-    let mut first_batch: Vec<(String, Range<usize>)> = Vec::new();
-    for (label, def) in parser.reference_definitions().iter() {
-        on_item(WalkItem::Def(
-            label,
-            &def.dest,
-            def.title.as_deref(),
-            def.span.clone(),
-        ));
-        if valid_def(
-            body,
-            label,
-            &def.dest,
-            def.title.is_some(),
-            def.span.clone(),
-        ) {
-            max_cost = max_cost.max(def.dest.len() + def.title.as_deref().map_or(0, str::len));
-            first_batch.push((normalize_ref_label(label), def.span.clone()));
-        }
-    }
+    let (max_cost, mut batch) = collect(body, &parser, on_item);
     if (body.len() / 3).saturating_mul(max_cost) < body.len().max(100_000) {
         parser
             .into_offset_iter()
@@ -119,43 +122,26 @@ pub(super) fn walk_events(
         return;
     }
     drop(parser);
-    let mut bytes = body.as_bytes().to_vec();
-    let mut masked = HashSet::new();
-    let mask_batch =
-        |batch: Vec<(String, Range<usize>)>, bytes: &mut [u8], masked: &mut HashSet<String>| {
-            for (norm, span) in batch {
-                masked.insert(norm);
-                bytes[span]
-                    .iter_mut()
-                    .filter(|b| !matches!(**b, b'\r' | b'\n'))
-                    .for_each(|b| *b = b' ');
-            }
-        };
-    if !first_batch.is_empty() {
-        mask_batch(first_batch, &mut bytes, &mut masked);
-        for _ in 1..4 {
-            let Ok(cur) = std::str::from_utf8(&bytes) else {
-                return;
-            };
-            let batch: Vec<(String, Range<usize>)> = Parser::new_ext(cur, options())
-                .reference_definitions()
-                .iter()
-                .filter(|(l, d)| valid_def(cur, l, &d.dest, d.title.is_some(), d.span.clone()))
-                .map(|(l, d)| {
-                    on_item(WalkItem::Def(
-                        l,
-                        &d.dest,
-                        d.title.as_deref(),
-                        d.span.clone(),
-                    ));
-                    (normalize_ref_label(l), d.span.clone())
-                })
-                .collect();
-            if batch.is_empty() {
-                break;
-            }
-            mask_batch(batch, &mut bytes, &mut masked);
+    let (mut bytes, mut masked) = (body.as_bytes().to_vec(), HashSet::new());
+    for pass in 0..4 {
+        if batch.is_empty() {
+            break;
         }
+        for (norm, span) in batch.drain(..) {
+            masked.insert(norm);
+            bytes[span]
+                .iter_mut()
+                .filter(|b| !matches!(**b, b'\r' | b'\n'))
+                .for_each(|b| *b = b' ');
+        }
+        if pass == 3 {
+            break;
+        }
+        let Ok(cur) = std::str::from_utf8(&bytes) else {
+            return;
+        };
+        let p = Parser::new_with_broken_link_callback(cur, options(), None::<RefLinkCb<'_>>);
+        batch = collect(cur, &p, on_item).1;
     }
     if let Ok(scratch) = std::str::from_utf8(&bytes) {
         Parser::new_with_broken_link_callback(
@@ -178,6 +164,79 @@ pub(super) fn effective_link_end(md: &str, link_type: LinkType, range_end: usize
     }
 }
 
+pub(super) fn expand_trailing_eol(bytes: &[u8], mut end: usize) -> usize {
+    if bytes.get(end) == Some(&b'\r') {
+        end += 1;
+    }
+    if bytes.get(end) == Some(&b'\n') {
+        end += 1;
+    }
+    end
+}
+
+pub(super) fn link_label_start(bytes: &[u8], start: usize, is_image: bool) -> usize {
+    start + 1 + usize::from(is_image && bytes.get(start..start + 2) == Some(b"!["))
+}
+
+fn fence_run_len(rest: &str, ch: u8, allow_cr: bool) -> Option<usize> {
+    let run = rest.bytes().take_while(|&b| b == ch).count();
+    let tail = rest[run..]
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t') || (allow_cr && b == b'\r'));
+    (run > 0 && tail).then_some(run)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FenceLine {
+    Outside,
+    Opening,
+    Inside,
+    Closing,
+}
+
+/// Lightweight line-by-line top-level fence tracker for streaming callers (`pdf_engine`, prefix checks).
+#[derive(Clone, Default)]
+pub(crate) struct FenceTracker {
+    open: Option<(char, usize)>,
+}
+
+impl FenceTracker {
+    pub(crate) fn step(&mut self, line: &str) -> FenceLine {
+        let rest = line.trim_start_matches(' ');
+        if line.len() - rest.len() > 3 || rest.starts_with('\t') {
+            return if self.open.is_some() {
+                FenceLine::Inside
+            } else {
+                FenceLine::Outside
+            };
+        }
+        match (self.open, rest.as_bytes().first().copied()) {
+            (Some((ch, min)), _) => {
+                if fence_run_len(rest, ch as u8, false).is_some_and(|r| r >= min) {
+                    self.open = None;
+                    FenceLine::Closing
+                } else {
+                    FenceLine::Inside
+                }
+            }
+            (None, Some(first @ (b'`' | b'~'))) => {
+                let run = rest.bytes().take_while(|&b| b == first).count();
+                if run < 3 || (first == b'`' && rest[run..].contains('`')) {
+                    FenceLine::Outside
+                } else {
+                    self.open = Some((first as char, run));
+                    FenceLine::Opening
+                }
+            }
+            (None, _) => FenceLine::Outside,
+        }
+    }
+
+    pub(crate) fn closing_fence(&self) -> Option<String> {
+        self.open.map(|(ch, len)| ch.to_string().repeat(len))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodeBlockSpan {
     pub range: Range<usize>,
@@ -196,13 +255,13 @@ impl CodeBlockSpan {
     }
 
     fn open_prefix<'a>(&self, md: &'a str) -> &'a str {
-        let open_slice = &md[self.open_line_start..self.open_line_end];
-        &open_slice[..open_slice.find(self.fence_char).unwrap_or(0)]
+        let s = &md[self.open_line_start..self.open_line_end];
+        &s[..s.find(self.fence_char).unwrap_or(0)]
     }
 
     pub(crate) fn is_nested_container(&self, md: &str) -> bool {
-        let prefix = self.open_prefix(md);
-        prefix.len() >= 4 || prefix.bytes().any(|b| b != b' ')
+        let p = self.open_prefix(md);
+        p.len() >= 4 || p.bytes().any(|b| b != b' ')
     }
 
     pub(crate) fn standalone_fence_delim(&self, body: &str) -> String {
@@ -211,13 +270,9 @@ impl CodeBlockSpan {
             .lines()
             .filter_map(|line| {
                 let rest = line.trim_start_matches(' ');
-                let run = rest.bytes().take_while(|&b| b == ch as u8).count();
-                (line.len() - rest.len() <= 3
-                    && run > 0
-                    && rest[run..]
-                        .bytes()
-                        .all(|b| matches!(b, b' ' | b'\t' | b'\r')))
-                .then_some(run)
+                (line.len() - rest.len() <= 3)
+                    .then(|| fence_run_len(rest, ch as u8, true))
+                    .flatten()
             })
             .max()
             .unwrap_or(0);
@@ -232,7 +287,7 @@ impl CodeBlockSpan {
         let prefix: String = self
             .open_prefix(md)
             .chars()
-            .map(|c| if c == '>' || c == '\t' { c } else { ' ' })
+            .map(|c| if matches!(c, '>' | '\t') { c } else { ' ' })
             .collect();
         format!("{prefix}{}", self.closing_line())
     }
@@ -243,14 +298,13 @@ pub(super) fn line_start_at(s: &str, pos: usize) -> usize {
 }
 
 pub(super) fn line_end_after(s: &str, pos: usize, limit: usize) -> usize {
-    let slice = &s[pos..limit];
-    let Some(rel) = slice.find(['\n', '\r']) else {
+    let Some(rel) = s[pos..limit].find(['\n', '\r']) else {
         return limit;
     };
     let end = pos + rel + 1;
     if s.as_bytes().get(pos + rel) == Some(&b'\r')
-        && end < limit
         && s.as_bytes().get(end) == Some(&b'\n')
+        && end < limit
     {
         end + 1
     } else {
@@ -280,48 +334,45 @@ fn code_block_ranges_inner(md: &str, allow_frontmatter: bool) -> Vec<CodeBlockSp
     for (ev, range) in Parser::new_ext(&md[fm_end..], options()).into_offset_iter() {
         match ev {
             Event::Start(Tag::CodeBlock(kind)) => {
-                active = Some((
-                    (fm_end + range.start)..(fm_end + range.end),
-                    kind,
-                    fm_end + range.start,
-                ));
+                let s = fm_end + range.start;
+                active = Some((s..(fm_end + range.end), kind, s));
             }
             Event::Text(_) => {
-                if let Some((_, _, last_text_end)) = active.as_mut() {
-                    *last_text_end = (*last_text_end).max(fm_end + range.end);
+                if let Some((_, _, last_end)) = active.as_mut() {
+                    *last_end = (*last_end).max(fm_end + range.end);
                 }
             }
             Event::End(TagEnd::CodeBlock) => {
-                let Some((abs, kind, last_text_end)) = active.take() else {
+                let Some((abs, kind, last_end)) = active.take() else {
                     continue;
                 };
                 let open_line_start = line_start_at(md, abs.start);
                 let (open_line_end, close_line_start, is_fenced, fence_char, fence_len, lang) =
-                    if let CodeBlockKind::Fenced(lang) = kind {
-                        let ole = line_end_after(md, abs.start, abs.end);
-                        let open = md[abs.start..ole].trim_start_matches([' ', '\t', '>']);
-                        let ch = if open.starts_with('~') { '~' } else { '`' };
-                        let flen = open.bytes().take_while(|&b| b == ch as u8).count().max(3);
-                        let trimmed_end =
-                            ole + md[ole..abs.end].trim_end_matches(['\r', '\n']).len();
-                        let cls = (trimmed_end > ole)
-                            .then(|| {
-                                let last = md[ole..trimmed_end]
-                                    .rfind(['\n', '\r'])
-                                    .map_or(ole, |n| ole + n + 1);
-                                let rem =
-                                    md[last..trimmed_end].trim_start_matches([' ', '\t', '>']);
-                                let run = rem.bytes().take_while(|&b| b == ch as u8).count();
-                                (last >= last_text_end
-                                    && run >= flen
-                                    && rem[run..].bytes().all(|b| matches!(b, b' ' | b'\t')))
-                                .then_some(last)
-                            })
-                            .flatten()
-                            .unwrap_or(abs.end);
-                        (ole, cls, true, ch, flen, lang.into_string())
-                    } else {
-                        (open_line_start, abs.end, false, '\0', 0, String::new())
+                    match kind {
+                        CodeBlockKind::Fenced(lang) => {
+                            let ole = line_end_after(md, abs.start, abs.end);
+                            let open = md[abs.start..ole].trim_start_matches([' ', '\t', '>']);
+                            let ch = if open.starts_with('~') { '~' } else { '`' };
+                            let flen = open.bytes().take_while(|&b| b == ch as u8).count().max(3);
+                            let tend = ole + md[ole..abs.end].trim_end_matches(['\r', '\n']).len();
+                            let cls = (tend > ole)
+                                .then(|| {
+                                    let last = md[ole..tend]
+                                        .rfind(['\n', '\r'])
+                                        .map_or(ole, |n| ole + n + 1);
+                                    let rem = md[last..tend].trim_start_matches([' ', '\t', '>']);
+                                    let ok = last >= last_end
+                                        && fence_run_len(rem, ch as u8, false)
+                                            .is_some_and(|r| r >= flen);
+                                    ok.then_some(last)
+                                })
+                                .flatten()
+                                .unwrap_or(abs.end);
+                            (ole, cls, true, ch, flen, lang.into_string())
+                        }
+                        CodeBlockKind::Indented => {
+                            (open_line_start, abs.end, false, '\0', 0, String::new())
+                        }
                     };
                 out.push(CodeBlockSpan {
                     range: abs,
@@ -352,18 +403,18 @@ pub(super) fn open_fence_at(md: &str, cut: usize) -> Option<CodeBlockSpan> {
     if cut <= frontmatter_end(md) {
         return None;
     }
-    if cut < md.len() {
-        if let Some(span) = code_block_ranges(md).into_iter().find(|s| {
-            s.is_fenced
-                && s.open_line_start < cut
-                && (cut <= s.close_line_start || (!s.is_closed() && cut <= s.range.end))
-        }) {
-            return Some(span);
-        }
-    }
-    code_block_ranges(&md[..cut])
-        .into_iter()
-        .find(|s| s.is_fenced && !s.is_closed() && s.open_line_start < cut && s.range.end >= cut)
+    let find = |s: &str, closed_ok: bool| {
+        code_block_ranges(s).into_iter().find(|b| {
+            b.is_fenced
+                && b.open_line_start < cut
+                && ((closed_ok && cut <= b.close_line_start)
+                    || (!b.is_closed() && cut <= b.range.end))
+        })
+    };
+    (cut < md.len())
+        .then(|| find(md, true))
+        .flatten()
+        .or_else(|| find(&md[..cut], false))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,42 +467,37 @@ pub(super) fn html_comment_ranges(md: &str) -> Vec<Range<usize>> {
     if !md.contains("<!--") {
         return Vec::new();
     }
-    let fm_end = frontmatter_end(md);
-    let mut protected: Vec<Range<usize>> = Vec::new();
-    let mut in_code = false;
+    let (fm_end, mut protected, mut in_code) = (frontmatter_end(md), Vec::new(), false);
     for (ev, r) in Parser::new_ext(&md[fm_end..], options()).into_offset_iter() {
         match ev {
             Event::Start(Tag::CodeBlock(_)) => {
                 in_code = true;
-                let s = line_start_at(md, fm_end + r.start);
-                protected.push(s..(fm_end + r.end));
+                protected.push(line_start_at(md, fm_end + r.start)..(fm_end + r.end));
             }
             Event::End(TagEnd::CodeBlock) => in_code = false,
             Event::Code(_) if !in_code => protected.push((fm_end + r.start)..(fm_end + r.end)),
             _ => {}
         }
     }
-    let mut comments = Vec::new();
-    let (mut pos, mut p_idx) = (fm_end, 0usize);
+    let (mut out, mut pos, mut pi) = (Vec::new(), fm_end, 0usize);
     while let Some(rel) = md[pos..].find("<!--") {
         let open = pos + rel;
-        while p_idx < protected.len() && protected[p_idx].end <= open {
-            p_idx += 1;
+        while protected.get(pi).is_some_and(|p| p.end <= open) {
+            pi += 1;
         }
-        if protected
-            .get(p_idx)
-            .is_some_and(|p| open >= p.start && open < p.end)
+        if let Some(p) = protected
+            .get(pi)
+            .filter(|p| open >= p.start && open < p.end)
         {
-            pos = protected[p_idx].end;
+            pos = p.end;
             continue;
         }
-        let end = md[open + 4..]
+        pos = md[open + 4..]
             .find("-->")
             .map_or(md.len(), |n| open + 7 + n);
-        comments.push(open..end);
-        pos = end;
+        out.push(open..pos);
     }
-    comments
+    out
 }
 
 pub(super) fn strip_ranges<'a>(s: &'a str, ranges: &[Range<usize>]) -> Cow<'a, str> {
@@ -459,6 +505,116 @@ pub(super) fn strip_ranges<'a>(s: &'a str, ranges: &[Range<usize>]) -> Cow<'a, s
         Cow::Borrowed(s)
     } else {
         Cow::Owned(emit_unmasked(s, &mut ranges.to_vec(), None))
+    }
+}
+
+pub(super) fn link_tag<'a>(ev: &'a Event<'a>) -> Option<(bool, LinkType, &'a str, &'a str)> {
+    match ev {
+        Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            id,
+            ..
+        }) => Some((false, *link_type, dest_url, id)),
+        Event::Start(Tag::Image {
+            link_type,
+            dest_url,
+            id,
+            ..
+        }) => Some((true, *link_type, dest_url, id)),
+        _ => None,
+    }
+}
+
+pub(super) struct LinkFrame<T> {
+    pub is_image: bool,
+    pub range: Range<usize>,
+    pub label_start: usize,
+    pub last_inner_end: usize,
+    pub extra: T,
+}
+
+impl<T> LinkFrame<T> {
+    pub fn close_bracket(&self, md: &str) -> Option<usize> {
+        md.get(self.last_inner_end..self.range.end)?
+            .find(']')
+            .map(|n| self.last_inner_end + n)
+    }
+}
+
+pub(super) struct LinkStack<T> {
+    in_code: bool,
+    autolink_depth: usize,
+    pub frames: Vec<LinkFrame<T>>,
+}
+
+impl<T> LinkStack<T> {
+    pub fn new() -> Self {
+        Self {
+            in_code: false,
+            autolink_depth: 0,
+            frames: Vec::new(),
+        }
+    }
+
+    pub fn bump(&mut self, end: usize) {
+        if let Some(top) = self.frames.last_mut() {
+            top.last_inner_end = top.last_inner_end.max(end);
+        }
+    }
+
+    /// Returns `Some(is_autolink)` if `ev` was skipped/consumed as code, autolink, or inner bump.
+    pub fn ctrl(&mut self, ev: &Event<'_>, end: usize) -> Option<bool> {
+        match ev {
+            Event::Start(Tag::CodeBlock(_)) => {
+                self.in_code = true;
+                Some(false)
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                self.in_code = false;
+                Some(true)
+            }
+            _ if self.in_code => Some(false),
+            Event::Start(Tag::Link {
+                link_type: LinkType::Autolink | LinkType::Email,
+                ..
+            }) => {
+                self.autolink_depth += 1;
+                self.bump(end);
+                Some(true)
+            }
+            Event::End(TagEnd::Link) if self.autolink_depth > 0 => {
+                self.autolink_depth -= 1;
+                Some(false)
+            }
+            Event::InlineHtml(_)
+            | Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
+                self.bump(end);
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn push(&mut self, md: &str, is_image: bool, lt: LinkType, range: Range<usize>, extra: T) {
+        let label_start = link_label_start(md.as_bytes(), range.start, is_image).min(range.end);
+        let range = range.start..effective_link_end(md, lt, range.end);
+        self.frames.push(LinkFrame {
+            is_image,
+            range,
+            label_start,
+            last_inner_end: label_start,
+            extra,
+        });
+    }
+
+    pub fn pop_matching(&mut self, want_image: bool) -> Option<LinkFrame<T>> {
+        self.frames
+            .last()
+            .is_some_and(|f| f.is_image == want_image)
+            .then(|| self.frames.pop().unwrap())
     }
 }
 
@@ -476,44 +632,34 @@ pub(super) fn visible_text_with_pieces(
     pieces: Option<&mut Vec<VisiblePiece>>,
 ) -> String {
     let fm_end = frontmatter_end(md);
-    let body = &md[fm_end..];
-    let bytes = md.as_bytes();
-    let mut hidden: Vec<Range<usize>> = Vec::new();
-    let mut ignored_refs: HashSet<String> = HashSet::new();
-    let (mut in_code, mut autolink_depth, mut prev_text_end) = (false, 0usize, fm_end);
-    let mut link_stack: Vec<(bool, bool, Range<usize>, usize)> = Vec::new();
+    let (body, bytes) = (&md[fm_end..], md.as_bytes());
+    let (mut hidden, mut ignored_refs, mut prev_end) = (Vec::new(), HashSet::new(), fm_end);
+    let mut ls: LinkStack<bool> = LinkStack::new();
 
     walk_events(body, defined_refs, true, &mut |item| match item {
         WalkItem::Def(label, dest, title, span) => {
             if is_ignored_ref_def(body, label, dest, title.is_some(), span.clone()) {
                 ignored_refs.insert(normalize_ref_label(label));
             } else if strip_emphasis {
-                let mut e = fm_end + span.end;
-                if bytes.get(e) == Some(&b'\r') {
-                    e += 1;
-                }
-                if bytes.get(e) == Some(&b'\n') {
-                    e += 1;
-                }
-                hidden.push((fm_end + span.start)..e);
+                hidden.push((fm_end + span.start)..expand_trailing_eol(bytes, fm_end + span.end));
             }
         }
         WalkItem::Ev(_, ev, range) => {
             let abs = (fm_end + range.start)..(fm_end + range.end);
-            let bump =
-                |end: usize, prev: &mut usize, stack: &mut [(bool, bool, Range<usize>, usize)]| {
-                    *prev = (*prev).max(end);
-                    if let Some(top) = stack.last_mut() {
-                        top.3 = top.3.max(end);
-                    }
-                };
-            match ev {
-                Event::Start(Tag::CodeBlock(_)) => in_code = true,
-                Event::End(TagEnd::CodeBlock) => {
-                    in_code = false;
-                    prev_text_end = prev_text_end.max(abs.end);
+            if let Some(bumped) = ls.ctrl(&ev, abs.end) {
+                if bumped {
+                    prev_end = prev_end.max(abs.end);
                 }
-                _ if in_code => {}
+                return;
+            }
+            if let Some((is_img, lt, _, id)) = link_tag(&ev) {
+                if strip_emphasis {
+                    let ign = is_ref_link(lt) && ignored_refs.contains(&normalize_ref_label(id));
+                    ls.push(md, is_img, lt, abs, ign);
+                }
+                return;
+            }
+            match ev {
                 Event::Start(Tag::Emphasis) if strip_emphasis && abs.len() >= 2 => {
                     hidden.extend([abs.start..abs.start + 1, abs.end - 1..abs.end]);
                 }
@@ -524,17 +670,18 @@ pub(super) fn visible_text_with_pieces(
                     if let Some(cs) = decode_code_span(bytes, &abs) {
                         hidden.extend([cs.open_start..cs.inner_start, cs.inner_end..cs.close_end]);
                     }
-                    bump(abs.end, &mut prev_text_end, &mut link_stack);
+                    prev_end = prev_end.max(abs.end);
+                    ls.bump(abs.end);
                 }
                 Event::Text(text) => {
-                    let escaped = abs.start > prev_text_end
+                    let esc = abs.start > prev_end
                         && bytes[abs.start - 1] == b'\\'
                         && bytes[abs.start].is_ascii_punctuation();
-                    if escaped {
+                    if esc {
                         hidden.push(abs.start - 1..abs.start);
                     }
                     if text.len() < abs.len() && bytes[abs.start..abs.end].contains(&b'\\') {
-                        let mut i = abs.start + usize::from(escaped);
+                        let mut i = abs.start + usize::from(esc);
                         while i + 1 < abs.end {
                             if bytes[i] == b'\\' && bytes[i + 1] == b'|' {
                                 hidden.push(i..i + 1);
@@ -544,67 +691,23 @@ pub(super) fn visible_text_with_pieces(
                             }
                         }
                     }
-                    bump(abs.end, &mut prev_text_end, &mut link_stack);
-                }
-                Event::Start(Tag::Link {
-                    link_type: LinkType::Autolink | LinkType::Email,
-                    ..
-                }) => {
-                    autolink_depth += 1;
-                    bump(abs.end, &mut prev_text_end, &mut link_stack);
-                }
-                Event::End(TagEnd::Link) if autolink_depth > 0 => autolink_depth -= 1,
-                Event::Start(
-                    Tag::Link {
-                        link_type, ref id, ..
-                    }
-                    | Tag::Image {
-                        link_type, ref id, ..
-                    },
-                ) if strip_emphasis => {
-                    let is_image = matches!(ev, Event::Start(Tag::Image { .. }));
-                    let is_ignored = matches!(
-                        link_type,
-                        LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
-                    ) && ignored_refs.contains(&normalize_ref_label(id));
-                    let after = abs.start
-                        + 1
-                        + usize::from(
-                            is_image && bytes.get(abs.start..abs.start + 2) == Some(b"!["),
-                        );
-                    link_stack.push((
-                        is_image,
-                        is_ignored,
-                        abs.start..effective_link_end(md, link_type, abs.end),
-                        after,
-                    ));
+                    prev_end = prev_end.max(abs.end);
+                    ls.bump(abs.end);
                 }
                 Event::End(TagEnd::Link | TagEnd::Image) => {
-                    if let Some((is_image, is_ignored, link_range, last_inner_end)) =
-                        link_stack.pop()
-                    {
-                        if !is_ignored {
-                            let open = link_range.start
-                                + usize::from(
-                                    is_image
-                                        && bytes.get(link_range.start..link_range.start + 2)
-                                            == Some(b"!["),
-                                );
-                            if open < link_range.end && bytes[open] == b'[' {
+                    if let Some(f) = ls.pop_matching(matches!(ev, Event::End(TagEnd::Image))) {
+                        if !f.extra {
+                            let open = f.label_start.saturating_sub(1);
+                            if open < f.range.end && bytes[open] == b'[' {
                                 hidden.push(open..open + 1);
                             }
-                            if let Some(rel) = md[last_inner_end..link_range.end].find(']') {
-                                hidden.push((last_inner_end + rel)..link_range.end);
+                            if let Some(c) = f.close_bracket(md) {
+                                hidden.push(c..f.range.end);
                             }
                         }
-                        bump(link_range.end, &mut prev_text_end, &mut link_stack);
+                        prev_end = prev_end.max(f.range.end);
+                        ls.bump(f.range.end);
                     }
-                }
-                Event::InlineHtml(_)
-                | Event::SoftBreak
-                | Event::HardBreak
-                | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
-                    bump(abs.end, &mut prev_text_end, &mut link_stack);
                 }
                 _ => {}
             }
@@ -618,34 +721,34 @@ fn emit_unmasked(
     hidden: &mut [Range<usize>],
     mut pieces: Option<&mut Vec<VisiblePiece>>,
 ) -> String {
-    let mut visible = String::with_capacity(md.len());
-    let mut push_seg = |s: usize, e: usize| {
+    let mut vis = String::with_capacity(md.len());
+    let mut push = |s: usize, e: usize| {
         if e > s {
             if let Some(p) = pieces.as_mut() {
                 p.push(VisiblePiece {
-                    vis_start: visible.len(),
+                    vis_start: vis.len(),
                     src_start: s,
                     len: e - s,
                 });
             }
-            visible.push_str(&md[s..e]);
+            vis.push_str(&md[s..e]);
         }
     };
     if hidden.is_empty() {
-        push_seg(0, md.len());
-        return visible;
+        push(0, md.len());
+        return vis;
     }
     hidden.sort_unstable_by_key(|r| (r.start, r.end));
-    let mut cursor = 0usize;
+    let mut cur = 0usize;
     for r in hidden.iter() {
         let (s, e) = (r.start.min(md.len()), r.end.min(md.len()));
-        if s > cursor {
-            push_seg(cursor, s);
+        if s > cur {
+            push(cur, s);
         }
-        cursor = cursor.max(e);
+        cur = cur.max(e);
     }
-    push_seg(cursor, md.len());
-    visible
+    push(cur, md.len());
+    vis
 }
 
 pub(super) fn visit_inline_destinations(
@@ -653,98 +756,34 @@ pub(super) fn visit_inline_destinations(
     include_images: bool,
     mut visit: impl FnMut(&str, &str),
 ) {
-    struct DestFrame {
-        emit: bool,
-        dest: String,
-        label_start: usize,
-        last_inner_end: usize,
-        end: usize,
-    }
     let body = &md[frontmatter_end(md)..];
-    let bytes = body.as_bytes();
-    let mut stack: Vec<DestFrame> = Vec::new();
-    let bump = |end: usize, stack: &mut [DestFrame]| {
-        if let Some(top) = stack.last_mut() {
-            top.last_inner_end = top.last_inner_end.max(end);
+    let mut ls: LinkStack<Option<String>> = LinkStack::new();
+    walk_events(body, None, false, &mut |item| {
+        let WalkItem::Ev(_, ev, range) = item else {
+            return;
+        };
+        if ls.ctrl(&ev, range.end).is_some() {
+            return;
         }
-    };
-    for (ev, range) in Parser::new_ext(body, options()).into_offset_iter() {
-        match ev {
-            Event::Start(Tag::Link {
-                link_type: LinkType::Autolink | LinkType::Email,
-                ..
-            }) => {
-                bump(range.end, &mut stack);
-                stack.push(DestFrame {
-                    emit: false,
-                    dest: String::new(),
-                    label_start: range.start,
-                    last_inner_end: range.end,
-                    end: range.end,
-                });
-            }
-            Event::Start(Tag::Link {
-                link_type,
-                dest_url,
-                ..
-            }) => {
-                let label_start = (range.start + 1).min(range.end);
-                stack.push(DestFrame {
-                    emit: link_type == LinkType::Inline,
-                    dest: if link_type == LinkType::Inline {
-                        dest_url.into_string()
-                    } else {
-                        String::new()
-                    },
-                    label_start,
-                    last_inner_end: label_start,
-                    end: range.end,
-                });
-            }
-            Event::Start(Tag::Image {
-                link_type,
-                dest_url,
-                ..
-            }) => {
-                let is_img = bytes.get(range.start..range.start + 2) == Some(b"![");
-                let label_start = (range.start + 1 + usize::from(is_img)).min(range.end);
-                let emit = include_images && link_type == LinkType::Inline;
-                stack.push(DestFrame {
-                    emit,
-                    dest: if emit {
-                        dest_url.into_string()
-                    } else {
-                        String::new()
-                    },
-                    label_start,
-                    last_inner_end: label_start,
-                    end: range.end,
-                });
-            }
-            Event::End(TagEnd::Link | TagEnd::Image) => {
-                if let Some(frame) = stack.pop() {
-                    if frame.emit {
-                        let label = body
-                            .get(frame.last_inner_end..frame.end)
-                            .and_then(|s| s.find(']'))
-                            .and_then(|rel| body.get(frame.label_start..frame.last_inner_end + rel))
-                            .unwrap_or("");
-                        visit(label, &frame.dest);
-                    }
-                    bump(frame.end, &mut stack);
+        if let Some((is_img, lt, dest, _)) = link_tag(&ev) {
+            let keep =
+                (lt == LinkType::Inline && (!is_img || include_images)).then(|| dest.to_string());
+            ls.push(body, is_img, lt, range, keep);
+        } else if matches!(ev, Event::End(TagEnd::Link | TagEnd::Image)) {
+            if let Some(f) = ls.pop_matching(matches!(ev, Event::End(TagEnd::Image))) {
+                if let Some(ref d) = f.extra {
+                    let lbl = f
+                        .close_bracket(body)
+                        .and_then(|c| body.get(f.label_start..c))
+                        .unwrap_or("");
+                    visit(lbl, d);
                 }
+                ls.bump(f.range.end);
             }
-            Event::Text(_)
-            | Event::Code(_)
-            | Event::InlineHtml(_)
-            | Event::SoftBreak
-            | Event::HardBreak
-            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
-                bump(range.end, &mut stack);
-            }
-            _ => {}
+        } else if matches!(ev, Event::Text(_) | Event::Code(_)) {
+            ls.bump(range.end);
         }
-    }
+    });
 }
 
 #[cfg(test)]

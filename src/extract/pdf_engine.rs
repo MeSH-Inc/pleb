@@ -1,4 +1,4 @@
-use super::markdown::{FenceLine, FenceTracker};
+use super::cmark::{FenceLine, FenceTracker};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;

@@ -1,39 +1,35 @@
 use std::borrow::Cow;
 
 use super::cmark::{
-    code_block_at, code_block_ranges, open_fence_at as cmark_open_fence_at, CodeBlockSpan,
+    code_block_at, code_block_ranges, code_block_ranges_in_slice,
+    open_fence_at as cmark_open_fence_at, CodeBlockSpan,
 };
 use super::{choose_boundary_cut, floor_char_boundary, TRUNCATED_SUFFIX};
 
 pub(super) fn is_compact_citation_anchor(raw_href: &str, core: &str) -> bool {
-    let Some(fragment) = raw_href.trim().strip_prefix('#') else {
+    let Some(frag) = raw_href
+        .trim()
+        .strip_prefix('#')
+        .map(str::to_ascii_lowercase)
+    else {
         return false;
     };
-    let frag_lower = fragment.to_ascii_lowercase();
-    let is_citation_frag = frag_lower.starts_with("cite_note")
-        || frag_lower.starts_with("cite_ref")
-        || frag_lower.starts_with("fnref")
-        || frag_lower.starts_with("footnote")
-        || frag_lower.starts_with("endnote")
-        || frag_lower.strip_prefix("fn").is_some_and(|rest| {
-            rest.as_bytes()
+    let cite = ["cite_note", "cite_ref", "fnref", "footnote", "endnote"]
+        .iter()
+        .any(|p| frag.starts_with(p))
+        || frag.strip_prefix("fn").is_some_and(|r| {
+            r.as_bytes()
                 .first()
                 .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'_'))
         });
-    if !is_citation_frag {
-        return false;
-    }
-    let unescaped = core.replace("\\[", "[").replace("\\]", "]");
-    let char_count = unescaped.chars().count();
-    (1..=12).contains(&char_count) && !unescaped.contains('\n') && !unescaped.contains('(')
+    let u = core.replace("\\[", "[").replace("\\]", "]");
+    cite && (1..=12).contains(&u.chars().count()) && !u.contains(['\n', '('])
 }
 
 pub(super) fn split_document_whitespace(text: &str) -> (&str, &str, &str) {
-    let trimmed_start = text.trim_start_matches(['\t', '\n', '\r', ' ']);
-    let leading_ws = &text[..text.len() - trimmed_start.len()];
-    let core = trimmed_start.trim_end_matches(['\t', '\n', '\r', ' ']);
-    let trailing_ws = &trimmed_start[core.len()..];
-    (leading_ws, core, trailing_ws)
+    let ts = text.trim_start_matches(['\t', '\n', '\r', ' ']);
+    let core = ts.trim_end_matches(['\t', '\n', '\r', ' ']);
+    (&text[..text.len() - ts.len()], core, &ts[core.len()..])
 }
 
 pub(crate) fn split_atx_heading(trimmed_start: &str) -> Option<(u8, &str, &str)> {
@@ -41,8 +37,8 @@ pub(crate) fn split_atx_heading(trimmed_start: &str) -> Option<(u8, &str, &str)>
     if !(1..=6).contains(&hashes) || !trimmed_start[hashes..].starts_with([' ', '\t']) {
         return None;
     }
-    let heading_text = trimmed_start[hashes + 1..].trim();
-    (!heading_text.is_empty()).then_some((hashes as u8, &trimmed_start[..hashes + 1], heading_text))
+    let text = trimmed_start[hashes + 1..].trim();
+    (!text.is_empty()).then_some((hashes as u8, &trimmed_start[..hashes + 1], text))
 }
 
 pub(super) fn format_anchor_markdown(
@@ -61,11 +57,12 @@ pub(super) fn format_anchor_markdown(
             None => format!("{prefix}[{heading_text}]({formatted_dest})"),
         };
     }
-    let has_fence_opener = || {
-        let mut tracker = FenceTracker::default();
-        core.lines().any(|l| tracker.step(l) == FenceLine::Opening)
+    let has_fence = || {
+        code_block_ranges_in_slice(core)
+            .iter()
+            .any(|s| s.is_fenced && !s.is_nested_container(core))
     };
-    if core.contains("\n\n") || has_fence_opener() {
+    if core.contains("\n\n") || has_fence() {
         if already_linked {
             core.to_string()
         } else {
@@ -79,16 +76,12 @@ pub(super) fn format_anchor_markdown(
 }
 
 fn has_unbalanced_parens(s: &str) -> bool {
-    let mut depth: i32 = 0;
+    let mut depth = 0i32;
     for ch in s.chars() {
         match ch {
             '(' => depth += 1,
-            ')' => {
-                if depth == 0 {
-                    return true;
-                }
-                depth -= 1;
-            }
+            ')' if depth == 0 => return true,
+            ')' => depth -= 1,
             _ => {}
         }
     }
@@ -96,37 +89,27 @@ fn has_unbalanced_parens(s: &str) -> bool {
 }
 
 pub(crate) fn format_destination(dest: &str) -> String {
-    if dest
+    let angle = dest
         .chars()
-        .any(|c| c.is_ascii_whitespace() || c.is_ascii_control() || c == '<' || c == '>')
-    {
-        let mut out = String::with_capacity(dest.len() + 4);
-        out.push('<');
-        for ch in dest.chars() {
-            match ch {
-                '\\' | '<' | '>' => {
-                    out.push('\\');
-                    out.push(ch);
-                }
-                _ => out.push(ch),
-            }
-        }
-        out.push('>');
-        return out;
+        .any(|c| c.is_ascii_whitespace() || c.is_ascii_control() || matches!(c, '<' | '>'));
+    if !angle && !has_unbalanced_parens(dest) {
+        return dest.to_string();
     }
-
-    if has_unbalanced_parens(dest) {
-        let mut out = String::with_capacity(dest.len() + 4);
-        for ch in dest.chars() {
-            match ch {
-                '(' => out.push_str("\\("),
-                ')' => out.push_str("\\)"),
-                _ => out.push(ch),
-            }
+    let esc_fn = |ch: char| {
+        if angle {
+            matches!(ch, '\\' | '<' | '>')
+        } else {
+            matches!(ch, '(' | ')')
         }
-        out
+    };
+    let body: String = dest
+        .chars()
+        .flat_map(|ch| esc_fn(ch).then_some('\\').into_iter().chain(Some(ch)))
+        .collect();
+    if angle {
+        format!("<{body}>")
     } else {
-        dest.to_string()
+        body
     }
 }
 
@@ -139,30 +122,19 @@ fn collapse_lines(raw: &str) -> String {
 }
 
 pub(super) fn format_title(title: Option<&str>) -> String {
-    let Some(raw) = title else {
-        return String::new();
-    };
-    let collapsed = collapse_lines(raw);
+    let collapsed = title.map(collapse_lines).unwrap_or_default();
     if collapsed.is_empty() {
-        return String::new();
+        String::new()
+    } else {
+        format!(
+            " \"{}\"",
+            collapsed.replace('\\', "\\\\").replace('"', "\\\"")
+        )
     }
-    let escaped = collapsed.replace('\\', "\\\\").replace('"', "\\\"");
-    format!(" \"{escaped}\"")
 }
 
 pub(super) fn clean_alt_text(raw: &str) -> String {
-    let collapsed = collapse_lines(raw);
-    let mut out = String::with_capacity(collapsed.len());
-    for ch in collapsed.chars() {
-        match ch {
-            '[' | ']' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
+    collapse_lines(raw).replace('[', "\\[").replace(']', "\\]")
 }
 
 /// Truncate Markdown cleanly within `max_bytes`, closing any open fenced code block
@@ -173,11 +145,7 @@ pub fn truncate_markdown(md: &str, max_bytes: usize) -> (String, bool) {
 }
 
 pub(crate) fn advance_past_newline(text: &str, idx: usize) -> usize {
-    if text.as_bytes().get(idx) == Some(&b'\n') {
-        idx + 1
-    } else {
-        idx
-    }
+    idx + usize::from(text.as_bytes().get(idx) == Some(&b'\n'))
 }
 
 pub(crate) fn truncate_markdown_with_offset(md: &str, max_bytes: usize) -> (String, bool, usize) {
@@ -212,81 +180,64 @@ pub(super) fn truncate_markdown_with_source(
         return (md.to_string(), false, md.len(), md.len());
     }
     if max_bytes == 0 {
-        return (String::new(), !md.is_empty(), 0, 0);
+        return (String::new(), true, 0, 0);
     }
-
     let suffix = if max_bytes <= TRUNCATED_SUFFIX.len() {
         ""
     } else {
         TRUNCATED_SUFFIX
     };
-    let raw_limit = max_bytes - suffix.len();
-    let candidate_cut = if suffix.is_empty() {
-        floor_char_boundary(md, raw_limit)
-    } else {
-        choose_boundary_cut(md, raw_limit)
+    let pick_cut = |limit: usize| {
+        if suffix.is_empty() {
+            floor_char_boundary(md, limit)
+        } else {
+            choose_boundary_cut(md, limit)
+        }
+    };
+    let rewind = |start: usize| {
+        let (out, source_bytes) = rewind_before_fence(md, start, max_bytes, suffix);
+        (out, true, start, source_bytes)
+    };
+    let finish = |prefix: &str, close: Option<&str>, cut: usize| {
+        let mut out =
+            String::with_capacity(prefix.len() + close.map_or(0, |c| 1 + c.len()) + suffix.len());
+        out.push_str(prefix);
+        if let Some(c) = close {
+            out.push('\n');
+            out.push_str(c);
+        }
+        out.push_str(suffix);
+        debug_assert!(out.len() <= max_bytes && open_fence_at(&out, out.len()).is_none());
+        (out, true, advance_past_newline(md, cut), prefix.len())
     };
 
+    let candidate_cut = pick_cut(max_bytes - suffix.len());
     if let Some(fence) = open_fence_info_at(&md[..candidate_cut], candidate_cut) {
         let closing_line = fence.closing_line_in(md);
-        let reserve = 1 + closing_line.len() + suffix.len();
-        let fence_budget = max_bytes.saturating_sub(reserve);
+        let fence_budget = max_bytes.saturating_sub(1 + closing_line.len() + suffix.len());
         if candidate_cut <= fence.open_line_end || fence_budget <= fence.open_line_end {
-            let (out, source_bytes) =
-                rewind_before_fence(md, fence.open_line_start, max_bytes, suffix);
-            return (out, true, fence.open_line_start, source_bytes);
+            return rewind(fence.open_line_start);
         }
-
-        let inner_cut = if suffix.is_empty() {
-            floor_char_boundary(md, fence_budget)
-        } else {
-            let cut = choose_boundary_cut(md, fence_budget);
-            if cut < fence.open_line_end {
-                floor_char_boundary(md, fence_budget)
-            } else {
-                cut
-            }
-        };
+        let mut inner_cut = pick_cut(fence_budget);
+        if inner_cut < fence.open_line_end {
+            inner_cut = floor_char_boundary(md, fence_budget);
+        }
         let prefix = md[..inner_cut].trim_end_matches('\n');
         if prefix.len() < fence.open_line_end.saturating_sub(1)
             || prefix.len() <= fence.open_line_start
         {
-            let (out, source_bytes) =
-                rewind_before_fence(md, fence.open_line_start, max_bytes, suffix);
-            return (out, true, fence.open_line_start, source_bytes);
+            return rewind(fence.open_line_start);
         }
-
-        let mut out = String::with_capacity(prefix.len() + 1 + closing_line.len() + suffix.len());
-        out.push_str(prefix);
-        if let Some(prefix_fence) = open_fence_info_at(prefix, prefix.len()) {
-            let close = prefix_fence.closing_line_in(prefix);
-            if out.len() + 1 + close.len() + suffix.len() <= max_bytes {
-                out.push('\n');
-                out.push_str(&close);
-            } else {
-                let (out, source_bytes) =
-                    rewind_before_fence(md, prefix_fence.open_line_start, max_bytes, suffix);
-                return (out, true, prefix_fence.open_line_start, source_bytes);
+        if let Some(pf) = open_fence_info_at(prefix, prefix.len()) {
+            let close = pf.closing_line_in(prefix);
+            if prefix.len() + 1 + close.len() + suffix.len() <= max_bytes {
+                return finish(prefix, Some(&close), inner_cut);
             }
+            return rewind(pf.open_line_start);
         }
-        out.push_str(suffix);
-        debug_assert!(out.len() <= max_bytes);
-        debug_assert!(open_fence_at(&out, out.len()).is_none());
-        return (out, true, advance_past_newline(md, inner_cut), prefix.len());
+        return finish(prefix, None, inner_cut);
     }
-
-    let prefix = &md[..candidate_cut];
-    let mut out = String::with_capacity(prefix.len() + suffix.len());
-    out.push_str(prefix);
-    out.push_str(suffix);
-    debug_assert!(out.len() <= max_bytes);
-    debug_assert!(open_fence_at(&out, out.len()).is_none());
-    (
-        out,
-        true,
-        advance_past_newline(md, candidate_cut),
-        prefix.len(),
-    )
+    finish(&md[..candidate_cut], None, candidate_cut)
 }
 
 fn rewind_before_fence(
@@ -297,18 +248,14 @@ fn rewind_before_fence(
 ) -> (String, usize) {
     let clean = md[..open_start].trim_end_matches(['\n', ' ']);
     if clean.is_empty() {
-        if suffix.is_empty() {
-            return (String::new(), 0);
-        }
-        let trimmed_suffix = suffix.trim_start_matches('\n');
-        let end = floor_char_boundary(trimmed_suffix, max_bytes);
-        return (trimmed_suffix[..end].to_string(), 0);
+        let trimmed = suffix.trim_start_matches('\n');
+        return (
+            trimmed[..floor_char_boundary(trimmed, max_bytes)].to_string(),
+            0,
+        );
     }
-    let mut out = String::with_capacity(clean.len() + suffix.len());
-    out.push_str(clean);
-    out.push_str(suffix);
-    debug_assert!(out.len() <= max_bytes);
-    debug_assert!(open_fence_at(&out, out.len()).is_none());
+    let out = format!("{clean}{suffix}");
+    debug_assert!(out.len() <= max_bytes && open_fence_at(&out, out.len()).is_none());
     (out, clean.len())
 }
 
@@ -331,64 +278,73 @@ pub fn open_fence_at(md: &str, cut: usize) -> Option<(char, usize, usize, usize)
     })
 }
 
-/// Compact bloated markdown outside fenced code blocks:
-/// - Remove column-width padding inside pipe tables
-/// - Normalize table separator cells (`------` -> `---`)
-/// - Collapse 3+ consecutive newlines down to 2 (one blank line)
-/// - Collapse duplicate horizontal rules, trim leading/trailing ones, and dedup adjacent `![](u)` icons
-/// - Trim trailing horizontal whitespace per line
-struct CompactTableRow {
-    cells: Vec<String>,
-    is_sep: bool,
-    all_empty: bool,
-}
-
 /// Build standalone top-level `(open_line_with_nl, close_line)` for slicing into a fenced code block.
 pub(crate) fn standalone_fence_lines(fence: &CodeBlockSpan, body: &str) -> (String, String) {
     let delim = fence.standalone_fence_delim(body);
-    let open = if fence.lang.is_empty() {
-        format!("{delim}\n")
-    } else {
-        format!("{delim}{}\n", fence.lang)
-    };
+    let open = format!("{delim}{}\n", fence.lang);
     (open, delim)
+}
+
+fn for_each_code_aware_line<'a>(
+    md: &'a str,
+    mut on_line: impl FnMut(&'a str, usize, Option<&CodeBlockSpan>),
+) {
+    let blocks = code_block_ranges(md);
+    let mut offset = 0usize;
+    for raw in md.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        on_line(
+            raw.trim_end_matches(['\r', '\n']),
+            start,
+            code_block_at(&blocks, start),
+        );
+    }
 }
 
 /// Keep inner ATX headings below a level-two feed entry or PDF page.
 pub(crate) fn demote_nested_headings(md: &str) -> String {
-    let code_blocks = code_block_ranges(md);
     let mut out = String::with_capacity(md.len() + 32);
-    let mut offset = 0usize;
     let mut first = true;
-    for raw_line in md.split_inclusive('\n') {
-        let line_start = offset;
-        offset += raw_line.len();
-        let line = raw_line.trim_end_matches(['\r', '\n']);
+    for_each_code_aware_line(md, |line, _, code| {
         if !first {
             out.push('\n');
         }
         first = false;
-        if code_block_at(&code_blocks, line_start).is_none() {
-            let trimmed_start = line.trim_start();
-            if let Some((level, _, title)) = split_atx_heading(trimmed_start) {
-                let demoted = usize::from((level + 2).min(6));
-                out.push_str(&"#".repeat(demoted));
+        if code.is_none() {
+            if let Some((level, _, title)) = split_atx_heading(line.trim_start()) {
+                out.push_str(&"#".repeat(usize::from((level + 2).min(6))));
                 out.push(' ');
                 out.push_str(title);
-                continue;
+                return;
             }
         }
         out.push_str(line);
-    }
+    });
     out
 }
 
+/// Compact bloated markdown outside fenced code blocks:
+/// - Remove column-width padding inside pipe tables and normalize separator cells (`------` -> `---`)
+/// - Collapse 3+ consecutive newlines down to 2, dedup/trim horizontal rules and adjacent `![](u)` icons
+/// - Trim trailing horizontal whitespace per line
 pub fn compact_markdown(md: &str) -> String {
     compact_rows(md, false, false)
 }
 
 pub(super) fn compact_html_markdown(md: &str, full: bool) -> String {
     compact_rows(md, true, full)
+}
+
+struct CompactTableRow {
+    cells: Vec<String>,
+    is_sep: bool,
+}
+
+impl CompactTableRow {
+    fn all_empty(&self) -> bool {
+        self.cells.iter().all(String::is_empty)
+    }
 }
 
 struct CompactState<'a> {
@@ -402,86 +358,70 @@ struct CompactState<'a> {
 }
 
 impl<'a> CompactState<'a> {
+    fn reset_runs(&mut self) {
+        self.last_was_hr = false;
+        self.blank_run = 0;
+        self.last_heading = None;
+    }
+
+    fn reset_blank(&mut self) {
+        if self.out.last().is_some_and(|l| l.is_empty()) {
+            self.blank_run = 1;
+        }
+    }
+
     fn flush_table(&mut self) {
         if self.pending.is_empty() {
             return;
         }
-        let has_data_row = self.pending.iter().any(|r| !r.is_sep);
-        let all_data_empty = has_data_row && self.pending.iter().all(|r| r.is_sep || r.all_empty);
-        if all_data_empty && !self.full {
+        let has_data = self.pending.iter().any(|r| !r.is_sep);
+        if has_data && !self.full && self.pending.iter().all(|r| r.is_sep || r.all_empty()) {
             self.pending.clear();
-            if self.out.last().is_some_and(|l| l.is_empty()) {
-                self.blank_run = 1;
-            }
-            return;
+            return self.reset_blank();
         }
-
-        let keep_row0_for_sep = self.pending.get(1).is_some_and(|r| r.is_sep);
-        let mut kept_rows: Vec<CompactTableRow> = self
+        let keep_row0 = self.pending.get(1).is_some_and(|r| r.is_sep);
+        let kept: Vec<_> = self
             .pending
             .drain(..)
             .enumerate()
-            .filter_map(|(idx, row)| {
-                (self.preserve_rows
-                    || row.is_sep
-                    || !row.all_empty
-                    || (idx == 0 && keep_row0_for_sep))
-                    .then_some(row)
+            .filter_map(|(i, r)| {
+                (self.preserve_rows || r.is_sep || !r.all_empty() || (i == 0 && keep_row0))
+                    .then_some(r)
             })
             .collect();
-        if kept_rows.is_empty() {
-            if self.out.last().is_some_and(|l| l.is_empty()) {
-                self.blank_run = 1;
-            }
-            return;
+        if kept.is_empty() {
+            return self.reset_blank();
         }
-
-        let col_count = kept_rows[0].cells.len();
-        let keep_cols: Option<Vec<bool>> = if has_data_row
-            && col_count >= 2
-            && kept_rows.iter().all(|r| r.cells.len() <= col_count)
-        {
-            let mut col_empty = vec![true; col_count];
-            for row in kept_rows.iter().filter(|r| !r.is_sep) {
-                for (c, cell) in row.cells.iter().enumerate() {
-                    if !cell.is_empty() {
-                        col_empty[c] = false;
+        let cols = kept[0].cells.len();
+        let keep_cols = (has_data && cols >= 2 && kept.iter().all(|r| r.cells.len() <= cols))
+            .then(|| {
+                let mut empty = vec![true; cols];
+                for r in kept.iter().filter(|r| !r.is_sep) {
+                    for (c, v) in r.cells.iter().enumerate() {
+                        empty[c] &= v.is_empty();
                     }
                 }
-            }
-            let empty_count = col_empty.iter().filter(|&&e| e).count();
-            let last_non_empty = col_empty.iter().rposition(|&e| !e);
-            (empty_count > 0)
-                .then(|| {
-                    (0..col_count)
-                        .map(|c| {
-                            !col_empty[c]
-                                || (empty_count < 2 && !last_non_empty.is_some_and(|last| c > last))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .filter(|mask| mask.iter().any(|&k| k) && mask.iter().any(|&k| !k))
-        } else {
-            None
-        };
-
-        for (index, row) in kept_rows.drain(..).enumerate() {
-            let blank_header = self.preserve_rows
-                && !self.full
-                && index == 0
-                && keep_row0_for_sep
-                && row.all_empty;
+                let empty_n = empty.iter().filter(|&&e| e).count();
+                let last_non = empty.iter().rposition(|&e| !e);
+                let mask: Vec<_> = (0..cols)
+                    .map(|c| !empty[c] || (empty_n < 2 && !last_non.is_some_and(|l| c > l)))
+                    .collect();
+                (empty_n > 0 && mask.iter().any(|&k| k) && mask.iter().any(|&k| !k)).then_some(mask)
+            })
+            .flatten();
+        for (i, row) in kept.into_iter().enumerate() {
+            let blank_hdr =
+                self.preserve_rows && !self.full && i == 0 && keep_row0 && row.all_empty();
             let mut line = String::from("|");
-            for (idx, cell) in row.cells.iter().enumerate() {
-                if keep_cols.as_ref().is_some_and(|mask| !mask[idx]) {
-                    continue;
-                }
-                if blank_header {
-                    line.push('|');
-                } else {
-                    line.push(' ');
-                    line.push_str(cell);
-                    line.push_str(" |");
+            for (c, cell) in row.cells.iter().enumerate() {
+                if !keep_cols.as_ref().is_some_and(|m| !m[c]) {
+                    if blank_hdr {
+                        line.push('|');
+                    } else {
+                        line.push(' ');
+                        line.push_str(cell);
+                        line.push_str(" |");
+                    }
                 }
             }
             if line.len() == 1 {
@@ -489,14 +429,11 @@ impl<'a> CompactState<'a> {
             }
             self.out.push(Cow::Owned(line));
         }
-        self.last_was_hr = false;
-        self.blank_run = 0;
-        self.last_heading = None;
+        self.reset_runs();
     }
 }
 
 fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
-    let code_blocks = code_block_ranges(md);
     let mut st = CompactState {
         out: Vec::new(),
         pending: Vec::new(),
@@ -506,102 +443,66 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
         preserve_rows,
         full,
     };
-
-    let mut offset = 0usize;
-    for raw_line_nl in md.split_inclusive('\n') {
-        let line_start = offset;
-        offset += raw_line_nl.len();
-        let raw_line = raw_line_nl.trim_end_matches(['\r', '\n']);
-        if let Some(span) = code_block_at(&code_blocks, line_start) {
+    for_each_code_aware_line(md, |raw_line, line_start, code| {
+        if let Some(span) = code {
             st.flush_table();
-            st.last_was_hr = false;
-            st.blank_run = 0;
-            st.last_heading = None;
+            st.reset_runs();
             let kept = if span.is_fenced && line_start == span.open_line_start {
                 raw_line.trim_end()
             } else {
                 raw_line
             };
-            st.out.push(Cow::Borrowed(kept));
-            continue;
+            return st.out.push(Cow::Borrowed(kept));
         }
-
-        let trimmed_end = raw_line.trim_end();
-        if trimmed_end.is_empty() {
+        let trimmed = raw_line.trim_end();
+        if trimmed.is_empty() {
             st.flush_table();
             st.blank_run += 1;
             if st.blank_run <= 1 && !st.out.is_empty() {
                 st.out.push(Cow::Borrowed(""));
             }
-            continue;
+            return;
         }
-        if is_empty_atx_heading(trimmed_end) {
-            st.flush_table();
-            continue;
+        if is_empty_atx_heading(trimmed) {
+            return st.flush_table();
         }
         let allow_setext = st.pending.is_empty()
             && !st.last_was_hr
             && st.out.last().is_some_and(|p| !p.is_empty());
-        if is_thematic_break(trimmed_end, allow_setext) {
+        if is_thematic_break(trimmed, allow_setext) {
             st.flush_table();
-            if st.out.is_empty() || st.last_was_hr {
-                continue;
+            if !st.out.is_empty() && !st.last_was_hr {
+                st.reset_runs();
+                st.last_was_hr = true;
+                st.out.push(Cow::Borrowed(trimmed));
             }
-            st.last_was_hr = true;
-            st.blank_run = 0;
-            st.last_heading = None;
-            st.out.push(Cow::Borrowed(trimmed_end));
-            continue;
+            return;
         }
-
-        let deduped = dedup_adjacent_empty_alt_images(trimmed_end);
-        if let Some(table_row) = compact_table_row(&deduped, st.pending.len() == 1, preserve_rows) {
-            st.pending.push(table_row);
-            continue;
+        let deduped = dedup_adjacent_empty_alt_images(trimmed);
+        if let Some(row) = compact_table_row(&deduped, st.pending.len() == 1, preserve_rows) {
+            return st.pending.push(row);
         }
-
         st.flush_table();
         st.last_was_hr = false;
         st.blank_run = 0;
-
-        if split_atx_heading(trimmed_end).is_some() {
-            let trimmed_h = trimmed_end.trim();
-            if st
-                .last_heading
-                .is_some_and(|prev| prev.eq_ignore_ascii_case(trimmed_h))
-            {
-                continue;
+        let heading = split_atx_heading(trimmed).map(|_| trimmed.trim());
+        if let (Some(h), Some(p)) = (heading, st.last_heading) {
+            if p.eq_ignore_ascii_case(h) {
+                return;
             }
-            st.last_heading = Some(trimmed_h);
-        } else {
-            st.last_heading = None;
         }
+        st.last_heading = heading;
         st.out.push(deduped);
-    }
-
+    });
     st.flush_table();
-    while let Some(last) = st.out.last() {
-        if last.is_empty() || std::mem::take(&mut st.last_was_hr) {
-            st.out.pop();
-        } else {
-            break;
-        }
-    }
-
-    let total_len = st
+    while st
         .out
-        .iter()
-        .map(|l| l.len())
-        .sum::<usize>()
-        .saturating_add(st.out.len().saturating_sub(1));
-    let mut out = String::with_capacity(total_len);
-    for (idx, line) in st.out.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(line);
+        .last()
+        .is_some_and(|l| l.is_empty() || std::mem::take(&mut st.last_was_hr))
+    {
+        st.out.pop();
     }
-    out
+    st.out.join("\n")
 }
 
 pub(super) fn is_empty_atx_heading(line: &str) -> bool {
@@ -621,127 +522,99 @@ pub(super) fn is_thematic_break(line: &str, allow_setext_dash: bool) -> bool {
         && t.bytes().filter(|&b| b == m).count() >= 3
 }
 
-fn dedup_adjacent_empty_alt_images(line: &str) -> std::borrow::Cow<'_, str> {
+fn dedup_adjacent_empty_alt_images(line: &str) -> Cow<'_, str> {
     if !line.contains("![](") {
-        return std::borrow::Cow::Borrowed(line);
+        return Cow::Borrowed(line);
     }
     let bytes = line.as_bytes();
-    let mut stack: Vec<Option<usize>> = Vec::new();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let (mut stack, mut spans) = (Vec::new(), Vec::new());
     for (idx, &b) in bytes.iter().enumerate() {
-        match b {
-            b'(' => {
-                let marker = (idx >= 3 && &bytes[idx - 3..idx] == b"![]").then_some(idx - 3);
-                stack.push(marker);
+        if b == b'(' {
+            stack.push((idx >= 3 && &bytes[idx - 3..idx] == b"![]").then_some(idx - 3));
+        } else if b == b')' {
+            if let Some(Some(start)) = stack.pop() {
+                spans.push((start, idx + 1));
             }
-            b')' => {
-                if let Some(Some(start)) = stack.pop() {
-                    spans.push((start, idx + 1));
-                }
-            }
-            _ => {}
         }
     }
     if spans.is_empty() {
-        return std::borrow::Cow::Borrowed(line);
+        return Cow::Borrowed(line);
     }
     spans.sort_unstable_by_key(|&(start, _)| start);
     let (mut out, mut i) = (String::with_capacity(line.len()), 0usize);
-    for (start, tok_end) in spans {
+    for (start, end) in spans {
         if start < i {
             continue;
         }
         out.push_str(&line[i..start]);
-        let tok = &line[start..tok_end];
+        let tok = &line[start..end];
         out.push_str(tok);
-        i = tok_end;
+        i = end;
         while let Some(rest) = line[i..].trim_start_matches([' ', '\t']).strip_prefix(tok) {
             i = line.len() - rest.len();
         }
     }
     out.push_str(&line[i..]);
-    std::borrow::Cow::Owned(out)
+    Cow::Owned(out)
 }
 
-fn compact_table_row(
-    line: &str,
-    expect_separator: bool,
-    generated: bool,
-) -> Option<CompactTableRow> {
+fn compact_table_row(line: &str, expect_sep: bool, generated: bool) -> Option<CompactTableRow> {
     let trimmed = line.trim();
     if !(trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2) {
         return None;
     }
-
-    // Split interior between outer pipes without breaking escaped `\|`.
-    let inner = &trimmed[1..trimmed.len() - 1];
-    let raw_cells = split_table_cells(inner);
-    if raw_cells.is_empty() {
-        return None;
-    }
-
+    let raw = split_table_cells(&trimmed[1..trimmed.len() - 1]);
     let is_sep = if generated {
-        expect_separator && raw_cells.iter().all(|c| c.trim() == "---")
+        expect_sep && raw.iter().all(|c| c.trim() == "---")
     } else {
-        raw_cells.iter().all(|c| is_sep_cell(c, 1))
-            || (raw_cells
-                .iter()
-                .all(|c| c.trim().is_empty() || is_sep_cell(c, 1))
-                && ((expect_separator && raw_cells.iter().any(|c| is_sep_cell(c, 1)))
-                    || raw_cells.iter().any(|c| is_sep_cell(c, 3))))
+        raw.iter().all(|c| is_sep_cell(c, 1))
+            || (raw.iter().all(|c| c.trim().is_empty() || is_sep_cell(c, 1))
+                && ((expect_sep && raw.iter().any(|c| is_sep_cell(c, 1)))
+                    || raw.iter().any(|c| is_sep_cell(c, 3))))
     };
-    let all_empty = raw_cells.iter().all(|c| c.trim().is_empty());
-    let cells = raw_cells
+    let cells = raw
         .into_iter()
         .map(|cell| {
-            let cell_trimmed = cell.trim();
+            let t = cell.trim();
             if is_sep {
-                compact_separator_cell(cell_trimmed).to_string()
+                match (t.starts_with(':'), t.ends_with(':')) {
+                    (true, true) => ":---:",
+                    (true, false) => ":---",
+                    (false, true) => "---:",
+                    (false, false) => "---",
+                }
+                .to_string()
             } else {
-                collapse_spaces(cell_trimmed)
+                collapse_spaces(t)
             }
         })
         .collect();
-    Some(CompactTableRow {
-        cells,
-        is_sep,
-        all_empty,
-    })
+    Some(CompactTableRow { cells, is_sep })
 }
 
 fn split_table_cells(inner: &str) -> Vec<&str> {
-    let mut cells = Vec::new();
-    let mut start = 0usize;
-    let mut escaped = false;
-    let mut code_ticks: Option<usize> = None;
+    let (mut cells, mut start, mut escaped, mut code_ticks, mut idx) =
+        (Vec::new(), 0, false, None, 0);
     let bytes = inner.as_bytes();
-    let mut idx = 0usize;
-
     while idx < bytes.len() {
         let ch = inner[idx..].chars().next().unwrap();
         if escaped {
             escaped = false;
-            idx += ch.len_utf8();
-            continue;
-        }
-        if ch == '`' {
+        } else if ch == '`' {
             let run = bytes[idx..].iter().take_while(|&&b| b == b'`').count();
-            match code_ticks {
-                None => code_ticks = Some(run),
-                Some(open) if open == run => code_ticks = None,
-                Some(_) => {}
-            }
+            code_ticks = match code_ticks {
+                None => Some(run),
+                Some(open) if open == run => None,
+                other => other,
+            };
             idx += run;
             continue;
-        }
-        if code_ticks.is_none() {
-            match ch {
-                '\\' => escaped = true,
-                '|' => {
-                    cells.push(&inner[start..idx]);
-                    start = idx + 1;
-                }
-                _ => {}
+        } else if code_ticks.is_none() {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '|' {
+                cells.push(&inner[start..idx]);
+                start = idx + 1;
             }
         }
         idx += ch.len_utf8();
@@ -755,97 +628,27 @@ fn is_sep_cell(cell: &str, min_dashes: usize) -> bool {
     core.len() >= min_dashes && core.chars().all(|c| c == '-')
 }
 
-fn compact_separator_cell(cell: &str) -> &'static str {
-    match (cell.starts_with(':'), cell.ends_with(':')) {
-        (true, true) => ":---:",
-        (true, false) => ":---",
-        (false, true) => "---:",
-        (false, false) => "---",
-    }
-}
-
 fn collapse_spaces(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_space = false;
-    for ch in s.chars() {
-        if ch == ' ' || ch == '\t' {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
+    if !s.contains("  ") && !s.contains('\t') {
+        return s.to_string();
     }
-    out
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FenceLine {
-    Outside,
-    Opening,
-    Inside,
-    Closing,
+    s.split([' ', '\t'])
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Returns the text that closes a code fence left open at the end of `prefix` (a newline when
 /// needed, then the fence), or an empty string when every fence is closed.
 pub(crate) fn fence_closure(prefix: &str) -> String {
-    match open_fence_info_at(prefix, prefix.len()) {
-        Some(fence) => {
-            let close = fence.closing_line_in(prefix);
-            if prefix.ends_with('\n') {
-                close
-            } else {
-                format!("\n{close}")
-            }
+    open_fence_info_at(prefix, prefix.len()).map_or_else(String::new, |fence| {
+        let close = fence.closing_line_in(prefix);
+        if prefix.ends_with('\n') {
+            close
+        } else {
+            format!("\n{close}")
         }
-        None => String::new(),
-    }
-}
-
-/// Lightweight line-by-line top-level fence tracker for PDF line extraction.
-#[derive(Clone, Default)]
-pub(crate) struct FenceTracker {
-    open: Option<(char, usize)>,
-}
-
-impl FenceTracker {
-    pub(crate) fn step(&mut self, line: &str) -> FenceLine {
-        let trimmed = line.trim_start_matches(' ');
-        if line.len() - trimmed.len() > 3 || trimmed.starts_with('\t') {
-            return if self.open.is_some() {
-                FenceLine::Inside
-            } else {
-                FenceLine::Outside
-            };
-        }
-        if let Some((ch, min_len)) = self.open {
-            let run = trimmed.bytes().take_while(|&b| b == ch as u8).count();
-            if run >= min_len && trimmed[run..].bytes().all(|b| matches!(b, b' ' | b'\t')) {
-                self.open = None;
-                return FenceLine::Closing;
-            }
-            return FenceLine::Inside;
-        }
-        let Some(&first) = trimmed.as_bytes().first() else {
-            return FenceLine::Outside;
-        };
-        if first != b'`' && first != b'~' {
-            return FenceLine::Outside;
-        }
-        let run = trimmed.bytes().take_while(|&b| b == first).count();
-        if run < 3 || (first == b'`' && trimmed[run..].contains('`')) {
-            return FenceLine::Outside;
-        }
-        self.open = Some((first as char, run));
-        FenceLine::Opening
-    }
-
-    pub(crate) fn closing_fence(&self) -> Option<String> {
-        self.open.map(|(ch, len)| ch.to_string().repeat(len))
-    }
+    })
 }
 
 #[cfg(test)]

@@ -2024,9 +2024,9 @@ fn finalize_document(
 
 fn scan_pre_slice_headings(markdown: &str, max_headings: usize) -> Vec<String> {
     let mut headings = Vec::new();
-    let mut fence = markdown::FenceTracker::default();
+    let mut fence = cmark::FenceTracker::default();
     for line in markdown.lines() {
-        if fence.step(line) != markdown::FenceLine::Outside {
+        if fence.step(line) != cmark::FenceLine::Outside {
             continue;
         }
         let trimmed = line.trim_start();
@@ -2603,10 +2603,10 @@ pub(crate) fn normalize_navigation_title(raw: &str) -> Option<String> {
 }
 
 pub(crate) fn starts_with_title_heading(md: &str, title: &str) -> bool {
-    let mut fence = markdown::FenceTracker::default();
+    let mut fence = cmark::FenceTracker::default();
     let mut checked = 0usize;
     for raw_line in md.lines() {
-        if !matches!(fence.step(raw_line), markdown::FenceLine::Outside) {
+        if fence.step(raw_line) != cmark::FenceLine::Outside {
             return false;
         }
         let trimmed = raw_line.trim();
