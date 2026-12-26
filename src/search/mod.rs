@@ -285,7 +285,7 @@ pub struct SearchOptions {
     pub no_cache: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SearchResult {
     pub title: String,
     pub url: String,
@@ -347,7 +347,7 @@ impl FallbackEntry {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct SearchResponse {
     pub provider: &'static str,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

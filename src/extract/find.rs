@@ -46,7 +46,9 @@ impl From<String> for FindTerms {
 }
 
 /// One section-anchored match returned by `--find`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 pub struct FindMatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
@@ -54,7 +56,9 @@ pub struct FindMatch {
 }
 
 /// Why a term without matches needs a second look.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FindCaution {
     /// The term reads as a search pattern, or as Markdown, that may match. Its absence is not
@@ -65,7 +69,9 @@ pub enum FindCaution {
 }
 
 /// What one term matched.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 pub struct FindTerm {
     #[serde(serialize_with = "serialize_echoed_query")]
     pub query: String,
@@ -76,7 +82,9 @@ pub struct FindTerm {
 }
 
 /// Whole-document phrase search outcome returned by `--find` / MCP `find`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 pub struct FindResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,

@@ -22,7 +22,7 @@ const MAX_CUE_LABELS: usize = 6;
 const MAX_CUE_BYTES: usize = 220;
 
 /// Kind of interactive UI gate detected inside document content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UiGateKind {
     Tablist,
@@ -47,7 +47,7 @@ impl UiGateKind {
 }
 
 /// Availability of gated content behind a detected UI gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UiGatePresence {
     /// All gated items in this descriptor are eligible in-DOM disclosures recoverable via `reveal`.
@@ -72,7 +72,7 @@ impl UiGatePresence {
 }
 
 /// Read-only descriptor for a gated interactive control or opaque surface inside content landmarks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UiGateDescriptor {
     /// Deterministic identifier (`g_<8hex>`) computed from length-delimited canonical fields.
     pub identifier: String,

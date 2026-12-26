@@ -33,7 +33,9 @@ pub const DEFAULT_CRAWL_PER_PAGE_MAX_BYTES: usize = 10_000;
 pub const DEFAULT_MAX_DISCOVERED_URLS: usize = 1_000;
 
 /// Explicit termination reason for `crawl` and `map` exploration runs (Milestone 11 §2.1).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TraversalStopReason {
     /// Discovery frontier emptied naturally within all configured limits.
@@ -63,7 +65,7 @@ impl TraversalStopReason {
 }
 
 /// Non-HTML document or structured-data leaf type discovered during traversal (Milestone 11 §2.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DocumentLeafKind {
     Pdf,
@@ -89,7 +91,7 @@ impl DocumentLeafKind {
 }
 
 /// Supported non-HTML document or dataset discovered during `map`/`crawl` inventory.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct DiscoveredDocumentLeaf {
     pub url: String,
     pub parent_url: String,
@@ -175,7 +177,7 @@ pub async fn crawl_public(
     crawl(ctx, request.url.as_str(), request.options).await
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct CrawlPage {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,7 +211,7 @@ pub struct CrawlPage {
     pub focus_section: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct CrawlFailure {
     pub url: String,
     pub depth: u32,
@@ -217,7 +219,7 @@ pub struct CrawlFailure {
     pub kind: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct CrawlResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_filter_hint: Option<String>,
@@ -1400,13 +1402,13 @@ pub async fn map_public(ctx: &RuntimeContext, request: PublicMapRequest) -> Resu
     map(ctx, request.url.as_str(), request.options).await
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct PrefixCount {
     pub prefix: String,
     pub count: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct MapResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prefix_counts: Vec<PrefixCount>,

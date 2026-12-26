@@ -328,7 +328,9 @@ pub struct SliceOrigin {
 
 pub const MAX_SECTION_SELECTORS: usize = 16;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq, schemars::JsonSchema,
+)]
 pub struct SectionMatch {
     pub selector: String,
     pub matched: bool,
@@ -362,7 +364,9 @@ pub struct FeedBoundary {
 }
 
 /// A ranking signal for the selected excerpt, independent of source completeness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FocusOutcome {
     Ranked,

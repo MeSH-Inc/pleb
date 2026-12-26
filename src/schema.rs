@@ -9,7 +9,7 @@ use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
 use crate::evidence::diff::DiffOutput;
 use crate::evidence::ops::{CaptureOutput, DeleteOutput, InitOutput, ListOutput, ReadOutput};
 use crate::evidence::search::SearchOutput as EvidenceSearchOutput;
-use crate::extract::{ResourceKind, MAX_SECTION_SELECTORS};
+use crate::extract::MAX_SECTION_SELECTORS;
 use crate::mcp::{typed_input, EvidenceActionContract, EvidenceActionKind, ToolOperation};
 
 pub const CONTRACT_VERSION: u32 = 1;
@@ -170,7 +170,23 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
                 ("cli_batch_json", array(reference("BatchItemResult"))),
                 (
                     "cli_jsonl_item",
-                    json!({"oneOf":[reference("BatchItemResult"),object(json!({"index":{"type":"integer","minimum":0},"omitted":{"const":true}}),json!({"kind":{"type":"string"},"ok":{"type":"boolean"},"truncated":{"const":true},"url":{"type":"string"}}))]}),
+                    json!({
+                        "oneOf": [
+                            reference("BatchItemResult"),
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "index": {"type": "integer", "minimum": 0},
+                                    "omitted": {"const": true},
+                                    "kind": {"type": "string"},
+                                    "ok": {"type": "boolean"},
+                                    "truncated": {"const": true},
+                                    "url": {"type": "string"},
+                                },
+                                "required": ["index", "omitted"],
+                            }
+                        ]
+                    }),
                 ),
                 ("cli_stage_json", reference("StagedAssetOutput")),
             ],
@@ -463,12 +479,351 @@ fn absent() -> Value {
     json!({"anyOf": [{"type": "null"}, {"type": "array", "maxItems": 0}]})
 }
 
-fn resource_kind_schema() -> Value {
-    json!({"enum": ResourceKind::value_variants().iter().map(|kind| kind.as_str()).collect::<Vec<_>>()})
+fn reference(name: &str) -> Value {
+    json!({"$ref": format!("{DEFINITION_PREFIX}{name}")})
 }
 
-fn nonblank_string() -> Value {
-    json!({"type": "string", "minLength": 1, "pattern": r"\S"})
+fn array(items: Value) -> Value {
+    json!({"type": "array", "items": items})
+}
+
+#[allow(dead_code)] // Schema-only mirror structs for unowned types and wire projections.
+mod output_schemas {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU8;
+
+    use schemars::JsonSchema;
+
+    use crate::auth::CredentialSource;
+    use crate::extract::{
+        FindResult, FocusOutcome, ResourceDescriptor, SectionMatch, UiGateDescriptor,
+    };
+    use crate::policy::ContentOutcome;
+
+    macro_rules! str_enum {
+        ($($name:ident { $($v:ident),+ $(,)? })+) => {$(
+            #[derive(JsonSchema)]
+            #[serde(rename_all = "snake_case")]
+            pub(super) enum $name { $($v),+ }
+        )+};
+    }
+
+    macro_rules! schema_struct {
+        (@f $name:ident { $($acc:tt)* } $(,)?) => {
+            #[derive(JsonSchema)]
+            pub(super) struct $name { $($acc)* }
+        };
+        (@f $name:ident { $($acc:tt)* } ? $f:ident : $t:ty $(, $($rest:tt)*)?) => {
+            schema_struct!(@f $name { $($acc)* #[serde(skip_serializing_if = "Option::is_none")] $f: Option<$t>, } $($($rest)*)?);
+        };
+        (@f $name:ident { $($acc:tt)* } $f:ident : $t:ty $(, $($rest:tt)*)?) => {
+            schema_struct!(@f $name { $($acc)* $f: $t, } $($($rest)*)?);
+        };
+        ($($name:ident { $($body:tt)* })+) => {
+            $(schema_struct!(@f $name {} $($body)*);)+
+        };
+    }
+
+    str_enum! {
+        BlockReason { CloudflareChallenge, BotChallenge, EdgeWafBlock, OriginForbidden, LoginWall, CookieWall, RateLimited }
+        RendererState { Ready, ProtocolMismatch, NotInstalled }
+        SandboxStatus { Unverified, LegacyUnsandboxed, ProtocolMismatch, NotInstalled }
+        SkillStatus { UpToDate, Stale, Modified }
+        McpAccess { ReadOnly, ReadWrite }
+        SearchOnboardingState { Pending, Declined, Configured, Unknown }
+        BudgetStanding { Unmetered, OnPace, Unknown, Conserve, Exhausted }
+        BudgetSource { Header, UsageEndpoint, User, Default }
+    }
+
+    schema_struct! {
+        ErrorEnvelope { error: String, kind: String, exit_code: NonZeroU8, ?block_reason: BlockReason, ?hint: String }
+        SearchSnippetFallback { title: String, snippet: String, ?published_date: String, ?extra_snippets: Vec<String> }
+        SavedEvidenceReceipt { collection: String, snapshot_id: String, citation: String }
+        StagedAssetOutput { url: String, final_url: String, status_code: u16, content_type: Option<String>, byte_count: usize, staged_path: String, timing_ms: u64 }
+        FetchOutput {
+            url: String, final_url: String, ?representation_url: String, status_code: u16,
+            content_type: Option<String>, title: Option<String>, ?author: String, ?published_date: String,
+            content: String, strategy: String, content_outcome: ContentOutcome, acquired_sha256: String,
+            escalated: bool, ?cached: bool, truncated: bool, ?next_offset: usize, timing_ms: u64,
+            content_bytes: usize, ?warning: String, ?focus_outcome: FocusOutcome, ?focus_section: String,
+            ?find_result: FindResult, ?resources: Vec<ResourceDescriptor>, ?sections: Vec<SectionMatch>,
+            ?ui_gates: Vec<UiGateDescriptor>, ?evidence: SavedEvidenceReceipt,
+        }
+        RendererStatus { status: RendererState, path: Option<String>, found_protocol: Option<String>, expected_protocol: String, sandbox_capability: Option<String>, sandbox_status: SandboxStatus }
+        CdpStatus { configured: bool, url: Option<String>, prefer_cdp: bool }
+        CdpAccessStatus { configured: bool, client_id_configured: bool, client_id_source: Option<CredentialSource>, client_secret_configured: bool, client_secret_source: Option<CredentialSource>, host_configured: bool, host_source: Option<CredentialSource>, access_host: Option<String>, status_error: Option<String> }
+        AgentIdentityStatus { web_bot_auth_enabled: bool, jwk_configured: bool, jwk_source: Option<CredentialSource>, agent_configured: bool, agent_source: Option<CredentialSource>, keyid: Option<String>, status_error: Option<String> }
+        DaemonStatus { supported: bool, running: bool, pid: Option<u32>, protocol_version: Option<u32>, build_id: Option<String>, active_requests: usize, cronet_slots: usize, cef_renderers_alive: usize }
+        PageCacheStats { entries: usize, bytes: u64 }
+        SkillStatusEntry { path: String, status: SkillStatus }
+        ExposedEvidenceCollection { collection: String, mcp_access: McpAccess }
+        SearchCapabilityCoverage { exact: bool, semantic: bool, unmetered: bool }
+        MissingSearchProvider { provider: String, role: String, obtain_label: String, obtain_url: String, env_var: String }
+        SearchOnboarding { state: SearchOnboardingState, ?coverage: SearchCapabilityCoverage, ?missing: Vec<MissingSearchProvider>, ?next: String, ?error: String }
+        SearchBudgetStatus { standing: BudgetStanding, paid: bool, ?remaining: u64, ?limit: u64, ?cycle_end_epoch_secs: u64, ?source: BudgetSource, ?observed_at_epoch_secs: u64 }
+        SearchProviderStatus { configured: bool, source: Option<CredentialSource>, cooldown_remaining_secs: u64, month_requests: u32, last_error_status: Option<u16>, ?budget: SearchBudgetStatus }
+        StatusJson {
+            version: String, build_id: String, cronet_enabled: bool, state_dir: String,
+            cef_renderer: RendererStatus, page_cache: PageCacheStats, cdp_renderer: CdpStatus,
+            search_providers: BTreeMap<String, SearchProviderStatus>, search_onboarding: SearchOnboarding,
+            agent_identity: AgentIdentityStatus, daemon: DaemonStatus,
+            ?evidence_collections: Vec<ExposedEvidenceCollection>, ?skills: Vec<SkillStatusEntry>,
+        }
+    }
+}
+
+fn output_definitions_for(operation: SchemaOperation) -> Value {
+    use std::collections::BTreeSet;
+    let mut g = SchemaSettings::draft2020_12()
+        .with(|s| {
+            (s.contract, s.inline_subschemas, s.meta_schema) = (Contract::Serialize, false, None)
+        })
+        .into_generator();
+    use output_schemas::{
+        CdpAccessStatus, ErrorEnvelope, FetchOutput, SearchSnippetFallback, StagedAssetOutput,
+        StatusJson,
+    };
+    macro_rules! reg { ($($t:ty),+) => { $(let _ = g.subschema_for::<$t>();)+ }; }
+    reg!(
+        FetchOutput,
+        crate::crawl::CrawlResult,
+        crate::crawl::MapResult,
+        crate::search::SearchResponse,
+        StatusJson,
+        CdpAccessStatus,
+        ErrorEnvelope,
+        SearchSnippetFallback,
+        StagedAssetOutput
+    );
+    let mut defs = g.take_definitions(true);
+    let inlined: Map<String, Value> = "ResourceKind ResourceSalience UiGateKind UiGatePresence FindCaution FocusOutcome DocumentLeafKind PrefixCount BudgetSource BudgetStanding SearchOnboardingState McpAccess RendererState SandboxStatus SkillStatus"
+        .split_whitespace().filter_map(|n| defs.remove(n).map(|v| (n.to_string(), v))).collect();
+
+    fn req_set(obj: &Map<String, Value>) -> BTreeSet<String> {
+        obj.get("required")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn normalize(val: &mut Value, inlined: &Map<String, Value>, keep_cli_zero: bool) {
+        let Some(obj) = val.as_object_mut() else {
+            if let Value::Array(xs) = val {
+                xs.iter_mut()
+                    .for_each(|i| normalize(i, inlined, keep_cli_zero));
+            }
+            return;
+        };
+        if let Some(t) = obj
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|s| s.strip_prefix(DEFINITION_PREFIX))
+            .and_then(|n| inlined.get(n))
+        {
+            *val = t.clone();
+            return normalize(val, inlined, keep_cli_zero);
+        }
+        obj.remove("title");
+        obj.remove("description");
+        if obj
+            .get("format")
+            .and_then(Value::as_str)
+            .is_some_and(|f| f.contains("int"))
+        {
+            obj.remove("format");
+        }
+        if let Some(cs) = obj.get("oneOf").and_then(Value::as_array).and_then(|xs| {
+            xs.iter()
+                .map(|x| x.get("const").filter(|v| v.is_string()).cloned())
+                .collect()
+        }) {
+            obj.remove("oneOf");
+            obj.remove("type");
+            obj.insert("enum".into(), Value::Array(cs));
+        } else if obj.get("enum").is_some() {
+            obj.remove("type");
+        }
+        if let Some(nn) = obj
+            .get("type")
+            .and_then(Value::as_array)
+            .filter(|ts| ts.len() == 2 && ts.iter().any(|t| t == "null"))
+            .and_then(|ts| ts.iter().find(|t| *t != "null").cloned())
+        {
+            let mut inner = obj.clone();
+            inner.insert("type".into(), nn);
+            obj.clear();
+            obj.insert(
+                "anyOf".into(),
+                json!([Value::Object(inner), {"type": "null"}]),
+            );
+        }
+        if let Some(Value::Array(r)) = obj.get_mut("required") {
+            r.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        }
+        let req = req_set(obj);
+        if let Some(Value::Object(props)) = obj.get_mut("properties") {
+            for (k, v) in props.iter_mut() {
+                normalize(v, inlined, keep_cli_zero);
+                let name = k.as_str();
+                if !req.contains(k) {
+                    if let Some([inner, null]) =
+                        v.get("anyOf").and_then(Value::as_array).map(Vec::as_slice)
+                    {
+                        if *null == json!({"type": "null"}) {
+                            *v = inner.clone();
+                        }
+                    }
+                    if v.get("type") == Some(&json!("array"))
+                        && !matches!(name, "prefix_counts" | "dimensions")
+                    {
+                        v["minItems"] = json!(1);
+                    }
+                    let kz = (keep_cli_zero && name == "next_offset")
+                        || matches!(
+                            name,
+                            "byte_count"
+                                | "remaining"
+                                | "limit"
+                                | "cycle_end_epoch_secs"
+                                | "observed_at_epoch_secs"
+                        );
+                    if v.get("type") == Some(&json!("integer"))
+                        && v.get("minimum") == Some(&json!(0))
+                        && !kz
+                    {
+                        v["minimum"] = json!(1);
+                    }
+                }
+                match name {
+                    "cached" | "capped" => *v = json!({"const": true}),
+                    "acquired_sha256" | "digest" => {
+                        *v = json!({"type": "string", "pattern": "^[0-9a-f]{64}$"})
+                    }
+                    "focus_section" => {
+                        *v = json!({"type": "string", "pattern": "^#0*[1-9][0-9]*$"})
+                    }
+                    "sections" => {
+                        *v = json!({"type": "array", "minItems": 1, "maxItems": MAX_SECTION_SELECTORS, "items": reference("SectionMatch")})
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for key in ["additionalProperties", "items", "anyOf", "oneOf", "allOf"] {
+            if let Some(sub) = obj.get_mut(key) {
+                normalize(sub, inlined, keep_cli_zero);
+            }
+        }
+    }
+
+    for (name, schema) in defs.iter_mut() {
+        normalize(
+            schema,
+            &inlined,
+            matches!(name.as_str(), "FetchOutput" | "CrawlPage"),
+        );
+    }
+    defs["MapResult"]["properties"]["prefix_counts"]["items"]["properties"]["count"] =
+        json!({"type": "integer", "minimum": 1});
+    defs["SectionMatch"]["properties"]["selector"] =
+        json!({"type": "string", "minLength": 1, "pattern": r"\S"});
+    defs["ResourceDescriptor"]["properties"]["dimensions"] = json!({"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}});
+    let error_kinds: BTreeSet<_> = crate::fetch::FetchError::ERROR_KINDS
+        .iter()
+        .chain(crate::evidence::EvidenceError::ERROR_KINDS)
+        .chain(crate::surface::CliRuntimeErrorKind::ERROR_KINDS)
+        .copied()
+        .collect();
+    defs["ErrorEnvelope"]["properties"]["kind"] = json!({"type": "string", "enum": error_kinds});
+    defs.insert(
+        "CredentialSource".into(),
+        evidence_output_schema::<crate::auth::CredentialSource>(),
+    );
+
+    fn project(base: &Value, rm: &[&str], opt: &[&str], req_add: &[&str], extra: Value) -> Value {
+        let mut out = base.clone();
+        let mut req = req_set(out.as_object().unwrap());
+        let props = out["properties"].as_object_mut().unwrap();
+        rm.iter().for_each(|k| {
+            props.remove(*k);
+            req.remove(*k);
+        });
+        opt.iter().for_each(|k| {
+            req.remove(*k);
+        });
+        if let Value::Object(map) = extra {
+            props.extend(map);
+        }
+        req.extend(req_add.iter().map(|s| (*s).to_string()));
+        if req.is_empty() {
+            out.as_object_mut().unwrap().remove("required");
+        } else {
+            out["required"] = json!(req.into_iter().collect::<Vec<_>>());
+        }
+        out
+    }
+
+    macro_rules! proj {
+        ($base:expr; $(-$rm:literal)* $(?$opt:literal)* $(+$req:literal)* $({ $($extra:tt)* })?) => {
+            project($base, &[$($rm),*], &[$($opt),*], &[$($req),*], json!({ $($($extra)*)? }))
+        };
+    }
+    macro_rules! put {
+        ($name:literal = $base:expr; $($rest:tt)*) => { defs.insert($name.into(), proj!($base; $($rest)*)); };
+    }
+
+    let (pos, count, string, boolean) = (
+        json!({"type": "integer", "minimum": 1}),
+        json!({"type": "integer", "minimum": 0}),
+        json!({"type": "string"}),
+        json!({"type": "boolean"}),
+    );
+    let src = defs.clone();
+    defs["CrawlPage"]["properties"]["url"]["description"] =
+        json!("Final URL after navigation and redirects.");
+    let mut fetch_meta = proj!(&src["FetchOutput"]; -"content");
+    fetch_meta["not"] = json!({"required": ["content"]});
+    defs.insert("FetchMetadataOutput".into(), fetch_meta);
+    put!("BatchItemSuccess" = &src["FetchOutput"]; -"evidence" ?"content" +"ok" { "ok": {"const": true} });
+    let batch_fail = proj!(&src["ErrorEnvelope"]; -"hint" +"url" +"ok" { "url": string, "ok": {"const": false}, "search_snippet": reference("SearchSnippetFallback") });
+    defs.insert("McpFetchFailure".into(), batch_fail.clone());
+    defs.insert("BatchItemFailure".into(), batch_fail);
+    put!("McpToolError" = &src["ErrorEnvelope"]; -"exit_code" +"hint");
+    defs.insert(
+        "BatchItemResult".into(),
+        json!({"oneOf": [reference("BatchItemSuccess"), reference("BatchItemFailure")]}),
+    );
+    defs.insert(
+        "McpFetchItem".into(),
+        json!({"oneOf": [reference("McpFetchSuccess"), reference("McpFetchFailure")]}),
+    );
+    defs.insert("McpFetchBatch".into(), json!({"type": "object", "properties": {"truncated": boolean, "items": {"type": "array", "minItems": 1, "items": reference("McpFetchItem")}}, "required": ["items", "truncated"]}));
+    let extract = proj!(&src["FetchOutput"]; -"url" -"final_url" -"representation_url" -"status_code" -"strategy" -"escalated" -"cached" -"evidence" ?"content" { "url": string, "content_type": string });
+    put!("McpExtract" = &extract; -"content_bytes" -"timing_ms" -"content" ?"title" ?"content_type" { "title": string, "content_type": string, "sections_cue": string, "next_offset": pos, "omitted_resources": pos, "omitted_ui_gates": pos, "omitted_headers": pos });
+    defs.insert("ExtractOutput".into(), extract);
+    let mcp_fetch = proj!(&src["FetchOutput"]; -"content" -"content_bytes" -"timing_ms" -"evidence" ?"final_url" ?"title" ?"content_type" ?"escalated" { "title": string, "content_type": string, "escalated": {"const": true}, "sections_cue": string, "next_offset": pos, "omitted_resources": pos, "omitted_ui_gates": pos, "omitted_headers": pos });
+    put!("McpFetchSuccess" = &mcp_fetch; -"sections_cue" +"ok" { "ok": {"const": true} });
+    defs.insert("McpFetch".into(), mcp_fetch);
+    let search_read = proj!(&src["SearchResponse"]; -"results" +"items" { "items": array(reference("BatchItemResult")), "omitted_results": pos });
+    put!("McpSearchRead" = &search_read; -"timing_ms" -"paced_ms" +"truncated" { "truncated": boolean, "items": array(reference("McpFetchItem")) });
+    defs.insert("SearchReadOutput".into(), search_read);
+    put!("McpSearch" = &src["SearchResponse"]; { "omitted_results": pos });
+    put!("McpSearchUrls" = &src["SearchResponse"]; -"results" +"urls" { "urls": array(string.clone()), "omitted_urls": pos });
+    put!("McpCrawlPage" = &src["CrawlPage"]; -"content" -"content_bytes" -"content_type" ?"title" { "title": string, "next_offset": pos, "omitted_urls": pos });
+    put!("McpCrawl" = &src["CrawlResult"]; -"urls_discovered" -"output_bytes" -"timing_ms" -"omitted_document_leaves" -"sitemaps_fetched" -"remaining_frontier" +"seed_url" +"truncated" +"document_leaves" +"failed_pages" { "seed_url": string, "truncated": boolean, "document_leaves": array(reference("DiscoveredDocumentLeaf")), "failed_pages": array(reference("CrawlFailure")), "traversal_omitted_leaves": pos, "wire_omitted_leaves": pos, "wire_omitted_failures": pos, "pages": array(reference("McpCrawlPage")), "scope": {"enum": ["article", "full"]}, "wire_omitted_pages": pos });
+    put!("McpMap" = &src["MapResult"]; -"timing_ms" -"omitted_document_leaves" +"seed_url" +"truncated" +"total_urls" +"document_leaves" +"failed_pages" +"sitemaps_fetched" { "seed_url": string, "truncated": boolean, "document_leaves": array(reference("DiscoveredDocumentLeaf")), "failed_pages": array(reference("CrawlFailure")), "traversal_omitted_leaves": pos, "wire_omitted_leaves": pos, "wire_omitted_failures": pos, "total_urls": count, "sitemaps_fetched": count, "wire_omitted_urls": pos });
+    put!("CliCdpStatus" = &src["CdpStatus"]; +"proxy_blocked" +"access" +"status_error" { "proxy_blocked": boolean, "access": reference("CdpAccessStatus"), "status_error": {"anyOf": [string, {"type": "null"}]} });
+    put!("McpStatusJson" = &src["StatusJson"]; -"skills" { "cdp_renderer": reference("CdpStatus"), "client_hint": string });
+    defs["StatusJson"]["properties"]["cdp_renderer"] = reference("CliCdpStatus");
+
+    if matches!(operation, SchemaOperation::All | SchemaOperation::Evidence) {
+        defs.extend(evidence_output_definitions());
+    }
+    Value::Object(defs)
 }
 
 fn projection_constraints() -> Vec<Value> {
@@ -506,756 +861,6 @@ fn projection_constraints() -> Vec<Value> {
             "then": {"properties": {"format": {"const": "markdown"}}}
         }),
     ]
-}
-
-fn reference(name: &str) -> Value {
-    json!({"$ref": format!("{DEFINITION_PREFIX}{name}")})
-}
-
-fn array(items: Value) -> Value {
-    json!({"type": "array", "items": items})
-}
-
-fn nonempty_array(items: Value) -> Value {
-    json!({"type": "array", "minItems": 1, "items": items})
-}
-
-fn nullable(schema: &Value) -> Value {
-    json!({"anyOf": [schema, {"type": "null"}]})
-}
-
-fn object(required: Value, optional: Value) -> Value {
-    let Value::Object(mut properties) = required else {
-        unreachable!("required properties must be an object");
-    };
-    let names: Vec<_> = properties.keys().cloned().collect();
-    properties.extend(
-        optional
-            .as_object()
-            .expect("optional properties must be an object")
-            .clone(),
-    );
-    json!({
-        "type": "object",
-        "properties": properties,
-        "required": names,
-    })
-}
-
-fn output_definitions_for(operation: SchemaOperation) -> Value {
-    let include = |op: SchemaOperation| operation == SchemaOperation::All || operation == op;
-    let string = json!({"type": "string"});
-    let nullable_string = nullable(&string);
-    let strings = array(string.clone());
-    let nonempty_strings = nonempty_array(string.clone());
-    let boolean = json!({"type": "boolean"});
-    let count = json!({"type": "integer", "minimum": 0});
-    let positive_count = json!({"type": "integer", "minimum": 1});
-    let status_code = json!({"type": "integer", "minimum": 0, "maximum": u16::MAX});
-    let digest = json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
-    let cached = json!({"const": true});
-    let error_kinds = crate::fetch::FetchError::ERROR_KINDS
-        .iter()
-        .chain(crate::evidence::EvidenceError::ERROR_KINDS)
-        .chain(crate::surface::CliRuntimeErrorKind::ERROR_KINDS)
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
-    let error_required = json!({
-        "error": string, "kind": {"type": "string", "enum": error_kinds},
-        "exit_code": {"type": "integer", "minimum": 1, "maximum": u8::MAX}
-    });
-    let error_optional = json!({"block_reason": reference("BlockReason")});
-
-    let focus_section = json!({"type": "string", "pattern": "^#0*[1-9][0-9]*$"});
-    let focus_outcome = json!({"enum": ["ranked", "missing_literal", "no_match"]});
-    let discovery = json!({
-        "author": string,
-        "published_date": string,
-        "resources": nonempty_array(reference("ResourceDescriptor")),
-        "sections": {
-            "type": "array", "minItems": 1, "maxItems": MAX_SECTION_SELECTORS,
-            "items": reference("SectionMatch")
-        },
-        "ui_gates": nonempty_array(reference("UiGateDescriptor")),
-        "next_offset": count, "warning": string,
-        "focus_outcome": focus_outcome,
-        "focus_section": focus_section,
-        "find_result": reference("FindResult"),
-    });
-    let fetch_required = json!({
-        "url": string, "final_url": string, "status_code": status_code,
-        "content_type": nullable_string, "title": nullable_string, "strategy": string,
-        "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
-        "escalated": boolean, "truncated": boolean, "timing_ms": count, "content_bytes": count,
-    });
-    let mut fetch_optional = discovery.clone();
-    fetch_optional["representation_url"] = string.clone();
-    fetch_optional["cached"] = cached.clone();
-    let mut fetch_body_required = fetch_required.clone();
-    fetch_body_required["content"] = string.clone();
-    let mut batch_success_required = fetch_required.clone();
-    batch_success_required["ok"] = json!({"const": true});
-    let mut batch_success_optional = fetch_optional.clone();
-    batch_success_optional["content"] = string.clone();
-    fetch_optional["evidence"] = reference("SavedEvidenceReceipt");
-    let mut batch_failure_required = error_required.clone();
-    batch_failure_required["url"] = string.clone();
-    batch_failure_required["ok"] = json!({"const": false});
-
-    let mut extract_optional = discovery;
-    extract_optional["url"] = string.clone();
-    extract_optional["content"] = string.clone();
-    let traversal_optional = json!({
-        "document_leaves": nonempty_array(reference("DiscoveredDocumentLeaf")),
-        "failed_pages": nonempty_array(reference("CrawlFailure")),
-        "omitted_document_leaves": positive_count, "sitemaps_fetched": positive_count,
-    });
-    let mut crawl_optional = traversal_optional.clone();
-    crawl_optional["path_filter_hint"] = string.clone();
-    crawl_optional["seed_final_origin"] = string.clone();
-    crawl_optional["remaining_frontier"] = positive_count.clone();
-    let mut map_optional = traversal_optional;
-    let prefix_counts = array(object(
-        json!({"prefix":string,"count":positive_count}),
-        json!({}),
-    ));
-    map_optional["prefix_counts"] = prefix_counts.clone();
-    map_optional["path_filter_hint"] = string.clone();
-    map_optional["sitemap_total_matching"] = positive_count.clone();
-    map_optional["sitemap_incomplete"] = boolean.clone();
-    map_optional["seed_final_origin"] = string.clone();
-
-    let mut status_required = json!({
-        "version": string, "build_id": string, "cronet_enabled": boolean, "state_dir": string,
-        "cef_renderer": reference("RendererStatus"), "page_cache": reference("PageCacheStats"),
-        "cdp_renderer": reference("CdpStatus"),
-    });
-    status_required["search_providers"] = json!({
-        "type": "object",
-        "additionalProperties": reference("SearchProviderStatus"),
-    });
-    status_required["search_onboarding"] = reference("SearchOnboarding");
-    status_required["agent_identity"] = reference("AgentIdentityStatus");
-    status_required["daemon"] = reference("DaemonStatus");
-    let mcp_status_required = status_required.clone();
-    status_required["cdp_renderer"] = reference("CliCdpStatus");
-    let cdp_required =
-        json!({"configured": boolean, "url": nullable_string, "prefer_cdp": boolean});
-    let mut cli_cdp_required = cdp_required.clone();
-    cli_cdp_required["proxy_blocked"] = boolean.clone();
-    cli_cdp_required["access"] = reference("CdpAccessStatus");
-    cli_cdp_required["status_error"] = nullable_string.clone();
-    let credential_source = nullable(&reference("CredentialSource"));
-
-    let extract_required = json!({
-        "content_type": string, "title": nullable_string, "content_bytes": count,
-        "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
-        "truncated": boolean, "timing_ms": count,
-    });
-    let mcp_document_optional = json!({
-        "title": string,
-        "content_type": string,
-        "author": string, "published_date": string,
-        "sections": extract_optional["sections"],
-        "sections_cue": string,
-        "next_offset": positive_count, "warning": string,
-        "focus_outcome": focus_outcome,
-        "focus_section": focus_section,
-        "find_result": reference("FindResult"),
-        "resources": nonempty_array(reference("ResourceDescriptor")),
-        "ui_gates": nonempty_array(reference("UiGateDescriptor")),
-        "omitted_resources": positive_count,
-        "omitted_ui_gates": positive_count, "omitted_headers": positive_count,
-    });
-    let mcp_fetch_required = json!({
-        "url": string, "status_code": status_code, "strategy": string,
-        "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
-        "truncated": boolean,
-    });
-    let mut mcp_fetch_optional = mcp_document_optional.clone();
-    mcp_fetch_optional["final_url"] = string.clone();
-    mcp_fetch_optional["representation_url"] = string.clone();
-    mcp_fetch_optional["cached"] = cached.clone();
-    mcp_fetch_optional["escalated"] = json!({"const": true});
-    let mut mcp_success_required = mcp_fetch_required.clone();
-    mcp_success_required["ok"] = json!({"const": true});
-    let mut mcp_success_optional = mcp_fetch_optional.clone();
-    mcp_success_optional
-        .as_object_mut()
-        .unwrap()
-        .remove("sections_cue");
-    let mcp_extract_required = json!({
-        "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
-        "truncated": boolean,
-    });
-    let mut mcp_extract_optional = mcp_document_optional;
-    mcp_extract_optional["url"] = string.clone();
-
-    let search_optional = json!({
-        "providers_used": nonempty_strings, "timing_ms": positive_count, "paced_ms": positive_count,
-        "collapsed_duplicates": positive_count, "site_dropped_results": positive_count,
-        "fallback_from": nonempty_array(reference("FallbackEntry")),
-        "cached": cached.clone(),
-    });
-    let mut mcp_search_optional = search_optional.clone();
-    mcp_search_optional["omitted_results"] = positive_count.clone();
-    let mut mcp_search_urls_optional = search_optional.clone();
-    mcp_search_urls_optional["omitted_urls"] = positive_count.clone();
-
-    let mcp_traversal_required = json!({
-        "seed_url": string, "stop_reason": reference("TraversalStopReason"),
-        "pages_attempted": count, "truncated": boolean,
-        "document_leaves": array(reference("DiscoveredDocumentLeaf")),
-        "failed_pages": array(reference("CrawlFailure")),
-    });
-    let mcp_traversal_optional = json!({
-        "seed_final_origin": string, "traversal_omitted_leaves": positive_count,
-        "wire_omitted_leaves": positive_count, "wire_omitted_failures": positive_count,
-    });
-    let mut mcp_crawl_required = mcp_traversal_required.clone();
-    mcp_crawl_required["pages"] = array(reference("McpCrawlPage"));
-    let mut mcp_crawl_optional = mcp_traversal_optional.clone();
-    mcp_crawl_optional["path_filter_hint"] = string.clone();
-    mcp_crawl_optional["scope"] = json!({"enum": ["article", "full"]});
-    mcp_crawl_optional["wire_omitted_pages"] = positive_count.clone();
-    let mut mcp_map_required = mcp_traversal_required;
-    mcp_map_required["total_urls"] = count.clone();
-    mcp_map_required["from_sitemap"] = count.clone();
-    mcp_map_required["sitemaps_fetched"] = count.clone();
-    mcp_map_required["urls"] = strings.clone();
-    let mut mcp_map_optional = mcp_traversal_optional;
-    mcp_map_optional["prefix_counts"] = prefix_counts;
-    mcp_map_optional["path_filter_hint"] = string.clone();
-    mcp_map_optional["sitemap_total_matching"] = positive_count.clone();
-    mcp_map_optional["sitemap_incomplete"] = boolean.clone();
-    mcp_map_optional["wire_omitted_urls"] = positive_count.clone();
-
-    let mut batch_failure_optional = error_optional.clone();
-    batch_failure_optional["search_snippet"] = reference("SearchSnippetFallback");
-    let mut structured = json!({
-        "McpFetch": object(mcp_fetch_required, mcp_fetch_optional),
-        "McpFetchBatch": object(json!({
-            "truncated": boolean, "items": nonempty_array(reference("McpFetchItem")),
-        }), json!({})),
-        "McpFetchItem": {"oneOf": [reference("McpFetchSuccess"), reference("McpFetchFailure")]},
-        "McpFetchSuccess": object(mcp_success_required, mcp_success_optional),
-        "McpFetchFailure": object(batch_failure_required.clone(), batch_failure_optional.clone()),
-        "McpExtract": object(mcp_extract_required, mcp_extract_optional),
-        "McpSearchRead": object(json!({
-            "provider": string, "truncated": boolean,
-            "items": array(reference("McpFetchItem")),
-        }), json!({
-            "omitted_results": positive_count,
-            "collapsed_duplicates": positive_count,
-            "site_dropped_results": positive_count,
-            "providers_used": nonempty_strings,
-            "fallback_from": nonempty_array(reference("FallbackEntry")),
-            "cached": cached.clone(),
-        })),
-        "McpSearch": object(json!({
-            "provider": string, "results": array(reference("SearchResult")),
-        }), mcp_search_optional),
-        "McpSearchUrls": object(json!({"provider": string, "urls": strings}), mcp_search_urls_optional),
-        "McpCrawl": object(mcp_crawl_required, mcp_crawl_optional),
-        "McpCrawlPage": object(json!({
-            "url": string, "status_code": status_code, "depth": count, "strategy": string,
-            "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
-            "truncated": boolean,
-        }), json!({
-            "requested_url": string, "representation_url": string, "title": string,
-            "alias_urls": nonempty_strings, "cached": cached, "next_offset": positive_count,
-            "warning": string, "omitted_urls": positive_count,
-            "focus_outcome": focus_outcome, "focus_section": focus_section,
-        })),
-        "McpMap": object(mcp_map_required, mcp_map_optional),
-    });
-    let mut fetch_metadata_output = object(fetch_required, fetch_optional.clone());
-    fetch_metadata_output["not"] = json!({"required": ["content"]});
-    let mut definitions = Map::new();
-    definitions.insert(
-        "ErrorEnvelope".into(),
-        object(
-            error_required.clone(),
-            json!({"block_reason":reference("BlockReason"),"hint":string}),
-        ),
-    );
-    definitions.insert(
-        "BlockReason".into(),
-        json!({
-            "enum": ["cloudflare_challenge", "bot_challenge", "edge_waf_block", "origin_forbidden",
-                "login_wall", "cookie_wall", "rate_limited"]
-        }),
-    );
-    definitions.insert(
-        "BatchItemFailure".into(),
-        object(batch_failure_required, batch_failure_optional),
-    );
-    definitions.insert(
-        "SearchSnippetFallback".into(),
-        object(
-            json!({"title": string, "snippet": string}),
-            json!({"published_date": string, "extra_snippets": nonempty_strings}),
-        ),
-    );
-    definitions.insert(
-        "McpToolError".into(),
-        object(
-            json!({"kind": error_required["kind"], "error": string, "hint": string}),
-            error_optional,
-        ),
-    );
-    if include(SchemaOperation::Fetch)
-        || include(SchemaOperation::Extract)
-        || include(SchemaOperation::Search)
-        || include(SchemaOperation::Crawl)
-        || include(SchemaOperation::Map)
-    {
-        definitions.insert(
-            "ContentOutcome".into(),
-            json!({"enum": ["complete", "incomplete_shell", "image_only_document"]}),
-        );
-    }
-    if include(SchemaOperation::Fetch)
-        || include(SchemaOperation::Extract)
-        || include(SchemaOperation::Search)
-    {
-        definitions.insert(
-            "SectionMatch".into(),
-            object(
-                json!({
-                    "selector": nonblank_string(), "matched": boolean,
-                    "content_bytes": count, "truncated": boolean,
-                }),
-                json!({"warning": string}),
-            ),
-        );
-        definitions.insert(
-            "ResourceDescriptor".into(),
-            object(
-                json!({
-                    "identifier": string, "url": string,
-                    "kind": resource_kind_schema(),
-                    "salience": {"enum": ["high", "medium"]},
-                }),
-                json!({
-                    "mime_hint": string, "section_heading": string, "label": string, "staged_path": string,
-                    "byte_count": count, "content_type": string,
-                    "dimensions": {"type": "array", "minItems": 2, "maxItems": 2, "items": count},
-                }),
-            ),
-        );
-        definitions.insert(
-            "UiGateDescriptor".into(),
-            object(
-                json!({
-                    "identifier": string,
-                    "kind": {"enum": ["tablist", "disclosure", "pagination", "switch", "modal_overlay", "visual_canvas"]},
-                    "presence": {"enum": ["in_dom", "unmounted", "mixed", "opaque"]},
-                    "gated_count": count, "untrusted_content": boolean,
-                }),
-                json!({
-                    "section_heading": string, "in_dom_labels": nonempty_strings, "unmounted_labels": nonempty_strings,
-                    "capped": {"const": true}, "active_label": string,
-                }),
-            ),
-        );
-        definitions.insert(
-            "FindMatch".into(),
-            object(json!({"snippet": string}), json!({"section": string})),
-        );
-        definitions.insert(
-            "FindTerm".into(),
-            object(
-                json!({"query": string, "total_matches": count, "certified_absent": boolean}),
-                json!({"caution": {"enum": ["pattern_syntax", "outside_scope"]}}),
-            ),
-        );
-        definitions.insert(
-            "FindResult".into(),
-            object(
-                json!({
-                    "checked_scope": string,
-                    "complete": boolean,
-                    "certified_absent": boolean,
-                    "total_matches": count,
-                    "expanded": boolean,
-                }),
-                json!({
-                    "digest": digest,
-                    "matches": nonempty_array(reference("FindMatch")),
-                    "terms": nonempty_array(reference("FindTerm")),
-                }),
-            ),
-        );
-    }
-    if include(SchemaOperation::Fetch) || include(SchemaOperation::Search) {
-        definitions.insert(
-            "BatchItemResult".into(),
-            json!({"oneOf": [reference("BatchItemSuccess"), reference("BatchItemFailure")]}),
-        );
-        definitions.insert(
-            "BatchItemSuccess".into(),
-            object(batch_success_required, batch_success_optional),
-        );
-        definitions.insert(
-            "McpFetchItem".into(),
-            structured
-                .as_object_mut()
-                .unwrap()
-                .remove("McpFetchItem")
-                .unwrap(),
-        );
-        definitions.insert(
-            "McpFetchSuccess".into(),
-            structured
-                .as_object_mut()
-                .unwrap()
-                .remove("McpFetchSuccess")
-                .unwrap(),
-        );
-        definitions.insert(
-            "McpFetchFailure".into(),
-            structured
-                .as_object_mut()
-                .unwrap()
-                .remove("McpFetchFailure")
-                .unwrap(),
-        );
-    }
-    if include(SchemaOperation::Fetch) {
-        definitions.insert(
-            "FetchOutput".into(),
-            object(fetch_body_required, fetch_optional.clone()),
-        );
-        definitions.insert("FetchMetadataOutput".into(), fetch_metadata_output);
-        definitions.insert(
-            "StagedAssetOutput".into(),
-            object(
-                json!({
-                    "url": string, "final_url": string, "status_code": status_code,
-                    "content_type": nullable_string, "byte_count": count, "staged_path": string, "timing_ms": count,
-                }),
-                json!({}),
-            ),
-        );
-        definitions.insert(
-            "SavedEvidenceReceipt".into(),
-            object(
-                json!({
-                    "collection": string,
-                    "snapshot_id": string,
-                    "citation": string,
-                }),
-                json!({}),
-            ),
-        );
-        let s = structured.as_object_mut().unwrap();
-        definitions.insert("McpFetch".into(), s.remove("McpFetch").unwrap());
-        definitions.insert("McpFetchBatch".into(), s.remove("McpFetchBatch").unwrap());
-    }
-    if include(SchemaOperation::Extract) {
-        definitions.insert(
-            "ExtractOutput".into(),
-            object(extract_required, extract_optional),
-        );
-        definitions.insert(
-            "McpExtract".into(),
-            structured
-                .as_object_mut()
-                .unwrap()
-                .remove("McpExtract")
-                .unwrap(),
-        );
-    }
-    if include(SchemaOperation::Search) {
-        definitions.insert(
-            "SearchReadOutput".into(),
-            object(
-                json!({
-                    "provider": string,
-                    "items": array(reference("BatchItemResult")),
-                }),
-                json!({
-                    "providers_used": nonempty_strings,
-                    "timing_ms": positive_count,
-                    "paced_ms": positive_count,
-                    "collapsed_duplicates": positive_count,
-                    "site_dropped_results": positive_count,
-                    "omitted_results": positive_count,
-                    "fallback_from": nonempty_array(reference("FallbackEntry")),
-                    "cached": cached.clone(),
-                }),
-            ),
-        );
-        definitions.insert(
-            "SearchResponse".into(),
-            object(
-                json!({
-                    "provider": string, "results": array(reference("SearchResult")),
-                }),
-                search_optional,
-            ),
-        );
-        definitions.insert(
-            "SearchResult".into(),
-            object(
-                json!({
-                    "title": string, "url": string, "snippet": string,
-                }),
-                json!({"published_date": string, "extra_snippets": nonempty_strings, "alternate_urls": nonempty_strings}),
-            ),
-        );
-        definitions.insert(
-            "FallbackReason".into(),
-            json!({"enum": ["exhausted", "rate_limited", "cooldown", "empty", "timed_out", "error"]}),
-        );
-        definitions.insert(
-            "FallbackEntry".into(),
-            object(
-                json!({"provider": string, "reason": reference("FallbackReason")}),
-                json!({}),
-            ),
-        );
-        let s = structured.as_object_mut().unwrap();
-        for key in ["McpSearchRead", "McpSearch", "McpSearchUrls"] {
-            definitions.insert(key.into(), s.remove(key).unwrap());
-        }
-    }
-    if include(SchemaOperation::Crawl) || include(SchemaOperation::Map) {
-        definitions.insert(
-            "CrawlFailure".into(),
-            object(
-                json!({"url": string, "depth": count, "error": string, "kind": string}),
-                json!({}),
-            ),
-        );
-        definitions.insert(
-            "DiscoveredDocumentLeaf".into(),
-            object(
-                json!({
-                    "url": string, "parent_url": string, "depth": count,
-                    "kind": {"enum": ["pdf", "json", "ndjson", "csv", "tsv", "feed"]},
-                }),
-                json!({"title": string}),
-            ),
-        );
-        definitions.insert(
-            "TraversalStopReason".into(),
-            json!({"enum": [
-                "frontier_exhausted", "result_limit_reached", "attempt_limit_reached",
-                "discovery_limit_reached", "output_budget_reached"
-            ]}),
-        );
-    }
-    if include(SchemaOperation::Crawl) {
-        definitions.insert(
-            "CrawlResult".into(),
-            object(
-                json!({
-                    "pages": array(reference("CrawlPage")), "urls_discovered": count,
-                    "pages_attempted": count, "output_bytes": count, "timing_ms": count,
-                    "stop_reason": reference("TraversalStopReason"),
-                }),
-                crawl_optional,
-            ),
-        );
-        definitions.insert(
-            "CrawlPage".into(),
-            object(
-                json!({
-                    "url": {"type": "string", "description": "Final URL after navigation and redirects."},
-                    "title": nullable_string, "content": string, "content_bytes": count, "depth": count,
-                    "status_code": status_code, "strategy": string, "content_outcome": reference("ContentOutcome"),
-                    "truncated": boolean, "acquired_sha256": digest,
-                }),
-                json!({
-                    "requested_url": string, "representation_url": string, "alias_urls": nonempty_strings,
-                    "content_type": string, "cached": cached, "next_offset": count, "warning": string,
-                    "focus_outcome": focus_outcome,
-                    "focus_section": focus_section,
-                }),
-            ),
-        );
-        let s = structured.as_object_mut().unwrap();
-        for key in ["McpCrawl", "McpCrawlPage"] {
-            definitions.insert(key.into(), s.remove(key).unwrap());
-        }
-    }
-    if include(SchemaOperation::Map) {
-        definitions.insert(
-            "MapResult".into(),
-            object(
-                json!({
-                    "urls": strings, "timing_ms": count, "from_sitemap": count, "pages_attempted": count,
-                    "stop_reason": reference("TraversalStopReason"),
-                }),
-                map_optional,
-            ),
-        );
-        definitions.insert(
-            "McpMap".into(),
-            structured
-                .as_object_mut()
-                .unwrap()
-                .remove("McpMap")
-                .unwrap(),
-        );
-    }
-    if include(SchemaOperation::Status) {
-        definitions.insert(
-            "StatusJson".into(),
-            object(
-                status_required,
-                json!({
-                    "evidence_collections": nonempty_array(reference("ExposedEvidenceCollection")),
-                    "skills": nonempty_array(reference("SkillStatusEntry")),
-                }),
-            ),
-        );
-        definitions.insert(
-            "McpStatusJson".into(),
-            object(
-                mcp_status_required,
-                json!({
-                    "evidence_collections": nonempty_array(reference("ExposedEvidenceCollection")),
-                    "client_hint": string,
-                }),
-            ),
-        );
-        definitions.insert(
-            "RendererStatus".into(),
-            object(
-                json!({
-                    "status": {"enum": ["ready", "protocol_mismatch", "not_installed"]},
-                    "path": nullable_string, "found_protocol": nullable_string, "expected_protocol": string,
-                    "sandbox_capability": nullable_string,
-                    "sandbox_status": {"enum": ["unverified", "legacy_unsandboxed", "protocol_mismatch", "not_installed"]},
-                }),
-                json!({}),
-            ),
-        );
-        definitions.insert("CdpStatus".into(), object(cdp_required, json!({})));
-        definitions.insert("CliCdpStatus".into(), object(cli_cdp_required, json!({})));
-        definitions.insert(
-            "CdpAccessStatus".into(),
-            object(
-                json!({
-                    "configured": boolean, "client_id_configured": boolean, "client_id_source": credential_source,
-                    "client_secret_configured": boolean, "client_secret_source": credential_source,
-                    "host_configured": boolean, "host_source": credential_source, "access_host": nullable_string,
-                    "status_error": nullable_string,
-                }),
-                json!({}),
-            ),
-        );
-        definitions.insert(
-            "AgentIdentityStatus".into(),
-            object(
-                json!({
-                    "web_bot_auth_enabled": boolean, "jwk_configured": boolean, "jwk_source": credential_source,
-                    "agent_configured": boolean, "agent_source": credential_source, "keyid": nullable_string,
-                    "status_error": nullable_string,
-                }),
-                json!({}),
-            ),
-        );
-        definitions.insert(
-            "DaemonStatus".into(),
-            object(
-                json!({
-                    "supported": boolean, "running": boolean, "pid": nullable(&count),
-                    "protocol_version": nullable(&count), "build_id": nullable_string,
-                    "active_requests": count, "cronet_slots": count, "cef_renderers_alive": count,
-                }),
-                json!({}),
-            ),
-        );
-        definitions.insert(
-            "PageCacheStats".into(),
-            object(json!({"entries": count, "bytes": count}), json!({})),
-        );
-        definitions.insert(
-            "CredentialSource".into(),
-            evidence_output_schema::<crate::auth::CredentialSource>(),
-        );
-        definitions.insert(
-            "SkillStatusEntry".into(),
-            object(
-                json!({
-                    "path": string, "status": {"enum": ["up_to_date", "stale", "modified"]},
-                }),
-                json!({}),
-            ),
-        );
-        definitions.insert(
-            "ExposedEvidenceCollection".into(),
-            object(
-                json!({
-                    "collection": string,
-                    "mcp_access": {"enum": ["read_only", "read_write"]},
-                }),
-                json!({}),
-            ),
-        );
-        definitions.insert(
-            "SearchCapabilityCoverage".into(),
-            object(
-                json!({
-                    "exact": boolean, "semantic": boolean, "unmetered": boolean,
-                }),
-                json!({}),
-            ),
-        );
-        definitions.insert(
-            "SearchOnboarding".into(),
-            object(
-                json!({"state": {"enum": ["pending", "declined", "configured", "unknown"]}}),
-                json!({
-                    "coverage": reference("SearchCapabilityCoverage"),
-                    "missing": nonempty_array(reference("MissingSearchProvider")), "next": string,
-                    "error": string,
-                }),
-            ),
-        );
-        definitions.insert(
-            "SearchProviderStatus".into(),
-            object(
-                json!({
-                    "configured": boolean, "source": credential_source, "cooldown_remaining_secs": count,
-                    "month_requests": count, "last_error_status": nullable(&status_code),
-                }),
-                json!({"budget": reference("SearchBudgetStatus")}),
-            ),
-        );
-        definitions.insert(
-            "SearchBudgetStatus".into(),
-            object(
-                json!({
-                    "standing": {"enum": ["unmetered", "on_pace", "unknown", "conserve", "exhausted"]},
-                    "paid": boolean,
-                }),
-                json!({
-                    "remaining": count, "limit": count, "cycle_end_epoch_secs": count,
-                    "source": {"enum": ["header", "usage_endpoint", "user", "default"]},
-                    "observed_at_epoch_secs": count,
-                }),
-            ),
-        );
-        definitions.insert(
-            "MissingSearchProvider".into(),
-            object(
-                json!({
-                    "provider": string, "role": string, "obtain_label": string, "obtain_url": string,
-                    "env_var": string,
-                }),
-                json!({}),
-            ),
-        );
-    }
-    if include(SchemaOperation::Evidence) {
-        definitions.extend(evidence_output_definitions());
-    }
-    Value::Object(definitions)
 }
 
 fn evidence_output_definitions() -> Map<String, Value> {
