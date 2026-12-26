@@ -67,7 +67,7 @@ fn next_record_revision() -> u64 {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PageCacheStats {
     pub entries: usize,
     pub bytes: u64,
@@ -152,91 +152,54 @@ pub(crate) struct MirrorMetadata {
     pub published_date: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PageCacheRecordHeader {
-    #[serde(default)]
-    verified_public_egress: bool,
-    #[serde(default)]
-    markdown_discovery_checked: bool,
-    #[serde(default)]
-    redirect_urls: Vec<String>,
-    #[serde(default)]
-    had_redirects: bool,
-    schema_version: u32,
-    revision: u64,
-    key_hex: String,
-    request_url: String,
-    final_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    extract_base_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    mirror_metadata: Option<MirrorMetadata>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    navigational_links: Option<CachedNavigationLinks>,
-    status_code: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    content_type: Option<String>,
-    strategy: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    etag: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_modified: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    cache_control: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    vary: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    expires: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    date: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    age_secs: Option<u64>,
-    stored_at_unix: u64,
-    expires_at_unix: u64,
-    body_len: usize,
-    body_sha256: String,
+macro_rules! record_header {
+    ($name:ident $(<$lt:lifetime>)?, $d:meta, $def:meta, $s:ty, $opt_s:ty, $meta:ty, $links:ty, $slice:ty, $skip_slice:literal) => {
+        #[$d]
+        struct $name $(<$lt>)? {
+            #[$def] verified_public_egress: bool,
+            #[$def] markdown_discovery_checked: bool,
+            #[$def] redirect_urls: $slice,
+            #[$def] had_redirects: bool,
+            schema_version: u32, revision: u64, key_hex: $s, request_url: $s, final_url: $s,
+            #[$def] #[serde(skip_serializing_if = "Option::is_none")] extract_base_url: $opt_s,
+            #[$def] #[serde(skip_serializing_if = "Option::is_none")] mirror_metadata: $meta,
+            #[$def] #[serde(skip_serializing_if = "Option::is_none")] navigational_links: $links,
+            status_code: u16,
+            #[$def] #[serde(skip_serializing_if = "Option::is_none")] content_type: $opt_s,
+            strategy: $s,
+            #[$def] #[serde(skip_serializing_if = "Option::is_none")] etag: $opt_s,
+            #[$def] #[serde(skip_serializing_if = "Option::is_none")] last_modified: $opt_s,
+            #[$def] #[serde(skip_serializing_if = $skip_slice)] cache_control: $slice,
+            #[$def] #[serde(skip_serializing_if = $skip_slice)] vary: $slice,
+            #[$def] #[serde(skip_serializing_if = "Option::is_none")] expires: $opt_s,
+            #[$def] #[serde(skip_serializing_if = "Option::is_none")] date: $opt_s,
+            #[$def] #[serde(skip_serializing_if = "Option::is_none")] age_secs: Option<u64>,
+            stored_at_unix: u64, expires_at_unix: u64, body_len: usize, body_sha256: $s,
+        }
+    };
 }
-
-#[derive(Serialize)]
-struct PageCacheRecordHeaderRef<'a> {
-    verified_public_egress: bool,
-    markdown_discovery_checked: bool,
-    redirect_urls: &'a [String],
-    had_redirects: bool,
-    schema_version: u32,
-    revision: u64,
-    key_hex: &'a str,
-    request_url: &'a str,
-    final_url: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    extract_base_url: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mirror_metadata: Option<&'a MirrorMetadata>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    navigational_links: Option<&'a [CachedLink]>,
-    status_code: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content_type: Option<&'a str>,
-    strategy: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    etag: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_modified: Option<&'a str>,
-    #[serde(skip_serializing_if = "slice_is_empty")]
-    cache_control: &'a [String],
-    #[serde(skip_serializing_if = "slice_is_empty")]
-    vary: &'a [String],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    expires: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    date: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    age_secs: Option<u64>,
-    stored_at_unix: u64,
-    expires_at_unix: u64,
-    body_len: usize,
-    body_sha256: &'a str,
-}
+record_header!(
+    PageCacheRecordHeader,
+    derive(Debug, Clone, Serialize, Deserialize),
+    serde(default),
+    String,
+    Option<String>,
+    Option<MirrorMetadata>,
+    Option<CachedNavigationLinks>,
+    Vec<String>,
+    "Vec::is_empty"
+);
+record_header!(
+    PageCacheRecordHeaderRef<'a>,
+    derive(Serialize),
+    cfg_attr(any(), serde()),
+    &'a str,
+    Option<&'a str>,
+    Option<&'a MirrorMetadata>,
+    Option<&'a [CachedLink]>,
+    &'a [String],
+    "slice_is_empty"
+);
 
 fn slice_is_empty<T>(slice: &&[T]) -> bool {
     slice.is_empty()
@@ -303,6 +266,15 @@ pub enum Refresh304Outcome {
     Refreshed(Box<CachedPageEntry>),
     AdmissionDeclined,
     Unusable,
+}
+
+struct StoreRequest<'a> {
+    key_hex: &'a str,
+    input: &'a PageCacheStoreInput<'a>,
+    evidence: &'a HttpCacheEvidence,
+    now_unix: u64,
+    body_sha256: Option<&'a str>,
+    mirror_metadata: Option<&'a MirrorMetadata>,
 }
 
 #[derive(Debug, Clone)]
@@ -445,39 +417,28 @@ impl PageCache {
             return (PageCacheLookup::Miss, 0, None);
         }
 
-        let shared_lock = match acquire_private_lock_shared(&self.lock_path()) {
-            Ok(guard) => guard,
-            Err(_) => return (PageCacheLookup::Miss, read_generation_file(&gen_path), None),
-        };
-        let gen = read_generation_file(&gen_path);
         let filename = Self::entry_filename(key_hex);
-        match read_verified_record_anchored(&cache_dir, &filename, key_hex) {
-            Ok(Some((entry, verified_file))) => {
-                return Self::classify_lookup_entry(entry, &verified_file, gen, now_unix);
+        let probe = |lock: std::result::Result<std::fs::File, std::io::Error>, unlink: bool| {
+            let Ok(_guard) = lock else {
+                return Some((PageCacheLookup::Miss, read_generation_file(&gen_path), None));
+            };
+            let gen = read_generation_file(&gen_path);
+            match read_verified_record_anchored(&cache_dir, &filename, key_hex) {
+                Ok(Some((entry, file))) => {
+                    Some(Self::classify_lookup_entry(entry, &file, gen, now_unix))
+                }
+                Ok(None) => Some((PageCacheLookup::Miss, gen, None)),
+                Err(_) if unlink => {
+                    let _ = unlink_entry_anchored(&cache_dir, &filename);
+                    Some((PageCacheLookup::Miss, gen, None))
+                }
+                Err(_) => None,
             }
-            Ok(None) => return (PageCacheLookup::Miss, gen, None),
-            Err(_) => {}
-        }
-
-        // Release the shared lock before acquiring an exclusive lock to prevent
-        // lock-upgrade deadlocks when multiple readers hit the same corrupt entry,
-        // then re-verify under the exclusive lock before unlinking.
-        drop(shared_lock);
-        let _exclusive_lock = match acquire_private_lock(&self.lock_path()) {
-            Ok(guard) => guard,
-            Err(_) => return (PageCacheLookup::Miss, read_generation_file(&gen_path), None),
         };
-        let gen = read_generation_file(&gen_path);
-        match read_verified_record_anchored(&cache_dir, &filename, key_hex) {
-            Ok(Some((entry, verified_file))) => {
-                Self::classify_lookup_entry(entry, &verified_file, gen, now_unix)
-            }
-            Ok(None) => (PageCacheLookup::Miss, gen, None),
-            Err(_) => {
-                let _ = unlink_entry_anchored(&cache_dir, &filename);
-                (PageCacheLookup::Miss, gen, None)
-            }
-        }
+        // Release the shared lock before acquiring exclusive to avoid upgrade deadlocks.
+        probe(acquire_private_lock_shared(&self.lock_path()), false)
+            .or_else(|| probe(acquire_private_lock(&self.lock_path()), true))
+            .unwrap_or((PageCacheLookup::Miss, 0, None))
     }
 
     fn classify_lookup_entry(
@@ -556,12 +517,14 @@ impl PageCache {
         self.store_with_digest(
             expected_gen,
             expected_revision,
-            key_hex,
-            input,
-            evidence,
-            now_unix,
-            None,
-            None,
+            &StoreRequest {
+                key_hex,
+                input,
+                evidence,
+                now_unix,
+                body_sha256: None,
+                mirror_metadata: None,
+            },
         )
     }
 
@@ -584,7 +547,14 @@ impl PageCache {
             .filter(|(stale_key, _)| stale_key == &key)
             .map(|(_, revision)| *revision);
         let prepared = self
-            .prepare_store_payload(&key, &input, evidence, now, Some(digest), mirror_metadata)
+            .prepare_store_payload(&StoreRequest {
+                key_hex: &key,
+                input: &input,
+                evidence,
+                now_unix: now,
+                body_sha256: Some(digest),
+                mirror_metadata: mirror_metadata.as_ref(),
+            })
             .ok()
             .flatten();
         if prepared.is_none() && stale.is_none() {
@@ -651,17 +621,10 @@ impl PageCache {
         Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_store_header_prefix(
-        &self,
-        key_hex: &str,
-        input: &PageCacheStoreInput<'_>,
-        evidence: &HttpCacheEvidence,
-        now_unix: u64,
-        body_sha256: Option<&str>,
-        mirror_metadata: Option<&MirrorMetadata>,
-    ) -> Result<Option<Vec<u8>>> {
-        if !is_valid_key_hex(key_hex)
+    fn prepare_store_header_prefix(&self, req: &StoreRequest<'_>) -> Result<Option<Vec<u8>>> {
+        let input = req.input;
+        let evidence = req.evidence;
+        if !is_valid_key_hex(req.key_hex)
             || input.status_code != 200
             || !cache_urls_safe(
                 &input.request_url,
@@ -679,18 +642,18 @@ impl PageCache {
             input.body.len(),
             evidence.etag.as_deref(),
             evidence.last_modified.as_deref(),
-            now_unix,
+            req.now_unix,
         ) else {
             return Ok(None);
         };
         let had_redirects =
             !evidence.redirect_urls.is_empty() || input.request_url != input.final_url;
-        if had_redirects && expires_at_unix <= now_unix {
+        if had_redirects && expires_at_unix <= req.now_unix {
             return Ok(None);
         }
 
         let computed_digest;
-        let body_digest = match body_sha256 {
+        let body_digest = match req.body_sha256 {
             Some(d) => d,
             None => {
                 computed_digest = sha256_hex(input.body);
@@ -704,11 +667,11 @@ impl PageCache {
             markdown_discovery_checked: evidence.markdown_discovery_checked,
             redirect_urls: &evidence.redirect_urls,
             had_redirects,
-            key_hex,
+            key_hex: req.key_hex,
             request_url: &input.request_url,
             final_url: &input.final_url,
             extract_base_url: input.extract_base_url.as_deref(),
-            mirror_metadata,
+            mirror_metadata: req.mirror_metadata,
             navigational_links: input.navigational_links.as_deref(),
             status_code: input.status_code,
             content_type: input.content_type.as_deref(),
@@ -720,42 +683,29 @@ impl PageCache {
             expires: evidence.expires.as_deref(),
             date: evidence.date.as_deref(),
             age_secs: evidence.age_secs,
-            stored_at_unix: now_unix,
+            stored_at_unix: req.now_unix,
             expires_at_unix,
             body_len: input.body.len(),
             body_sha256: body_digest,
         };
-        let prefix = encode_header_prefix(&header)?;
-        let encoded_len = encoded_record_len(prefix.len(), input.body.len());
-        if encoded_len > self.max_total_bytes {
-            return Ok(None);
-        }
-        Ok(Some(prefix))
+        self.encode_checked_prefix(&header, input.body.len())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_store_payload(
+    fn encode_checked_prefix(
         &self,
-        key_hex: &str,
-        input: &PageCacheStoreInput<'_>,
-        evidence: &HttpCacheEvidence,
-        now_unix: u64,
-        body_sha256: Option<&str>,
-        mirror_metadata: Option<MirrorMetadata>,
+        header: &PageCacheRecordHeaderRef<'_>,
+        body_len: usize,
     ) -> Result<Option<Vec<u8>>> {
-        let Some(mut payload) = self.prepare_store_header_prefix(
-            key_hex,
-            input,
-            evidence,
-            now_unix,
-            body_sha256,
-            mirror_metadata.as_ref(),
-        )?
-        else {
+        let prefix = encode_header_prefix(header)?;
+        Ok((encoded_record_len(prefix.len(), body_len) <= self.max_total_bytes).then_some(prefix))
+    }
+
+    fn prepare_store_payload(&self, req: &StoreRequest<'_>) -> Result<Option<Vec<u8>>> {
+        let Some(mut payload) = self.prepare_store_header_prefix(req)? else {
             return Ok(None);
         };
-        payload.reserve_exact(input.body.len());
-        payload.extend_from_slice(input.body);
+        payload.reserve_exact(req.input.body.len());
+        payload.extend_from_slice(req.input.body);
         Ok(Some(payload))
     }
 
@@ -779,38 +729,24 @@ impl PageCache {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn store_with_digest(
         &self,
         expected_gen: u64,
         expected_revision: Option<u64>,
-        key_hex: &str,
-        input: &PageCacheStoreInput<'_>,
-        evidence: &HttpCacheEvidence,
-        now_unix: u64,
-        body_sha256: Option<&str>,
-        mirror_metadata: Option<MirrorMetadata>,
+        req: &StoreRequest<'_>,
     ) -> Result<bool> {
-        let Some(prefix) = self.prepare_store_header_prefix(
-            key_hex,
-            input,
-            evidence,
-            now_unix,
-            body_sha256,
-            mirror_metadata.as_ref(),
-        )?
-        else {
+        let Some(prefix) = self.prepare_store_header_prefix(req)? else {
             return Ok(false);
         };
-        let trailer = compute_record_trailer(&prefix, input.body);
-        let encoded_len = encoded_record_len(prefix.len(), input.body.len());
+        let trailer = compute_record_trailer(&prefix, req.input.body);
+        let encoded_len = encoded_record_len(prefix.len(), req.input.body.len());
         self.commit_record_parts(
             expected_gen,
             expected_revision,
-            key_hex,
-            &[&prefix, input.body, trailer.as_ref()],
+            req.key_hex,
+            &[&prefix, req.input.body, trailer.as_ref()],
             encoded_len,
-            body_sha256.is_some(),
+            req.body_sha256.is_some(),
         )
     }
 
@@ -921,11 +857,10 @@ impl PageCache {
             body_len: stale.body.len(),
             body_sha256: &stale.body_sha256,
         };
-        let prefix = encode_header_prefix(&header)?;
-        let encoded_len = encoded_record_len(prefix.len(), stale.body.len());
-        if encoded_len > self.max_total_bytes {
+        let Some(prefix) = self.encode_checked_prefix(&header, stale.body.len())? else {
             return Ok(Refresh304Outcome::Unusable);
-        }
+        };
+        let encoded_len = encoded_record_len(prefix.len(), stale.body.len());
         let trailer = compute_record_trailer(&prefix, &stale.body);
 
         reserve_lru_budget_anchored(
@@ -944,7 +879,6 @@ impl PageCache {
     }
 
     /// Async wrapper around [`Self::refresh_on_304_with_admission`] running on `spawn_blocking`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn refresh_on_304_with_admission_async(
         &self,
         expected_gen: u64,
@@ -1154,38 +1088,21 @@ fn encode_record<T: Serialize>(header: &T, body: &[u8]) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Verifies a record and returns its entry, whose body reuses the record's buffer.
-fn decode_record_bytes(
-    mut raw: Vec<u8>,
-    expected_key_hex: Option<&str>,
-) -> Result<Option<CachedPageEntry>> {
-    if raw.len() as u64 > MAX_RECORD_FILE_LEN
-        || raw.len() < RECORD_MAGIC.len() + 4 + TRAILER_SHA256_BYTES
-    {
-        anyhow::bail!("page cache record truncated or oversized");
-    }
-
-    let payload_len = raw.len() - TRAILER_SHA256_BYTES;
-    let (payload, trailer) = raw.split_at(payload_len);
-    let expected_digest = ring::digest::digest(&ring::digest::SHA256, payload);
-    if trailer != expected_digest.as_ref() {
-        anyhow::bail!("page cache record checksum mismatch");
-    }
-
-    if &payload[..RECORD_MAGIC.len()] != RECORD_MAGIC {
+fn parse_header_magic_len(prefix: &[u8]) -> Result<usize> {
+    if prefix.len() < RECORD_MAGIC.len() + 4 || &prefix[..RECORD_MAGIC.len()] != RECORD_MAGIC {
         anyhow::bail!("page cache record bad magic");
     }
     let header_len =
-        u32::from_be_bytes(payload[RECORD_MAGIC.len()..RECORD_MAGIC.len() + 4].try_into()?)
-            as usize;
+        u32::from_be_bytes(prefix[RECORD_MAGIC.len()..RECORD_MAGIC.len() + 4].try_into()?) as usize;
     validate_record_header_len(header_len)?;
-    let header_start = RECORD_MAGIC.len() + 4;
-    let body_start = header_start.saturating_add(header_len);
-    if body_start > payload.len() {
-        anyhow::bail!("page cache record header out of bounds");
-    }
+    Ok(header_len)
+}
 
-    let header: PageCacheRecordHeader = serde_json::from_slice(&payload[header_start..body_start])?;
+fn parse_verified_header(
+    header_bytes: &[u8],
+    expected_key_hex: Option<&str>,
+) -> Result<Option<PageCacheRecordHeader>> {
+    let header: PageCacheRecordHeader = serde_json::from_slice(header_bytes)?;
     if !cache_urls_safe(
         &header.request_url,
         &header.final_url,
@@ -1199,6 +1116,34 @@ fn decode_record_bytes(
     {
         anyhow::bail!("page cache record schema or key mismatch");
     }
+    Ok(Some(header))
+}
+
+/// Verifies a record and returns its entry, whose body reuses the record's buffer.
+fn decode_record_bytes(
+    mut raw: Vec<u8>,
+    expected_key_hex: Option<&str>,
+) -> Result<Option<CachedPageEntry>> {
+    if raw.len() as u64 > MAX_RECORD_FILE_LEN
+        || raw.len() < RECORD_MAGIC.len() + 4 + TRAILER_SHA256_BYTES
+    {
+        anyhow::bail!("page cache record truncated or oversized");
+    }
+    let payload_len = raw.len() - TRAILER_SHA256_BYTES;
+    let (payload, trailer) = raw.split_at(payload_len);
+    if trailer != ring::digest::digest(&ring::digest::SHA256, payload).as_ref() {
+        anyhow::bail!("page cache record checksum mismatch");
+    }
+    let header_len = parse_header_magic_len(payload)?;
+    let header_start = RECORD_MAGIC.len() + 4;
+    let body_start = header_start.saturating_add(header_len);
+    if body_start > payload.len() {
+        anyhow::bail!("page cache record header out of bounds");
+    }
+    let Some(header) = parse_verified_header(&payload[header_start..body_start], expected_key_hex)?
+    else {
+        return Ok(None);
+    };
     raw.truncate(payload_len);
     raw.drain(..body_start);
     let body = raw;
@@ -1345,6 +1290,20 @@ fn open_verified_cache_dir(dir: &Path) -> Result<std::fs::File> {
     Ok(directory)
 }
 
+fn open_verified_cache_dir_opt(dir: &Path) -> Result<Option<std::fs::File>> {
+    match open_verified_cache_dir(dir) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn open_verified_record_file(
     dir: &Path,
     filename: &str,
@@ -1352,16 +1311,8 @@ fn open_verified_record_file(
     use crate::anchored_file::{open_at, PRIVATE_FILE_FLAGS};
     use std::ffi::CString;
 
-    let dir_fd = match open_verified_cache_dir(dir) {
-        Ok(fd) => fd,
-        Err(err)
-            if err
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(None);
-        }
-        Err(err) => return Err(err),
+    let Some(dir_fd) = open_verified_cache_dir_opt(dir)? else {
+        return Ok(None);
     };
     let file = match open_at(
         &dir_fd,
@@ -1403,43 +1354,25 @@ fn read_record_revision_anchored(
     };
     let file_len = meta.len();
     let header_start = RECORD_MAGIC.len() + 4;
-    let min_file_len = (header_start + TRAILER_SHA256_BYTES) as u64;
-    if file_len < min_file_len {
+    if file_len < (header_start + TRAILER_SHA256_BYTES) as u64 {
         anyhow::bail!("page cache record truncated");
     }
     let mut prefix = [0u8; 12];
     file.read_exact(&mut prefix)?;
-    if &prefix[..RECORD_MAGIC.len()] != RECORD_MAGIC {
-        anyhow::bail!("page cache record bad magic");
-    }
-    let header_len =
-        u32::from_be_bytes(prefix[RECORD_MAGIC.len()..header_start].try_into()?) as usize;
-    validate_record_header_len(header_len)?;
+    let header_len = parse_header_magic_len(&prefix)?;
     let header_end = (header_start + header_len) as u64;
     if header_end + TRAILER_SHA256_BYTES as u64 > file_len {
         anyhow::bail!("page cache record header out of bounds");
     }
     let mut header_bytes = vec![0u8; header_len];
     file.read_exact(&mut header_bytes)?;
-    let header: PageCacheRecordHeader = serde_json::from_slice(&header_bytes)?;
-    if !cache_urls_safe(
-        &header.request_url,
-        &header.final_url,
-        header.extract_base_url.as_deref(),
-        &header.redirect_urls,
-    ) {
+    let Some(header) = parse_verified_header(&header_bytes, Some(expected_key_hex))? else {
         return Ok(None);
-    }
-    if header.schema_version != RECORD_SCHEMA_VERSION || header.key_hex != expected_key_hex {
-        anyhow::bail!("page cache record schema or key mismatch");
-    }
-    if header.body_len > PAGE_CACHE_MAX_ENTRY_BYTES {
-        anyhow::bail!("page cache record body length exceeds limit");
-    }
+    };
     let expected_len = header_end
         .saturating_add(header.body_len as u64)
         .saturating_add(TRAILER_SHA256_BYTES as u64);
-    if file_len != expected_len {
+    if header.body_len > PAGE_CACHE_MAX_ENTRY_BYTES || file_len != expected_len {
         anyhow::bail!("page cache record length mismatch");
     }
     Ok(Some(header.revision))
@@ -1471,16 +1404,8 @@ fn unlink_entry_anchored(dir: &Path, filename: &str) -> Result<()> {
     use std::ffi::CString;
     use std::os::unix::io::AsRawFd;
 
-    let dir_fd = match open_verified_cache_dir(dir) {
-        Ok(fd) => fd,
-        Err(err) => {
-            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-                if io_err.kind() == std::io::ErrorKind::NotFound {
-                    return Ok(());
-                }
-            }
-            return Err(err);
-        }
+    let Some(dir_fd) = open_verified_cache_dir_opt(dir)? else {
+        return Ok(());
     };
     let c_name = CString::new(filename)?;
     let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
@@ -2163,20 +2088,24 @@ fn mirror_cas_and_public_provenance_survive_revalidation() {
     let (_, generation, miss) = cache.lookup_for_acquisition(&key, 100);
     let commit = |rev: Option<u64>, ev: &HttpCacheEvidence| {
         let inp = input();
+        let digest = sha256_hex(inp.body);
+        let meta = MirrorMetadata {
+            title: Some("HTML title".into()),
+            author: None,
+            published_date: None,
+        };
         let stored = cache
             .store_with_digest(
                 generation,
                 rev,
-                &key,
-                &inp,
-                ev,
-                100,
-                Some(&sha256_hex(inp.body)),
-                Some(MirrorMetadata {
-                    title: Some("HTML title".into()),
-                    author: None,
-                    published_date: None,
-                }),
+                &StoreRequest {
+                    key_hex: &key,
+                    input: &inp,
+                    evidence: ev,
+                    now_unix: 100,
+                    body_sha256: Some(&digest),
+                    mirror_metadata: Some(&meta),
+                },
             )
             .unwrap_or(false);
         if !stored {

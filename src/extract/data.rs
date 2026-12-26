@@ -1793,8 +1793,8 @@ fn collect_distilled_columns<'a>(
             continue;
         }
         let (mut has_obj, mut all_obj, mut local_overflow) = (false, true, 0usize);
-        let (mut subkeys, mut seen_sub, mut dropped, mut non_scalar) =
-            (Vec::new(), HashSet::new(), Vec::new(), Vec::new());
+        let (mut subkeys, mut seen_sub, mut dropped) = (Vec::new(), HashSet::new(), Vec::new());
+        let (mut non_scalar, mut seen_ns) = (Vec::new(), HashSet::new());
         let rem = MAX_OMITTED_COL_CANDIDATES.saturating_sub(dropped_cols.len());
         for map in sample {
             match map.get(key) {
@@ -1804,7 +1804,7 @@ fn collect_distilled_columns<'a>(
                     for (sk, sv) in sub {
                         let sk = sk.as_str();
                         if !is_inline_json_value(sv) {
-                            if !non_scalar.contains(&sk) {
+                            if seen_ns.insert(sk) {
                                 non_scalar.push(sk);
                             }
                         } else if seen_sub.insert(sk) {
@@ -3433,7 +3433,12 @@ impl<'a> DelimitedScanner<'a> {
                     on_field(col, &self.body[start..tail_end]);
                 } else {
                     scratch.clear();
-                    scratch.push_str(&seg.replace("\"\"", "\""));
+                    let mut rest = seg;
+                    while let Some(i) = rest.find("\"\"") {
+                        scratch.push_str(&rest[..=i]);
+                        rest = &rest[i + 2..];
+                    }
+                    scratch.push_str(rest);
                     scratch.push_str(&self.body[tail_start..tail_end]);
                     on_field(col, scratch.as_str());
                 }

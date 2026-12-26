@@ -184,11 +184,15 @@ pub(crate) fn write_anchored_parts_atomic(
     })();
     drop(file);
     if let Err(err) = write_res {
+        // SAFETY: `dir_fd` is an open verified directory fd and `c_tmp` is a valid NUL-terminated
+        // single-component filename created by this call.
         unsafe {
             let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
         }
         return Err(err);
     }
+    // SAFETY: `dir_fd` is an open verified directory fd and `c_tmp`/`c_final` are valid
+    // NUL-terminated single-component filenames in that directory.
     if unsafe {
         libc::renameat(
             dir_fd.as_raw_fd(),
@@ -199,6 +203,8 @@ pub(crate) fn write_anchored_parts_atomic(
     } != 0
     {
         let err = std::io::Error::last_os_error();
+        // SAFETY: `dir_fd` is an open verified directory fd and `c_tmp` is a valid NUL-terminated
+        // single-component filename created by this call.
         unsafe {
             let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
         }

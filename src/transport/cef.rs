@@ -112,7 +112,7 @@ pub enum RendererProbe {
 }
 
 /// Serializable status snapshot of the CEF renderer probe.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct RendererStatus {
     pub status: &'static str,
     pub path: Option<String>,

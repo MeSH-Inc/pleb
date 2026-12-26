@@ -71,7 +71,7 @@ pub fn storage_key(proxy: Option<&str>) -> String {
     format!("proxy-{hash:016x}")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
 pub struct DaemonStatus {
     pub pid: u32,
     pub protocol_version: u32,
@@ -195,6 +195,37 @@ impl DaemonRequest {
         }
     }
 
+    pub(crate) fn expected_version(&self) -> Option<(Option<u32>, Option<&str>, bool)> {
+        match self {
+            Self::Ping | Self::Shutdown { .. } => None,
+            Self::HttpGet {
+                expected_protocol_version: v,
+                expected_build_id: b,
+                ..
+            }
+            | Self::CefRender {
+                expected_protocol_version: v,
+                expected_build_id: b,
+                ..
+            }
+            | Self::SearchHttp {
+                expected_protocol_version: v,
+                expected_build_id: b,
+                ..
+            } => Some((*v, b.as_deref(), true)),
+            Self::DigestLookup {
+                expected_protocol_version: v,
+                expected_build_id: b,
+                ..
+            }
+            | Self::DigestStore {
+                expected_protocol_version: v,
+                expected_build_id: b,
+                ..
+            } => Some((*v, b.as_deref(), false)),
+        }
+    }
+
     pub(crate) fn is_idempotent(&self) -> bool {
         match self {
             Self::SearchHttp { method, .. } => {
@@ -212,12 +243,24 @@ impl DaemonRequest {
 
 impl std::fmt::Debug for DaemonRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        macro_rules! dbg_fields {
+            ($name:literal $(, $k:ident $(=> $v:expr)?)* $(,)?) => {{
+                let mut d = f.debug_struct($name);
+                $(dbg_fields!(@one d $k $(=> $v)?);)*
+                d.finish()
+            }};
+            (@one $d:ident $k:ident => $v:expr) => { $d.field(stringify!($k), &$v); };
+            (@one $d:ident $k:ident) => { $d.field(stringify!($k), $k); };
+        }
+        let rp = |p: &Option<String>| {
+            p.as_deref()
+                .map(crate::transport::proxy::ParsedProxyUrl::sanitize_for_display)
+        };
         match self {
             Self::Ping => f.write_str("DaemonRequest::Ping"),
-            Self::Shutdown { expected_build_id } => f
-                .debug_struct("DaemonRequest::Shutdown")
-                .field("expected_build_id", expected_build_id)
-                .finish(),
+            Self::Shutdown { expected_build_id } => {
+                dbg_fields!("DaemonRequest::Shutdown", expected_build_id)
+            }
             Self::HttpGet {
                 url,
                 proxy,
@@ -235,29 +278,13 @@ impl std::fmt::Debug for DaemonRequest {
                 pdf_max_body_bytes,
                 expected_protocol_version,
                 expected_build_id,
-            } => {
-                let redacted_proxy = proxy
-                    .as_deref()
-                    .map(crate::transport::proxy::ParsedProxyUrl::sanitize_for_display);
-                f.debug_struct("DaemonRequest::HttpGet")
-                    .field("url", url)
-                    .field("proxy", &redacted_proxy)
-                    .field("timeout_ms", timeout_ms)
-                    .field("max_body_bytes", max_body_bytes)
-                    .field("accept_markdown", accept_markdown)
-                    .field("referer", referer)
-                    .field("subresource_dest", subresource_dest)
-                    .field("web_bot_auth", &web_bot_auth.as_ref().map(|_| "[REDACTED]"))
-                    .field("disable_redirects", disable_redirects)
-                    .field("if_none_match", if_none_match)
-                    .field("if_modified_since", if_modified_since)
-                    .field("stateless_anonymous", stateless_anonymous)
-                    .field("named_host", named_host)
-                    .field("pdf_max_body_bytes", pdf_max_body_bytes)
-                    .field("expected_protocol_version", expected_protocol_version)
-                    .field("expected_build_id", expected_build_id)
-                    .finish()
-            }
+            } => dbg_fields!(
+                "DaemonRequest::HttpGet", url, proxy => rp(proxy), timeout_ms, max_body_bytes,
+                accept_markdown, referer, subresource_dest,
+                web_bot_auth => web_bot_auth.as_ref().map(|_| "[REDACTED]"),
+                disable_redirects, if_none_match, if_modified_since, stateless_anonymous,
+                named_host, pdf_max_body_bytes, expected_protocol_version, expected_build_id
+            ),
             Self::CefRender {
                 url,
                 wait_for_selector,
@@ -267,21 +294,10 @@ impl std::fmt::Debug for DaemonRequest {
                 scroll_steps,
                 expected_protocol_version,
                 expected_build_id,
-            } => {
-                let redacted_proxy = proxy
-                    .as_deref()
-                    .map(crate::transport::proxy::ParsedProxyUrl::sanitize_for_display);
-                f.debug_struct("DaemonRequest::CefRender")
-                    .field("url", url)
-                    .field("wait_for_selector", wait_for_selector)
-                    .field("proxy", &redacted_proxy)
-                    .field("timeout_ms", timeout_ms)
-                    .field("reveal", reveal)
-                    .field("scroll_steps", scroll_steps)
-                    .field("expected_protocol_version", expected_protocol_version)
-                    .field("expected_build_id", expected_build_id)
-                    .finish()
-            }
+            } => dbg_fields!(
+                "DaemonRequest::CefRender", url, wait_for_selector, proxy => rp(proxy),
+                timeout_ms, reveal, scroll_steps, expected_protocol_version, expected_build_id
+            ),
             Self::DigestLookup {
                 proxy_key,
                 request_url,
@@ -289,15 +305,15 @@ impl std::fmt::Debug for DaemonRequest {
                 sha256,
                 expected_protocol_version,
                 expected_build_id,
-            } => f
-                .debug_struct("DaemonRequest::DigestLookup")
-                .field("proxy_key", proxy_key)
-                .field("request_url", request_url)
-                .field("class_key", class_key)
-                .field("sha256", sha256)
-                .field("expected_protocol_version", expected_protocol_version)
-                .field("expected_build_id", expected_build_id)
-                .finish(),
+            } => dbg_fields!(
+                "DaemonRequest::DigestLookup",
+                proxy_key,
+                request_url,
+                class_key,
+                sha256,
+                expected_protocol_version,
+                expected_build_id
+            ),
             Self::DigestStore {
                 proxy_key,
                 request_url,
@@ -307,17 +323,17 @@ impl std::fmt::Debug for DaemonRequest {
                 meta_bytes,
                 expected_protocol_version,
                 expected_build_id,
-            } => f
-                .debug_struct("DaemonRequest::DigestStore")
-                .field("proxy_key", proxy_key)
-                .field("request_url", request_url)
-                .field("class_key", class_key)
-                .field("sha256", sha256)
-                .field("body_bytes", body_bytes)
-                .field("meta_bytes", meta_bytes)
-                .field("expected_protocol_version", expected_protocol_version)
-                .field("expected_build_id", expected_build_id)
-                .finish(),
+            } => dbg_fields!(
+                "DaemonRequest::DigestStore",
+                proxy_key,
+                request_url,
+                class_key,
+                sha256,
+                body_bytes,
+                meta_bytes,
+                expected_protocol_version,
+                expected_build_id
+            ),
             Self::SearchHttp {
                 method,
                 url,
@@ -327,22 +343,12 @@ impl std::fmt::Debug for DaemonRequest {
                 max_body_bytes,
                 expected_protocol_version,
                 expected_build_id,
-            } => {
-                let redacted_url = url.split_once('?').map_or(url.as_str(), |(base, _)| base);
-                f.debug_struct("DaemonRequest::SearchHttp")
-                    .field("method", method)
-                    .field("url", &redacted_url)
-                    .field(
-                        "headers",
-                        &format!("[REDACTED; {} header(s)]", headers.len()),
-                    )
-                    .field("body_bytes", body_bytes)
-                    .field("timeout_ms", timeout_ms)
-                    .field("max_body_bytes", max_body_bytes)
-                    .field("expected_protocol_version", expected_protocol_version)
-                    .field("expected_build_id", expected_build_id)
-                    .finish()
-            }
+            } => dbg_fields!(
+                "DaemonRequest::SearchHttp", method,
+                url => url.split_once('?').map_or(url.as_str(), |(base, _)| base),
+                headers => format!("[REDACTED; {} header(s)]", headers.len()),
+                body_bytes, timeout_ms, max_body_bytes, expected_protocol_version, expected_build_id
+            ),
         }
     }
 }
@@ -351,7 +357,7 @@ impl std::fmt::Debug for DaemonRequest {
 #[error("{0}")]
 pub struct DaemonTruncatedFrameError(pub String);
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DaemonResponseHeader {
     pub ok: bool,
     #[serde(default)]
@@ -436,29 +442,7 @@ impl DaemonResponseHeader {
             cef_policy_revision: Some(crate::transport::cef::EXPECTED_POLICY_REVISION.to_string()),
             cronet_enabled: Some(cfg!(feature = "cronet")),
             checks_named_host: true,
-            pid: None,
-            active_requests: None,
-            uptime_secs: None,
-            daemon_exe_current: None,
-            cronet_slots: None,
-            cef_renderers_alive: None,
-            status_code: None,
-            final_url: None,
-            content_type: None,
-            link_header: None,
-            location_header: None,
-            diagnostics: DiagnosticHeaders::default(),
-            response_headers: Vec::new(),
-            cache_evidence: None,
-            body_bytes: 0,
-            meta_bytes: 0,
-            error: None,
-            error_kind: None,
-            block_reason: None,
-            cef_startup_failure: None,
-            error_retryable: false,
-            version_rejected_before_exec: false,
-            limit_bytes: None,
+            ..Default::default()
         }
     }
 
@@ -493,41 +477,33 @@ impl DaemonResponseHeader {
     }
 
     pub fn from_error(err: &anyhow::Error, cef: bool) -> Self {
+        let startup = cef
+            .then(|| crate::transport::cef::cef_startup_failure_kind(err))
+            .flatten();
         if let Some(too_large) = err.downcast_ref::<crate::transport::ResponseTooLargeError>() {
-            let mut hdr = Self::err(
+            return Self::err(
                 err.to_string(),
                 Some(TransportErrorKind::ResponseTooLarge),
                 Some(too_large.limit_bytes),
-            );
-            if cef {
-                hdr = hdr
-                    .with_cef_startup_failure(crate::transport::cef::cef_startup_failure_kind(err));
-            }
-            return hdr;
+            )
+            .with_cef_startup_failure(startup);
         }
         if !cef {
-            if let Some(challenge) = err.downcast_ref::<crate::transport::ChallengeTransportError>()
-            {
-                return Self::challenge(challenge);
+            if let Some(ch) = err.downcast_ref::<crate::transport::ChallengeTransportError>() {
+                return Self::challenge(ch);
             }
         }
-        let startup_failure = if cef {
-            crate::transport::cef::cef_startup_failure_kind(err)
-        } else {
-            None
-        };
-        let kind = if startup_failure.is_some() {
+        let kind = if startup.is_some() {
             TransportErrorKind::LoadError
         } else {
             crate::transport::transport_error_kind(err).unwrap_or(TransportErrorKind::Network)
         };
-        let mut hdr = Self::err(err.to_string(), Some(kind), None);
+        let hdr = Self::err(err.to_string(), Some(kind), None);
         if cef {
-            hdr = hdr.with_cef_startup_failure(startup_failure);
+            hdr.with_cef_startup_failure(startup)
         } else {
-            hdr = hdr.with_retryable(crate::transport::is_retryable_network_error(err));
+            hdr.with_retryable(crate::transport::is_retryable_network_error(err))
         }
-        hdr
     }
 }
 

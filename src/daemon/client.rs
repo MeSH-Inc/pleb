@@ -139,6 +139,34 @@ fn absolutize_with_cwd(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+fn find_executable_in(
+    raw: &Path,
+    cwd: Option<&Path>,
+    path_var: Option<&OsStr>,
+    mut accept: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
+    if raw.as_os_str().is_empty() {
+        return None;
+    }
+    if has_path_separator(raw) {
+        let abs = absolutize_with_cwd(raw, cwd)?;
+        return (is_executable_regular_file(&abs) && accept(&abs)).then_some(abs);
+    }
+    for dir in std::env::split_paths(path_var?) {
+        let candidate = if dir.as_os_str().is_empty() {
+            cwd?.join(raw)
+        } else if dir.is_absolute() {
+            dir.join(raw)
+        } else {
+            cwd?.join(dir).join(raw)
+        };
+        if is_executable_regular_file(&candidate) && accept(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Resolves an executable invocation string the same way POSIX `execvp` / `Command::new` does,
 /// preserving symlinks on the returned absolute path so symlink-based upgrades remain detectable:
 /// - Paths containing `/` are absolutized relative to `cwd` (never searched on `PATH`).
@@ -148,27 +176,7 @@ fn resolve_executable_invocation_path_in(
     cwd: Option<&Path>,
     path_var: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    if raw.as_os_str().is_empty() {
-        return None;
-    }
-    if has_path_separator(raw) {
-        let abs = absolutize_with_cwd(raw, cwd)?;
-        return is_executable_regular_file(&abs).then_some(abs);
-    }
-    let path_var = path_var?;
-    for dir in std::env::split_paths(path_var) {
-        let candidate = if dir.as_os_str().is_empty() {
-            cwd?.join(raw)
-        } else if dir.is_absolute() {
-            dir.join(raw)
-        } else {
-            cwd?.join(dir).join(raw)
-        };
-        if is_executable_regular_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    find_executable_in(raw, cwd, path_var, |_| true)
 }
 
 /// Resolves `argv[0]` to an absolute invocation path (preserving symlinks) whose canonical
@@ -181,34 +189,18 @@ fn resolve_argv0_matching_exe_in(
     cwd: Option<&Path>,
     path_var: Option<&OsStr>,
 ) -> Option<(PathBuf, PathBuf, FileIdentity)> {
-    if arg0.is_empty() {
-        return None;
-    }
-    let raw = Path::new(arg0);
-    if has_path_separator(raw) {
-        let abs = absolutize_with_cwd(raw, cwd)?;
-        let (canon, id) = stat_executable_identity(&abs)?;
-        return (id == *exe_id).then_some((abs, canon, id));
-    }
-    let path_var = path_var?;
-    for dir in std::env::split_paths(path_var) {
-        let candidate = if dir.as_os_str().is_empty() {
-            cwd?.join(raw)
-        } else if dir.is_absolute() {
-            dir.join(raw)
-        } else {
-            cwd?.join(dir).join(raw)
-        };
-        if !is_executable_regular_file(&candidate) {
-            continue;
-        }
-        if let Some((canon, id)) = stat_executable_identity(&candidate) {
+    let mut matched = None;
+    let abs = find_executable_in(Path::new(arg0), cwd, path_var, |candidate| {
+        if let Some((canon, id)) = stat_executable_identity(candidate) {
             if id == *exe_id {
-                return Some((candidate, canon, id));
+                matched = Some((canon, id));
+                return true;
             }
         }
-    }
-    None
+        false
+    })?;
+    let (canon, id) = matched?;
+    Some((abs, canon, id))
 }
 
 /// Captures client startup identity, resolves an explicit `daemon_executable` override ONCE to an
@@ -222,25 +214,28 @@ pub(crate) fn prepare_override_executable(path: PathBuf) -> PathBuf {
     }
     let cwd = std::env::current_dir().ok();
     let path_var = std::env::var_os("PATH");
-    let map = OVERRIDE_EXE_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let map = override_snapshots();
     if let Some(abs) =
         resolve_executable_invocation_path_in(&path, cwd.as_deref(), path_var.as_deref())
     {
         let resolved = stat_executable_identity(&abs);
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        guard.entry(abs.clone()).or_insert(resolved);
-        abs
-    } else if has_path_separator(&path) {
-        let abs = absolutize_with_cwd(&path, cwd.as_deref()).unwrap_or(path);
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        guard.entry(abs.clone()).or_insert(None);
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(abs.clone())
+            .or_insert(resolved);
         abs
     } else {
-        // Keep failed bare-name PATH lookups distinct from any `cwd/<name>` absolute path so
-        // an unresolved bare name can never collide with an explicit absolute override in cwd.
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        guard.entry(path.clone()).or_insert(None);
-        path
+        // Keep failed bare-name PATH lookups distinct from `cwd/<name>` so they never collide.
+        let key = if has_path_separator(&path) {
+            absolutize_with_cwd(&path, cwd.as_deref()).unwrap_or(path)
+        } else {
+            path
+        };
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.clone())
+            .or_insert(None);
+        key
     }
 }
 
@@ -390,9 +385,11 @@ fn resolve_override_identity_status(
     }
 }
 
-fn validate_daemon_executable_identity(
-    override_exe: Option<&Path>,
-) -> (ExeIdentityStatus, Option<PathBuf>) {
+fn override_snapshots() -> &'static std::sync::Mutex<OverrideExeSnapshotMap> {
+    OVERRIDE_EXE_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(Default::default()))
+}
+
+fn current_self_identity() -> (ExeIdentityStatus, Option<&'static StartupExeSnapshot>) {
     let Some(snap) = STARTUP_EXE.get_or_init(capture_startup_exe).as_ref() else {
         return (ExeIdentityStatus::Unknown, None);
     };
@@ -402,85 +399,97 @@ fn validate_daemon_executable_identity(
         .argv0_path
         .as_ref()
         .and_then(|p| stat_executable_identity(p));
-    let self_status = snapshot_identity_status(
+    let status = snapshot_identity_status(
         snap,
         current_exe_now.as_deref(),
         exe_id_now.as_ref(),
         argv0_now.as_ref(),
     );
+    (status, Some(snap))
+}
+
+fn spawn_if_stopped(target: DaemonRestartTarget<'_>) -> Result<bool> {
+    if is_daemon_running(target.state_dir) {
+        return Ok(false);
+    }
+    spawn_detached_daemon(
+        target.state_dir,
+        target.idle_timeout,
+        target.verbose,
+        target.daemon_executable,
+    )?;
+    Ok(true)
+}
+
+fn validate_daemon_executable_identity(
+    override_exe: Option<&Path>,
+) -> (ExeIdentityStatus, Option<PathBuf>) {
+    let (self_status, Some(snap)) = current_self_identity() else {
+        return (ExeIdentityStatus::Unknown, None);
+    };
     if self_status != ExeIdentityStatus::Current {
         return (self_status, None);
     }
-
     let cwd = std::env::current_dir().ok();
     let path_var = std::env::var_os("PATH");
-
     if let Some(raw) = override_exe.filter(|p| !p.as_os_str().is_empty()) {
-        let map = OVERRIDE_EXE_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(Default::default()));
-        if !raw.is_absolute() && !has_path_separator(raw) {
-            let guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(guard.get(raw), Some(None)) {
-                return (ExeIdentityStatus::Stale, None);
-            }
+        let map = override_snapshots();
+        if !raw.is_absolute()
+            && !has_path_separator(raw)
+            && matches!(
+                map.lock().unwrap_or_else(|e| e.into_inner()).get(raw),
+                Some(None)
+            )
+        {
+            return (ExeIdentityStatus::Stale, None);
         }
         let abs = if raw.is_absolute() {
             raw.to_path_buf()
         } else {
-            let Some(resolved) =
+            let Some(r) =
                 resolve_executable_invocation_path_in(raw, cwd.as_deref(), path_var.as_deref())
             else {
                 return (ExeIdentityStatus::Stale, None);
             };
-            resolved
+            r
         };
-        let orig = {
-            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .entry(abs.clone())
-                .or_insert_with(|| stat_executable_identity(&abs))
-                .clone()
-        };
+        let orig = map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(abs.clone())
+            .or_insert_with(|| stat_executable_identity(&abs))
+            .clone();
         let Some((orig_canon, orig_id)) = orig else {
             return (ExeIdentityStatus::Stale, None);
         };
         return match stat_executable_identity(&abs) {
-            Some((now_canon, now_id)) if now_canon == orig_canon && now_id == orig_id => {
+            Some((c, id)) if c == orig_canon && id == orig_id => {
                 (ExeIdentityStatus::Current, Some(abs))
             }
             _ => (ExeIdentityStatus::Stale, None),
         };
     }
-
     let env_now = std::env::var_os("PLEB_DAEMON_EXECUTABLE")
         .filter(|p| !p.is_empty())
         .map(|raw| {
-            // Re-validate the preserved startup `orig_abs` path directly when the env var value is
-            // unchanged so a subsequent `chdir` with a relative PATH entry never invalidates an
-            // unchanged executable or resolves a different file.
-            let Some((ref orig_raw, ref orig_abs, _, _)) = snap.env_override else {
-                let abs = resolve_executable_invocation_path_in(
+            let abs = match snap.env_override {
+                Some((ref orig_raw, ref orig_abs, _, _)) if raw == *orig_raw => orig_abs.clone(),
+                Some(_) => return None,
+                None => resolve_executable_invocation_path_in(
                     Path::new(&raw),
                     cwd.as_deref(),
                     path_var.as_deref(),
-                )?;
-                let (canon, id) = stat_executable_identity(&abs)?;
-                return Some((raw, abs, canon, id));
+                )?,
             };
-            if raw != *orig_raw {
-                return None;
-            }
-            let (canon, id) = stat_executable_identity(orig_abs)?;
-            Some((raw, orig_abs.clone(), canon, id))
+            let (canon, id) = stat_executable_identity(&abs)?;
+            Some((raw, abs, canon, id))
         });
-
     let status =
         resolve_override_identity_status(self_status, None, snap.env_override.as_ref(), env_now);
-    if status == ExeIdentityStatus::Current {
-        let validated_env_path = snap.env_override.as_ref().map(|(_, abs, _, _)| abs.clone());
-        (ExeIdentityStatus::Current, validated_env_path)
-    } else {
-        (status, None)
-    }
+    let path = (status == ExeIdentityStatus::Current)
+        .then(|| snap.env_override.as_ref().map(|(_, abs, _, _)| abs.clone()))
+        .flatten();
+    (status, path)
 }
 
 fn exe_identity_status(override_exe: Option<&Path>) -> ExeIdentityStatus {
@@ -490,21 +499,7 @@ fn exe_identity_status(override_exe: Option<&Path>) -> ExeIdentityStatus {
 /// Checks whether the current daemon process's own executable on disk is still
 /// unchanged since startup (ignoring client-side `PLEB_DAEMON_EXECUTABLE` overrides).
 pub(super) fn daemon_self_exe_is_current() -> bool {
-    let Some(snap) = STARTUP_EXE.get_or_init(capture_startup_exe).as_ref() else {
-        return false;
-    };
-    let current_exe_now = std::env::current_exe().ok();
-    let exe_id_now = stat_identity(&snap.exe_path);
-    let argv0_now = snap
-        .argv0_path
-        .as_ref()
-        .and_then(|p| stat_executable_identity(p));
-    snapshot_identity_status(
-        snap,
-        current_exe_now.as_deref(),
-        exe_id_now.as_ref(),
-        argv0_now.as_ref(),
-    ) == ExeIdentityStatus::Current
+    current_self_identity().0 == ExeIdentityStatus::Current
 }
 
 /// Returns `true` when two distinct, live binaries share one `state_dir` and the
@@ -669,7 +664,6 @@ async fn daemon_stop_inner(state_dir: &Path, expected_build_id: Option<String>) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn daemon_http_get(
     state_dir: &Path,
     proxy: Option<&str>,
@@ -747,16 +741,19 @@ pub async fn daemon_http_get_with_request_options(
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
-    let io_timeout = timeout.saturating_add(CLIENT_IO_GRACE);
-    let rpc_body_limit = max_body_bytes.max(opts.pdf_max_body_bytes.unwrap_or(0));
     let (hdr, body) = send_daemon_rpc(
-        state_dir,
+        DaemonRestartTarget {
+            state_dir,
+            idle_timeout,
+            verbose,
+            daemon_executable,
+        }
+        .call(
+            &[],
+            timeout,
+            max_body_bytes.max(opts.pdf_max_body_bytes.unwrap_or(0)),
+        ),
         req,
-        io_timeout,
-        rpc_body_limit,
-        idle_timeout,
-        verbose,
-        daemon_executable,
     )
     .await?;
 
@@ -777,7 +774,6 @@ pub async fn daemon_http_get_with_request_options(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn daemon_cef_render(
     state_dir: &Path,
     proxy: Option<&str>,
@@ -821,15 +817,15 @@ pub async fn daemon_cef_render_with_executable(
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
-    let io_timeout = timeout.saturating_add(CLIENT_IO_GRACE);
     let (hdr, mut body) = send_daemon_rpc(
-        state_dir,
+        DaemonRestartTarget {
+            state_dir,
+            idle_timeout,
+            verbose,
+            daemon_executable,
+        }
+        .call(&[], timeout, MAX_FRAME_BODY_BYTES),
         req,
-        io_timeout,
-        MAX_FRAME_BODY_BYTES,
-        idle_timeout,
-        verbose,
-        daemon_executable,
     )
     .await?;
 
@@ -903,16 +899,15 @@ pub(crate) async fn daemon_search_http(
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
-    let io_timeout = timeout.saturating_add(CLIENT_IO_GRACE);
-    let (hdr, resp_body) = send_daemon_rpc_with_payload(
-        state_dir,
+    let (hdr, resp_body) = send_daemon_rpc(
+        DaemonRestartTarget {
+            state_dir,
+            idle_timeout,
+            verbose,
+            daemon_executable,
+        }
+        .call(body, timeout, max_body_bytes),
         req,
-        body,
-        io_timeout,
-        max_body_bytes,
-        idle_timeout,
-        verbose,
-        daemon_executable,
     )
     .await?;
     if hdr.ok {
@@ -975,7 +970,6 @@ pub(crate) async fn daemon_digest_lookup(
     Some((combined, meta))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn daemon_digest_store(
     state_dir: &Path,
     proxy_key: &str,
@@ -1055,235 +1049,176 @@ fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str, is_cef: bool)
     }
 }
 
-async fn send_daemon_rpc(
-    state_dir: &Path,
-    req: DaemonRequest,
-    io_timeout: Duration,
-    max_body_bytes: usize,
-    idle_timeout: Duration,
-    verbose: bool,
-    daemon_executable: Option<&Path>,
-) -> Result<(DaemonResponseHeader, Vec<u8>)> {
-    send_daemon_rpc_with_payload(
-        state_dir,
-        req,
-        &[],
-        io_timeout,
-        max_body_bytes,
-        idle_timeout,
-        verbose,
-        daemon_executable,
-    )
-    .await
+impl<'a> DaemonRestartTarget<'a> {
+    fn call(self, payload: &'a [u8], timeout: Duration, max_body_bytes: usize) -> RpcCall<'a> {
+        RpcCall {
+            restart: self,
+            payload,
+            io_timeout: timeout.saturating_add(CLIENT_IO_GRACE),
+            max_body_bytes,
+        }
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send_daemon_rpc_with_payload(
-    state_dir: &Path,
-    mut req: DaemonRequest,
-    payload: &[u8],
+struct RpcCall<'a> {
+    restart: DaemonRestartTarget<'a>,
+    payload: &'a [u8],
     io_timeout: Duration,
     max_body_bytes: usize,
-    idle_timeout: Duration,
-    verbose: bool,
-    daemon_executable: Option<&Path>,
-) -> Result<(DaemonResponseHeader, Vec<u8>)> {
-    let sock = socket_path(state_dir);
-    let restart = DaemonRestartTarget {
-        state_dir,
-        idle_timeout,
-        verbose,
-        daemon_executable,
-    };
-    let (hdr, body) =
-        match try_send_once_with_payload(&sock, &req, payload, &[], io_timeout, max_body_bytes)
-            .await
-        {
-            Ok(res) => res,
-            Err(err) if is_retryable_pre_response_error(&err) => {
-                let mut spawned_now = false;
-                if is_connect_missing_error(&err) && !is_daemon_running(state_dir) {
-                    spawn_detached_daemon(state_dir, idle_timeout, verbose, daemon_executable)?;
-                    spawned_now = true;
-                }
-                send_with_start_retry_with_payload(
-                    &sock,
-                    &req,
-                    payload,
-                    io_timeout,
-                    max_body_bytes,
-                    Some(restart),
-                    spawned_now,
-                )
-                .await?
-            }
-            Err(err) => return Err(err),
-        };
+}
 
-    if hdr.protocol_version != PROTOCOL_VERSION || hdr.build_id != BUILD_ID {
-        let legacy_unknown_op_before_exec = matches!(req, DaemonRequest::SearchHttp { .. })
+fn require_daemon_build(
+    hdr: DaemonResponseHeader,
+    body: Vec<u8>,
+    expected_build_id: &str,
+    context: &str,
+) -> Result<(DaemonResponseHeader, Vec<u8>)> {
+    if hdr.protocol_version == PROTOCOL_VERSION && hdr.build_id == expected_build_id {
+        return Ok((hdr, body));
+    }
+    Err(daemon_protocol_mismatch_error(format!(
+        "{context} (got v{}/{}, expected v{}/{})",
+        hdr.protocol_version, hdr.build_id, PROTOCOL_VERSION, expected_build_id
+    )))
+}
+
+async fn send_daemon_rpc(
+    call: RpcCall<'_>,
+    mut req: DaemonRequest,
+) -> Result<(DaemonResponseHeader, Vec<u8>)> {
+    let restart = call.restart;
+    let sock = socket_path(restart.state_dir);
+    let (hdr, body) = match try_send_once_with_payload(
+        &sock,
+        &req,
+        call.payload,
+        &[],
+        call.io_timeout,
+        call.max_body_bytes,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) if is_retryable_pre_response_error(&err) => {
+            let spawned = is_connect_missing_error(&err) && spawn_if_stopped(restart)?;
+            send_with_start_retry_with_payload(&sock, &req, &call, true, spawned).await?
+        }
+        Err(err) => return Err(err),
+    };
+
+    if hdr.protocol_version == PROTOCOL_VERSION && hdr.build_id == BUILD_ID {
+        return Ok((hdr, body));
+    }
+    let pre_exec_mismatch = (!hdr.ok
+        && hdr.version_rejected_before_exec
+        && hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch))
+        || (matches!(req, DaemonRequest::SearchHttp { .. })
             && !hdr.ok
             && hdr.protocol_version < PROTOCOL_VERSION
-            && hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch);
-        let pre_exec_mismatch = (!hdr.ok
-            && hdr.version_rejected_before_exec
-            && hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch))
-            || legacy_unknown_op_before_exec;
-        let identity = exe_identity_status(daemon_executable);
-        if identity != ExeIdentityStatus::Current {
-            // Never shut down a live shared daemon when this client's executable was replaced
-            // on disk or its identity cannot be verified. Only retry when the daemon explicitly
-            // rejected the pre-execution mismatch AND advertises compatible transport/policy
-            // capabilities, pinning the retry to that exact daemon build_id.
-            if pre_exec_mismatch && daemon_capabilities_compatible(&req, &hdr) {
-                let target_build_id = hdr.build_id.clone();
-                req.set_expected_build_id(Some(target_build_id.clone()));
-                log_compat_daemon_reuse_once(&target_build_id);
-                let (compat_hdr, compat_body) = send_with_start_retry_with_payload(
-                    &sock,
-                    &req,
-                    payload,
-                    io_timeout,
-                    max_body_bytes,
-                    Some(restart),
-                    false,
-                )
-                .await?;
-                if compat_hdr.protocol_version != PROTOCOL_VERSION
-                    || compat_hdr.build_id != target_build_id
-                {
-                    return Err(daemon_protocol_mismatch_error(format!(
-                        "running pleb binary was replaced on disk and active daemon changed during request (got v{}/{}, expected v{}/{}); retry the call, and if it still fails restart this MCP or client session to use the updated pleb binary",
-                        compat_hdr.protocol_version,
-                        compat_hdr.build_id,
-                        PROTOCOL_VERSION,
-                        target_build_id
-                    )));
-                }
-                return Ok((compat_hdr, compat_body));
-            }
-            let reason = if identity == ExeIdentityStatus::Stale {
-                "running pleb binary was replaced on disk"
-            } else {
-                "running pleb executable identity could not be verified"
-            };
-            return Err(daemon_protocol_mismatch_error(format!(
-                "{reason} and active daemon (v{}/{}, cef_policy={:?}, cronet={:?}) is incompatible with this session (v{}/{}); restart this MCP or client session to use the updated pleb binary",
-                hdr.protocol_version,
-                hdr.build_id,
-                hdr.cef_policy_revision,
-                hdr.cronet_enabled,
-                PROTOCOL_VERSION,
-                BUILD_ID
-            )));
-        }
-
-        if should_reuse_live_compatible_daemon(&req, &hdr, pre_exec_mismatch) {
+            && hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch));
+    let identity = exe_identity_status(restart.daemon_executable);
+    if identity != ExeIdentityStatus::Current {
+        // Never shut down a live shared daemon when this client's executable was replaced
+        // or cannot be verified; only reuse a pre-exec-rejected capability-compatible daemon.
+        if pre_exec_mismatch && daemon_capabilities_compatible(&req, &hdr) {
             let target_build_id = hdr.build_id.clone();
             req.set_expected_build_id(Some(target_build_id.clone()));
-            log_live_daemon_reuse_once(&target_build_id, hdr.active_requests, hdr.uptime_secs);
-            match try_send_once_with_payload(&sock, &req, payload, &[], io_timeout, max_body_bytes)
-                .await
-            {
-                Ok((compat_hdr, compat_body)) => {
-                    if compat_hdr.protocol_version == PROTOCOL_VERSION
-                        && compat_hdr.build_id == target_build_id
-                    {
-                        return Ok((compat_hdr, compat_body));
-                    }
-                    if !compat_hdr.ok
-                        && compat_hdr.version_rejected_before_exec
-                        && compat_hdr.error_kind == Some(TransportErrorKind::ProtocolMismatch)
-                        && compat_hdr.protocol_version == PROTOCOL_VERSION
-                        && compat_hdr.build_id == BUILD_ID
-                    {
-                        req.set_expected_build_id(Some(BUILD_ID.to_string()));
-                        let (own_hdr, own_body) = send_with_start_retry_with_payload(
-                            &sock,
-                            &req,
-                            payload,
-                            io_timeout,
-                            max_body_bytes,
-                            Some(restart),
-                            false,
-                        )
-                        .await?;
-                        if own_hdr.protocol_version == PROTOCOL_VERSION
-                            && own_hdr.build_id == BUILD_ID
-                        {
-                            return Ok((own_hdr, own_body));
-                        }
-                        return Err(daemon_protocol_mismatch_error(format!(
-                            "shared daemon changed build during handoff (got v{}/{}, expected v{}/{}); retry the request",
-                            own_hdr.protocol_version, own_hdr.build_id, PROTOCOL_VERSION, BUILD_ID
-                        )));
-                    }
-                    return Err(daemon_protocol_mismatch_error(format!(
-                        "shared daemon changed build during compatible reuse (got v{}/{}, expected v{}/{}); retry the request",
-                        compat_hdr.protocol_version,
-                        compat_hdr.build_id,
-                        PROTOCOL_VERSION,
-                        target_build_id
-                    )));
-                }
-                Err(err) if is_retryable_pre_response_error(&err) => {
-                    // The live daemon exited right before our pinned retry; restore our
-                    // own build_id and fall through to starting our own daemon cleanly.
-                    req.set_expected_build_id(Some(BUILD_ID.to_string()));
-                }
-                Err(err) => return Err(err),
-            }
+            log_compat_daemon_reuse_once(&target_build_id);
+            let (ch, cb) =
+                send_with_start_retry_with_payload(&sock, &req, &call, true, false).await?;
+            return require_daemon_build(
+                ch,
+                cb,
+                &target_build_id,
+                "running pleb binary was replaced on disk and active daemon changed during request; retry the call, and if it still fails restart this MCP or client session to use the updated pleb binary",
+            );
         }
-
-        // Conditional shutdown: only stop the daemon if its build_id is still the stale one we
-        // observed, so a concurrent upgrade by another client is never interrupted.
-        let _ = daemon_stop_if_build(state_dir, &hdr.build_id).await;
-        if !pre_exec_mismatch {
-            // A legacy daemon ignored `expected_build_id` and already executed the request.
-            // Never replay an already-executed request; stop the stale daemon above so subsequent
-            // calls launch the current binary, and only return a compatible response.
-            if hdr.ok && daemon_capabilities_compatible(&req, &hdr) {
-                return Ok((hdr, body));
-            }
-            if !hdr.ok && hdr.protocol_version == PROTOCOL_VERSION {
-                return Ok((hdr, body));
-            }
-            return Err(daemon_protocol_mismatch_error(format!(
-                "stale daemon (v{}/{}, cef_policy={:?}, cronet={:?}) executed request without pre-execution version check (expected v{}/{}); stale daemon was stopped or replaced—retry the request",
-                hdr.protocol_version,
-                hdr.build_id,
-                hdr.cef_policy_revision,
-                hdr.cronet_enabled,
-                PROTOCOL_VERSION,
-                BUILD_ID
-            )));
-        }
-        let mut spawned_now = false;
-        if !is_daemon_running(state_dir) {
-            spawn_detached_daemon(state_dir, idle_timeout, verbose, daemon_executable)?;
-            spawned_now = true;
-        }
-        let (restarted_hdr, restarted_body) = send_with_start_retry_with_payload(
-            &sock,
-            &req,
-            payload,
-            io_timeout,
-            max_body_bytes,
-            Some(restart),
-            spawned_now,
-        )
-        .await?;
-        if restarted_hdr.protocol_version != PROTOCOL_VERSION || restarted_hdr.build_id != BUILD_ID
-        {
-            return Err(daemon_protocol_mismatch_error(format!(
-                "daemon version mismatch after restart (got v{}/{}, expected v{}/{})",
-                restarted_hdr.protocol_version, restarted_hdr.build_id, PROTOCOL_VERSION, BUILD_ID
-            )));
-        }
-        return Ok((restarted_hdr, restarted_body));
+        let reason = if identity == ExeIdentityStatus::Stale {
+            "running pleb binary was replaced on disk"
+        } else {
+            "running pleb executable identity could not be verified"
+        };
+        return Err(daemon_protocol_mismatch_error(format!(
+            "{reason} and active daemon (v{}/{}, cef_policy={:?}, cronet={:?}) is incompatible with this session (v{}/{}); restart this MCP or client session to use the updated pleb binary",
+            hdr.protocol_version,
+            hdr.build_id,
+            hdr.cef_policy_revision,
+            hdr.cronet_enabled,
+            PROTOCOL_VERSION,
+            BUILD_ID
+        )));
     }
 
-    Ok((hdr, body))
+    if should_reuse_live_compatible_daemon(&req, &hdr, pre_exec_mismatch) {
+        let target_build_id = hdr.build_id.clone();
+        req.set_expected_build_id(Some(target_build_id.clone()));
+        log_live_daemon_reuse_once(&target_build_id, hdr.active_requests, hdr.uptime_secs);
+        match try_send_once_with_payload(
+            &sock,
+            &req,
+            call.payload,
+            &[],
+            call.io_timeout,
+            call.max_body_bytes,
+        )
+        .await
+        {
+            Ok((ch, cb)) => {
+                if ch.protocol_version == PROTOCOL_VERSION && ch.build_id == target_build_id {
+                    return Ok((ch, cb));
+                }
+                if !ch.ok
+                    && ch.version_rejected_before_exec
+                    && ch.error_kind == Some(TransportErrorKind::ProtocolMismatch)
+                    && ch.protocol_version == PROTOCOL_VERSION
+                    && ch.build_id == BUILD_ID
+                {
+                    req.set_expected_build_id(Some(BUILD_ID.to_string()));
+                    let (oh, ob) =
+                        send_with_start_retry_with_payload(&sock, &req, &call, true, false).await?;
+                    return require_daemon_build(
+                        oh,
+                        ob,
+                        BUILD_ID,
+                        "shared daemon changed build during handoff; retry the request",
+                    );
+                }
+                return require_daemon_build(
+                    ch,
+                    cb,
+                    &target_build_id,
+                    "shared daemon changed build during compatible reuse; retry the request",
+                );
+            }
+            Err(err) if is_retryable_pre_response_error(&err) => {
+                req.set_expected_build_id(Some(BUILD_ID.to_string()));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    // Conditional shutdown: never interrupt a concurrent upgrade by another client.
+    let _ = daemon_stop_if_build(restart.state_dir, &hdr.build_id).await;
+    if !pre_exec_mismatch {
+        if (hdr.ok && daemon_capabilities_compatible(&req, &hdr))
+            || (!hdr.ok && hdr.protocol_version == PROTOCOL_VERSION)
+        {
+            return Ok((hdr, body));
+        }
+        return Err(daemon_protocol_mismatch_error(format!(
+            "stale daemon (v{}/{}, cef_policy={:?}, cronet={:?}) executed request without pre-execution version check (expected v{}/{}); stale daemon was stopped or replaced—retry the request",
+            hdr.protocol_version,
+            hdr.build_id,
+            hdr.cef_policy_revision,
+            hdr.cronet_enabled,
+            PROTOCOL_VERSION,
+            BUILD_ID
+        )));
+    }
+    let spawned_now = spawn_if_stopped(restart)?;
+    let (rh, rb) =
+        send_with_start_retry_with_payload(&sock, &req, &call, true, spawned_now).await?;
+    require_daemon_build(rh, rb, BUILD_ID, "daemon version mismatch after restart")
 }
 
 #[derive(Clone, Copy)]
@@ -1299,17 +1234,23 @@ const RESPAWN_THROTTLE: Duration = Duration::from_millis(250);
 async fn send_with_start_retry_with_payload(
     sock: &Path,
     req: &DaemonRequest,
-    payload: &[u8],
-    io_timeout: Duration,
-    max_body_bytes: usize,
-    restart: Option<DaemonRestartTarget<'_>>,
+    call: &RpcCall<'_>,
+    allow_restart: bool,
     initially_spawned: bool,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let started = tokio::time::Instant::now();
     let deadline = started + DAEMON_START_TIMEOUT;
     let mut last_spawn = initially_spawned.then_some(started);
     loop {
-        match try_send_once_with_payload(sock, req, payload, &[], io_timeout, max_body_bytes).await
+        match try_send_once_with_payload(
+            sock,
+            req,
+            call.payload,
+            &[],
+            call.io_timeout,
+            call.max_body_bytes,
+        )
+        .await
         {
             Ok(res) => return Ok(res),
             Err(err) if is_retryable_pre_response_error(&err) => {
@@ -1319,20 +1260,13 @@ async fn send_with_start_retry_with_payload(
                         format!("timed out connecting to daemon socket {}", sock.display())
                     });
                 }
-                if let Some(target) = restart {
-                    if is_connect_missing_error(&err)
-                        && !is_daemon_running(target.state_dir)
-                        && last_spawn
-                            .is_none_or(|t| now.saturating_duration_since(t) >= RESPAWN_THROTTLE)
-                    {
-                        spawn_detached_daemon(
-                            target.state_dir,
-                            target.idle_timeout,
-                            target.verbose,
-                            target.daemon_executable,
-                        )?;
-                        last_spawn = Some(tokio::time::Instant::now());
-                    }
+                if allow_restart
+                    && is_connect_missing_error(&err)
+                    && last_spawn
+                        .is_none_or(|t| now.saturating_duration_since(t) >= RESPAWN_THROTTLE)
+                    && spawn_if_stopped(call.restart)?
+                {
+                    last_spawn = Some(tokio::time::Instant::now());
                 }
                 // A new daemon usually listens within 20 to 40 ms.
                 let pause = if started.elapsed() < Duration::from_millis(100) {
@@ -1488,10 +1422,10 @@ async fn try_send_once_with_payload(
     max_body_bytes: usize,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let fut = async {
+        let expected_uid = unsafe { libc::geteuid() };
         {
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
             let meta = std::fs::symlink_metadata(sock_path)?;
-            let expected_uid = unsafe { libc::geteuid() };
             if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
                 bail!(
                     "refusing to connect to non-socket daemon path {}",
@@ -1499,23 +1433,17 @@ async fn try_send_once_with_payload(
                 );
             }
             if meta.uid() != expected_uid {
-                bail!(
-                    "refusing to connect to daemon socket owned by uid {} (expected {})",
-                    meta.uid(),
-                    expected_uid
-                );
+                bail!("refusing to connect to daemon socket owned by uid {} (expected {expected_uid})", meta.uid());
             }
         }
         let stream = UnixStream::connect(sock_path).await?;
         let cred = stream
             .peer_cred()
             .context("failed to verify daemon peer credentials")?;
-        let expected_uid = unsafe { libc::geteuid() };
         if cred.uid() != expected_uid {
             bail!(
-                "refusing daemon response from uid {} (expected {})",
-                cred.uid(),
-                expected_uid
+                "refusing daemon response from uid {} (expected {expected_uid})",
+                cred.uid()
             );
         }
         let (read_half, mut write_half) = stream.into_split();
@@ -1540,21 +1468,13 @@ async fn try_send_once_with_payload(
             }
             err
         };
-        write_half
-            .write_all(encoded.as_bytes())
-            .await
-            .map_err(|err| map_post_write_err(err.into()))?;
-        if !payload_a.is_empty() {
-            write_half
-                .write_all(payload_a)
-                .await
-                .map_err(|err| map_post_write_err(err.into()))?;
-        }
-        if !payload_b.is_empty() {
-            write_half
-                .write_all(payload_b)
-                .await
-                .map_err(|err| map_post_write_err(err.into()))?;
+        for part in [encoded.as_bytes(), payload_a, payload_b] {
+            if !part.is_empty() {
+                write_half
+                    .write_all(part)
+                    .await
+                    .map_err(|err| map_post_write_err(err.into()))?;
+            }
         }
         write_half
             .flush()
@@ -1579,19 +1499,24 @@ async fn try_send_once_with_payload(
     })?
 }
 
+fn is_io_kind_match(err: &anyhow::Error, match_fn: fn(std::io::ErrorKind) -> bool) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| match_fn(e.kind()))
+}
+
 fn is_connect_missing_error(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+    is_io_kind_match(err, |k| {
         matches!(
-            io_err.kind(),
+            k,
             std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
         )
     })
 }
 
 fn is_retryable_pre_response_error(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+    is_io_kind_match(err, |k| {
         matches!(
-            io_err.kind(),
+            k,
             std::io::ErrorKind::NotFound
                 | std::io::ErrorKind::ConnectionRefused
                 | std::io::ErrorKind::UnexpectedEof

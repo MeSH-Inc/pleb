@@ -487,91 +487,6 @@ fn array(items: Value) -> Value {
     json!({"type": "array", "items": items})
 }
 
-#[allow(dead_code)] // Schema-only mirror structs for unowned types and wire projections.
-mod output_schemas {
-    use std::collections::BTreeMap;
-    use std::num::NonZeroU8;
-
-    use schemars::JsonSchema;
-
-    use crate::auth::CredentialSource;
-    use crate::extract::{
-        FindResult, FocusOutcome, ResourceDescriptor, SectionMatch, UiGateDescriptor,
-    };
-    use crate::policy::ContentOutcome;
-
-    macro_rules! str_enum {
-        ($($name:ident { $($v:ident),+ $(,)? })+) => {$(
-            #[derive(JsonSchema)]
-            #[serde(rename_all = "snake_case")]
-            pub(super) enum $name { $($v),+ }
-        )+};
-    }
-
-    macro_rules! schema_struct {
-        (@f $name:ident { $($acc:tt)* } $(,)?) => {
-            #[derive(JsonSchema)]
-            pub(super) struct $name { $($acc)* }
-        };
-        (@f $name:ident { $($acc:tt)* } ? $f:ident : $t:ty $(, $($rest:tt)*)?) => {
-            schema_struct!(@f $name { $($acc)* #[serde(skip_serializing_if = "Option::is_none")] $f: Option<$t>, } $($($rest)*)?);
-        };
-        (@f $name:ident { $($acc:tt)* } $f:ident : $t:ty $(, $($rest:tt)*)?) => {
-            schema_struct!(@f $name { $($acc)* $f: $t, } $($($rest)*)?);
-        };
-        ($($name:ident { $($body:tt)* })+) => {
-            $(schema_struct!(@f $name {} $($body)*);)+
-        };
-    }
-
-    str_enum! {
-        BlockReason { CloudflareChallenge, BotChallenge, EdgeWafBlock, OriginForbidden, LoginWall, CookieWall, RateLimited }
-        RendererState { Ready, ProtocolMismatch, NotInstalled }
-        SandboxStatus { Unverified, LegacyUnsandboxed, ProtocolMismatch, NotInstalled }
-        SkillStatus { UpToDate, Stale, Modified }
-        McpAccess { ReadOnly, ReadWrite }
-        SearchOnboardingState { Pending, Declined, Configured, Unknown }
-        BudgetStanding { Unmetered, OnPace, Unknown, Conserve, Exhausted }
-        BudgetSource { Header, UsageEndpoint, User, Default }
-    }
-
-    schema_struct! {
-        ErrorEnvelope { error: String, kind: String, exit_code: NonZeroU8, ?block_reason: BlockReason, ?hint: String }
-        SearchSnippetFallback { title: String, snippet: String, ?published_date: String, ?extra_snippets: Vec<String> }
-        SavedEvidenceReceipt { collection: String, snapshot_id: String, citation: String }
-        StagedAssetOutput { url: String, final_url: String, status_code: u16, content_type: Option<String>, byte_count: usize, staged_path: String, timing_ms: u64 }
-        FetchOutput {
-            url: String, final_url: String, ?representation_url: String, status_code: u16,
-            content_type: Option<String>, title: Option<String>, ?author: String, ?published_date: String,
-            content: String, strategy: String, content_outcome: ContentOutcome, acquired_sha256: String,
-            escalated: bool, ?cached: bool, truncated: bool, ?next_offset: usize, timing_ms: u64,
-            content_bytes: usize, ?warning: String, ?focus_outcome: FocusOutcome, ?focus_section: String,
-            ?find_result: FindResult, ?resources: Vec<ResourceDescriptor>, ?sections: Vec<SectionMatch>,
-            ?ui_gates: Vec<UiGateDescriptor>, ?evidence: SavedEvidenceReceipt,
-        }
-        RendererStatus { status: RendererState, path: Option<String>, found_protocol: Option<String>, expected_protocol: String, sandbox_capability: Option<String>, sandbox_status: SandboxStatus }
-        CdpStatus { configured: bool, url: Option<String>, prefer_cdp: bool }
-        CdpAccessStatus { configured: bool, client_id_configured: bool, client_id_source: Option<CredentialSource>, client_secret_configured: bool, client_secret_source: Option<CredentialSource>, host_configured: bool, host_source: Option<CredentialSource>, access_host: Option<String>, status_error: Option<String> }
-        AgentIdentityStatus { web_bot_auth_enabled: bool, jwk_configured: bool, jwk_source: Option<CredentialSource>, agent_configured: bool, agent_source: Option<CredentialSource>, keyid: Option<String>, status_error: Option<String> }
-        DaemonStatus { supported: bool, running: bool, pid: Option<u32>, protocol_version: Option<u32>, build_id: Option<String>, active_requests: usize, cronet_slots: usize, cef_renderers_alive: usize }
-        PageCacheStats { entries: usize, bytes: u64 }
-        SkillStatusEntry { path: String, status: SkillStatus }
-        ExposedEvidenceCollection { collection: String, mcp_access: McpAccess }
-        SearchCapabilityCoverage { exact: bool, semantic: bool, unmetered: bool }
-        MissingSearchProvider { provider: String, role: String, obtain_label: String, obtain_url: String, env_var: String }
-        SearchOnboarding { state: SearchOnboardingState, ?coverage: SearchCapabilityCoverage, ?missing: Vec<MissingSearchProvider>, ?next: String, ?error: String }
-        SearchBudgetStatus { standing: BudgetStanding, paid: bool, ?remaining: u64, ?limit: u64, ?cycle_end_epoch_secs: u64, ?source: BudgetSource, ?observed_at_epoch_secs: u64 }
-        SearchProviderStatus { configured: bool, source: Option<CredentialSource>, cooldown_remaining_secs: u64, month_requests: u32, last_error_status: Option<u16>, ?budget: SearchBudgetStatus }
-        StatusJson {
-            version: String, build_id: String, cronet_enabled: bool, state_dir: String,
-            cef_renderer: RendererStatus, page_cache: PageCacheStats, cdp_renderer: CdpStatus,
-            search_providers: BTreeMap<String, SearchProviderStatus>, search_onboarding: SearchOnboarding,
-            agent_identity: AgentIdentityStatus, daemon: DaemonStatus,
-            ?evidence_collections: Vec<ExposedEvidenceCollection>, ?skills: Vec<SkillStatusEntry>,
-        }
-    }
-}
-
 fn output_definitions_for(operation: SchemaOperation) -> Value {
     use std::collections::BTreeSet;
     let mut g = SchemaSettings::draft2020_12()
@@ -579,24 +494,89 @@ fn output_definitions_for(operation: SchemaOperation) -> Value {
             (s.contract, s.inline_subschemas, s.meta_schema) = (Contract::Serialize, false, None)
         })
         .into_generator();
-    use output_schemas::{
-        CdpAccessStatus, ErrorEnvelope, FetchOutput, SearchSnippetFallback, StagedAssetOutput,
-        StatusJson,
-    };
     macro_rules! reg { ($($t:ty),+) => { $(let _ = g.subschema_for::<$t>();)+ }; }
     reg!(
-        FetchOutput,
+        crate::fetch::FetchOutput,
         crate::crawl::CrawlResult,
         crate::crawl::MapResult,
         crate::search::SearchResponse,
-        StatusJson,
-        CdpAccessStatus,
-        ErrorEnvelope,
-        SearchSnippetFallback,
-        StagedAssetOutput
+        crate::fetch::StagedAssetOutput,
+        crate::policy::BlockReason,
+        crate::transport::cef::RendererStatus,
+        crate::policy::page_cache::PageCacheStats,
+        crate::search::onboarding::SearchOnboarding,
+        crate::daemon::protocol::DaemonStatus
     );
     let mut defs = g.take_definitions(true);
-    let inlined: Map<String, Value> = "ResourceKind ResourceSalience UiGateKind UiGatePresence FindCaution FocusOutcome DocumentLeafKind PrefixCount BudgetSource BudgetStanding SearchOnboardingState McpAccess RendererState SandboxStatus SkillStatus"
+    let (s, b, u) = (
+        json!({"type": "string"}),
+        json!({"type": "boolean"}),
+        json!({"type": "integer", "minimum": 0}),
+    );
+    let nullable = |t: Value| json!({"anyOf": [t, {"type": "null"}]});
+    let (opt_s, opt_u, opt_cred) = (
+        nullable(s.clone()),
+        nullable(u.clone()),
+        nullable(reference("CredentialSource")),
+    );
+    macro_rules! def_obj {
+        (@p $m:ident $r:ident) => {};
+        (@p $m:ident $r:ident ? $k:ident : $v:expr $(, $($rest:tt)*)?) => {
+            $m.insert(stringify!($k).into(), $v);
+            def_obj!(@p $m $r $($($rest)*)?);
+        };
+        (@p $m:ident $r:ident $k:ident : $v:expr $(, $($rest:tt)*)?) => {
+            $m.insert(stringify!($k).into(), $v);
+            $r.push(stringify!($k));
+            def_obj!(@p $m $r $($($rest)*)?);
+        };
+        ($($name:ident { $($body:tt)* })+) => {$(
+            let (mut m, mut r) = (Map::new(), Vec::<&str>::new());
+            def_obj!(@p m r $($body)*);
+            r.sort_unstable();
+            defs.insert(stringify!($name).into(), json!({"type": "object", "properties": m, "required": r}));
+        )+};
+    }
+    def_obj! {
+        ErrorEnvelope { error: s.clone(), kind: s.clone(), exit_code: json!({"type": "integer", "minimum": 1, "maximum": 255}), ?block_reason: reference("BlockReason"), ?hint: s.clone() }
+        SearchSnippetFallback { title: s.clone(), snippet: s.clone(), ?published_date: s.clone(), ?extra_snippets: array(s.clone()) }
+        CdpStatus { configured: b.clone(), url: opt_s.clone(), prefer_cdp: b.clone() }
+        CdpAccessStatus { configured: b.clone(), client_id_configured: b.clone(), client_id_source: opt_cred.clone(), client_secret_configured: b.clone(), client_secret_source: opt_cred.clone(), host_configured: b.clone(), host_source: opt_cred.clone(), access_host: opt_s.clone(), status_error: opt_s.clone() }
+        AgentIdentityStatus { web_bot_auth_enabled: b.clone(), jwk_configured: b.clone(), jwk_source: opt_cred.clone(), agent_configured: b.clone(), agent_source: opt_cred.clone(), keyid: opt_s.clone(), status_error: opt_s.clone() }
+        SkillStatusEntry { path: s.clone(), status: json!({"enum": ["up_to_date", "stale", "modified"]}) }
+        ExposedEvidenceCollection { collection: s.clone(), mcp_access: json!({"enum": ["read_only", "read_write"]}) }
+        SearchBudgetStatus { standing: json!({"enum": ["unmetered", "on_pace", "unknown", "conserve", "exhausted"]}), paid: b.clone(), ?remaining: u.clone(), ?limit: u.clone(), ?cycle_end_epoch_secs: u.clone(), ?source: json!({"enum": ["header", "usage_endpoint", "user", "default"]}), ?observed_at_epoch_secs: u.clone() }
+        SearchProviderStatus { configured: b.clone(), source: opt_cred, cooldown_remaining_secs: u.clone(), month_requests: u, last_error_status: nullable(json!({"type": "integer", "minimum": 0, "maximum": 65535})), ?budget: reference("SearchBudgetStatus") }
+        StatusJson { version: s.clone(), build_id: s.clone(), cronet_enabled: b.clone(), state_dir: s, cef_renderer: reference("RendererStatus"), page_cache: reference("PageCacheStats"), cdp_renderer: reference("CdpStatus"), search_providers: json!({"type": "object", "additionalProperties": reference("SearchProviderStatus")}), search_onboarding: reference("SearchOnboarding"), agent_identity: reference("AgentIdentityStatus"), daemon: reference("DaemonStatus"), ?evidence_collections: array(reference("ExposedEvidenceCollection")), ?skills: array(reference("SkillStatusEntry")) }
+    }
+    // Refine real-type fields whose Rust representation is wider than the JSON contract.
+    let rs = defs["RendererStatus"]["properties"]
+        .as_object_mut()
+        .unwrap();
+    rs.insert(
+        "status".into(),
+        json!({"enum": ["ready", "protocol_mismatch", "not_installed"]}),
+    );
+    rs.insert(
+        "sandbox_status".into(),
+        json!({"enum": ["unverified", "legacy_unsandboxed", "protocol_mismatch", "not_installed"]}),
+    );
+    let ds = defs["DaemonStatus"].as_object_mut().unwrap();
+    let dp = ds["properties"].as_object_mut().unwrap();
+    for (k, v) in [
+        ("supported", b.clone()),
+        ("running", b),
+        ("pid", opt_u.clone()),
+        ("protocol_version", opt_u),
+        ("build_id", opt_s),
+    ] {
+        dp.insert(k.into(), v);
+    }
+    ds["required"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!("running"), json!("supported")]);
+    let inlined: Map<String, Value> = "ResourceKind ResourceSalience UiGateKind UiGatePresence FindCaution FocusOutcome DocumentLeafKind PrefixCount SearchOnboardingState"
         .split_whitespace().filter_map(|n| defs.remove(n).map(|v| (n.to_string(), v))).collect();
 
     fn req_set(obj: &Map<String, Value>) -> BTreeSet<String> {

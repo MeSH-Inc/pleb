@@ -30,7 +30,7 @@ struct OnboardingFile {
     search_keys_declined: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchOnboardingState {
     /// No search key is configured and the user has not been asked.
@@ -44,7 +44,7 @@ pub enum SearchOnboardingState {
 }
 
 /// A search provider without a credential, with what an agent needs to describe it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct MissingSearchProvider {
     pub provider: &'static str,
     pub role: &'static str,
@@ -54,7 +54,7 @@ pub struct MissingSearchProvider {
 }
 
 /// Capability coverage across configured search providers (excluding zero-key DuckDuckGo fallback).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct SearchCapabilityCoverage {
     /// At least one exact/lexical web search provider is configured (Brave, Serper, or SearXNG).
     pub exact: bool,
@@ -65,7 +65,7 @@ pub struct SearchCapabilityCoverage {
 }
 
 /// Search key onboarding standing. `missing` and `next` are present only while `pending`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct SearchOnboarding {
     pub state: SearchOnboardingState,
     #[serde(default, skip_serializing_if = "Option::is_none")]

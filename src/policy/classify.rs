@@ -3,7 +3,9 @@ use crate::transport::DiagnosticHeaders;
 
 const LARGE_HTML_CLASSIFY_THRESHOLD: usize = 2_000_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockReason {
     CloudflareChallenge,
